@@ -628,37 +628,29 @@ pub fn show_mkv_import_dialog(
         ui.colored_label(ui.visuals().warn_fg_color, warn);
     }
 
-    ui.horizontal(|ui| {
-        let selected_count = state
-            .picker
-            .rows()
-            .iter()
-            .filter(|r| r.selected && r.selectable)
-            .count();
-        let ok_prefix = catalog.get("btn-ok").unwrap_or("OK");
-        let enabled = selected_count > 0 && !state.in_progress;
-        let ok_clicked = ui
-            .add_enabled(
-                enabled,
-                egui::Button::new(state.ok_button_text(ok_prefix, selected_count)),
-            )
-            .clicked();
-        if ok_clicked {
-            action = MkvImportAction::ImportSelected {
-                track_numbers: state.picker.selected_track_numbers(),
-                mode: state.multi_mode,
-            };
+    let selected_count = state
+        .picker
+        .rows()
+        .iter()
+        .filter(|r| r.selected && r.selectable)
+        .count();
+    let enabled = selected_count > 0 && !state.in_progress;
+    let ok_prefix = catalog.get("btn-ok").unwrap_or("OK");
+    let ok_lbl = state.ok_button_text(ok_prefix, selected_count);
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let [ok_clicked, cancel_clicked] =
+        ui_theme::dialog_footer_buttons(ui, [(ok_lbl, enabled, true), (cancel_lbl, true, false)]);
+    if ok_clicked {
+        action = MkvImportAction::ImportSelected {
+            track_numbers: state.picker.selected_track_numbers(),
+            mode: state.multi_mode,
+        };
+    } else if cancel_clicked {
+        if state.in_progress {
+            state.cancel_flag.store(true, Ordering::Relaxed);
         }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            if state.in_progress {
-                state.cancel_flag.store(true, Ordering::Relaxed);
-            }
-            action = MkvImportAction::Close;
-        }
-    });
+        action = MkvImportAction::Close;
+    }
 
     if action == MkvImportAction::None
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))

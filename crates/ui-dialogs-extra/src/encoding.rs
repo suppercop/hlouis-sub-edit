@@ -4,10 +4,9 @@
 //! before cancelling the dialog.
 
 use ass_core::charset::{DetectedEncoding, decode_bytes};
-use egui::{Key, Modifiers, Popup, RichText, ScrollArea, Ui};
+use egui::{Align, Key, Modifiers, RichText, ScrollArea, Ui};
 use encoding_rs::Encoding;
 use i18n_catalog::Catalog;
-use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// Aegisub's full 58-entry iconv charset list (`(code, display_label)`), defaulting to `Local`.
@@ -249,7 +248,10 @@ fn preview_sample_len(bytes: &[u8], max_len: usize, encoding: &str) -> usize {
     if let Some(nl) = bytes[..max_len].iter().rposition(|&b| b == b'\n') {
         return nl + 1;
     }
-    if encoding.eq_ignore_ascii_case("UTF-8") || encoding.eq_ignore_ascii_case("UTF8") {
+    if encoding.eq_ignore_ascii_case("UTF-8")
+        || encoding.eq_ignore_ascii_case("UTF8")
+        || (encoding.eq_ignore_ascii_case("Local") && !cfg!(windows))
+    {
         let mut start = max_len;
         let floor = max_len.saturating_sub(4);
         while start > floor && (bytes[start - 1] & 0xC0) == 0x80 {
@@ -310,19 +312,15 @@ impl Default for ChooseEncodingState {
 
 impl ChooseEncodingState {
     /// Initializes the dialog state from a pending file's raw bytes and heuristic detection
-    /// (defaulting to `"Local"` when no detected name is supplied).
+    /// (always defaulting the listbox selection to `"Local"`, matching Aegisub 3.5.1, while
+    /// preserving `detected_name` for informational display).
     #[must_use]
     pub fn from_bytes(path: PathBuf, raw_bytes: Vec<u8>, detected_name: &str) -> Self {
-        let initial_enc = if detected_name.trim().is_empty() {
-            "Local".to_owned()
-        } else {
-            detected_name.to_owned()
-        };
         let mut state = Self {
             file_path: path,
             raw_bytes,
             detected_name: detected_name.to_owned(),
-            selected_encoding: initial_enc,
+            selected_encoding: "Local".to_owned(),
             preview_lines: Vec::new(),
             preview_had_errors: false,
         };
@@ -356,88 +354,124 @@ impl ChooseEncodingState {
     }
 }
 
-fn choice_label<'a>(code: &'a str, catalog: &Catalog) -> Cow<'a, str> {
-    if code.eq_ignore_ascii_case("Local") {
-        return Cow::Borrowed(catalog.get("dlg-encoding-local").unwrap_or("Local"));
+fn encoding_list_key_step(ui: &Ui, cur_idx: usize, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
     }
-    for &(id, label) in ENCODING_CHOICES {
-        if id.eq_ignore_ascii_case(code) {
-            return Cow::Borrowed(label);
-        }
-    }
-    Cow::Borrowed(code)
+    let last = count - 1;
+    let next = if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+        (cur_idx + 1).min(last)
+    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+        cur_idx.saturating_sub(1)
+    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown)) {
+        (cur_idx + 10).min(last)
+    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp)) {
+        cur_idx.saturating_sub(10)
+    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+        0
+    } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End)) {
+        last
+    } else {
+        return None;
+    };
+    (next != cur_idx).then_some(next)
 }
 
-fn show_encoding_combo_and_preview(
+fn show_encoding_list_and_preview(
     ui: &mut Ui,
     state: &mut ChooseEncodingState,
     catalog: &Catalog,
-) {
+    just_opened: bool,
+) -> bool {
+    let mut double_clicked = false;
+    ui.label(
+        catalog
+            .get("dlg-encoding-label")
+            .unwrap_or("Character encoding:"),
+    );
+
+    let count = ENCODING_CHOICES.len();
+    let cur_idx = ENCODING_CHOICES
+        .iter()
+        .position(|&(code, _)| code.eq_ignore_ascii_case(&state.selected_encoding))
+        .unwrap_or(0);
+    let next_idx = encoding_list_key_step(ui, cur_idx, count).unwrap_or(cur_idx);
+    let moved_by_key = next_idx != cur_idx;
+
     let mut changed = false;
-    let mut combo_resp_opt = None;
-    ui.horizontal(|ui| {
-        let enc_lbl = ui.label(
-            catalog
-                .get("dlg-encoding-label")
-                .unwrap_or("Character encoding:"),
-        );
-        let selected_disp = choice_label(&state.selected_encoding, catalog);
-        let resp = egui::ComboBox::from_id_salt("hlouis_choose_encoding_combo")
-            .selected_text(selected_disp.as_ref())
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                for &(code, label) in ENCODING_CHOICES {
+    if moved_by_key && let Some(&(code, _)) = ENCODING_CHOICES.get(next_idx) {
+        code.clone_into(&mut state.selected_encoding);
+        changed = true;
+    }
+
+    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("hlouis_choose_encoding_list")
+            .animated(false)
+            .min_scrolled_height(185.0)
+            .max_height(195.0)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                for (idx, &(code, label)) in ENCODING_CHOICES.iter().enumerate() {
                     let disp = if code.eq_ignore_ascii_case("Local") {
                         catalog.get("dlg-encoding-local").unwrap_or(label)
                     } else {
                         label
                     };
-                    if ui
-                        .selectable_value(&mut state.selected_encoding, code.to_owned(), disp)
-                        .clicked()
-                    {
+                    let selected = idx == next_idx;
+                    let resp = ui.selectable_label(selected, disp);
+                    if (just_opened || moved_by_key) && selected {
+                        resp.request_focus();
+                    }
+                    if resp.gained_focus() || (moved_by_key && selected) {
+                        resp.scroll_to_me(Some(Align::Center));
+                    }
+                    if resp.clicked() && !ui.input(|i| i.key_pressed(Key::Enter)) {
+                        resp.request_focus();
+                        if !selected {
+                            code.clone_into(&mut state.selected_encoding);
+                            changed = true;
+                        }
+                    }
+                    if resp.double_clicked() {
+                        code.clone_into(&mut state.selected_encoding);
                         changed = true;
+                        double_clicked = true;
                     }
                 }
-            })
-            .response
-            .labelled_by(enc_lbl.id);
-        combo_resp_opt = Some(resp);
+            });
     });
+
     if changed {
         state.refresh_preview();
     }
 
-    if let Some(combo_resp) = combo_resp_opt {
-        let init_id = ui.make_persistent_id("hlouis_choose_encoding_focused");
-        let already_focused = ui.data(|d| d.get_temp::<bool>(init_id).unwrap_or(false));
-        if !already_focused {
-            combo_resp.request_focus();
-            ui.data_mut(|d| d.insert_temp(init_id, true));
-        }
-    }
-
-    ui.group(|ui| {
-        ui.label(RichText::new(catalog.get("dlg-encoding-preview").unwrap_or("Preview")).strong());
+    ui.add_space(4.0);
+    ui.label(RichText::new(catalog.get("dlg-encoding-preview").unwrap_or("Preview")).strong());
+    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
         ScrollArea::vertical()
             .id_salt("hlouis_choose_encoding_preview")
-            .max_height(140.0)
+            .min_scrolled_height(72.0)
+            .max_height(96.0)
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 for line in &state.preview_lines {
                     ui.monospace(line);
                 }
             });
-        ui.allocate_ui(egui::Vec2::new(ui.available_width(), 18.0), |ui| {
-            if state.preview_had_errors {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    catalog
-                        .get("dlg-encoding-warn-replacement")
-                        .unwrap_or("Warning: replacement characters appeared with this encoding."),
-                );
-            }
-        });
     });
+    ui.allocate_ui(egui::Vec2::new(ui.available_width(), 18.0), |ui| {
+        if state.preview_had_errors {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                catalog
+                    .get("dlg-encoding-warn-replacement")
+                    .unwrap_or("Warning: replacement characters appeared with this encoding."),
+            );
+        }
+    });
+
+    double_clicked
 }
 
 /// Renders the "Choose Encoding" dialog into `ui`.
@@ -447,7 +481,6 @@ pub fn show_choose_encoding(
     catalog: &Catalog,
 ) -> ChooseEncodingAction {
     let mut action = ChooseEncodingAction::None;
-    let popup_was_open = Popup::is_any_open(ui.ctx());
 
     if state.selected_encoding.trim().is_empty() {
         "Local".clone_into(&mut state.selected_encoding);
@@ -455,6 +488,12 @@ pub fn show_choose_encoding(
             state.refresh_preview();
         }
     }
+
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let pass_id = ui.make_persistent_id("hlouis_choose_encoding_last_pass");
+    let prev_pass = ui.ctx().data(|d| d.get_temp::<u64>(pass_id)).unwrap_or(0);
+    let just_opened = cur_pass.saturating_sub(prev_pass) > 1;
+    ui.ctx().data_mut(|d| d.insert_temp(pass_id, cur_pass));
 
     let default_file_name = catalog
         .get("dlg-encoding-default-file")
@@ -484,38 +523,25 @@ pub fn show_choose_encoding(
     ui.small(guess);
     ui.separator();
 
-    show_encoding_combo_and_preview(ui, state, catalog);
+    let double_clicked = show_encoding_list_and_preview(ui, state, catalog, just_opened);
 
-    ui.separator();
-    ui.horizontal(|ui| {
-        let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-        let ok_btn = ui.button(RichText::new(ok_lbl).strong());
-        if ok_btn.clicked() {
-            action = state.confirm();
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            action = ChooseEncodingAction::Cancel;
-        }
-    });
+    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let [ok_clicked, cancel_clicked] =
+        ui_theme::dialog_footer_buttons(ui, [(ok_lbl, true, true), (cancel_lbl, true, false)]);
 
-    let popup_open_now = Popup::is_any_open(ui.ctx());
-    if popup_was_open {
-        // Esc with combo popup open closes only the popup; consume Esc so outer handlers
-        // do not cancel the dialog in the same keypress.
-        let _ = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-    } else if action == ChooseEncodingAction::None && !popup_open_now {
+    if double_clicked || ok_clicked {
+        action = state.confirm();
+    } else if cancel_clicked {
+        action = ChooseEncodingAction::Cancel;
+    }
+
+    if action == ChooseEncodingAction::None {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             action = state.confirm();
         } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             action = ChooseEncodingAction::Cancel;
         }
-    }
-
-    if action != ChooseEncodingAction::None {
-        ui.data_mut(|d| d.remove::<bool>(ui.make_persistent_id("hlouis_choose_encoding_focused")));
     }
 
     action
@@ -536,17 +562,23 @@ mod tests {
         assert_eq!(st.selected_encoding, "Local");
         let st_empty = ChooseEncodingState::from_bytes(PathBuf::from("a.srt"), b"hi".to_vec(), "");
         assert_eq!(st_empty.selected_encoding, "Local");
+        let st_guess =
+            ChooseEncodingState::from_bytes(PathBuf::from("a.ass"), b"hi".to_vec(), "Shift_JIS");
+        assert_eq!(st_guess.selected_encoding, "Local");
+        assert_eq!(st_guess.detected_name, "Shift_JIS");
     }
 
     #[test]
     fn preview_sample_len_does_not_split_long_utf8_line() {
         let long_line = "ệ".repeat(1500);
         assert!(long_line.len() > 4096);
-        let state = ChooseEncodingState::from_bytes(
+        let mut state = ChooseEncodingState::from_bytes(
             PathBuf::from("long.srt"),
             long_line.into_bytes(),
             "UTF-8",
         );
+        "UTF-8".clone_into(&mut state.selected_encoding);
+        state.refresh_preview();
         assert!(
             !state.preview_had_errors,
             "UTF-8 preview must not slice mid-codepoint on a long single line"
@@ -554,25 +586,28 @@ mod tests {
     }
 
     #[test]
-    fn enter_accepts_and_esc_with_combo_open_closes_only_popup() {
+    fn listbox_selects_encoding_updates_preview_and_confirms_with_enter() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
         let cat = Catalog::for_locale(Locale::En);
+        let (sjis_bytes, _, _) = encoding_rs::SHIFT_JIS.encode("こんにちは");
         let state = Rc::new(RefCell::new((
             ChooseEncodingState::from_bytes(
-                PathBuf::from("test.srt"),
-                b"Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n".to_vec(),
-                "",
+                PathBuf::from("test.ass"),
+                sjis_bytes.into_owned(),
+                "windows-1252",
             ),
             ChooseEncodingAction::None,
         )));
         let state_ui = Rc::clone(&state);
         let cat_c = cat.clone();
         let mut harness = Harness::builder()
-            .with_size(egui::Vec2::new(520.0, 360.0))
+            .with_size(egui::Vec2::new(420.0, 440.0))
             .with_accessibility_check(false)
             .build_ui(move |ui| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
                 let mut g = state_ui.borrow_mut();
                 let (ref mut st, ref mut last) = *g;
                 let act = show_choose_encoding(ui, st, &cat_c);
@@ -582,25 +617,54 @@ mod tests {
             });
         harness.run();
 
-        // Open the combo popup by clicking it
-        harness.get_by_label("Character encoding:").click();
+        // Always defaults to "Local" regardless of detected guess.
+        assert_eq!(state.borrow().0.selected_encoding, "Local");
+        assert!(harness.query_by_label("Character encoding:").is_some());
+
+        // Click a visible top row, then scroll via PageDown/ArrowDown into the 195px viewport and click Shift_JIS.
+        harness.get_by_label("Unicode (UTF-8)").click();
         harness.run();
-        assert!(
-            Popup::is_any_open(&harness.ctx),
-            "combo popup should be open"
+        assert_eq!(state.borrow().0.selected_encoding, "UTF-8");
+
+        for _ in 0..3 {
+            harness.key_press(Key::PageDown);
+            harness.run();
+        }
+        for _ in 0..6 {
+            harness.key_press(Key::ArrowDown);
+            harness.run();
+        }
+        harness.get_by_label("Japanese (Shift_JIS)").click();
+        harness.run();
+        assert_eq!(state.borrow().0.selected_encoding, "Shift_JIS");
+        assert_eq!(
+            state.borrow().0.preview_lines.first().map(String::as_str),
+            Some("こんにちは")
         );
 
-        // Press Escape: must close only the popup, not cancel the dialog
-        harness.key_press(Key::Escape);
+        harness.key_press(Key::ArrowUp);
         harness.run();
-        assert_eq!(state.borrow().1, ChooseEncodingAction::None);
+        assert_eq!(state.borrow().0.selected_encoding, "ISO-2022-JP");
 
-        // Press Enter: must accept (OK default button)
+        harness.key_press(Key::ArrowDown);
+        harness.run();
+        assert_eq!(state.borrow().0.selected_encoding, "Shift_JIS");
+
         harness.key_press(Key::Enter);
         harness.run();
-        assert!(matches!(
+        assert_eq!(
             state.borrow().1,
-            ChooseEncodingAction::Confirm { .. }
-        ));
+            ChooseEncodingAction::Confirm {
+                path: PathBuf::from("test.ass"),
+                encoding: "Shift_JIS".to_owned(),
+                decoded_text: "こんにちは".to_owned(),
+            }
+        );
+
+        // Escape cancels cleanly.
+        state.borrow_mut().1 = ChooseEncodingAction::None;
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert_eq!(state.borrow().1, ChooseEncodingAction::Cancel);
     }
 }

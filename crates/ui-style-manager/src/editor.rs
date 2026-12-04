@@ -587,24 +587,24 @@ pub fn show_style_editor(
             });
         });
 
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-            action = state.build_commit_action(script, true);
-        }
-        if ui
-            .button(catalog.get("btn-apply").unwrap_or("Apply"))
-            .clicked()
-        {
-            action = state.build_commit_action(script, false);
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            action = StyleEditorAction::Cancel;
-        }
-    });
+    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+    let apply_lbl = catalog.get("btn-apply").unwrap_or("Apply");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let [ok_c, apply_c, cancel_c] = ui_theme::dialog_footer_buttons(
+        ui,
+        [
+            (ok_lbl, true, true),
+            (apply_lbl, true, false),
+            (cancel_lbl, true, false),
+        ],
+    );
+    if ok_c {
+        action = state.build_commit_action(script, true);
+    } else if apply_c {
+        action = state.build_commit_action(script, false);
+    } else if cancel_c {
+        action = StyleEditorAction::Cancel;
+    }
 
     action
 }

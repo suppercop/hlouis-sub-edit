@@ -571,3 +571,147 @@ fn save_filters_have_encore_transtation_no_backticks_and_vi_modals_work() {
     std::fs::write(&bad_mkv, b"not-an-mkv").expect("write bad mkv");
     assert!(open_mkv_subtitles_or_auto_import(&mut app, &bad_mkv).is_err());
 }
+
+fn ebml_elem_test(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(id.len() + 4 + payload.len());
+    out.extend_from_slice(id);
+    let len = payload.len();
+    assert!(len < (1 << 14), "test element payload fits in 2-byte VINT");
+    let bytes = u16::try_from(len).expect("len < 16384").to_be_bytes();
+    out.push(0x40 | bytes[0]);
+    out.push(bytes[1]);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn w7_binary_garbage_ass_shows_error_modal_directly_without_choose_encoding() {
+    use app_core::file_menu::open_subtitle_interactive;
+
+    let dir = tempdir().expect("tempdir");
+    let bad_bin = dir.path().join("F-bad-bin.ass");
+    // Contains NUL and non-UTF-8 bytes with no ASS section headers or dialogue lines.
+    std::fs::write(&bad_bin, [0x00u8, 0xFF, 0xFE, 0x01, 0x82, 0xA0, 0x00, b'x']).expect("write");
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(150),
+            "Preserve me".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+
+    let err = open_subtitle_interactive(&mut app, &bad_bin, None).unwrap_err();
+    assert!(
+        !err.to_string().contains("ChooseEncoding"),
+        "expected invalid ASS error, got {err}"
+    );
+    assert_eq!(app.shell.dialogs.open, None, "must NOT open ChooseEncoding");
+
+    // Through host command dispatch ("subtitle/open/recent"), opens localized ErrorLoading modal directly.
+    app.shell.file_menu.pending_recent_open = Some(bad_bin);
+    app.execute_command("subtitle/open/recent")
+        .expect("queue recent open command");
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.show(ui, &TestZeroClock);
+        });
+    });
+    out.textures_delta.clear();
+    assert_eq!(app.shell.dialogs.open, None, "must NOT open ChooseEncoding");
+    match &app.shell.file_menu.modal {
+        Some(ui_shell::file_menu_state::FileModal::ErrorLoading { title, message }) => {
+            assert_eq!(title, "Error loading file");
+            assert!(
+                !message.contains("subtitle/open") && !message.contains("document error:"),
+                "internal error prefix leaked into modal: {message}"
+            );
+        }
+        other => panic!("expected ErrorLoading modal directly, got {other:?}"),
+    }
+    assert_eq!(
+        app.shell.doc.script().events().next().expect("ev").text(),
+        "Preserve me"
+    );
+
+    // Valid legacy Shift-JIS ASS still triggers ChooseEncoding instead of ErrorLoading.
+    app.shell.file_menu.modal = None;
+    let sjis_ass = dir.path().join("shift_jis_valid.ass");
+    let mut sjis_bytes = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,".to_vec();
+    sjis_bytes.extend_from_slice(b"\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\x90\xa2\x8a\x45\n");
+    std::fs::write(&sjis_ass, &sjis_bytes).expect("write sjis ass");
+    open_subtitle_interactive(&mut app, &sjis_ass, None).expect("sjis prompts or opens");
+    assert!(
+        app.shell.dialogs.open == Some(ActiveDialog::ChooseEncoding)
+            || app.current_path.as_deref() == Some(sjis_ass.as_path()),
+        "valid Shift-JIS ASS must prompt ChooseEncoding or open cleanly, modal={:?}",
+        app.shell.file_menu.modal
+    );
+}
+
+#[test]
+fn w7_single_sub_track_mka_with_audio_track_auto_imports_without_picker() {
+    use app_core::file_menu::open_mkv_subtitles_or_auto_import;
+
+    let mut tracks_payload = Vec::new();
+    // Track 1: Audio (TrackType = 2)
+    let mut audio_te = Vec::new();
+    audio_te.extend_from_slice(&ebml_elem_test(&[0xD7], &[1]));
+    audio_te.extend_from_slice(&ebml_elem_test(&[0x83], &[0x02]));
+    audio_te.extend_from_slice(&ebml_elem_test(&[0x86], b"A_AAC"));
+    tracks_payload.extend_from_slice(&ebml_elem_test(&[0xAE], &audio_te));
+
+    // Track 2: Subtitle (TrackType = 17, UTF-8)
+    let mut sub_te = Vec::new();
+    sub_te.extend_from_slice(&ebml_elem_test(&[0xD7], &[2]));
+    sub_te.extend_from_slice(&ebml_elem_test(&[0x83], &[0x11]));
+    sub_te.extend_from_slice(&ebml_elem_test(&[0x86], b"S_TEXT/UTF8"));
+    sub_te.extend_from_slice(&ebml_elem_test(&[0x53, 0x6E], b"English"));
+    tracks_payload.extend_from_slice(&ebml_elem_test(&[0xAE], &sub_te));
+
+    let tracks_elem = ebml_elem_test(&[0x16, 0x54, 0xAE, 0x6B], &tracks_payload);
+    let mut simple_block = vec![0x82, 0x00, 0x00, 0x00]; // track 2, tc 0, flags 0
+    simple_block.extend_from_slice(b"MKA auto imported line");
+    let mut cluster_payload = Vec::new();
+    cluster_payload.extend_from_slice(&ebml_elem_test(&[0xE7], &[0x00]));
+    cluster_payload.extend_from_slice(&ebml_elem_test(&[0xA3], &simple_block));
+    let cluster_elem = ebml_elem_test(&[0x1F, 0x43, 0xB6, 0x75], &cluster_payload);
+
+    let mut seg_payload = Vec::new();
+    seg_payload.extend_from_slice(&tracks_elem);
+    seg_payload.extend_from_slice(&cluster_elem);
+    let ebml_hdr = ebml_elem_test(
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        &ebml_elem_test(&[0x42, 0x86], &[1]),
+    );
+    let seg = ebml_elem_test(&[0x18, 0x53, 0x80, 0x67], &seg_payload);
+    let mut mka = Vec::new();
+    mka.extend_from_slice(&ebml_hdr);
+    mka.extend_from_slice(&seg);
+
+    let dir = tempdir().expect("tempdir");
+    let mka_path = dir.path().join("audio_plus_1_sub.mka");
+    std::fs::write(&mka_path, &mka).expect("write mka");
+
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    open_mkv_subtitles_or_auto_import(&mut app, &mka_path).expect("auto-import 1-sub mka");
+    assert_eq!(app.shell.dialogs.open, None, "must not open MKV picker");
+    assert!(
+        app.shell
+            .doc
+            .script()
+            .events()
+            .any(|e| e.text().contains("MKA auto imported line")),
+        "expected MKA subtitle line to be imported"
+    );
+}

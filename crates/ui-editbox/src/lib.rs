@@ -29,7 +29,7 @@ use egui::{
     Color32, FontFamily, FontId, Galley, Key, Modifiers, Pos2, RichText, Sense, Stroke, TextEdit,
     Ui, Vec2,
 };
-use i18n_catalog::Catalog;
+use i18n_catalog::{Catalog, Locale};
 use keyframes::{TimeType, Timecodes};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -305,6 +305,8 @@ pub struct EditBoxState {
     pub spell_errors_key: Option<(usize, u64)>,
     /// Pending right-click dictionary action (add to user dict / ignore for this script).
     pub pending_spell_action: Option<SpellContextAction>,
+    /// Active UI locale (synced from `AppShell`).
+    pub locale: Locale,
     cached_event: Option<AssEvent>,
     cached_event_key: Option<(u64, usize)>,
     cached_doc_rev: Option<u64>,
@@ -358,6 +360,7 @@ impl Default for EditBoxState {
             spell_errors: Vec::new(),
             spell_errors_key: None,
             pending_spell_action: None,
+            locale: Locale::En,
             cached_event: None,
             cached_event_key: None,
             cached_doc_rev: None,
@@ -377,6 +380,11 @@ impl Default for EditBoxState {
 }
 
 impl EditBoxState {
+    /// Updates the edit box's cached locale flag.
+    pub const fn set_locale(&mut self, locale: Locale) {
+        self.locale = locale;
+    }
+
     /// Returns the last known cursor character index in `text_buf` for the active line
     /// (preserved across focus loss so menu actions like "Split at cursor" work, and reset when
     /// the active line changes).
@@ -1646,7 +1654,11 @@ pub fn show_edit_box(
                 cnt_galley,
                 cnt_col,
             );
-            let _ = box_resp.on_hover_text("Maximum line length (characters)");
+            let _ = box_resp.on_hover_text(
+                catalog
+                    .get("editbox-max-len-tip")
+                    .unwrap_or("Maximum line length (characters)"),
+            );
             ui.add_space(4.0);
         },
     );
@@ -1776,150 +1788,192 @@ pub fn show_edit_box(
     );
 
     // ── Row 3: B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original | Auto Save
-    ui.allocate_ui_with_layout(
-        Vec2::new(ui.available_width(), 22.0),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.spacing_mut().interact_size.y = 22.0;
-            let biu_key = (doc.revision(), line_idx, sel.start);
-            let eff_flags = if let Some((k, cached)) = state.biu_cache
-                && k == biu_key
-            {
-                cached
-            } else {
-                let computed = effective_biu_flags_at(
-                    &state.text_buf,
-                    &state.style_buf,
-                    doc.script(),
-                    sel.start,
-                );
-                state.biu_cache = Some((biu_key, computed));
-                computed
-            };
-            if tag_toggle_button(
-                ui,
-                RichText::new("B").strong(),
-                eff_flags[0],
-                palette,
-                "Bold (\\b1)",
-                "Bold",
-                a11y_enabled,
-            ) {
-                let styles: Vec<_> = doc.script().styles().cloned().collect();
-                let res = toggle_bold(&state.text_buf, sel, &state.style_buf, &styles);
-                pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "bold", res));
-                state.request_focus = true;
-                changed = true;
-            }
-            if tag_toggle_button(
-                ui,
-                RichText::new("I").italics(),
-                eff_flags[1],
-                palette,
-                "Italic (\\i1)",
-                "Italic",
-                a11y_enabled,
-            ) {
-                let styles: Vec<_> = doc.script().styles().cloned().collect();
-                let res = toggle_italic(&state.text_buf, sel, &state.style_buf, &styles);
-                pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "italic", res));
-                state.request_focus = true;
-                changed = true;
-            }
-            if tag_toggle_button(
-                ui,
-                RichText::new("U").underline(),
-                eff_flags[2],
-                palette,
-                "Underline (\\u1)",
-                "Underline",
-                a11y_enabled,
-            ) {
-                let styles: Vec<_> = doc.script().styles().cloned().collect();
-                let res = toggle_underline(&state.text_buf, sel, &state.style_buf, &styles);
-                pending_cursor_sync =
-                    Some(apply_edit_result(state, doc, line_idx, "underline", res));
-                state.request_focus = true;
-                changed = true;
-            }
-            if tag_toggle_button(
-                ui,
-                RichText::new("S").strikethrough(),
-                eff_flags[3],
-                palette,
-                "Strikeout (\\s1)",
-                "Strikeout",
-                a11y_enabled,
-            ) {
-                let styles: Vec<_> = doc.script().styles().cloned().collect();
-                let res = toggle_strikeout(&state.text_buf, sel, &state.style_buf, &styles);
-                pending_cursor_sync =
-                    Some(apply_edit_result(state, doc, line_idx, "strikeout", res));
-                state.request_focus = true;
-                changed = true;
-            }
-            let fn_resp = ui
-                .add_sized(
-                    Vec2::new(24.0, 22.0),
-                    egui::Button::new(RichText::new("fn").italics()),
-                )
-                .on_hover_text("Insert font override (\\fn)");
-            if a11y_enabled {
-                a11y::set_label(ui.ctx(), fn_resp.id, "Font");
-            }
-            if fn_resp.clicked() {
-                let res = set_font_name(&state.text_buf, sel, "Arial");
-                pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "font", res));
-                state.request_focus = true;
-                changed = true;
-            }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+        ui.spacing_mut().interact_size.y = 22.0;
+        let biu_key = (doc.revision(), line_idx, sel.start);
+        let eff_flags = if let Some((k, cached)) = state.biu_cache
+            && k == biu_key
+        {
+            cached
+        } else {
+            let computed =
+                effective_biu_flags_at(&state.text_buf, &state.style_buf, doc.script(), sel.start);
+            state.biu_cache = Some((biu_key, computed));
+            computed
+        };
+        if tag_toggle_button(
+            ui,
+            RichText::new("B").strong(),
+            eff_flags[0],
+            palette,
+            catalog.get("editbox-bold-tip").unwrap_or("Bold (\\b1)"),
+            catalog.get("editbox-bold-lbl").unwrap_or("Bold"),
+            a11y_enabled,
+        ) {
+            let styles: Vec<_> = doc.script().styles().cloned().collect();
+            let res = toggle_bold(&state.text_buf, sel, &state.style_buf, &styles);
+            pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "bold", res));
+            state.request_focus = true;
+            changed = true;
+        }
+        if tag_toggle_button(
+            ui,
+            RichText::new("I").italics(),
+            eff_flags[1],
+            palette,
+            catalog.get("editbox-italic-tip").unwrap_or("Italic (\\i1)"),
+            catalog.get("editbox-italic-lbl").unwrap_or("Italic"),
+            a11y_enabled,
+        ) {
+            let styles: Vec<_> = doc.script().styles().cloned().collect();
+            let res = toggle_italic(&state.text_buf, sel, &state.style_buf, &styles);
+            pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "italic", res));
+            state.request_focus = true;
+            changed = true;
+        }
+        if tag_toggle_button(
+            ui,
+            RichText::new("U").underline(),
+            eff_flags[2],
+            palette,
+            catalog
+                .get("editbox-underline-tip")
+                .unwrap_or("Underline (\\u1)"),
+            catalog.get("editbox-underline-lbl").unwrap_or("Underline"),
+            a11y_enabled,
+        ) {
+            let styles: Vec<_> = doc.script().styles().cloned().collect();
+            let res = toggle_underline(&state.text_buf, sel, &state.style_buf, &styles);
+            pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "underline", res));
+            state.request_focus = true;
+            changed = true;
+        }
+        if tag_toggle_button(
+            ui,
+            RichText::new("S").strikethrough(),
+            eff_flags[3],
+            palette,
+            catalog
+                .get("editbox-strike-tip")
+                .unwrap_or("Strikeout (\\s1)"),
+            catalog.get("editbox-strike-lbl").unwrap_or("Strikeout"),
+            a11y_enabled,
+        ) {
+            let styles: Vec<_> = doc.script().styles().cloned().collect();
+            let res = toggle_strikeout(&state.text_buf, sel, &state.style_buf, &styles);
+            pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "strikeout", res));
+            state.request_focus = true;
+            changed = true;
+        }
+        let fn_resp = ui
+            .add_sized(
+                Vec2::new(24.0, 22.0),
+                egui::Button::new(RichText::new("fn").italics()),
+            )
+            .on_hover_text(
+                catalog
+                    .get("editbox-font-tip")
+                    .unwrap_or("Insert font override (\\fn)"),
+            );
+        if a11y_enabled {
+            a11y::set_label(
+                ui.ctx(),
+                fn_resp.id,
+                catalog.get("editbox-font-lbl").unwrap_or("Font"),
+            );
+        }
+        if fn_resp.clicked() {
+            let res = set_font_name(&state.text_buf, sel, "Arial");
+            pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "font", res));
+            state.request_focus = true;
+            changed = true;
+        }
 
-            ui.add_space(4.0);
-            let ab_channels: [(usize, u8, &str); 4] = [
-                (0, 1, "Primary colour (\\1c)"),
-                (1, 2, "Secondary colour (\\2c)"),
-                (2, 3, "Outline colour (\\3c)"),
-                (3, 4, "Shadow colour (\\4c)"),
-            ];
-            for (idx, chan, tip) in ab_channels {
-                if paint_ab_colour_button(
-                    ui,
-                    state.colour_swatches[idx],
-                    &mut state.ab_galleys[idx],
-                    generation,
-                    palette,
-                    tip,
-                    a11y_enabled,
-                ) {
-                    let sw = state.colour_swatches[idx];
-                    if let Ok(res) = set_color(&state.text_buf, sel, chan, sw.r(), sw.g(), sw.b()) {
-                        pending_cursor_sync =
-                            Some(apply_edit_result(state, doc, line_idx, "colour", res));
-                        state.request_focus = true;
-                        changed = true;
-                    }
+        ui.add_space(4.0);
+        let ab_channels: [(usize, u8, &str); 4] = [
+            (
+                0,
+                1,
+                catalog
+                    .get("editbox-color-1c")
+                    .unwrap_or("Primary colour (\\1c)"),
+            ),
+            (
+                1,
+                2,
+                catalog
+                    .get("editbox-color-2c")
+                    .unwrap_or("Secondary colour (\\2c)"),
+            ),
+            (
+                2,
+                3,
+                catalog
+                    .get("editbox-color-3c")
+                    .unwrap_or("Outline colour (\\3c)"),
+            ),
+            (
+                3,
+                4,
+                catalog
+                    .get("editbox-color-4c")
+                    .unwrap_or("Shadow colour (\\4c)"),
+            ),
+        ];
+        for (idx, chan, tip) in ab_channels {
+            if paint_ab_colour_button(
+                ui,
+                state.colour_swatches[idx],
+                &mut state.ab_galleys[idx],
+                generation,
+                palette,
+                tip,
+                a11y_enabled,
+            ) {
+                let sw = state.colour_swatches[idx];
+                if let Ok(res) = set_color(&state.text_buf, sel, chan, sw.r(), sw.g(), sw.b()) {
+                    pending_cursor_sync =
+                        Some(apply_edit_result(state, doc, line_idx, "colour", res));
+                    state.request_focus = true;
+                    changed = true;
                 }
             }
+        }
 
-            ui.add_space(4.0);
-            if paint_commit_check_button(ui, palette, a11y_enabled) {
-                let _ = doc.flush_amend();
-                changed = true;
-            }
+        ui.add_space(4.0);
+        if paint_commit_check_button(ui, palette, a11y_enabled) {
+            let _ = doc.flush_amend();
+            changed = true;
+        }
 
-            ui.add_space(6.0);
-            let prev_frame_mode = state.frame_mode;
-            ui.radio_value(&mut state.frame_mode, false, "Time");
-            ui.radio_value(&mut state.frame_mode, true, "Frame");
-            if state.frame_mode != prev_frame_mode {
-                sync_time_buffers(state, ev_start, ev_end, timecodes);
-            }
+        ui.add_space(6.0);
+        let prev_frame_mode = state.frame_mode;
+        ui.radio_value(
+            &mut state.frame_mode,
+            false,
+            catalog.get("editbox-time").unwrap_or("Time"),
+        );
+        ui.radio_value(
+            &mut state.frame_mode,
+            true,
+            catalog.get("editbox-frame").unwrap_or("Frame"),
+        );
+        if state.frame_mode != prev_frame_mode {
+            sync_time_buffers(state, ev_start, ev_end, timecodes);
+        }
 
-            ui.checkbox(&mut state.show_original, "Show Original");
-            ui.checkbox(&mut state.auto_save, "Auto Save");
-        },
-    );
+        ui.checkbox(
+            &mut state.show_original,
+            catalog
+                .get("editbox-show-original")
+                .unwrap_or("Show Original"),
+        );
+        ui.checkbox(
+            &mut state.auto_save,
+            catalog.get("editbox-auto-save").unwrap_or("Auto Save"),
+        );
+    });
 
     // Optional "Show Original" read-only preview.
     if state.show_original {
@@ -2062,7 +2116,9 @@ pub fn show_edit_box(
         a11y::set_label_and_value(
             ui.ctx(),
             output.response.id,
-            "Subtitle Text",
+            catalog
+                .get("editbox-subtitle-text")
+                .unwrap_or("Subtitle Text"),
             &state.text_buf,
         );
     }

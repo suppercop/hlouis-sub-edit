@@ -384,30 +384,24 @@ pub fn show_properties_dialog(
             ui.colored_label(rgba(palette.error), err.to_string());
         }
     });
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                valid,
-                egui::Button::new(RichText::new(catalog.get("btn-ok").unwrap_or("OK")).strong()),
-            )
-            .clicked()
-        {
-            out = Some(DialogAction::ApplyProperties);
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            out = Some(DialogAction::Close);
-        }
-        if ui
-            .button(catalog.get("btn-help").unwrap_or("Help"))
-            .clicked()
-        {
-            out = Some(DialogAction::OpenHelp(HelpTopic::Properties));
-        }
-    });
+    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let help_lbl = catalog.get("btn-help").unwrap_or("Help");
+    let [ok_c, canc_c, help_c] = ui_theme::dialog_footer_buttons(
+        ui,
+        [
+            (ok_lbl, valid, true),
+            (cancel_lbl, true, false),
+            (help_lbl, true, false),
+        ],
+    );
+    if ok_c {
+        out = Some(DialogAction::ApplyProperties);
+    } else if canc_c {
+        out = Some(DialogAction::Close);
+    } else if help_c {
+        out = Some(DialogAction::OpenHelp(HelpTopic::Properties));
+    }
 
     out
 }
@@ -522,11 +516,8 @@ pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Opt
                 ui.add_space(6.0);
             }
         });
-    ui.separator();
-    if ui
-        .button(catalog.get("btn-close").unwrap_or("Close"))
-        .clicked()
-    {
+    let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+    if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
         out = Some(DialogAction::Close);
     }
 
@@ -545,27 +536,24 @@ pub fn show_unsaved_changes_prompt(ui: &mut Ui, catalog: &Catalog) -> Option<Dia
         "The current subtitle file has unsaved changes. Save changes before continuing?",
     ));
     ui.add_space(8.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui
-            .button(catalog.get("btn-save").unwrap_or("Save"))
-            .clicked()
-        {
-            out = Some(DialogAction::UnsavedSave);
-        }
-        if ui
-            .button(catalog.get("btn-dont-save").unwrap_or("Don't save"))
-            .clicked()
-        {
-            out = Some(DialogAction::UnsavedDontSave);
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            out = Some(DialogAction::UnsavedCancel);
-        }
-    });
+    let save_lbl = catalog.get("btn-save").unwrap_or("Save");
+    let dont_save_lbl = catalog.get("btn-dont-save").unwrap_or("Don't save");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let [save_c, dont_c, canc_c] = ui_theme::dialog_footer_buttons(
+        ui,
+        [
+            (save_lbl, true, true),
+            (dont_save_lbl, true, false),
+            (cancel_lbl, true, false),
+        ],
+    );
+    if save_c {
+        out = Some(DialogAction::UnsavedSave);
+    } else if dont_c {
+        out = Some(DialogAction::UnsavedDontSave);
+    } else if canc_c {
+        out = Some(DialogAction::UnsavedCancel);
+    }
 
     if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         out = Some(DialogAction::UnsavedCancel);

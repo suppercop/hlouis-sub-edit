@@ -188,7 +188,6 @@ pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalo
             ui.end_row();
         });
 
-    ui.separator();
-    ui.button(catalog.get("btn-close").unwrap_or("Close"))
-        .clicked()
+    let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+    ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0]
 }

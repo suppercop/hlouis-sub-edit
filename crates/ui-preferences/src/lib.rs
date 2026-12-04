@@ -62,6 +62,7 @@ impl PrefsPage {
 #[derive(Clone, Default)]
 struct ChromeGalleyCache {
     epoch: GalleyEpoch,
+    last_pass: u64,
     generation: u64,
     locale: Option<Locale>,
     font_sizes: (u32, u32, u32),
@@ -81,6 +82,88 @@ struct ChromeGalleyCache {
     /// Cached numeric display galleys for the 4 General-page `DragValue` controls:
     /// `[undo_levels, max_recent_files, autosave.interval_seconds, autosave.keep_count]`.
     num_galleys: [Option<(u64, Arc<Galley>)>; 4],
+    /// Lazily populated galleys for the `Interface / Colours` page (`None` until visited).
+    interface: Option<InterfaceGalleyCache>,
+}
+
+#[derive(Clone)]
+struct InterfaceGalleyCache {
+    heading: Arc<Galley>,
+    theme_modes: [Arc<Galley>; 5],
+    eye_schedule: Arc<Galley>,
+    perf_overlay: Arc<Galley>,
+    grid_heading: Arc<Galley>,
+    hidden_marker_lbl: Arc<Galley>,
+    hide_karaoke_markers: Arc<Galley>,
+}
+
+const THEME_MODE_ITEMS: [(ThemeMode, &str, &str); 5] = [
+    (ThemeMode::System, "prefs-theme-system", "System"),
+    (ThemeMode::Light, "theme-light", "Light"),
+    (ThemeMode::Dark, "theme-dark", "Dark"),
+    (
+        ThemeMode::EyeComfortLight,
+        "prefs-theme-eye-light-paren",
+        "Eye Comfort (Light)",
+    ),
+    (
+        ThemeMode::EyeComfortDark,
+        "prefs-theme-eye-dark-paren",
+        "Eye Comfort (Dark)",
+    ),
+];
+
+impl InterfaceGalleyCache {
+    fn build(ui: &Ui, catalog: &Catalog) -> Self {
+        let style = ui.style();
+        let body_font = TextStyle::Body.resolve(style);
+        let button_font = TextStyle::Button.resolve(style);
+        let heading_font = TextStyle::Heading.resolve(style);
+        let strong_font = egui::FontId::new(body_font.size, egui::FontFamily::Proportional);
+        ui.ctx().fonts_mut(|f| {
+            let mut layout = |text: &str, font: &egui::FontId| {
+                f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            };
+            Self {
+                heading: layout(
+                    catalog
+                        .get("prefs-page-interface")
+                        .unwrap_or("Interface / Colours"),
+                    &heading_font,
+                ),
+                theme_modes: THEME_MODE_ITEMS
+                    .map(|(_, key, fb)| layout(catalog.get(key).unwrap_or(fb), &button_font)),
+                eye_schedule: layout(
+                    catalog
+                        .get("prefs-eye-comfort-schedule")
+                        .unwrap_or("Schedule Eye Comfort automatically"),
+                    &body_font,
+                ),
+                perf_overlay: layout(
+                    catalog
+                        .get("prefs-iface-perf-overlay")
+                        .unwrap_or("Show performance overlay in status bar"),
+                    &body_font,
+                ),
+                grid_heading: layout(
+                    catalog.get("prefs-iface-grid").unwrap_or("Grid"),
+                    &strong_font,
+                ),
+                hidden_marker_lbl: layout(
+                    catalog
+                        .get("prefs-iface-hidden-marker")
+                        .unwrap_or("Hidden tag marker:"),
+                    &body_font,
+                ),
+                hide_karaoke_markers: layout(
+                    catalog.get("prefs-iface-hide-karaoke-markers").unwrap_or(
+                        r"Hide markers for karaoke-only blocks ({\k \kf \ko \K} with nothing else)",
+                    ),
+                    &body_font,
+                ),
+            }
+        })
+    }
 }
 
 impl std::fmt::Debug for ChromeGalleyCache {
@@ -182,6 +265,7 @@ impl ChromeGalleyCache {
             ));
         });
         self.num_galleys = [None, None, None, None];
+        self.interface = None;
         self.generation = epoch_gen;
         self.locale = Some(loc);
         self.font_sizes = sizes;
@@ -274,16 +358,21 @@ pub enum PrefsDialogAction {
     Cancel,
 }
 
-/// Renders a cached sidebar selectable row directly without `WidgetText` overhead.
-fn fast_sidebar_item(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> bool {
+fn fast_selectable_inner(
+    ui: &mut Ui,
+    selected: bool,
+    galley: &Arc<Galley>,
+    min_width: f32,
+    center_text: bool,
+) -> egui::Response {
     let pad = ui.spacing().button_padding;
     let size = Vec2::new(
-        (galley.size().x + pad.x * 2.0).max(142.0),
+        (galley.size().x + pad.x * 2.0).max(min_width),
         (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
     );
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, true, selected, galley.text())
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, galley.text())
     });
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact_selectable(&resp, selected);
@@ -297,10 +386,25 @@ fn fast_sidebar_item(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> bool 
                 egui::StrokeKind::Inside,
             );
         }
-        let pos = egui::pos2(rect.min.x + pad.x, rect.center().y - galley.size().y * 0.5);
+        let x = if center_text {
+            rect.center().x - galley.size().x * 0.5
+        } else {
+            rect.min.x + pad.x
+        };
+        let pos = egui::pos2(x, rect.center().y - galley.size().y * 0.5);
         painter.galley(pos, Arc::clone(galley), visuals.text_color());
     }
-    resp.clicked()
+    resp
+}
+
+/// Renders a cached selectable chip directly without `WidgetText` overhead.
+fn fast_selectable_chip(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> bool {
+    fast_selectable_inner(ui, selected, galley, 0.0, true).clicked()
+}
+
+/// Renders a cached sidebar selectable row directly without `WidgetText` overhead.
+fn fast_sidebar_item(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> egui::Response {
+    fast_selectable_inner(ui, selected, galley, 142.0, false)
 }
 
 /// Renders a cached checkbox directly without `WidgetText` overhead.
@@ -415,6 +519,9 @@ pub fn show_preferences_dialog(
     catalog: &Catalog,
 ) -> PrefsDialogAction {
     let mut action = PrefsDialogAction::None;
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let just_opened = cur_pass.saturating_sub(state.chrome_cache.last_pass) > 1;
+    state.chrome_cache.last_pass = cur_pass;
     state.chrome_cache.sync(ui, catalog);
 
     ui.horizontal(|ui| {
@@ -422,7 +529,11 @@ pub fn show_preferences_dialog(
             ui.set_min_width(150.0);
             if let Some(ref sidebar) = state.chrome_cache.sidebar {
                 for (page, galley) in PrefsPage::ALL.iter().copied().zip(sidebar.iter()) {
-                    if fast_sidebar_item(ui, state.active_page == page, galley) {
+                    let resp = fast_sidebar_item(ui, state.active_page == page, galley);
+                    if just_opened && page == PrefsPage::General {
+                        resp.request_focus();
+                    }
+                    if resp.clicked() {
                         state.active_page = page;
                     }
                 }
@@ -438,7 +549,7 @@ pub fn show_preferences_dialog(
                 PrefsPage::Audio => show_audio_page(ui, settings, catalog),
                 PrefsPage::Video => show_video_page(ui, settings, catalog),
                 PrefsPage::InterfaceColours => {
-                    show_interface_page(ui, settings, theme_ctl, catalog);
+                    show_interface_page(ui, state, settings, theme_ctl, catalog);
                 }
                 PrefsPage::Hotkeys => {
                     hotkeys_editor::show_hotkeys_editor_page(
@@ -453,10 +564,16 @@ pub fn show_preferences_dialog(
                 PrefsPage::Advanced => {
                     ui.heading(catalog.get("prefs-page-advanced").unwrap_or("Advanced"));
                     ui.label(
-                        "Native Rust tools & Karaoke Templater sandbox limits (no legacy Automation).",
+                        catalog.get("prefs-adv-desc").unwrap_or(
+                            "Native Rust tools & Karaoke Templater sandbox limits (no legacy Automation).",
+                        ),
                     );
                     ui.horizontal(|ui| {
-                        let lbl = ui.label("Audio cache RAM (MiB):");
+                        let lbl = ui.label(
+                            catalog
+                                .get("prefs-adv-audio-ram")
+                                .unwrap_or("Audio cache RAM (MiB):"),
+                        );
                         ui.add(
                             egui::DragValue::new(&mut settings.audio.cache_ram_mb)
                                 .range(32..=4096),
@@ -468,26 +585,20 @@ pub fn show_preferences_dialog(
         });
     });
 
-    ui.separator();
-    ui.horizontal(|ui| {
-        if state
-            .chrome_cache
-            .ok_btn
-            .as_ref()
-            .is_some_and(|g| fast_button(ui, g))
-        {
-            settings.validate_and_clamp();
-            action = PrefsDialogAction::ApplyAndClose;
-        }
-        if state
-            .chrome_cache
-            .cancel_btn
-            .as_ref()
-            .is_some_and(|g| fast_button(ui, g))
-        {
-            action = PrefsDialogAction::Cancel;
-        }
-    });
+    if let (Some(ok_g), Some(cancel_g)) = (
+        state.chrome_cache.ok_btn.as_ref(),
+        state.chrome_cache.cancel_btn.as_ref(),
+    ) {
+        ui_theme::fast_dialog_footer_right(ui, &[ok_g, cancel_g], |ui| {
+            if ui_theme::fast_dialog_button(ui, true, ok_g, true).clicked() {
+                settings.validate_and_clamp();
+                action = PrefsDialogAction::ApplyAndClose;
+            }
+            if ui_theme::fast_dialog_button(ui, true, cancel_g, false).clicked() {
+                action = PrefsDialogAction::Cancel;
+            }
+        });
+    }
 
     action
 }
@@ -799,39 +910,66 @@ fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: 
 fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
     ui.heading(catalog.get("prefs-page-audio").unwrap_or("Audio"));
     ui.horizontal(|ui| {
-        let lbl = ui.label("Lead-in (ms):");
+        let lbl = ui.label(
+            catalog
+                .get("prefs-audio-lead-in")
+                .unwrap_or("Lead-in (ms):"),
+        );
         ui.add(egui::DragValue::new(&mut settings.audio.lead_in_ms).range(0..=5_000))
             .labelled_by(lbl.id);
     });
     ui.horizontal(|ui| {
-        let lbl = ui.label("Lead-out (ms):");
+        let lbl = ui.label(
+            catalog
+                .get("prefs-audio-lead-out")
+                .unwrap_or("Lead-out (ms):"),
+        );
         ui.add(egui::DragValue::new(&mut settings.audio.lead_out_ms).range(0..=5_000))
             .labelled_by(lbl.id);
     });
-    ui.checkbox(&mut settings.audio.spectrum, "Default to Spectrum mode");
+    ui.checkbox(
+        &mut settings.audio.spectrum,
+        catalog
+            .get("prefs-audio-spectrum")
+            .unwrap_or("Default to Spectrum mode"),
+    );
     ui.checkbox(
         &mut settings.audio.medusa_hotkeys,
-        "Enable Medusa numpad hotkeys",
+        catalog
+            .get("prefs-audio-medusa")
+            .unwrap_or("Enable Medusa numpad hotkeys"),
     );
     ui.checkbox(
         &mut settings.audio.auto_commit,
-        "Auto-commit timing changes",
+        catalog
+            .get("prefs-audio-auto-commit")
+            .unwrap_or("Auto-commit timing changes"),
     );
     ui.checkbox(
         &mut settings.audio.smart_timing,
-        "Smart timing (snap new/untimed lines to speech)",
+        catalog
+            .get("prefs-audio-smart-timing")
+            .unwrap_or("Smart timing (snap new/untimed lines to speech)"),
     );
     ui.separator();
     ui.checkbox(
         &mut settings.audio.auto_snap_keyframes,
-        "Auto-snap to keyframes",
+        catalog
+            .get("prefs-audio-snap-keyframes")
+            .unwrap_or("Auto-snap to keyframes"),
     );
     ui.checkbox(
         &mut settings.audio.snap_to_lines,
-        "Auto-snap to neighbouring line boundaries",
+        catalog
+            .get("prefs-audio-snap-lines")
+            .unwrap_or("Auto-snap to neighbouring line boundaries"),
     );
     ui.horizontal(|ui| {
-        let lbl = ui.label("Snap distance (px):");
+        let lbl = ui.label(
+            catalog
+                .get("prefs-audio-snap-dist")
+                .unwrap_or("Snap distance (px):"),
+        );
         ui.add(egui::DragValue::new(&mut settings.audio.snap_distance_px).range(1..=64))
             .labelled_by(lbl.id);
     });
@@ -839,18 +977,33 @@ fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
 
 fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
     ui.heading(catalog.get("prefs-page-video").unwrap_or("Video"));
-    ui.checkbox(&mut settings.video.detached_video, "Detached video window");
+    ui.checkbox(
+        &mut settings.video.detached_video,
+        catalog
+            .get("prefs-video-detached")
+            .unwrap_or("Detached video window"),
+    );
     ui.horizontal(|ui| {
-        let lbl = ui.label("Fast jump step (frames):");
+        let lbl = ui.label(
+            catalog
+                .get("prefs-video-fast-jump")
+                .unwrap_or("Fast jump step (frames):"),
+        );
         ui.add(egui::DragValue::new(&mut settings.video.fast_jump_step).range(1..=1000))
             .labelled_by(lbl.id);
     });
     ui.checkbox(
         &mut settings.video.scene_detection,
-        "Background scene detection (auto-detect keyframes)",
+        catalog
+            .get("prefs-video-scene-detect")
+            .unwrap_or("Background scene detection (auto-detect keyframes)"),
     );
     ui.horizontal(|ui| {
-        let lbl = ui.label("Video frame cache (MiB):");
+        let lbl = ui.label(
+            catalog
+                .get("prefs-video-frame-cache")
+                .unwrap_or("Video frame cache (MiB):"),
+        );
         ui.add(egui::DragValue::new(&mut settings.video.frame_cache_max_mb).range(32..=4096))
             .labelled_by(lbl.id);
     });
@@ -858,29 +1011,21 @@ fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
 
 fn show_interface_page(
     ui: &mut Ui,
+    state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
     theme_ctl: &mut ThemeController,
     catalog: &Catalog,
 ) {
-    ui.heading(
-        catalog
-            .get("prefs-page-interface")
-            .unwrap_or("Interface / Colours"),
-    );
+    let cache = state
+        .chrome_cache
+        .interface
+        .get_or_insert_with(|| InterfaceGalleyCache::build(ui, catalog));
+    paint_galley(ui, &cache.heading);
     let mut changed = false;
     ui.horizontal_wrapped(|ui| {
-        for (mode, label) in [
-            (ThemeMode::System, "System"),
-            (ThemeMode::Light, "Light"),
-            (ThemeMode::Dark, "Dark"),
-            (ThemeMode::EyeComfortLight, "Eye Comfort (Light)"),
-            (ThemeMode::EyeComfortDark, "Eye Comfort (Dark)"),
-        ] {
-            if ui
-                .selectable_label(settings.appearance.theme_mode == mode, label)
-                .clicked()
-            {
-                settings.appearance.theme_mode = mode;
+        for ((mode, _, _), galley) in THEME_MODE_ITEMS.iter().zip(cache.theme_modes.iter()) {
+            if fast_selectable_chip(ui, settings.appearance.theme_mode == *mode, galley) {
+                settings.appearance.theme_mode = *mode;
                 changed = true;
             }
         }
@@ -888,20 +1033,24 @@ fn show_interface_page(
     if ui
         .add(
             egui::Slider::new(&mut settings.appearance.eye_comfort_strength, 0..=100)
-                .text("Eye Comfort strength")
+                .text(
+                    catalog
+                        .get("prefs-eye-comfort-strength")
+                        .unwrap_or("Eye Comfort strength"),
+                )
                 .suffix("%"),
         )
         .changed()
     {
         changed = true;
     }
-    if ui
-        .checkbox(
-            &mut settings.appearance.eye_comfort_schedule_enabled,
-            "Schedule Eye Comfort automatically",
-        )
-        .changed()
-    {
+    let prev_sched = settings.appearance.eye_comfort_schedule_enabled;
+    fast_checkbox(
+        ui,
+        &mut settings.appearance.eye_comfort_schedule_enabled,
+        &cache.eye_schedule,
+    );
+    if settings.appearance.eye_comfort_schedule_enabled != prev_sched {
         changed = true;
     }
     if changed {
@@ -909,66 +1058,104 @@ fn show_interface_page(
         let spec = resolve_theme_spec(&settings.appearance, system_is_dark, 0);
         let _ = theme_ctl.set_spec(spec);
     }
-    ui.checkbox(
+    fast_checkbox(
+        ui,
         &mut settings.appearance.show_performance_overlay,
-        "Show performance overlay in status bar",
+        &cache.perf_overlay,
     );
+    show_interface_grid_section(ui, cache, settings, catalog);
+}
+
+fn show_interface_grid_section(
+    ui: &mut Ui,
+    cache: &InterfaceGalleyCache,
+    settings: &mut AppSettings,
+    catalog: &Catalog,
+) {
     ui.separator();
-    ui.strong("Grid");
+    paint_galley(ui, &cache.grid_heading);
     ui.horizontal(|ui| {
-        let marker_lbl = ui.label("Hidden tag marker:");
-        let current_label = match settings.interface.hidden_tag_marker {
-            HiddenTagMarker::AegisubCircle => "Aegisub circle",
-            HiddenTagMarker::SmallDot => "Small dot",
-            HiddenTagMarker::AegisubSun => "Aegisub sun",
-            HiddenTagMarker::None => "None",
+        let (lbl_rect, lbl_resp) =
+            ui.allocate_exact_size(cache.hidden_marker_lbl.size(), Sense::hover());
+        lbl_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Label,
+                ui.is_enabled(),
+                cache.hidden_marker_lbl.text(),
+            )
+        });
+        if ui.is_rect_visible(lbl_rect) {
+            ui.painter().galley(
+                lbl_rect.min,
+                Arc::clone(&cache.hidden_marker_lbl),
+                ui.visuals().text_color(),
+            );
+        }
+        let marker_lbl_id = lbl_resp.id;
+        let marker_text = |m: HiddenTagMarker| match m {
+            HiddenTagMarker::AegisubCircle => catalog
+                .get("prefs-iface-marker-circle")
+                .unwrap_or("Aegisub circle"),
+            HiddenTagMarker::SmallDot => {
+                catalog.get("prefs-iface-marker-dot").unwrap_or("Small dot")
+            }
+            HiddenTagMarker::AegisubSun => catalog
+                .get("prefs-iface-marker-sun")
+                .unwrap_or("Aegisub sun"),
+            HiddenTagMarker::None => catalog.get("prefs-iface-marker-none").unwrap_or("None"),
         };
+        let current_label = marker_text(settings.interface.hidden_tag_marker);
         egui::ComboBox::from_id_salt("prefs_hidden_tag_marker")
             .selected_text(current_label)
             .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut settings.interface.hidden_tag_marker,
+                for m in [
                     HiddenTagMarker::AegisubCircle,
-                    "Aegisub circle",
-                );
-                ui.selectable_value(
-                    &mut settings.interface.hidden_tag_marker,
                     HiddenTagMarker::SmallDot,
-                    "Small dot",
-                );
-                ui.selectable_value(
-                    &mut settings.interface.hidden_tag_marker,
                     HiddenTagMarker::AegisubSun,
-                    "Aegisub sun",
-                );
-                ui.selectable_value(
-                    &mut settings.interface.hidden_tag_marker,
                     HiddenTagMarker::None,
-                    "None",
-                );
+                ] {
+                    ui.selectable_value(
+                        &mut settings.interface.hidden_tag_marker,
+                        m,
+                        marker_text(m),
+                    );
+                }
             })
             .response
-            .labelled_by(marker_lbl.id);
+            .labelled_by(marker_lbl_id);
     });
-    ui.checkbox(
+    fast_checkbox(
+        ui,
         &mut settings.interface.hide_karaoke_only_markers,
-        r"Hide markers for karaoke-only blocks ({\k \kf \ko \K} with nothing else)",
+        &cache.hide_karaoke_markers,
     );
 }
 
-/// Language choices of the Spelling page: persisted code and label.
-const SPELL_LANGUAGES: [(&str, &str); 4] = [
-    ("auto", "Automatic (Vietnamese / English)"),
-    ("vi", "Vietnamese"),
-    ("en", "English"),
-    ("none", "Off"),
+/// Language choices of the Spelling page: persisted code, FTL key, and EN fallback.
+const SPELL_LANGUAGES: [(&str, &str, &str); 4] = [
+    (
+        "auto",
+        "prefs-spell-lang-auto",
+        "Automatic (Vietnamese / English)",
+    ),
+    ("vi", "prefs-spell-lang-vi", "Vietnamese"),
+    ("en", "prefs-spell-lang-en", "English"),
+    ("none", "prefs-spell-lang-none", "Off"),
 ];
 
-/// Tone-mark style choices of the Spelling page: persisted code and label.
-const TONE_STYLES: [(&str, &str); 3] = [
-    ("traditional", "Traditional (hòa, hóa, khỏe, thủy, tùy)"),
-    ("modern", "Modern (hoà, hoá, khoẻ, thuỷ, tuỳ)"),
-    ("both", "Accept both"),
+/// Tone-mark style choices of the Spelling page: persisted code, FTL key, and EN fallback.
+const TONE_STYLES: [(&str, &str, &str); 3] = [
+    (
+        "traditional",
+        "prefs-spell-tone-trad",
+        "Traditional (hòa, hóa, khỏe, thủy, tùy)",
+    ),
+    (
+        "modern",
+        "prefs-spell-tone-modern",
+        "Modern (hoà, hoá, khoẻ, thuỷ, tuỳ)",
+    ),
+    ("both", "prefs-spell-tone-both", "Accept both"),
 ];
 
 fn code_combo(
@@ -976,22 +1163,26 @@ fn code_combo(
     id: &str,
     label_id: egui::Id,
     value: &mut String,
-    choices: &[(&str, &str)],
+    choices: &[(&str, &str, &str)],
+    catalog: &Catalog,
 ) {
     let selected = choices
         .iter()
-        .find(|(code, _)| code.eq_ignore_ascii_case(value))
-        .map_or(value.as_str(), |(_, label)| *label);
+        .find(|(code, _, _)| code.eq_ignore_ascii_case(value))
+        .map_or(value.as_str(), |&(_, key, fallback)| {
+            catalog.get(key).unwrap_or(fallback)
+        });
     egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
         .width(300.0)
         .show_ui(ui, |ui| {
-            for (code, label) in choices {
+            for &(code, key, fallback) in choices {
+                let label = catalog.get(key).unwrap_or(fallback);
                 if ui
-                    .selectable_label(code.eq_ignore_ascii_case(value), *label)
+                    .selectable_label(code.eq_ignore_ascii_case(value), label)
                     .clicked()
                 {
-                    (*code).clone_into(value);
+                    code.clone_into(value);
                 }
             }
         })
@@ -1003,36 +1194,46 @@ fn show_spelling_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog
     ui.heading(catalog.get("prefs-page-spelling").unwrap_or("Spelling"));
     ui.checkbox(
         &mut settings.spellcheck.enabled,
-        "Check spelling while typing",
+        catalog
+            .get("prefs-spell-enabled")
+            .unwrap_or("Check spelling while typing"),
     );
     ui.horizontal(|ui| {
-        let lbl = ui.label("Language:");
+        let lbl = ui.label(catalog.get("prefs-spell-language").unwrap_or("Language:"));
         code_combo(
             ui,
             "prefs_spell_language",
             lbl.id,
             &mut settings.spellcheck.language,
             &SPELL_LANGUAGES,
+            catalog,
         );
     });
     ui.horizontal(|ui| {
-        let lbl = ui.label("Vietnamese tone mark style:");
+        let lbl = ui.label(
+            catalog
+                .get("prefs-spell-tone-style")
+                .unwrap_or("Vietnamese tone mark style:"),
+        );
         code_combo(
             ui,
             "prefs_spell_tone_style",
             lbl.id,
             &mut settings.spellcheck.tone_style,
             &TONE_STYLES,
+            catalog,
         );
     });
     ui.label(
-        "Words written in the other style (oa / oe / uy syllables) get a soft amber underline; \
-         Edit > Normalize tone marks converts them.",
+        catalog.get("prefs-spell-note-1").unwrap_or(
+            "Words written in the other style (oa / oe / uy syllables) get a soft amber underline; Edit > Normalize tone marks converts them.",
+        ),
     );
     ui.separator();
     ui.label(
-        "Per script, [Script Info] keys \"Spellcheck Language\" and \"Spellcheck Tone Style\" \
-         (traditional / modern / both) override these defaults.",
+        catalog.get("prefs-spell-note-2").unwrap_or(
+            "Per script, [Script Info] keys \"Spellcheck Language\" and \"Spellcheck Tone Style\" (traditional / modern / both) override these defaults.",
+        ),
     );
 }
 

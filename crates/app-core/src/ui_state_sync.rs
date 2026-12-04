@@ -434,6 +434,12 @@ impl EditorApp {
         for p in &self.shell.file_menu.recent_files {
             h = hash_str(h, &p.to_string_lossy());
         }
+        h = hash_str(h, &self.shell.settings.general.language);
+        let auto = &self.shell.settings.autosave;
+        h = hash_u64(h, u64::from(auto.enabled));
+        h = hash_u64(h, auto.interval_seconds);
+        h = hash_u64(h, auto.keep_count as u64);
+        h = hash_u64(h, u64::from(auto.max_age_days));
 
         h
     }
@@ -740,5 +746,39 @@ impl EditorApp {
             self.notify_error(e.to_string());
             eprintln!("could not save settings: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::ScriptFile;
+
+    #[test]
+    fn ui_state_fingerprint_tracks_language_and_autosave_settings() {
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        let fp0 = app.compute_ui_state_fingerprint();
+
+        app.shell.set_locale(i18n_catalog::Locale::Vi);
+        let fp_vi = app.compute_ui_state_fingerprint();
+        assert_ne!(
+            fp0, fp_vi,
+            "changing language must dirty ui_state fingerprint"
+        );
+
+        app.shell.settings.autosave.interval_seconds = 10;
+        let fp_int = app.compute_ui_state_fingerprint();
+        assert_ne!(
+            fp_vi, fp_int,
+            "changing autosave interval must dirty ui_state fingerprint"
+        );
+
+        app.shell.settings.autosave.keep_count = 15;
+        let fp_keep = app.compute_ui_state_fingerprint();
+        assert_ne!(fp_int, fp_keep);
+
+        app.shell.settings.autosave.enabled = !app.shell.settings.autosave.enabled;
+        let fp_en = app.compute_ui_state_fingerprint();
+        assert_ne!(fp_keep, fp_en);
     }
 }

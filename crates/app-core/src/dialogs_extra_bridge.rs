@@ -12,7 +12,9 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use ui_dialogs::ActiveDialog;
-use ui_dialogs_extra::{ChooseEncodingState, FontAvailability, VideoDetailsInfo, inspect_charset};
+use ui_dialogs_extra::{
+    ChooseEncodingState, FontAvailability, VideoDetailsInfo, decode_with_encoding, inspect_charset,
+};
 
 /// Evaluates `YCbCr` Matrix mismatch for the currently open script and video using the single
 /// authoritative implementation in [`script_props::check_ycbcr_mismatch`].
@@ -110,13 +112,45 @@ impl fonts::FontFileProvider for FontFileProviderBridge<'_> {
     }
 }
 
+fn is_invalid_binary_subtitle(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+        || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+    {
+        return false;
+    }
+    bytes
+        .iter()
+        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B)))
+}
+
 fn open_with_charset_inspection(
     app: &mut EditorApp,
     path: &Path,
     bytes: Vec<u8>,
     stamp: DiskStamp,
 ) -> Result<bool, AppError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let inspection = inspect_charset(&bytes);
+    if matches!(ext.as_str(), "ass" | "ssa") && !bytes.iter().all(u8::is_ascii_whitespace) {
+        let (latin1_text, _) = decode_with_encoding(&bytes, "windows-1252");
+        if is_invalid_binary_subtitle(&bytes)
+            || (!looks_like_ass_or_ssa(&latin1_text)
+                && !looks_like_ass_or_ssa(&inspection.decoded_text))
+        {
+            return Err(AppError::Document(
+                app.shell
+                    .catalog
+                    .get("err-invalid-ass-ssa")
+                    .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                    .to_owned(),
+            ));
+        }
+    }
     if !inspection.is_certain {
         app.pending_encoding_stamp = Some((path.to_path_buf(), stamp));
         app.shell.choose_encoding =

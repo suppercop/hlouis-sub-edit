@@ -125,9 +125,9 @@ pub struct HotkeyEditorState {
     cached_conflict_count: usize,
     // Scratch buffers avoiding per-frame format! allocations on steady-state Hotkeys frames.
     edit_header_buf: String,
-    edit_header_key: Option<String>,
+    edit_header_key: Option<(Option<String>, Locale)>,
     capture_btn_buf: String,
-    capture_btn_key: Option<(bool, bool, bool, String)>,
+    capture_btn_key: Option<(bool, bool, bool, String, Locale)>,
 }
 
 impl Default for HotkeyEditorState {
@@ -295,45 +295,76 @@ impl HotkeyEditorState {
         self.cache_valid = true;
     }
 
-    fn edit_header_text(&mut self) -> &str {
-        if self.edit_header_key.as_deref() != self.selected_command.as_deref()
-            || self.edit_header_buf.is_empty()
-        {
-            self.edit_header_buf.clear();
-            let sel_label = self
-                .selected_command
-                .as_deref()
-                .unwrap_or("(click a command above)");
-            let _ = write!(self.edit_header_buf, "Edit binding for: {sel_label}");
-            self.edit_header_key = self.selected_command.clone();
+    fn edit_header_text(&mut self, catalog: &Catalog) -> &str {
+        let loc = catalog.locale();
+        let needs_rebuild = match &self.edit_header_key {
+            Some((prev_cmd, prev_loc)) => {
+                *prev_loc != loc || prev_cmd.as_deref() != self.selected_command.as_deref()
+            }
+            None => true,
+        };
+        if needs_rebuild || self.edit_header_buf.is_empty() {
+            let sel_label = self.selected_command.as_deref().unwrap_or_else(|| {
+                catalog
+                    .get("prefs-hotkeys-click-above")
+                    .unwrap_or("(click a command above)")
+            });
+            if !catalog.format_into(
+                "prefs-hotkeys-edit-for",
+                &[("cmd", sel_label)],
+                &mut self.edit_header_buf,
+            ) {
+                self.edit_header_buf.clear();
+                let _ = write!(self.edit_header_buf, "Edit binding for: {sel_label}");
+            }
+            self.edit_header_key = Some((self.selected_command.clone(), loc));
         }
         &self.edit_header_buf
     }
 
-    fn capture_button_text(&mut self) -> &str {
+    fn capture_button_text(&mut self, catalog: &Catalog) -> &str {
         if self.capturing {
-            return "Press a key combination (Esc to cancel)...";
+            return catalog
+                .get("prefs-hotkeys-press-combo")
+                .unwrap_or("Press a key combination (Esc to cancel)...");
         }
-        let matches = self.capture_btn_key.as_ref().is_some_and(|(c, a, s, k)| {
-            *c == self.mod_ctrl && *a == self.mod_alt && *s == self.mod_shift && k == &self.key_name
-        });
+        let loc = catalog.locale();
+        let matches = self
+            .capture_btn_key
+            .as_ref()
+            .is_some_and(|(c, a, s, k, l)| {
+                *c == self.mod_ctrl
+                    && *a == self.mod_alt
+                    && *s == self.mod_shift
+                    && k == &self.key_name
+                    && *l == loc
+            });
         if !matches || self.capture_btn_buf.is_empty() {
-            self.capture_btn_buf.clear();
-            if let Some(chord) = self.build_chord() {
+            let current_none = catalog.get("prefs-hotkeys-none").unwrap_or("None");
+            let current_disp;
+            let current_ref = if let Some(chord) = self.build_chord() {
+                current_disp = chord.display_en();
+                current_disp.as_str()
+            } else {
+                current_none
+            };
+            if !catalog.format_into(
+                "prefs-hotkeys-press-new",
+                &[("chord", current_ref)],
+                &mut self.capture_btn_buf,
+            ) {
+                self.capture_btn_buf.clear();
                 let _ = write!(
                     self.capture_btn_buf,
-                    "Press new key...  [Current: {}]",
-                    chord.display_en()
+                    "Press new key...  [Current: {current_ref}]"
                 );
-            } else {
-                self.capture_btn_buf
-                    .push_str("Press new key...  [Current: None]");
             }
             self.capture_btn_key = Some((
                 self.mod_ctrl,
                 self.mod_alt,
                 self.mod_shift,
                 self.key_name.clone(),
+                loc,
             ));
         }
         &self.capture_btn_buf
@@ -454,13 +485,20 @@ pub const fn egui_key_to_name(key: Key) -> Option<&'static str> {
     }
 }
 
-fn context_label(ctx: HotkeyContext) -> &'static str {
-    for &(c, label) in EDITABLE_CONTEXTS {
-        if c == ctx {
-            return label;
-        }
-    }
-    "Default"
+fn context_label(ctx: HotkeyContext, catalog: &Catalog) -> &'static str {
+    let (key, fallback) = match ctx {
+        HotkeyContext::Default => ("prefs-hotkeys-ctx-default", "Default (Global)"),
+        HotkeyContext::Always => ("prefs-hotkeys-ctx-always", "Always"),
+        HotkeyContext::MainFrame => ("prefs-hotkeys-ctx-main", "Main Frame"),
+        HotkeyContext::Audio => ("prefs-hotkeys-ctx-audio", "Audio"),
+        HotkeyContext::Video => ("prefs-hotkeys-ctx-video", "Video"),
+        HotkeyContext::SubtitleGrid => ("prefs-hotkeys-ctx-grid", "Subtitle Grid"),
+        HotkeyContext::SubtitleEditBox => ("prefs-hotkeys-ctx-editbox", "Edit Box"),
+        HotkeyContext::Timing => ("prefs-hotkeys-ctx-timing", "Timing"),
+        HotkeyContext::Karaoke => ("prefs-hotkeys-ctx-karaoke", "Karaoke"),
+        HotkeyContext::StylingAssistant => ("prefs-hotkeys-ctx-styling", "Styling Assistant"),
+    };
+    catalog.get(key).unwrap_or(fallback)
 }
 
 /// Renders the interactive Context Hotkey Editor inside the Preferences `Hotkeys` page.
@@ -497,27 +535,43 @@ pub fn show_hotkeys_editor_page(
 
     // 1. Context selector + Filter + Reset
     ui.horizontal_wrapped(|ui| {
-        ui.label("Context:");
+        ui.label(catalog.get("prefs-hotkeys-context").unwrap_or("Context:"));
         egui::ComboBox::from_id_salt("prefs_hotkeys_context")
-            .selected_text(context_label(editor.context))
+            .selected_text(context_label(editor.context, catalog))
             .width(150.0)
             .show_ui(ui, |ui| {
-                for &(ctx, label) in EDITABLE_CONTEXTS {
-                    ui.selectable_value(&mut editor.context, ctx, label);
+                for &(ctx, _) in EDITABLE_CONTEXTS {
+                    ui.selectable_value(&mut editor.context, ctx, context_label(ctx, catalog));
                 }
             });
 
-        ui.label("Filter:");
+        ui.label(catalog.get("prefs-hotkeys-filter").unwrap_or("Filter:"));
         ui.add(
             egui::TextEdit::singleline(filter)
-                .hint_text("Search command...")
+                .hint_text(
+                    catalog
+                        .get("prefs-hotkeys-search-hint")
+                        .unwrap_or("Search command..."),
+                )
                 .desired_width(140.0),
         );
 
-        if ui.button("Reset Defaults").clicked() {
+        if ui
+            .button(
+                catalog
+                    .get("prefs-hotkeys-reset")
+                    .unwrap_or("Reset Defaults"),
+            )
+            .clicked()
+        {
             commands.reset_to_defaults();
             editor.invalidate_cache();
-            editor.status_message = Some("Restored default hotkeys.".to_owned());
+            editor.status_message = Some(
+                catalog
+                    .get("prefs-hotkeys-reset-done")
+                    .unwrap_or("Restored default hotkeys.")
+                    .to_owned(),
+            );
         }
     });
 
@@ -525,10 +579,12 @@ pub fn show_hotkeys_editor_page(
 
     let err_color = ui.visuals().error_fg_color;
     if editor.cached_conflict_count > 0 {
-        ui.colored_label(
-            err_color,
-            format!("Registered conflicts: {}", editor.cached_conflict_count),
-        );
+        let cnt = editor.cached_conflict_count.to_string();
+        let mut msg = String::new();
+        if !catalog.format_into("prefs-hotkeys-conflicts", &[("count", &cnt)], &mut msg) {
+            msg = format!("Registered conflicts: {}", editor.cached_conflict_count);
+        }
+        ui.colored_label(err_color, msg);
     }
 
     ui.separator();
@@ -541,6 +597,7 @@ pub fn show_hotkeys_editor_page(
         .interact_size
         .y
         .max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+    let unbind_lbl = catalog.get("prefs-hotkeys-unbind").unwrap_or("Unbind");
 
     ScrollArea::vertical()
         .id_salt("prefs_hotkeys_list")
@@ -553,7 +610,7 @@ pub fn show_hotkeys_editor_page(
                         clicked_cmd = Some(row.id);
                     }
                     if let Some(first_chord) = row.first_chord
-                        && ui.small_button("Unbind").clicked()
+                        && ui.small_button(unbind_lbl).clicked()
                     {
                         unbind_chord = Some(first_chord);
                     }
@@ -568,22 +625,28 @@ pub fn show_hotkeys_editor_page(
     if let Some(chord) = unbind_chord {
         commands.unbind(editor.context, chord);
         editor.invalidate_cache();
-        editor.status_message = Some(format!(
-            "Unbound {} in {:?}",
-            chord.display_en(),
-            editor.context
-        ));
+        let chord_str = chord.display_en();
+        let ctx_str = context_label(editor.context, catalog);
+        let mut msg = String::new();
+        if !catalog.format_into(
+            "prefs-hotkeys-unbound",
+            &[("chord", &chord_str), ("context", ctx_str)],
+            &mut msg,
+        ) {
+            msg = format!("Unbound {chord_str} in {ctx_str}");
+        }
+        editor.status_message = Some(msg);
     }
 
     ui.separator();
 
     // 3. Inline Aegisub-style "Press the new key" capture field + manual chord builder
     ui.group(|ui| {
-        ui.label(RichText::new(editor.edit_header_text()).strong());
+        ui.label(RichText::new(editor.edit_header_text(catalog)).strong());
 
         ui.horizontal(|ui| {
             let capturing = editor.capturing;
-            let cap_label = editor.capture_button_text();
+            let cap_label = editor.capture_button_text(catalog);
             let btn = if capturing {
                 egui::Button::new(RichText::new(cap_label).strong())
                     .fill(ui.visuals().selection.bg_fill)
@@ -609,7 +672,14 @@ pub fn show_hotkeys_editor_page(
                         }
                     }
                 });
-            if ui.button("Bind / Update").clicked() {
+            if ui
+                .button(
+                    catalog
+                        .get("prefs-hotkeys-bind-update")
+                        .unwrap_or("Bind / Update"),
+                )
+                .clicked()
+            {
                 let _ = editor.apply_binding(commands);
             }
         });
@@ -619,13 +689,22 @@ pub fn show_hotkeys_editor_page(
             let chord_disp = editor
                 .build_chord()
                 .map_or_else(String::new, KeyChord::display_en);
-            ui.colored_label(
-                err_color,
-                format!(
-                    "Conflict: {chord_disp} is already bound to '{conflict_cmd}' in {}.",
-                    context_label(editor.context)
-                ),
-            );
+            let ctx_str = context_label(editor.context, catalog);
+            let mut msg = String::new();
+            if !catalog.format_into(
+                "prefs-hotkeys-conflict-msg",
+                &[
+                    ("chord", &chord_disp),
+                    ("cmd", &conflict_cmd),
+                    ("context", ctx_str),
+                ],
+                &mut msg,
+            ) {
+                msg = format!(
+                    "Conflict: {chord_disp} is already bound to '{conflict_cmd}' in {ctx_str}."
+                );
+            }
+            ui.colored_label(err_color, msg);
         }
 
         if let Some(ref msg) = editor.status_message {

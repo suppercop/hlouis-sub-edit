@@ -136,10 +136,7 @@ pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         LineEnding::Lf
     };
 
-    let lines: Vec<&str> = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
+    let lines: Vec<&str> = body.split('\n').map(|l| l.trim_end_matches('\r')).collect();
 
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
@@ -216,7 +213,7 @@ pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
             if !raw_buf.is_empty() {
                 raw_buf.push('\n');
             }
-            raw_buf.push_str(cur.trim_end_matches([' ', '\t']));
+            raw_buf.push_str(cur.trim_end_matches([' ', '\t', '\r']));
             i += 1;
         }
 

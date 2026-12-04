@@ -115,22 +115,19 @@ pub fn show_sort_dialog(
         });
     });
 
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-            action = SortDialogAction::Apply {
-                key: state.key,
-                reverse: state.reverse,
-                selected_only: state.selected_only,
-            };
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            action = SortDialogAction::Cancel;
-        }
-    });
+    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let [ok_c, canc_c] =
+        ui_theme::dialog_footer_buttons(ui, [(ok_lbl, true, true), (cancel_lbl, true, false)]);
+    if ok_c {
+        action = SortDialogAction::Apply {
+            key: state.key,
+            reverse: state.reverse,
+            selected_only: state.selected_only,
+        };
+    } else if canc_c {
+        action = SortDialogAction::Cancel;
+    }
 
     action
 }

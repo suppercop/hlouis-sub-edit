@@ -31,7 +31,7 @@ use ui_dialogs_extra::{
 };
 use ui_shell::file_menu_state::{FileModal, UnsavedPendingAction};
 
-static VIDEO_SUB_PROBE_RX: Mutex<Option<mpsc::Receiver<bool>>> = Mutex::new(None);
+static VIDEO_SUB_PROBE_RX: Mutex<Vec<(PathBuf, mpsc::Receiver<bool>)>> = Mutex::new(Vec::new());
 
 const OPEN_ALL_SUB_EXTS: &[&str] = &[
     "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
@@ -236,7 +236,7 @@ pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Re
         .filter(|r| r.selectable)
         .map(|r| r.track_number)
         .collect();
-    if tracks.len() == 1 && selectable.len() == 1 {
+    if selectable.len() == 1 {
         reader.seek(SeekFrom::Start(0))?;
         let out = import_tracks(reader, &selectable, MultiTrackMode::MergeSeparateStyles)
             .map_err(|e| AppError::Mkv(e.to_string()))?;
@@ -399,20 +399,28 @@ fn open_subtitle_any_format_inner(
                         ));
                     }
                 }
-                if opened.format == SubtitleFormat::Ass
+                if matches!(opened.format, SubtitleFormat::Ass | SubtitleFormat::Ssa)
                     && opened.script.events().count() == 0
                     && !bytes.is_empty()
                 {
                     let raw = String::from_utf8_lossy(&bytes);
-                    if !raw.contains("[Script Info]")
-                        && !raw.contains("[V4+ Styles]")
-                        && !raw.contains("[Events]")
-                    {
+                    let is_binary = !bytes.starts_with(&[0xFF, 0xFE])
+                        && !bytes.starts_with(&[0xFE, 0xFF])
+                        && bytes.iter().any(|&b| {
+                            b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B))
+                        });
+                    let looks_like_ass = raw.contains("[Script Info]")
+                        || raw.contains("[V4+ Styles]")
+                        || raw.contains("[V4 Styles]")
+                        || raw.contains("[Events]")
+                        || raw.contains("Dialogue:")
+                        || raw.contains("Comment:");
+                    if is_binary || !looks_like_ass {
                         return Err(AppError::Document(
                             app.shell
                                 .catalog
-                                .get("err-invalid-ass")
-                                .unwrap_or("Not a valid ASS subtitle file.")
+                                .get("err-invalid-ass-ssa")
+                                .unwrap_or("Not a valid ASS/SSA subtitle file.")
                                 .to_owned(),
                         ));
                     }
@@ -654,8 +662,22 @@ pub(crate) fn on_video_attached(app: &mut EditorApp) {
         if video_mat != YCbCrMatrix::None {
             let mut props = ScriptProperties::from_script(app.shell.doc.script());
             if props.ycbcr_matrix != Some(video_mat) {
+                let untouched_blank_untitled = app.current_path.is_none()
+                    && !app.shell.doc.is_dirty()
+                    && app.shell.doc.undo_len() == 0
+                    && props.ycbcr_matrix.is_none()
+                    && app.shell.doc.script().events().count() <= 1
+                    && app.shell.doc.script().events().all(|e| e.text().is_empty());
                 props.ycbcr_matrix = Some(video_mat);
-                if let Ok(edit) = props.build_edit(app.shell.doc.script())
+                if untouched_blank_untitled {
+                    let mut script = app.shell.doc.script().clone();
+                    if let Ok(edit) = props.build_edit(&script)
+                        && edit.apply(&mut script).is_ok()
+                    {
+                        app.shell.doc = DocumentController::new(script);
+                        app.sync_ui_from_doc();
+                    }
+                } else if let Ok(edit) = props.build_edit(app.shell.doc.script())
                     && let Some(cmd) = edit.to_command()
                 {
                     let _ = app.commit_and_sync(
@@ -675,7 +697,8 @@ pub(crate) fn on_video_attached(app: &mut EditorApp) {
             let probe_path = vpath.clone();
             let (tx, rx) = mpsc::channel();
             if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.lock() {
-                *slot = Some(rx);
+                slot.retain(|(p, _)| p != &vpath);
+                slot.push((vpath, rx));
             }
             let _ = std::thread::Builder::new()
                 .name("hlouis-mkv-sub-probe".to_owned())
@@ -697,12 +720,22 @@ pub(crate) fn on_video_attached(app: &mut EditorApp) {
 
 /// Polls any background MKV subtitle stream probe result without blocking the UI thread.
 pub(crate) fn poll_video_sub_probe(app: &mut EditorApp) {
+    let Some(vpath) = app.video_path.as_ref() else {
+        return;
+    };
     if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.try_lock()
-        && let Some(ref rx) = *slot
-        && let Ok(has_subs) = rx.try_recv()
+        && let Some(idx) = slot.iter().position(|(p, _)| p == vpath)
     {
-        app.shell.file_menu.video_has_subtitles = has_subs;
-        *slot = None;
+        match slot[idx].1.try_recv() {
+            Ok(has_subs) => {
+                app.shell.file_menu.video_has_subtitles = has_subs;
+                slot.swap_remove(idx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                slot.swap_remove(idx);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
     }
 }
 

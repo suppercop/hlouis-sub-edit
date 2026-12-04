@@ -555,6 +555,11 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     ),
     (
         HotkeyContext::Audio,
+        KeyChord::from_code(0, b'5' as u16),
+        "audio/play/selection",
+    ),
+    (
+        HotkeyContext::Audio,
         KeyChord::from_code(0, b'G' as u16),
         "audio/commit",
     ),
@@ -1676,6 +1681,7 @@ mod tests {
         let audio_keys = [
             ("S", "audio/play/selection"),
             ("Space", "audio/play/selection"),
+            ("5", "audio/play/selection"),
             ("R", "audio/play/line"),
             ("Q", "audio/play/selection/before"),
             ("W", "audio/play/selection/after"),

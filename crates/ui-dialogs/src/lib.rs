@@ -56,17 +56,25 @@ pub(crate) fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> Widge
 /// never resize or shift buttons under the cursor.
 #[inline]
 pub(crate) fn reserved_status_slot(ui: &mut Ui, height: f32, add_contents: impl FnOnce(&mut Ui)) {
-    ui.allocate_ui(Vec2::new(ui.available_width(), height), add_contents);
+    ui.allocate_ui(Vec2::new(ui.available_width(), height), |ui| {
+        ui.set_min_height(height);
+        add_contents(ui);
+    });
 }
 
-/// Focuses `resp` on the first frame `active` is opened.
+/// Focuses `resp` on the first frame `active` is opened (or re-opened after closing).
 pub(crate) fn focus_first_on_open(ui: &mut Ui, active: ActiveDialog, resp: &egui::Response) {
     let id = ui.make_persistent_id("hlouis_dialog_last_open");
-    let prev = ui.data(|d| d.get_temp::<Option<ActiveDialog>>(id).flatten());
-    if prev != Some(active) {
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let prev = ui.data(|d| d.get_temp::<(ActiveDialog, u64)>(id));
+    let should_focus = match prev {
+        Some((prev_dlg, prev_pass)) => prev_dlg != active || cur_pass.saturating_sub(prev_pass) > 1,
+        None => true,
+    };
+    if should_focus {
         resp.request_focus();
-        ui.data_mut(|d| d.insert_temp(id, Some(active)));
     }
+    ui.data_mut(|d| d.insert_temp(id, (active, cur_pass)));
 }
 
 fn format_ass_time_ms(ms: i64) -> String {
@@ -237,13 +245,15 @@ impl ActiveDialog {
             Self::Properties => Vec2::new(500.0, 520.0),
             Self::Help(_) => Vec2::new(520.0, 380.0),
             Self::UnsavedChangesPrompt => Vec2::new(420.0, 160.0),
-            Self::Export => Vec2::new(360.0, 360.0),
+            Self::Export => Vec2::new(400.0, 390.0),
+            Self::FontsCheck => Vec2::new(480.0, 420.0),
+            Self::ChooseEncoding => Vec2::new(420.0, 440.0),
+            Self::JumpTo => Vec2::new(340.0, 175.0),
             Self::TemplateDoctor
             | Self::Hotkeys
             | Self::LogWindow
             | Self::KaraokeTemplater
-            | Self::Attachments
-            | Self::ChooseEncoding => Vec2::new(640.0, 360.0),
+            | Self::Attachments => Vec2::new(640.0, 360.0),
             _ => Vec2::new(480.0, 270.0),
         }
     }
@@ -608,119 +618,187 @@ pub fn show_active_dialog(
                     d.affect = entry.affect;
                 }
             }
-            ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-                    out = Some(DialogAction::ApplyShiftTimes);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplyShiftTimes);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::TimingPostProcessor => {
             let d = &mut host.models.tpp;
+            let lead_in_a11y = catalog
+                .get("dlg-tpp-lead-in-a11y")
+                .unwrap_or("Lead-in (ms)");
+            let lead_out_a11y = catalog
+                .get("dlg-tpp-lead-out-a11y")
+                .unwrap_or("Lead-out (ms)");
+            let adj_thr_lbl = catalog
+                .get("dlg-tpp-adj-threshold-a11y")
+                .unwrap_or("Adjacent threshold (ms)");
+            let adj_bias_lbl = catalog
+                .get("dlg-tpp-adj-bias-a11y")
+                .unwrap_or("Adjacent bias");
+            let kf_start_prev_prefix = catalog
+                .get("dlg-tpp-kf-start-before")
+                .unwrap_or("Start before: ");
+            let kf_start_next_prefix = catalog
+                .get("dlg-tpp-kf-start-after")
+                .unwrap_or("Start after: ");
+            let kf_end_prev_prefix = catalog
+                .get("dlg-tpp-kf-end-before")
+                .unwrap_or("End before: ");
+            let kf_end_next_prefix = catalog.get("dlg-tpp-kf-end-after").unwrap_or("End after: ");
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enable_lead_in, "Add lead-in (ms)");
+                ui.checkbox(
+                    &mut d.enable_lead_in,
+                    catalog
+                        .get("dlg-tpp-add-lead-in")
+                        .unwrap_or("Add lead-in (ms)"),
+                );
                 let li = ui.add(egui::DragValue::new(&mut d.lead_in_ms));
                 li.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_in_ms), "Lead-in (ms)")
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_in_ms), lead_in_a11y)
                 });
-                ui.checkbox(&mut d.enable_lead_out, "Add lead-out (ms)");
+                ui.checkbox(
+                    &mut d.enable_lead_out,
+                    catalog
+                        .get("dlg-tpp-add-lead-out")
+                        .unwrap_or("Add lead-out (ms)"),
+                );
                 let lo = ui.add(egui::DragValue::new(&mut d.lead_out_ms));
                 lo.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_out_ms), "Lead-out (ms)")
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_out_ms), lead_out_a11y)
                 });
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enable_adjacent, "Make adjacent continuous (ms)");
+                ui.checkbox(
+                    &mut d.enable_adjacent,
+                    catalog
+                        .get("dlg-tpp-make-adjacent")
+                        .unwrap_or("Make adjacent continuous (ms)"),
+                );
                 let thr = ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms));
                 thr.widget_info(|| {
                     labeled_drag_info(
                         ui.is_enabled(),
                         f64::from(d.adjacent_threshold_ms),
-                        "Adjacent threshold (ms)",
+                        adj_thr_lbl,
                     )
                 });
                 let bias =
                     ui.add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).show_value(false));
                 bias.widget_info(|| {
-                    WidgetInfo::slider(ui.is_enabled(), d.adjacent_bias, "Adjacent bias")
+                    WidgetInfo::slider(ui.is_enabled(), d.adjacent_bias, adj_bias_lbl)
                 });
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enable_keyframes, "Keyframe snapping");
-                ui.checkbox(&mut d.skip_comments, "Skip comment lines");
+                ui.checkbox(
+                    &mut d.enable_keyframes,
+                    catalog
+                        .get("dlg-tpp-kf-snapping")
+                        .unwrap_or("Keyframe snapping"),
+                );
+                ui.checkbox(
+                    &mut d.skip_comments,
+                    catalog
+                        .get("dlg-tpp-skip-comments")
+                        .unwrap_or("Skip comment lines"),
+                );
                 if ui
-                    .selectable_label(host.tpp_show_advanced, "Options…")
+                    .selectable_label(
+                        host.tpp_show_advanced,
+                        catalog.get("dlg-tpp-options").unwrap_or("Options…"),
+                    )
                     .clicked()
                 {
                     host.tpp_show_advanced = !host.tpp_show_advanced;
                 }
             });
             if host.tpp_show_advanced {
-                ui.checkbox(&mut d.prevent_overlap, "Prevent adjacent line overlap");
+                ui.checkbox(
+                    &mut d.prevent_overlap,
+                    catalog
+                        .get("dlg-tpp-prevent-overlap")
+                        .unwrap_or("Prevent adjacent line overlap"),
+                );
                 ui.horizontal(|ui| {
                     let sb = ui.add(
                         egui::DragValue::new(&mut d.kf_start_before_ms)
-                            .prefix("Start before: ")
+                            .prefix(kf_start_prev_prefix)
                             .suffix(" ms"),
                     );
+                    let kf_start_prev_a11y = catalog
+                        .get("dlg-tpp-kf-start-before-a11y")
+                        .unwrap_or("Keyframe start before (ms)");
                     sb.widget_info(|| {
                         labeled_drag_info(
                             ui.is_enabled(),
                             f64::from(d.kf_start_before_ms),
-                            "Keyframe start before (ms)",
+                            kf_start_prev_a11y,
                         )
                     });
                     let sa = ui.add(
                         egui::DragValue::new(&mut d.kf_start_after_ms)
-                            .prefix("Start after: ")
+                            .prefix(kf_start_next_prefix)
                             .suffix(" ms"),
                     );
+                    let kf_start_next_a11y = catalog
+                        .get("dlg-tpp-kf-start-after-a11y")
+                        .unwrap_or("Keyframe start after (ms)");
                     sa.widget_info(|| {
                         labeled_drag_info(
                             ui.is_enabled(),
                             f64::from(d.kf_start_after_ms),
-                            "Keyframe start after (ms)",
+                            kf_start_next_a11y,
                         )
                     });
                 });
                 ui.horizontal(|ui| {
                     let eb = ui.add(
                         egui::DragValue::new(&mut d.kf_end_before_ms)
-                            .prefix("End before: ")
+                            .prefix(kf_end_prev_prefix)
                             .suffix(" ms"),
                     );
+                    let kf_end_prev_a11y = catalog
+                        .get("dlg-tpp-kf-end-before-a11y")
+                        .unwrap_or("Keyframe end before (ms)");
                     eb.widget_info(|| {
                         labeled_drag_info(
                             ui.is_enabled(),
                             f64::from(d.kf_end_before_ms),
-                            "Keyframe end before (ms)",
+                            kf_end_prev_a11y,
                         )
                     });
                     let ea = ui.add(
                         egui::DragValue::new(&mut d.kf_end_after_ms)
-                            .prefix("End after: ")
+                            .prefix(kf_end_next_prefix)
                             .suffix(" ms"),
                     );
+                    let kf_end_next_a11y = catalog
+                        .get("dlg-tpp-kf-end-after-a11y")
+                        .unwrap_or("Keyframe end after (ms)");
                     ea.widget_info(|| {
                         labeled_drag_info(
                             ui.is_enabled(),
                             f64::from(d.kf_end_after_ms),
-                            "Keyframe end after (ms)",
+                            kf_end_next_a11y,
                         )
                     });
                 });
             }
-            ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+            ui_theme::dialog_footer_right(ui, |ui| {
+                if ui_theme::dialog_button(ui, catalog.get("btn-ok").unwrap_or("OK"), true)
+                    .clicked()
+                {
                     out = Some(DialogAction::ApplyTpp);
                 }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+                if ui_theme::dialog_button(ui, catalog.get("btn-cancel").unwrap_or("Cancel"), false)
                     .clicked()
                 {
                     out = Some(DialogAction::Close);
@@ -755,33 +833,21 @@ pub fn show_active_dialog(
                     );
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(valid, egui::Button::new("Find Next"))
-                    .clicked()
-                {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            ui_theme::dialog_footer_right(ui, |ui| {
+                if ui_theme::dialog_button_enabled(ui, valid, "Find Next", true).clicked() {
                     d.push_history();
                     out = Some(DialogAction::FindNext);
                 }
-                if ui
-                    .add_enabled(valid, egui::Button::new("Replace"))
-                    .clicked()
-                {
+                if ui_theme::dialog_button_enabled(ui, valid, "Replace", false).clicked() {
                     d.push_history();
                     out = Some(DialogAction::ReplaceOne);
                 }
-                if ui
-                    .add_enabled(valid, egui::Button::new("Replace All"))
-                    .clicked()
-                {
+                if ui_theme::dialog_button_enabled(ui, valid, "Replace All", false).clicked() {
                     d.push_history();
                     out = Some(DialogAction::ReplaceAll);
                 }
-                if ui
-                    .button(catalog.get("btn-close").unwrap_or("Close"))
-                    .clicked()
-                {
+                if ui_theme::dialog_button(ui, close_lbl, false).clicked() {
                     out = Some(DialogAction::Close);
                 }
             });
@@ -820,24 +886,17 @@ pub fn show_active_dialog(
                     ui.colored_label(rgba(palette.error), msg);
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplySelectLines);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, valid, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplySelectLines);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Resample => {
             let d = &mut host.models.resample;
@@ -885,24 +944,17 @@ pub fn show_active_dialog(
                     ui.colored_label(rgba(palette.error), msg);
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyResample);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, valid, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplyResample);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::StyleManager => {
             // Catalog selector row
@@ -1080,15 +1132,10 @@ pub fn show_active_dialog(
                 });
             });
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button(catalog.get("btn-close").unwrap_or("Close"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::StyleEditor => {
             let st = &mut host.style_editor;
@@ -1263,29 +1310,21 @@ pub fn show_active_dialog(
                     ui.colored_label(rgba(palette.error), "Style name cannot be empty.");
                 }
             });
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        name_valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyStyleEditor);
-                }
-                if ui
-                    .add_enabled(name_valid, egui::Button::new("Apply"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyStyleEditor);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, apply_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (ok_lbl, name_valid, true),
+                    ("Apply", name_valid, false),
+                    (cancel_lbl, true, false),
+                ],
+            );
+            if ok_c || apply_c {
+                out = Some(DialogAction::ApplyStyleEditor);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Properties => {
             out = show_properties_dialog(
@@ -1325,20 +1364,19 @@ pub fn show_active_dialog(
                     ui.colored_label(rgba(palette.error), msg);
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(valid, egui::Button::new("Start")).clicked() {
-                    out = Some(DialogAction::RunFontsCheck);
-                }
-                if ui
-                    .button(catalog.get("btn-close").unwrap_or("Close"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            let [start_c, close_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [("Start", valid, true), (close_lbl, true, false)],
+            );
+            if start_c {
+                out = Some(DialogAction::RunFontsCheck);
+            } else if close_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::JumpTo => {
+            ui.set_min_width(310.0);
             let d = &mut host.models.jump_to;
             if d.frame != host.jump_to_synced_frame || d.time_ms != host.jump_to_synced_ms {
                 host.jump_to_frame_text = d.frame.to_string();
@@ -1413,29 +1451,22 @@ pub fn show_active_dialog(
             } else {
                 d.validate().err().map(|e| e.to_string())
             };
-            reserved_status_slot(ui, 18.0, |ui| {
+            reserved_status_slot(ui, 40.0, |ui| {
                 if let Some(msg) = err_msg {
                     ui.colored_label(rgba(palette.error), msg);
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyJumpTo);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, valid, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplyJumpTo);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Preferences => {
             ui.horizontal(|ui| {
@@ -1491,17 +1522,17 @@ pub fn show_active_dialog(
                     ui.label(format!("Page: {:?}", host.prefs_page));
                 }
             }
-            ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-                    out = Some(DialogAction::SavePreferences);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::SavePreferences);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Hotkeys => {
             let conflicts = commands.conflicts();
@@ -1520,10 +1551,8 @@ pub fn show_active_dialog(
                     });
                 }
             });
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
                 out = Some(DialogAction::Close);
             }
         }
@@ -1570,23 +1599,19 @@ pub fn show_active_dialog(
                 );
             });
             let has_selection = host.mkv_picker.rows().iter().any(|r| r.selected);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(has_selection, egui::Button::new("Import"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::ImportMkvTracks {
-                        tracks: host.mkv_picker.selected_track_numbers(),
-                        mode: host.mkv_mode,
-                    });
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [imp_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [("Import", has_selection, true), (cancel_lbl, true, false)],
+            );
+            if imp_c {
+                out = Some(DialogAction::ImportMkvTracks {
+                    tracks: host.mkv_picker.selected_track_numbers(),
+                    mode: host.mkv_mode,
+                });
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::CrashRecovery => {
             ui.label(
@@ -1597,27 +1622,24 @@ pub fn show_active_dialog(
             for f in &host.recovery_files {
                 ui.monospace(f);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button(catalog.get("dlg-recovery-btn-recover").unwrap_or("Recover"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::RecoverCrashFiles);
-                }
-                if ui
-                    .button(catalog.get("prompt-recovery-discard").unwrap_or("Discard"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::DiscardCrashFiles);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let rec_lbl = catalog.get("dlg-recovery-btn-recover").unwrap_or("Recover");
+            let disc_lbl = catalog.get("prompt-recovery-discard").unwrap_or("Discard");
+            let canc_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [rec_c, disc_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (rec_lbl, true, true),
+                    (disc_lbl, true, false),
+                    (canc_lbl, true, false),
+                ],
+            );
+            if rec_c {
+                out = Some(DialogAction::RecoverCrashFiles);
+            } else if disc_c {
+                out = Some(DialogAction::DiscardCrashFiles);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::MismatchPrompt => {
             let mut summary = String::new();
@@ -1640,39 +1662,30 @@ pub fn show_active_dialog(
                 );
             }
             ui.label(summary);
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button(
-                        catalog
-                            .get("prompt-res-mismatch-resample")
-                            .unwrap_or("Resample Script"),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ResolveMismatchResample);
-                }
-                if ui
-                    .button(
-                        catalog
-                            .get("prompt-res-mismatch-set-header")
-                            .unwrap_or("Update Header Only"),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ResolveMismatchHeaderOnly);
-                }
-                if ui
-                    .button(
-                        catalog
-                            .get("prompt-res-mismatch-ignore")
-                            .unwrap_or("Keep As Is"),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ResolveMismatchIgnore);
-                }
-            });
+            let res_lbl = catalog
+                .get("prompt-res-mismatch-resample")
+                .unwrap_or("Resample Script");
+            let hdr_lbl = catalog
+                .get("prompt-res-mismatch-set-header")
+                .unwrap_or("Update Header Only");
+            let ign_lbl = catalog
+                .get("prompt-res-mismatch-ignore")
+                .unwrap_or("Keep As Is");
+            let [res_c, hdr_c, ign_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (res_lbl, true, true),
+                    (hdr_lbl, true, false),
+                    (ign_lbl, true, false),
+                ],
+            );
+            if res_c {
+                out = Some(DialogAction::ResolveMismatchResample);
+            } else if hdr_c {
+                out = Some(DialogAction::ResolveMismatchHeaderOnly);
+            } else if ign_c {
+                out = Some(DialogAction::ResolveMismatchIgnore);
+            }
         }
         ActiveDialog::About => {
             ui.label(RichText::new("HLouis Sub Edit").strong());
@@ -1684,11 +1697,8 @@ pub fn show_active_dialog(
                     .get("dlg-about-desc-2")
                     .unwrap_or("Supports 64+ MKV tracks, Karaoke Templater, Template Doctor, and Eye Comfort themes."),
             );
-            ui.separator();
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
                 out = Some(DialogAction::Close);
             }
         }
@@ -1698,11 +1708,8 @@ pub fn show_active_dialog(
                     ui.monospace(line);
                 }
             });
-            ui.separator();
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
                 out = Some(DialogAction::Close);
             }
         }
@@ -1739,21 +1746,20 @@ pub fn show_active_dialog(
                     }
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-                    out = Some(DialogAction::ApplyHlouisSelectByStyle {
-                        styles: host.hlouis_selected_styles.clone(),
-                        include_comments: host.hlouis_include_comments,
-                    });
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplyHlouisSelectByStyle {
+                    styles: host.hlouis_selected_styles.clone(),
+                    include_comments: host.hlouis_include_comments,
+                });
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::HlouisCleanWhitespace => {
             ui.checkbox(
@@ -1792,21 +1798,17 @@ pub fn show_active_dialog(
                 }
                 ui.label(msg);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button(catalog.get("dlg-hlouis-clean-btn").unwrap_or("Clean"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts));
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let clean_lbl = catalog.get("dlg-hlouis-clean-btn").unwrap_or("Clean");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [clean_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(clean_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if clean_c {
+                out = Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts));
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::KaraokeTemplater => {
             let tmpl_str = host.kara_template_count.to_string();
@@ -1842,25 +1844,19 @@ pub fn show_active_dialog(
                 );
                 ui.monospace(&host.kara_last_log);
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button(
-                        catalog
-                            .get("kara-templater-run")
-                            .unwrap_or("Apply Karaoke Template"),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::RunKaraokeTemplater);
-                }
-                if ui
-                    .button(catalog.get("btn-close").unwrap_or("Close"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let run_lbl = catalog
+                .get("kara-templater-run")
+                .unwrap_or("Apply Karaoke Template");
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            let [run_c, close_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(run_lbl, true, true), (close_lbl, true, false)],
+            );
+            if run_c {
+                out = Some(DialogAction::RunKaraokeTemplater);
+            } else if close_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Attachments
         | ActiveDialog::ChooseEncoding
@@ -1929,11 +1925,8 @@ pub fn show_active_dialog(
                     });
                 }
             });
-            ui.separator();
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
                 out = Some(DialogAction::Close);
             }
         }
@@ -2041,7 +2034,7 @@ pub fn show_active_dialog(
     if matches!(out, Some(DialogAction::Close | DialogAction::UnsavedCancel)) {
         host.open = None;
         let id = ui.make_persistent_id("hlouis_dialog_last_open");
-        ui.data_mut(|d| d.remove::<Option<ActiveDialog>>(id));
+        ui.data_mut(|d| d.remove::<(ActiveDialog, u64)>(id));
     }
     out
 }
@@ -2247,6 +2240,53 @@ mod tests {
             ActiveDialog::AudioEqualizer
                 .title(&vi)
                 .contains("Audio Equalizer")
+        );
+    }
+
+    #[test]
+    fn jump_to_dialog_keeps_zero_height_shift_on_validation_error() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            0.0_f32,
+        )));
+        state.borrow_mut().0.open = Some(ActiveDialog::JumpTo);
+
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(360.0, 260.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last_h) = *g;
+                let resp = ui.scope(|ui| {
+                    let _ = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat);
+                });
+                *last_h = resp.response.rect.height();
+            });
+        harness.run_steps(2);
+        let h_valid = state.borrow().2;
+
+        // Enter invalid frame text -> error message wraps inside reserved 40px slot with 0px shift.
+        state.borrow_mut().0.jump_to_frame_text = "abc_invalid".to_owned();
+        harness.run_steps(2);
+        let h_invalid = state.borrow().2;
+        assert!(
+            (h_invalid - h_valid).abs() < 0.5,
+            "JumpTo height shifted on error: valid={h_valid}, invalid={h_invalid}"
         );
     }
 }

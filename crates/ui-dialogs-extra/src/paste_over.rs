@@ -147,26 +147,17 @@ pub fn show_paste_over(
         }
     });
 
-    ui.separator();
     let can_apply =
         clipboard_line_count > 0 && selected_line_count > 0 && state.mask != PasteOverMask::none();
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                can_apply,
-                egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-            )
-            .clicked()
-        {
-            action = PasteOverAction::Apply(state.mask);
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            action = PasteOverAction::Cancel;
-        }
-    });
+    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let [ok_c, canc_c] =
+        ui_theme::dialog_footer_buttons(ui, [(ok_lbl, can_apply, true), (cancel_lbl, true, false)]);
+    if ok_c {
+        action = PasteOverAction::Apply(state.mask);
+    } else if canc_c {
+        action = PasteOverAction::Cancel;
+    }
 
     action
 }

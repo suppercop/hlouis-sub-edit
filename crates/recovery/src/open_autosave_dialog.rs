@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use autosave::{AutosaveFileGroup, list_autosave_groups};
-use egui::{Align, Key, Layout, RichText, ScrollArea, Ui};
+use egui::{Key, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 
 /// Action returned by [`show_open_autosave_dialog`].
@@ -138,6 +138,90 @@ impl OpenAutosaveDialogState {
     }
 }
 
+fn show_open_autosave_panes(
+    ui: &mut Ui,
+    state: &mut OpenAutosaveDialogState,
+    catalog: &Catalog,
+    just_opened: bool,
+) -> OpenAutosaveAction {
+    let mut action = OpenAutosaveAction::None;
+    let files_heading = catalog.get("open-autosave-files").unwrap_or("Files");
+    let versions_heading = catalog.get("open-autosave-versions").unwrap_or("Versions");
+    let empty_label = catalog
+        .get("dlg-autosave-empty")
+        .unwrap_or("No autosave files found.");
+
+    ui.horizontal(|ui| {
+        // Left pane: Files (one entry per document, newest first).
+        let left_w = 340.0_f32;
+        ui.vertical(|ui| {
+            ui.set_width(left_w);
+            ui.set_max_width(left_w);
+            ui.label(RichText::new(files_heading).strong());
+            ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("open_autosave_files_list")
+                    .min_scrolled_height(245.0)
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if state.groups.is_empty() {
+                            ui.label(RichText::new(empty_label).weak());
+                        } else {
+                            for (idx, group) in state.groups.iter().enumerate() {
+                                let is_selected = state.selected_file == Some(idx);
+                                let resp = ui.selectable_label(is_selected, &group.display_name);
+                                if just_opened && idx == 0 {
+                                    resp.request_focus();
+                                }
+                                if resp.clicked() {
+                                    state.selected_file = Some(idx);
+                                    state.selected_version =
+                                        (!group.versions.is_empty()).then_some(0);
+                                }
+                            }
+                        }
+                    });
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Right pane: Versions (timestamps for selected file, newest first).
+        let right_w = ui.available_width().max(210.0);
+        ui.vertical(|ui| {
+            ui.set_width(right_w);
+            ui.set_max_width(right_w);
+            ui.label(RichText::new(versions_heading).strong());
+            ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                ScrollArea::vertical()
+                    .id_salt("open_autosave_versions_list")
+                    .min_scrolled_height(245.0)
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if let Some(file_idx) = state.selected_file
+                            && let Some(group) = state.groups.get(file_idx)
+                        {
+                            for (v_idx, ver) in group.versions.iter().enumerate() {
+                                let is_selected = state.selected_version == Some(v_idx);
+                                let resp = ui.selectable_label(is_selected, &ver.display_time);
+                                if resp.double_clicked() {
+                                    state.selected_version = Some(v_idx);
+                                    state.open = false;
+                                    action = OpenAutosaveAction::Open(ver.path.clone());
+                                } else if resp.clicked() {
+                                    state.selected_version = Some(v_idx);
+                                }
+                            }
+                        }
+                    });
+            });
+        });
+    });
+    action
+}
+
 /// Renders the Aegisub 3.5.1-style "Open autosave file" dialog.
 ///
 /// Layout:
@@ -153,106 +237,51 @@ pub fn show_open_autosave_dialog(
     state.ensure_loaded();
     state.clamp_selection();
 
-    let mut action = OpenAutosaveAction::None;
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let pass_id = ui.make_persistent_id("hlouis_open_autosave_last_pass");
+    let prev_pass = ui.ctx().data(|d| d.get_temp::<u64>(pass_id)).unwrap_or(0);
+    let just_opened = cur_pass.saturating_sub(prev_pass) > 1;
+    ui.ctx().data_mut(|d| d.insert_temp(pass_id, cur_pass));
+
     let error_color = ui.visuals().error_fg_color;
-
-    ui.heading(
-        catalog
-            .get("dlg-autosave-title")
-            .unwrap_or("Open autosave file"),
-    );
-    ui.separator();
-
     if let Some(err) = &state.load_error {
         ui.label(RichText::new(err).color(error_color));
         ui.separator();
     }
 
-    let files_heading = catalog.get("open-autosave-files").unwrap_or("Files");
-    let versions_heading = catalog.get("open-autosave-versions").unwrap_or("Versions");
-    let empty_label = catalog
-        .get("dlg-autosave-empty")
-        .unwrap_or("No autosave files found.");
-
-    ui.horizontal(|ui| {
-        // Left pane: Files (one entry per document, newest first).
-        ui.vertical(|ui| {
-            ui.set_min_width(340.0);
-            ui.label(RichText::new(files_heading).strong());
-            ScrollArea::vertical()
-                .id_salt("open_autosave_files_list")
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    if state.groups.is_empty() {
-                        ui.label(RichText::new(empty_label).weak());
-                    } else {
-                        for (idx, group) in state.groups.iter().enumerate() {
-                            let is_selected = state.selected_file == Some(idx);
-                            if ui
-                                .selectable_label(is_selected, &group.display_name)
-                                .clicked()
-                            {
-                                state.selected_file = Some(idx);
-                                state.selected_version = (!group.versions.is_empty()).then_some(0);
-                            }
-                        }
-                    }
-                });
-        });
-
-        ui.separator();
-
-        // Right pane: Versions (timestamps for selected file, newest first).
-        ui.vertical(|ui| {
-            ui.set_min_width(200.0);
-            ui.label(RichText::new(versions_heading).strong());
-            ScrollArea::vertical()
-                .id_salt("open_autosave_versions_list")
-                .max_height(260.0)
-                .show(ui, |ui| {
-                    if let Some(file_idx) = state.selected_file
-                        && let Some(group) = state.groups.get(file_idx)
-                    {
-                        for (v_idx, ver) in group.versions.iter().enumerate() {
-                            let is_selected = state.selected_version == Some(v_idx);
-                            let resp = ui.selectable_label(is_selected, &ver.display_time);
-                            if resp.double_clicked() {
-                                state.selected_version = Some(v_idx);
-                                state.open = false;
-                                action = OpenAutosaveAction::Open(ver.path.clone());
-                            } else if resp.clicked() {
-                                state.selected_version = Some(v_idx);
-                            }
-                        }
-                    }
-                });
-        });
-    });
-
-    ui.separator();
+    let mut action = show_open_autosave_panes(ui, state, catalog, just_opened);
 
     let selected_path = state.selected_version_path().map(Path::to_path_buf);
     let open_label = catalog.get("btn-open").unwrap_or("Open");
     let cancel_label = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let open_enabled = selected_path.is_some();
 
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui.button(cancel_label).clicked() {
-            state.open = false;
-            action = OpenAutosaveAction::Cancel;
-        }
-        let open_enabled = selected_path.is_some();
-        let open_resp = ui.add_enabled(open_enabled, egui::Button::new(open_label));
-        if open_resp.clicked()
+    let [open_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
+        ui,
+        [
+            (open_label, open_enabled, true),
+            (cancel_label, true, false),
+        ],
+    );
+    if open_clicked && let Some(path) = selected_path.as_ref() {
+        state.open = false;
+        action = OpenAutosaveAction::Open(path.clone());
+    } else if cancel_clicked {
+        state.open = false;
+        action = OpenAutosaveAction::Cancel;
+    }
+
+    if action == OpenAutosaveAction::None {
+        if open_enabled
+            && ui.input(|i| i.key_pressed(Key::Enter))
             && let Some(path) = selected_path
         {
             state.open = false;
             action = OpenAutosaveAction::Open(path);
+        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+            state.open = false;
+            action = OpenAutosaveAction::Cancel;
         }
-    });
-
-    if action == OpenAutosaveAction::None && ui.input(|i| i.key_pressed(Key::Escape)) {
-        state.open = false;
-        action = OpenAutosaveAction::Cancel;
     }
 
     action

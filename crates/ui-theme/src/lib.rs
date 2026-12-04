@@ -11,12 +11,18 @@
 pub mod color_picker;
 pub mod file_icons;
 pub mod icon_atlas;
+pub mod modal;
 
 pub use color_picker::{
     exact_color_edit_button_srgb, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
 };
 pub use file_icons::{
     FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas, draw_modern_toolbar_file_icon,
+};
+pub use modal::{
+    dialog_button, dialog_button_enabled, dialog_footer_buttons, dialog_footer_right,
+    fast_dialog_button, fast_dialog_footer_right, show_modal_dialog_window,
+    show_submodal_dialog_window, sunken_list_frame,
 };
 
 use egui::style::{Selection, TextCursorStyle, WidgetVisuals, Widgets};
@@ -265,6 +271,70 @@ pub const fn is_dark_spec(spec: ThemeSpec) -> bool {
 }
 
 #[inline]
+fn control_widget_visuals(
+    is_light: bool,
+    text_primary_stroke: Stroke,
+    focus_stroke: Stroke,
+) -> (WidgetVisuals, WidgetVisuals, WidgetVisuals) {
+    let ctrl_rounding = CornerRadius::same(3);
+    if is_light {
+        (
+            WidgetVisuals {
+                bg_fill: Color32::from_rgb(252, 252, 252),
+                weak_bg_fill: Color32::from_rgb(252, 252, 252),
+                bg_stroke: Stroke::new(1.0, Color32::from_rgb(196, 198, 204)),
+                corner_radius: ctrl_rounding,
+                fg_stroke: text_primary_stroke,
+                expansion: 0.0,
+            },
+            WidgetVisuals {
+                bg_fill: Color32::from_rgb(224, 238, 252),
+                weak_bg_fill: Color32::from_rgb(224, 238, 252),
+                bg_stroke: Stroke::new(1.0, Color32::from_rgb(0, 120, 212)),
+                corner_radius: ctrl_rounding,
+                fg_stroke: text_primary_stroke,
+                expansion: 0.0,
+            },
+            WidgetVisuals {
+                bg_fill: Color32::from_rgb(196, 224, 249),
+                weak_bg_fill: Color32::from_rgb(196, 224, 249),
+                bg_stroke: Stroke::new(1.2, Color32::from_rgb(0, 90, 158)),
+                corner_radius: ctrl_rounding,
+                fg_stroke: text_primary_stroke,
+                expansion: 0.0,
+            },
+        )
+    } else {
+        (
+            WidgetVisuals {
+                bg_fill: Color32::from_rgb(50, 54, 62),
+                weak_bg_fill: Color32::from_rgb(50, 54, 62),
+                bg_stroke: Stroke::new(1.0, Color32::from_rgb(84, 90, 102)),
+                corner_radius: ctrl_rounding,
+                fg_stroke: text_primary_stroke,
+                expansion: 0.0,
+            },
+            WidgetVisuals {
+                bg_fill: Color32::from_rgb(56, 82, 114),
+                weak_bg_fill: Color32::from_rgb(56, 82, 114),
+                bg_stroke: focus_stroke,
+                corner_radius: ctrl_rounding,
+                fg_stroke: Stroke::new(1.0, Color32::from_rgb(242, 245, 250)),
+                expansion: 0.0,
+            },
+            WidgetVisuals {
+                bg_fill: Color32::from_rgb(38, 102, 166),
+                weak_bg_fill: Color32::from_rgb(38, 102, 166),
+                bg_stroke: Stroke::new(1.2, Color32::from_rgb(138, 196, 250)),
+                corner_radius: ctrl_rounding,
+                fg_stroke: Stroke::new(1.0, Color32::WHITE),
+                expansion: 0.0,
+            },
+        )
+    }
+}
+
+#[inline]
 fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     let border_stroke = Stroke::new(1.0, rgba(pal.border));
     let focus_stroke = Stroke::new(1.0, rgba(pal.focus_ring));
@@ -274,7 +344,6 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
 
     let panel_bg = rgba(pal.panel_bg);
     let toolbar_bg = rgba(pal.toolbar_bg);
-    let hover = rgba(pal.hover);
     let selection_bg = rgba(pal.selection_bg);
     let menu_bg = rgba(pal.menu_bg);
 
@@ -303,6 +372,9 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
         ..v.text_cursor
     };
 
+    let (inactive_ctrl, hovered_ctrl, active_ctrl) =
+        control_widget_visuals(pal.dialog_bg.r > 128, text_primary_stroke, focus_stroke);
+
     v.widgets = Widgets {
         noninteractive: WidgetVisuals {
             bg_fill: panel_bg,
@@ -312,35 +384,14 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
             fg_stroke: text_primary_stroke,
             expansion: 0.0,
         },
-        inactive: WidgetVisuals {
-            bg_fill: toolbar_bg,
-            weak_bg_fill: toolbar_bg,
-            bg_stroke: border_stroke,
-            corner_radius: rounding,
-            fg_stroke: text_primary_stroke,
-            expansion: 0.0,
-        },
-        hovered: WidgetVisuals {
-            bg_fill: hover,
-            weak_bg_fill: hover,
-            bg_stroke: focus_stroke,
-            corner_radius: rounding,
-            fg_stroke: text_primary_stroke,
-            expansion: 0.0,
-        },
-        active: WidgetVisuals {
-            bg_fill: selection_bg,
-            weak_bg_fill: selection_bg,
-            bg_stroke: focus_stroke,
-            corner_radius: rounding,
-            fg_stroke: selection_text_stroke,
-            expansion: 0.0,
-        },
+        inactive: inactive_ctrl,
+        hovered: hovered_ctrl,
+        active: active_ctrl,
         open: WidgetVisuals {
             bg_fill: menu_bg,
             weak_bg_fill: menu_bg,
             bg_stroke: focus_stroke,
-            corner_radius: rounding,
+            corner_radius: CornerRadius::same(3),
             fg_stroke: text_primary_stroke,
             expansion: 0.0,
         },
@@ -645,6 +696,123 @@ mod tests {
         assert_eq!(snap_px(f32::NAN, 1.5), 0.0);
         assert_eq!(snap_px(f32::INFINITY, 1.5), 0.0);
         assert_eq!(snap_px(f32::NEG_INFINITY, 1.5), 0.0);
+    }
+
+    #[test]
+    fn visuals_have_distinct_hover_and_active_feedback_in_all_themes() {
+        for spec in [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 50,
+            },
+        ] {
+            let pal = theme::palette(spec);
+            let mut visuals = egui::Visuals::default();
+            apply_palette_to_visuals(&mut visuals, &pal);
+            assert_ne!(
+                visuals.widgets.hovered.weak_bg_fill, visuals.widgets.inactive.weak_bg_fill,
+                "hovered fill must differ from idle for {spec:?}"
+            );
+            assert_ne!(
+                visuals.widgets.active.weak_bg_fill, visuals.widgets.hovered.weak_bg_fill,
+                "active press fill must differ from hovered for {spec:?}"
+            );
+            assert_ne!(
+                visuals.widgets.hovered.bg_stroke, visuals.widgets.inactive.bg_stroke,
+                "hovered border must differ from idle for {spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_window_closes_on_first_x_click_blocks_backdrop_and_aligns_footer() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        for ppp in [1.0_f32, 2.0_f32] {
+            let pal = theme::palette(ThemeSpec::Light);
+            let open = Rc::new(Cell::new(true));
+            let bg_clicked = Rc::new(Cell::new(false));
+            let ok_clicked = Rc::new(Cell::new(false));
+
+            let open_ui = Rc::clone(&open);
+            let bg_ui = Rc::clone(&bg_clicked);
+            let ok_ui = Rc::clone(&ok_clicked);
+            let pal_c = pal.clone();
+
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(640.0, 480.0))
+                .with_pixels_per_point(ppp)
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if ui.button("Background Button").clicked() {
+                        bg_ui.set(true);
+                    }
+                    if open_ui.get() {
+                        let (_, closed_x) = show_modal_dialog_window(
+                            ui.ctx(),
+                            egui::Id::unique("test_modal_win"),
+                            "Test Modal",
+                            "Đóng cửa sổ",
+                            Vec2::new(360.0, 180.0),
+                            false,
+                            &pal_c,
+                            |ui| {
+                                ui.label("Modal body");
+                                let [ok_c, _, _] = dialog_footer_buttons(
+                                    ui,
+                                    [
+                                        ("OK", true, true),
+                                        ("Cancel", true, false),
+                                        ("Help", true, false),
+                                    ],
+                                );
+                                if ok_c {
+                                    ok_ui.set(true);
+                                }
+                            },
+                        );
+                        if closed_x {
+                            open_ui.set(false);
+                        }
+                    }
+                });
+            harness.run_steps(2);
+
+            let ok_r = harness.get_by_label("OK").rect();
+            let cancel_r = harness.get_by_label("Cancel").rect();
+            let help_r = harness.get_by_label("Help").rect();
+            assert!(
+                ok_r.width() >= 77.5 && ok_r.height() >= 24.5,
+                "ok_r={ok_r:?}"
+            );
+            assert!(
+                ok_r.min.x < cancel_r.min.x && cancel_r.min.x < help_r.min.x,
+                "left-to-right footer order broken: ok={ok_r:?}, cancel={cancel_r:?}, help={help_r:?}"
+            );
+            assert!(
+                help_r.max.x >= 480.0 && ok_r.min.x >= 230.0,
+                "footer must be right-aligned inside centered 360px modal on 640px screen: ok={ok_r:?}, help={help_r:?}"
+            );
+
+            // Clicking OK inside modal registers on first click without passing to backdrop.
+            harness.get_by_label("OK").click();
+            harness.run();
+            assert!(ok_clicked.get());
+            assert!(!bg_clicked.get());
+
+            // Clicking custom [X] closes modal on first click.
+            harness.get_by_label("Đóng cửa sổ").click();
+            harness.run();
+            assert!(!open.get());
+        }
     }
 }
 

@@ -49,6 +49,7 @@ struct EditorShell {
     last_synced_volume_bits: u32,
     last_synced_eq_enabled: bool,
     last_synced_eq_bands: [f32; 10],
+    last_autosave_prefs: (bool, u64, usize, u32),
 }
 
 impl EditorShell {
@@ -69,6 +70,13 @@ impl EditorShell {
         let volume = app.shell.audio.volume;
         let eq_enabled = app.shell.settings.audio_eq_enabled;
         let eq_bands = app.shell.settings.audio_eq_bands_db;
+        let last_autosave_prefs = (
+            app.shell.settings.autosave.enabled,
+            app.shell.settings.autosave.interval_seconds,
+            app.shell.settings.autosave.keep_count,
+            app.shell.settings.autosave.max_age_days,
+        );
+        app.shell.sync_autosave_interval_from_settings();
         audio_ctrl.set_playback_speed(speed);
         audio_ctrl.set_volume(volume);
         audio_ctrl.set_eq(eq_enabled, eq_bands);
@@ -85,6 +93,7 @@ impl EditorShell {
             last_synced_volume_bits: volume.to_bits(),
             last_synced_eq_enabled: eq_enabled,
             last_synced_eq_bands: eq_bands,
+            last_autosave_prefs,
         }
     }
 
@@ -162,9 +171,22 @@ impl eframe::App for EditorShell {
         self.sync_audio_and_playback_speed();
         self.capture_viewport_geometry(&ctx);
 
+        let cur_autosave = (
+            self.app.shell.settings.autosave.enabled,
+            self.app.shell.settings.autosave.interval_seconds,
+            self.app.shell.settings.autosave.keep_count,
+            self.app.shell.settings.autosave.max_age_days,
+        );
+        if cur_autosave != self.last_autosave_prefs {
+            self.last_autosave_prefs = cur_autosave;
+            self.app.shell.sync_autosave_interval_from_settings();
+        }
         let now = playback::Clock::now_ns(&self.clock);
         if let Err(e) = self.app.poll_autosave(now) {
             self.app.notify_error(format!("Autosave failed: {e}"));
+        }
+        if let Some(delay) = self.app.next_autosave_repaint_delay(now) {
+            ctx.request_repaint_after(delay);
         }
         let is_dark = self.app.is_dark_theme();
         if self.last_titlebar_dark != Some(is_dark) || self.titlebar_sync_frames < 2 {

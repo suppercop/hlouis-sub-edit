@@ -42,7 +42,10 @@ fn snap_event_times(old_start: AssTime, old_end: AssTime, tc: &Timecodes) -> (As
     (new_start, new_end)
 }
 
+/// Maps a `[start, end]` centisecond pair across `input -> output` timecodes using standard
+/// frame-boundary snapping (used by `Snap to Timecodes` and as the VFR fallback).
 #[inline]
+#[must_use]
 fn map_event_times(
     old_start: AssTime,
     old_end: AssTime,
@@ -58,6 +61,45 @@ fn map_event_times(
     let f_end = input.time_cs_to_frame(old_end.as_cs(), TimeType::End);
     let new_end = AssTime::from_cs(output.frame_to_time_cs(f_end, TimeType::End)).max(new_start);
     (new_start, new_end)
+}
+
+#[inline]
+#[must_use]
+/// Maps a `[start, end]` centisecond pair across `input -> output` timecodes using Aegisub
+/// `Export -> Transform Framerate` semantics (`floor` for `Start`, `ceil` for `End` on CFR->CFR
+/// rational scaling; VFR uses frame-boundary mapping).
+pub fn map_event_times_transform(
+    old_start: AssTime,
+    old_end: AssTime,
+    input: &Timecodes,
+    output: &Timecodes,
+) -> (AssTime, AssTime) {
+    if let (Some((in_num, in_den)), Some((out_num, out_den))) =
+        (input.cfr_rational(), output.cfr_rational())
+    {
+        let mul = u128::from(in_num).saturating_mul(u128::from(out_den));
+        let div = u128::from(in_den).saturating_mul(u128::from(out_num));
+        if let Some(raw_start) = u128::from(old_start.as_cs())
+            .saturating_mul(mul)
+            .checked_div(div)
+        {
+            let max_cs = u128::from(AssTime::MAX.as_cs());
+            let start_cs = raw_start.min(max_cs);
+            #[allow(clippy::cast_possible_truncation)]
+            let new_start = AssTime::from_cs(start_cs as u32);
+            if old_end <= old_start || old_end.as_cs() == 0 {
+                return (new_start, new_start);
+            }
+            let end_cs = (u128::from(old_end.as_cs()).saturating_mul(mul))
+                .div_ceil(div)
+                .max(start_cs)
+                .min(max_cs);
+            #[allow(clippy::cast_possible_truncation)]
+            let new_end = AssTime::from_cs(end_cs as u32);
+            return (new_start, new_end);
+        }
+    }
+    map_event_times(old_start, old_end, input, output)
 }
 
 /// Transforms all events in `script` from `input` timecodes to `output` timecodes (CFR<->VFR),
@@ -77,19 +119,11 @@ pub fn transform_framerate_in_place(
         .events_section_mut()
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let mut changed = 0usize;
-    let fast_pair = input.fast_cfr().zip(output.fast_cfr());
 
     sec.events_mut().for_each(|ev| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = if let Some((in_fc, out_fc)) = fast_pair
-            && let Some((ns, ne)) =
-                in_fc.map_pair_cs_fast(out_fc, old_start.as_cs(), old_end.as_cs())
-        {
-            (AssTime::from_cs(ns), AssTime::from_cs(ne))
-        } else {
-            map_event_times(old_start, old_end, input, output)
-        };
+        let (new_start, new_end) = map_event_times_transform(old_start, old_end, input, output);
 
         let text = ev.text();
         let new_text = if text.as_bytes().contains(&b'{') {
@@ -132,19 +166,11 @@ pub fn transform_framerate(
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let mut cmds = Vec::with_capacity(sec.event_count());
-    let fast_pair = input.fast_cfr().zip(output.fast_cfr());
 
     sec.events().enumerate().for_each(|(idx, ev)| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = if let Some((in_fc, out_fc)) = fast_pair
-            && let Some((ns, ne)) =
-                in_fc.map_pair_cs_fast(out_fc, old_start.as_cs(), old_end.as_cs())
-        {
-            (AssTime::from_cs(ns), AssTime::from_cs(ne))
-        } else {
-            map_event_times(old_start, old_end, input, output)
-        };
+        let (new_start, new_end) = map_event_times_transform(old_start, old_end, input, output);
 
         let text = ev.text();
         let new_text = if text.as_bytes().contains(&b'{') {

@@ -24,7 +24,7 @@ use ass_core::{EventKind, ScriptFile};
 use audio_view::TimelineMarkerIndex;
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
 use document::DocumentController;
-use egui::{Align2, CursorIcon, Key, Order, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{CursorIcon, Key, Order, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use hlouis_tools::{build_style_counts, preview_clean, quick_select_by_style};
 use i18n_catalog::{Catalog, Locale};
 use keyframes::Timecodes;
@@ -287,7 +287,9 @@ impl AppShell {
             audio_indexing_progress: None,
             dropped_files: Vec::new(),
             last_autosave_ns: 0,
-            autosave_interval_ns: 60_000_000_000,
+            autosave_interval_ns: settings::AutosavePrefs::default()
+                .interval_seconds
+                .saturating_mul(1_000_000_000),
             system_is_dark: true,
             last_pane_rects: LastPaneRects::default(),
             pending_commands: Vec::new(),
@@ -677,12 +679,30 @@ impl AppShell {
         let _ = self.theme.set_spec(spec);
     }
 
-    /// Switches UI locale (`En` / `Vi`) live at runtime.
+    /// Switches UI locale (`En` / `Vi`) live at runtime and updates `settings.general.language`.
     pub fn set_locale(&mut self, locale: Locale) {
+        self.settings.general.language = match locale {
+            Locale::Vi => "vi_VN".to_owned(),
+            Locale::En => "en_US".to_owned(),
+        };
         if self.catalog.locale() != locale {
             self.catalog = Catalog::for_locale(locale);
             self.cached_menu_labels.sync(&self.catalog);
+            self.toolbar_strip.set_locale(locale);
+            self.editbox.set_locale(locale);
         }
+    }
+
+    /// Synchronizes `autosave_interval_ns` from `settings.autosave`.
+    pub fn sync_autosave_interval_from_settings(&mut self) {
+        self.autosave_interval_ns = if self.settings.autosave.enabled {
+            self.settings
+                .autosave
+                .interval_seconds
+                .saturating_mul(1_000_000_000)
+        } else {
+            0
+        };
     }
 
     /// Returns `true` when the autosave timer interval has elapsed and the document has unsaved
@@ -690,7 +710,9 @@ impl AppShell {
     #[inline]
     #[must_use]
     pub fn should_autosave(&self, now_ns: u64) -> bool {
-        self.doc.is_autosave_dirty()
+        self.settings.autosave.enabled
+            && self.autosave_interval_ns > 0
+            && self.doc.is_autosave_dirty()
             && now_ns.saturating_sub(self.last_autosave_ns) >= self.autosave_interval_ns
     }
 
@@ -1862,10 +1884,13 @@ impl AppShell {
             let popup_was_open = egui::Popup::is_any_open(ui.ctx());
             let was_capturing_hotkey = active_dlg == ActiveDialog::Preferences
                 && self.prefs_dialog.hotkey_editor.capturing;
-            let title = active_dlg.title(&self.catalog);
+            let title = active_dlg.title(&self.catalog).clone();
+            let close_label = self
+                .catalog
+                .get("dlg-close-window")
+                .unwrap_or("Close window")
+                .to_owned();
             let def_size = active_dlg.default_size();
-            let screen_center = ui.ctx().content_rect().center();
-            let mut still_open = true;
             let mut dialog_action: Option<DialogAction> = None;
             let mut prefs_action = PrefsDialogAction::None;
             let mut mkv_action = MkvImportAction::None;
@@ -1881,21 +1906,15 @@ impl AppShell {
             let mut export_action = ExportDialogAction::None;
             let mut open_autosave_action = recovery::OpenAutosaveAction::None;
 
-            let frame = egui::Frame::window(ui.style())
-                .fill(rgba(pal.dialog_bg))
-                .stroke(Stroke::new(1.0, rgba(pal.border)));
-
-            egui::Window::new(title)
-                .id(ui.make_persistent_id(("hlouis_dialog_win", active_dlg)))
-                .open(&mut still_open)
-                .order(Order::Foreground)
-                .frame(frame)
-                .pivot(Align2::LEFT_TOP)
-                .default_pos(screen_center - def_size * 0.5)
-                .default_size(def_size)
-                .collapsible(false)
-                .resizable(true)
-                .show(ui.ctx(), |ui| match active_dlg {
+            let (_, closed_x) = ui_theme::show_modal_dialog_window(
+                ui.ctx(),
+                ui.make_persistent_id(("hlouis_dialog_win", active_dlg)),
+                &title,
+                &close_label,
+                def_size,
+                true,
+                &pal,
+                |ui| match active_dlg {
                     ActiveDialog::Preferences => {
                         prefs_action = show_preferences_dialog(
                             ui,
@@ -2009,9 +2028,10 @@ impl AppShell {
                             &self.catalog,
                         );
                     }
-                });
+                },
+            );
 
-            if !still_open {
+            if closed_x {
                 self.dialogs.open = None;
             }
             match prefs_action {
@@ -2117,7 +2137,18 @@ impl AppShell {
             let popup_was_open = egui::Popup::is_any_open(ui.ctx());
             let mut palette_open = true;
             let mut chosen: Option<&'static str> = None;
-            egui::Window::new("Command Palette")
+            let pal_title = self
+                .catalog
+                .get("dlg-cmd-palette-title")
+                .unwrap_or("Command Palette")
+                .to_owned();
+            let search_hint = self
+                .catalog
+                .get("dlg-cmd-palette-search")
+                .unwrap_or("Search commands")
+                .to_owned();
+            egui::Window::new(pal_title)
+                .id(ui.make_persistent_id("hlouis_command_palette_win"))
                 .open(&mut palette_open)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(Order::Foreground)
@@ -2125,13 +2156,13 @@ impl AppShell {
                 .show(ui.ctx(), |ui| {
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.command_palette_query)
-                            .hint_text("Search commands"),
+                            .hint_text(&search_hint),
                     );
                     search_resp.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::Role::TextInput,
                             ui.is_enabled(),
-                            "Search commands",
+                            &search_hint,
                         )
                     });
                     let q = self.command_palette_query.to_ascii_lowercase();

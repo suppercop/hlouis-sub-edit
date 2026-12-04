@@ -4126,6 +4126,7 @@ dependencies = [
  "tempfile",
  "theme",
  "thiserror 2.0.21",
+ "ui-theme",
 ]
 
 [[package]]

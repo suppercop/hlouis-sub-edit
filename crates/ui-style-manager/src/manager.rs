@@ -1138,18 +1138,14 @@ pub fn show_styles_manager(
         });
     });
 
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui
-            .button(catalog.get("btn-close").unwrap_or("Close"))
-            .clicked()
-        {
-            action = StyleManagerUiAction::Close;
-        }
-        if let Some(ref msg) = state.status_message {
-            ui.small(msg);
-        }
-    });
+    if let Some(ref msg) = state.status_message {
+        ui.add_space(4.0);
+        ui.small(msg);
+    }
+    let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+    if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+        action = StyleManagerUiAction::Close;
+    }
 
     action
 }

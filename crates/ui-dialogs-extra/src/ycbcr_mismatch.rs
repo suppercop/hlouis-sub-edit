@@ -138,37 +138,34 @@ pub fn show_ycbcr_mismatch(
             ui.end_row();
         });
 
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        let mut set_btn = String::new();
-        if !catalog.format_into(
-            "dlg-ycbcr-set-header",
-            &[("matrix", info.video_matrix.as_str())],
-            &mut set_btn,
-        ) {
-            set_btn = format!("Set Header to {}", info.video_matrix.as_str());
-        }
-        if ui.button(set_btn).clicked() {
-            action = YCbCrMismatchAction::SetHeaderToVideo(info.video_matrix);
-        }
-        if ui
-            .button(catalog.get("dlg-ycbcr-set-none").unwrap_or("Set to None"))
-            .clicked()
-        {
-            action = YCbCrMismatchAction::SetHeaderNone;
-        }
-        if ui
-            .button(
-                catalog
-                    .get("prompt-res-mismatch-ignore")
-                    .or_else(|| catalog.get("btn-cancel"))
-                    .unwrap_or("Keep Current"),
-            )
-            .clicked()
-        {
-            action = YCbCrMismatchAction::KeepScript;
-        }
-    });
+    let mut set_btn = String::new();
+    if !catalog.format_into(
+        "dlg-ycbcr-set-header",
+        &[("matrix", info.video_matrix.as_str())],
+        &mut set_btn,
+    ) {
+        set_btn = format!("Set Header to {}", info.video_matrix.as_str());
+    }
+    let none_lbl = catalog.get("dlg-ycbcr-set-none").unwrap_or("Set to None");
+    let keep_lbl = catalog
+        .get("prompt-res-mismatch-ignore")
+        .or_else(|| catalog.get("btn-cancel"))
+        .unwrap_or("Keep Current");
+    let [set_c, none_c, keep_c] = ui_theme::dialog_footer_buttons(
+        ui,
+        [
+            (set_btn.as_str(), true, true),
+            (none_lbl, true, false),
+            (keep_lbl, true, false),
+        ],
+    );
+    if set_c {
+        action = YCbCrMismatchAction::SetHeaderToVideo(info.video_matrix);
+    } else if none_c {
+        action = YCbCrMismatchAction::SetHeaderNone;
+    } else if keep_c {
+        action = YCbCrMismatchAction::KeepScript;
+    }
 
     action
 }

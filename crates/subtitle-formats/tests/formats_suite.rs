@@ -279,9 +279,8 @@ Inverted clamped\r\n\r\n\
     // Empty cue at EOF does not fail (unlike Aegisub's FIRST_LINE_OF_BODY throw)
     assert_eq!(evs[3].text(), "");
 
-    // Item 4e: trim trailing space before line break on SRT import
-    let space_srt =
-        "1\n00:03:59,700 --> 00:04:02,470\nnhưng xem ra hắn còn \nquái vật hơn tôi tưởng đấy.\n";
+    // Item 4e: trim trailing space/tab even with double-CR (`\r\r\n`) on SRT import
+    let space_srt = "1\r\r\n00:03:59,700 --> 00:04:02,470\r\r\nnhưng xem ra hắn còn   \r\r\nquái vật hơn tôi tưởng đấy.\t \r\r\n";
     let opened_sp = open_subtitle_text(space_srt, SubtitleFormat::Srt, &OpenOptions::default())
         .expect("open trailing-space SRT");
     assert_eq!(
@@ -542,7 +541,8 @@ fn ttxt_v10_v11_golden_and_roundtrip() {
     assert_eq!(evs10[0].end().as_cs(), 350);
     assert_eq!(evs10[0].text(), r"First line\NSecond line");
 
-    // Item 4d: empty clearing sample ends previous event (0:00:31.70 not 0:00:34.76)
+    // Item 4d: empty clearing sample ends previous event (0:00:31.70 not 0:00:34.76),
+    // including v1.1 self-closing `<TextSample sampleTime="..." text="..."/>`.
     let v11_clearing = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <TextStream version=\"1.1\">\n\
   <TextSample sampleTime=\"00:00:29.880\" xml:space=\"preserve\">Row 1</TextSample>\n\
@@ -558,6 +558,39 @@ fn ttxt_v10_v11_golden_and_roundtrip() {
     assert_eq!(evs_cl[0].end().as_cs(), 3170);
     assert_eq!(evs_cl[1].start().as_cs(), 3476);
     assert_eq!(evs_cl[1].end().as_cs(), 3756);
+
+    let v11_self_closing = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<TextStream version=\"1.1\">\n\
+<TextStreamHeader width=\"400\" height=\"60\" layer=\"0\" translation_x=\"0\" translation_y=\"0\"/>\n\
+<TextSample sampleTime=\"00:00:01.000\" text=\"First line\"/>\n\
+<TextSample sampleTime=\"00:00:03.500\" text=\"\"/>\n\
+<TextSample sampleTime=\"00:00:05.000\" text=\"Second line\"/>\n\
+<TextSample sampleTime=\"00:00:07.500\" text=\"\"/>\n\
+</TextStream>\n";
+    let opened_sc = open_subtitle_text(
+        v11_self_closing,
+        SubtitleFormat::Ttxt,
+        &OpenOptions::default(),
+    )
+    .expect("open TTXT 1.1 self-closing");
+    let evs_sc: Vec<&AssEvent> = opened_sc.script.events().collect();
+    assert_eq!(evs_sc.len(), 2);
+    assert_eq!(
+        (
+            evs_sc[0].start().as_cs(),
+            evs_sc[0].end().as_cs(),
+            evs_sc[0].text()
+        ),
+        (100, 350, "First line")
+    );
+    assert_eq!(
+        (
+            evs_sc[1].start().as_cs(),
+            evs_sc[1].end().as_cs(),
+            evs_sc[1].text()
+        ),
+        (500, 750, "Second line")
+    );
 
     let mut script = ScriptFile::new_default();
     script
@@ -646,13 +679,28 @@ fn ebu_stl_encore_and_transtation_writers() {
     assert_eq!(&stl_bytes[1024 + 16..1024 + 27], b"Hello\x8aWorld");
 
     let encore_txt = encore::write_encore(&script);
-    assert_eq!(encore_txt, "1 00:00:01:00 00:00:03:10 Hello\nWorld\n");
+    assert_eq!(
+        encore_txt,
+        "\u{FEFF}1 00:00:01:00 00:00:03:10 Hello\r\nWorld\r\n"
+    );
 
     let transtation_txt = transtation::write_transtation(&script);
     assert_eq!(
         transtation_txt,
-        "SUB[0 N 00:00:01:00>00:00:03:10]\nHello\nWorld\n\n"
+        "\u{FEFF}SUB[0 N 00:00:01:00>00:00:03:10]\r\nHello\r\nWorld\r\nSUB[\r\n"
     );
+
+    let fmt_src = ass_core::parse_ass(
+        "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\nStyle: Alt,Arial,40,&H0000FFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\b1\\i1}Hello {\\b0}world{\\i0}\nDialogue: 0,0:00:04.00,0:00:06.00,default,,0,0,0,,Lowercase style line\nDialogue: 0,0:00:07.00,0:00:09.00,Missing,,0,0,0,,Missing style line\nDialogue: 0,0:00:10.00,0:00:12.00,Alt,,0,0,0,,{\\an8\\pos(100,100)}Tagged {\\fs60}big{\\fs40} text\nDialogue: 0,0:01:00.00,0:01:05.50,Default,,0,0,0,,Tiếng Việt 字幕 test\\Nsecond line\n",
+    )
+    .value;
+    let encore_fmt = encore::write_encore(&fmt_src);
+    assert_eq!(encore_fmt.len(), 246);
+    assert!(encore_fmt.starts_with("\u{FEFF}1 00:00:01:00 00:00:03:00 Hello world\r\n"));
+    let ts_fmt = transtation::write_transtation(&fmt_src);
+    assert_eq!(ts_fmt.len(), 300);
+    assert!(ts_fmt.contains("SUB[9 N 00:00:10:00>00:00:12:00]\r\nTagged big text\r\n"));
+    assert!(ts_fmt.ends_with("second line\r\nSUB[\r\n"));
 
     assert_eq!(
         SubtitleFormat::from_path(std::path::Path::new("out.encore.txt")),

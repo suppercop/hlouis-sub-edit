@@ -71,6 +71,10 @@ pub fn merge_settings_file(
 }
 
 fn merge_fields(disk: &mut Value, old: &Value, new: &Value) {
+    merge_fields_with_key(None, disk, old, new);
+}
+
+fn merge_fields_with_key(field_key: Option<&str>, disk: &mut Value, old: &Value, new: &Value) {
     if old == new {
         return;
     }
@@ -92,7 +96,12 @@ fn merge_fields(disk: &mut Value, old: &Value, new: &Value) {
                     if let Some(previous) = old_map.get(key) {
                         if previous != value {
                             if let Some(existing) = disk_map.get_mut(key) {
-                                merge_fields(existing, previous, value);
+                                merge_fields_with_key(
+                                    Some(key.as_str()),
+                                    existing,
+                                    previous,
+                                    value,
+                                );
                             } else {
                                 disk_map.insert(key.clone(), value.clone());
                             }
@@ -104,12 +113,14 @@ fn merge_fields(disk: &mut Value, old: &Value, new: &Value) {
             }
         }
         (Value::Array(old_arr), Value::Array(new_arr)) => {
-            if let Value::Array(disk_arr) = disk
+            if field_key == Some("user_dictionary")
+                && let Value::Array(disk_arr) = disk
                 && old_arr.iter().all(Value::is_string)
                 && new_arr.iter().all(Value::is_string)
                 && disk_arr.iter().all(Value::is_string)
             {
-                // 3-way set-preserving merge for string lists (e.g. `spellcheck.user_dictionary`).
+                // 3-way set-preserving merge for unordered string sets (`spellcheck.user_dictionary`).
+                // Ordered MRU lists such as `file_menu_recent_files` overwrite cleanly in newest-first order.
                 disk_arr.retain(|item| !old_arr.contains(item) || new_arr.contains(item));
                 for item in new_arr {
                     if !old_arr.contains(item) && !disk_arr.contains(item) {
@@ -131,7 +142,7 @@ fn merge_fields(disk: &mut Value, old: &Value, new: &Value) {
                 && old_obj.is_object()
                 && new_obj.is_object()
             {
-                merge_fields(&mut disk_obj, &old_obj, &new_obj);
+                merge_fields_with_key(field_key, &mut disk_obj, &old_obj, &new_obj);
                 if let Ok(reencoded) = serde_json::to_string(&disk_obj) {
                     *disk_s = reencoded;
                     return;
@@ -249,5 +260,44 @@ mod tests {
         let loaded = AppSettings::load_json(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(loaded.timing.adjacent_bias.is_finite());
         assert!(loaded.ui_state.recent_video_for_sub.len() <= MAX_RECENT_VIDEO_FOR_SUB);
+    }
+
+    #[test]
+    fn recent_files_array_preserves_newest_first_order_across_merges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut base = AppSettings::default();
+        let seed: Vec<serde_json::Value> = (1..=10)
+            .rev()
+            .map(|i| serde_json::Value::String(format!("sub_{i:02}.ass")))
+            .collect();
+        base.unknown.insert(
+            "file_menu_recent_files".to_owned(),
+            serde_json::Value::Array(seed),
+        );
+        merge_settings_file(&path, &base, &base).unwrap();
+
+        let mut updated = base.clone();
+        let next_list: Vec<serde_json::Value> = (2..=11)
+            .rev()
+            .map(|i| serde_json::Value::String(format!("sub_{i:02}.ass")))
+            .collect();
+        updated.unknown.insert(
+            "file_menu_recent_files".to_owned(),
+            serde_json::Value::Array(next_list.clone()),
+        );
+        merge_settings_file(&path, &base, &updated).unwrap();
+
+        let loaded = AppSettings::load_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            loaded
+                .unknown
+                .get("file_menu_recent_files")
+                .and_then(|v| v.as_array())
+                .cloned(),
+            Some(next_list),
+            "ordered MRU recent_files must overwrite cleanly rather than unioning stale tail"
+        );
     }
 }

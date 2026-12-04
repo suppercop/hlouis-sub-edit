@@ -106,7 +106,6 @@ impl AppShell {
     pub(crate) fn show_menu_bar(&mut self, ui: &mut Ui, theme_rev: u64) {
         self.cached_menu_labels.sync(&self.catalog);
         self.cached_menu_labels.ensure_galleys(ui, theme_rev);
-        let is_vi = self.catalog.locale() == Locale::Vi;
 
         // Match Aegisub 3.5.1 menu bar horizontal spacing between top-level menu titles.
         ui.spacing_mut().item_spacing.x = 10.0;
@@ -379,203 +378,455 @@ impl AppShell {
                 }
             });
             ui.menu_button(self.cached_menu_labels.title(1), |ui| {
-                if ui.button("Undo").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-edit-undo").unwrap_or("Undo"))
+                    .clicked()
+                {
                     cmd_to_run = Some("edit/undo");
                     ui.close();
                 }
-                if ui.button("Redo").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-edit-redo").unwrap_or("Redo"))
+                    .clicked()
+                {
                     cmd_to_run = Some("edit/redo");
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Paste Lines Over...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-edit-paste-over")
+                            .unwrap_or("Paste Lines Over..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("edit/line/paste/over");
                     ui.close();
                 }
-                ui.menu_button("Join Lines", |ui| {
-                    if ui.button("Concatenate").clicked() {
-                        cmd_to_run = Some("edit/line/join/concatenate");
-                        ui.close();
-                    }
-                    if ui.button("Keep First").clicked() {
-                        cmd_to_run = Some("edit/line/join/keep_first");
-                        ui.close();
-                    }
-                    if ui.button("As Karaoke").clicked() {
-                        cmd_to_run = Some("edit/line/join/as_karaoke");
-                        ui.close();
-                    }
-                });
-                ui.menu_button("Split Line", |ui| {
-                    if ui.button("At Cursor (Estimate Times)").clicked() {
-                        cmd_to_run = Some("edit/line/split/estimate");
-                        ui.close();
-                    }
-                    if ui.button("By \\N Line Break").clicked() {
-                        cmd_to_run = Some("edit/line/split/by_newline");
-                        ui.close();
-                    }
-                    if ui.button("By Karaoke").clicked() {
-                        cmd_to_run = Some("edit/line/split/by_karaoke");
-                        ui.close();
-                    }
-                });
+                ui.menu_button(
+                    self.catalog
+                        .get("menu-edit-join-lines")
+                        .unwrap_or("Join Lines"),
+                    |ui| {
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-edit-join-concat")
+                                    .unwrap_or("Concatenate"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("edit/line/join/concatenate");
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-edit-join-keep-first")
+                                    .unwrap_or("Keep First"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("edit/line/join/keep_first");
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-edit-join-karaoke")
+                                    .unwrap_or("As Karaoke"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("edit/line/join/as_karaoke");
+                            ui.close();
+                        }
+                    },
+                );
+                ui.menu_button(
+                    self.catalog
+                        .get("menu-edit-split-line")
+                        .unwrap_or("Split Line"),
+                    |ui| {
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-edit-split-cursor")
+                                    .unwrap_or("At Cursor (Estimate Times)"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("edit/line/split/estimate");
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-edit-split-newline")
+                                    .unwrap_or("By \\N Line Break"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("edit/line/split/by_newline");
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-edit-split-karaoke")
+                                    .unwrap_or("By Karaoke"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("edit/line/split/by_karaoke");
+                            ui.close();
+                        }
+                    },
+                );
                 ui.separator();
-                if ui.button("Find and Replace...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-edit-find-replace")
+                            .unwrap_or("Find and Replace..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("edit/find_replace");
                     ui.close();
                 }
                 ui.separator();
-                ui.checkbox(&mut self.settings.spellcheck.enabled, "Spell Check");
-                if ui.button("Normalize tone marks").clicked() {
+                ui.checkbox(
+                    &mut self.settings.spellcheck.enabled,
+                    self.catalog
+                        .get("menu-edit-spellcheck")
+                        .unwrap_or("Spell Check"),
+                );
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-edit-normalize-tones")
+                            .unwrap_or("Normalize tone marks"),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("edit/normalize_tone_marks");
                     ui.close();
                 }
-                if ui.button("Normalize tone marks (selected lines)").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-edit-normalize-tones-sel")
+                            .unwrap_or("Normalize tone marks (selected lines)"),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("edit/normalize_tone_marks_selection");
                     ui.close();
                 }
             });
             ui.menu_button(self.cached_menu_labels.title(2), |ui| {
-                if ui.button("Styles Manager...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-sub-styles-manager")
+                            .unwrap_or("Styles Manager..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("tool/styles_manager");
                     ui.close();
                 }
-                if ui.button("Style Editor...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-sub-style-editor")
+                            .unwrap_or("Style Editor..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("tool/style_editor");
                     ui.close();
                 }
-                if ui.button("Resample Resolution...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-sub-resample")
+                            .unwrap_or("Resample Resolution..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("tool/resample");
                     ui.close();
                 }
-                if ui.button("Select Lines...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-sub-select-lines")
+                            .unwrap_or("Select Lines..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("tool/line/select");
                     ui.close();
                 }
-                if ui.button("Sort Lines...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-sub-sort-lines")
+                            .unwrap_or("Sort Lines..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("subtitle/sort/dialog");
                     ui.close();
                 }
-                if ui.button("Fonts Check...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-sub-fonts-check")
+                            .unwrap_or("Fonts Check..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("tool/fonts_collector");
                     ui.close();
                 }
                 ui.separator();
                 ui.menu_button("HLouis", |ui| {
-                    if ui.button("Select Lines by Style (Quick)").clicked() {
+                    if ui
+                        .button(
+                            self.catalog
+                                .get("menu-sub-hlouis-select-quick")
+                                .unwrap_or("Select Lines by Style (Quick)"),
+                        )
+                        .clicked()
+                    {
                         cmd_to_run = Some("hlouis/select_by_style");
                         ui.close();
                     }
-                    if ui.button("Select Lines by Style...").clicked() {
+                    if ui
+                        .button(
+                            self.catalog
+                                .get("menu-sub-hlouis-select-dlg")
+                                .unwrap_or("Select Lines by Style..."),
+                        )
+                        .clicked()
+                    {
                         cmd_to_run = Some("hlouis/select_by_style_dialog");
                         ui.close();
                     }
-                    if ui.button("Clean Whitespace & Line Breaks...").clicked() {
+                    if ui
+                        .button(
+                            self.catalog
+                                .get("menu-sub-hlouis-clean")
+                                .unwrap_or("Clean Whitespace & Line Breaks..."),
+                        )
+                        .clicked()
+                    {
                         cmd_to_run = Some("hlouis/clean_whitespace");
                         ui.close();
                     }
                 });
                 ui.separator();
-                ui.menu_button("Second subtitle", |ui| {
-                    if ui.button("Open...").clicked() {
-                        cmd_to_run = Some("subtitle/second/open");
-                        ui.close();
-                    }
-                    if ui.button("Open from Video (MKV)...").clicked() {
-                        cmd_to_run = Some("subtitle/second/open_video");
-                        ui.close();
-                    }
-                    ui.menu_button("Mode", |ui| {
+                ui.menu_button(
+                    self.catalog
+                        .get("menu-sub-second")
+                        .unwrap_or("Second subtitle"),
+                    |ui| {
                         if ui
-                            .selectable_label(!self.second_sub_ui.editable, "Reference only")
+                            .button(
+                                self.catalog
+                                    .get("menu-sub-second-open")
+                                    .unwrap_or("Open..."),
+                            )
                             .clicked()
                         {
-                            cmd_to_run = Some("subtitle/second/mode_reference");
+                            cmd_to_run = Some("subtitle/second/open");
                             ui.close();
                         }
                         if ui
-                            .selectable_label(self.second_sub_ui.editable, "Editable")
+                            .button(
+                                self.catalog
+                                    .get("menu-sub-second-open-mkv")
+                                    .unwrap_or("Open from Video (MKV)..."),
+                            )
                             .clicked()
                         {
-                            cmd_to_run = Some("subtitle/second/mode_editable");
+                            cmd_to_run = Some("subtitle/second/open_video");
                             ui.close();
                         }
-                    });
-                    if ui
-                        .add_enabled(
-                            self.second_sub_ui.open && self.second_sub_ui.editable,
-                            egui::Button::new("Save second subtitle"),
-                        )
-                        .clicked()
-                    {
-                        cmd_to_run = Some("subtitle/second/save");
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(self.second_sub_ui.open, egui::Button::new("Close"))
-                        .clicked()
-                    {
-                        cmd_to_run = Some("subtitle/second/close");
-                        ui.close();
-                    }
-                });
+                        ui.menu_button(
+                            self.catalog.get("menu-sub-second-mode").unwrap_or("Mode"),
+                            |ui| {
+                                if ui
+                                    .selectable_label(
+                                        !self.second_sub_ui.editable,
+                                        self.catalog
+                                            .get("menu-sub-second-ref")
+                                            .unwrap_or("Reference only"),
+                                    )
+                                    .clicked()
+                                {
+                                    cmd_to_run = Some("subtitle/second/mode_reference");
+                                    ui.close();
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.second_sub_ui.editable,
+                                        self.catalog
+                                            .get("menu-sub-second-edit")
+                                            .unwrap_or("Editable"),
+                                    )
+                                    .clicked()
+                                {
+                                    cmd_to_run = Some("subtitle/second/mode_editable");
+                                    ui.close();
+                                }
+                            },
+                        );
+                        if ui
+                            .add_enabled(
+                                self.second_sub_ui.open && self.second_sub_ui.editable,
+                                egui::Button::new(
+                                    self.catalog
+                                        .get("menu-sub-second-save")
+                                        .unwrap_or("Save second subtitle"),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("subtitle/second/save");
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.second_sub_ui.open,
+                                egui::Button::new(self.catalog.get("btn-close").unwrap_or("Close")),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("subtitle/second/close");
+                            ui.close();
+                        }
+                    },
+                );
             });
             ui.menu_button(self.cached_menu_labels.title(3), |ui| {
-                if ui.button("Shift Times...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-time-shift")
+                            .unwrap_or("Shift Times..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("time/shift");
                     ui.close();
                 }
-                if ui.button("Timing Post-Processor...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-time-tpp")
+                            .unwrap_or("Timing Post-Processor..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("tool/timing_processor");
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Jump to Next Speech").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-time-jump-speech")
+                            .unwrap_or("Jump to Next Speech"),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("timing/jump_to_next_speech");
                     ui.close();
                 }
             });
             ui.menu_button(self.cached_menu_labels.title(4), |ui| {
-                if ui.button("Open Video...").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-vid-open").unwrap_or("Open Video..."))
+                    .clicked()
+                {
                     cmd_to_run = Some("video/open");
                     ui.close();
                 }
-                if ui.button("Close Video").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-vid-close").unwrap_or("Close Video"))
+                    .clicked()
+                {
                     cmd_to_run = Some("video/close");
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Jump To...").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-vid-jump").unwrap_or("Jump To..."))
+                    .clicked()
+                {
                     cmd_to_run = Some("video/jump");
                     ui.close();
                 }
-                if ui.button("Video Details...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-vid-details")
+                            .unwrap_or("Video Details..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("video/details");
                     ui.close();
                 }
-                if ui.button("Check YCbCr Matrix...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-vid-ycbcr")
+                            .unwrap_or("Check YCbCr Matrix..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("video/ycbcr_check");
                     ui.close();
                 }
                 let detach_lbl = if self.layout_state.detached_video.detached {
-                    "Re-attach Video"
+                    self.catalog
+                        .get("menu-vid-reattach")
+                        .unwrap_or("Re-attach Video")
                 } else {
-                    "Detach Video"
+                    self.catalog
+                        .get("menu-vid-detach")
+                        .unwrap_or("Detach Video")
                 };
                 if ui.button(detach_lbl).clicked() {
                     cmd_to_run = Some("video/detach");
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Open Keyframes...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-vid-kf-open")
+                            .unwrap_or("Open Keyframes..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("video/keyframes/open");
                     ui.close();
                 }
                 if ui
                     .add_enabled(
                         !self.loaded_keyframes.is_empty(),
-                        egui::Button::new("Save Keyframes..."),
+                        egui::Button::new(
+                            self.catalog
+                                .get("menu-vid-kf-save")
+                                .unwrap_or("Save Keyframes..."),
+                        ),
                     )
                     .clicked()
                 {
@@ -585,7 +836,11 @@ impl AppShell {
                 if ui
                     .add_enabled(
                         !self.loaded_keyframes.is_empty() || self.keyframes_path.is_some(),
-                        egui::Button::new("Close Keyframes"),
+                        egui::Button::new(
+                            self.catalog
+                                .get("menu-vid-kf-close")
+                                .unwrap_or("Close Keyframes"),
+                        ),
                     )
                     .clicked()
                 {
@@ -593,24 +848,49 @@ impl AppShell {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Open Timecodes...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-vid-tc-open")
+                            .unwrap_or("Open Timecodes..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("video/timecodes/open");
                     ui.close();
                 }
-                if ui.button("Save Timecodes...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-vid-tc-save")
+                            .unwrap_or("Save Timecodes..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("video/timecodes/save");
                     ui.close();
                 }
-                if ui.button("Close Timecodes").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-vid-tc-close")
+                            .unwrap_or("Close Timecodes"),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("video/timecodes/close");
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Zoom Fit").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-vid-zoom-fit").unwrap_or("Zoom Fit"))
+                    .clicked()
+                {
                     self.video.zoom_mode = ui_video::ZoomMode::Fit;
                     self.video_split = VideoSplit::Auto;
                     ui.close();
                 }
+                let zoom_pfx = self.catalog.get("menu-vid-zoom-prefix").unwrap_or("Zoom");
                 for (tenths, label) in [
                     (250u16, "25%"),
                     (375, "37.5%"),
@@ -620,7 +900,7 @@ impl AppShell {
                     (1500, "150%"),
                     (2000, "200%"),
                 ] {
-                    if ui.button(format!("Zoom {label}")).clicked() {
+                    if ui.button(format!("{zoom_pfx} {label}")).clicked() {
                         self.video.zoom_tenths = tenths;
                         self.video.zoom_mode = ui_video::ZoomMode::Fixed;
                         self.video_split = VideoSplit::Auto;
@@ -630,37 +910,76 @@ impl AppShell {
                 ui.separator();
                 let mut sd_enabled = self.settings.video.scene_detection;
                 if ui
-                    .checkbox(&mut sd_enabled, "Background Scene Detection")
+                    .checkbox(
+                        &mut sd_enabled,
+                        self.catalog
+                            .get("menu-vid-scene-detect")
+                            .unwrap_or("Background Scene Detection"),
+                    )
                     .changed()
                 {
                     cmd_to_run = Some("video/scene_detection/toggle");
                     ui.close();
                 }
-                if ui.button("Align Subtitle to Video").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-vid-align")
+                            .unwrap_or("Align Subtitle to Video"),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("video/align");
                     ui.close();
                 }
             });
             ui.menu_button(self.cached_menu_labels.title(5), |ui| {
-                if ui.button("Open Audio...").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-aud-open").unwrap_or("Open Audio..."))
+                    .clicked()
+                {
                     cmd_to_run = Some("audio/open");
                     ui.close();
                 }
-                if ui.button("Close Audio").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-aud-close").unwrap_or("Close Audio"))
+                    .clicked()
+                {
                     cmd_to_run = Some("audio/close");
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Waveform Mode").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-aud-waveform")
+                            .unwrap_or("Waveform Mode"),
+                    )
+                    .clicked()
+                {
                     self.audio.spectrum_mode = false;
                     ui.close();
                 }
-                if ui.button("Spectrum Mode").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-aud-spectrum")
+                            .unwrap_or("Spectrum Mode"),
+                    )
+                    .clicked()
+                {
                     self.audio.spectrum_mode = true;
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Toggle Karaoke Mode").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-aud-karaoke")
+                            .unwrap_or("Toggle Karaoke Mode"),
+                    )
+                    .clicked()
+                {
                     self.audio.karaoke_mode = !self.audio.karaoke_mode;
                     ui.close();
                 }
@@ -718,11 +1037,25 @@ impl AppShell {
                 }
             });
             ui.menu_button(self.cached_menu_labels.title(6), |ui| {
-                if ui.button("Apply Karaoke Template...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-auto-kara-templater")
+                            .unwrap_or("Apply Karaoke Template..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("automation/kara_templater");
                     ui.close();
                 }
-                if ui.button("Template Doctor...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-auto-doctor")
+                            .unwrap_or("Template Doctor..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("automation/template_doctor");
                     ui.close();
                 }
@@ -730,19 +1063,39 @@ impl AppShell {
             let mut next_theme: Option<ThemeSpec> = None;
             let mut next_locale: Option<Locale> = None;
             ui.menu_button(self.cached_menu_labels.title(7), |ui| {
-                if ui.button("Full View").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-view-full").unwrap_or("Full View"))
+                    .clicked()
+                {
                     cmd_to_run = Some("app/display/full");
                     ui.close();
                 }
-                if ui.button("Video & Subs").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-view-standard")
+                            .unwrap_or("Video & Subs"),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("app/display/standard");
                     ui.close();
                 }
-                if ui.button("Audio & Subs").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-view-audio-subs")
+                            .unwrap_or("Audio & Subs"),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("app/display/audio_subs");
                     ui.close();
                 }
-                if ui.button("Subs Only").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-view-subs").unwrap_or("Subs Only"))
+                    .clicked()
+                {
                     cmd_to_run = Some("app/display/subs");
                     ui.close();
                 }
@@ -787,46 +1140,68 @@ impl AppShell {
                         ui.close();
                     }
                 });
-                ui.menu_button("Layout Presets", |ui| {
-                    let names: Vec<(String, bool)> = self
-                        .layout_presets
-                        .presets
-                        .iter()
-                        .map(|p| (p.name.clone(), p.builtin))
-                        .collect();
-                    for (name, builtin) in names {
+                ui.menu_button(
+                    self.catalog
+                        .get("menu-view-layout-presets")
+                        .unwrap_or("Layout Presets"),
+                    |ui| {
+                        let names: Vec<(String, bool)> = self
+                            .layout_presets
+                            .presets
+                            .iter()
+                            .map(|p| (p.name.clone(), p.builtin))
+                            .collect();
+                        let del_lbl = self.catalog.get("btn-delete").unwrap_or("Delete");
+                        for (name, builtin) in names {
+                            ui.horizontal(|ui| {
+                                let active = self.layout_presets.active_preset == name;
+                                if ui.selectable_label(active, &name).clicked() {
+                                    let _ = self
+                                        .layout_presets
+                                        .apply_preset(&name, &mut self.layout_state);
+                                    ui.close();
+                                }
+                                if !builtin && ui.small_button(del_lbl).clicked() {
+                                    let _ = self.layout_presets.delete_preset(&name);
+                                }
+                            });
+                        }
+                        ui.separator();
                         ui.horizontal(|ui| {
-                            let active = self.layout_presets.active_preset == name;
-                            if ui.selectable_label(active, &name).clicked() {
-                                let _ = self
-                                    .layout_presets
-                                    .apply_preset(&name, &mut self.layout_state);
-                                ui.close();
-                            }
-                            if !builtin && ui.small_button("Delete").clicked() {
-                                let _ = self.layout_presets.delete_preset(&name);
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.layout_presets.new_preset_name,
+                                )
+                                .hint_text(
+                                    self.catalog
+                                        .get("menu-view-preset-hint")
+                                        .unwrap_or("Preset name..."),
+                                )
+                                .desired_width(110.0),
+                            );
+                            if ui
+                                .button(self.catalog.get("btn-save").unwrap_or("Save"))
+                                .clicked()
+                            {
+                                let n = self.layout_presets.new_preset_name.clone();
+                                if self.layout_presets.save_preset(&n, self.layout_state) {
+                                    self.layout_presets.new_preset_name.clear();
+                                }
                             }
                         });
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.layout_presets.new_preset_name)
-                                .hint_text("Preset name...")
-                                .desired_width(110.0),
-                        );
-                        if ui.button("Save").clicked() {
-                            let n = self.layout_presets.new_preset_name.clone();
-                            if self.layout_presets.save_preset(&n, self.layout_state) {
-                                self.layout_presets.new_preset_name.clear();
-                            }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-view-reset-layout")
+                                    .unwrap_or("Reset Classic 3.2.2"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("app/layout/reset");
+                            ui.close();
                         }
-                    });
-                    if ui.button("Reset Classic 3.2.2").clicked() {
-                        cmd_to_run = Some("app/layout/reset");
-                        ui.close();
-                    }
-                });
+                    },
+                );
                 ui.separator();
                 ui.menu_button(
                     self.catalog.get("menu-view-theme").unwrap_or("Theme"),
@@ -898,16 +1273,19 @@ impl AppShell {
                         }
                     },
                 );
-                ui.menu_button(if is_vi { "Ngôn ngữ" } else { "Language" }, |ui| {
-                    if ui.button("English").clicked() {
-                        next_locale = Some(Locale::En);
-                        ui.close();
-                    }
-                    if ui.button("Tiếng Việt").clicked() {
-                        next_locale = Some(Locale::Vi);
-                        ui.close();
-                    }
-                });
+                ui.menu_button(
+                    self.catalog.get("menu-view-language").unwrap_or("Language"),
+                    |ui| {
+                        if ui.button("English").clicked() {
+                            next_locale = Some(Locale::En);
+                            ui.close();
+                        }
+                        if ui.button("Tiếng Việt").clicked() {
+                            next_locale = Some(Locale::Vi);
+                            ui.close();
+                        }
+                    },
+                );
                 ui.separator();
                 if ui
                     .button(
@@ -958,8 +1336,10 @@ impl AppShell {
             if let Some((path, exists)) = recent_clicked {
                 if exists {
                     self.file_menu.pending_recent_open = Some(path);
-                    self.pending_commands
-                        .push("subtitle/open/recent".to_owned());
+                    if !self.try_handle_file_menu_command("subtitle/open/recent") {
+                        self.pending_commands
+                            .push("subtitle/open/recent".to_owned());
+                    }
                 } else {
                     self.file_menu.remove_recent(&path);
                     let path_str = path.display().to_string();
@@ -974,7 +1354,9 @@ impl AppShell {
                     self.status_message = msg;
                 }
             }
-            if let Some(cmd) = cmd_to_run {
+            if let Some(cmd) = cmd_to_run
+                && !self.try_handle_file_menu_command(cmd)
+            {
                 self.execute_command(cmd);
             }
         });

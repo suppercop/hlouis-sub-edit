@@ -424,6 +424,9 @@ impl EditorApp {
         self.shell.set_video_sar(meta.sar.0, meta.sar.1);
         self.refresh_markers(&meta.keyframes, &meta.timecodes);
         crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
+        if !refined {
+            crate::file_menu::on_video_attached(self);
+        }
         if self.shell.settings.video.scene_detection {
             self.maybe_start_scene_detection();
         }

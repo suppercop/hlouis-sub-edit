@@ -281,6 +281,7 @@ struct StaticGalleys {
 #[derive(Default)]
 struct FontsCheckUiCache {
     epoch: GalleyEpoch,
+    last_pass: u64,
     static_key: Option<StaticCacheKey>,
     statics: Option<StaticGalleys>,
     dynamic_key: Option<DynamicCacheKey>,
@@ -494,7 +495,7 @@ impl FontsCheckUiCache {
 
 /// Lightweight radio button rendered directly on `ui` using a cached `Galley`, avoiding
 /// per-frame `WidgetText` wrapping and `add_enabled` child `Ui` scopes.
-fn fast_radio(ui: &mut Ui, selected: bool, enabled: bool, galley: &Arc<Galley>) -> bool {
+fn fast_radio(ui: &mut Ui, selected: bool, enabled: bool, galley: &Arc<Galley>) -> egui::Response {
     let icon_size = ui.spacing().icon_width;
     let icon_spacing = ui.spacing().icon_spacing;
     let size = Vec2::new(
@@ -529,7 +530,7 @@ fn fast_radio(ui: &mut Ui, selected: bool, enabled: bool, galley: &Arc<Galley>) 
         );
         painter.galley(text_pos, Arc::clone(galley), visuals.text_color());
     }
-    enabled && resp.clicked()
+    resp
 }
 
 /// Lightweight non-editable destination box painted directly without a nested `egui::Frame`.
@@ -621,6 +622,9 @@ pub fn show_fonts_check(
     FONTS_CHECK_UI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.sync(ui, state, catalog);
+        let cur_pass = ui.ctx().cumulative_pass_nr();
+        let just_opened = cur_pass.saturating_sub(cache.last_pass) > 1;
+        cache.last_pass = cur_pass;
         let Some(ref st) = cache.statics else {
             return;
         };
@@ -633,12 +637,16 @@ pub fn show_fonts_check(
         let bg_action = ui.painter().add(Shape::Noop);
         let act_top = ui.cursor().min;
         paint_galley_line(ui, &st.action_group);
-        if fast_radio(
+        let r0 = fast_radio(
             ui,
             state.mode == FontsCollectorMode::CheckOnly,
             true,
             &st.mode_check,
-        ) {
+        );
+        if just_opened {
+            r0.request_focus();
+        }
+        if r0.clicked() {
             state.mode = FontsCollectorMode::CheckOnly;
         }
         if fast_radio(
@@ -646,7 +654,9 @@ pub fn show_fonts_check(
             state.mode == FontsCollectorMode::CopyToFolder,
             true,
             &st.mode_folder,
-        ) {
+        )
+        .clicked()
+        {
             state.mode = FontsCollectorMode::CopyToFolder;
         }
         if fast_radio(
@@ -654,7 +664,10 @@ pub fn show_fonts_check(
             state.mode == FontsCollectorMode::CopyToScriptFolder,
             !state.is_untitled,
             &st.mode_script_folder,
-        ) {
+        )
+        .clicked()
+            && !state.is_untitled
+        {
             state.mode = FontsCollectorMode::CopyToScriptFolder;
         }
         if fast_radio(
@@ -662,7 +675,9 @@ pub fn show_fonts_check(
             state.mode == FontsCollectorMode::CopyToZip,
             true,
             &st.mode_zip,
-        ) {
+        )
+        .clicked()
+        {
             state.mode = FontsCollectorMode::CopyToZip;
         }
         if fast_radio(
@@ -670,7 +685,9 @@ pub fn show_fonts_check(
             state.mode == FontsCollectorMode::AttachToSubtitles,
             true,
             &st.mode_attach,
-        ) {
+        )
+        .clicked()
+        {
             state.mode = FontsCollectorMode::AttachToSubtitles;
         }
         let act_rect = egui::Rect::from_min_max(
@@ -729,10 +746,11 @@ pub fn show_fonts_check(
         );
         ui.add_space(4.0);
 
-        // 3. Log group (only allocate ScrollArea when content exceeds 8 items)
+        // 3. Log box (tall sunken panel matching Aegisub 3.5.1; zero ScrollArea when <= 8 items)
+        paint_galley_line(ui, &st.log_group);
+        let bg_log_fill = ui.painter().add(Shape::Noop);
         let bg_log = ui.painter().add(Shape::Noop);
         let log_top = ui.cursor().min;
-        paint_galley_line(ui, &st.log_group);
         let total_log_items = cache.log_galleys.len() + cache.jump_galleys.len();
         if total_log_items <= 8 {
             if cache.log_galleys.is_empty() {
@@ -752,11 +770,20 @@ pub fn show_fonts_check(
                     }
                 }
             }
+            let min_bottom = log_top.y + 135.0;
+            if ui.cursor().min.y < min_bottom {
+                let _ = ui.allocate_exact_size(
+                    Vec2::new(1.0, min_bottom - ui.cursor().min.y),
+                    Sense::hover(),
+                );
+            }
         } else {
             ScrollArea::vertical()
                 .id_salt("hlouis_missing_fonts_scroll")
-                .max_height(180.0)
+                .min_scrolled_height(135.0)
+                .max_height(190.0)
                 .show(ui, |ui| {
+                    ui.set_min_width(avail_w - 8.0);
                     for g in &cache.log_galleys {
                         paint_galley_line(ui, g);
                     }
@@ -772,7 +799,14 @@ pub fn show_fonts_check(
         }
         let log_rect = egui::Rect::from_min_max(
             log_top - Vec2::splat(2.0),
-            egui::pos2(log_top.x + avail_w, ui.cursor().min.y),
+            egui::pos2(
+                log_top.x + avail_w,
+                ui.cursor().min.y.max(log_top.y + 135.0),
+            ),
+        );
+        ui.painter().set(
+            bg_log_fill,
+            Shape::rect_filled(log_rect, group_radius, ui.visuals().extreme_bg_color),
         );
         ui.painter().set(
             bg_log,
@@ -784,21 +818,24 @@ pub fn show_fonts_check(
             ),
         );
 
-        ui.separator();
-        ui.horizontal(|ui| {
-            if fast_button(ui, true, &st.start_btn) {
-                if let Some(prov) = provider {
-                    state.run_check_localized(script, prov, catalog);
+        ui_theme::fast_dialog_footer_right(
+            ui,
+            &[&st.start_btn, &st.cancel_btn, &st.help_btn],
+            |ui| {
+                if ui_theme::fast_dialog_button(ui, true, &st.start_btn, true).clicked() {
+                    if let Some(prov) = provider {
+                        state.run_check_localized(script, prov, catalog);
+                    }
+                    action = FontsCheckAction::Start;
                 }
-                action = FontsCheckAction::Start;
-            }
-            if fast_button(ui, true, &st.cancel_btn) {
-                action = FontsCheckAction::Close;
-            }
-            if fast_button(ui, true, &st.help_btn) {
-                action = FontsCheckAction::Help;
-            }
-        });
+                if ui_theme::fast_dialog_button(ui, true, &st.cancel_btn, false).clicked() {
+                    action = FontsCheckAction::Close;
+                }
+                if ui_theme::fast_dialog_button(ui, true, &st.help_btn, false).clicked() {
+                    action = FontsCheckAction::Help;
+                }
+            },
+        );
     });
 
     if action == FontsCheckAction::None && ui.input(|i| i.key_pressed(egui::Key::Escape)) {

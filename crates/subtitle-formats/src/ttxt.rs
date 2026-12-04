@@ -356,7 +356,7 @@ pub fn open_ttxt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormat
             }
             extract_xml_attr(attrs, "text").unwrap_or("")
         } else if self_closing {
-            ""
+            extract_xml_attr(attrs, "text").unwrap_or("")
         } else if let Some(rel_close) = body[pos..].find("</TextSample>") {
             let content = &body[pos..pos + rel_close];
             pos += rel_close + "</TextSample>".len();

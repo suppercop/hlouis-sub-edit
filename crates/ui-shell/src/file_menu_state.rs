@@ -3,7 +3,7 @@
 //! and File modal dialogs (Error loading file, `MicroDVD` FPS, Text Import Options, non-ASS Save As notice).
 
 use crate::AppShell;
-use egui::{Align2, Order, Rect, Stroke, TextureHandle, TextureId, TextureOptions, Ui, Vec2};
+use egui::{Rect, TextureHandle, TextureId, TextureOptions, Ui, Vec2};
 use recovery::{OpenAutosaveAction, OpenAutosaveDialogState, show_open_autosave_dialog};
 use std::path::{Path, PathBuf};
 const AEGISUB_FPS_CHOICES: [(&str, Option<f64>); 12] = [
@@ -24,7 +24,7 @@ use theme::Palette;
 use ui_dialogs::{ActiveDialog, DialogAction, HelpTopic};
 use ui_dialogs_extra::ExportDialogAction;
 use ui_theme::icon_atlas::slot_uv;
-use ui_theme::{FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas, rgba};
+use ui_theme::{FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas};
 
 /// Owner-decided Recent menu cap (10 most recently opened subtitle files, newest first).
 pub const MAX_RECENT_FILES: usize = 10;
@@ -508,46 +508,85 @@ impl AppShell {
                 .unwrap_or("Save as non-ASS format")
                 .to_owned(),
         };
-        let def_size = match &modal {
-            FileModal::ErrorLoading { .. } => Vec2::new(420.0, 150.0),
-            FileModal::MicroDvdFps { .. } => Vec2::new(340.0, 140.0),
-            FileModal::TxtImportOptions { .. } => Vec2::new(360.0, 180.0),
-            FileModal::NonAssSaveNotice { .. } => Vec2::new(440.0, 175.0),
-        };
-        let screen_center = ui.ctx().content_rect().center();
-        let frame = egui::Frame::window(ui.style())
-            .fill(rgba(pal.dialog_bg))
-            .stroke(Stroke::new(1.0, rgba(pal.border)));
-        let mut still_open = true;
-        let mut close_modal = false;
-        let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+        let close_label = self
+            .catalog
+            .get("dlg-close-window")
+            .unwrap_or("Close window")
+            .to_owned();
+        let ok_lbl = self.catalog.get("btn-ok").unwrap_or("OK").to_owned();
+        let cancel_lbl = self
+            .catalog
+            .get("btn-cancel")
+            .unwrap_or("Cancel")
+            .to_owned();
+        let save_lbl = self.catalog.get("btn-save").unwrap_or("Save").to_owned();
+        let fps_prompt = self
+            .catalog
+            .get("dlg-microdvd-fps-prompt")
+            .unwrap_or("Please choose the appropriate FPS for the subtitles:")
+            .to_owned();
+        let fps_from_video = self
+            .catalog
+            .get("dlg-microdvd-fps-from-video")
+            .unwrap_or("From video (VFR)")
+            .to_owned();
+        let txt_actor_lbl = self
+            .catalog
+            .get("dlg-txt-import-actor-sep")
+            .unwrap_or("Actor separator:")
+            .to_owned();
+        let txt_comment_lbl = self
+            .catalog
+            .get("dlg-txt-import-comment-starter")
+            .unwrap_or("Comment starter:")
+            .to_owned();
+        let txt_blank_lbl = self
+            .catalog
+            .get("dlg-txt-import-include-blank")
+            .unwrap_or("Include blank lines")
+            .to_owned();
+        let non_ass_msg = self
+            .catalog
+            .get("dlg-non-ass-save-message")
+            .unwrap_or("Saving to this format may lose ASS styling, formatting, and script metadata. Your active document will stay as ASS in memory.")
+            .to_owned();
+        let non_ass_dont_show = self
+            .catalog
+            .get("dlg-non-ass-save-dont-show")
+            .unwrap_or("Do not show this notice again")
+            .to_owned();
 
-        egui::Window::new(title)
-            .id(ui.make_persistent_id("hlouis_file_modal_win"))
-            .open(&mut still_open)
-            .order(Order::Foreground)
-            .frame(frame)
-            .pivot(Align2::LEFT_TOP)
-            .default_pos(screen_center - def_size * 0.5)
-            .default_size(def_size)
-            .collapsible(false)
-            .resizable(false)
-            .show(ui.ctx(), |ui| match &modal {
+        let def_size = match &modal {
+            FileModal::ErrorLoading { .. } => Vec2::new(420.0, 155.0),
+            FileModal::MicroDvdFps { .. } => Vec2::new(340.0, 320.0),
+            FileModal::TxtImportOptions { .. } => Vec2::new(370.0, 210.0),
+            FileModal::NonAssSaveNotice { .. } => Vec2::new(450.0, 195.0),
+        };
+        let mut close_modal = false;
+        let cur_pass = ui.ctx().cumulative_pass_nr();
+        let focus_id = ui.make_persistent_id("hlouis_file_modal_last_pass");
+        let prev_pass = ui.ctx().data(|d| d.get_temp::<u64>(focus_id)).unwrap_or(0);
+        let just_opened = cur_pass.saturating_sub(prev_pass) > 1;
+        ui.ctx().data_mut(|d| d.insert_temp(focus_id, cur_pass));
+
+        let (_, closed_x) = ui_theme::show_modal_dialog_window(
+            ui.ctx(),
+            ui.make_persistent_id("hlouis_file_modal_win"),
+            &title,
+            &close_label,
+            def_size,
+            false,
+            pal,
+            |ui| match &modal {
                 FileModal::ErrorLoading { message, .. } => {
                     ui.label(message);
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        let ok = ui.button(self.catalog.get("btn-ok").unwrap_or("OK"));
-                        if ok.clicked()
-                            || ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                            })
-                        {
-                            close_modal = true;
-                        }
+                    let esc = ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                     });
+                    if ui_theme::dialog_footer_buttons(ui, [(&ok_lbl, true, true)])[0] || esc {
+                        close_modal = true;
+                    }
                 }
                 FileModal::MicroDvdFps {
                     path,
@@ -555,130 +594,129 @@ impl AppShell {
                     is_save,
                     is_second,
                 } => {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            self.catalog
-                                .get("dlg-microdvd-fps-label")
-                                .unwrap_or("Framerate (FPS):"),
-                        );
-                        let current_label = if self.file_menu.microdvd_fps_index == 0 {
-                            self.catalog
-                                .get("dlg-microdvd-fps-from-video")
-                                .unwrap_or("From video (VFR)")
-                        } else {
-                            AEGISUB_FPS_CHOICES
-                                .get(self.file_menu.microdvd_fps_index)
-                                .map_or("23.976", |c| c.0)
-                        };
-                        egui::ComboBox::from_id_salt("microdvd_fps_combo")
-                            .selected_text(current_label)
-                            .show_ui(ui, |ui| {
+                    ui.label(&fps_prompt);
+                    ui.add_space(4.0);
+                    let count = AEGISUB_FPS_CHOICES.len();
+                    let cur = self
+                        .file_menu
+                        .microdvd_fps_index
+                        .min(count.saturating_sub(1));
+                    let mut next = cur;
+                    let mut moved_by_key = false;
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                    {
+                        next = (cur + 1).min(count - 1);
+                        moved_by_key = true;
+                    } else if ui
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                    {
+                        next = cur.saturating_sub(1);
+                        moved_by_key = true;
+                    } else if ui
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home))
+                    {
+                        next = 0;
+                        moved_by_key = true;
+                    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End))
+                    {
+                        next = count - 1;
+                        moved_by_key = true;
+                    }
+                    self.file_menu.microdvd_fps_index = next;
+
+                    let mut confirm = false;
+                    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("microdvd_fps_list")
+                            .min_scrolled_height(175.0)
+                            .max_height(190.0)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 for (idx, choice) in AEGISUB_FPS_CHOICES.iter().enumerate() {
                                     let lbl = if idx == 0 {
-                                        self.catalog
-                                            .get("dlg-microdvd-fps-from-video")
-                                            .unwrap_or("From video (VFR)")
+                                        fps_from_video.as_str()
                                     } else {
                                         choice.0
                                     };
-                                    ui.selectable_value(
-                                        &mut self.file_menu.microdvd_fps_index,
-                                        idx,
-                                        lbl,
-                                    );
+                                    let selected = self.file_menu.microdvd_fps_index == idx;
+                                    let resp = ui.selectable_label(selected, lbl);
+                                    if just_opened && selected {
+                                        resp.request_focus();
+                                    }
+                                    if moved_by_key && selected {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if resp.clicked() {
+                                        self.file_menu.microdvd_fps_index = idx;
+                                    }
+                                    if resp.double_clicked() {
+                                        self.file_menu.microdvd_fps_index = idx;
+                                        confirm = true;
+                                    }
                                 }
                             });
                     });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    let popup_now = egui::Popup::is_any_open(ui.ctx());
-                    let enter = !popup_was_open
-                        && !popup_now
-                        && ui.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                        });
-                    let esc = !popup_was_open
-                        && !popup_now
-                        && ui.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                        });
-                    ui.horizontal(|ui| {
-                        if ui.button(self.catalog.get("btn-ok").unwrap_or("OK")).clicked() || enter
-                        {
-                            let fps = AEGISUB_FPS_CHOICES
-                                .get(self.file_menu.microdvd_fps_index)
-                                .and_then(|c| c.1);
-                            self.file_menu.confirmed_microdvd =
-                                Some((path.clone(), encoding.clone(), fps, *is_save, *is_second));
-                            self.pending_commands
-                                .push("file/microdvd_fps_confirmed".to_owned());
-                            close_modal = true;
-                        }
-                        if ui
-                            .button(self.catalog.get("btn-cancel").unwrap_or("Cancel"))
-                            .clicked()
-                            || esc
-                        {
-                            close_modal = true;
-                        }
-                    });
+                    let enter =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let esc =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let [ok_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [(&ok_lbl, true, true), (&cancel_lbl, true, false)],
+                    );
+                    if ok_clicked || confirm || enter {
+                        let fps = AEGISUB_FPS_CHOICES
+                            .get(self.file_menu.microdvd_fps_index)
+                            .and_then(|c| c.1);
+                        self.file_menu.confirmed_microdvd =
+                            Some((path.clone(), encoding.clone(), fps, *is_save, *is_second));
+                        self.pending_commands
+                            .push("file/microdvd_fps_confirmed".to_owned());
+                        close_modal = true;
+                    } else if cancel_clicked || esc {
+                        close_modal = true;
+                    }
                 }
                 FileModal::TxtImportOptions { path, encoding } => {
                     egui::Grid::new("txt_import_grid")
                         .num_columns(2)
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label(
-                                self.catalog
-                                    .get("dlg-txt-import-actor-sep")
-                                    .unwrap_or("Actor separator:"),
-                            );
-                            ui.text_edit_singleline(&mut self.file_menu.txt_actor_separator);
+                            ui.label(&txt_actor_lbl);
+                            let r =
+                                ui.text_edit_singleline(&mut self.file_menu.txt_actor_separator);
+                            if just_opened {
+                                r.request_focus();
+                            }
                             ui.end_row();
-                            ui.label(
-                                self.catalog
-                                    .get("dlg-txt-import-comment-starter")
-                                    .unwrap_or("Comment starter:"),
-                            );
+                            ui.label(&txt_comment_lbl);
                             ui.text_edit_singleline(&mut self.file_menu.txt_comment_starter);
                             ui.end_row();
                         });
-                    ui.checkbox(
-                        &mut self.file_menu.txt_include_blank_lines,
-                        self.catalog
-                            .get("dlg-txt-import-include-blank")
-                            .unwrap_or("Include blank lines"),
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.file_menu.txt_include_blank_lines, &txt_blank_lbl);
+                    let enter =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let esc =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let [ok_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [(&ok_lbl, true, true), (&cancel_lbl, true, false)],
                     );
-                    ui.add_space(8.0);
-                    ui.separator();
-                    let enter = ui.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                    });
-                    let esc = ui.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button(self.catalog.get("btn-ok").unwrap_or("OK")).clicked() || enter
-                        {
-                            self.file_menu.confirmed_txt_import = Some((
-                                path.clone(),
-                                encoding.clone(),
-                                self.file_menu.txt_actor_separator.clone(),
-                                self.file_menu.txt_comment_starter.clone(),
-                                self.file_menu.txt_include_blank_lines,
-                            ));
-                            self.pending_commands
-                                .push("file/txt_import_confirmed".to_owned());
-                            close_modal = true;
-                        }
-                        if ui
-                            .button(self.catalog.get("btn-cancel").unwrap_or("Cancel"))
-                            .clicked()
-                            || esc
-                        {
-                            close_modal = true;
-                        }
-                    });
+                    if ok_clicked || enter {
+                        self.file_menu.confirmed_txt_import = Some((
+                            path.clone(),
+                            encoding.clone(),
+                            self.file_menu.txt_actor_separator.clone(),
+                            self.file_menu.txt_comment_starter.clone(),
+                            self.file_menu.txt_include_blank_lines,
+                        ));
+                        self.pending_commands
+                            .push("file/txt_import_confirmed".to_owned());
+                        close_modal = true;
+                    } else if cancel_clicked || esc {
+                        close_modal = true;
+                    }
                 }
                 FileModal::NonAssSaveNotice {
                     dest,
@@ -686,55 +724,37 @@ impl AppShell {
                     is_second,
                     microdvd_fps,
                 } => {
-                    ui.label(self.catalog.get("dlg-non-ass-save-message").unwrap_or(
-                        "Saving to this format may lose ASS styling, formatting, and script metadata. Your active document will stay as ASS in memory.",
-                    ));
+                    ui.label(&non_ass_msg);
                     ui.add_space(6.0);
                     ui.checkbox(
                         &mut self.file_menu.non_ass_dont_show_again,
-                        self.catalog
-                            .get("dlg-non-ass-save-dont-show")
-                            .unwrap_or("Do not show this notice again"),
+                        &non_ass_dont_show,
                     );
-                    ui.add_space(8.0);
-                    ui.separator();
-                    let enter = ui.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                    });
-                    let esc = ui.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(self.catalog.get("btn-save").unwrap_or("Save"))
-                            .clicked()
-                            || enter
-                        {
-                            if self.file_menu.non_ass_dont_show_again {
-                                self.file_menu.suppress_non_ass_save_notice = true;
-                            }
-                            self.file_menu.confirmed_non_ass_save = Some((
-                                dest.clone(),
-                                encoding.clone(),
-                                *is_second,
-                                *microdvd_fps,
-                            ));
-                            self.pending_commands
-                                .push("file/non_ass_save_confirmed".to_owned());
-                            close_modal = true;
+                    let enter =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let esc =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let [save_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [(&save_lbl, true, true), (&cancel_lbl, true, false)],
+                    );
+                    if save_clicked || enter {
+                        if self.file_menu.non_ass_dont_show_again {
+                            self.file_menu.suppress_non_ass_save_notice = true;
                         }
-                        if ui
-                            .button(self.catalog.get("btn-cancel").unwrap_or("Cancel"))
-                            .clicked()
-                            || esc
-                        {
-                            close_modal = true;
-                        }
-                    });
+                        self.file_menu.confirmed_non_ass_save =
+                            Some((dest.clone(), encoding.clone(), *is_second, *microdvd_fps));
+                        self.pending_commands
+                            .push("file/non_ass_save_confirmed".to_owned());
+                        close_modal = true;
+                    } else if cancel_clicked || esc {
+                        close_modal = true;
+                    }
                 }
-            });
+            },
+        );
 
-        if !still_open || close_modal {
+        if closed_x || close_modal {
             self.file_menu.modal = None;
         }
     }

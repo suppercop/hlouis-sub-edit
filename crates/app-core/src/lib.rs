@@ -630,6 +630,43 @@ impl EditorApp {
         Ok(true)
     }
 
+    /// Returns the delay until the next due autosave snapshot (plus a 5ms timer slack) or worker
+    /// poll while idle, or `None` when no autosave work is pending so clean idle sessions emit
+    /// zero timer wakeups.
+    #[must_use]
+    pub fn next_autosave_repaint_delay(&self, now_ns: u64) -> Option<std::time::Duration> {
+        if !self.shell.settings.autosave.enabled || self.shell.autosave_interval_ns == 0 {
+            return None;
+        }
+        let interval_ns = self.shell.autosave_interval_ns;
+        let main_rem = self.shell.doc.is_autosave_dirty().then(|| {
+            interval_ns.saturating_sub(now_ns.saturating_sub(self.shell.last_autosave_ns))
+        });
+        let sec_rem = self
+            .second_sub
+            .as_ref()
+            .filter(|s| {
+                s.has_unsaved_changes() && s.autosave_enqueued_commit != Some(s.doc.commit_id())
+            })
+            .map(|_| {
+                interval_ns.saturating_sub(now_ns.saturating_sub(self.second_sub_last_autosave_ns))
+            });
+        let earliest_rem = match (main_rem, sec_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(rem_ns) = earliest_rem {
+            Some(
+                std::time::Duration::from_nanos(rem_ns)
+                    .saturating_add(std::time::Duration::from_millis(5)),
+            )
+        } else if self.autosave_in_flight > 0 {
+            Some(std::time::Duration::from_millis(25))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn ensure_autosave_worker(&mut self) -> Result<&AutosaveWorker, AppError> {
         self.autosave_cfg.max_age_days = self.shell.settings.autosave.max_age_days;
         self.autosave_cfg.max_keep = self.shell.settings.autosave.keep_count.max(1);
@@ -858,18 +895,42 @@ impl EditorApp {
         Ok(())
     }
 
+    /// Returns `true` when any modal prompt or dialog window is currently active.
+    #[must_use]
+    pub fn has_open_modal_dialog(&self) -> bool {
+        self.notice.is_some()
+            || self.first_run_import.prompt_open
+            || self.pending_remembered_video.is_some()
+            || self.second_sub_close_prompt_open
+            || self.close_prompt_open
+            || self.shell.dialogs.open.is_some()
+            || self.shell.file_menu.modal.is_some()
+            || self.shell.command_palette_open
+    }
+
     /// Handles a window close request:
     /// - With Auto Save on and a file path: saves dirty subtitle(s) directly without asking.
     /// - With Auto Save on and an untitled dirty file: opens Save As (cancel aborts close).
     /// - With Auto Save off: opens the Save / Discard / Cancel prompt covering both main and
     ///   second subtitles so unsaved edits are never silently discarded.
     pub fn request_close(&mut self) -> bool {
+        let blocking_modal_open = self.notice.is_some()
+            || self.first_run_import.prompt_open
+            || self.pending_remembered_video.is_some()
+            || self.close_prompt_open
+            || self.shell.dialogs.open.is_some()
+            || self.shell.file_menu.modal.is_some()
+            || self.shell.command_palette_open;
+        if !self.close_confirmed && blocking_modal_open {
+            return false;
+        }
         let main_dirty = self.shell.doc.is_dirty();
         let second_dirty = self
             .second_sub
             .as_ref()
             .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
         if self.close_confirmed || (!main_dirty && !second_dirty) {
+            self.second_sub_close_prompt_open = false;
             self.flush_ui_state_save();
             return true;
         }
@@ -890,6 +951,7 @@ impl EditorApp {
                         }
                     }
                 } else {
+                    self.second_sub_close_prompt_open = false;
                     self.close_prompt_open = true;
                     return false;
                 }
@@ -911,14 +973,17 @@ impl EditorApp {
                         }
                     }
                 } else {
+                    self.second_sub_close_prompt_open = false;
                     self.close_prompt_open = true;
                     return false;
                 }
             }
+            self.second_sub_close_prompt_open = false;
             self.flush_ui_state_save();
             self.close_confirmed = true;
             return true;
         }
+        self.second_sub_close_prompt_open = false;
         self.close_prompt_open = true;
         false
     }
@@ -1058,6 +1123,7 @@ impl EditorApp {
             .set_undo_budget(undo_bytes, ass_core::DEFAULT_MIN_HISTORY_STEPS);
         self.autosave_cfg.max_age_days = self.shell.settings.autosave.max_age_days;
         self.autosave_cfg.max_keep = self.shell.settings.autosave.keep_count.max(1);
+        self.shell.sync_autosave_interval_from_settings();
         let aud = &self.shell.settings.audio;
         self.shell.audio.spectrum_mode = aud.spectrum;
         self.shell.audio.spectrum_freq_scale =
@@ -2539,59 +2605,20 @@ impl EditorApp {
 
     fn show_modal_prompts(&mut self, ctx: &egui::Context) {
         self.show_reconcile_banner(ctx);
+        let pal = self.shell.theme.palette().clone();
+        let close_label = self
+            .shell
+            .catalog
+            .get("dlg-close-window")
+            .unwrap_or("Close window")
+            .to_owned();
+
         if let Some(msg) = self.notice.clone() {
-            let mut dismiss = false;
-            egui::Window::new("Notice")
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .default_size(egui::Vec2::new(416.0, 234.0))
-                .order(Order::Foreground)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(&msg);
-                    if ui.button("OK").clicked() {
-                        dismiss = true;
-                    }
-                });
-            if dismiss {
-                self.notice = None;
-            }
+            self.show_notice_modal(ctx, &msg, &close_label, &pal);
         }
 
-        // First-run Aegisub 3.5.1 config.json + hotkey.json import prompt (ask before importing).
         if self.first_run_import.prompt_open {
-            let dir_disp = self
-                .first_run_import
-                .detected_dir
-                .as_ref()
-                .map_or_else(String::new, |d| d.display().to_string());
-            let mut do_accept = false;
-            let mut do_decline = false;
-            egui::Window::new("Import Aegisub Settings")
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .default_size(egui::Vec2::new(480.0, 270.0))
-                .order(Order::Foreground)
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Found an existing Aegisub configuration at:\n{dir_disp}\n\nImport grid columns, colours, fonts, audio/timing options, and hotkeys?"
-                    ));
-                    ui.horizontal(|ui| {
-                        if ui.button("Import").clicked() {
-                            do_accept = true;
-                        }
-                        if ui.button("Skip").clicked() {
-                            do_decline = true;
-                        }
-                    });
-                });
-            if do_accept {
-                if let Err(err) = self.accept_aegisub_import() {
-                    self.first_run_import.prompt_open = false;
-                    self.notify_error(format!("Aegisub import failed: {err}"));
-                }
-            } else if do_decline {
-                self.decline_aegisub_import();
-            }
+            self.show_first_run_import_modal(ctx, &close_label, &pal);
         }
 
         if self.pending_remembered_video.is_some() {
@@ -2607,45 +2634,205 @@ impl EditorApp {
         }
     }
 
-    fn show_second_sub_close_prompt(&mut self, ctx: &egui::Context) {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum SecondCloseChoice {
-            None,
-            Save,
-            Discard,
-            Cancel,
+    fn show_notice_modal(
+        &mut self,
+        ctx: &egui::Context,
+        msg: &str,
+        close_label: &str,
+        pal: &theme::Palette,
+    ) {
+        let title = self
+            .shell
+            .catalog
+            .get("dlg-notice-title")
+            .unwrap_or("Notice")
+            .to_owned();
+        let ok_lbl = self.shell.catalog.get("btn-ok").unwrap_or("OK").to_owned();
+        let mut dismiss = false;
+        let (_, closed_x) = ui_theme::show_modal_dialog_window(
+            ctx,
+            egui::Id::unique("hlouis_notice_modal"),
+            &title,
+            close_label,
+            egui::Vec2::new(416.0, 190.0),
+            false,
+            pal,
+            |ui| {
+                ui.label(msg);
+                let enter_or_esc = ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                });
+                if ui_theme::dialog_footer_buttons(ui, [(&ok_lbl, true, true)])[0] || enter_or_esc {
+                    dismiss = true;
+                }
+            },
+        );
+        if dismiss || closed_x {
+            self.notice = None;
         }
-        let mut choice = SecondCloseChoice::None;
+    }
+
+    fn show_first_run_import_modal(
+        &mut self,
+        ctx: &egui::Context,
+        close_label: &str,
+        pal: &theme::Palette,
+    ) {
+        let dir_disp = self
+            .first_run_import
+            .detected_dir
+            .as_ref()
+            .map_or_else(String::new, |d| d.display().to_string());
+        let title = self
+            .shell
+            .catalog
+            .get("dlg-aegisub-import-title")
+            .unwrap_or("Import Aegisub Settings")
+            .to_owned();
+        let found_lbl = self
+            .shell
+            .catalog
+            .get("dlg-aegisub-import-found")
+            .unwrap_or("Found an existing Aegisub configuration at:")
+            .to_owned();
+        let ask_lbl = self
+            .shell
+            .catalog
+            .get("dlg-aegisub-import-ask")
+            .unwrap_or("Import grid columns, colours, fonts, audio/timing options, and hotkeys?")
+            .to_owned();
+        let import_lbl = self
+            .shell
+            .catalog
+            .get("btn-import")
+            .unwrap_or("Import")
+            .to_owned();
+        let skip_lbl = self
+            .shell
+            .catalog
+            .get("btn-skip")
+            .unwrap_or("Skip")
+            .to_owned();
+        let mut do_accept = false;
+        let mut do_decline = false;
+        let (_, closed_x) = ui_theme::show_modal_dialog_window(
+            ctx,
+            egui::Id::unique("hlouis_aegisub_import_modal"),
+            &title,
+            close_label,
+            egui::Vec2::new(480.0, 235.0),
+            false,
+            pal,
+            |ui| {
+                ui.label(&found_lbl);
+                ui.monospace(&dir_disp);
+                ui.add_space(6.0);
+                ui.label(&ask_lbl);
+                let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let [imp_clicked, skip_clicked] = ui_theme::dialog_footer_buttons(
+                    ui,
+                    [(&import_lbl, true, true), (&skip_lbl, true, false)],
+                );
+                if imp_clicked {
+                    do_accept = true;
+                } else if skip_clicked || esc {
+                    do_decline = true;
+                }
+            },
+        );
+        if do_accept {
+            if let Err(err) = self.accept_aegisub_import() {
+                self.first_run_import.prompt_open = false;
+                self.notify_error(format!("Aegisub import failed: {err}"));
+            }
+        } else if do_decline || closed_x {
+            self.decline_aegisub_import();
+        }
+    }
+
+    fn show_unsaved_decision_modal(
+        &self,
+        ctx: &egui::Context,
+        id: egui::Id,
+        title: &str,
+        msg: &str,
+        size: egui::Vec2,
+    ) -> UnsavedModalChoice {
+        let mut choice = UnsavedModalChoice::None;
+        let pal = self.shell.theme.palette();
+        let close_label = self
+            .shell
+            .catalog
+            .get("dlg-close-window")
+            .unwrap_or("Close window");
+        let save_lbl = self.shell.catalog.get("btn-save").unwrap_or("Save");
+        let discard_lbl = self.shell.catalog.get("btn-discard").unwrap_or("Discard");
+        let cancel_lbl = self.shell.catalog.get("btn-cancel").unwrap_or("Cancel");
+        let (_, closed_x) = ui_theme::show_modal_dialog_window(
+            ctx,
+            id,
+            title,
+            close_label,
+            size,
+            false,
+            pal,
+            |ui| {
+                ui.label(msg);
+                let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let [save_c, disc_c, canc_c] = ui_theme::dialog_footer_buttons(
+                    ui,
+                    [
+                        (save_lbl, true, true),
+                        (discard_lbl, true, false),
+                        (cancel_lbl, true, false),
+                    ],
+                );
+                if save_c {
+                    choice = UnsavedModalChoice::Save;
+                } else if disc_c {
+                    choice = UnsavedModalChoice::Discard;
+                } else if canc_c || esc {
+                    choice = UnsavedModalChoice::Cancel;
+                }
+            },
+        );
+        if closed_x && choice == UnsavedModalChoice::None {
+            return UnsavedModalChoice::Cancel;
+        }
+        choice
+    }
+
+    fn show_second_sub_close_prompt(&mut self, ctx: &egui::Context) {
         let sec_name = self
             .second_sub
             .as_ref()
             .and_then(|s| s.path.as_deref())
             .and_then(Path::file_name)
             .and_then(|n| n.to_str())
-            .unwrap_or("second subtitle")
-            .to_owned();
-        egui::Window::new("Unsaved Second Subtitle Changes")
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_size(egui::Vec2::new(416.0, 234.0))
-            .order(Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!("Save changes to '{sec_name}' before closing?"));
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
-                        choice = SecondCloseChoice::Save;
-                    }
-                    if ui.button("Discard").clicked() {
-                        choice = SecondCloseChoice::Discard;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        choice = SecondCloseChoice::Cancel;
-                    }
-                });
-            });
+            .unwrap_or("second subtitle");
+        let title = self
+            .shell
+            .catalog
+            .get("dlg-second-close-title")
+            .unwrap_or("Unsaved Second Subtitle Changes");
+        let mut msg = String::new();
+        if !self
+            .shell
+            .catalog
+            .format_into("dlg-second-close-msg", &[("name", sec_name)], &mut msg)
+        {
+            msg = format!("Save changes to '{sec_name}' before closing?");
+        }
+        let choice = self.show_unsaved_decision_modal(
+            ctx,
+            egui::Id::unique("hlouis_second_sub_close_modal"),
+            title,
+            &msg,
+            egui::Vec2::new(420.0, 170.0),
+        );
         match choice {
-            SecondCloseChoice::Save => {
+            UnsavedModalChoice::Save => {
                 self.second_sub_close_prompt_open = false;
                 match self.save_second_subtitle_or_save_as() {
                     Ok(true) => self.force_close_second_subtitle(),
@@ -2655,13 +2842,13 @@ impl EditorApp {
                     }
                 }
             }
-            SecondCloseChoice::Discard => {
+            UnsavedModalChoice::Discard => {
                 self.force_close_second_subtitle();
             }
-            SecondCloseChoice::Cancel => {
+            UnsavedModalChoice::Cancel => {
                 self.second_sub_close_prompt_open = false;
             }
-            SecondCloseChoice::None => {}
+            UnsavedModalChoice::None => {}
         }
     }
 
@@ -2675,115 +2862,131 @@ impl EditorApp {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("video");
-        let accent = ui_theme::rgba(self.shell.theme.palette().focus_ring);
-        egui::Window::new("Open Video?")
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_size(egui::Vec2::new(416.0, 234.0))
-            .order(Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
+        let pal = self.shell.theme.palette().clone();
+        let accent = ui_theme::rgba(pal.focus_ring);
+        let close_label = self
+            .shell
+            .catalog
+            .get("dlg-close-window")
+            .unwrap_or("Close window")
+            .to_owned();
+        let title = self
+            .shell
+            .catalog
+            .get("dlg-remembered-video-title")
+            .unwrap_or("Open Video?")
+            .to_owned();
+        let msg = self
+            .shell
+            .catalog
+            .get("dlg-remembered-video-msg")
+            .unwrap_or("Open the video associated with this subtitle?")
+            .to_owned();
+        let yes_lbl = self
+            .shell
+            .catalog
+            .get("btn-yes")
+            .unwrap_or("Yes")
+            .to_owned();
+        let no_lbl = self.shell.catalog.get("btn-no").unwrap_or("No").to_owned();
+        let (_, closed_x) = ui_theme::show_modal_dialog_window(
+            ctx,
+            egui::Id::unique("hlouis_remembered_video_modal"),
+            &title,
+            &close_label,
+            egui::Vec2::new(420.0, 195.0),
+            false,
+            &pal,
+            |ui| {
+                ui.add_space(4.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new("Open the video associated with this subtitle?")
-                            .size(14.0),
-                    );
-                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(msg).size(13.5));
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(vid_name)
-                            .size(14.5)
+                            .size(14.0)
                             .strong()
                             .color(accent),
                     );
-                    ui.add_space(12.0);
-                    ui.columns(2, |cols| {
-                        cols[0].with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_sized(
-                                        egui::Vec2::new(88.0, 28.0),
-                                        egui::Button::new("Yes"),
-                                    )
-                                    .clicked()
-                                {
-                                    open_it = true;
-                                }
-                            },
-                        );
-                        cols[1].with_layout(
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                if ui
-                                    .add_sized(egui::Vec2::new(88.0, 28.0), egui::Button::new("No"))
-                                    .clicked()
-                                {
-                                    dismiss = true;
-                                }
-                            },
-                        );
-                    });
                 });
-                ui.add_space(6.0);
-            });
+                let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let enter =
+                    ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let [yes_c, no_c] = ui_theme::dialog_footer_buttons(
+                    ui,
+                    [(&yes_lbl, true, true), (&no_lbl, true, false)],
+                );
+                if yes_c || enter {
+                    open_it = true;
+                } else if no_c || esc {
+                    dismiss = true;
+                }
+            },
+        );
         if open_it {
             self.pending_remembered_video = None;
             if let Err(err) = self.open_video(&vid_path, ctx) {
                 self.notify_error(format!("Open video failed: {err}"));
             }
-        } else if dismiss {
+        } else if dismiss || closed_x {
             self.pending_remembered_video = None;
         }
     }
 
     fn show_close_prompt(&mut self, ctx: &egui::Context) {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum CloseChoice {
-            None,
-            Save,
-            Discard,
-            Cancel,
-        }
         let main_dirty = self.shell.doc.is_dirty();
         let second_dirty = self
             .second_sub
             .as_ref()
             .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
-        let prompt_msg = match (main_dirty, second_dirty) {
-            (true, true) => format!(
-                "Save changes to '{}' and the second subtitle before closing?",
-                self.shell.script_name
-            ),
-            (false, true) => "Save changes to the second subtitle before closing?".to_owned(),
-            _ => format!(
-                "Save changes to '{}' before closing?",
-                self.shell.script_name
-            ),
-        };
-        let mut choice = CloseChoice::None;
-        egui::Window::new("Unsaved Changes")
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_size(egui::Vec2::new(416.0, 234.0))
-            .order(Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(&prompt_msg);
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
-                        choice = CloseChoice::Save;
-                    }
-                    if ui.button("Discard").clicked() {
-                        choice = CloseChoice::Discard;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        choice = CloseChoice::Cancel;
-                    }
-                });
-            });
+        let mut prompt_msg = String::new();
+        match (main_dirty, second_dirty) {
+            (true, true) => {
+                if !self.shell.catalog.format_into(
+                    "dlg-unsaved-main-second-msg",
+                    &[("name", &self.shell.script_name)],
+                    &mut prompt_msg,
+                ) {
+                    prompt_msg = format!(
+                        "Save changes to '{}' and the second subtitle before closing?",
+                        self.shell.script_name
+                    );
+                }
+            }
+            (false, true) => {
+                self.shell
+                    .catalog
+                    .get("dlg-unsaved-second-msg")
+                    .unwrap_or("Save changes to the second subtitle before closing?")
+                    .clone_into(&mut prompt_msg);
+            }
+            _ => {
+                if !self.shell.catalog.format_into(
+                    "dlg-unsaved-main-msg",
+                    &[("name", &self.shell.script_name)],
+                    &mut prompt_msg,
+                ) {
+                    prompt_msg = format!(
+                        "Save changes to '{}' before closing?",
+                        self.shell.script_name
+                    );
+                }
+            }
+        }
+        let title = self
+            .shell
+            .catalog
+            .get("dlg-unsaved-changes-title")
+            .unwrap_or("Unsaved Changes");
+        let choice = self.show_unsaved_decision_modal(
+            ctx,
+            egui::Id::unique("hlouis_unsaved_close_modal"),
+            title,
+            &prompt_msg,
+            egui::Vec2::new(420.0, 175.0),
+        );
         match choice {
-            CloseChoice::Save => {
+            UnsavedModalChoice::Save => {
                 self.close_prompt_open = false;
                 if main_dirty {
                     match self.save_or_save_as() {
@@ -2809,18 +3012,26 @@ impl EditorApp {
                 self.close_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            CloseChoice::Discard => {
+            UnsavedModalChoice::Discard => {
                 self.close_prompt_open = false;
                 self.flush_ui_state_save();
                 self.close_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            CloseChoice::Cancel => {
+            UnsavedModalChoice::Cancel => {
                 self.close_prompt_open = false;
             }
-            CloseChoice::None => {}
+            UnsavedModalChoice::None => {}
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnsavedModalChoice {
+    None,
+    Save,
+    Discard,
+    Cancel,
 }
 
 /// Parses an `.srt` string into a [`ScriptFile`], converting SRT formatting tags via

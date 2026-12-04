@@ -272,3 +272,200 @@ fn open_properties_loads_video_state_and_fonts_collector_detects_untitled() {
     assert_eq!(shell.dialogs.open, Some(ActiveDialog::FontsCheck));
     assert!(shell.fonts_check.is_untitled);
 }
+
+#[test]
+fn recent_file_open_routes_through_unsaved_guard_and_cancel_keeps_edits() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let dir = tempdir().expect("tempdir");
+    let target = dir.path().join("recent_target.ass");
+    fs::write(
+        &target,
+        "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Target line\n",
+    )
+    .expect("write recent target");
+
+    // 1. Direct command guard on dirty main doc and dirty second sub.
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.record_recent_file(target.clone());
+    mark_dirty(&mut shell);
+    shell.file_menu.pending_recent_open = Some(target.clone());
+    shell.execute_command("subtitle/open/recent");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::UnsavedChangesPrompt));
+    assert_eq!(
+        shell.file_menu.pending_unsaved_action,
+        Some(UnsavedPendingAction::OpenRecent(target.clone()))
+    );
+    assert_eq!(shell.pending_commands, [] as [String; 0]);
+
+    let mut shell_sec = AppShell::new(ScriptFile::new_default());
+    shell_sec.file_menu.second_sub_dirty = true;
+    shell_sec.file_menu.pending_recent_open = Some(target.clone());
+    shell_sec.execute_command("subtitle/open/recent");
+    assert_eq!(
+        shell_sec.dialogs.open,
+        Some(ActiveDialog::UnsavedChangesPrompt)
+    );
+    assert_eq!(
+        shell_sec.file_menu.pending_unsaved_action,
+        Some(UnsavedPendingAction::OpenRecent(target.clone()))
+    );
+
+    // 2. UI menu click: File -> Recent -> entry opens UnsavedChangesPrompt, Cancel preserves edit.
+    let ui_shell = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
+    {
+        let mut s = ui_shell.borrow_mut();
+        s.record_recent_file(target.clone());
+        mark_dirty(&mut s);
+    }
+    let s_ui = Rc::clone(&ui_shell);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = s_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+
+    harness.get_by_label("File").click();
+    harness.run();
+    harness.get_by_label("Recent").hover();
+    harness.run();
+    harness.get_by_label_contains("recent_target.ass").click();
+    harness.run_steps(2);
+
+    assert_eq!(
+        ui_shell.borrow().dialogs.open,
+        Some(ActiveDialog::UnsavedChangesPrompt)
+    );
+    assert_eq!(
+        ui_shell.borrow().file_menu.pending_unsaved_action,
+        Some(UnsavedPendingAction::OpenRecent(target))
+    );
+    assert_eq!(ui_shell.borrow().pending_commands, [] as [String; 0]);
+
+    // Cancel keeps dirty edits intact.
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert_eq!(ui_shell.borrow().dialogs.open, None);
+    assert!(ui_shell.borrow().doc.is_dirty());
+}
+
+#[test]
+fn set_locale_vi_updates_settings_language_and_modal_close_button_has_no_english_leak() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use i18n_catalog::Locale;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(ass_core::AssEvent::dialogue(
+            ass_core::AssTime::ZERO,
+            ass_core::AssTime::from_cs(200),
+            "Xin chào".to_owned(),
+        ));
+    let shell = Rc::new(RefCell::new(AppShell::new(script)));
+    {
+        let mut s = shell.borrow_mut();
+        s.set_locale(Locale::Vi);
+        assert_eq!(s.settings.general.language, "vi_VN");
+        s.doc.set_selection(Some(0), &[0]);
+        s.dialogs.open = Some(ActiveDialog::Properties);
+    }
+
+    let s_ui = Rc::clone(&shell);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let mut s = s_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+
+    // No English leaks on toolbar, editbox, or modal [X] close button in Vietnamese locale.
+    assert!(harness.query_by_label("Close window").is_none());
+    assert!(harness.query_by_label("Đóng cửa sổ").is_some());
+    assert!(harness.query_by_label("Preferences").is_none());
+    assert!(harness.query_all_by_label("Tùy chọn").next().is_some());
+    assert!(harness.query_by_label("Time").is_none());
+    assert!(harness.query_all_by_label("Thời gian").next().is_some());
+    assert!(harness.query_by_label("Auto Save").is_none());
+    assert!(harness.query_by_label("Tự động lưu").is_some());
+
+    // Clicking custom [X] closes modal on first click.
+    harness.get_by_label("Đóng cửa sổ").click();
+    harness.run();
+    assert_eq!(shell.borrow().dialogs.open, None);
+}
+
+#[test]
+fn modal_footer_buttons_are_right_aligned_and_min_sized_at_1x_and_2x_dpi() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for ppp in [1.0_f32, 2.0_f32] {
+        let shell = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
+        shell.borrow_mut().dialogs.open = Some(ActiveDialog::Properties);
+        let s_ui = Rc::clone(&shell);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_pixels_per_point(ppp)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = s_ui.borrow_mut();
+                if !inited {
+                    s.theme.install_fonts(ui.ctx());
+                    inited = true;
+                }
+                s.show(ui, None, None, &ZeroClock);
+            });
+        harness.run_steps(2);
+
+        let ok_r = harness.get_by_label("OK").rect();
+        let cancel_r = harness.get_by_label("Cancel").rect();
+        let help_r = harness
+            .get_all_by_label("Help")
+            .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+            .expect("footer Help button")
+            .rect();
+        assert!(
+            ok_r.width() >= 77.5 && ok_r.height() >= 24.5,
+            "ok_r={ok_r:?} ppp={ppp}"
+        );
+        assert!(
+            cancel_r.width() >= 77.5 && cancel_r.height() >= 24.5,
+            "cancel_r={cancel_r:?} ppp={ppp}"
+        );
+        assert!(
+            ok_r.min.x < cancel_r.min.x && cancel_r.min.x < help_r.min.x,
+            "order mismatch at ppp={ppp}: ok={ok_r:?}, cancel={cancel_r:?}, help={help_r:?}"
+        );
+        assert!(
+            ok_r.center().x >= 640.0,
+            "footer must sit on right half of centered modal at ppp={ppp}: ok={ok_r:?}"
+        );
+    }
+}

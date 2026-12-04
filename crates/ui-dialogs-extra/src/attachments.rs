@@ -2,7 +2,7 @@
 //! lossless ASS uuencode/uudecode, list, attach, extract, and delete.
 
 use ass_core::{EditCommand, RawSection, ScriptFile, Section};
-use egui::{Color32, Galley, ScrollArea, Sense, TextStyle, Ui, Vec2};
+use egui::{Color32, Galley, ScrollArea, Sense, Shape, TextStyle, Ui, Vec2};
 use i18n_catalog::{Catalog, Locale};
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -463,6 +463,7 @@ struct StaticAttGalleys {
 #[derive(Default)]
 struct AttachmentsUiCache {
     epoch: GalleyEpoch,
+    last_pass: u64,
     static_key: Option<StaticAttKey>,
     static_galleys: Option<StaticAttGalleys>,
     fp: Option<AttachmentsFingerprint>,
@@ -706,7 +707,7 @@ impl AttachmentsUiCache {
 
 /// Paints a lightweight labeled button directly using a cached `Galley` without `add_enabled`
 /// child `Ui` scopes or `WidgetText` re-wrapping.
-fn fast_button(ui: &mut Ui, enabled: bool, galley: &Arc<Galley>) -> bool {
+fn fast_button(ui: &mut Ui, enabled: bool, galley: &Arc<Galley>) -> egui::Response {
     let pad = ui.spacing().button_padding;
     let size = Vec2::new(
         galley.size().x + pad.x * 2.0,
@@ -739,7 +740,7 @@ fn fast_button(ui: &mut Ui, enabled: bool, galley: &Arc<Galley>) -> bool {
         );
         painter.galley(text_pos, Arc::clone(galley), visuals.text_color());
     }
-    enabled && resp.clicked()
+    resp
 }
 
 /// Renders the Aegisub 3.5.1 Attachment List dialog into `ui`.
@@ -766,15 +767,24 @@ pub fn show_attachments_manager(
             };
         }
 
+        let cur_pass = ui.ctx().cumulative_pass_nr();
+        let just_opened = cur_pass.saturating_sub(cache.last_pass) > 1;
+        cache.last_pass = cur_pass;
+
         let Some(ref sg) = cache.static_galleys else {
             return AttachmentsAction::None;
         };
 
         let row_h = (ui.text_style_height(&TextStyle::Body) + 6.0).max(20.0);
+        let avail_w = ui.available_width().max(320.0);
+        let list_bg_fill = ui.painter().add(Shape::Noop);
+        let list_bg_stroke = ui.painter().add(Shape::Noop);
+        let list_top = ui.cursor().min;
 
         ScrollArea::vertical()
             .id_salt("hlouis_attachments_list")
-            .max_height(220.0)
+            .min_scrolled_height(200.0)
+            .max_height(240.0)
             .show(ui, |ui| {
                 let total_w = ui.available_width().max(320.0);
                 let col_name_w = (total_w * 0.56).max(160.0);
@@ -831,6 +841,9 @@ pub fn show_attachments_manager(
                             entry.filename.as_str(),
                         )
                     });
+                    if just_opened && i == 0 {
+                        resp.request_focus();
+                    }
                     if resp.clicked() {
                         state.selected = Some(i);
                     }
@@ -872,10 +885,57 @@ pub fn show_attachments_manager(
                 }
             });
 
+        let list_rect = egui::Rect::from_min_max(
+            list_top,
+            egui::pos2(
+                list_top.x + avail_w,
+                ui.cursor().min.y.max(list_top.y + 200.0),
+            ),
+        );
+        ui.painter().set(
+            list_bg_fill,
+            Shape::rect_filled(
+                list_rect,
+                egui::CornerRadius::same(2),
+                ui.visuals().extreme_bg_color,
+            ),
+        );
+        ui.painter().set(
+            list_bg_stroke,
+            Shape::rect_stroke(
+                list_rect,
+                egui::CornerRadius::same(2),
+                ui.visuals().widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            ),
+        );
+
+        ui.add_space(6.0);
         ui.separator();
+        ui.add_space(6.0);
         let mut invalidate_fp = false;
-        ui.horizontal_wrapped(|ui| {
-            if fast_button(ui, true, &sg.btn_attach_font)
+        let pad_x = ui.spacing().button_padding.x * 2.0;
+        let gap = ui.spacing().item_spacing.x;
+        let left_w = [
+            &sg.btn_attach_font,
+            &sg.btn_attach_gfx,
+            &sg.btn_extract,
+            &sg.btn_delete,
+        ]
+        .iter()
+        .enumerate()
+        .fold(0.0_f32, |acc, (idx, g)| {
+            acc + if idx > 0 { gap } else { 0.0 } + (g.size().x + pad_x)
+        });
+        let right_w = (sg.btn_help.size().x + pad_x).max(78.0)
+            + gap
+            + (sg.btn_close.size().x + pad_x).max(78.0);
+        ui.horizontal(|ui| {
+            let attach_resp = fast_button(ui, true, &sg.btn_attach_font);
+            if just_opened && cache.entries.is_empty() {
+                attach_resp.request_focus();
+            }
+            if attach_resp.clicked()
                 && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title(
@@ -912,7 +972,7 @@ pub fn show_attachments_manager(
                 }
             }
 
-            if fast_button(ui, true, &sg.btn_attach_gfx)
+            if fast_button(ui, true, &sg.btn_attach_gfx).clicked()
                 && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title(
@@ -950,7 +1010,7 @@ pub fn show_attachments_manager(
             }
 
             let has_sel = state.selected.is_some_and(|i| i < entry_count);
-            if fast_button(ui, has_sel, &sg.btn_extract)
+            if fast_button(ui, has_sel, &sg.btn_extract).clicked()
                 && let Some(i) = state.selected
                 && let Some(entry) = cache.entries.get(i)
                 && !state.headless_no_rfd
@@ -989,7 +1049,7 @@ pub fn show_attachments_manager(
                 }
             }
 
-            if fast_button(ui, has_sel, &sg.btn_delete)
+            if fast_button(ui, has_sel, &sg.btn_delete).clicked()
                 && let Some(i) = state.selected
                 && let Some(entry) = cache.entries.get(i)
             {
@@ -1011,11 +1071,16 @@ pub fn show_attachments_manager(
                 };
             }
 
-            if fast_button(ui, true, &sg.btn_help) {
+            let spacer = (avail_w - left_w - right_w - gap * 2.0).max(0.0);
+            if spacer > 0.0 {
+                ui.add_space(spacer);
+            }
+
+            if ui_theme::fast_dialog_button(ui, true, &sg.btn_help, false).clicked() {
                 action = AttachmentsAction::Help;
             }
 
-            if fast_button(ui, true, &sg.btn_close) {
+            if ui_theme::fast_dialog_button(ui, true, &sg.btn_close, true).clicked() {
                 action = AttachmentsAction::Close;
             }
         });

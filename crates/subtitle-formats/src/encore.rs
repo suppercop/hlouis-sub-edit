@@ -9,7 +9,7 @@ use crate::txt::strip_ass_tags_into;
 use ass_core::{EventKind, ScriptFile};
 use std::fmt::Write as _;
 
-/// Converts stripped ASS text for Encore/TranStation (`\N`/`\n` -> `\n`, `\h` -> `' '`).
+/// Converts stripped ASS text for Encore/TranStation (`\N`/`\n` -> `\r\n`, `\h` -> `' '`).
 pub(crate) fn normalize_ass_line_breaks_into(stripped: &str, out: &mut String) {
     out.clear();
     let mut chars = stripped.chars().peekable();
@@ -18,7 +18,7 @@ pub(crate) fn normalize_ass_line_breaks_into(stripped: &str, out: &mut String) {
             match chars.peek().copied() {
                 Some('N' | 'n') => {
                     let _ = chars.next();
-                    out.push('\n');
+                    out.push_str("\r\n");
                     continue;
                 }
                 Some('h') => {
@@ -35,10 +35,11 @@ pub(crate) fn normalize_ass_line_breaks_into(stripped: &str, out: &mut String) {
     }
 }
 
-/// Serializes `script` in Adobe Encore text subtitle format.
+/// Serializes `script` in Adobe Encore text subtitle format (UTF-8 BOM + CRLF matching Aegisub 3.5.1).
 #[must_use]
 pub fn write_encore(script: &ScriptFile) -> String {
     let mut out = String::with_capacity(256);
+    out.push('\u{FEFF}');
     let mut stripped = String::with_capacity(128);
     let mut clean = String::with_capacity(128);
     let mut idx = 0usize;
@@ -53,9 +54,9 @@ pub fn write_encore(script: &ScriptFile) -> String {
         strip_ass_tags_into(ev.text(), &mut stripped);
         normalize_ass_line_breaks_into(&stripped, &mut clean);
 
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "{idx} {sh:02}:{sm:02}:{ss:02}:{sf:02} {eh:02}:{em:02}:{es:02}:{ef:02} {clean}"
+            "{idx} {sh:02}:{sm:02}:{ss:02}:{sf:02} {eh:02}:{em:02}:{es:02}:{ef:02} {clean}\r\n"
         );
     }
 
