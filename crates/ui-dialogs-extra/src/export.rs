@@ -6,19 +6,25 @@ use ass_core::{
     AssEvent, AssTime, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
     ScriptFile, Section, StyleEntry,
 };
-use egui::{Align, Key, Modifiers, RichText, ScrollArea, Ui};
+use egui::{
+    Align, Color32, CornerRadius, Galley, Key, Modifiers, Role, ScrollArea, Sense, Shape,
+    TextStyle, Ui, Vec2, WidgetInfo, epaint::RectShape,
+};
 use encoding_rs::Encoding;
 use frame_tools::{
-    map_event_times_transform, transform_framerate_in_place, transform_text_time_tags,
+    FastCfrScale, map_event_times_transform, transform_framerate_in_place, transform_text_time_tags,
 };
-use i18n_catalog::Catalog;
+use i18n_catalog::{Catalog, Locale};
 use keyframes::timecodes::CfrFast;
 use keyframes::{TimeType, Timecodes};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use styles_catalog::find_unused_styles;
 use subtitle_formats::{SubtitleFormat, WriteOptions, write_subtitle_bytes, write_subtitle_text};
+use ui_theme::GalleyEpoch;
 
 /// Output subtitle format for Export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -131,6 +137,16 @@ pub enum ExportFilterKind {
 }
 
 impl ExportFilterKind {
+    #[inline]
+    const fn cache_index(self) -> usize {
+        match self {
+            Self::KaraokeTemplate => 0,
+            Self::TransformFramerate => 1,
+            Self::CleanTags => 2,
+            Self::FixStyles => 3,
+        }
+    }
+
     /// Localized display label for this filter.
     #[must_use]
     pub fn label(self, catalog: &Catalog) -> &'static str {
@@ -718,6 +734,7 @@ fn build_exported_script_inner_localized(
                 }
             });
     let fast_pair = tc_refs.and_then(|(s, d)| s.fast_cfr().zip(d.fast_cfr()));
+    let fast_scale = tc_refs.and_then(|(s, d)| FastCfrScale::try_new(s, d));
 
     let mut summary = ExportSummary::default();
     let mut sections = Vec::with_capacity(script.sections.len());
@@ -767,8 +784,11 @@ fn build_exported_script_inner_localized(
                                 continue;
                             }
                             if let Some((src, dst)) = tc_refs {
-                                let (new_start, new_end) =
-                                    map_event_times_transform(ev.start(), ev.end(), src, dst);
+                                let (new_start, new_end) = fast_scale
+                                    .and_then(|fs| fs.map_pair(ev.start(), ev.end()))
+                                    .unwrap_or_else(|| {
+                                        map_event_times_transform(ev.start(), ev.end(), src, dst)
+                                    });
                                 entries.push(EventEntry::Event(build_transformed_event(
                                     ev, new_start, new_end, src, dst, fast_pair,
                                 )));
@@ -1344,31 +1364,630 @@ fn trigger_native_export(
     ExportDialogAction::None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticExportKey {
+    epoch: u64,
+    locale: Locale,
+    body_size_bits: u32,
+    btn_size_bits: u32,
+    strong_color: Color32,
+    text_color: Color32,
+}
+
+struct StaticExportGalleys {
+    filters_heading: Arc<Galley>,
+    filter_labels: [Arc<Galley>; 4],
+    filter_descs: [Arc<Galley>; 4],
+    btn_move_up: Arc<Galley>,
+    btn_move_down: Arc<Galley>,
+    btn_select_all: Arc<Galley>,
+    btn_select_none: Arc<Galley>,
+    encoding_label: Arc<Galley>,
+    btn_export: Arc<Galley>,
+    btn_cancel: Arc<Galley>,
+    btn_help: Arc<Galley>,
+    transform_heading: Arc<Galley>,
+    input_fps_lbl: Arc<Galley>,
+    from_video_btn: Arc<Galley>,
+    output_lbl: Arc<Galley>,
+    var_radio: Arc<Galley>,
+    const_radio: Arc<Galley>,
+    reverse_chk: Arc<Galley>,
+}
+
+#[derive(Default)]
+struct ExportUiCache {
+    epoch: GalleyEpoch,
+    last_pass: u64,
+    static_key: Option<StaticExportKey>,
+    statics: Option<StaticExportGalleys>,
+}
+
+thread_local! {
+    static EXPORT_UI_CACHE: RefCell<ExportUiCache> = RefCell::new(ExportUiCache::default());
+}
+
+const EXPORT_DESC_WRAP_WIDTH: f32 = 336.0;
+
+fn build_static_export_galleys(
+    mut layout: impl FnMut(&str, &egui::FontId, Color32, f32) -> Arc<Galley>,
+    catalog: &Catalog,
+    body_font: &egui::FontId,
+    btn_font: &egui::FontId,
+    strong_color: Color32,
+    text_color: Color32,
+) -> StaticExportGalleys {
+    let kinds = [
+        ExportFilterKind::KaraokeTemplate,
+        ExportFilterKind::TransformFramerate,
+        ExportFilterKind::CleanTags,
+        ExportFilterKind::FixStyles,
+    ];
+    let filter_labels = kinds.map(|k| {
+        layout(
+            k.label(catalog),
+            body_font,
+            Color32::PLACEHOLDER,
+            f32::INFINITY,
+        )
+    });
+    let filter_descs = kinds.map(|k| {
+        layout(
+            k.description(catalog),
+            body_font,
+            text_color,
+            EXPORT_DESC_WRAP_WIDTH,
+        )
+    });
+    let mut build = |key: &str, fb: &str, font: &egui::FontId, col: Color32| {
+        layout(catalog.get(key).unwrap_or(fb), font, col, f32::INFINITY)
+    };
+    let ph = Color32::PLACEHOLDER;
+    StaticExportGalleys {
+        filters_heading: build("dlg-export-filters", "Filters", body_font, strong_color),
+        filter_labels,
+        filter_descs,
+        btn_move_up: build("dlg-export-move-up", "Move Up", btn_font, ph),
+        btn_move_down: build("dlg-export-move-down", "Move Down", btn_font, ph),
+        btn_select_all: build("dlg-export-select-all", "Select All", btn_font, ph),
+        btn_select_none: build("dlg-export-select-none", "Select None", btn_font, ph),
+        encoding_label: build(
+            "dlg-export-encoding",
+            "Text encoding:",
+            body_font,
+            text_color,
+        ),
+        btn_export: build("dlg-export-btn", "Export...", btn_font, ph),
+        btn_cancel: build("btn-cancel", "Cancel", btn_font, ph),
+        btn_help: build("btn-help", "Help", btn_font, ph),
+        transform_heading: build(
+            "dlg-export-filter-framerate",
+            "Transform Framerate",
+            body_font,
+            strong_color,
+        ),
+        input_fps_lbl: build(
+            "dlg-export-fps-input",
+            "Input framerate:",
+            body_font,
+            text_color,
+        ),
+        from_video_btn: build("dlg-export-fps-from-video", "From video", btn_font, ph),
+        output_lbl: build("dlg-export-fps-output", "Output:", body_font, text_color),
+        var_radio: build("dlg-export-fps-variable", "Variable", body_font, ph),
+        const_radio: build("dlg-export-fps-constant", "Constant:", body_font, ph),
+        reverse_chk: build(
+            "dlg-export-fps-reverse",
+            "Reverse transformation",
+            body_font,
+            ph,
+        ),
+    }
+}
+
+impl ExportUiCache {
+    fn sync(&mut self, ui: &Ui, catalog: &Catalog) {
+        let epoch_gen = self.epoch.sync(ui.ctx());
+        let style = ui.style();
+        let body_font = TextStyle::Body.resolve(style);
+        let btn_font = TextStyle::Button.resolve(style);
+        let visuals = ui.visuals();
+        let strong_color = visuals.strong_text_color();
+        let text_color = visuals.text_color();
+
+        let sk = StaticExportKey {
+            epoch: epoch_gen,
+            locale: catalog.locale(),
+            body_size_bits: body_font.size.to_bits(),
+            btn_size_bits: btn_font.size.to_bits(),
+            strong_color,
+            text_color,
+        };
+        if self.static_key == Some(sk) && self.statics.is_some() {
+            return;
+        }
+        ui.ctx().fonts_mut(|f| {
+            self.statics = Some(build_static_export_galleys(
+                |text, font, color, wrap_w| {
+                    if wrap_w.is_finite() {
+                        f.layout(text.to_owned(), font.clone(), color, wrap_w)
+                    } else {
+                        f.layout_no_wrap(text.to_owned(), font.clone(), color)
+                    }
+                },
+                catalog,
+                &body_font,
+                &btn_font,
+                strong_color,
+                text_color,
+            ));
+            self.static_key = Some(sk);
+        });
+    }
+}
+
+#[inline]
+fn paint_galley_label_id(ui: &mut Ui, galley: &Arc<Galley>, color: Color32) -> egui::Id {
+    let (rect, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, galley.text()));
+    if ui.is_rect_visible(rect) {
+        ui.painter().galley(rect.min, Arc::clone(galley), color);
+    }
+    resp.id
+}
+
+fn fast_fixed_button(ui: &mut Ui, size: Vec2, enabled: bool, galley: &Arc<Galley>) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, galley.text()));
+    if ui.is_rect_visible(rect) {
+        let visuals = if enabled {
+            ui.style().interact(&resp)
+        } else {
+            &ui.visuals().widgets.noninteractive
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+    enabled && resp.clicked()
+}
+
+fn fast_btn(ui: &mut Ui, enabled: bool, galley: &Arc<Galley>) -> bool {
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        galley.size().x + pad.x * 2.0,
+        (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
+    );
+    fast_fixed_button(ui, size, enabled, galley)
+}
+
+fn fast_radio(ui: &mut Ui, selected: bool, enabled: bool, galley: &Arc<Galley>) -> bool {
+    let icon_w = ui.spacing().icon_width;
+    let icon_gap = ui.spacing().icon_spacing;
+    let size = Vec2::new(
+        icon_w + icon_gap + galley.size().x,
+        galley
+            .size()
+            .y
+            .max(icon_w)
+            .max(ui.spacing().interact_size.y),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, enabled, selected, galley.text()));
+    if ui.is_rect_visible(rect) {
+        let visuals = if enabled {
+            ui.style().interact_selectable(&resp, selected)
+        } else {
+            ui.visuals().widgets.noninteractive
+        };
+        let painter = ui.painter();
+        let center = egui::pos2(rect.min.x + icon_w * 0.5, rect.center().y);
+        let radius = icon_w * 0.45;
+        painter.circle(center, radius, visuals.bg_fill, visuals.bg_stroke);
+        if selected {
+            painter.circle_filled(center, radius * 0.45, visuals.fg_stroke.color);
+        }
+        let pos = egui::pos2(
+            rect.min.x + icon_w + icon_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+    enabled && resp.clicked()
+}
+
+#[inline]
+fn paint_checkbox_box(
+    painter: &egui::Painter,
+    box_rect: egui::Rect,
+    visuals: &egui::style::WidgetVisuals,
+    checked: bool,
+) {
+    painter.rect(
+        box_rect,
+        visuals.corner_radius,
+        visuals.bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        let s = box_rect.shrink(3.0);
+        painter.line_segment(
+            [
+                egui::pos2(s.min.x, s.center().y),
+                egui::pos2(s.center().x - 1.0, s.max.y),
+            ],
+            visuals.fg_stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(s.center().x - 1.0, s.max.y),
+                egui::pos2(s.max.x, s.min.y),
+            ],
+            visuals.fg_stroke,
+        );
+    }
+}
+
+fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
+    let icon_w = ui.spacing().icon_width;
+    let icon_gap = ui.spacing().icon_spacing;
+    let size = Vec2::new(
+        icon_w + icon_gap + galley.size().x,
+        galley
+            .size()
+            .y
+            .max(icon_w)
+            .max(ui.spacing().interact_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+    }
+    resp.widget_info(|| {
+        WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *checked, galley.text())
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        let painter = ui.painter();
+        let box_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + icon_w * 0.5, rect.center().y),
+            Vec2::splat(icon_w),
+        );
+        paint_checkbox_box(painter, box_rect, visuals, *checked);
+        let pos = egui::pos2(
+            rect.min.x + icon_w + icon_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+}
+
+fn fast_export_filter_row(
+    ui: &mut Ui,
+    idx: usize,
+    checked: &mut bool,
+    selected: bool,
+    galley: &Arc<Galley>,
+    box_w: f32,
+    focus_first: bool,
+) -> (bool, bool) {
+    let icon_w = ui.spacing().icon_width;
+    let icon_gap = ui.spacing().icon_spacing;
+    let row_h = galley
+        .size()
+        .y
+        .max(icon_w)
+        .max(ui.spacing().interact_size.y);
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, row_h), Sense::hover());
+    let inner_x = row_rect.min.x + 4.0;
+    let chk_rect = egui::Rect::from_min_size(
+        egui::pos2(inner_x, row_rect.min.y),
+        Vec2::new(icon_w, row_h),
+    );
+    let lbl_x = (inner_x + icon_w + icon_gap).min(row_rect.max.x - 4.0);
+    let lbl_rect = egui::Rect::from_min_max(
+        egui::pos2(lbl_x, row_rect.min.y),
+        egui::pos2((row_rect.max.x - 4.0).max(lbl_x + 4.0), row_rect.max.y),
+    );
+
+    let enabled = ui.is_enabled();
+    let chk_resp = ui.interact(
+        chk_rect,
+        ui.make_persistent_id(("hlouis_exp_flt_chk", idx)),
+        Sense::click(),
+    );
+    let toggled = chk_resp.clicked();
+    if toggled {
+        *checked = !*checked;
+    }
+    if focus_first {
+        chk_resp.request_focus();
+    }
+    chk_resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, *checked, ""));
+
+    let lbl_resp = ui.interact(
+        lbl_rect,
+        ui.make_persistent_id(("hlouis_exp_flt_lbl", idx)),
+        Sense::click(),
+    );
+    lbl_resp.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, galley.text()));
+
+    if ui.is_rect_visible(row_rect) {
+        let chk_vis = ui.style().interact(&chk_resp);
+        let box_rect = egui::Rect::from_center_size(chk_rect.center(), Vec2::splat(icon_w));
+        let painter = ui.painter();
+        paint_checkbox_box(painter, box_rect, chk_vis, *checked);
+
+        let lbl_vis = ui.style().interact_selectable(&lbl_resp, selected);
+        if selected || lbl_resp.hovered() || lbl_resp.has_focus() {
+            painter.rect(
+                lbl_rect,
+                lbl_vis.corner_radius,
+                lbl_vis.bg_fill,
+                lbl_vis.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_pos = egui::pos2(
+            lbl_rect.min.x + 4.0,
+            lbl_rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, Arc::clone(galley), lbl_vis.text_color());
+    }
+
+    (toggled, lbl_resp.clicked())
+}
+
 fn show_export_filter_rows(
     ui: &mut Ui,
     state: &mut ExportDialogState,
-    catalog: &Catalog,
+    st: &StaticExportGalleys,
+    box_w: f32,
     just_opened: bool,
 ) {
-    for (idx, item) in state.filters.iter_mut().enumerate() {
-        let is_sel = state.selected_filter == idx;
-        let lbl = item.kind.label(catalog);
-        ui.horizontal(|ui| {
-            let chk_resp = ui.checkbox(&mut item.enabled, "");
-            if idx == 0 && just_opened {
-                chk_resp.request_focus();
+    let filters = &mut state.filters;
+    let selected_filter = &mut state.selected_filter;
+    let fps_enabled = &mut state.options.framerate.enabled;
+    for (idx, item) in filters.iter_mut().enumerate() {
+        let kind = item.kind;
+        let is_sel = *selected_filter == idx;
+        let galley = &st.filter_labels[kind.cache_index()];
+        let (toggled, lbl_clicked) = fast_export_filter_row(
+            ui,
+            idx,
+            &mut item.enabled,
+            is_sel,
+            galley,
+            box_w,
+            just_opened && idx == 0,
+        );
+        if toggled {
+            *selected_filter = idx;
+            if kind == ExportFilterKind::TransformFramerate {
+                *fps_enabled = item.enabled;
             }
-            if chk_resp.changed() {
-                state.selected_filter = idx;
-                if item.kind == ExportFilterKind::TransformFramerate {
-                    state.options.framerate.enabled = item.enabled;
-                }
-            }
-            if ui.selectable_label(is_sel, lbl).clicked() {
-                state.selected_filter = idx;
-            }
+        }
+        if lbl_clicked {
+            *selected_filter = idx;
+        }
+    }
+}
+
+fn show_export_filters_box(
+    ui: &mut Ui,
+    state: &mut ExportDialogState,
+    st: &StaticExportGalleys,
+    just_opened: bool,
+) {
+    let avail_w = ui.available_width();
+    let sunken_bg = ui.visuals().extreme_bg_color;
+    let sunken_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    if state.filters.len() <= 5 {
+        let bg_slot = ui.painter().add(Shape::Noop);
+        let top = ui.cursor().min;
+        ui.add_space(4.0);
+        show_export_filter_rows(ui, state, st, avail_w, just_opened);
+        let min_bottom = top.y + 112.0;
+        if ui.cursor().min.y < min_bottom {
+            let _ = ui.allocate_exact_size(
+                Vec2::new(1.0, min_bottom - ui.cursor().min.y),
+                Sense::hover(),
+            );
+        } else {
+            ui.add_space(4.0);
+        }
+        let rect = egui::Rect::from_min_max(top, egui::pos2(top.x + avail_w, ui.cursor().min.y));
+        ui.painter().set(
+            bg_slot,
+            Shape::Rect(RectShape::new(
+                rect,
+                CornerRadius::same(2),
+                sunken_bg,
+                sunken_stroke,
+                egui::StrokeKind::Inside,
+            )),
+        );
+    } else {
+        ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("hlouis_export_filters_list")
+                .min_scrolled_height(104.0)
+                .max_height(104.0)
+                .show(ui, |ui| {
+                    let inner_w = ui.available_width();
+                    show_export_filter_rows(ui, state, st, inner_w, just_opened);
+                });
         });
     }
+}
+
+fn show_export_filter_buttons(
+    ui: &mut Ui,
+    state: &mut ExportDialogState,
+    st: &StaticExportGalleys,
+) {
+    let can_up = state.selected_filter > 0 && state.selected_filter < state.filters.len();
+    let can_down = !state.filters.is_empty() && state.selected_filter + 1 < state.filters.len();
+    let gap = ui.spacing().item_spacing.x;
+    let col_w = ((ui.available_width() - gap * 3.0) * 0.25).max(40.0);
+    let size = Vec2::new(col_w, 24.0);
+    ui.horizontal(|ui| {
+        if fast_fixed_button(ui, size, can_up, &st.btn_move_up) {
+            state
+                .filters
+                .swap(state.selected_filter, state.selected_filter - 1);
+            state.selected_filter -= 1;
+        }
+        if fast_fixed_button(ui, size, can_down, &st.btn_move_down) {
+            state
+                .filters
+                .swap(state.selected_filter, state.selected_filter + 1);
+            state.selected_filter += 1;
+        }
+        if fast_fixed_button(ui, size, true, &st.btn_select_all) {
+            for item in &mut state.filters {
+                item.enabled = true;
+            }
+            state.options.framerate.enabled = true;
+        }
+        if fast_fixed_button(ui, size, true, &st.btn_select_none) {
+            for item in &mut state.filters {
+                item.enabled = false;
+            }
+            state.options.framerate.enabled = false;
+        }
+    });
+}
+
+fn show_export_desc_box(
+    ui: &mut Ui,
+    state: &ExportDialogState,
+    st: &StaticExportGalleys,
+    text_color: Color32,
+) {
+    let desc_galley = state
+        .filters
+        .get(state.selected_filter)
+        .map(|sel| &st.filter_descs[sel.kind.cache_index()]);
+    let avail_w = ui.available_width();
+    if let Some(g) = desc_galley
+        && g.size().y <= 68.0
+    {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, 76.0), Sense::hover());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, g.text()));
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.visuals();
+            let painter = ui.painter();
+            painter.rect(
+                rect,
+                CornerRadius::same(2),
+                visuals.extreme_bg_color,
+                visuals.widgets.noninteractive.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                egui::pos2(rect.min.x + 4.0, rect.min.y + 4.0),
+                Arc::clone(g),
+                text_color,
+            );
+        }
+    } else {
+        ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("hlouis_export_filter_desc")
+                .min_scrolled_height(68.0)
+                .max_height(72.0)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    if let Some(g) = desc_galley {
+                        let _ = paint_galley_label_id(ui, g, text_color);
+                    }
+                });
+        });
+    }
+}
+
+fn show_export_framerate_panel(
+    ui: &mut Ui,
+    state: &mut ExportDialogState,
+    timecodes: Option<&Timecodes>,
+    st: &StaticExportGalleys,
+    strong_color: Color32,
+    text_color: Color32,
+) {
+    ui.add_space(8.0);
+    ui.vertical(|ui| {
+        ui.set_width(280.0);
+        ui.group(|ui| {
+            let _ = paint_galley_label_id(ui, &st.transform_heading, strong_color);
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                let in_id = paint_galley_label_id(ui, &st.input_fps_lbl, text_color);
+                ui.add(
+                    egui::DragValue::new(&mut state.options.framerate.input_fps)
+                        .speed(0.01)
+                        .range(1.0..=240.0)
+                        .max_decimals(3),
+                )
+                .labelled_by(in_id);
+                if fast_btn(ui, timecodes.is_some(), &st.from_video_btn)
+                    && let Some(tc) = timecodes
+                {
+                    state.options.framerate.input_fps = estimate_video_fps(tc);
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_top(|ui| {
+                let _ = paint_galley_label_id(ui, &st.output_lbl, text_color);
+                ui.vertical(|ui| {
+                    let is_var = state.options.framerate.mode == FramerateTransformMode::CfrToVfr;
+                    if fast_radio(ui, is_var, timecodes.is_some(), &st.var_radio) {
+                        state.options.framerate.mode = FramerateTransformMode::CfrToVfr;
+                    }
+                    ui.horizontal(|ui| {
+                        let is_const =
+                            state.options.framerate.mode == FramerateTransformMode::CfrToCfr;
+                        if fast_radio(ui, is_const, true, &st.const_radio) {
+                            state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
+                        }
+                        ui.add_enabled(
+                            is_const,
+                            egui::DragValue::new(&mut state.options.framerate.output_fps)
+                                .speed(0.01)
+                                .range(1.0..=240.0)
+                                .max_decimals(3),
+                        );
+                    });
+                });
+            });
+
+            ui.add_space(4.0);
+            fast_checkbox(ui, &mut state.options.framerate.reverse, &st.reverse_chk);
+        });
+    });
 }
 
 fn show_microdvd_export_modal(
@@ -1505,12 +2124,6 @@ pub fn show_export_dialog(
     };
     let popup_was_open = esc_or_enter && egui::Popup::is_any_open(ui.ctx());
 
-    let cur_pass = ui.ctx().cumulative_pass_nr();
-    let pass_id = ui.make_persistent_id("hlouis_export_dialog_last_pass");
-    let prev_pass = ui.ctx().data(|d| d.get_temp::<u64>(pass_id)).unwrap_or(0);
-    let just_opened = cur_pass.saturating_sub(prev_pass) > 1;
-    ui.ctx().data_mut(|d| d.insert_temp(pass_id, cur_pass));
-
     if !state.filters.is_empty() && state.selected_filter >= state.filters.len() {
         state.selected_filter = state.filters.len() - 1;
     }
@@ -1523,280 +2136,84 @@ pub fn show_export_dialog(
         state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
     }
 
-    ui.add_enabled_ui(!has_submodal, |ui| {
-        ui.horizontal_top(|ui| {
-            // Left column (fixed width & height so top-left never shifts when filter panel opens)
-            ui.vertical(|ui| {
-                ui.set_width(365.0);
+    EXPORT_UI_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.sync(ui, catalog);
+        let cur_pass = ui.ctx().cumulative_pass_nr();
+        let just_opened = cur_pass.saturating_sub(cache.last_pass) > 1;
+        cache.last_pass = cur_pass;
+        let Some(ref st) = cache.statics else {
+            return;
+        };
 
-                // 1. Filters group
-                ui.group(|ui| {
-                    ui.label(
-                        RichText::new(catalog.get("dlg-export-filters").unwrap_or("Filters"))
-                            .strong(),
-                    );
-                    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("hlouis_export_filters_list")
-                            .min_scrolled_height(104.0)
-                            .max_height(104.0)
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                show_export_filter_rows(
-                                    ui,
-                                    state,
-                                    catalog,
-                                    just_opened && !has_submodal,
-                                );
-                            });
+        let strong_color = ui.visuals().strong_text_color();
+        let text_color = ui.visuals().text_color();
+
+        ui.add_enabled_ui(!has_submodal, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(365.0);
+
+                    ui.group(|ui| {
+                        let _ = paint_galley_label_id(ui, &st.filters_heading, strong_color);
+                        show_export_filters_box(ui, state, st, just_opened && !has_submodal);
+                        ui.add_space(4.0);
+                        show_export_filter_buttons(ui, state, st);
+                        ui.add_space(4.0);
+                        show_export_desc_box(ui, state, st, text_color);
                     });
 
                     ui.add_space(4.0);
-                    // Evenly distributed 4-button row matching Aegisub 3.5.1
-                    let can_up =
-                        state.selected_filter > 0 && state.selected_filter < state.filters.len();
-                    let can_down = !state.filters.is_empty()
-                        && state.selected_filter + 1 < state.filters.len();
-                    ui.columns(4, |cols| {
-                        let w0 = cols[0].available_width();
-                        if cols[0]
-                            .add_enabled(
-                                can_up,
-                                egui::Button::new(
-                                    catalog.get("dlg-export-move-up").unwrap_or("Move Up"),
-                                )
-                                .min_size(egui::Vec2::new(w0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            state
-                                .filters
-                                .swap(state.selected_filter, state.selected_filter - 1);
-                            state.selected_filter -= 1;
-                        }
-                        let w1 = cols[1].available_width();
-                        if cols[1]
-                            .add_enabled(
-                                can_down,
-                                egui::Button::new(
-                                    catalog.get("dlg-export-move-down").unwrap_or("Move Down"),
-                                )
-                                .min_size(egui::Vec2::new(w1, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            state
-                                .filters
-                                .swap(state.selected_filter, state.selected_filter + 1);
-                            state.selected_filter += 1;
-                        }
-                        let w2 = cols[2].available_width();
-                        if cols[2]
-                            .add(
-                                egui::Button::new(
-                                    catalog.get("dlg-export-select-all").unwrap_or("Select All"),
-                                )
-                                .min_size(egui::Vec2::new(w2, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            for item in &mut state.filters {
-                                item.enabled = true;
-                            }
-                            state.options.framerate.enabled = true;
-                        }
-                        let w3 = cols[3].available_width();
-                        if cols[3]
-                            .add(
-                                egui::Button::new(
-                                    catalog
-                                        .get("dlg-export-select-none")
-                                        .unwrap_or("Select None"),
-                                )
-                                .min_size(egui::Vec2::new(w3, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            for item in &mut state.filters {
-                                item.enabled = false;
-                            }
-                            state.options.framerate.enabled = false;
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    // Sunken fixed-height (~72px) description box for the selected filter
-                    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("hlouis_export_filter_desc")
-                            .min_scrolled_height(68.0)
-                            .max_height(72.0)
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                if let Some(sel_item) = state.filters.get(state.selected_filter) {
-                                    ui.label(sel_item.kind.description(catalog));
+                    ui.horizontal(|ui| {
+                        let enc_id = paint_galley_label_id(ui, &st.encoding_label, text_color);
+                        egui::ComboBox::from_id_salt("hlouis_export_text_encoding")
+                            .selected_text(state.text_encoding.as_str())
+                            .width(210.0)
+                            .show_ui(ui, |ui| {
+                                for &(display, _) in EXPORT_ENCODINGS {
+                                    ui.selectable_value(
+                                        &mut state.text_encoding,
+                                        display.to_owned(),
+                                        display,
+                                    );
                                 }
-                            });
+                            })
+                            .response
+                            .labelled_by(enc_id);
                     });
-                });
 
-                ui.add_space(4.0);
-                // 2. Text encoding combo box
-                ui.horizontal(|ui| {
-                    let enc_lbl = ui.label(
-                        catalog
-                            .get("dlg-export-encoding")
-                            .unwrap_or("Text encoding:"),
-                    );
-                    egui::ComboBox::from_id_salt("hlouis_export_text_encoding")
-                        .selected_text(state.text_encoding.as_str())
-                        .width(210.0)
-                        .show_ui(ui, |ui| {
-                            for &(display, _) in EXPORT_ENCODINGS {
-                                ui.selectable_value(
-                                    &mut state.text_encoding,
-                                    display.to_owned(),
-                                    display,
-                                );
+                    ui_theme::fast_dialog_footer_right(
+                        ui,
+                        &[&st.btn_export, &st.btn_cancel, &st.btn_help],
+                        |ui| {
+                            if ui_theme::fast_dialog_button(ui, true, &st.btn_export, true)
+                                .clicked()
+                            {
+                                action = trigger_native_export(state, script, timecodes, catalog);
                             }
-                        })
-                        .response
-                        .labelled_by(enc_lbl.id);
+                            if ui_theme::fast_dialog_button(ui, true, &st.btn_cancel, false)
+                                .clicked()
+                            {
+                                action = ExportDialogAction::Close;
+                            }
+                            if ui_theme::fast_dialog_button(ui, true, &st.btn_help, false).clicked()
+                            {
+                                action = ExportDialogAction::Help;
+                            }
+                        },
+                    );
+
+                    if let Some(ref msg) = state.status_message {
+                        ui.small(msg);
+                    } else {
+                        ui.allocate_exact_size(egui::Vec2::new(1.0, 18.0), egui::Sense::hover());
+                    }
                 });
 
-                // 3. Bottom buttons: Export..., Cancel, Help (right-aligned)
-                let export_lbl = catalog.get("dlg-export-btn").unwrap_or("Export...");
-                let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-                let help_lbl = catalog.get("btn-help").unwrap_or("Help");
-                let [exp_c, canc_c, help_c] = ui_theme::dialog_footer_buttons(
-                    ui,
-                    [
-                        (export_lbl, true, true),
-                        (cancel_lbl, true, false),
-                        (help_lbl, true, false),
-                    ],
-                );
-                if exp_c {
-                    action = trigger_native_export(state, script, timecodes, catalog);
-                } else if canc_c {
-                    action = ExportDialogAction::Close;
-                } else if help_c {
-                    action = ExportDialogAction::Help;
-                }
-
-                // Reserved status message slot (fixed height so window never shifts)
-                if let Some(ref msg) = state.status_message {
-                    ui.small(msg);
-                } else {
-                    ui.allocate_exact_size(egui::Vec2::new(1.0, 18.0), egui::Sense::hover());
+                if show_fps {
+                    show_export_framerate_panel(ui, state, timecodes, st, strong_color, text_color);
                 }
             });
-
-            // Right column: Transform Framerate panel (only shown when Transform Framerate is ticked)
-            if show_fps {
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    ui.set_width(280.0);
-                    ui.group(|ui| {
-                        ui.label(
-                            RichText::new(
-                                catalog
-                                    .get("dlg-export-filter-framerate")
-                                    .unwrap_or("Transform Framerate"),
-                            )
-                            .strong(),
-                        );
-                        ui.add_space(4.0);
-
-                        // Input framerate: [value] [From video]
-                        ui.horizontal(|ui| {
-                            let in_lbl = ui.label(
-                                catalog
-                                    .get("dlg-export-fps-input")
-                                    .unwrap_or("Input framerate:"),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut state.options.framerate.input_fps)
-                                    .speed(0.01)
-                                    .range(1.0..=240.0)
-                                    .max_decimals(3),
-                            )
-                            .labelled_by(in_lbl.id);
-                            if ui
-                                .add_enabled(
-                                    timecodes.is_some(),
-                                    egui::Button::new(
-                                        catalog
-                                            .get("dlg-export-fps-from-video")
-                                            .unwrap_or("From video"),
-                                    ),
-                                )
-                                .clicked()
-                                && let Some(tc) = timecodes
-                            {
-                                state.options.framerate.input_fps = estimate_video_fps(tc);
-                            }
-                        });
-
-                        ui.add_space(4.0);
-                        // Output: (•) Variable / ( ) Constant [value]
-                        ui.horizontal_top(|ui| {
-                            ui.label(catalog.get("dlg-export-fps-output").unwrap_or("Output:"));
-                            ui.vertical(|ui| {
-                                let is_var = state.options.framerate.mode
-                                    == FramerateTransformMode::CfrToVfr;
-                                if ui
-                                    .add_enabled(
-                                        timecodes.is_some(),
-                                        egui::RadioButton::new(
-                                            is_var,
-                                            catalog
-                                                .get("dlg-export-fps-variable")
-                                                .unwrap_or("Variable"),
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    state.options.framerate.mode = FramerateTransformMode::CfrToVfr;
-                                }
-                                ui.horizontal(|ui| {
-                                    let is_const = state.options.framerate.mode
-                                        == FramerateTransformMode::CfrToCfr;
-                                    if ui
-                                        .add(egui::RadioButton::new(
-                                            is_const,
-                                            catalog
-                                                .get("dlg-export-fps-constant")
-                                                .unwrap_or("Constant:"),
-                                        ))
-                                        .clicked()
-                                    {
-                                        state.options.framerate.mode =
-                                            FramerateTransformMode::CfrToCfr;
-                                    }
-                                    ui.add_enabled(
-                                        is_const,
-                                        egui::DragValue::new(
-                                            &mut state.options.framerate.output_fps,
-                                        )
-                                        .speed(0.01)
-                                        .range(1.0..=240.0)
-                                        .max_decimals(3),
-                                    );
-                                });
-                            });
-                        });
-
-                        ui.add_space(4.0);
-                        ui.checkbox(
-                            &mut state.options.framerate.reverse,
-                            catalog
-                                .get("dlg-export-fps-reverse")
-                                .unwrap_or("Reverse transformation"),
-                        );
-                    });
-                });
-            }
         });
     });
 
@@ -2177,5 +2594,57 @@ ScriptType: v4.00+
         .expect("write_subtitle_bytes microdvd");
         assert_eq!(exported_bytes, expected_bytes);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn export_dialog_cache_invalidates_across_locales_and_filter_switches() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let script = ScriptFile::new_default();
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let locale = Rc::new(Cell::new(Locale::En));
+        let st = Rc::new(RefCell::new(ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        }));
+
+        let loc_ui = Rc::clone(&locale);
+        let st_ui = Rc::clone(&st);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(420.0, 420.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let cat = match loc_ui.get() {
+                    Locale::Vi => &cat_vi,
+                    Locale::En => &cat_en,
+                };
+                let mut state = st_ui.borrow_mut();
+                let _ = show_export_dialog(ui, &mut state, &script, None, cat);
+            });
+        harness.run();
+
+        harness.get_by_label("Fix Styles").click();
+        harness.run();
+        assert_eq!(st.borrow().selected_filter, 3);
+        assert!(
+            harness
+                .query_by_label_contains("Repairs missing or undefined style references")
+                .is_some()
+        );
+
+        locale.set(Locale::Vi);
+        harness.run();
+        assert!(harness.query_by_label("Fix Styles").is_none());
+        assert!(harness.query_by_label_contains("Bộ lọc").is_some());
     }
 }

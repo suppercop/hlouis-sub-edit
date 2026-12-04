@@ -36,14 +36,18 @@ use dialogs_model::{
     SelectMatchKind, ShiftAffectKind, ShiftDirectionKind, ShiftModeKind, ShiftTargetKind,
     StyleManagerAction,
 };
-use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2, WidgetInfo};
+use egui::{
+    Color32, Galley, RichText, Role, ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
+};
 use hlouis_tools::{CleanOptions, CleanPreview, StyleCountEntry};
-use i18n_catalog::Catalog;
+use i18n_catalog::{Catalog, Locale};
 use mkv_import::{MultiTrackMode, TrackPickerModel};
 use settings::{AppSettings, ThemeMode};
+use std::cell::RefCell;
+use std::sync::Arc;
 use template_doctor::{Diagnostic, Severity};
 use theme::Palette;
-use ui_theme::{exact_color_edit_button_srgb, rgba};
+use ui_theme::{GalleyEpoch, exact_color_edit_button_srgb, rgba};
 
 #[inline]
 pub(crate) fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
@@ -530,6 +534,227 @@ fn field_kind_radios(ui: &mut Ui, field: &mut DialogFieldKind) {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticTppKey {
+    epoch: u64,
+    locale: Locale,
+    body_size_bits: u32,
+    btn_size_bits: u32,
+}
+
+struct StaticTppData {
+    lead_in_a11y: &'static str,
+    lead_out_a11y: &'static str,
+    adj_thr_lbl: &'static str,
+    adj_bias_lbl: &'static str,
+    kf_start_prev_prefix: &'static str,
+    kf_start_next_prefix: &'static str,
+    kf_end_prev_prefix: &'static str,
+    kf_end_next_prefix: &'static str,
+    kf_start_prev_a11y: &'static str,
+    kf_start_next_a11y: &'static str,
+    kf_end_prev_a11y: &'static str,
+    kf_end_next_a11y: &'static str,
+    chk_lead_in: Arc<Galley>,
+    chk_lead_out: Arc<Galley>,
+    chk_adjacent: Arc<Galley>,
+    chk_keyframes: Arc<Galley>,
+    chk_skip_comments: Arc<Galley>,
+    options_lbl: Arc<Galley>,
+    chk_prevent_overlap: Arc<Galley>,
+    btn_ok: Arc<Galley>,
+    btn_cancel: Arc<Galley>,
+}
+
+#[derive(Default)]
+struct TppUiCache {
+    epoch: GalleyEpoch,
+    key: Option<StaticTppKey>,
+    data: Option<StaticTppData>,
+}
+
+thread_local! {
+    static TPP_UI_CACHE: RefCell<TppUiCache> = RefCell::new(TppUiCache::default());
+}
+
+fn build_static_tpp_data(
+    mut layout: impl FnMut(&str, &egui::FontId) -> Arc<Galley>,
+    catalog: &Catalog,
+    body_font: &egui::FontId,
+    btn_font: &egui::FontId,
+) -> StaticTppData {
+    let mut build =
+        |key: &str, fb: &str, font: &egui::FontId| layout(catalog.get(key).unwrap_or(fb), font);
+    StaticTppData {
+        lead_in_a11y: catalog
+            .get("dlg-tpp-lead-in-a11y")
+            .unwrap_or("Lead-in (ms)"),
+        lead_out_a11y: catalog
+            .get("dlg-tpp-lead-out-a11y")
+            .unwrap_or("Lead-out (ms)"),
+        adj_thr_lbl: catalog
+            .get("dlg-tpp-adj-threshold-a11y")
+            .unwrap_or("Adjacent threshold (ms)"),
+        adj_bias_lbl: catalog
+            .get("dlg-tpp-adj-bias-a11y")
+            .unwrap_or("Adjacent bias"),
+        kf_start_prev_prefix: catalog
+            .get("dlg-tpp-kf-start-before")
+            .unwrap_or("Start before: "),
+        kf_start_next_prefix: catalog
+            .get("dlg-tpp-kf-start-after")
+            .unwrap_or("Start after: "),
+        kf_end_prev_prefix: catalog
+            .get("dlg-tpp-kf-end-before")
+            .unwrap_or("End before: "),
+        kf_end_next_prefix: catalog.get("dlg-tpp-kf-end-after").unwrap_or("End after: "),
+        kf_start_prev_a11y: catalog
+            .get("dlg-tpp-kf-start-before-a11y")
+            .unwrap_or("Keyframe start before (ms)"),
+        kf_start_next_a11y: catalog
+            .get("dlg-tpp-kf-start-after-a11y")
+            .unwrap_or("Keyframe start after (ms)"),
+        kf_end_prev_a11y: catalog
+            .get("dlg-tpp-kf-end-before-a11y")
+            .unwrap_or("Keyframe end before (ms)"),
+        kf_end_next_a11y: catalog
+            .get("dlg-tpp-kf-end-after-a11y")
+            .unwrap_or("Keyframe end after (ms)"),
+        chk_lead_in: build("dlg-tpp-add-lead-in", "Add lead-in (ms)", body_font),
+        chk_lead_out: build("dlg-tpp-add-lead-out", "Add lead-out (ms)", body_font),
+        chk_adjacent: build(
+            "dlg-tpp-make-adjacent",
+            "Make adjacent continuous (ms)",
+            body_font,
+        ),
+        chk_keyframes: build("dlg-tpp-kf-snapping", "Keyframe snapping", body_font),
+        chk_skip_comments: build("dlg-tpp-skip-comments", "Skip comment lines", body_font),
+        options_lbl: build("dlg-tpp-options", "Options…", body_font),
+        chk_prevent_overlap: build(
+            "dlg-tpp-prevent-overlap",
+            "Prevent adjacent line overlap",
+            body_font,
+        ),
+        btn_ok: build("btn-ok", "OK", btn_font),
+        btn_cancel: build("btn-cancel", "Cancel", btn_font),
+    }
+}
+
+impl TppUiCache {
+    fn sync(&mut self, ui: &Ui, catalog: &Catalog) {
+        let epoch_gen = self.epoch.sync(ui.ctx());
+        let style = ui.style();
+        let body_font = TextStyle::Body.resolve(style);
+        let btn_font = TextStyle::Button.resolve(style);
+        let sk = StaticTppKey {
+            epoch: epoch_gen,
+            locale: catalog.locale(),
+            body_size_bits: body_font.size.to_bits(),
+            btn_size_bits: btn_font.size.to_bits(),
+        };
+        if self.key == Some(sk) && self.data.is_some() {
+            return;
+        }
+        ui.ctx().fonts_mut(|f| {
+            self.data = Some(build_static_tpp_data(
+                |text, font| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER),
+                catalog,
+                &body_font,
+                &btn_font,
+            ));
+            self.key = Some(sk);
+        });
+    }
+}
+
+fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
+    let icon_w = ui.spacing().icon_width;
+    let icon_gap = ui.spacing().icon_spacing;
+    let size = Vec2::new(
+        icon_w + icon_gap + galley.size().x,
+        galley
+            .size()
+            .y
+            .max(icon_w)
+            .max(ui.spacing().interact_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+    }
+    resp.widget_info(|| {
+        WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *checked, galley.text())
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        let painter = ui.painter();
+        let box_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + icon_w * 0.5, rect.center().y),
+            Vec2::splat(icon_w),
+        );
+        painter.rect(
+            box_rect,
+            visuals.corner_radius,
+            visuals.bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let s = box_rect.shrink(3.0);
+            painter.line_segment(
+                [
+                    egui::pos2(s.min.x, s.center().y),
+                    egui::pos2(s.center().x - 1.0, s.max.y),
+                ],
+                visuals.fg_stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(s.center().x - 1.0, s.max.y),
+                    egui::pos2(s.max.x, s.min.y),
+                ],
+                visuals.fg_stroke,
+            );
+        }
+        let pos = egui::pos2(
+            rect.min.x + icon_w + icon_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+}
+
+fn fast_selectable_chip(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> bool {
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        galley.size().x + pad.x * 2.0,
+        (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, galley.text())
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&resp, selected);
+        let painter = ui.painter();
+        if selected || resp.hovered() || resp.has_focus() {
+            painter.rect(
+                rect,
+                visuals.corner_radius,
+                visuals.bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+    resp.clicked()
+}
+
 /// Renders whichever dialog is currently open in `host.open`, returning any confirmed [`DialogAction`].
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn show_active_dialog(
@@ -542,7 +767,12 @@ pub fn show_active_dialog(
     catalog: &Catalog,
 ) -> Option<DialogAction> {
     let active = host.open?;
-    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+    let (esc_or_enter, esc_pressed, enter_pressed) = ui.input(|i| {
+        let esc = i.key_pressed(egui::Key::Escape);
+        let ent = i.key_pressed(egui::Key::Enter);
+        (esc || ent, esc, ent)
+    });
+    let popup_was_open = esc_or_enter && egui::Popup::is_any_open(ui.ctx());
     let mut out: Option<DialogAction> = None;
 
     match active {
@@ -631,178 +861,115 @@ pub fn show_active_dialog(
             }
         }
         ActiveDialog::TimingPostProcessor => {
-            let d = &mut host.models.tpp;
-            let lead_in_a11y = catalog
-                .get("dlg-tpp-lead-in-a11y")
-                .unwrap_or("Lead-in (ms)");
-            let lead_out_a11y = catalog
-                .get("dlg-tpp-lead-out-a11y")
-                .unwrap_or("Lead-out (ms)");
-            let adj_thr_lbl = catalog
-                .get("dlg-tpp-adj-threshold-a11y")
-                .unwrap_or("Adjacent threshold (ms)");
-            let adj_bias_lbl = catalog
-                .get("dlg-tpp-adj-bias-a11y")
-                .unwrap_or("Adjacent bias");
-            let kf_start_prev_prefix = catalog
-                .get("dlg-tpp-kf-start-before")
-                .unwrap_or("Start before: ");
-            let kf_start_next_prefix = catalog
-                .get("dlg-tpp-kf-start-after")
-                .unwrap_or("Start after: ");
-            let kf_end_prev_prefix = catalog
-                .get("dlg-tpp-kf-end-before")
-                .unwrap_or("End before: ");
-            let kf_end_next_prefix = catalog.get("dlg-tpp-kf-end-after").unwrap_or("End after: ");
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut d.enable_lead_in,
-                    catalog
-                        .get("dlg-tpp-add-lead-in")
-                        .unwrap_or("Add lead-in (ms)"),
-                );
-                let li = ui.add(egui::DragValue::new(&mut d.lead_in_ms));
-                li.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_in_ms), lead_in_a11y)
-                });
-                ui.checkbox(
-                    &mut d.enable_lead_out,
-                    catalog
-                        .get("dlg-tpp-add-lead-out")
-                        .unwrap_or("Add lead-out (ms)"),
-                );
-                let lo = ui.add(egui::DragValue::new(&mut d.lead_out_ms));
-                lo.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_out_ms), lead_out_a11y)
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut d.enable_adjacent,
-                    catalog
-                        .get("dlg-tpp-make-adjacent")
-                        .unwrap_or("Make adjacent continuous (ms)"),
-                );
-                let thr = ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms));
-                thr.widget_info(|| {
-                    labeled_drag_info(
-                        ui.is_enabled(),
-                        f64::from(d.adjacent_threshold_ms),
-                        adj_thr_lbl,
-                    )
-                });
-                let bias =
-                    ui.add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).show_value(false));
-                bias.widget_info(|| {
-                    WidgetInfo::slider(ui.is_enabled(), d.adjacent_bias, adj_bias_lbl)
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut d.enable_keyframes,
-                    catalog
-                        .get("dlg-tpp-kf-snapping")
-                        .unwrap_or("Keyframe snapping"),
-                );
-                ui.checkbox(
-                    &mut d.skip_comments,
-                    catalog
-                        .get("dlg-tpp-skip-comments")
-                        .unwrap_or("Skip comment lines"),
-                );
-                if ui
-                    .selectable_label(
-                        host.tpp_show_advanced,
-                        catalog.get("dlg-tpp-options").unwrap_or("Options…"),
-                    )
-                    .clicked()
-                {
-                    host.tpp_show_advanced = !host.tpp_show_advanced;
-                }
-            });
-            if host.tpp_show_advanced {
-                ui.checkbox(
-                    &mut d.prevent_overlap,
-                    catalog
-                        .get("dlg-tpp-prevent-overlap")
-                        .unwrap_or("Prevent adjacent line overlap"),
-                );
+            TPP_UI_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                cache.sync(ui, catalog);
+                let Some(ref st) = cache.data else {
+                    return;
+                };
+                let d = &mut host.models.tpp;
                 ui.horizontal(|ui| {
-                    let sb = ui.add(
-                        egui::DragValue::new(&mut d.kf_start_before_ms)
-                            .prefix(kf_start_prev_prefix)
-                            .suffix(" ms"),
-                    );
-                    let kf_start_prev_a11y = catalog
-                        .get("dlg-tpp-kf-start-before-a11y")
-                        .unwrap_or("Keyframe start before (ms)");
-                    sb.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(d.kf_start_before_ms),
-                            kf_start_prev_a11y,
-                        )
+                    fast_checkbox(ui, &mut d.enable_lead_in, &st.chk_lead_in);
+                    let li = ui.add(egui::DragValue::new(&mut d.lead_in_ms));
+                    li.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.lead_in_ms), st.lead_in_a11y)
                     });
-                    let sa = ui.add(
-                        egui::DragValue::new(&mut d.kf_start_after_ms)
-                            .prefix(kf_start_next_prefix)
-                            .suffix(" ms"),
-                    );
-                    let kf_start_next_a11y = catalog
-                        .get("dlg-tpp-kf-start-after-a11y")
-                        .unwrap_or("Keyframe start after (ms)");
-                    sa.widget_info(|| {
+                    fast_checkbox(ui, &mut d.enable_lead_out, &st.chk_lead_out);
+                    let lo = ui.add(egui::DragValue::new(&mut d.lead_out_ms));
+                    lo.widget_info(|| {
                         labeled_drag_info(
                             ui.is_enabled(),
-                            f64::from(d.kf_start_after_ms),
-                            kf_start_next_a11y,
+                            f64::from(d.lead_out_ms),
+                            st.lead_out_a11y,
                         )
                     });
                 });
                 ui.horizontal(|ui| {
-                    let eb = ui.add(
-                        egui::DragValue::new(&mut d.kf_end_before_ms)
-                            .prefix(kf_end_prev_prefix)
-                            .suffix(" ms"),
-                    );
-                    let kf_end_prev_a11y = catalog
-                        .get("dlg-tpp-kf-end-before-a11y")
-                        .unwrap_or("Keyframe end before (ms)");
-                    eb.widget_info(|| {
+                    fast_checkbox(ui, &mut d.enable_adjacent, &st.chk_adjacent);
+                    let thr = ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms));
+                    thr.widget_info(|| {
                         labeled_drag_info(
                             ui.is_enabled(),
-                            f64::from(d.kf_end_before_ms),
-                            kf_end_prev_a11y,
+                            f64::from(d.adjacent_threshold_ms),
+                            st.adj_thr_lbl,
                         )
                     });
-                    let ea = ui.add(
-                        egui::DragValue::new(&mut d.kf_end_after_ms)
-                            .prefix(kf_end_next_prefix)
-                            .suffix(" ms"),
-                    );
-                    let kf_end_next_a11y = catalog
-                        .get("dlg-tpp-kf-end-after-a11y")
-                        .unwrap_or("Keyframe end after (ms)");
-                    ea.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(d.kf_end_after_ms),
-                            kf_end_next_a11y,
-                        )
+                    let bias = ui
+                        .add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).show_value(false));
+                    bias.widget_info(|| {
+                        WidgetInfo::slider(ui.is_enabled(), d.adjacent_bias, st.adj_bias_lbl)
                     });
                 });
-            }
-            ui_theme::dialog_footer_right(ui, |ui| {
-                if ui_theme::dialog_button(ui, catalog.get("btn-ok").unwrap_or("OK"), true)
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyTpp);
+                ui.horizontal(|ui| {
+                    fast_checkbox(ui, &mut d.enable_keyframes, &st.chk_keyframes);
+                    fast_checkbox(ui, &mut d.skip_comments, &st.chk_skip_comments);
+                    if fast_selectable_chip(ui, host.tpp_show_advanced, &st.options_lbl) {
+                        host.tpp_show_advanced = !host.tpp_show_advanced;
+                    }
+                });
+                if host.tpp_show_advanced {
+                    fast_checkbox(ui, &mut d.prevent_overlap, &st.chk_prevent_overlap);
+                    ui.horizontal(|ui| {
+                        let sb = ui.add(
+                            egui::DragValue::new(&mut d.kf_start_before_ms)
+                                .prefix(st.kf_start_prev_prefix)
+                                .suffix(" ms"),
+                        );
+                        sb.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.kf_start_before_ms),
+                                st.kf_start_prev_a11y,
+                            )
+                        });
+                        let sa = ui.add(
+                            egui::DragValue::new(&mut d.kf_start_after_ms)
+                                .prefix(st.kf_start_next_prefix)
+                                .suffix(" ms"),
+                        );
+                        sa.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.kf_start_after_ms),
+                                st.kf_start_next_a11y,
+                            )
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        let eb = ui.add(
+                            egui::DragValue::new(&mut d.kf_end_before_ms)
+                                .prefix(st.kf_end_prev_prefix)
+                                .suffix(" ms"),
+                        );
+                        eb.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.kf_end_before_ms),
+                                st.kf_end_prev_a11y,
+                            )
+                        });
+                        let ea = ui.add(
+                            egui::DragValue::new(&mut d.kf_end_after_ms)
+                                .prefix(st.kf_end_next_prefix)
+                                .suffix(" ms"),
+                        );
+                        ea.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.kf_end_after_ms),
+                                st.kf_end_next_a11y,
+                            )
+                        });
+                    });
                 }
-                if ui_theme::dialog_button(ui, catalog.get("btn-cancel").unwrap_or("Cancel"), false)
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
+                ui_theme::fast_dialog_footer_right(ui, &[&st.btn_ok, &st.btn_cancel], |ui| {
+                    if ui_theme::fast_dialog_button(ui, true, &st.btn_ok, true).clicked() {
+                        out = Some(DialogAction::ApplyTpp);
+                    }
+                    if ui_theme::fast_dialog_button(ui, true, &st.btn_cancel, false).clicked() {
+                        out = Some(DialogAction::Close);
+                    }
+                });
             });
         }
         ActiveDialog::FindReplace => {
@@ -1942,92 +2109,104 @@ pub fn show_active_dialog(
         }
     }
 
-    let popup_open_now = egui::Popup::is_any_open(ui.ctx());
-    if popup_was_open {
-        // Esc with a ComboBox popup open closes only the popup; consume Esc so the dialog
-        // and outer shell do not also cancel in the same keypress.
-        let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    } else if out.is_none() && !popup_open_now {
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-            out = match active {
-                ActiveDialog::ShiftTimes => Some(DialogAction::ApplyShiftTimes),
-                ActiveDialog::TimingPostProcessor => Some(DialogAction::ApplyTpp),
-                ActiveDialog::FindReplace => host.models.find_replace.validate().ok().map(|()| {
-                    host.models.find_replace.push_history();
-                    DialogAction::FindNext
-                }),
-                ActiveDialog::SelectLines => host
-                    .models
-                    .select_lines
-                    .validate()
-                    .ok()
-                    .map(|()| DialogAction::ApplySelectLines),
-                ActiveDialog::Resample => host
-                    .models
-                    .resample
-                    .validate()
-                    .ok()
-                    .map(|()| DialogAction::ApplyResample),
-                ActiveDialog::StyleEditor => (!host.style_editor.name.trim().is_empty())
-                    .then_some(DialogAction::ApplyStyleEditor),
-                ActiveDialog::Properties => host
-                    .models
-                    .properties
-                    .validate()
-                    .ok()
-                    .map(|()| DialogAction::ApplyProperties),
-                ActiveDialog::FontsCheck => host
-                    .models
-                    .fonts_check
-                    .validate()
-                    .ok()
-                    .map(|()| DialogAction::RunFontsCheck),
-                ActiveDialog::JumpTo => host
-                    .models
-                    .jump_to
-                    .validate()
-                    .ok()
-                    .map(|()| DialogAction::ApplyJumpTo),
-                ActiveDialog::Preferences => Some(DialogAction::SavePreferences),
-                ActiveDialog::MkvImport => {
-                    let tracks = host.mkv_picker.selected_track_numbers();
-                    (!tracks.is_empty()).then_some(DialogAction::ImportMkvTracks {
-                        tracks,
-                        mode: host.mkv_mode,
-                    })
-                }
-                ActiveDialog::CrashRecovery => Some(DialogAction::RecoverCrashFiles),
-                ActiveDialog::HlouisSelectByStyle => Some(DialogAction::ApplyHlouisSelectByStyle {
-                    styles: host.hlouis_selected_styles.clone(),
-                    include_comments: host.hlouis_include_comments,
-                }),
-                ActiveDialog::HlouisCleanWhitespace => {
-                    Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts))
-                }
-                ActiveDialog::KaraokeTemplater => Some(DialogAction::RunKaraokeTemplater),
-                ActiveDialog::UnsavedChangesPrompt => Some(DialogAction::UnsavedSave),
-                ActiveDialog::About
-                | ActiveDialog::LogWindow
-                | ActiveDialog::Hotkeys
-                | ActiveDialog::StyleManager
-                | ActiveDialog::TemplateDoctor
-                | ActiveDialog::Help(_) => Some(DialogAction::Close),
-                ActiveDialog::MismatchPrompt
-                | ActiveDialog::Attachments
-                | ActiveDialog::ChooseEncoding
-                | ActiveDialog::PasteOver
-                | ActiveDialog::SortLines
-                | ActiveDialog::VideoDetails
-                | ActiveDialog::Export
-                | ActiveDialog::AudioEqualizer
-                | ActiveDialog::OpenAutosave => None,
-            };
-        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            out = Some(if active == ActiveDialog::UnsavedChangesPrompt {
-                DialogAction::UnsavedCancel
-            } else {
-                DialogAction::Close
-            });
+    if esc_or_enter {
+        let popup_open_now = egui::Popup::is_any_open(ui.ctx());
+        if popup_was_open {
+            // Esc with a ComboBox popup open closes only the popup; consume Esc so the dialog
+            // and outer shell do not also cancel in the same keypress.
+            if esc_pressed {
+                let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            }
+        } else if out.is_none() && !popup_open_now {
+            if enter_pressed
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                out = match active {
+                    ActiveDialog::ShiftTimes => Some(DialogAction::ApplyShiftTimes),
+                    ActiveDialog::TimingPostProcessor => Some(DialogAction::ApplyTpp),
+                    ActiveDialog::FindReplace => {
+                        host.models.find_replace.validate().ok().map(|()| {
+                            host.models.find_replace.push_history();
+                            DialogAction::FindNext
+                        })
+                    }
+                    ActiveDialog::SelectLines => host
+                        .models
+                        .select_lines
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::ApplySelectLines),
+                    ActiveDialog::Resample => host
+                        .models
+                        .resample
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::ApplyResample),
+                    ActiveDialog::StyleEditor => (!host.style_editor.name.trim().is_empty())
+                        .then_some(DialogAction::ApplyStyleEditor),
+                    ActiveDialog::Properties => host
+                        .models
+                        .properties
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::ApplyProperties),
+                    ActiveDialog::FontsCheck => host
+                        .models
+                        .fonts_check
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::RunFontsCheck),
+                    ActiveDialog::JumpTo => host
+                        .models
+                        .jump_to
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::ApplyJumpTo),
+                    ActiveDialog::Preferences => Some(DialogAction::SavePreferences),
+                    ActiveDialog::MkvImport => {
+                        let tracks = host.mkv_picker.selected_track_numbers();
+                        (!tracks.is_empty()).then_some(DialogAction::ImportMkvTracks {
+                            tracks,
+                            mode: host.mkv_mode,
+                        })
+                    }
+                    ActiveDialog::CrashRecovery => Some(DialogAction::RecoverCrashFiles),
+                    ActiveDialog::HlouisSelectByStyle => {
+                        Some(DialogAction::ApplyHlouisSelectByStyle {
+                            styles: host.hlouis_selected_styles.clone(),
+                            include_comments: host.hlouis_include_comments,
+                        })
+                    }
+                    ActiveDialog::HlouisCleanWhitespace => {
+                        Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts))
+                    }
+                    ActiveDialog::KaraokeTemplater => Some(DialogAction::RunKaraokeTemplater),
+                    ActiveDialog::UnsavedChangesPrompt => Some(DialogAction::UnsavedSave),
+                    ActiveDialog::About
+                    | ActiveDialog::LogWindow
+                    | ActiveDialog::Hotkeys
+                    | ActiveDialog::StyleManager
+                    | ActiveDialog::TemplateDoctor
+                    | ActiveDialog::Help(_) => Some(DialogAction::Close),
+                    ActiveDialog::MismatchPrompt
+                    | ActiveDialog::Attachments
+                    | ActiveDialog::ChooseEncoding
+                    | ActiveDialog::PasteOver
+                    | ActiveDialog::SortLines
+                    | ActiveDialog::VideoDetails
+                    | ActiveDialog::Export
+                    | ActiveDialog::AudioEqualizer
+                    | ActiveDialog::OpenAutosave => None,
+                };
+            } else if esc_pressed
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                out = Some(if active == ActiveDialog::UnsavedChangesPrompt {
+                    DialogAction::UnsavedCancel
+                } else {
+                    DialogAction::Close
+                });
+            }
         }
     }
 
@@ -2288,5 +2467,65 @@ mod tests {
             (h_invalid - h_valid).abs() < 0.5,
             "JumpTo height shifted on error: valid={h_valid}, invalid={h_invalid}"
         );
+    }
+
+    #[test]
+    fn tpp_cache_invalidates_across_locales_and_emits_actions() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let locale = Rc::new(Cell::new(Locale::En));
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        state.borrow_mut().0.open = Some(ActiveDialog::TimingPostProcessor);
+
+        let loc_ui = Rc::clone(&locale);
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(560.0, 340.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let cat = match loc_ui.get() {
+                    Locale::Vi => &cat_vi,
+                    Locale::En => &cat_en,
+                };
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, h, s, &cmds, None, &pal, cat) {
+                    *last = Some(act);
+                }
+            });
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Add lead-in (ms)").is_some());
+
+        // Clicking Options... opens advanced section cleanly.
+        harness.get_by_label("Options…").click();
+        harness.run();
+        assert!(state.borrow().0.tpp_show_advanced);
+        assert!(harness.query_by_label("Prevent overlaps").is_some());
+
+        // Switching locale invalidates cached galleys with zero stale English strings.
+        locale.set(Locale::Vi);
+        harness.run();
+        assert!(harness.query_by_label("Options…").is_none());
+        assert!(harness.query_by_label("Tùy chọn…").is_some());
+        assert!(harness.query_by_label("Thêm khoảng dẫn đầu (ms)").is_some());
+
+        harness.get_by_label("Đồng ý").click();
+        harness.run();
+        assert_eq!(state.borrow().2, Some(DialogAction::ApplyTpp));
     }
 }

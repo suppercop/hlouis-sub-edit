@@ -64,6 +64,127 @@ fn map_event_times(
 }
 
 #[inline]
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FastDivU64 {
+    mul: u64,
+    post_shift: u32,
+}
+
+impl FastDivU64 {
+    #[inline]
+    fn new(d: u64) -> Option<Self> {
+        if d < 2 {
+            return None;
+        }
+        if d.is_power_of_two() {
+            Some(Self {
+                mul: 1u64 << 63,
+                post_shift: d.trailing_zeros() - 1,
+            })
+        } else {
+            let k = 64 - d.leading_zeros();
+            let shift = 63 + k;
+            let m = (1u128 << shift).div_ceil(u128::from(d));
+            #[allow(clippy::cast_possible_truncation)]
+            Some(Self {
+                mul: m as u64,
+                post_shift: k - 1,
+            })
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn div(self, n: u64) -> u64 {
+        let hi = ((u128::from(n) * u128::from(self.mul)) >> 64) as u64;
+        hi >> self.post_shift
+    }
+}
+
+/// Precomputed reciprocal-multiply CFR framerate scaler matching [`map_event_times_transform`]
+/// bit-for-bit without per-event 128-bit divisions.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastCfrScale {
+    mul: u64,
+    div_minus_one: u64,
+    fast_div: Option<FastDivU64>,
+}
+
+impl FastCfrScale {
+    /// Attempts to precompute a division-free CFR scaler for `input -> output`.
+    #[must_use]
+    pub fn try_new(input: &Timecodes, output: &Timecodes) -> Option<Self> {
+        let (in_num, in_den) = input.cfr_rational()?;
+        let (out_num, out_den) = output.cfr_rational()?;
+        let mul = u128::from(in_num).checked_mul(u128::from(out_den))?;
+        let div = u128::from(in_den).checked_mul(u128::from(out_num))?;
+        if mul == 0 || div == 0 {
+            return None;
+        }
+        let g = gcd_u128(mul, div);
+        let mul_r = mul / g;
+        let div_r = div / g;
+        let max_cs = u128::from(AssTime::MAX.as_cs());
+        let max_num = mul_r.checked_mul(max_cs)?.checked_add(div_r - 1)?;
+        if max_num > (1u128 << 63) || div_r > u128::from(u64::MAX) || mul_r > u128::from(u64::MAX) {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let mul_u64 = mul_r as u64;
+        #[allow(clippy::cast_possible_truncation)]
+        let div_u64 = div_r as u64;
+        Some(Self {
+            mul: mul_u64,
+            div_minus_one: div_u64 - 1,
+            fast_div: FastDivU64::new(div_u64),
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn map_pair(self, old_start: AssTime, old_end: AssTime) -> Option<(AssTime, AssTime)> {
+        let max_cs = AssTime::MAX.as_cs();
+        let s_raw = old_start.as_cs();
+        let e_raw = old_end.as_cs();
+        if s_raw > max_cs || e_raw > max_cs {
+            return None;
+        }
+        let max_cs_u64 = u64::from(max_cs);
+        let s_num = u64::from(s_raw) * self.mul;
+        let start_cs = match self.fast_div {
+            Some(fd) => fd.div(s_num),
+            None => s_num,
+        }
+        .min(max_cs_u64);
+        #[allow(clippy::cast_possible_truncation)]
+        let new_start = AssTime::from_cs(start_cs as u32);
+        if old_end <= old_start || e_raw == 0 {
+            return Some((new_start, new_start));
+        }
+        let e_num = u64::from(e_raw) * self.mul + self.div_minus_one;
+        let end_cs = match self.fast_div {
+            Some(fd) => fd.div(e_num),
+            None => e_num,
+        }
+        .max(start_cs)
+        .min(max_cs_u64);
+        #[allow(clippy::cast_possible_truncation)]
+        let new_end = AssTime::from_cs(end_cs as u32);
+        Some((new_start, new_end))
+    }
+}
+
+#[inline]
 #[must_use]
 /// Maps a `[start, end]` centisecond pair across `input -> output` timecodes using Aegisub
 /// `Export -> Transform Framerate` semantics (`floor` for `Start`, `ceil` for `End` on CFR->CFR
@@ -119,11 +240,14 @@ pub fn transform_framerate_in_place(
         .events_section_mut()
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let mut changed = 0usize;
+    let fast_scale = FastCfrScale::try_new(input, output);
 
     sec.events_mut().for_each(|ev| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = map_event_times_transform(old_start, old_end, input, output);
+        let (new_start, new_end) = fast_scale
+            .and_then(|fs| fs.map_pair(old_start, old_end))
+            .unwrap_or_else(|| map_event_times_transform(old_start, old_end, input, output));
 
         let text = ev.text();
         let new_text = if text.as_bytes().contains(&b'{') {
@@ -166,11 +290,14 @@ pub fn transform_framerate(
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let mut cmds = Vec::with_capacity(sec.event_count());
+    let fast_scale = FastCfrScale::try_new(input, output);
 
     sec.events().enumerate().for_each(|(idx, ev)| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = map_event_times_transform(old_start, old_end, input, output);
+        let (new_start, new_end) = fast_scale
+            .and_then(|fs| fs.map_pair(old_start, old_end))
+            .unwrap_or_else(|| map_event_times_transform(old_start, old_end, input, output));
 
         let text = ev.text();
         let new_text = if text.as_bytes().contains(&b'{') {
@@ -978,6 +1105,44 @@ mod tests {
                 let times_b: Vec<(AssTime, AssTime)> =
                     b.events().map(|e| (e.start(), e.end())).collect();
                 assert_eq!(times_a, times_b);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_cfr_scale_matches_map_event_times_transform_bit_for_bit() {
+        let rates = [
+            (24_000, 1_001),
+            (25, 1),
+            (30_000, 1_001),
+            (50, 1),
+            (60, 1),
+            (64, 1),
+            (24, 1),
+        ];
+        for &(in_num, in_den) in &rates {
+            let tc_in = Timecodes::from_cfr(in_num, in_den).expect("tc_in");
+            for &(out_num, out_den) in &rates {
+                let tc_out = Timecodes::from_cfr(out_num, out_den).expect("tc_out");
+                let scale = FastCfrScale::try_new(&tc_in, &tc_out).expect("fast scale");
+                for &s_cs in &[0u32, 1, 7, 100, 4_200, 123_456, 3_599_900, 3_599_999] {
+                    for &e_cs in &[
+                        0u32,
+                        s_cs,
+                        s_cs.saturating_add(1),
+                        s_cs.saturating_add(375),
+                        3_599_999,
+                    ] {
+                        let s = AssTime::from_cs(s_cs);
+                        let e = AssTime::from_cs(e_cs);
+                        let fast = scale.map_pair(s, e).expect("in range");
+                        let exact = map_event_times_transform(s, e, &tc_in, &tc_out);
+                        assert_eq!(
+                            fast, exact,
+                            "mismatch {in_num}/{in_den} -> {out_num}/{out_den} at ({s_cs},{e_cs})"
+                        );
+                    }
+                }
             }
         }
     }

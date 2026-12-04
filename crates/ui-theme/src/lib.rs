@@ -25,7 +25,7 @@ pub use modal::{
     show_submodal_dialog_window, sunken_list_frame,
 };
 
-use egui::style::{Selection, TextCursorStyle, WidgetVisuals, Widgets};
+use egui::style::{Selection, WidgetVisuals, Widgets};
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, Style,
     TextStyle, Vec2, Visuals,
@@ -270,69 +270,86 @@ pub const fn is_dark_spec(spec: ThemeSpec) -> bool {
     spec.is_dark()
 }
 
-#[inline]
-fn control_widget_visuals(
-    is_light: bool,
-    text_primary_stroke: Stroke,
-    focus_stroke: Stroke,
-) -> (WidgetVisuals, WidgetVisuals, WidgetVisuals) {
-    let ctrl_rounding = CornerRadius::same(3);
-    if is_light {
-        (
-            WidgetVisuals {
-                bg_fill: Color32::from_rgb(252, 252, 252),
-                weak_bg_fill: Color32::from_rgb(252, 252, 252),
-                bg_stroke: Stroke::new(1.0, Color32::from_rgb(196, 198, 204)),
-                corner_radius: ctrl_rounding,
-                fg_stroke: text_primary_stroke,
-                expansion: 0.0,
-            },
-            WidgetVisuals {
-                bg_fill: Color32::from_rgb(224, 238, 252),
-                weak_bg_fill: Color32::from_rgb(224, 238, 252),
-                bg_stroke: Stroke::new(1.0, Color32::from_rgb(0, 120, 212)),
-                corner_radius: ctrl_rounding,
-                fg_stroke: text_primary_stroke,
-                expansion: 0.0,
-            },
-            WidgetVisuals {
-                bg_fill: Color32::from_rgb(196, 224, 249),
-                weak_bg_fill: Color32::from_rgb(196, 224, 249),
-                bg_stroke: Stroke::new(1.2, Color32::from_rgb(0, 90, 158)),
-                corner_radius: ctrl_rounding,
-                fg_stroke: text_primary_stroke,
-                expansion: 0.0,
-            },
-        )
-    } else {
-        (
-            WidgetVisuals {
-                bg_fill: Color32::from_rgb(50, 54, 62),
-                weak_bg_fill: Color32::from_rgb(50, 54, 62),
-                bg_stroke: Stroke::new(1.0, Color32::from_rgb(84, 90, 102)),
-                corner_radius: ctrl_rounding,
-                fg_stroke: text_primary_stroke,
-                expansion: 0.0,
-            },
-            WidgetVisuals {
-                bg_fill: Color32::from_rgb(56, 82, 114),
-                weak_bg_fill: Color32::from_rgb(56, 82, 114),
-                bg_stroke: focus_stroke,
-                corner_radius: ctrl_rounding,
-                fg_stroke: Stroke::new(1.0, Color32::from_rgb(242, 245, 250)),
-                expansion: 0.0,
-            },
-            WidgetVisuals {
-                bg_fill: Color32::from_rgb(38, 102, 166),
-                weak_bg_fill: Color32::from_rgb(38, 102, 166),
-                bg_stroke: Stroke::new(1.2, Color32::from_rgb(138, 196, 250)),
-                corner_radius: ctrl_rounding,
-                fg_stroke: Stroke::new(1.0, Color32::WHITE),
-                expansion: 0.0,
-            },
-        )
-    }
-}
+const DEFAULT_UI_SIZE: f32 = 12.0;
+const DEFAULT_SMALL_SIZE: f32 = 10.5;
+const DEFAULT_HEADING_SIZE: f32 = 14.0;
+const DEFAULT_EDIT_BOX_SIZE: f32 = 13.0;
+const CTRL_ROUNDING: CornerRadius = CornerRadius::same(3);
+
+const LIGHT_CTRL_INACTIVE: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(252, 252, 252),
+    weak_bg_fill: Color32::from_rgb(252, 252, 252),
+    bg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgb(196, 198, 204),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke::NONE,
+    expansion: 0.0,
+};
+
+const LIGHT_CTRL_HOVERED: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(224, 238, 252),
+    weak_bg_fill: Color32::from_rgb(224, 238, 252),
+    bg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgb(0, 120, 212),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke::NONE,
+    expansion: 0.0,
+};
+
+const LIGHT_CTRL_ACTIVE: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(196, 224, 249),
+    weak_bg_fill: Color32::from_rgb(196, 224, 249),
+    bg_stroke: Stroke {
+        width: 1.2,
+        color: Color32::from_rgb(0, 90, 158),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke::NONE,
+    expansion: 0.0,
+};
+
+const DARK_CTRL_INACTIVE: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(50, 54, 62),
+    weak_bg_fill: Color32::from_rgb(50, 54, 62),
+    bg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgb(84, 90, 102),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke::NONE,
+    expansion: 0.0,
+};
+
+const DARK_CTRL_HOVERED: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(56, 82, 114),
+    weak_bg_fill: Color32::from_rgb(56, 82, 114),
+    bg_stroke: Stroke::NONE,
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgb(242, 245, 250),
+    },
+    expansion: 0.0,
+};
+
+const DARK_CTRL_ACTIVE: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(38, 102, 166),
+    weak_bg_fill: Color32::from_rgb(38, 102, 166),
+    bg_stroke: Stroke {
+        width: 1.2,
+        color: Color32::from_rgb(138, 196, 250),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::WHITE,
+    },
+    expansion: 0.0,
+};
 
 #[inline]
 fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
@@ -354,7 +371,7 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     v.code_bg_color = panel_bg;
     v.hyperlink_color = rgba(pal.focus_ring);
     v.window_stroke = border_stroke;
-    v.window_corner_radius = CornerRadius::same(3);
+    v.window_corner_radius = CTRL_ROUNDING;
     v.menu_corner_radius = rounding;
     v.warn_fg_color = rgba(pal.warning);
     v.error_fg_color = rgba(pal.error);
@@ -365,15 +382,22 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
         stroke: selection_text_stroke,
     };
 
-    v.text_cursor = TextCursorStyle {
-        stroke: Stroke::new(1.5, rgba(pal.focus_ring)),
-        preview: false,
-        blink: false, // Caret blink OFF by default per UI spec
-        ..v.text_cursor
-    };
+    v.text_cursor.stroke = Stroke::new(1.5, rgba(pal.focus_ring));
+    v.text_cursor.preview = false;
+    v.text_cursor.blink = false; // Caret blink OFF by default per UI spec
 
-    let (inactive_ctrl, hovered_ctrl, active_ctrl) =
-        control_widget_visuals(pal.dialog_bg.r > 128, text_primary_stroke, focus_stroke);
+    let (mut inactive_ctrl, mut hovered_ctrl, mut active_ctrl) = if pal.dialog_bg.r > 128 {
+        (LIGHT_CTRL_INACTIVE, LIGHT_CTRL_HOVERED, LIGHT_CTRL_ACTIVE)
+    } else {
+        (DARK_CTRL_INACTIVE, DARK_CTRL_HOVERED, DARK_CTRL_ACTIVE)
+    };
+    inactive_ctrl.fg_stroke = text_primary_stroke;
+    if pal.dialog_bg.r > 128 {
+        hovered_ctrl.fg_stroke = text_primary_stroke;
+        active_ctrl.fg_stroke = text_primary_stroke;
+    } else {
+        hovered_ctrl.bg_stroke = focus_stroke;
+    }
 
     v.widgets = Widgets {
         noninteractive: WidgetVisuals {
@@ -391,7 +415,7 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
             bg_fill: menu_bg,
             weak_bg_fill: menu_bg,
             bg_stroke: focus_stroke,
-            corner_radius: CornerRadius::same(3),
+            corner_radius: CTRL_ROUNDING,
             fg_stroke: text_primary_stroke,
             expansion: 0.0,
         },
@@ -431,6 +455,24 @@ fn init_base_style(dark: bool) -> Style {
     style.spacing.interact_size = Vec2::new(24.0, 17.0);
     style.spacing.scroll.bar_width = 10.0;
 
+    for (text_style, font_id) in &mut style.text_styles {
+        match text_style {
+            TextStyle::Body | TextStyle::Button => {
+                *font_id = FontId::proportional(DEFAULT_UI_SIZE);
+            }
+            TextStyle::Small => {
+                *font_id = FontId::proportional(DEFAULT_SMALL_SIZE);
+            }
+            TextStyle::Heading => {
+                *font_id = FontId::proportional(DEFAULT_HEADING_SIZE);
+            }
+            TextStyle::Monospace => {
+                *font_id = FontId::monospace(DEFAULT_EDIT_BOX_SIZE);
+            }
+            TextStyle::Name(_) => {}
+        }
+    }
+
     style
 }
 
@@ -450,21 +492,27 @@ pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
     let mut style = base_style_template(dark).clone();
     apply_palette_to_visuals(&mut style.visuals, pal);
 
-    for (text_style, font_id) in &mut style.text_styles {
-        match text_style {
-            TextStyle::Body | TextStyle::Button => {
-                *font_id = FontId::proportional(fonts.ui_size);
+    if fonts.ui_size.to_bits() != DEFAULT_UI_SIZE.to_bits()
+        || fonts.small_size.to_bits() != DEFAULT_SMALL_SIZE.to_bits()
+        || fonts.heading_size.to_bits() != DEFAULT_HEADING_SIZE.to_bits()
+        || fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits()
+    {
+        for (text_style, font_id) in &mut style.text_styles {
+            match text_style {
+                TextStyle::Body | TextStyle::Button => {
+                    *font_id = FontId::proportional(fonts.ui_size);
+                }
+                TextStyle::Small => {
+                    *font_id = FontId::proportional(fonts.small_size);
+                }
+                TextStyle::Heading => {
+                    *font_id = FontId::proportional(fonts.heading_size);
+                }
+                TextStyle::Monospace => {
+                    *font_id = FontId::monospace(fonts.edit_box_size);
+                }
+                TextStyle::Name(_) => {}
             }
-            TextStyle::Small => {
-                *font_id = FontId::proportional(fonts.small_size);
-            }
-            TextStyle::Heading => {
-                *font_id = FontId::proportional(fonts.heading_size);
-            }
-            TextStyle::Monospace => {
-                *font_id = FontId::monospace(fonts.edit_box_size);
-            }
-            TextStyle::Name(_) => {}
         }
     }
 

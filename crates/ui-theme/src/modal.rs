@@ -372,6 +372,7 @@ pub fn dialog_button_enabled(
 }
 
 /// Zero-shaping cached-`Galley` variant of [`dialog_button_enabled`] for Criterion-guarded dialogs.
+#[inline]
 pub fn fast_dialog_button(
     ui: &mut Ui,
     enabled: bool,
@@ -549,6 +550,7 @@ pub fn dialog_footer_buttons<const N: usize>(
 
 /// Zero-allocation right-aligned footer for Criterion-guarded dialogs whose button labels are
 /// already laid out as cached `Arc<Galley>`s (`[Start!] [Cancel] [Help]`).
+#[inline]
 pub fn fast_dialog_footer_right<R>(
     ui: &mut Ui,
     galleys: &[&Arc<egui::Galley>],
@@ -578,6 +580,7 @@ pub fn fast_dialog_footer_right<R>(
 }
 
 /// Sunken bordered list/description/log box matching Aegisub 3.5.1 / Windows 11 inset panels.
+#[inline]
 pub fn sunken_list_frame(ui: &Ui) -> Frame {
     let v = ui.visuals();
     Frame::NONE

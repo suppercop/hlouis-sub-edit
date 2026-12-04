@@ -3,7 +3,7 @@
 //! lightweight flat painting for zero-allocation steady-state frames.
 
 use ass_core::ScriptFile;
-use egui::{Color32, Galley, ScrollArea, Sense, Shape, TextStyle, Ui, Vec2};
+use egui::{Color32, Galley, ScrollArea, Sense, Shape, TextStyle, Ui, Vec2, epaint::RectShape};
 use fonts::{FontCheckReport, FontProvider as CoreFontProvider, FontSpec, check_fonts};
 use i18n_catalog::{Catalog, Locale};
 use std::cell::RefCell;
@@ -495,7 +495,14 @@ impl FontsCheckUiCache {
 
 /// Lightweight radio button rendered directly on `ui` using a cached `Galley`, avoiding
 /// per-frame `WidgetText` wrapping and `add_enabled` child `Ui` scopes.
-fn fast_radio(ui: &mut Ui, selected: bool, enabled: bool, galley: &Arc<Galley>) -> egui::Response {
+#[inline]
+fn fast_radio(
+    ui: &mut Ui,
+    selected: bool,
+    enabled: bool,
+    galley: &Arc<Galley>,
+    request_focus: bool,
+) -> bool {
     let icon_size = ui.spacing().icon_width;
     let icon_spacing = ui.spacing().icon_spacing;
     let size = Vec2::new(
@@ -511,6 +518,9 @@ fn fast_radio(ui: &mut Ui, selected: bool, enabled: bool, galley: &Arc<Galley>) 
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, galley.text())
     });
+    if request_focus {
+        resp.request_focus();
+    }
     if ui.is_rect_visible(rect) {
         let visuals = if enabled {
             ui.style().interact_selectable(&resp, selected)
@@ -530,10 +540,11 @@ fn fast_radio(ui: &mut Ui, selected: bool, enabled: bool, galley: &Arc<Galley>) 
         );
         painter.galley(text_pos, Arc::clone(galley), visuals.text_color());
     }
-    resp
+    enabled && resp.clicked()
 }
 
 /// Lightweight non-editable destination box painted directly without a nested `egui::Frame`.
+#[inline]
 fn paint_disabled_dest_box(ui: &mut Ui, galley: &Arc<Galley>) {
     let row_h = (galley.size().y + 6.0).max(22.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(340.0, row_h), Sense::hover());
@@ -553,6 +564,7 @@ fn paint_disabled_dest_box(ui: &mut Ui, galley: &Arc<Galley>) {
 }
 
 /// Paints a lightweight labeled button directly on `ui` using a cached `Galley`.
+#[inline]
 fn fast_button(ui: &mut Ui, enabled: bool, galley: &Arc<Galley>) -> bool {
     let pad = ui.spacing().button_padding;
     let size = Vec2::new(
@@ -590,6 +602,7 @@ fn fast_button(ui: &mut Ui, enabled: bool, galley: &Arc<Galley>) -> bool {
 }
 
 /// Paints a lightweight cached label directly on `ui` without `WidgetText` overhead.
+#[inline]
 fn paint_galley_line(ui: &mut Ui, galley: &Arc<Galley>) {
     let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -637,16 +650,13 @@ pub fn show_fonts_check(
         let bg_action = ui.painter().add(Shape::Noop);
         let act_top = ui.cursor().min;
         paint_galley_line(ui, &st.action_group);
-        let r0 = fast_radio(
+        if fast_radio(
             ui,
             state.mode == FontsCollectorMode::CheckOnly,
             true,
             &st.mode_check,
-        );
-        if just_opened {
-            r0.request_focus();
-        }
-        if r0.clicked() {
+            just_opened,
+        ) {
             state.mode = FontsCollectorMode::CheckOnly;
         }
         if fast_radio(
@@ -654,9 +664,8 @@ pub fn show_fonts_check(
             state.mode == FontsCollectorMode::CopyToFolder,
             true,
             &st.mode_folder,
-        )
-        .clicked()
-        {
+            false,
+        ) {
             state.mode = FontsCollectorMode::CopyToFolder;
         }
         if fast_radio(
@@ -664,10 +673,8 @@ pub fn show_fonts_check(
             state.mode == FontsCollectorMode::CopyToScriptFolder,
             !state.is_untitled,
             &st.mode_script_folder,
-        )
-        .clicked()
-            && !state.is_untitled
-        {
+            false,
+        ) {
             state.mode = FontsCollectorMode::CopyToScriptFolder;
         }
         if fast_radio(
@@ -675,9 +682,8 @@ pub fn show_fonts_check(
             state.mode == FontsCollectorMode::CopyToZip,
             true,
             &st.mode_zip,
-        )
-        .clicked()
-        {
+            false,
+        ) {
             state.mode = FontsCollectorMode::CopyToZip;
         }
         if fast_radio(
@@ -685,9 +691,8 @@ pub fn show_fonts_check(
             state.mode == FontsCollectorMode::AttachToSubtitles,
             true,
             &st.mode_attach,
-        )
-        .clicked()
-        {
+            false,
+        ) {
             state.mode = FontsCollectorMode::AttachToSubtitles;
         }
         let act_rect = egui::Rect::from_min_max(
@@ -748,7 +753,6 @@ pub fn show_fonts_check(
 
         // 3. Log box (tall sunken panel matching Aegisub 3.5.1; zero ScrollArea when <= 8 items)
         paint_galley_line(ui, &st.log_group);
-        let bg_log_fill = ui.painter().add(Shape::Noop);
         let bg_log = ui.painter().add(Shape::Noop);
         let log_top = ui.cursor().min;
         let total_log_items = cache.log_galleys.len() + cache.jump_galleys.len();
@@ -805,17 +809,14 @@ pub fn show_fonts_check(
             ),
         );
         ui.painter().set(
-            bg_log_fill,
-            Shape::rect_filled(log_rect, group_radius, ui.visuals().extreme_bg_color),
-        );
-        ui.painter().set(
             bg_log,
-            Shape::rect_stroke(
+            Shape::Rect(RectShape::new(
                 log_rect,
                 group_radius,
+                ui.visuals().extreme_bg_color,
                 group_stroke,
                 egui::StrokeKind::Inside,
-            ),
+            )),
         );
 
         ui_theme::fast_dialog_footer_right(
