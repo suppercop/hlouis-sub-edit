@@ -162,10 +162,27 @@ impl AppShell {
                     cmd,
                     document::CommitType::ATTACHMENTS,
                 ) {
-                    self.record_dialog_error(format!("Attach failed: {err}"));
+                    let err_str = err.to_string();
+                    let mut msg = String::new();
+                    if !self.catalog.format_into(
+                        "err-attach-failed",
+                        &[("error", &err_str)],
+                        &mut msg,
+                    ) {
+                        msg = format!("Attach failed: {err_str}");
+                    }
+                    self.record_dialog_error(msg);
                 } else {
                     self.pending_error = None;
-                    self.status_message = format!("Attached '{filename}'");
+                    let mut msg = String::new();
+                    if !self.catalog.format_into(
+                        "status-attached-file",
+                        &[("name", &filename)],
+                        &mut msg,
+                    ) {
+                        msg = format!("Attached '{filename}'");
+                    }
+                    self.status_message = msg;
                 }
             }
             AttachmentsAction::Delete { kind, filename } => {
@@ -177,15 +194,38 @@ impl AppShell {
                         cmd,
                         document::CommitType::ATTACHMENTS,
                     ) {
-                        self.record_dialog_error(format!("Delete attachment failed: {err}"));
+                        let err_str = err.to_string();
+                        let mut msg = String::new();
+                        if !self.catalog.format_into(
+                            "err-delete-attachment-failed",
+                            &[("error", &err_str)],
+                            &mut msg,
+                        ) {
+                            msg = format!("Delete attachment failed: {err_str}");
+                        }
+                        self.record_dialog_error(msg);
                     } else {
                         self.pending_error = None;
-                        self.status_message = format!("Deleted attachment '{filename}'");
+                        let mut msg = String::new();
+                        if !self.catalog.format_into(
+                            "status-deleted-attachment",
+                            &[("name", &filename)],
+                            &mut msg,
+                        ) {
+                            msg = format!("Deleted attachment '{filename}'");
+                        }
+                        self.status_message = msg;
                     }
                 } else {
-                    self.record_dialog_error(format!(
-                        "Attachment '{filename}' not found in script."
-                    ));
+                    let mut msg = String::new();
+                    if !self.catalog.format_into(
+                        "err-attachment-not-found",
+                        &[("name", &filename)],
+                        &mut msg,
+                    ) {
+                        msg = format!("Attachment '{filename}' not found in script.");
+                    }
+                    self.record_dialog_error(msg);
                 }
             }
             AttachmentsAction::Help => {
@@ -211,7 +251,16 @@ impl AppShell {
                 self.grid.model.set_selection(Some(idx), &[idx]);
                 self.editbox.active_line = None;
                 self.grid.scroll_to_active();
-                self.status_message = format!("Jumped to line {}", idx + 1);
+                let line_str = (idx + 1).to_string();
+                let mut msg = String::new();
+                if !self.catalog.format_into(
+                    "status-jumped-to-line",
+                    &[("line", &line_str)],
+                    &mut msg,
+                ) {
+                    msg = format!("Jumped to line {}", idx + 1);
+                }
+                self.status_message = msg;
             }
             FontsCheckAction::Start => {
                 self.pending_commands
@@ -244,6 +293,10 @@ impl AppShell {
             }
             PasteOverAction::Cancel => self.dialogs.open = None,
         }
+        self.handle_sort_dialog_action(sort);
+    }
+
+    fn handle_sort_dialog_action(&mut self, sort: SortDialogAction) {
         match sort {
             SortDialogAction::None => {}
             SortDialogAction::Apply {
@@ -263,16 +316,40 @@ impl AppShell {
                             self.doc
                                 .commit("sort lines", cmd, document::CommitType::ORDER)
                         {
-                            self.record_dialog_error(format!("Sort failed: {err}"));
+                            let err_str = err.to_string();
+                            let mut msg = String::new();
+                            if !self.catalog.format_into(
+                                "err-sort-failed",
+                                &[("error", &err_str)],
+                                &mut msg,
+                            ) {
+                                msg = format!("Sort failed: {err_str}");
+                            }
+                            self.record_dialog_error(msg);
                         } else {
                             self.grid.sync_from_script(self.doc.script());
                             self.editbox.active_line = None;
                             self.pending_error = None;
-                            "Sorted subtitle lines.".clone_into(&mut self.status_message);
+                            self.status_message = self
+                                .catalog
+                                .get("status-sorted-lines")
+                                .unwrap_or("Sorted subtitle lines.")
+                                .to_owned();
                             self.dialogs.open = None;
                         }
                     }
-                    Err(err) => self.record_dialog_error(format!("Sort failed: {err}")),
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        let mut msg = String::new();
+                        if !self.catalog.format_into(
+                            "err-sort-failed",
+                            &[("error", &err_str)],
+                            &mut msg,
+                        ) {
+                            msg = format!("Sort failed: {err_str}");
+                        }
+                        self.record_dialog_error(msg);
+                    }
                 }
             }
             SortDialogAction::Cancel => self.dialogs.open = None,
@@ -287,20 +364,43 @@ impl AppShell {
                 fixed.command,
                 document::CommitType::TEXT,
             ) {
-                self.record_dialog_error(format!("Template Doctor fix failed: {err}"));
+                let err_str = err.to_string();
+                let mut msg = String::new();
+                if !self.catalog.format_into(
+                    "err-doctor-fix-failed",
+                    &[("error", &err_str)],
+                    &mut msg,
+                ) {
+                    msg = format!("Template Doctor fix failed: {err_str}");
+                }
+                self.record_dialog_error(msg);
                 return;
             }
             self.grid.sync_from_script(self.doc.script());
             self.editbox.active_line = None;
             self.dialogs.template_diags = lint_script(self.doc.script());
             self.pending_error = None;
-            self.status_message = format!(
-                "Template Doctor: fixed {} line(s) ({} fix(es)).",
-                fixed.fixed_lines, fixed.applied_fixes
-            );
+            let lines_str = fixed.fixed_lines.to_string();
+            let fixes_str = fixed.applied_fixes.to_string();
+            let mut msg = String::new();
+            if !self.catalog.format_into(
+                "status-doctor-fixed",
+                &[("lines", &lines_str), ("fixes", &fixes_str)],
+                &mut msg,
+            ) {
+                msg = format!(
+                    "Template Doctor: fixed {} line(s) ({} fix(es)).",
+                    fixed.fixed_lines, fixed.applied_fixes
+                );
+            }
+            self.status_message = msg;
         } else {
             self.pending_error = None;
-            "Template Doctor: no safe auto-fixes available.".clone_into(&mut self.status_message);
+            self.status_message = self
+                .catalog
+                .get("status-doctor-none")
+                .unwrap_or("Template Doctor: no safe auto-fixes available.")
+                .to_owned();
         }
     }
 
@@ -313,7 +413,16 @@ impl AppShell {
                 report.command,
                 document::CommitType::TEXT,
             ) {
-                self.record_dialog_error(format!("Clean whitespace failed: {err}"));
+                let err_str = err.to_string();
+                let mut msg = String::new();
+                if !self.catalog.format_into(
+                    "err-clean-whitespace-failed",
+                    &[("error", &err_str)],
+                    &mut msg,
+                ) {
+                    msg = format!("Clean whitespace failed: {err_str}");
+                }
+                self.record_dialog_error(msg);
                 return;
             }
             self.grid.sync_from_script(self.doc.script());
@@ -394,7 +503,11 @@ impl AppShell {
             }
             DialogAction::RunFontsCheck => {
                 self.fonts_check.report = None;
-                "Checking fonts...".clone_into(&mut self.status_message);
+                self.status_message = self
+                    .catalog
+                    .get("status-checking-fonts")
+                    .unwrap_or("Checking fonts...")
+                    .to_owned();
             }
             DialogAction::ApplyJumpTo => self.forward_dialog_command("dialog/jump_to/apply", true),
             DialogAction::SavePreferences => {
@@ -406,21 +519,38 @@ impl AppShell {
                 self.dialogs.open = None;
             }
             DialogAction::ImportMkvTracks { tracks, .. } => {
-                self.status_message = format!("Requested import of {} MKV track(s).", tracks.len());
+                let count_str = tracks.len().to_string();
+                let mut msg = String::new();
+                if !self.catalog.format_into(
+                    "status-mkv-import-requested",
+                    &[("count", &count_str)],
+                    &mut msg,
+                ) {
+                    msg = format!("Requested import of {} MKV track(s).", tracks.len());
+                }
+                self.status_message = msg;
                 self.pending_commands.push("mkv/import".to_owned());
                 self.dialogs.open = None;
             }
             DialogAction::RecoverCrashFiles => {
                 self.pending_commands
                     .push("dialog/recovery/recover".to_owned());
-                "Requested crash recovery.".clone_into(&mut self.status_message);
+                self.status_message = self
+                    .catalog
+                    .get("status-recovery-requested")
+                    .unwrap_or("Requested crash recovery.")
+                    .to_owned();
                 self.dialogs.open = None;
             }
             DialogAction::DiscardCrashFiles => {
                 self.dialogs.recovery_files.clear();
                 self.pending_commands
                     .push("dialog/recovery/discard".to_owned());
-                "Discarded crash recovery snapshots.".clone_into(&mut self.status_message);
+                self.status_message = self
+                    .catalog
+                    .get("status-recovery-discarded")
+                    .unwrap_or("Discarded crash recovery snapshots.")
+                    .to_owned();
                 self.dialogs.open = None;
             }
             DialogAction::ResolveMismatchResample => {
@@ -431,7 +561,11 @@ impl AppShell {
             }
             DialogAction::ResolveMismatchIgnore => {
                 self.pending_error = None;
-                "Kept current script resolution and matrix.".clone_into(&mut self.status_message);
+                self.status_message = self
+                    .catalog
+                    .get("status-mismatch-kept")
+                    .unwrap_or("Kept current script resolution and matrix.")
+                    .to_owned();
                 self.dialogs.open = None;
             }
             DialogAction::ApplyHlouisSelectByStyle { .. } => {

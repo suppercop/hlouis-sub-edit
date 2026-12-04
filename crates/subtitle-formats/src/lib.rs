@@ -36,7 +36,7 @@ pub enum SubtitleFormat {
 
 impl SubtitleFormat {
     /// Detects a [`SubtitleFormat`] from a file extension (with or without leading `.`, ASCII
-    /// case-insensitive).
+    /// case-insensitive), including compound extensions `encore.txt` and `transtation.txt`.
     #[must_use]
     pub fn from_extension(ext: &str) -> Option<Self> {
         let clean = ext.trim().trim_start_matches('.');
@@ -48,6 +48,10 @@ impl SubtitleFormat {
             Some(Self::Srt)
         } else if clean.eq_ignore_ascii_case("sub") {
             Some(Self::MicroDvd)
+        } else if clean.eq_ignore_ascii_case("encore.txt") {
+            Some(Self::Encore)
+        } else if clean.eq_ignore_ascii_case("transtation.txt") {
+            Some(Self::TranStation)
         } else if clean.eq_ignore_ascii_case("txt") {
             Some(Self::PlainText)
         } else if clean.eq_ignore_ascii_case("ttxt") {
@@ -59,6 +63,30 @@ impl SubtitleFormat {
         } else {
             None
         }
+    }
+
+    /// Detects a [`SubtitleFormat`] from a filesystem path, recognizing compound suffixes such as
+    /// `.encore.txt` and `.transtation.txt` before inspecting the final extension.
+    #[must_use]
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let trimmed = name.trim();
+            if trimmed.len() >= ".encore.txt".len()
+                && trimmed[trimmed.len() - ".encore.txt".len()..]
+                    .eq_ignore_ascii_case(".encore.txt")
+            {
+                return Some(Self::Encore);
+            }
+            if trimmed.len() >= ".transtation.txt".len()
+                && trimmed[trimmed.len() - ".transtation.txt".len()..]
+                    .eq_ignore_ascii_case(".transtation.txt")
+            {
+                return Some(Self::TranStation);
+            }
+        }
+        path.extension()
+            .and_then(|e| e.to_str())
+            .and_then(Self::from_extension)
     }
 
     /// Returns the canonical lowercase file extension without a leading dot.

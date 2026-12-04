@@ -18,6 +18,7 @@ keyframes = { path = "../keyframes" }
 rfd = { workspace = true }
 script-props = { path = "../script-props" }
 styles-catalog = { path = "../styles-catalog" }
+subtitle-formats = { path = "../subtitle-formats" }
 frame-tools = { path = "../frame-tools" }
 ui-theme = { path = "../ui-theme" }
 

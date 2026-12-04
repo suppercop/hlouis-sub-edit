@@ -94,35 +94,67 @@ pub fn show_ycbcr_mismatch(
         )
         .strong(),
     );
-    ui.label("Rendered subtitle colours may differ from expectations unless the header matches.");
+    ui.label(catalog.get("dlg-ycbcr-mismatch-desc").unwrap_or(
+        "Rendered subtitle colours may differ from expectations unless the header matches.",
+    ));
     ui.separator();
 
     Grid::new("hlouis_ycbcr_mismatch_grid")
         .num_columns(2)
         .spacing([14.0, 6.0])
         .show(ui, |ui| {
-            ui.label(RichText::new("Script YCbCr Matrix:").strong());
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-ycbcr-script-matrix")
+                        .unwrap_or("Script YCbCr Matrix:"),
+                )
+                .strong(),
+            );
             ui.label(info.script_matrix.as_str());
             ui.end_row();
 
-            ui.label(RichText::new("Video YCbCr Matrix:").strong());
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-ycbcr-video-matrix")
+                        .unwrap_or("Video YCbCr Matrix:"),
+                )
+                .strong(),
+            );
             ui.label(info.video_matrix.as_str());
             ui.end_row();
 
-            ui.label(RichText::new("Script / Video Res:").strong());
-            ui.label(format!("{}  vs  {}", info.script_res, info.video_res));
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-ycbcr-res-pair")
+                        .unwrap_or("Script / Video Res:"),
+                )
+                .strong(),
+            );
+            let vs = catalog.get("dlg-ycbcr-vs").unwrap_or("vs");
+            ui.label(format!("{}  {vs}  {}", info.script_res, info.video_res));
             ui.end_row();
         });
 
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(format!("Set Header to {}", info.video_matrix.as_str()))
-            .clicked()
-        {
+        let mut set_btn = String::new();
+        if !catalog.format_into(
+            "dlg-ycbcr-set-header",
+            &[("matrix", info.video_matrix.as_str())],
+            &mut set_btn,
+        ) {
+            set_btn = format!("Set Header to {}", info.video_matrix.as_str());
+        }
+        if ui.button(set_btn).clicked() {
             action = YCbCrMismatchAction::SetHeaderToVideo(info.video_matrix);
         }
-        if ui.button("Set to None").clicked() {
+        if ui
+            .button(catalog.get("dlg-ycbcr-set-none").unwrap_or("Set to None"))
+            .clicked()
+        {
             action = YCbCrMismatchAction::SetHeaderNone;
         }
         if ui

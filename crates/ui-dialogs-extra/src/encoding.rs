@@ -356,7 +356,10 @@ impl ChooseEncodingState {
     }
 }
 
-fn choice_label(code: &str) -> Cow<'_, str> {
+fn choice_label<'a>(code: &'a str, catalog: &Catalog) -> Cow<'a, str> {
+    if code.eq_ignore_ascii_case("Local") {
+        return Cow::Borrowed(catalog.get("dlg-encoding-local").unwrap_or("Local"));
+    }
     for &(id, label) in ENCODING_CHOICES {
         if id.eq_ignore_ascii_case(code) {
             return Cow::Borrowed(label);
@@ -365,47 +368,32 @@ fn choice_label(code: &str) -> Cow<'_, str> {
     Cow::Borrowed(code)
 }
 
-/// Renders the "Choose Encoding" dialog into `ui`.
-pub fn show_choose_encoding(
+fn show_encoding_combo_and_preview(
     ui: &mut Ui,
     state: &mut ChooseEncodingState,
     catalog: &Catalog,
-) -> ChooseEncodingAction {
-    let mut action = ChooseEncodingAction::None;
-    let popup_was_open = Popup::is_any_open(ui.ctx());
-
-    if state.selected_encoding.trim().is_empty() {
-        "Local".clone_into(&mut state.selected_encoding);
-        if !state.raw_bytes.is_empty() {
-            state.refresh_preview();
-        }
-    }
-
-    ui.label(
-        RichText::new(format!(
-            "Uncertain character encoding for '{}'.",
-            state
-                .file_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("subtitle file")
-        ))
-        .strong(),
-    );
-    ui.small(format!("Auto-detected guess: {}", state.detected_name));
-    ui.separator();
-
+) {
     let mut changed = false;
     let mut combo_resp_opt = None;
     ui.horizontal(|ui| {
-        let enc_lbl = ui.label("Character encoding:");
+        let enc_lbl = ui.label(
+            catalog
+                .get("dlg-encoding-label")
+                .unwrap_or("Character encoding:"),
+        );
+        let selected_disp = choice_label(&state.selected_encoding, catalog);
         let resp = egui::ComboBox::from_id_salt("hlouis_choose_encoding_combo")
-            .selected_text(choice_label(&state.selected_encoding).as_ref())
+            .selected_text(selected_disp.as_ref())
             .width(260.0)
             .show_ui(ui, |ui| {
                 for &(code, label) in ENCODING_CHOICES {
+                    let disp = if code.eq_ignore_ascii_case("Local") {
+                        catalog.get("dlg-encoding-local").unwrap_or(label)
+                    } else {
+                        label
+                    };
                     if ui
-                        .selectable_value(&mut state.selected_encoding, code.to_owned(), label)
+                        .selectable_value(&mut state.selected_encoding, code.to_owned(), disp)
                         .clicked()
                     {
                         changed = true;
@@ -430,7 +418,7 @@ pub fn show_choose_encoding(
     }
 
     ui.group(|ui| {
-        ui.label(RichText::new("Preview").strong());
+        ui.label(RichText::new(catalog.get("dlg-encoding-preview").unwrap_or("Preview")).strong());
         ScrollArea::vertical()
             .id_salt("hlouis_choose_encoding_preview")
             .max_height(140.0)
@@ -443,11 +431,60 @@ pub fn show_choose_encoding(
             if state.preview_had_errors {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
-                    "Warning: replacement characters appeared with this encoding.",
+                    catalog
+                        .get("dlg-encoding-warn-replacement")
+                        .unwrap_or("Warning: replacement characters appeared with this encoding."),
                 );
             }
         });
     });
+}
+
+/// Renders the "Choose Encoding" dialog into `ui`.
+pub fn show_choose_encoding(
+    ui: &mut Ui,
+    state: &mut ChooseEncodingState,
+    catalog: &Catalog,
+) -> ChooseEncodingAction {
+    let mut action = ChooseEncodingAction::None;
+    let popup_was_open = Popup::is_any_open(ui.ctx());
+
+    if state.selected_encoding.trim().is_empty() {
+        "Local".clone_into(&mut state.selected_encoding);
+        if !state.raw_bytes.is_empty() {
+            state.refresh_preview();
+        }
+    }
+
+    let default_file_name = catalog
+        .get("dlg-encoding-default-file")
+        .unwrap_or("subtitle file");
+    let file_name = state
+        .file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(default_file_name);
+    let mut header = String::new();
+    if !catalog.format_into(
+        "dlg-encoding-uncertain",
+        &[("file", file_name)],
+        &mut header,
+    ) {
+        header = format!("Uncertain character encoding for '{file_name}'.");
+    }
+    ui.label(RichText::new(header).strong());
+    let mut guess = String::new();
+    if !catalog.format_into(
+        "dlg-encoding-guess",
+        &[("encoding", &state.detected_name)],
+        &mut guess,
+    ) {
+        guess = format!("Auto-detected guess: {}", state.detected_name);
+    }
+    ui.small(guess);
+    ui.separator();
+
+    show_encoding_combo_and_preview(ui, state, catalog);
 
     ui.separator();
     ui.horizontal(|ui| {

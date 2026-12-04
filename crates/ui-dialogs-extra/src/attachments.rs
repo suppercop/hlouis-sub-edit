@@ -557,58 +557,56 @@ fn build_static_att_galleys(
     StaticAttGalleys {
         col_name: layout(
             catalog
-                .get("dlg-attachments-col-name")
+                .get("dlg-attach-col-name")
                 .unwrap_or("Attachment name"),
             body_font,
             strong_color,
         ),
         col_size: layout(
-            catalog.get("dlg-attachments-col-size").unwrap_or("Size"),
+            catalog.get("dlg-attach-col-size").unwrap_or("Size"),
             body_font,
             strong_color,
         ),
         col_group: layout(
-            catalog.get("dlg-attachments-col-group").unwrap_or("Group"),
+            catalog.get("dlg-attach-col-group").unwrap_or("Group"),
             body_font,
             strong_color,
         ),
         group_font: layout(
             catalog
-                .get("dlg-attachments-group-font")
+                .get("dlg-attach-group-font")
                 .unwrap_or(AttachmentKind::Font.label()),
             body_font,
             Color32::PLACEHOLDER,
         ),
         group_graphic: layout(
             catalog
-                .get("dlg-attachments-group-graphic")
+                .get("dlg-attach-group-graphic")
                 .unwrap_or(AttachmentKind::Graphic.label()),
             body_font,
             Color32::PLACEHOLDER,
         ),
         empty_lbl: layout(
             catalog
-                .get("dlg-attachments-empty")
+                .get("dlg-attach-empty")
                 .unwrap_or("No embedded fonts or graphics in this script."),
             body_font,
             weak_color,
         ),
         btn_attach_font: layout(
-            catalog
-                .get("dlg-attachments-attach-font")
-                .unwrap_or("Attach Font"),
+            catalog.get("dlg-attach-font").unwrap_or("Attach Font"),
             btn_font,
             Color32::PLACEHOLDER,
         ),
         btn_attach_gfx: layout(
             catalog
-                .get("dlg-attachments-attach-graphics")
+                .get("dlg-attach-graphics")
                 .unwrap_or("Attach Graphics"),
             btn_font,
             Color32::PLACEHOLDER,
         ),
         btn_extract: layout(
-            catalog.get("dlg-attachments-extract").unwrap_or("Extract"),
+            catalog.get("dlg-attach-extract").unwrap_or("Extract"),
             btn_font,
             Color32::PLACEHOLDER,
         ),
@@ -880,13 +878,29 @@ pub fn show_attachments_manager(
             if fast_button(ui, true, &sg.btn_attach_font)
                 && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Attach Font")
-                    .add_filter("Fonts", FONT_EXTENSIONS)
+                    .set_title(
+                        catalog
+                            .get("dlg-pick-attach-font")
+                            .or_else(|| catalog.get("dlg-attach-font"))
+                            .unwrap_or("Attach Font"),
+                    )
+                    .add_filter(
+                        catalog.get("dlg-fmt-fonts").unwrap_or("Fonts"),
+                        FONT_EXTENSIONS,
+                    )
                     .pick_file()
             {
-                match read_attachment_file(&path) {
+                match read_attachment_file(&path, catalog) {
                     Ok((filename, bytes)) => {
-                        state.status_message = Some(format!("Attached font '{filename}'."));
+                        let mut msg = String::new();
+                        if !catalog.format_into(
+                            "status-attached-font",
+                            &[("name", &filename)],
+                            &mut msg,
+                        ) {
+                            msg = format!("Attached font '{filename}'.");
+                        }
+                        state.status_message = Some(msg);
                         invalidate_fp = true;
                         action = AttachmentsAction::AttachFile {
                             kind: AttachmentKind::Font,
@@ -901,13 +915,29 @@ pub fn show_attachments_manager(
             if fast_button(ui, true, &sg.btn_attach_gfx)
                 && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Attach Graphics")
-                    .add_filter("Graphics", GRAPHIC_EXTENSIONS)
+                    .set_title(
+                        catalog
+                            .get("dlg-pick-attach-graphics")
+                            .or_else(|| catalog.get("dlg-attach-graphics"))
+                            .unwrap_or("Attach Graphics"),
+                    )
+                    .add_filter(
+                        catalog.get("dlg-fmt-graphics").unwrap_or("Graphics"),
+                        GRAPHIC_EXTENSIONS,
+                    )
                     .pick_file()
             {
-                match read_attachment_file(&path) {
+                match read_attachment_file(&path, catalog) {
                     Ok((filename, bytes)) => {
-                        state.status_message = Some(format!("Attached graphic '{filename}'."));
+                        let mut msg = String::new();
+                        if !catalog.format_into(
+                            "status-attached-graphic",
+                            &[("name", &filename)],
+                            &mut msg,
+                        ) {
+                            msg = format!("Attached graphic '{filename}'.");
+                        }
+                        state.status_message = Some(msg);
                         invalidate_fp = true;
                         action = AttachmentsAction::AttachFile {
                             kind: AttachmentKind::Graphic,
@@ -925,7 +955,11 @@ pub fn show_attachments_manager(
                 && let Some(entry) = cache.entries.get(i)
                 && !state.headless_no_rfd
                 && let Some(dest) = rfd::FileDialog::new()
-                    .set_title("Extract Attachment")
+                    .set_title(
+                        catalog
+                            .get("dlg-pick-extract-attachment")
+                            .unwrap_or("Extract Attachment"),
+                    )
                     .set_file_name(&entry.filename)
                     .save_file()
             {
@@ -933,13 +967,25 @@ pub fn show_attachments_manager(
                     .and_then(|bytes| fs::write(&dest, bytes).map_err(|e| e.to_string()))
                 {
                     Ok(()) => {
-                        state.status_message = Some(format!(
-                            "Extracted '{}' to {}",
-                            entry.filename,
-                            dest.display()
-                        ));
+                        let dest_str = dest.display().to_string();
+                        let mut msg = String::new();
+                        if !catalog.format_into(
+                            "status-extracted-attachment",
+                            &[("name", &entry.filename), ("path", &dest_str)],
+                            &mut msg,
+                        ) {
+                            msg = format!("Extracted '{}' to {dest_str}", entry.filename);
+                        }
+                        state.status_message = Some(msg);
                     }
-                    Err(err) => state.status_message = Some(format!("Extract failed: {err}")),
+                    Err(err) => {
+                        let mut msg = String::new();
+                        if !catalog.format_into("err-extract-failed", &[("error", &err)], &mut msg)
+                        {
+                            msg = format!("Extract failed: {err}");
+                        }
+                        state.status_message = Some(msg);
+                    }
                 }
             }
 
@@ -947,7 +993,15 @@ pub fn show_attachments_manager(
                 && let Some(i) = state.selected
                 && let Some(entry) = cache.entries.get(i)
             {
-                state.status_message = Some(format!("Deleted '{}'.", entry.filename));
+                let mut msg = String::new();
+                if !catalog.format_into(
+                    "status-deleted-attachment",
+                    &[("name", &entry.filename)],
+                    &mut msg,
+                ) {
+                    msg = format!("Deleted '{}'.", entry.filename);
+                }
+                state.status_message = Some(msg);
                 let del_kind = entry.kind;
                 let del_name = entry.filename.clone();
                 invalidate_fp = true;
@@ -981,12 +1035,29 @@ pub fn show_attachments_manager(
     })
 }
 
-fn read_attachment_file(path: &Path) -> Result<(String, Vec<u8>), String> {
+fn read_attachment_file(path: &Path, catalog: &Catalog) -> Result<(String, Vec<u8>), String> {
     let filename = path
         .file_name()
         .and_then(|s| s.to_str())
-        .ok_or_else(|| "invalid attachment filename".to_owned())?
+        .ok_or_else(|| {
+            catalog
+                .get("err-invalid-attachment-name")
+                .unwrap_or("invalid attachment filename")
+                .to_owned()
+        })?
         .to_owned();
-    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let bytes = fs::read(path).map_err(|e| {
+        let disp = path.display().to_string();
+        let err_str = e.to_string();
+        let mut msg = String::new();
+        if !catalog.format_into(
+            "err-read-file",
+            &[("path", &disp), ("error", &err_str)],
+            &mut msg,
+        ) {
+            msg = format!("failed to read {disp}: {err_str}");
+        }
+        msg
+    })?;
     Ok((filename, bytes))
 }

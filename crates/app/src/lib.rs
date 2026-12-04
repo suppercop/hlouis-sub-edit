@@ -180,25 +180,36 @@ fn paint_cell_text(
         };
 
         let pos = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
-        ui.painter()
-            .with_clip_rect(rect)
-            .galley(pos, galley, style.color);
+        let gsize = galley.size();
+        if gsize.x > rect.width() || gsize.y > rect.height() {
+            ui.painter()
+                .with_clip_rect(rect)
+                .galley(pos, galley, style.color);
+        } else {
+            ui.painter().galley(pos, galley, style.color);
+        }
     });
 }
 
-fn palette_signature(p: &ThemePalette) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ u64::from(p.is_dark);
-    for color in [
+const fn palette_signature(p: &ThemePalette) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ if p.is_dark { 1 } else { 0 };
+    let colors = [
         p.text_primary,
         p.text_muted,
         p.cps_normal,
         p.cps_warning,
         p.cps_critical,
-    ] {
-        for b in color.to_array() {
-            h ^= u64::from(b);
+    ];
+    let mut ci = 0;
+    while ci < colors.len() {
+        let arr = colors[ci].to_array();
+        let mut bi = 0;
+        while bi < 4 {
+            h ^= arr[bi] as u64;
             h = h.wrapping_mul(0x0100_0000_01b3);
+            bi += 1;
         }
+        ci += 1;
     }
     h
 }
@@ -344,7 +355,9 @@ pub fn render_grid_table(
         mono_font: egui::TextStyle::Monospace.resolve(style_ref),
     };
 
-    ui.style_mut().interaction.selectable_labels = false;
+    if ui.style().interaction.selectable_labels {
+        ui.style_mut().interaction.selectable_labels = false;
+    }
     let mut table = TableBuilder::new(ui)
         .striped(false)
         .resizable(true)

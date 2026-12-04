@@ -226,6 +226,7 @@ fn properties_and_help_close_with_window_x_close_button_and_esc() {
         ActiveDialog::Help(HelpTopic::Properties),
         ActiveDialog::Help(HelpTopic::Attachments),
         ActiveDialog::Help(HelpTopic::FontsCollector),
+        ActiveDialog::Help(HelpTopic::Export),
     ] {
         // Test closing via Window X button
         let state = Rc::new(RefCell::new((
@@ -484,4 +485,67 @@ fn jump_to_links_frame_and_hms_time_live_focuses_frame_and_enter_jumps() {
     harness.key_press(Key::Enter);
     harness.run();
     assert_eq!(state.borrow().2, Some(DialogAction::ApplyJumpTo));
+}
+
+#[test]
+fn vietnamese_locale_localizes_properties_warning_jump_to_and_export_help() {
+    let cat = Catalog::for_locale(Locale::Vi);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cmds = CommandRegistry::new_default();
+
+    // 1. Properties mismatch warning in Vietnamese
+    let state = Rc::new(RefCell::new((
+        DialogHostState::new(),
+        AppSettings::default(),
+    )));
+    {
+        let mut g = state.borrow_mut();
+        g.0.open = Some(ActiveDialog::Properties);
+        g.0.models.properties.play_res_x = 1280;
+        g.0.models.properties.play_res_y = 720;
+        g.0.properties_extra.video_loaded = true;
+        g.0.properties_extra.video_width = 1920;
+        g.0.properties_extra.video_height = 1080;
+        g.0.properties_extra.video_ycbcr_matrix = "TV.709".to_owned();
+        g.0.models.properties.ycbcr_matrix = "TV.601".to_owned();
+    }
+    let state_ui = Rc::clone(&state);
+    let cat_c = cat.clone();
+    let pal_c = pal.clone();
+    let cmds_c = cmds.clone();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(620.0, 620.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let mut g = state_ui.borrow_mut();
+            let (ref mut h, ref mut s) = *g;
+            let _ = show_active_dialog(ui, h, s, &cmds_c, None, &pal_c, &cat_c);
+        });
+    harness.run();
+    assert!(harness.query_by_label("Tiêu đề:").is_some());
+    assert!(harness.query_by_label_contains("Cảnh báo:").is_some());
+    assert!(harness.query_by_label_contains("Warning:").is_none());
+
+    // 2. JumpTo invalid frame message in Vietnamese
+    state.borrow_mut().0.open = Some(ActiveDialog::JumpTo);
+    harness.run();
+    assert!(harness.query_by_label("Khung hình:").is_some());
+    harness.get_by_label("Khung hình:").type_text("abc");
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Nhập số khung hình")
+            .is_some()
+    );
+
+    // 3. HelpTopic::Export in Vietnamese
+    state.borrow_mut().0.open = Some(ActiveDialog::Help(HelpTopic::Export));
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Trợ giúp Xuất phụ đề")
+            .is_some()
+    );
 }

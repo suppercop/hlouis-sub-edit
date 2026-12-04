@@ -271,6 +271,15 @@ pub trait FileDialogs {
     fn pick_file_localized(&mut self, kind: PickKind, _title: &str) -> Option<std::path::PathBuf> {
         self.pick_file(kind)
     }
+    /// Picks a file to open with a localized title and `(label, extensions)` filters.
+    fn pick_file_with_filters(
+        &mut self,
+        kind: PickKind,
+        title: &str,
+        _filters: &[(&str, &[&str])],
+    ) -> Option<std::path::PathBuf> {
+        self.pick_file_localized(kind, title)
+    }
     /// Picks a folder with a localized title (falls back to `pick_folder`).
     fn pick_folder_localized(&mut self, _title: &str) -> Option<std::path::PathBuf> {
         self.pick_folder()

@@ -213,7 +213,11 @@ fn load_with_stamp(
                 .map_err(|e| AppError::Document(e.to_string()))?;
             if parsed.events().count() == 0 {
                 return Err(AppError::Document(
-                    "Not a valid SubRip (.srt) file: no subtitle timestamps found.".to_owned(),
+                    app.shell
+                        .catalog
+                        .get("err-invalid-srt")
+                        .unwrap_or("Not a valid SubRip (.srt) file: no subtitle timestamps found.")
+                        .to_owned(),
                 ));
             }
             parsed
@@ -240,7 +244,11 @@ fn load_with_stamp(
 
     if !looks_like_ass_or_ssa(decoded_text) {
         return Err(AppError::Document(
-            "Not a valid ASS/SSA subtitle file.".to_owned(),
+            app.shell
+                .catalog
+                .get("err-invalid-ass-ssa")
+                .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                .to_owned(),
         ));
     }
 

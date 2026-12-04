@@ -5161,6 +5161,7 @@ dependencies = [
  "rfd",
  "script-props",
  "styles-catalog",
+ "subtitle-formats",
  "theme",
  "ui-theme",
 ]

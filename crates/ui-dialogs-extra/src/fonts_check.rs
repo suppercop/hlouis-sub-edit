@@ -8,6 +8,7 @@ use fonts::{FontCheckReport, FontProvider as CoreFontProvider, FontSpec, check_f
 use i18n_catalog::{Catalog, Locale};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use ui_theme::GalleyEpoch;
 
@@ -82,32 +83,50 @@ pub struct FontsCheckState {
 impl FontsCheckState {
     /// Runs `fonts::check_fonts` against `provider`, caches the report, and updates `log_lines`.
     pub fn run_check(&mut self, script: &ScriptFile, provider: &dyn FontAvailability) {
+        self.run_check_localized(script, provider, &Catalog::for_locale(Locale::En));
+    }
+
+    /// Localized variant of [`Self::run_check`].
+    pub fn run_check_localized(
+        &mut self,
+        script: &ScriptFile,
+        provider: &dyn FontAvailability,
+        catalog: &Catalog,
+    ) {
         let adapter = FamilyOnlyAdapter(provider);
         let report = check_fonts(script, &adapter);
-        self.rebuild_log_from_report(&report);
+        self.rebuild_log_from_report_localized(&report, catalog);
         self.report = Some(report);
     }
 
-    fn rebuild_log_from_report(&mut self, report: &FontCheckReport) {
+    fn rebuild_log_from_report_localized(&mut self, report: &FontCheckReport, catalog: &Catalog) {
         self.log_lines.clear();
         let total = report.used_fonts.len();
         let missing = report.missing_fonts.len();
         let glyph_issues = report.missing_glyphs.len();
 
         if !report.warnings.is_empty() {
+            let prefix = catalog
+                .get("dlg-fonts-warning-prefix")
+                .unwrap_or("Warning: ");
             for warn in &report.warnings {
                 self.log_lines.push(FontsLogLine {
-                    text: format!("Warning: {warn}"),
+                    text: format!("{prefix}{warn}"),
                     is_error: true,
                 });
             }
         }
 
         if missing == 0 && glyph_issues == 0 && report.is_conclusive() {
-            self.log_lines.push(FontsLogLine {
-                text: format!(
+            let count_str = total.to_string();
+            let mut text = String::new();
+            if !catalog.format_into("dlg-fonts-log-all-ok", &[("count", &count_str)], &mut text) {
+                text = format!(
                     "All required fonts and glyphs are available ({total} font(s) checked)."
-                ),
+                );
+            }
+            self.log_lines.push(FontsLogLine {
+                text,
                 is_error: false,
             });
             return;
@@ -115,30 +134,58 @@ impl FontsCheckState {
 
         for usage in &report.missing_fonts {
             let style_flags = match (usage.spec.weight >= 700, usage.spec.italic) {
-                (true, true) => "Bold Italic",
-                (true, false) => "Bold",
-                (false, true) => "Italic",
-                (false, false) => "Regular",
+                (true, true) => catalog
+                    .get("dlg-fonts-style-bold-italic")
+                    .unwrap_or("Bold Italic"),
+                (true, false) => catalog.get("dlg-fonts-style-bold").unwrap_or("Bold"),
+                (false, true) => catalog.get("dlg-fonts-style-italic").unwrap_or("Italic"),
+                (false, false) => catalog.get("dlg-fonts-style-regular").unwrap_or("Regular"),
             };
-            self.log_lines.push(FontsLogLine {
-                text: format!(
+            let lines_str = usage.lines.len().to_string();
+            let mut text = String::new();
+            if !catalog.format_into(
+                "dlg-fonts-log-missing-font",
+                &[
+                    ("family", &usage.spec.family),
+                    ("style", style_flags),
+                    ("lines", &lines_str),
+                ],
+                &mut text,
+            ) {
+                text = format!(
                     "Missing font: {} ({style_flags}) — used on {} line(s)",
                     usage.spec.family,
                     usage.lines.len()
-                ),
+                );
+            }
+            self.log_lines.push(FontsLogLine {
+                text,
                 is_error: true,
             });
         }
 
         for mg in &report.missing_glyphs {
             let chars: String = mg.missing.iter().copied().collect();
-            self.log_lines.push(FontsLogLine {
-                text: format!(
+            let lines_str = mg.lines.len().to_string();
+            let mut text = String::new();
+            if !catalog.format_into(
+                "dlg-fonts-log-missing-glyphs",
+                &[
+                    ("family", &mg.spec.family),
+                    ("chars", &chars),
+                    ("lines", &lines_str),
+                ],
+                &mut text,
+            ) {
+                text = format!(
                     "Missing glyphs in '{}': {} (on {} line(s))",
                     mg.spec.family,
                     chars,
                     mg.lines.len()
-                ),
+                );
+            }
+            self.log_lines.push(FontsLogLine {
+                text,
                 is_error: true,
             });
         }
@@ -159,6 +206,7 @@ struct StaticCacheKey {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DynamicCacheKey {
+    locale: Locale,
     log_ptr: usize,
     log_len: usize,
     first_log_hash: u64,
@@ -184,7 +232,7 @@ fn hash_str_quick(s: &str) -> u64 {
     h
 }
 
-fn compute_dynamic_key(state: &FontsCheckState) -> DynamicCacheKey {
+fn compute_dynamic_key(state: &FontsCheckState, locale: Locale) -> DynamicCacheKey {
     let first_log_hash = state
         .log_lines
         .first()
@@ -201,6 +249,7 @@ fn compute_dynamic_key(state: &FontsCheckState) -> DynamicCacheKey {
         .as_deref()
         .map_or((0, 0), |s| (s.as_ptr() as usize, s.len()));
     DynamicCacheKey {
+        locale,
         log_ptr: state.log_lines.as_ptr() as usize,
         log_len: state.log_lines.len(),
         first_log_hash,
@@ -254,60 +303,65 @@ fn build_static_fonts_galleys(
 ) -> StaticGalleys {
     StaticGalleys {
         action_group: layout(
-            catalog.get("dlg-fonts-action-group").unwrap_or("Action"),
+            catalog.get("dlg-fc-action").unwrap_or("Action"),
             body_font,
             strong_color,
         ),
         mode_check: layout(
             catalog
-                .get("dlg-fonts-mode-check")
+                .get("dlg-fc-check")
                 .unwrap_or("Check fonts for availability"),
             body_font,
             Color32::PLACEHOLDER,
         ),
         mode_folder: layout(
             catalog
-                .get("dlg-fonts-mode-folder")
+                .get("dlg-fc-copy-folder")
                 .unwrap_or("Copy fonts to folder"),
             body_font,
             Color32::PLACEHOLDER,
         ),
         mode_script_folder: layout(
             catalog
-                .get("dlg-fonts-mode-script-folder")
+                .get("dlg-fc-copy-script-folder")
                 .unwrap_or("Copy fonts to subtitle file's folder"),
             body_font,
             Color32::PLACEHOLDER,
         ),
         mode_zip: layout(
             catalog
-                .get("dlg-fonts-mode-zip")
+                .get("dlg-fc-copy-zip")
                 .unwrap_or("Copy fonts to zipped archive"),
             body_font,
             Color32::PLACEHOLDER,
         ),
         mode_attach: layout(
             catalog
-                .get("dlg-fonts-mode-attach")
+                .get("dlg-fc-attach")
                 .unwrap_or("Attach fonts to current subtitles"),
             body_font,
             Color32::PLACEHOLDER,
         ),
         dest_group: layout(
-            catalog
-                .get("dlg-fonts-destination-group")
-                .unwrap_or("Destination"),
+            catalog.get("dlg-fc-destination").unwrap_or("Destination"),
             body_font,
             strong_color,
         ),
         browse_btn: layout(
-            catalog.get("btn-browse").unwrap_or("Browse..."),
+            catalog
+                .get("dlg-fc-browse")
+                .or_else(|| catalog.get("btn-browse"))
+                .unwrap_or("Browse..."),
             btn_font,
             Color32::PLACEHOLDER,
         ),
-        na_text: layout("N/A", body_font, weak_color),
+        na_text: layout(
+            catalog.get("dlg-fonts-na").unwrap_or("N/A"),
+            body_font,
+            weak_color,
+        ),
         log_group: layout(
-            catalog.get("dlg-fonts-log-group").unwrap_or("Log"),
+            catalog.get("dlg-fc-log").unwrap_or("Log"),
             body_font,
             strong_color,
         ),
@@ -319,7 +373,10 @@ fn build_static_fonts_galleys(
             weak_color,
         ),
         start_btn: layout(
-            catalog.get("btn-start").unwrap_or("Start!"),
+            catalog
+                .get("dlg-fc-start")
+                .or_else(|| catalog.get("btn-start"))
+                .unwrap_or("Start!"),
             btn_font,
             Color32::PLACEHOLDER,
         ),
@@ -358,7 +415,7 @@ impl FontsCheckUiCache {
             weak_color,
             error_color,
         };
-        let dk = compute_dynamic_key(state);
+        let dk = compute_dynamic_key(state, catalog.locale());
 
         let static_dirty = self.static_key != Some(sk) || self.statics.is_none();
         let dynamic_dirty = static_dirty || self.dynamic_key != Some(dk);
@@ -380,7 +437,9 @@ impl FontsCheckUiCache {
             }
 
             if dynamic_dirty {
-                let folder_str = state.script_folder.as_deref().unwrap_or("?script");
+                let folder_str = state.script_folder.as_deref().unwrap_or_else(|| {
+                    catalog.get("dlg-fonts-unsaved-script").unwrap_or("?script")
+                });
                 self.script_folder_galley =
                     Some(f.layout_no_wrap(folder_str.to_owned(), body_font.clone(), weak_color));
 
@@ -401,11 +460,28 @@ impl FontsCheckUiCache {
 
                 self.jump_galleys.clear();
                 if let Some(ref report) = state.report {
+                    let mut label = String::new();
                     for usage in &report.missing_fonts {
                         if let Some(&first_line) = usage.lines.first() {
-                            let label =
-                                format!("Go to line {} ({})", first_line + 1, usage.spec.family);
-                            let g = f.layout_no_wrap(label, btn_font.clone(), Color32::PLACEHOLDER);
+                            let line_num = (first_line + 1).to_string();
+                            if !catalog.format_into(
+                                "dlg-fonts-goto-line",
+                                &[("line", &line_num), ("family", &usage.spec.family)],
+                                &mut label,
+                            ) {
+                                label.clear();
+                                let _ = write!(
+                                    label,
+                                    "Go to line {} ({})",
+                                    first_line + 1,
+                                    usage.spec.family
+                                );
+                            }
+                            let g = f.layout_no_wrap(
+                                label.clone(),
+                                btn_font.clone(),
+                                Color32::PLACEHOLDER,
+                            );
                             self.jump_galleys.push((first_line, g));
                         }
                     }
@@ -712,7 +788,7 @@ pub fn show_fonts_check(
         ui.horizontal(|ui| {
             if fast_button(ui, true, &st.start_btn) {
                 if let Some(prov) = provider {
-                    state.run_check(script, prov);
+                    state.run_check_localized(script, prov, catalog);
                 }
                 action = FontsCheckAction::Start;
             }

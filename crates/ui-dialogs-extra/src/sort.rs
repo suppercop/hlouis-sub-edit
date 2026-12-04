@@ -47,26 +47,71 @@ pub fn show_sort_dialog(
         state.selected_only = false;
     }
 
-    ui.label(RichText::new("Sort subtitle lines by:").strong());
+    ui.label(
+        RichText::new(
+            catalog
+                .get("dlg-sort-heading")
+                .unwrap_or("Sort subtitle lines by:"),
+        )
+        .strong(),
+    );
     ui.columns(2, |cols| {
-        cols[0].radio_value(&mut state.key, SortKey::Start, "Start Time");
-        cols[0].radio_value(&mut state.key, SortKey::End, "End Time");
-        cols[0].radio_value(&mut state.key, SortKey::Style, "Style");
-        cols[1].radio_value(&mut state.key, SortKey::Actor, "Actor");
-        cols[1].radio_value(&mut state.key, SortKey::Effect, "Effect");
-        cols[1].radio_value(&mut state.key, SortKey::Layer, "Layer");
+        cols[0].radio_value(
+            &mut state.key,
+            SortKey::Start,
+            catalog.get("dlg-sort-key-start").unwrap_or("Start Time"),
+        );
+        cols[0].radio_value(
+            &mut state.key,
+            SortKey::End,
+            catalog.get("dlg-sort-key-end").unwrap_or("End Time"),
+        );
+        cols[0].radio_value(
+            &mut state.key,
+            SortKey::Style,
+            catalog.get("dlg-sort-key-style").unwrap_or("Style"),
+        );
+        cols[1].radio_value(
+            &mut state.key,
+            SortKey::Actor,
+            catalog.get("dlg-sort-key-actor").unwrap_or("Actor"),
+        );
+        cols[1].radio_value(
+            &mut state.key,
+            SortKey::Effect,
+            catalog.get("dlg-sort-key-effect").unwrap_or("Effect"),
+        );
+        cols[1].radio_value(
+            &mut state.key,
+            SortKey::Layer,
+            catalog.get("dlg-sort-key-layer").unwrap_or("Layer"),
+        );
     });
 
     ui.separator();
-    ui.checkbox(&mut state.reverse, "Reverse order (descending)");
+    ui.checkbox(
+        &mut state.reverse,
+        catalog
+            .get("dlg-sort-reverse")
+            .unwrap_or("Reverse order (descending)"),
+    );
     ui.horizontal(|ui| {
-        ui.radio_value(&mut state.selected_only, false, "All lines");
+        ui.radio_value(
+            &mut state.selected_only,
+            false,
+            catalog.get("dlg-sort-all-lines").unwrap_or("All lines"),
+        );
+        let sel_str = selected_count.to_string();
+        let mut sel_lbl = String::new();
+        if !catalog.format_into(
+            "dlg-sort-selected-only",
+            &[("count", &sel_str)],
+            &mut sel_lbl,
+        ) {
+            sel_lbl = format!("Selected lines only ({selected_count})");
+        }
         ui.add_enabled_ui(can_sort_selected, |ui| {
-            ui.radio_value(
-                &mut state.selected_only,
-                true,
-                format!("Selected lines only ({selected_count})"),
-            );
+            ui.radio_value(&mut state.selected_only, true, sel_lbl);
         });
     });
 

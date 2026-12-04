@@ -197,6 +197,7 @@ fn file_menu_dialogs_open_and_close_with_esc() {
         ActiveDialog::Help(HelpTopic::Properties),
         ActiveDialog::Help(HelpTopic::Attachments),
         ActiveDialog::Help(HelpTopic::FontsCollector),
+        ActiveDialog::Help(HelpTopic::Export),
         ActiveDialog::UnsavedChangesPrompt,
     ];
 

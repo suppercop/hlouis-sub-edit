@@ -12,7 +12,7 @@ use ass_core::{AssTime, serialize_ass};
 use audio_view::TimelineMarkerIndex;
 use keyframes::{TimeType, Timecodes};
 use playback::Clock;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use timing_controller::{
     DialogueTimingController, PlayRangeKind, TimeRangeMs, TimingControllerConfig,
 };
@@ -991,10 +991,6 @@ impl EditorApp {
         }
     }
 
-    fn pick(&mut self, kind: PickKind) -> Option<PathBuf> {
-        self.file_dialogs.as_mut().and_then(|d| d.pick_file(kind))
-    }
-
     #[allow(clippy::too_many_lines)]
     fn run_host_command(
         &mut self,
@@ -1004,17 +1000,12 @@ impl EditorApp {
     ) -> Result<(), AppError> {
         match cmd {
             "subtitle/open" => {
-                let title = self
-                    .shell
-                    .catalog
-                    .get("dlg-pick-open-subtitles")
-                    .unwrap_or("Open subtitles")
-                    .to_owned();
-                if let Some(p) = self
-                    .file_dialogs
-                    .as_mut()
-                    .and_then(|d| d.pick_file_localized(PickKind::Subtitles, &title))
-                {
+                if let Some(p) = crate::file_menu::pick_file_localized_filtered(
+                    self,
+                    PickKind::Subtitles,
+                    "dlg-pick-open-subtitles",
+                    "Open subtitles",
+                ) {
                     if p.extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
@@ -1040,43 +1031,40 @@ impl EditorApp {
                 let _ = crate::file_menu::save_as_interactive(self, is_second)?;
             }
             "subtitle/open/video" => {
-                let title = self
-                    .shell
-                    .catalog
-                    .get("dlg-pick-open-mkv")
-                    .unwrap_or("Open subtitles from video")
-                    .to_owned();
                 let src =
                     if let Some(p) = self.video_path.clone().filter(|p| {
                         subtitle_formats::SubtitleFormat::is_matroska_extension(&ext_of(p))
                     }) {
                         Some(p)
                     } else {
-                        self.file_dialogs
-                            .as_mut()
-                            .and_then(|d| d.pick_file_localized(PickKind::Mkv, &title))
+                        crate::file_menu::pick_file_localized_filtered(
+                            self,
+                            PickKind::Mkv,
+                            "dlg-pick-open-mkv",
+                            "Open subtitles from video",
+                        )
                     };
                 if let Some(p) = src {
                     crate::file_menu::open_mkv_subtitles_or_auto_import(self, &p)?;
                 }
             }
             "video/open" => {
-                let title = self
-                    .shell
-                    .catalog
-                    .get("dlg-pick-open-video")
-                    .unwrap_or("Open video")
-                    .to_owned();
-                if let Some(p) = self
-                    .file_dialogs
-                    .as_mut()
-                    .and_then(|d| d.pick_file_localized(PickKind::Video, &title))
-                {
+                if let Some(p) = crate::file_menu::pick_file_localized_filtered(
+                    self,
+                    PickKind::Video,
+                    "dlg-pick-open-video",
+                    "Open video",
+                ) {
                     self.open_video(&p, ctx)?;
                 }
             }
             "audio/open" => {
-                if let Some(p) = self.pick(PickKind::Audio) {
+                if let Some(p) = crate::file_menu::pick_file_localized_filtered(
+                    self,
+                    PickKind::Audio,
+                    "dlg-pick-open-audio",
+                    "Open audio",
+                ) {
                     self.open_audio(&p, ctx)?;
                 }
             }

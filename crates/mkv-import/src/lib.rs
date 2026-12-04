@@ -397,7 +397,11 @@ impl TrackPickerModel {
         let mut buf = String::with_capacity(128);
         for ev in extracted.script.events().take(max_lines) {
             if is_text_sub {
-                srt_text_to_ass_into_opts(ev.text(), strip_webvtt, true, &mut buf);
+                if strip_webvtt {
+                    srt_text_to_ass_into_opts::<true, true>(ev.text(), &mut buf);
+                } else {
+                    srt_text_to_ass_into_opts::<false, true>(ev.text(), &mut buf);
+                }
                 lines.push(buf.clone());
             } else {
                 lines.push(ev.text().to_owned());
@@ -468,7 +472,11 @@ pub fn import_tracks_with_warnings<R: Read + Seek>(
         None,
         |_, _| {},
         |raw, codec, out| {
-            srt_text_to_ass_append_opts(raw, *codec == SubtitleCodec::WebVtt, true, out);
+            if *codec == SubtitleCodec::WebVtt {
+                srt_text_to_ass_append_opts::<true, true>(raw, out);
+            } else {
+                srt_text_to_ass_append_opts::<false, true>(raw, out);
+            }
         },
     )
     .map_err(|e| match e {
@@ -641,7 +649,7 @@ pub fn convert_srt_events_to_ass(
     ev_sec.reserve_entries(events.len());
     for &(start, end, raw_text) in events {
         let mut text = String::with_capacity(raw_text.len() + 16);
-        srt_text_to_ass_append_mode(raw_text, true, &mut text);
+        srt_text_to_ass_append_opts::<true, false>(raw_text, &mut text);
         let mut ev = AssEvent::dialogue(start, end, text);
         if style_name != "Default" {
             ev.set_style(style_name);
@@ -661,7 +669,7 @@ pub fn convert_srt_events_to_ass(
 /// - HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;` → `\h`, `&#NNN;`, `&#xHHH;`)
 /// - `\r\n` / `\n` → `\N`
 pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
-    srt_text_to_ass_into_opts(input, true, false, out);
+    srt_text_to_ass_into_opts::<true, false>(input, out);
 }
 
 /// 256-byte LUT marking bytes that require special handling in SRT->ASS conversion.
@@ -743,7 +751,6 @@ struct StyleStack {
     bold: u16,
     underline: u16,
     strike: u16,
-    bare_close: bool,
 }
 
 impl StyleStack {
@@ -762,13 +769,21 @@ impl StyleStack {
     }
 
     #[inline]
-    fn close_style(&mut self, kind: u8, out: &mut String) {
-        let bare = self.bare_close;
+    fn close_style<const BARE_CLOSE: bool>(&mut self, kind: u8, out: &mut String) {
         let (depth, tag) = match kind {
-            b'i' => (&mut self.italic, if bare { r"{\i}" } else { r"{\i0}" }),
-            b'b' => (&mut self.bold, if bare { r"{\b}" } else { r"{\b0}" }),
-            b'u' => (&mut self.underline, if bare { r"{\u}" } else { r"{\u0}" }),
-            _ => (&mut self.strike, if bare { r"{\s}" } else { r"{\s0}" }),
+            b'i' => (
+                &mut self.italic,
+                if BARE_CLOSE { r"{\i}" } else { r"{\i0}" },
+            ),
+            b'b' => (&mut self.bold, if BARE_CLOSE { r"{\b}" } else { r"{\b0}" }),
+            b'u' => (
+                &mut self.underline,
+                if BARE_CLOSE { r"{\u}" } else { r"{\u0}" },
+            ),
+            _ => (
+                &mut self.strike,
+                if BARE_CLOSE { r"{\s}" } else { r"{\s0}" },
+            ),
         };
         if *depth > 0 {
             *depth -= 1;
@@ -880,21 +895,18 @@ impl<'a> FontStack<'a> {
 }
 
 #[inline]
-fn srt_text_to_ass_into_opts(input: &str, strip_webvtt: bool, bare_close: bool, out: &mut String) {
+fn srt_text_to_ass_into_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
+    input: &str,
+    out: &mut String,
+) {
     out.clear();
     out.reserve(input.len());
-    srt_text_to_ass_append_opts(input, strip_webvtt, bare_close, out);
+    srt_text_to_ass_append_opts::<STRIP_WEBVTT, BARE_CLOSE>(input, out);
 }
 
 #[inline]
-fn srt_text_to_ass_append_mode(input: &str, strip_webvtt: bool, out: &mut String) {
-    srt_text_to_ass_append_opts(input, strip_webvtt, false, out);
-}
-
-fn srt_text_to_ass_append_opts(
+fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
     input: &str,
-    strip_webvtt: bool,
-    bare_close: bool,
     out: &mut String,
 ) {
     let bytes = input.as_bytes();
@@ -909,10 +921,7 @@ fn srt_text_to_ass_append_opts(
         out.push_str(&input[..first]);
     }
 
-    let mut styles = StyleStack {
-        bare_close,
-        ..StyleStack::default()
-    };
+    let mut styles = StyleStack::default();
     let mut font_stack: Option<FontStack<'_>> = None;
     let mut no_more_gt = false;
     let mut i = first;
@@ -939,12 +948,17 @@ fn srt_text_to_ass_append_opts(
                     if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
                         let tag = &input[i + 1..i + 1 + rel_end];
                         let trimmed = tag.trim_ascii();
-                        if emit_html_tag_as_ass(trimmed, &mut styles, &mut font_stack, out) {
+                        if emit_html_tag_as_ass::<BARE_CLOSE>(
+                            trimmed,
+                            &mut styles,
+                            &mut font_stack,
+                            out,
+                        ) {
                             i += rel_end + 2;
                             continue;
                         }
                         // Strip known `WebVTT` cue tags (`<c...>`, `</c>`, `<v ...>`, `</v>`, `<ruby>`, `<00:..>`).
-                        if strip_webvtt && is_webvtt_tag(trimmed) {
+                        if STRIP_WEBVTT && is_webvtt_tag(trimmed) {
                             i += rel_end + 2;
                             continue;
                         }
@@ -958,7 +972,7 @@ fn srt_text_to_ass_append_opts(
             b'{' => {
                 if let Some(rel_end) = bytes[i + 1..].iter().take(8).position(|&b| b == b'}') {
                     let inner = input[i + 1..i + 1 + rel_end].trim_ascii();
-                    if emit_legacy_brace_tag(inner, &mut styles, out) {
+                    if emit_legacy_brace_tag::<BARE_CLOSE>(inner, &mut styles, out) {
                         i += rel_end + 2;
                         continue;
                     }
@@ -989,7 +1003,11 @@ fn srt_text_to_ass_append_opts(
 }
 
 #[inline]
-fn emit_legacy_brace_tag(inner: &str, stack: &mut StyleStack, out: &mut String) -> bool {
+fn emit_legacy_brace_tag<const BARE_CLOSE: bool>(
+    inner: &str,
+    stack: &mut StyleStack,
+    out: &mut String,
+) -> bool {
     let b = inner.as_bytes();
     match b.len() {
         1 => match b[0] | 0x20 {
@@ -1001,7 +1019,7 @@ fn emit_legacy_brace_tag(inner: &str, stack: &mut StyleStack, out: &mut String) 
         },
         2 if b[0] == b'/' => match b[1] | 0x20 {
             k @ (b'i' | b'b' | b'u' | b's') => {
-                stack.close_style(k, out);
+                stack.close_style::<BARE_CLOSE>(k, out);
                 true
             }
             _ => false,
@@ -1011,7 +1029,7 @@ fn emit_legacy_brace_tag(inner: &str, stack: &mut StyleStack, out: &mut String) 
 }
 
 #[inline]
-fn emit_html_tag_as_ass<'a>(
+fn emit_html_tag_as_ass<'a, const BARE_CLOSE: bool>(
     tag: &'a str,
     styles: &mut StyleStack,
     fonts: &mut Option<FontStack<'a>>,
@@ -1030,7 +1048,7 @@ fn emit_html_tag_as_ass<'a>(
             if b[0] == b'/' {
                 match b[1] | 0x20 {
                     k @ (b'i' | b'b' | b'u' | b's') => {
-                        styles.close_style(k, out);
+                        styles.close_style::<BARE_CLOSE>(k, out);
                         return true;
                     }
                     _ => return false,
@@ -1060,7 +1078,7 @@ fn emit_html_tag_as_ass<'a>(
             return true;
         }
         7 if tag.eq_ignore_ascii_case("/strike") => {
-            styles.close_style(b's', out);
+            styles.close_style::<BARE_CLOSE>(b's', out);
             return true;
         }
         _ => {}
@@ -1554,5 +1572,16 @@ mod tests {
                 assert_eq!(swar, scalar, "mismatch at start={start} on {s:?}");
             }
         }
+    }
+
+    #[test]
+    fn const_generic_bare_close_vs_explicit_zero_match_expected_ass_tags() {
+        let mut explicit = String::new();
+        srt_text_to_ass_into("<i>a</i> <b>b</b> {u}c{/u} <s>d</s>", &mut explicit);
+        assert_eq!(explicit, r"{\i1}a{\i0} {\b1}b{\b0} {\u1}c{\u0} {\s1}d{\s0}");
+
+        let mut bare = String::new();
+        srt_text_to_ass_into_opts::<false, true>("<i>a</i> <b>b</b> {u}c{/u} <s>d</s>", &mut bare);
+        assert_eq!(bare, r"{\i1}a{\i} {\b1}b{\b} {\u1}c{\u} {\s1}d{\s}");
     }
 }

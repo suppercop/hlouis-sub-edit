@@ -133,16 +133,8 @@ fn export_dialog_move_up_down_select_all_none_descriptions_help_and_cancel() {
     harness.run();
     assert_eq!(state.borrow().1, ExportDialogAction::Close);
 
-    // Also verify all 7 ExportFormat variants serialize cleanly
-    for fmt in [
-        ExportFormat::Ass,
-        ExportFormat::Ssa,
-        ExportFormat::Srt,
-        ExportFormat::MicroDvd,
-        ExportFormat::PlainText,
-        ExportFormat::Ttxt,
-        ExportFormat::WebVtt,
-    ] {
+    // Also verify all 10 ExportFormat variants serialize cleanly
+    for fmt in ExportFormat::ALL {
         let opts = ExportOptions {
             format: fmt,
             ..ExportOptions::default()
@@ -371,5 +363,143 @@ fn export_transform_framerate_panel_shows_when_ticked_and_grows_right_with_fixed
     assert!(
         (rect_after.height() - rect_before.height()).abs() < 2.0,
         "dialog height must not shift: before={rect_before:?}, after={rect_after:?}"
+    );
+}
+
+#[test]
+fn vietnamese_locale_localizes_export_and_encoding_without_english_leaks() {
+    use std::path::PathBuf;
+    use ui_dialogs_extra::{ChooseEncodingState, show_choose_encoding};
+
+    let script = sample_script();
+    let cat_vi = Catalog::for_locale(Locale::Vi);
+
+    // 1. Export dialog (with Transform Framerate active)
+    let mut exp_state = ExportDialogState {
+        headless_no_rfd: true,
+        ..ExportDialogState::default()
+    };
+    exp_state.filters[1].enabled = true;
+    exp_state.options.framerate.enabled = true;
+    let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("23.976");
+    let script_c = script.clone();
+    let cat_c = cat_vi.clone();
+    let mut exp_harness = Harness::builder()
+        .with_size(Vec2::new(720.0, 440.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let _ = show_export_dialog(ui, &mut exp_state, &script_c, Some(&tc), &cat_c);
+        });
+    exp_harness.run();
+    for expected in [
+        "Bộ lọc",
+        "Chuyển đổi tốc độ khung hình",
+        "Tốc độ khung hình đầu vào:",
+        "Đảo chiều chuyển đổi",
+        "Bảng mã văn bản:",
+    ] {
+        assert!(
+            exp_harness
+                .query_all_by_label_contains(expected)
+                .next()
+                .is_some(),
+            "missing Vietnamese export label: {expected}"
+        );
+    }
+    for leaked in [
+        "Input framerate:",
+        "Reverse transformation",
+        "Text encoding:",
+    ] {
+        assert!(
+            exp_harness.query_by_label(leaked).is_none(),
+            "leaked English export label in Locale::Vi: {leaked}"
+        );
+    }
+
+    // 2. Choose Encoding dialog
+    let mut enc_state = ChooseEncodingState::from_bytes(
+        PathBuf::from("test.srt"),
+        b"1\n00:00:01,000 --> 00:00:02,000\nXin chao\n".to_vec(),
+        "windows-1252",
+    );
+    enc_state.preview_had_errors = true;
+    let mut enc_harness = Harness::builder()
+        .with_size(Vec2::new(520.0, 360.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let _ = show_choose_encoding(ui, &mut enc_state, &cat_vi);
+        });
+    enc_harness.run();
+    assert!(
+        enc_harness
+            .query_by_label_contains("Bảng mã ký tự:")
+            .is_some()
+    );
+    assert!(enc_harness.query_by_label("Character encoding:").is_none());
+}
+
+#[test]
+fn vietnamese_locale_localizes_attachments_and_fonts_collector_without_english_leaks() {
+    let script = sample_script();
+    let cat_vi = Catalog::for_locale(Locale::Vi);
+
+    // 1. Attachments dialog
+    let mut att_state = AttachmentsDialogState {
+        headless_no_rfd: true,
+        ..AttachmentsDialogState::default()
+    };
+    let script_c = script.clone();
+    let cat_c = cat_vi.clone();
+    let mut att_harness = Harness::builder()
+        .with_size(Vec2::new(620.0, 380.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let _ = show_attachments_manager(ui, &mut att_state, &script_c, &cat_c);
+        });
+    att_harness.run();
+    assert!(att_harness.query_by_label("Đính kèm phông").is_some());
+    assert!(att_harness.query_by_label("Attach Font").is_none());
+
+    // 2. Fonts Collector dialog
+    let mut fonts_state = FontsCheckState::default();
+    fonts_state.run_check_localized(&script, &MissingGlyphProvider, &cat_vi);
+    assert!(
+        fonts_state
+            .log_lines
+            .iter()
+            .any(|l| l.is_error && l.text.contains("Thiếu phông: MissingFontPro"))
+    );
+    let cat_c = cat_vi.clone();
+    let mut fonts_harness = Harness::builder()
+        .with_size(Vec2::new(560.0, 520.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let _ = show_fonts_check(
+                ui,
+                &mut fonts_state,
+                &script,
+                Some(&MissingGlyphProvider),
+                &cat_c,
+            );
+        });
+    fonts_harness.run();
+    assert!(
+        fonts_harness
+            .query_by_label("Kiểm tra tình trạng phông chữ")
+            .is_some()
+    );
+    assert!(
+        fonts_harness
+            .query_by_label("Check fonts for availability")
+            .is_none()
     );
 }

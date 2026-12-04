@@ -139,18 +139,33 @@ impl FileDialogs for NativeFileDialogs {
         Self::apply_open_filters(d, kind).pick_file()
     }
 
+    fn pick_file_with_filters(
+        &mut self,
+        _kind: PickKind,
+        title: &str,
+        filters: &[(&str, &[&str])],
+    ) -> Option<PathBuf> {
+        let mut d = rfd::FileDialog::new().set_title(title);
+        for &(label, exts) in filters {
+            d = d.add_filter(label, exts);
+        }
+        d.pick_file()
+    }
+
     fn pick_save(&mut self, suggested_name: &str) -> Option<PathBuf> {
         rfd::FileDialog::new()
             .set_title("Save subtitles")
             .set_file_name(suggested_name)
-            .add_filter("Advanced Substation Alpha", &["ass"])
-            .add_filter("SubStation Alpha", &["ssa"])
-            .add_filter("SubRip", &["srt"])
-            .add_filter("MicroDVD", &["sub"])
-            .add_filter("Plaintext", &["txt"])
-            .add_filter("MPEG-4 Timed Text", &["ttxt"])
-            .add_filter("WebVTT", &["vtt"])
-            .add_filter("EBU STL", &["stl"])
+            .add_filter("Advanced Substation Alpha (*.ass)", &["ass"])
+            .add_filter("SubStation Alpha (*.ssa)", &["ssa"])
+            .add_filter("SubRip (*.srt)", &["srt"])
+            .add_filter("MicroDVD (*.sub)", &["sub"])
+            .add_filter("Plaintext (*.txt)", &["txt"])
+            .add_filter("MPEG-4 Timed Text (*.ttxt)", &["ttxt"])
+            .add_filter("WebVTT (*.vtt)", &["vtt"])
+            .add_filter("EBU STL (*.stl)", &["stl"])
+            .add_filter("Adobe Encore (*.encore.txt)", &["encore.txt"])
+            .add_filter("TranStation (*.transtation.txt)", &["transtation.txt"])
             .save_file()
     }
 

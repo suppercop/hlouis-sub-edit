@@ -653,6 +653,23 @@ fn ebu_stl_encore_and_transtation_writers() {
         transtation_txt,
         "SUB[0 N 00:00:01:00>00:00:03:10]\nHello\nWorld\n\n"
     );
+
+    assert_eq!(
+        SubtitleFormat::from_path(std::path::Path::new("out.encore.txt")),
+        Some(SubtitleFormat::Encore)
+    );
+    assert_eq!(
+        SubtitleFormat::from_path(std::path::Path::new("OUT.TRANSTATION.TXT")),
+        Some(SubtitleFormat::TranStation)
+    );
+    assert_eq!(
+        SubtitleFormat::from_path(std::path::Path::new("plain.txt")),
+        Some(SubtitleFormat::PlainText)
+    );
+    assert_eq!(
+        SubtitleFormat::from_path(std::path::Path::new("movie.stl")),
+        Some(SubtitleFormat::EbuStl)
+    );
 }
 
 #[test]

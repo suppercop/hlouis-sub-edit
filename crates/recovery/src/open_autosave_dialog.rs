@@ -158,7 +158,7 @@ pub fn show_open_autosave_dialog(
 
     ui.heading(
         catalog
-            .get("open-autosave-title")
+            .get("dlg-autosave-title")
             .unwrap_or("Open autosave file"),
     );
     ui.separator();
@@ -171,7 +171,7 @@ pub fn show_open_autosave_dialog(
     let files_heading = catalog.get("open-autosave-files").unwrap_or("Files");
     let versions_heading = catalog.get("open-autosave-versions").unwrap_or("Versions");
     let empty_label = catalog
-        .get("open-autosave-empty")
+        .get("dlg-autosave-empty")
         .unwrap_or("No autosave files found.");
 
     ui.horizontal(|ui| {

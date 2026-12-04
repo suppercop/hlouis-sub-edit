@@ -494,3 +494,80 @@ fn w7_ctrl_s_saves_second_sub_when_edit_target_and_single_track_mka_auto_imports
     let saved_sec = std::fs::read_to_string(&sec_path).expect("read saved sec");
     assert!(saved_sec.contains("Updated second sub"));
 }
+
+#[test]
+fn save_filters_have_encore_transtation_no_backticks_and_vi_modals_work() {
+    use app_core::file_menu::{
+        SUBTITLE_SAVE_FILTERS, open_mkv_subtitles_or_auto_import, open_subtitle_interactive,
+        show_error_loading_modal, subtitle_save_filters_localized,
+    };
+
+    // 1. All 10 formats present without backticks in UI labels.
+    assert!(SUBTITLE_SAVE_FILTERS.len() >= 10);
+    assert!(
+        SUBTITLE_SAVE_FILTERS
+            .iter()
+            .any(|(_, exts)| exts.contains(&"encore.txt"))
+    );
+    assert!(
+        SUBTITLE_SAVE_FILTERS
+            .iter()
+            .any(|(_, exts)| exts.contains(&"transtation.txt"))
+    );
+    for (lbl, _) in SUBTITLE_SAVE_FILTERS {
+        assert!(!lbl.contains('`'), "stray backtick in save filter: {lbl}");
+    }
+
+    // 2. Encore / TranStation round-trip writing via SubtitleFormat::from_path.
+    let dir = tempdir().expect("tempdir");
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Xin chào".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+    let encore_path = dir.path().join("movie.encore.txt");
+    let ts_path = dir.path().join("movie.transtation.txt");
+    save_subtitle_any_format(&mut app, &encore_path, "UTF-8").expect("save encore");
+    save_subtitle_any_format(&mut app, &ts_path, "UTF-8").expect("save transtation");
+    assert!(
+        std::fs::read_to_string(&encore_path)
+            .expect("read encore")
+            .contains("00:00:01:00")
+    );
+    assert!(
+        std::fs::read_to_string(&ts_path)
+            .expect("read ts")
+            .contains("SUB[0 N 00:00:01:00>00:00:03:00]")
+    );
+
+    // 3. Vietnamese locale: localized filters, localized error modal, and MicroDVD missing-FPS modal.
+    app.shell.set_locale(i18n_catalog::Locale::Vi);
+    let vi_filters = subtitle_save_filters_localized(&app.shell.catalog);
+    assert!(vi_filters.iter().any(|(l, _)| l.contains("Văn bản thuần")));
+
+    show_error_loading_modal(&mut app, "");
+    match &app.shell.file_menu.modal {
+        Some(ui_shell::file_menu_state::FileModal::ErrorLoading { title, message }) => {
+            assert_eq!(title, "Lỗi mở tệp");
+            assert_eq!(message, "Không thể tải tệp phụ đề.");
+        }
+        other => panic!("expected localized ErrorLoading modal, got {other:?}"),
+    }
+
+    let sub_path = dir.path().join("no_fps_header.sub");
+    std::fs::write(&sub_path, b"{10}{50}Hello\n").expect("write sub");
+    open_subtitle_interactive(&mut app, &sub_path, None).expect("prompt microdvd fps");
+    assert!(matches!(
+        app.shell.file_menu.modal,
+        Some(ui_shell::file_menu_state::FileModal::MicroDvdFps { .. })
+    ));
+
+    // 4. Invalid MKV returns error cleanly from single-open helper.
+    let bad_mkv = dir.path().join("broken.mkv");
+    std::fs::write(&bad_mkv, b"not-an-mkv").expect("write bad mkv");
+    assert!(open_mkv_subtitles_or_auto_import(&mut app, &bad_mkv).is_err());
+}

@@ -828,49 +828,76 @@ impl AppShell {
                     }
                 });
                 ui.separator();
-                ui.menu_button(if is_vi { "Giao diện" } else { "Theme" }, |ui| {
-                    if ui.button("Light").clicked() {
-                        self.settings.appearance.theme_mode = ThemeMode::Light;
-                        next_theme = Some(ThemeSpec::Light);
-                        ui.close();
-                    }
-                    if ui.button("Dark").clicked() {
-                        self.settings.appearance.theme_mode = ThemeMode::Dark;
-                        next_theme = Some(ThemeSpec::Dark);
-                        ui.close();
-                    }
-                    if ui.button("Eye Comfort Light").clicked() {
-                        self.settings.appearance.theme_mode = ThemeMode::EyeComfortLight;
-                        next_theme = Some(ThemeSpec::EyeComfort {
-                            base: BaseTheme::Light,
-                            strength: self.settings.appearance.eye_comfort_strength,
-                        });
-                        ui.close();
-                    }
-                    if ui.button("Eye Comfort Dark").clicked() {
-                        self.settings.appearance.theme_mode = ThemeMode::EyeComfortDark;
-                        next_theme = Some(ThemeSpec::EyeComfort {
-                            base: BaseTheme::Dark,
-                            strength: self.settings.appearance.eye_comfort_strength,
-                        });
-                        ui.close();
-                    }
-                    ui.separator();
-                    let mut strength = self.settings.appearance.eye_comfort_strength;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut strength, 0..=100)
-                                .text("Eye Comfort")
-                                .suffix("%"),
-                        )
-                        .changed()
-                    {
-                        self.settings.appearance.eye_comfort_strength = strength;
-                        if let ThemeSpec::EyeComfort { base, .. } = self.theme.spec() {
-                            next_theme = Some(ThemeSpec::EyeComfort { base, strength });
+                ui.menu_button(
+                    self.catalog.get("menu-view-theme").unwrap_or("Theme"),
+                    |ui| {
+                        if ui
+                            .button(self.catalog.get("theme-light").unwrap_or("Light"))
+                            .clicked()
+                        {
+                            self.settings.appearance.theme_mode = ThemeMode::Light;
+                            next_theme = Some(ThemeSpec::Light);
+                            ui.close();
                         }
-                    }
-                });
+                        if ui
+                            .button(self.catalog.get("theme-dark").unwrap_or("Dark"))
+                            .clicked()
+                        {
+                            self.settings.appearance.theme_mode = ThemeMode::Dark;
+                            next_theme = Some(ThemeSpec::Dark);
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("theme-eye-light")
+                                    .unwrap_or("Eye Comfort Light"),
+                            )
+                            .clicked()
+                        {
+                            self.settings.appearance.theme_mode = ThemeMode::EyeComfortLight;
+                            next_theme = Some(ThemeSpec::EyeComfort {
+                                base: BaseTheme::Light,
+                                strength: self.settings.appearance.eye_comfort_strength,
+                            });
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("theme-eye-dark")
+                                    .unwrap_or("Eye Comfort Dark"),
+                            )
+                            .clicked()
+                        {
+                            self.settings.appearance.theme_mode = ThemeMode::EyeComfortDark;
+                            next_theme = Some(ThemeSpec::EyeComfort {
+                                base: BaseTheme::Dark,
+                                strength: self.settings.appearance.eye_comfort_strength,
+                            });
+                            ui.close();
+                        }
+                        ui.separator();
+                        let mut strength = self.settings.appearance.eye_comfort_strength;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut strength, 0..=100)
+                                    .text(
+                                        self.catalog
+                                            .get("theme-eye-comfort")
+                                            .unwrap_or("Eye Comfort"),
+                                    )
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            self.settings.appearance.eye_comfort_strength = strength;
+                            if let ThemeSpec::EyeComfort { base, .. } = self.theme.spec() {
+                                next_theme = Some(ThemeSpec::EyeComfort { base, strength });
+                            }
+                        }
+                    },
+                );
                 ui.menu_button(if is_vi { "Ngôn ngữ" } else { "Language" }, |ui| {
                     if ui.button("English").clicked() {
                         next_locale = Some(Locale::En);
@@ -882,21 +909,41 @@ impl AppShell {
                     }
                 });
                 ui.separator();
-                if ui.button("Hotkeys...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-view-hotkeys")
+                            .unwrap_or("Hotkeys..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("app/hotkeys");
                     ui.close();
                 }
-                if ui.button("Preferences...").clicked() {
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-view-options")
+                            .unwrap_or("Preferences..."),
+                    )
+                    .clicked()
+                {
                     cmd_to_run = Some("app/options");
                     ui.close();
                 }
             });
             ui.menu_button(self.cached_menu_labels.title(8), |ui| {
-                if ui.button("Event Log").clicked() {
+                if ui
+                    .button(self.catalog.get("log-title").unwrap_or("Event Log"))
+                    .clicked()
+                {
                     cmd_to_run = Some("app/log");
                     ui.close();
                 }
-                if ui.button("About").clicked() {
+                if ui
+                    .button(self.catalog.get("menu-help-about").unwrap_or("About"))
+                    .clicked()
+                {
                     cmd_to_run = Some("app/about");
                     ui.close();
                 }
@@ -915,11 +962,16 @@ impl AppShell {
                         .push("subtitle/open/recent".to_owned());
                 } else {
                     self.file_menu.remove_recent(&path);
-                    let msg = self
-                        .catalog
-                        .get("menu-file-recent-missing")
-                        .unwrap_or("File no longer exists and was removed from Recent.");
-                    self.status_message = format!("{msg} ({})", path.display());
+                    let path_str = path.display().to_string();
+                    let mut msg = String::new();
+                    if !self.catalog.format_into(
+                        "menu-file-recent-missing",
+                        &[("path", &path_str)],
+                        &mut msg,
+                    ) {
+                        msg = format!("File not found on disk: {path_str}");
+                    }
+                    self.status_message = msg;
                 }
             }
             if let Some(cmd) = cmd_to_run {

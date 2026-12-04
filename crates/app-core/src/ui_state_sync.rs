@@ -413,7 +413,7 @@ impl EditorApp {
         h = hash_u64(h, u64::from(s.selected_only));
 
         let ex = &self.shell.export_dialog.options;
-        h = hash_u64(h, u64::from(ex.format == ExportFormat::Srt));
+        h = hash_u64(h, ex.format as u64);
         h = hash_u64(h, u64::from(ex.framerate.enabled));
         h = hash_u64(
             h,
@@ -436,6 +436,21 @@ impl EditorApp {
         }
 
         h
+    }
+
+    fn export_format_from_str(s: &str) -> ExportFormat {
+        match s {
+            s if s.eq_ignore_ascii_case("Srt") => ExportFormat::Srt,
+            s if s.eq_ignore_ascii_case("Ssa") => ExportFormat::Ssa,
+            s if s.eq_ignore_ascii_case("MicroDvd") => ExportFormat::MicroDvd,
+            s if s.eq_ignore_ascii_case("PlainText") => ExportFormat::PlainText,
+            s if s.eq_ignore_ascii_case("Ttxt") => ExportFormat::Ttxt,
+            s if s.eq_ignore_ascii_case("WebVtt") => ExportFormat::WebVtt,
+            s if s.eq_ignore_ascii_case("EbuStl") => ExportFormat::EbuStl,
+            s if s.eq_ignore_ascii_case("Encore") => ExportFormat::Encore,
+            s if s.eq_ignore_ascii_case("TranStation") => ExportFormat::TranStation,
+            _ => ExportFormat::Ass,
+        }
     }
 
     /// Restores all persisted UI state from `self.shell.settings.ui_state` onto the live shell.
@@ -490,11 +505,7 @@ impl EditorApp {
         self.shell.sort_dialog.selected_only = u.sort_selected_only;
 
         let ex = &mut self.shell.export_dialog.options;
-        ex.format = if u.export_format.eq_ignore_ascii_case("Srt") {
-            ExportFormat::Srt
-        } else {
-            ExportFormat::Ass
-        };
+        ex.format = Self::export_format_from_str(&u.export_format);
         ex.framerate.enabled = u.export_fps_enabled;
         ex.framerate.mode = if u.export_fps_mode.eq_ignore_ascii_case("VfrToCfr") {
             FramerateTransformMode::VfrToCfr
@@ -589,6 +600,9 @@ impl EditorApp {
             ExportFormat::PlainText => "PlainText".to_owned(),
             ExportFormat::Ttxt => "Ttxt".to_owned(),
             ExportFormat::WebVtt => "WebVtt".to_owned(),
+            ExportFormat::EbuStl => "EbuStl".to_owned(),
+            ExportFormat::Encore => "Encore".to_owned(),
+            ExportFormat::TranStation => "TranStation".to_owned(),
         };
         u.export_fps_enabled = ex.framerate.enabled;
         u.export_fps_mode = match ex.framerate.mode {

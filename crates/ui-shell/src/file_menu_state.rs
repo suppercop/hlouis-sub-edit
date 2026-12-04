@@ -464,11 +464,20 @@ impl AppShell {
                 path_display,
                 lines,
             } => {
-                self.status_message = format!("Exported {lines} line(s) to {path_display}");
+                let lines_str = lines.to_string();
+                let mut msg = String::new();
+                if !self.catalog.format_into(
+                    "status-exported-lines",
+                    &[("lines", &lines_str), ("path", &path_display)],
+                    &mut msg,
+                ) {
+                    msg = format!("Exported {lines} line(s) to {path_display}");
+                }
+                self.status_message = msg;
                 self.dialogs.open = None;
             }
             ExportDialogAction::Help => {
-                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::Properties));
+                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::Export));
             }
             ExportDialogAction::Close => self.dialogs.open = None,
         }
@@ -486,7 +495,7 @@ impl AppShell {
             FileModal::MicroDvdFps { .. } => self
                 .catalog
                 .get("dlg-microdvd-fps-title")
-                .unwrap_or("Choose `MicroDVD` Framerate")
+                .unwrap_or("Choose MicroDVD Framerate")
                 .to_owned(),
             FileModal::TxtImportOptions { .. } => self
                 .catalog

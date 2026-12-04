@@ -26,6 +26,64 @@ impl Default for PasteOverState {
     }
 }
 
+fn show_paste_over_fields(ui: &mut Ui, mask: &mut PasteOverMask, catalog: &Catalog) {
+    ui.columns(2, |cols| {
+        cols[0].checkbox(
+            &mut mask.kind,
+            catalog
+                .get("dlg-paste-over-kind")
+                .unwrap_or("Comment / Dialogue"),
+        );
+        cols[0].checkbox(
+            &mut mask.layer,
+            catalog.get("dlg-paste-over-layer").unwrap_or("Layer"),
+        );
+        cols[0].checkbox(
+            &mut mask.start,
+            catalog.get("dlg-paste-over-start").unwrap_or("Start Time"),
+        );
+        cols[0].checkbox(
+            &mut mask.end,
+            catalog.get("dlg-paste-over-end").unwrap_or("End Time"),
+        );
+        cols[0].checkbox(
+            &mut mask.style,
+            catalog.get("dlg-paste-over-style").unwrap_or("Style"),
+        );
+        cols[0].checkbox(
+            &mut mask.name,
+            catalog.get("dlg-paste-over-actor").unwrap_or("Actor"),
+        );
+
+        cols[1].checkbox(
+            &mut mask.margin_l,
+            catalog
+                .get("dlg-paste-over-margin-l")
+                .unwrap_or("Margin Left"),
+        );
+        cols[1].checkbox(
+            &mut mask.margin_r,
+            catalog
+                .get("dlg-paste-over-margin-r")
+                .unwrap_or("Margin Right"),
+        );
+        cols[1].checkbox(
+            &mut mask.margin_v,
+            catalog
+                .get("dlg-paste-over-margin-v")
+                .unwrap_or("Margin Vertical"),
+        );
+        cols[1].checkbox(
+            &mut mask.effect,
+            catalog.get("dlg-paste-over-effect").unwrap_or("Effect"),
+        );
+        cols[1].checkbox(
+            &mut mask.text,
+            catalog.get("dlg-paste-over-text").unwrap_or("Text"),
+        );
+    });
+}
+
 /// Renders the Paste-Over dialog into `ui`.
 pub fn show_paste_over(
     ui: &mut Ui,
@@ -36,39 +94,55 @@ pub fn show_paste_over(
 ) -> PasteOverAction {
     let mut action = PasteOverAction::None;
 
-    ui.label(RichText::new("Select fields to overwrite from clipboard:").strong());
-    ui.small(format!(
-        "Clipboard: {clipboard_line_count} line(s) | Target selection: {selected_line_count} line(s)"
-    ));
+    ui.label(
+        RichText::new(
+            catalog
+                .get("dlg-paste-over-heading")
+                .unwrap_or("Select fields to overwrite from clipboard:"),
+        )
+        .strong(),
+    );
+    let clip_str = clipboard_line_count.to_string();
+    let sel_str = selected_line_count.to_string();
+    let mut summary = String::new();
+    if !catalog.format_into(
+        "dlg-paste-over-summary",
+        &[("clipboard", &clip_str), ("selected", &sel_str)],
+        &mut summary,
+    ) {
+        summary = format!(
+            "Clipboard: {clipboard_line_count} line(s) | Target selection: {selected_line_count} line(s)"
+        );
+    }
+    ui.small(summary);
     ui.separator();
 
-    ui.columns(2, |cols| {
-        cols[0].checkbox(&mut state.mask.kind, "Comment / Dialogue");
-        cols[0].checkbox(&mut state.mask.layer, "Layer");
-        cols[0].checkbox(&mut state.mask.start, "Start Time");
-        cols[0].checkbox(&mut state.mask.end, "End Time");
-        cols[0].checkbox(&mut state.mask.style, "Style");
-        cols[0].checkbox(&mut state.mask.name, "Actor");
-
-        cols[1].checkbox(&mut state.mask.margin_l, "Margin Left");
-        cols[1].checkbox(&mut state.mask.margin_r, "Margin Right");
-        cols[1].checkbox(&mut state.mask.margin_v, "Margin Vertical");
-        cols[1].checkbox(&mut state.mask.effect, "Effect");
-        cols[1].checkbox(&mut state.mask.text, "Text");
-    });
+    show_paste_over_fields(ui, &mut state.mask, catalog);
 
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button("All").clicked() {
+        if ui
+            .button(catalog.get("dlg-paste-over-btn-all").unwrap_or("All"))
+            .clicked()
+        {
             state.mask = PasteOverMask::all();
         }
-        if ui.button("None").clicked() {
+        if ui
+            .button(catalog.get("dlg-paste-over-btn-none").unwrap_or("None"))
+            .clicked()
+        {
             state.mask = PasteOverMask::none();
         }
-        if ui.button("Times").clicked() {
+        if ui
+            .button(catalog.get("dlg-paste-over-btn-times").unwrap_or("Times"))
+            .clicked()
+        {
             state.mask = PasteOverMask::times_only();
         }
-        if ui.button("Text").clicked() {
+        if ui
+            .button(catalog.get("dlg-paste-over-btn-text").unwrap_or("Text"))
+            .clicked()
+        {
             state.mask = PasteOverMask::text_only();
         }
     });
