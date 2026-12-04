@@ -3,8 +3,9 @@
 
 use audio_cache::{AudioCache, AudioCacheConfig};
 use audio_out::{
-    ChannelLayout, ChannelMixer, LayoutPcmSource, OfflineRenderer, PcmSource, SpatialAudioDecision,
-    negotiate_endpoint_layout, select_spatial_bed_with_dynamic_count,
+    ChannelLayout, ChannelMixer, DownmixLevels, LayoutPcmSource, OfflineRenderer, PcmSource,
+    SpatialAudioDecision, negotiate_endpoint_layout, select_spatial_bed_with_dynamic_count,
+    stereo_downmix_norm,
 };
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;
@@ -185,4 +186,61 @@ fn owner_trial_w6_play_start_is_deterministic() {
         run1, run2,
         "repeated Play Selection runs must be bit-identical"
     );
+}
+
+#[test]
+fn downmix_metadata_and_spatial_norm_match_swresample_and_preserve_stereo_mono() {
+    // Stereo and Mono MUST keep exact unity 1.0 norm regardless of surround levels.
+    let eac3_levels = DownmixLevels {
+        center_mix_level: 10.0f32.powf(-4.5 / 20.0),
+        surround_mix_level: 0.5, // -6.0 dB
+        lfe_mix_level: 0.0,
+    };
+    assert!((stereo_downmix_norm(ChannelLayout::Stereo, eac3_levels) - 1.0).abs() < 1e-6);
+    assert!((stereo_downmix_norm(ChannelLayout::Mono, eac3_levels) - 1.0).abs() < 1e-6);
+
+    // 5.1(side) / 5.1(back) default (-3/-3 dB) vs stream metadata (-4.5/-6.0 dB):
+    // Spatial ON bed gain equals the exact stereo downmix row-sum normalization factor.
+    let default_levels = DownmixLevels::default();
+    let expected_default = 1.0 / (1.0 + FRAC_1_SQRT_2 + FRAC_1_SQRT_2);
+    assert!(
+        (stereo_downmix_norm(ChannelLayout::Layout5Point1Side, default_levels) - expected_default)
+            .abs()
+            < 1e-6
+    );
+    let expected_eac3 = 1.0 / (1.0 + eac3_levels.center_mix_level + eac3_levels.surround_mix_level);
+    let norm_eac3 = stereo_downmix_norm(ChannelLayout::Layout5Point1Side, eac3_levels);
+    assert!((norm_eac3 - expected_eac3).abs() < 1e-6);
+
+    let mixer = ChannelMixer::new_with_downmix(
+        ChannelLayout::Layout5Point1Side,
+        ChannelLayout::Stereo,
+        eac3_levels,
+    );
+    assert!((mixer.coeff(0, 0) - expected_eac3).abs() < 1e-6);
+    assert!((mixer.coeff(0, 2) - eac3_levels.center_mix_level * expected_eac3).abs() < 1e-6);
+    assert!((mixer.coeff(0, 4) - eac3_levels.surround_mix_level * expected_eac3).abs() < 1e-6);
+    assert!(mixer.coeff(0, 3).abs() < 1e-6);
+    assert!(mixer.row_abs_sum(0) <= 1.0 + 1e-6);
+    assert!(mixer.row_abs_sum(1) <= 1.0 + 1e-6);
+
+    // OfflineRenderer picks up LayoutPcmSource::with_downmix automatically.
+    let cache = build_multichannel_sines(48_000, 6, 48_000, 0.25);
+    let src: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::with_downmix(
+        cache,
+        ChannelLayout::Layout5Point1Side,
+        eac3_levels,
+    ));
+    let mut renderer = OfflineRenderer::new_with_layouts(
+        src,
+        48_000,
+        2,
+        ChannelLayout::Layout5Point1Side,
+        ChannelLayout::Stereo,
+    )
+    .expect("renderer");
+    renderer.play(0, 4_800);
+    let mut out = vec![0.0f32; 4_800 * 2];
+    renderer.render(&mut out);
+    assert!(out.iter().all(|&s| s.abs() <= 1.0));
 }

@@ -26,8 +26,8 @@ mod source;
 pub use audio_eq::BAND_COUNT as EQ_BAND_COUNT;
 pub use ffi::{cycles_per_second, process_cpu_cycles, process_cpu_time};
 pub use layout::{
-    ChannelLayout, ChannelMixer, SpatialAudioDecision, negotiate_endpoint_layout,
-    select_spatial_bed, select_spatial_bed_with_dynamic_count, soft_limit,
+    ChannelLayout, ChannelMixer, DownmixLevels, SpatialAudioDecision, negotiate_endpoint_layout,
+    select_spatial_bed, select_spatial_bed_with_dynamic_count, soft_limit, stereo_downmix_norm,
 };
 pub use source::{LayoutPcmSource, PcmSource};
 
@@ -146,20 +146,6 @@ impl std::fmt::Debug for AudioOutput {
 
 /// Chooses the lowest-latency shared-mode buffer size supported by the endpoint (~5 ms target,
 /// clamped to the endpoint's reported `[min, max]` range).
-fn select_buffer_size_for_divisor(
-    supported: cpal::SupportedBufferSize,
-    dev_rate: u32,
-    divisor: u32,
-) -> cpal::BufferSize {
-    match supported {
-        cpal::SupportedBufferSize::Range { min, max } if max >= min => {
-            let target = (dev_rate / divisor).max(1);
-            cpal::BufferSize::Fixed(target.clamp(min, max))
-        }
-        _ => cpal::BufferSize::Default,
-    }
-}
-
 fn select_low_latency_buffer_size(
     supported: cpal::SupportedBufferSize,
     dev_rate: u32,
@@ -303,35 +289,6 @@ impl AudioOutput {
             match build_stream_for_format(device, format, &config, engine, Arc::clone(&shared)) {
                 Ok(s) => s,
                 Err(_) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
-                    let mid = select_buffer_size_for_divisor(supported_buf, dev_rate, 100);
-                    if mid != config.buffer_size {
-                        config.buffer_size = mid;
-                        let mid_engine = Engine::new_with_layouts(
-                            Arc::clone(&source),
-                            dev_rate,
-                            config.channels,
-                            src_layout,
-                            dev_layout,
-                        )
-                        .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
-                        if let Ok(s) = build_stream_for_format(
-                            device,
-                            format,
-                            &config,
-                            mid_engine,
-                            Arc::clone(&shared),
-                        ) {
-                            s.play().map_err(|e| AudioOutError::Stream(e.to_string()))?;
-                            return Ok(Self {
-                                backend: OutputBackend::Cpal(s),
-                                shared,
-                                info,
-                                src_rate,
-                                dev_rate,
-                                stopped_at: std::sync::atomic::AtomicU64::new(0),
-                            });
-                        }
-                    }
                     config.buffer_size = cpal::BufferSize::Default;
                     let fallback_engine = Engine::new_with_layouts(
                         source,

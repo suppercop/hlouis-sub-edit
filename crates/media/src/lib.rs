@@ -68,9 +68,9 @@ pub use ffi::win::{
 pub use index_store::{DEFAULT_TMP_STALE_AGE, IndexStore};
 pub use preindex::{PreindexHandle, PreindexProgress, list_sibling_videos};
 pub use provider::{
-    AudioInfo, AudioProvider, AudioUpgradeStatus, FastOpen, HybridOptions, HybridVideo, IndexPhase,
-    IndexProgress, ProviderKind, UpgradeStatus, VideoProvider, background_decode_threads,
-    open_video,
+    AudioDownmixInfo, AudioInfo, AudioProvider, AudioUpgradeStatus, FastOpen, HybridOptions,
+    HybridVideo, IndexPhase, IndexProgress, ProviderKind, UpgradeStatus, VideoProvider,
+    background_decode_threads, open_video,
 };
 pub use quick::QuickVideo;
 
@@ -204,7 +204,25 @@ mod ffi {
             } else {
                 let mut s = src_base;
                 let mut d = dst_base;
-                for _ in 0..height {
+                let mut rem = height;
+                while rem >= 4 {
+                    std::ptr::copy_nonoverlapping(s, d, row_bytes);
+                    std::ptr::copy_nonoverlapping(s.add(linesize), d.add(row_bytes), row_bytes);
+                    std::ptr::copy_nonoverlapping(
+                        s.add(linesize * 2),
+                        d.add(row_bytes * 2),
+                        row_bytes,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        s.add(linesize * 3),
+                        d.add(row_bytes * 3),
+                        row_bytes,
+                    );
+                    s = s.add(linesize * 4);
+                    d = d.add(row_bytes * 4);
+                    rem -= 4;
+                }
+                for _ in 0..rem {
                     std::ptr::copy_nonoverlapping(s, d, row_bytes);
                     s = s.add(linesize);
                     d = d.add(row_bytes);

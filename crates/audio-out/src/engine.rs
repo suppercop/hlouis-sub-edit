@@ -504,7 +504,7 @@ impl Engine {
         let dev_rate = dev_rate.max(1);
         let src_ch = usize::from(source.channels().max(1));
         let dev_ch = usize::from(dev_channels.max(1));
-        let mixer = ChannelMixer::new(src_layout, dev_layout);
+        let mixer = ChannelMixer::new_with_downmix(src_layout, dev_layout, source.downmix_levels());
         let resampler = if src_rate == dev_rate {
             None
         } else {
@@ -638,9 +638,10 @@ impl Engine {
         if let Some((ver, params)) = shared.try_read_eq(self.eq_version) {
             self.eq_version = ver;
             self.eq.set_auto_headroom(params.auto_headroom);
+            let live_playing = self.is_actively_playing() && shared.play_requested();
             if params.enabled {
                 self.eq_pending_disable = false;
-                if !self.is_actively_playing() {
+                if !live_playing {
                     // Stopped: snap immediately so the first rendered sample after `play()` uses
                     // the exact EQ settings with no ramp or residual from prior state.
                     self.eq.set_enabled(true);
@@ -658,7 +659,7 @@ impl Engine {
                     self.eq.set_all_gains_db(params.bands_db);
                 }
             } else if self.eq.is_enabled() {
-                if self.is_actively_playing() {
+                if live_playing {
                     // Click-free live disable: ramp smoothly to flat unity, then bypass once settled.
                     self.eq.set_all_gains_db([0.0; BAND_COUNT]);
                     self.eq_pending_disable = true;

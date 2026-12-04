@@ -91,6 +91,10 @@ pub struct bs_audio_props {
     pub num_frames: i64,
     pub start_time: f64,
     pub channel_layout: u64,
+    pub has_downmix_info: c_int,
+    pub center_mix_level: f64,
+    pub surround_mix_level: f64,
+    pub lfe_mix_level: f64,
 }
 
 #[repr(C)]

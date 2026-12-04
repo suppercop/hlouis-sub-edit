@@ -1111,33 +1111,6 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
     out
 }
 
-fn prewarm_worker(
-    state: &mut WorkerState,
-    cmd_rx: &mpsc::Receiver<PlayerCmd>,
-    evt_tx: &mpsc::Sender<PlayerEvent>,
-    latest_open_id: &AtomicU64,
-    queued_frames: &AtomicUsize,
-    ctx: &egui::Context,
-    hardware: bool,
-) -> bool {
-    if let Ok(first_cmd) = cmd_rx.try_recv() {
-        return handle_command(first_cmd, state, evt_tx, latest_open_id, queued_frames, ctx);
-    }
-    std::thread::scope(|scope| {
-        let d3d_job = hardware.then(|| scope.spawn(media::BestSourceProvider::prewarm_d3d11));
-        if state.renderer.is_none()
-            && let Ok(mut r) = AssSubRenderer::new(1920, 1080)
-        {
-            let _ = apply_ass_content(&mut r, &mut state.ass_script);
-            state.renderer = Some(r);
-        }
-        if let Some(job) = d3d_job {
-            let _ = job.join();
-        }
-    });
-    true
-}
-
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     cmd_rx: &mpsc::Receiver<PlayerCmd>,
@@ -1163,18 +1136,6 @@ fn worker_loop(
         playback_drive,
         activity,
     );
-
-    if !prewarm_worker(
-        &mut state,
-        cmd_rx,
-        evt_tx,
-        latest_open_id,
-        queued_frames,
-        ctx,
-        hardware,
-    ) {
-        return;
-    }
 
     loop {
         drain_recycled_buffers(&mut state, recycle_rx);
@@ -1250,7 +1211,10 @@ fn recv_next_cmd(
     state: &WorkerState,
     queued_frames: &AtomicUsize,
 ) -> NextCmd {
-    let needs_poll = state.video.as_ref().is_some_and(HybridVideo::is_indexing)
+    let needs_poll = state
+        .video
+        .as_ref()
+        .is_some_and(|v| v.is_indexing() || v.has_pending_audio())
         || state.preindex.is_some()
         || (state.idle_preindex_siblings && !state.preindex_attempted && state.video.is_some());
     if state.playing && state.playback_drive == PlaybackDrive::Worker && state.video.is_some() {
@@ -1548,11 +1512,13 @@ fn handle_open_video(
     let mut last_report = Instant::now();
     let mut prebuilt_renderer = None;
     let predecoded_first = std::thread::scope(|scope| {
-        // Overlap libass + DirectWrite font provider initialization with BOTH opening the video
-        // index AND decoding frame 0 (including D3D11VA device creation on the first frame) so
-        // first-frame latency on indexed episodes does not pay them sequentially.
-        let _d3d_job = (state.hardware && !state.hardware_failed)
-            .then(|| scope.spawn(media::BestSourceProvider::prewarm_d3d11));
+        // Prewarm the shared D3D11VA device on a detached thread so software fallback or cold
+        // QuickVideo opens never stall waiting at scope exit if D3D11 init runs longer than frame 0.
+        if state.hardware && !state.hardware_failed {
+            let _ = std::thread::Builder::new()
+                .name("hlouis-d3d11-prewarm".into())
+                .spawn(media::BestSourceProvider::prewarm_d3d11);
+        }
         let renderer_job = state.renderer.is_none().then(|| {
             let mut ass_script =
                 std::mem::replace(&mut state.ass_script, AssContent::Memory(String::new()));
@@ -1833,7 +1799,10 @@ fn manage_preindexer(
     if !state.idle_preindex_siblings {
         return;
     }
-    let active_indexing = state.video.as_ref().is_some_and(HybridVideo::is_indexing);
+    let active_indexing = state
+        .video
+        .as_ref()
+        .is_some_and(|v| v.is_indexing() || v.has_pending_audio());
     if active_indexing {
         return;
     }

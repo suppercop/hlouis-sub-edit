@@ -75,6 +75,10 @@ typedef struct bs_audio_props {
     int64_t num_frames;
     double start_time; /* seconds */
     uint64_t channel_layout;
+    int has_downmix_info;
+    double center_mix_level;
+    double surround_mix_level;
+    double lfe_mix_level;
 } bs_audio_props;
 
 int bs_version(void);

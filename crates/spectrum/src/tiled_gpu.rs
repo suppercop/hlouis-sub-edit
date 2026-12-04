@@ -497,11 +497,44 @@ struct LruNode {
     next: usize,
 }
 
+/// Fast non-cryptographic hasher for small `GpuTileKey` (`u8 + u32`) map lookups in the hot LRU.
+#[derive(Default)]
+struct TileKeyHasher(u64);
+
+impl std::hash::Hasher for TileKeyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0 ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^ (h >> 27)
+    }
+}
+
+type FastTileMap = HashMap<GpuTileKey, usize, std::hash::BuildHasherDefault<TileKeyHasher>>;
+
 /// Bounded O(1) LRU cache of computed GPU spectrogram tiles (`max_tiles` default 64 ~= 8 MiB).
 pub struct TiledSpectrumLru {
     max_tiles: usize,
     next_rev: u64,
-    index: HashMap<GpuTileKey, usize>,
+    index: FastTileMap,
     nodes: Vec<Option<LruNode>>,
     free_slots: Vec<usize>,
     head: usize,
@@ -524,7 +557,10 @@ impl TiledSpectrumLru {
         Self {
             max_tiles: cap,
             next_rev: 1,
-            index: HashMap::with_capacity(cap.min(128)),
+            index: FastTileMap::with_capacity_and_hasher(
+                cap.min(128),
+                std::hash::BuildHasherDefault::default(),
+            ),
             nodes: Vec::with_capacity(cap.min(128)),
             free_slots: Vec::new(),
             head: LRU_NONE,
@@ -660,27 +696,32 @@ impl TiledSpectrumLru {
             return arc;
         }
 
-        if self.index.len() >= self.max_tiles && self.tail != LRU_NONE {
+        let slot = if self.index.len() >= self.max_tiles && self.tail != LRU_NONE {
             let victim_slot = self.tail;
             self.unlink(victim_slot);
-            if let Some(victim) = self.nodes[victim_slot].take() {
-                self.index.remove(&victim.key);
+            if let Some(node) = self.nodes[victim_slot].as_mut() {
+                self.index.remove(&node.key);
+                node.key = key;
+                node.tile = Arc::clone(&arc);
+                node.prev = LRU_NONE;
+                node.next = LRU_NONE;
             }
-            self.free_slots.push(victim_slot);
-        }
-
-        let slot = if let Some(free) = self.free_slots.pop() {
-            free
+            victim_slot
         } else {
-            self.nodes.push(None);
-            self.nodes.len() - 1
+            let slot = if let Some(free) = self.free_slots.pop() {
+                free
+            } else {
+                self.nodes.push(None);
+                self.nodes.len() - 1
+            };
+            self.nodes[slot] = Some(LruNode {
+                key,
+                tile: Arc::clone(&arc),
+                prev: LRU_NONE,
+                next: LRU_NONE,
+            });
+            slot
         };
-        self.nodes[slot] = Some(LruNode {
-            key,
-            tile: Arc::clone(&arc),
-            prev: LRU_NONE,
-            next: LRU_NONE,
-        });
         self.push_front(slot);
         self.index.insert(key, slot);
         self.fft_tiles_computed = self.fft_tiles_computed.wrapping_add(1);

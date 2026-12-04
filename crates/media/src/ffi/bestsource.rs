@@ -236,6 +236,12 @@ impl StreamingAudio {
                 num_samples: 0,
                 start_time_s: 0.0,
                 channel_layout: p.channel_layout,
+                downmix_info: crate::AudioDownmixInfo::from_ffmpeg_props(
+                    p.has_downmix_info != 0,
+                    p.center_mix_level,
+                    p.surround_mix_level,
+                    p.lfe_mix_level,
+                ),
             },
         };
         audio.info.sample_rate =

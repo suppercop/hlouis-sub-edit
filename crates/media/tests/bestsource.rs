@@ -568,9 +568,17 @@ fn hybrid_with_store_opens_exact_directly_the_second_time() {
     assert!(matches!(h.wait_upgrade(), UpgradeStatus::Switched));
     drop(h);
     assert!(store.has_index(clip));
-    let h2 = HybridVideo::open(clip, &opts, &cancel, |_, _| {}).expect("cached open");
+    let mut h2 = HybridVideo::open(clip, &opts, &cancel, |_, _| {}).expect("cached open");
     assert_eq!(h2.kind(), ProviderKind::BestSource);
     assert!(!h2.is_indexing());
+    assert!(h2.index_progress().is_none());
+    assert!(matches!(h2.wait_upgrade(), UpgradeStatus::Done));
+    assert!(matches!(h2.poll_audio(), AudioUpgradeStatus::Ready));
+    let mut aud = h2.take_audio().expect("cached audio attached");
+    let mut pcm = Vec::new();
+    aud.samples_into(0, 256, &mut pcm)
+        .expect("read cached audio samples");
+    assert_eq!(pcm.len(), 256 * aud.audio_info().frame_bytes());
 }
 
 #[test]
@@ -1069,4 +1077,48 @@ fn instant_transport_stream_keeps_distant_preview_approximate() {
         .decode_frame_into(75, &mut pixels)
         .expect("verified seek");
     assert!(video.decoded_frame_exact(75));
+}
+
+#[test]
+fn eac3_downmix_metadata_is_extracted_by_streaming_and_bestsource() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("eac3-downmix");
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let path = dir.join("eac3_51_dm.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=1",
+        "-af",
+        "pan=5.1(side)|c0=c0|c1=c0|c2=c0|c3=0.5*c0|c4=0.7*c0|c5=0.4*c0",
+        "-c:a",
+        "eac3",
+        "-center_mixlev",
+        "0.5946035",
+        "-surround_mixlev",
+        "0.5000000",
+        path.to_str().expect("fixture path"),
+    ]);
+
+    let stream = media::StreamingAudio::open(&path).expect("stream eac3");
+    let dm = stream
+        .info()
+        .downmix_info
+        .expect("streaming eac3 AV_FRAME_DATA_DOWNMIX_INFO");
+    assert!((dm.center_mix_level - 0.5946).abs() < 0.02, "{dm:?}");
+    assert!((dm.surround_mix_level - 0.50).abs() < 0.02, "{dm:?}");
+    assert!(dm.lfe_mix_level.abs() < 0.01, "{dm:?}");
+
+    let cancel = AtomicBool::new(false);
+    let bs = BestSourceAudio::open_with_progress(&path, &no_cache(), &cancel, |_, _| {})
+        .expect("bestsource eac3");
+    let bs_dm = bs
+        .audio_info()
+        .downmix_info
+        .expect("bestsource eac3 AV_FRAME_DATA_DOWNMIX_INFO");
+    assert!((bs_dm.center_mix_level - dm.center_mix_level).abs() < 0.01);
+    assert!((bs_dm.surround_mix_level - dm.surround_mix_level).abs() < 0.01);
 }

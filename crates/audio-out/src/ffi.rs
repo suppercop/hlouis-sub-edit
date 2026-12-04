@@ -105,8 +105,6 @@ const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 const VT_BLOB: u16 = 65;
 const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106_u32.cast_signed();
-/// -3.5 dB headroom trim for Windows Spatial Audio beds so Windows Sonic matches Aegisub loudness.
-const SPATIAL_HEADROOM_GAIN: f32 = 0.668_343_9;
 
 static CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
     data1: 0xBCDE_0395,
@@ -669,6 +667,9 @@ fn run_spatial_thread(
 
     let dev_rate = obj_fmt.nSamplesPerSec.max(1);
     let bed_ch = bed_layout.channels();
+    // Apply the same `libswresample` (`rematrix_maxval = 1.0`) normalization scale that stereo
+    // downmix uses so Windows Sonic / Dolby Atmos matches Spatial OFF and Aegisub loudness.
+    let spatial_bed_gain = crate::layout::stereo_downmix_norm(src_layout, source.downmix_levels());
     let Ok(mut engine) = Engine::new_with_layouts(source, dev_rate, bed_ch, src_layout, bed_layout)
     else {
         // SAFETY: releasing `stream` and closing `event` on engine init failure.
@@ -805,7 +806,7 @@ fn run_spatial_thread(
                         std::slice::from_raw_parts_mut(raw_buf.cast::<f32>(), dst_frames)
                     };
                     for (f, dst_sample) in dst.iter_mut().enumerate() {
-                        *dst_sample = buf[f * bed_ch_usize + ch_idx] * SPATIAL_HEADROOM_GAIN;
+                        *dst_sample = buf[f * bed_ch_usize + ch_idx] * spatial_bed_gain;
                     }
                 }
             }

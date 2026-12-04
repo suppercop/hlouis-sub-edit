@@ -4,6 +4,7 @@
 #include "bs_shim.h"
 
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
@@ -28,6 +29,7 @@
 
 extern "C" {
 #include <libavformat/avformat.h>
+#include <libavutil/downmix_info.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -258,13 +260,11 @@ public:
             Format[Slot] = SrcDesc.Format;
         }
 
-        // Copy only the visible even-aligned region when the decoder surface has CTU padding.
-        const bool UseBox = (static_cast<UINT>(HWFrame->width) < SrcDesc.Width ||
-                             static_cast<UINT>(HWFrame->height) < SrcDesc.Height) &&
-                            (HWFrame->width & 1) == 0 && (HWFrame->height & 1) == 0;
-        D3D11_BOX VisibleBox{0, 0, 0, static_cast<UINT>(HWFrame->width), static_cast<UINT>(HWFrame->height), 1};
+        // Copy the full subresource (passing nullptr lets the GPU copy engine use a direct
+        // DMA transfer instead of a sub-rect 2D blit on padded NV12 decoder surfaces) and let
+        // D3D11 wait directly in-kernel without CPU scheduler yields.
         D3D11->device_context->CopySubresourceRegion(Staging[Slot].Get(), 0, 0, 0, 0, SrcTex, Subresource,
-                                                     UseBox ? &VisibleBox : nullptr);
+                                                     nullptr);
 
         av_frame_unref(Dst);
         Dst->format = SwFmt;
@@ -274,16 +274,7 @@ public:
             return AVERROR(ENOMEM);
 
         D3D11_MAPPED_SUBRESOURCE Mapped{};
-        HRESULT Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &Mapped);
-        if (Hr == DXGI_ERROR_WAS_STILL_DRAWING) {
-            D3D11->device_context->Flush();
-            for (int Attempt = 0; Attempt < 64 && Hr == DXGI_ERROR_WAS_STILL_DRAWING; ++Attempt) {
-                std::this_thread::yield();
-                Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &Mapped);
-            }
-            if (Hr == DXGI_ERROR_WAS_STILL_DRAWING)
-                Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, 0, &Mapped);
-        }
+        const HRESULT Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, 0, &Mapped);
         if (FAILED(Hr)) {
             av_frame_unref(Dst);
             return AVERROR(EIO);
@@ -646,6 +637,7 @@ struct bs_video {
     bool CheckedPtsMonotonic = false;
     bool AllPtsStrictlyIncreasing = false;
     bool AllPtsNonDecreasing = false;
+    std::vector<int64_t> UniqueSortedPtsFallback;
     int64_t LastDisplayFrame = -1;
     DisplayMemoryBudget DisplayBudget;
     D3D11StagingReadback Staging;
@@ -670,24 +662,57 @@ struct bs_video {
             return;
         }
         bool StrictlyIncreasing = true;
+        bool NonDecreasing = true;
         for (int64_t i = 1; i < NumFrames; ++i) {
             const int64_t Cur = Src->GetFrameInfo(i).PTS;
-            if (Cur == AV_NOPTS_VALUE || Cur < Prev) {
+            if (Cur == AV_NOPTS_VALUE) {
                 AllPtsStrictlyIncreasing = false;
                 AllPtsNonDecreasing = false;
                 return;
+            }
+            if (Cur < Prev) {
+                StrictlyIncreasing = false;
+                NonDecreasing = false;
+                break;
             }
             if (Cur == Prev)
                 StrictlyIncreasing = false;
             Prev = Cur;
         }
         AllPtsStrictlyIncreasing = StrictlyIncreasing;
-        AllPtsNonDecreasing = true;
+        AllPtsNonDecreasing = NonDecreasing;
+        if (!NonDecreasing) {
+            // Non-monotonic timestamps: collect and sort all valid PTS values so unique PTS
+            // anchors can still skip intermediate GPU->CPU readbacks during cold GOP seeks.
+            std::vector<int64_t> All;
+            All.reserve(static_cast<size_t>(NumFrames));
+            for (int64_t i = 0; i < NumFrames; ++i) {
+                const int64_t Pts = Src->GetFrameInfo(i).PTS;
+                if (Pts == AV_NOPTS_VALUE) {
+                    UniqueSortedPtsFallback.clear();
+                    return;
+                }
+                All.push_back(Pts);
+            }
+            std::sort(All.begin(), All.end());
+            UniqueSortedPtsFallback.clear();
+            for (size_t i = 0; i < All.size();) {
+                size_t j = i + 1;
+                while (j < All.size() && All[j] == All[i])
+                    ++j;
+                if (j == i + 1)
+                    UniqueSortedPtsFallback.push_back(All[i]);
+                i = j;
+            }
+        }
     }
 
     bool IsUniqueSortedPts(int64_t Pts) const noexcept {
-        if (!AllPtsNonDecreasing || !Src || Pts == AV_NOPTS_VALUE)
+        if (Pts == AV_NOPTS_VALUE || !Src)
             return false;
+        if (!AllPtsNonDecreasing) {
+            return std::binary_search(UniqueSortedPtsFallback.begin(), UniqueSortedPtsFallback.end(), Pts);
+        }
         const int64_t NumFrames = Src->GetVideoProperties().NumFrames;
         int64_t Lo = 0;
         int64_t Hi = NumFrames;
@@ -715,6 +740,8 @@ struct bs_video {
 
     void SwitchToSoftwareBackend() {
         if (ActiveDecoderIsD3D11) {
+            if (Src)
+                Src->SetSeekPreRoll(-1);
             DisplayFrame.reset();
             LastDisplayFrame = -1;
             ResetDecoder = true;
@@ -738,7 +765,9 @@ struct bs_video {
 namespace bs_shim_hooks {
 bool CanIdentifyAnchorByPts() noexcept {
     return g_d3d11_device &&
-           (g_all_pts_strictly_increasing || (g_current_bs_video && g_current_bs_video->AllPtsNonDecreasing));
+           (g_all_pts_strictly_increasing ||
+            (g_current_bs_video &&
+             (g_current_bs_video->AllPtsNonDecreasing || !g_current_bs_video->UniqueSortedPtsFallback.empty())));
 }
 
 bool ShouldSkipD3D11Readback(int64_t FramePts) noexcept {
@@ -756,7 +785,52 @@ struct bs_audio {
     std::unique_ptr<BestAudioSource> Src;
     bs_cancel_cb CancelCb = nullptr;
     void *CancelUser = nullptr;
+    int HasDownmixInfo = 0;
+    double CenterMixLevel = 0.0;
+    double SurroundMixLevel = 0.0;
+    double LfeMixLevel = 0.0;
 };
+
+static void ExtractDownmixInfo(const AVFrame *f, int *has_dm, double *cmix, double *smix, double *lfe) {
+    *has_dm = 0;
+    *cmix = 0.0;
+    *smix = 0.0;
+    *lfe = 0.0;
+    if (!f)
+        return;
+    if (const AVFrameSideData *sd = av_frame_get_side_data(f, AV_FRAME_DATA_DOWNMIX_INFO)) {
+        if (sd->size >= sizeof(AVDownmixInfo)) {
+            const auto *dm = reinterpret_cast<const AVDownmixInfo *>(sd->data);
+            const bool ltrt = dm->preferred_downmix_type == AV_DOWNMIX_TYPE_LTRT;
+            const double c = ltrt ? dm->center_mix_level_ltrt : dm->center_mix_level;
+            const double s = ltrt ? dm->surround_mix_level_ltrt : dm->surround_mix_level;
+            const double l = dm->lfe_mix_level;
+            if (std::isfinite(c) && c >= 0.0 && c <= 4.0 &&
+                std::isfinite(s) && s >= 0.0 && s <= 4.0 &&
+                std::isfinite(l) && l >= 0.0 && l <= 4.0) {
+                *has_dm = 1;
+                *cmix = c;
+                *smix = s;
+                *lfe = l;
+            }
+        }
+    }
+}
+
+static void ProbeBestAudioDownmixInfo(bs_audio *a) {
+    if (!a || !a->Src)
+        return;
+    const BSAudioProperties &P = a->Src->GetAudioProperties();
+    if (P.Channels <= 2 || P.NumFrames <= 0)
+        return;
+    try {
+        std::unique_ptr<BestAudioFrame> F0(a->Src->GetFrame(0));
+        if (F0)
+            ExtractDownmixInfo(F0->GetAVFrame(), &a->HasDownmixInfo, &a->CenterMixLevel,
+                               &a->SurroundMixLevel, &a->LfeMixLevel);
+    } catch (...) {
+    }
+}
 
 extern "C" bs_partial_index *bs_partial_index_create(void) {
     try {
@@ -891,14 +965,7 @@ extern "C" int bs_video_open_cached(const char *path_utf8, int track, int thread
         return BS_ERR;
     }
     *out = nullptr;
-    std::thread PrewarmThread;
-    if (!HasSharedD3D11Device()) {
-        try {
-            PrewarmThread = std::thread([] { bs_d3d11_prewarm(); });
-        } catch (...) {
-        }
-    }
-    const int rc = Guard(err, err_len, [&]() -> int {
+    return Guard(err, err_len, [&]() -> int {
         ScopedCacheOnlyGuard CacheGuard(true);
         ScopedVideoCacheProbe VideoProbe;
         auto V = std::make_unique<bs_video>();
@@ -908,9 +975,6 @@ extern "C" int bs_video_open_cached(const char *path_utf8, int track, int thread
         *out = V.release();
         return BS_OK;
     });
-    if (PrewarmThread.joinable())
-        PrewarmThread.join();
-    return rc;
 }
 
 extern "C" void bs_video_close(bs_video *v) {
@@ -1027,6 +1091,8 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         return BS_ERR;
     }
     const int rc = Guard(err, err_len, [&]() -> int {
+        ScopedVideoCacheProbe VideoProbe;
+        const bool ActivatingD3D11 = !v->ActiveDecoderIsD3D11;
         if (!v->D3D11) {
             if (v->D3D11DeviceInitFailed)
                 throw BestSourceHWDecoderException("D3D11VA is disabled for this file");
@@ -1043,6 +1109,11 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
             v->LastDisplayFrame = -1;
             v->ResetDecoder = true;
             v->ActiveDecoderIsD3D11 = true;
+        }
+        if (ActivatingD3D11) {
+            // D3D11VA matches seek anchors by PTS and does not read back or hash PreRoll frames;
+            // keeping PreRoll=0 prevents seeking past a keyframe in [n-20, n] back an extra GOP.
+            v->Src->SetSeekPreRoll(0);
         }
         v->EnsurePtsMonotonicChecked();
         const auto &TargetInfo = v->Src->GetFrameInfo(n);
@@ -1106,6 +1177,7 @@ extern "C" int bs_audio_open(const char *path_utf8, int track, int threads, int 
         A->Src = std::make_unique<BestAudioSource>(CreateProbablyUTF8Path(path_utf8), track, -1, ThreadsOf(threads),
                                                    cache_mode, CachePathOf(cache_path_utf8), nullptr, 0.0,
                                                    MakeProgress(Ctx));
+        ProbeBestAudioDownmixInfo(A.get());
         *out = A.release();
         return BS_OK;
     });
@@ -1128,6 +1200,7 @@ extern "C" int bs_audio_open_cached(const char *path_utf8, int track, int thread
         auto A = std::make_unique<bs_audio>();
         A->Src = std::make_unique<BestAudioSource>(CreateProbablyUTF8Path(path_utf8), track, -1, ThreadsOf(threads),
                                                    cache_mode, CachePathOf(cache_path_utf8), nullptr, 0.0, nullptr);
+        ProbeBestAudioDownmixInfo(A.get());
         *out = A.release();
         return BS_OK;
     });
@@ -1162,6 +1235,10 @@ extern "C" void bs_audio_get_props(const bs_audio *a, bs_audio_props *o) {
     o->num_frames = P.NumFrames;
     o->start_time = P.StartTime;
     o->channel_layout = P.ChannelLayout;
+    o->has_downmix_info = a->HasDownmixInfo;
+    o->center_mix_level = a->CenterMixLevel;
+    o->surround_mix_level = a->SurroundMixLevel;
+    o->lfe_mix_level = a->LfeMixLevel;
 }
 
 extern "C" int bs_audio_get_packed(bs_audio *a, uint8_t *dst, int64_t start, int64_t count, char *err,
@@ -1333,6 +1410,7 @@ struct bs_stream_audio {
     int64_t preroll = 0;
     AVRational time_base = {};
     int64_t first_sample = 0;
+    int64_t seek_floor = 0;
     int64_t packet_anchor = 0;
     int packet_samples = 0;
     int64_t packet_pts_offset = 0;
@@ -1376,14 +1454,25 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
             packed != AV_SAMPLE_FMT_S32 && packed != AV_SAMPLE_FMT_FLT && packed != AV_SAMPLE_FMT_DBL)
             throw BestSourceException("unsupported streaming audio sample format");
         audio->time_base = AVRational{stream.TimeBase.Num, stream.TimeBase.Den};
-        audio->first_sample = audio->FrameSample(f);
-        if (audio->first_sample == AV_NOPTS_VALUE)
+        const int64_t raw_first = audio->FrameSample(f);
+        if (raw_first == AV_NOPTS_VALUE)
             throw BestSourceException("first audio presentation timestamp is unavailable");
-        audio->preroll = audio->first_sample;
-        audio->packet_anchor = audio->first_sample + f->nb_samples;
+        audio->first_sample = raw_first;
+        audio->seek_floor = raw_first;
+        audio->preroll = raw_first;
+        audio->packet_anchor = raw_first + f->nb_samples;
         audio->next_frame = audio->decoder->GetNextFrame();
         if (audio->next_frame) {
             const auto second = audio->FrameSample(audio->next_frame);
+            const auto tick = av_rescale_q(1, audio->time_base, AVRational{1, audio->sample_rate});
+            if (raw_first < 0 && f->nb_samples < audio->next_frame->nb_samples &&
+                -raw_first <= (audio->next_frame->nb_samples - f->nb_samples) + std::max<int64_t>(tick, 0)) {
+                // Muxed Opus/AAC codec priming sets a negative initial PTS even though the decoder
+                // already trimmed priming samples; anchor sample 0 at `f[0]` to match `ffmpeg`!
+                audio->first_sample = 0;
+                audio->preroll = 0;
+                audio->packet_anchor = f->nb_samples;
+            }
             if (second != AV_NOPTS_VALUE) {
                 // Codec priming may shorten the first decoded frame while its
                 // PTS still describes the full packet. Keep sample zero on the
@@ -1403,6 +1492,8 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
         props->is_float = packed == AV_SAMPLE_FMT_FLT || packed == AV_SAMPLE_FMT_DBL;
         props->num_samples = stream.NumSamples;
         props->channel_layout = (f->ch_layout.order == AV_CHANNEL_ORDER_NATIVE) ? f->ch_layout.u.mask : 0;
+        ExtractDownmixInfo(f, &props->has_downmix_info, &props->center_mix_level,
+                           &props->surround_mix_level, &props->lfe_mix_level);
         *out = audio.release();
         return BS_OK;
     });
@@ -1417,8 +1508,11 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
     }
     return Guard(err, err_len, [&]() -> int {
         const AVRational samples = {1, audio->sample_rate};
-        const int preroll = std::max(audio->decoder->GetSeekPreroll(), audio->sample_rate / 5);
-        const int64_t seek = std::max(audio->first_sample, target - preroll);
+        const int codec_preroll = audio->decoder->GetSeekPreroll();
+        const int preroll =
+            codec_preroll > 0 ? std::max(codec_preroll, audio->sample_rate / 5)
+                              : audio->sample_rate / 16;
+        const int64_t seek = std::max(audio->seek_floor, target - preroll);
         if (!audio->decoder->Seek(av_rescale_q(seek, samples, audio->time_base), true))
             throw BestSourceException("cannot seek the audio stream");
         av_frame_free(&audio->frame);
@@ -1433,7 +1527,7 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
         int64_t start = audio->FrameSample(audio->frame);
         if (start == AV_NOPTS_VALUE)
             throw BestSourceException("seeked audio presentation timestamp is unavailable");
-        if (start > audio->first_sample) {
+        if (start > audio->seek_floor) {
             start -= audio->packet_pts_offset;
             // Matroska can round both anchor and seeked PTS to milliseconds.
             // Recover the sample position when the packet size is consistent.
@@ -1815,6 +1909,7 @@ extern "C" int bs_quick_open(const char *path_utf8, int track, int threads, bs_q
     }
     *out = nullptr;
     return Guard(err, err_len, [&]() -> int {
+        ScopedVideoCacheProbe VideoProbe;
         auto Q = std::make_unique<bs_quick>();
         Q->SourcePath = CreateProbablyUTF8Path(path_utf8);
         Q->TrackArg = track;
@@ -1941,12 +2036,15 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         if (!q || !out)
             throw BestSourceException("null D3D11VA argument");
         *out = {};
-        if (!q->D3D11 &&
-            av_hwdevice_ctx_create(&q->D3D11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
-            throw BestSourceHWDecoderException("could not create a D3D11VA preview device");
+        if (!q->D3D11) {
+            q->D3D11 = GetOrCreateSharedD3D11Device();
+            if (!q->D3D11)
+                throw BestSourceHWDecoderException("could not create a D3D11VA preview device");
+        }
         bool Reset = false;
         ScopedDisplayDecoder Scope(q->D3D11, Reset);
         if (!q->Display) {
+            ScopedVideoCacheProbe VideoProbe;
             auto Display = std::make_unique<bs_quick>();
             Display->SourcePath = q->SourcePath;
             Display->TrackArg = q->Track;

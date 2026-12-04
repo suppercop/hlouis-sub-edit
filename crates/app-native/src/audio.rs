@@ -8,7 +8,9 @@ use audio_cache::{
     AudioCache, AudioCacheConfig, BlockState, PlayStartDecision, PlayStartWaitPolicy,
     PriorityCoalescer, PriorityRequest,
 };
-use audio_out::{AudioOutput, ChannelLayout, LayoutPcmSource, OutputOptions, PcmSource};
+use audio_out::{
+    AudioOutput, ChannelLayout, DownmixLevels, LayoutPcmSource, OutputOptions, PcmSource,
+};
 use audio_peaks::{PeakBucket, WaveformPyramid};
 use media::StreamingAudio;
 use media::{
@@ -25,9 +27,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BLOCK_FRAMES: usize = 65_536;
-/// Low-latency seek-to-play policy: decode target block first without lookbehind and cap wait at 12 ms.
+/// Seek-to-play policy: decode target block first without lookbehind and wait long enough for
+/// cold seek decode so `poll_pending_play` never starts on empty zero-filled audio.
 const PLAY_START_POLICY: PlayStartWaitPolicy = PlayStartWaitPolicy {
-    max_wait: Duration::from_millis(12),
+    max_wait: Duration::from_millis(50),
     radius_before: 0,
     radius_after: 1,
 };
@@ -409,6 +412,7 @@ struct PendingPlay {
 struct PriorityState {
     requests: PriorityCoalescer,
     last: Option<PriorityRequest>,
+    preopen: bool,
     finished: bool,
 }
 
@@ -419,6 +423,14 @@ struct PriorityDecode {
 }
 
 impl PriorityDecode {
+    fn preopen(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.finished && !state.preopen {
+            state.preopen = true;
+            self.wake.notify_one();
+        }
+    }
+
     fn submit(&self, request: PriorityRequest) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.finished && state.last != Some(request) {
@@ -804,12 +816,15 @@ fn fill_priority(
     let mut bytes = Vec::new();
     let mut pcm = Vec::new();
     loop {
-        let window = {
+        let (preopen, window) = {
             let mut state = priority
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            while !state.finished && !state.requests.has_pending() {
+            while !(state.finished
+                || state.requests.has_pending()
+                || state.preopen && audio.is_none())
+            {
                 state = priority
                     .wake
                     .wait(state)
@@ -818,14 +833,20 @@ fn fill_priority(
             if state.finished {
                 return;
             }
+            let do_preopen = state.preopen && audio.is_none();
+            state.preopen = false;
             let total = usize::try_from(blocks.cache.total_frames().div_ceil(BLOCK_FRAMES as u64))
                 .unwrap_or(usize::MAX);
             let center = state.last.map_or(0, |request| request.center_block);
-            state
+            let w = state
                 .requests
                 .take_window(total, |_| false)
-                .map(|(generation, window)| (generation, window, center))
+                .map(|(generation, window)| (generation, window, center));
+            (do_preopen, w)
         };
+        if preopen && audio.is_none() {
+            audio = StreamingAudio::open(path).ok();
+        }
         let Some((generation, window, center)) = window else {
             continue;
         };
@@ -952,8 +973,12 @@ fn fill(
             // Open WASAPI output asynchronously so the first waveform paints immediately and
             // sequential PCM decoding continues without stalling on device initialization.
             let src_layout = ChannelLayout::from_ffmpeg_mask(info.channel_layout, channels);
-            let out_source: Arc<dyn PcmSource> =
-                Arc::new(LayoutPcmSource::new(Arc::clone(&blocks.cache), src_layout));
+            let downmix = downmix_levels_from_info(info);
+            let out_source: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::with_downmix(
+                Arc::clone(&blocks.cache),
+                src_layout,
+                downmix,
+            ));
             let out_opts = OutputOptions {
                 spatial_audio: decode.spatial_audio,
             };
@@ -968,12 +993,18 @@ fn fill(
                     out_ctx.request_repaint();
                 })
             {
-                let fallback_source: Arc<dyn PcmSource> =
-                    Arc::new(LayoutPcmSource::new(Arc::clone(&blocks.cache), src_layout));
+                let fallback_source: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::with_downmix(
+                    Arc::clone(&blocks.cache),
+                    src_layout,
+                    downmix,
+                ));
                 let output = AudioOutput::open_default_with_options(fallback_source, out_opts)
                     .map_err(|e| format!("{e} (async init unavailable: {err})"));
                 let _ = decode.tx.send(Msg::OutputReady(Box::new(output)));
                 decode.ctx.request_repaint();
+            }
+            if let Some(p) = priority {
+                p.preopen();
             }
             ready = true;
         }
@@ -992,6 +1023,18 @@ fn fill(
 /// `AVMEDIA_TYPE_AUDIO`.
 const fn bestsource_audio_type() -> i32 {
     1
+}
+
+fn downmix_levels_from_info(info: &media::AudioInfo) -> DownmixLevels {
+    match info.downmix_info {
+        Some(dm) => DownmixLevels {
+            center_mix_level: dm.center_mix_level,
+            surround_mix_level: dm.surround_mix_level,
+            lfe_mix_level: dm.lfe_mix_level,
+        }
+        .sanitized(),
+        None => DownmixLevels::default(),
+    }
 }
 
 impl NativeAudio {
@@ -1586,6 +1629,287 @@ mod tests {
             .into_boxed_slice()
     }
 
+    fn best_pcm_lag(a: &[i16], b: &[i16]) -> (isize, f64) {
+        let mut best = (0isize, -1.0f64);
+        let limit = a.len().min(b.len()).min(48_000).saturating_sub(2500);
+        for lag in -2000isize..=2000 {
+            let mut num = 0.0f64;
+            let mut da = 0.0f64;
+            let mut db = 0.0f64;
+            for (i, &sample_a) in a.iter().enumerate().take(limit).skip(2000) {
+                let bi = i.saturating_add_signed(lag);
+                let x = f64::from(sample_a);
+                let y = f64::from(b[bi]);
+                num += x * y;
+                da += x * x;
+                db += y * y;
+            }
+            let corr = if da > 0.0 && db > 0.0 {
+                num / (da * db).sqrt()
+            } else {
+                0.0
+            };
+            if corr > best.1 {
+                best = (lag, corr);
+            }
+        }
+        best
+    }
+
+    fn check_streaming_ffmpeg_case(
+        ffmpeg: &Path,
+        dir: &Path,
+        name: &str,
+        ext: &str,
+        gen_args: &[&str],
+    ) {
+        let path = dir.join(format!("{name}.{ext}"));
+        let out = std::process::Command::new(ffmpeg)
+            .args(["-loglevel", "error", "-y"])
+            .args(gen_args)
+            .arg(&path)
+            .output()
+            .expect("encode fixture");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ref_out = std::process::Command::new(ffmpeg)
+            .args(["-loglevel", "error", "-i"])
+            .arg(&path)
+            .args(["-vn", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"])
+            .output()
+            .expect("decode ref");
+        assert!(ref_out.status.success());
+        let ref_pcm: Vec<i16> = ref_out
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+
+        let mut sa = StreamingAudio::open(&path).expect("stream open");
+        let mut raw = Vec::new();
+        let _ = sa.read(48_000 * 3, &mut raw).expect("stream read");
+        let mut sa_pcm = Vec::new();
+        convert_to_i16(&raw, sa.info(), &mut sa_pcm);
+        let (seq_lag, seq_corr) = best_pcm_lag(&ref_pcm, &sa_pcm);
+        assert!(
+            seq_lag.abs() <= 2 && seq_corr > 0.99,
+            "{name} seq_lag={seq_lag} corr={seq_corr}"
+        );
+
+        let target = u64::from(sa.info().sample_rate) * 2;
+        sa.seek(target).expect("stream seek");
+        let _ = sa.read(48_000, &mut raw).expect("seek read");
+        let mut seek_pcm = Vec::new();
+        convert_to_i16(&raw, sa.info(), &mut seek_pcm);
+        let ch = sa.info().channels as usize;
+        let target_off = usize::try_from(target).expect("target fits usize") * ch;
+        let (seek_lag, seek_corr) =
+            best_pcm_lag(&ref_pcm[target_off.min(ref_pcm.len())..], &seek_pcm);
+        assert!(
+            seek_lag.abs() <= 2 && seek_corr > 0.99,
+            "{name} seek_lag={seek_lag} corr={seek_corr}"
+        );
+    }
+
+    #[test]
+    fn streaming_audio_aac_and_opus_match_ffmpeg_reference_positions() {
+        let native = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+            PathBuf::from,
+        );
+        let ffmpeg = std::env::var_os("HLOUIS_FFMPEG")
+            .map_or_else(|| native.join("tools/ffmpeg.exe"), PathBuf::from);
+        if !ffmpeg.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("audio fixture directory");
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "aac_mka",
+                "mka",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.4*sin(2*PI*(83*t+13*t*t))+0.2*sin(2*PI*439*t):s=48000:d=4",
+                    "-c:a",
+                    "aac",
+                ],
+            ),
+            (
+                "aac_mp4_44k",
+                "mp4",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.4*sin(2*PI*(83*t+13*t*t))+0.2*sin(2*PI*439*t):s=44100:d=4",
+                    "-c:a",
+                    "aac",
+                ],
+            ),
+            (
+                "opus_mka",
+                "mka",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.4*sin(2*PI*(83*t+13*t*t))+0.2*sin(2*PI*439*t):s=48000:d=4",
+                    "-c:a",
+                    "libopus",
+                ],
+            ),
+            (
+                "opus_mkv_vid",
+                "mkv",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x64:rate=24000/1001:duration=4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.4*sin(2*PI*(83*t+13*t*t))+0.2*sin(2*PI*439*t):s=48000:d=4",
+                    "-c:v",
+                    "libopenh264",
+                    "-g",
+                    "24",
+                    "-c:a",
+                    "libopus",
+                ],
+            ),
+        ];
+
+        for &(name, ext, gen_args) in cases {
+            check_streaming_ffmpeg_case(&ffmpeg, dir.path(), name, ext, gen_args);
+        }
+    }
+
+    fn render_play_span(renderer: &mut audio_out::OfflineRenderer, s: u64, e: u64) -> Vec<f32> {
+        let mut buf = vec![0.0f32; 480 * 2];
+        let mut out = Vec::with_capacity(110 * buf.len());
+        renderer.play(s, e);
+        for _ in 0..110 {
+            renderer.render(&mut buf);
+            out.extend_from_slice(&buf);
+        }
+        out
+    }
+
+    #[test]
+    fn native_audio_play_start_is_deterministic_and_exact_length() {
+        const SR: u32 = 44_100;
+        const DEV_SR: u32 = 48_000;
+        const TOTAL: usize = 44_100 * 3;
+        let cfg = AudioCacheConfig::new(SR, 2, TOTAL as u64, 64 << 20);
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let mut blk = vec![0i16; BLOCK_FRAMES * 2];
+        for f in 0..BLOCK_FRAMES {
+            let t = f as f64 / f64::from(SR);
+            #[allow(clippy::cast_possible_truncation)]
+            let s = (12_000.0 * (2.0 * std::f64::consts::PI * 330.0 * t).sin()) as i16;
+            blk[f * 2] = s;
+            blk[f * 2 + 1] = -s;
+        }
+        cache.put_block(0, blk.into_boxed_slice()).expect("put");
+        cache
+            .put_block(1, vec![8_000i16; BLOCK_FRAMES * 2].into_boxed_slice())
+            .expect("put 1");
+
+        let (_tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let audio = NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            loaded: Some(Loaded {
+                cache: Arc::clone(&cache),
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                total_frames: TOTAL as u64,
+                priority: None,
+            }),
+            out: None,
+            channels: 2,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx,
+            pending_play: None,
+        };
+
+        // `NativeAudio::frames_for_ms` + `PLAY_START_POLICY` wait guarantee.
+        let s = audio.frames_for_ms(250);
+        let e = audio.frames_for_ms(1_270);
+        assert!(PLAY_START_POLICY.max_wait >= Duration::from_millis(50));
+        assert!(matches!(
+            PLAY_START_POLICY.decide(s, TOTAL as u64, BLOCK_FRAMES, |_| {
+                cache.try_has_range(s, 1)
+            }),
+            PlayStartDecision::PlayNow
+        ));
+
+        let src: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(
+            Arc::clone(&cache),
+            ChannelLayout::Stereo,
+        ));
+        let mut renderer =
+            audio_out::OfflineRenderer::new(src, DEV_SR, 2).expect("offline renderer");
+
+        let run1 = render_play_span(&mut renderer, s, e);
+        // Enable EQ while stopped/playing then disable while stopped, matching UI flow.
+        let mut buf = vec![0.0f32; 480 * 2];
+        renderer.set_eq(true, [4.5; audio_eq::BAND_COUNT]);
+        renderer.play(s, e);
+        for _ in 0..10 {
+            renderer.render(&mut buf);
+        }
+        renderer.stop();
+        renderer.render(&mut buf);
+        renderer.set_eq(false, [0.0; audio_eq::BAND_COUNT]);
+        renderer.render(&mut buf);
+
+        let run2 = render_play_span(&mut renderer, s, e);
+        assert_eq!(
+            run1, run2,
+            "same start_ms after EQ toggle must render bit-identical PCM"
+        );
+        // Audible span: exact frame count for [250, 1270) ms at 48 kHz = 48_960 frames (tolerance 0).
+        let expected_dev_frames =
+            usize::try_from(((e - s) * u64::from(DEV_SR) + u64::from(SR) / 2) / u64::from(SR))
+                .expect("dev frames fit usize");
+        assert!(run1[expected_dev_frames * 2..].iter().all(|&x| x == 0.0));
+        assert!(
+            run1[(expected_dev_frames - 48)..expected_dev_frames * 2]
+                .iter()
+                .any(|&x| x.abs() > 1e-4)
+        );
+    }
+
     #[test]
     fn sparse_decoder_matches_sequential_sample_positions() {
         let native = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
@@ -1700,6 +2024,7 @@ mod tests {
             num_samples: 3 * BLOCK_FRAMES as u64,
             start_time_s: 0.0,
             channel_layout: 0,
+            downmix_info: None,
         };
         let blocks = prepare_cache(&info).expect("PCM cache");
         let a = vec![1_000; BLOCK_FRAMES];

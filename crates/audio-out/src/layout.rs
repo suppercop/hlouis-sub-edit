@@ -421,10 +421,85 @@ pub struct ChannelMixer {
     needs_limiter: bool,
 }
 
+/// ITU-R BS.775 / `FFmpeg` `libswresample` downmix coefficients (linear amplitude ratios).
+///
+/// Defaults match `libswresample`'s standard `-3 dB` center/surround and `0.0` LFE levels when
+/// stream metadata does not supply custom coefficients.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownmixLevels {
+    /// Front-center linear mix gain (default `FRAC_1_SQRT_2`, `-3 dB`).
+    pub center_mix_level: f32,
+    /// Surround (`SL/SR`/`BL/BR`) linear mix gain (default `FRAC_1_SQRT_2`, `-3 dB`).
+    pub surround_mix_level: f32,
+    /// Low-frequency effects (`LFE`) linear mix gain (default `0.0`).
+    pub lfe_mix_level: f32,
+}
+
+impl Default for DownmixLevels {
+    fn default() -> Self {
+        Self {
+            center_mix_level: FRAC_1_SQRT_2,
+            surround_mix_level: FRAC_1_SQRT_2,
+            lfe_mix_level: 0.0,
+        }
+    }
+}
+
+impl DownmixLevels {
+    /// Clamps any non-finite or negative metadata values safely while preserving valid gains.
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        let c = if self.center_mix_level.is_finite() && self.center_mix_level >= 0.0 {
+            if self.center_mix_level > 4.0 {
+                4.0
+            } else {
+                self.center_mix_level
+            }
+        } else {
+            FRAC_1_SQRT_2
+        };
+        let s = if self.surround_mix_level.is_finite() && self.surround_mix_level >= 0.0 {
+            if self.surround_mix_level > 4.0 {
+                4.0
+            } else {
+                self.surround_mix_level
+            }
+        } else {
+            FRAC_1_SQRT_2
+        };
+        let lfe = if self.lfe_mix_level.is_finite() && self.lfe_mix_level >= 0.0 {
+            if self.lfe_mix_level > 4.0 {
+                4.0
+            } else {
+                self.lfe_mix_level
+            }
+        } else {
+            0.0
+        };
+        Self {
+            center_mix_level: c,
+            surround_mix_level: s,
+            lfe_mix_level: lfe,
+        }
+    }
+}
+
 impl ChannelMixer {
-    /// Builds the channel mapping / downmix matrix from `src_layout` to `dst_layout`.
+    /// Builds the channel mapping / downmix matrix using default `FFmpeg` `-3 dB` mix levels.
     #[must_use]
     pub fn new(src_layout: ChannelLayout, dst_layout: ChannelLayout) -> Self {
+        Self::new_with_downmix(src_layout, dst_layout, DownmixLevels::default())
+    }
+
+    /// Builds the channel mapping / downmix matrix from `src_layout` to `dst_layout` using
+    /// explicit `levels` (such as `AV_FRAME_DATA_DOWNMIX_INFO` stream metadata).
+    #[must_use]
+    pub fn new_with_downmix(
+        src_layout: ChannelLayout,
+        dst_layout: ChannelLayout,
+        levels: DownmixLevels,
+    ) -> Self {
+        let levels = levels.sanitized();
         let src_ch = usize::from(src_layout.channels());
         let dst_ch = usize::from(dst_layout.channels());
 
@@ -441,8 +516,8 @@ impl ChannelMixer {
         let mut matrix = [[0.0f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS];
 
         match dst_layout {
-            ChannelLayout::Mono => build_to_mono(src_layout, &mut matrix[0]),
-            ChannelLayout::Stereo => build_to_stereo(src_layout, &mut matrix),
+            ChannelLayout::Mono => build_to_mono(src_layout, levels, &mut matrix[0]),
+            ChannelLayout::Stereo => build_to_stereo(src_layout, levels, &mut matrix),
             _ => build_to_multichannel(src_layout, dst_layout, &mut matrix),
         }
 
@@ -670,38 +745,41 @@ fn check_identity(matrix: &[[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS], ch: usiz
 }
 
 /// Normalizes stereo matrix rows by `1 / max_row_sum` when `max_row_sum > 1.0`, matching
-/// `FFmpeg` `libswresample` (`rematrix_maxval = 1.0`) clip-free downmix normalization.
-fn normalize_stereo_rows(m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS], src_ch: usize) {
+/// `FFmpeg` `libswresample` (`rematrix_maxval = 1.0`) clip-free downmix normalization, and
+/// returns the normalization factor (`1.0` when `max_row_sum <= 1.0`).
+fn stereo_matrix_max_row_sum(
+    m: &[[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS],
+    src_ch: usize,
+) -> f32 {
     let sum_l: f32 = m[0].iter().take(src_ch).map(|v| v.abs()).sum();
     let sum_r: f32 = m[1].iter().take(src_ch).map(|v| v.abs()).sum();
-    let max_sum = sum_l.max(sum_r);
-    if max_sum > 1.0 + 1e-6 {
-        let scale = 1.0 / max_sum;
-        for row in m.iter_mut().take(2) {
-            for coeff in row.iter_mut().take(src_ch) {
-                *coeff *= scale;
-            }
-        }
-    }
+    sum_l.max(sum_r)
 }
 
-/// Standard ITU-R BS.775 / `FFmpeg` `libswresample` downmix coefficients into stereo `[L, R]`.
-///
-/// LFE uses `FFmpeg`'s default `lfe_mix_level = 0.0` (omitted); `FC` and surrounds use `-3 dB`
-/// (`FRAC_1_SQRT_2`), and rows with L1 sum `> 1.0` are normalized by `1 / max_row_sum`
-/// (`libswresample` `rematrix_maxval = 1.0`) to avoid clipping and match Aegisub loudness.
-fn build_to_stereo(src: ChannelLayout, m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS]) {
-    let c = FRAC_1_SQRT_2;
+fn fill_stereo_unnormalized(
+    src: ChannelLayout,
+    levels: DownmixLevels,
+    m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS],
+) -> usize {
+    let c = levels.center_mix_level;
+    let s = levels.surround_mix_level;
+    let lfe = levels.lfe_mix_level;
     match src {
         ChannelLayout::Mono => {
             // FC -> L, R
             m[0][0] = 1.0;
             m[1][0] = 1.0;
         }
-        ChannelLayout::Stereo | ChannelLayout::Layout2Point1 => {
-            // FL -> L, FR -> R (2.1 LFE omitted at 0.0)
+        ChannelLayout::Stereo => {
             m[0][0] = 1.0;
             m[1][1] = 1.0;
+        }
+        ChannelLayout::Layout2Point1 => {
+            // FL, FR, LFE
+            m[0][0] = 1.0;
+            m[0][2] = lfe;
+            m[1][1] = 1.0;
+            m[1][2] = lfe;
         }
         ChannelLayout::Layout3Point0 => {
             // FL, FR, FC
@@ -713,50 +791,57 @@ fn build_to_stereo(src: ChannelLayout, m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX
         ChannelLayout::Quad => {
             // FL, FR, BL, BR
             m[0][0] = 1.0;
-            m[0][2] = c;
+            m[0][2] = s;
             m[1][1] = 1.0;
-            m[1][3] = c;
+            m[1][3] = s;
         }
         ChannelLayout::Layout5Point0 => {
             // FL, FR, FC, BL/SL, BR/SR
             m[0][0] = 1.0;
             m[0][2] = c;
-            m[0][3] = c;
+            m[0][3] = s;
             m[1][1] = 1.0;
             m[1][2] = c;
-            m[1][4] = c;
+            m[1][4] = s;
         }
         ChannelLayout::Layout5Point1 | ChannelLayout::Layout5Point1Side => {
-            // FL(0), FR(1), FC(2), LFE(3, omitted), SL/BL(4), SR/BR(5)
+            // FL(0), FR(1), FC(2), LFE(3), SL/BL(4), SR/BR(5)
             m[0][0] = 1.0;
             m[0][2] = c;
-            m[0][4] = c;
+            m[0][3] = lfe;
+            m[0][4] = s;
             m[1][1] = 1.0;
             m[1][2] = c;
-            m[1][5] = c;
+            m[1][3] = lfe;
+            m[1][5] = s;
         }
         ChannelLayout::Layout6Point1 => {
-            // FL(0), FR(1), FC(2), LFE(3, omitted), BC(4), SL(5), SR(6)
-            // BC splits equally to L and R at c * c = 0.5 (-6 dB per side, -3 dB power sum).
+            // FL(0), FR(1), FC(2), LFE(3), BC(4), SL(5), SR(6)
+            // BC splits power equally (-3 dB = FRAC_1_SQRT_2 of surround gain per side).
+            let bc = s * FRAC_1_SQRT_2;
             m[0][0] = 1.0;
             m[0][2] = c;
-            m[0][4] = 0.5;
-            m[0][5] = c;
+            m[0][3] = lfe;
+            m[0][4] = bc;
+            m[0][5] = s;
             m[1][1] = 1.0;
             m[1][2] = c;
-            m[1][4] = 0.5;
-            m[1][6] = c;
+            m[1][3] = lfe;
+            m[1][4] = bc;
+            m[1][6] = s;
         }
         ChannelLayout::Layout7Point1 => {
-            // FL(0), FR(1), FC(2), LFE(3, omitted), BL(4), BR(5), SL(6), SR(7)
+            // FL(0), FR(1), FC(2), LFE(3), BL(4), BR(5), SL(6), SR(7)
             m[0][0] = 1.0;
             m[0][2] = c;
-            m[0][4] = c;
-            m[0][6] = c;
+            m[0][3] = lfe;
+            m[0][4] = s;
+            m[0][6] = s;
             m[1][1] = 1.0;
             m[1][2] = c;
-            m[1][5] = c;
-            m[1][7] = c;
+            m[1][3] = lfe;
+            m[1][5] = s;
+            m[1][7] = s;
         }
         ChannelLayout::Custom(n) => {
             let n = usize::from(n).min(MAX_MIX_CHANNELS);
@@ -770,18 +855,53 @@ fn build_to_stereo(src: ChannelLayout, m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX
             }
         }
     }
-    let src_ch = usize::from(src.channels()).min(MAX_MIX_CHANNELS);
-    normalize_stereo_rows(m, src_ch);
+    usize::from(src.channels()).min(MAX_MIX_CHANNELS)
+}
+
+/// Returns the `FFmpeg` `libswresample` (`rematrix_maxval = 1.0`) stereo downmix normalization
+/// scale (`1 / max_row_sum`) for `src` and `levels` (`1.0` for mono/stereo).
+///
+/// Applying the same normalization scale to Windows Spatial Audio bed objects ensures Spatial OFF
+/// and Spatial ON play at consistent loudness and peak levels instead of summing surround objects
+/// above Aegisub's downmix level.
+#[must_use]
+pub fn stereo_downmix_norm(src: ChannelLayout, levels: DownmixLevels) -> f32 {
+    let mut m = [[0.0f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS];
+    let src_ch = fill_stereo_unnormalized(src, levels.sanitized(), &mut m);
+    let max_sum = stereo_matrix_max_row_sum(&m, src_ch);
+    if max_sum > 1.0 + 1e-6 {
+        1.0 / max_sum
+    } else {
+        1.0
+    }
+}
+
+/// Standard ITU-R BS.775 / `FFmpeg` `libswresample` downmix coefficients into stereo `[L, R]`.
+fn build_to_stereo(
+    src: ChannelLayout,
+    levels: DownmixLevels,
+    m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS],
+) {
+    let src_ch = fill_stereo_unnormalized(src, levels, m);
+    let max_sum = stereo_matrix_max_row_sum(m, src_ch);
+    if max_sum > 1.0 + 1e-6 {
+        let scale = 1.0 / max_sum;
+        for row in m.iter_mut().take(2) {
+            for coeff in row.iter_mut().take(src_ch) {
+                *coeff *= scale;
+            }
+        }
+    }
 }
 
 /// Builds a mono downmix row by folding the stereo downmix equally (`0.5 * L + 0.5 * R`).
-fn build_to_mono(src: ChannelLayout, row: &mut [f32; MAX_MIX_CHANNELS]) {
+fn build_to_mono(src: ChannelLayout, levels: DownmixLevels, row: &mut [f32; MAX_MIX_CHANNELS]) {
     if src == ChannelLayout::Mono {
         row[0] = 1.0;
         return;
     }
     let mut stereo = [[0.0f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS];
-    build_to_stereo(src, &mut stereo);
+    build_to_stereo(src, levels, &mut stereo);
     let src_ch = usize::from(src.channels()).min(MAX_MIX_CHANNELS);
     for i in 0..src_ch {
         row[i] = f32::midpoint(stereo[0][i], stereo[1][i]);
