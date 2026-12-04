@@ -9,27 +9,38 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// [`FontProvider`] backed by the Windows DirectWrite system font collection.
+/// [`FontProvider`] backed by the Windows DirectWrite system font collection (lazily initialized on
+/// first query so application startup does not block enumerating every installed font).
 pub struct NativeFontProvider {
-    inner: DWriteFontProvider,
+    inner: RefCell<Option<DWriteFontProvider>>,
 }
 
 impl NativeFontProvider {
-    /// Enumerates system + user fonts.
+    /// Creates a lazy font provider handle without enumerating system fonts up front.
     pub fn new() -> Result<Self, String> {
-        DWriteFontProvider::new()
-            .map(|inner| Self { inner })
-            .map_err(|e| format!("DirectWrite font enumeration failed: {e}"))
+        Ok(Self {
+            inner: RefCell::new(None),
+        })
+    }
+
+    fn with_provider<R>(&self, f: impl FnOnce(&DWriteFontProvider) -> R) -> Option<R> {
+        let mut slot = self.inner.borrow_mut();
+        if slot.is_none() {
+            *slot = DWriteFontProvider::new().ok();
+        }
+        slot.as_ref().map(f)
     }
 }
 
 impl FontProvider for NativeFontProvider {
     fn has_font(&self, family: &str) -> bool {
-        fonts::FontProvider::has_font(&self.inner, &FontSpec::new(family, 400, false))
+        self.with_provider(|p| fonts::FontProvider::has_font(p, &FontSpec::new(family, 400, false)))
+            .unwrap_or(false)
     }
 
     fn available_fonts(&self) -> Vec<String> {
-        self.inner.family_names()
+        self.with_provider(DWriteFontProvider::family_names)
+            .unwrap_or_default()
     }
 
     fn missing_glyphs(
@@ -39,17 +50,18 @@ impl FontProvider for NativeFontProvider {
         italic: bool,
         glyphs: &BTreeSet<char>,
     ) -> Vec<char> {
-        fonts::FontProvider::missing_glyphs(
-            &self.inner,
-            &FontSpec::new(family, weight, italic),
-            glyphs,
-        )
+        self.with_provider(|p| {
+            fonts::FontProvider::missing_glyphs(p, &FontSpec::new(family, weight, italic), glyphs)
+        })
+        .unwrap_or_default()
     }
 
     fn font_file(&self, family: &str, weight: u16, italic: bool) -> Option<PathBuf> {
-        self.inner
-            .matched_face(&FontSpec::new(family, weight, italic))
-            .and_then(|matched| matched.file.map(|(path, _)| path))
+        self.with_provider(|p| {
+            p.matched_face(&FontSpec::new(family, weight, italic))
+                .and_then(|matched| matched.file.map(|(path, _)| path))
+        })
+        .flatten()
     }
 }
 
@@ -110,5 +122,25 @@ impl SubtitleRenderer for LibassRenderer {
                 .render_and_blend_rgba(time_ms, frame_rgba, width, height);
         }
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_font_provider_initializes_lazily_on_first_query() {
+        let provider = NativeFontProvider::new().expect("lazy construction must succeed");
+        assert!(
+            provider.inner.borrow().is_none(),
+            "startup must not eagerly enumerate DirectWrite fonts"
+        );
+        let _ = provider.available_fonts();
+        #[cfg(windows)]
+        assert!(
+            provider.inner.borrow().is_some(),
+            "first query must initialize DirectWrite provider on Windows"
+        );
     }
 }

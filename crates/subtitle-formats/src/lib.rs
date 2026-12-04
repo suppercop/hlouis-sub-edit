@@ -15,7 +15,13 @@ pub mod txt;
 pub mod vtt;
 
 use ass_core::{ScriptFile, decode_bytes_cow};
-use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{
+    BIG5, EUC_JP, EUC_KR, Encoding, GB18030, GBK, IBM866, ISO_2022_JP, ISO_8859_2, ISO_8859_3,
+    ISO_8859_4, ISO_8859_5, ISO_8859_6, ISO_8859_7, ISO_8859_8, ISO_8859_8_I, ISO_8859_10,
+    ISO_8859_13, ISO_8859_14, ISO_8859_15, ISO_8859_16, KOI8_R, KOI8_U, MACINTOSH, SHIFT_JIS,
+    UTF_8, UTF_16BE, UTF_16LE, WINDOWS_874, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253,
+    WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258,
+};
 use std::borrow::Cow;
 use thiserror::Error;
 
@@ -185,13 +191,325 @@ pub enum SubtitleFormatError {
     Io(#[from] std::io::Error),
 }
 
+/// RFC 1456 VISCII mapping table for byte values `0x80..=0xFF`.
+const VISCII_HIGH_TABLE: [char; 128] = [
+    '\u{1EA0}', '\u{1EAE}', '\u{1EB0}', '\u{1EB6}', '\u{1EA4}', '\u{1EA6}', '\u{1EA8}', '\u{1EAC}',
+    '\u{1EBC}', '\u{1EB8}', '\u{1EBE}', '\u{1EC0}', '\u{1EC2}', '\u{1EC4}', '\u{1EC6}', '\u{1ED0}',
+    '\u{1ED2}', '\u{1ED4}', '\u{1ED6}', '\u{1ED8}', '\u{1EE2}', '\u{1EDA}', '\u{1EDC}', '\u{1EDE}',
+    '\u{1ECA}', '\u{1ECE}', '\u{1ECC}', '\u{1EC8}', '\u{1EE6}', '\u{0168}', '\u{1EE4}', '\u{1EF2}',
+    '\u{00D5}', '\u{1EAF}', '\u{1EB1}', '\u{1EB7}', '\u{1EA5}', '\u{1EA7}', '\u{1EA9}', '\u{1EAD}',
+    '\u{1EBD}', '\u{1EB9}', '\u{1EBF}', '\u{1EC1}', '\u{1EC3}', '\u{1EC5}', '\u{1EC7}', '\u{1ED1}',
+    '\u{1ED3}', '\u{1ED5}', '\u{1ED7}', '\u{1EE0}', '\u{01A0}', '\u{1ED9}', '\u{1EDD}', '\u{1EDF}',
+    '\u{1ECB}', '\u{1EF0}', '\u{1EE8}', '\u{1EEA}', '\u{1EEC}', '\u{01A1}', '\u{1EDB}', '\u{01AF}',
+    '\u{00C0}', '\u{00C1}', '\u{00C2}', '\u{00C3}', '\u{1EA2}', '\u{0102}', '\u{1EB3}', '\u{1EB5}',
+    '\u{00C8}', '\u{00C9}', '\u{00CA}', '\u{1EBA}', '\u{00CC}', '\u{00CD}', '\u{0128}', '\u{1EF3}',
+    '\u{0110}', '\u{1EE9}', '\u{00D2}', '\u{00D3}', '\u{00D4}', '\u{1EA1}', '\u{1EF7}', '\u{1EEB}',
+    '\u{1EED}', '\u{00D9}', '\u{00DA}', '\u{1EF9}', '\u{1EF5}', '\u{00DD}', '\u{1EE1}', '\u{01B0}',
+    '\u{00E0}', '\u{00E1}', '\u{00E2}', '\u{00E3}', '\u{1EA3}', '\u{0103}', '\u{1EEF}', '\u{1EAB}',
+    '\u{00E8}', '\u{00E9}', '\u{00EA}', '\u{1EBB}', '\u{00EC}', '\u{00ED}', '\u{0129}', '\u{1EC9}',
+    '\u{0111}', '\u{1EF1}', '\u{00F2}', '\u{00F3}', '\u{00F4}', '\u{00F5}', '\u{1ECF}', '\u{1ECD}',
+    '\u{1EE5}', '\u{00F9}', '\u{00FA}', '\u{0169}', '\u{1EE7}', '\u{00FD}', '\u{1EE3}', '\u{1EEE}',
+];
+
+/// Decodes raw bytes as RFC 1456 VISCII (including the 6 Vietnamese C0 code points).
+#[must_use]
+pub fn decode_viscii(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        let ch = match b {
+            0x02 => '\u{1EB2}',
+            0x05 => '\u{1EB4}',
+            0x06 => '\u{1EAA}',
+            0x14 => '\u{1EF6}',
+            0x19 => '\u{1EF8}',
+            0x1E => '\u{1EF4}',
+            0x00..=0x7F => char::from(b),
+            0x80..=0xFF => VISCII_HIGH_TABLE[usize::from(b - 0x80)],
+        };
+        out.push(ch);
+    }
+    out
+}
+
+/// Maps a Windows ANSI code page ID (`GetACP()`) to an `encoding_rs::Encoding`.
+#[must_use]
+pub const fn windows_codepage_to_encoding(codepage: u32) -> Option<&'static Encoding> {
+    match codepage {
+        65001 => Some(UTF_8),
+        1200 => Some(UTF_16LE),
+        1201 => Some(UTF_16BE),
+        1250 => Some(WINDOWS_1250),
+        1251 => Some(WINDOWS_1251),
+        1252 | 28591 => Some(WINDOWS_1252),
+        1253 => Some(WINDOWS_1253),
+        1254 => Some(WINDOWS_1254),
+        1255 => Some(WINDOWS_1255),
+        1256 => Some(WINDOWS_1256),
+        1257 => Some(WINDOWS_1257),
+        1258 => Some(WINDOWS_1258),
+        874 => Some(WINDOWS_874),
+        932 => Some(SHIFT_JIS),
+        936 => Some(GBK),
+        54936 => Some(GB18030),
+        949 => Some(EUC_KR),
+        950 => Some(BIG5),
+        866 => Some(IBM866),
+        10000 => Some(MACINTOSH),
+        20866 => Some(KOI8_R),
+        21866 => Some(KOI8_U),
+        20932 | 51932 => Some(EUC_JP),
+        50220..=50222 => Some(ISO_2022_JP),
+        28592 => Some(ISO_8859_2),
+        28593 => Some(ISO_8859_3),
+        28594 => Some(ISO_8859_4),
+        28595 => Some(ISO_8859_5),
+        28596 => Some(ISO_8859_6),
+        28597 => Some(ISO_8859_7),
+        28598 => Some(ISO_8859_8),
+        38598 => Some(ISO_8859_8_I),
+        28600 => Some(ISO_8859_10),
+        28603 => Some(ISO_8859_13),
+        28604 => Some(ISO_8859_14),
+        28605 => Some(ISO_8859_15),
+        28606 => Some(ISO_8859_16),
+        _ => None,
+    }
+}
+
+/// Resolves `"Local"` to the OS active ANSI code page on Windows (`GetACP()`), falling back cleanly
+/// to `WINDOWS_1252` on Windows or `UTF_8` on Unix-like systems.
+#[must_use]
+pub fn resolve_local_encoding() -> &'static Encoding {
+    if cfg!(windows) {
+        autosave::active_windows_ansi_codepage()
+            .and_then(windows_codepage_to_encoding)
+            .unwrap_or(WINDOWS_1252)
+    } else {
+        UTF_8
+    }
+}
+
+fn decode_utf32(bytes: &[u8], be: bool) -> (String, bool) {
+    let mut out = String::with_capacity(bytes.len() / 4);
+    let mut had_errors = !bytes.len().is_multiple_of(4);
+    for &chunk in bytes.as_chunks::<4>().0 {
+        let code = if be {
+            u32::from_be_bytes(chunk)
+        } else {
+            u32::from_le_bytes(chunk)
+        };
+        if let Some(ch) = char::from_u32(code) {
+            if ch != '\u{FEFF}' || !out.is_empty() {
+                out.push(ch);
+            }
+        } else {
+            out.push('\u{FFFD}');
+            had_errors = true;
+        }
+    }
+    (out, had_errors)
+}
+
+fn has_bom_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+        || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+}
+
+fn looks_like_bomless_utf16(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(512)];
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) || !sample.contains(&0) {
+        return false;
+    }
+    let pairs = sample.len() / 2;
+    let mut even_nul = 0usize;
+    let mut odd_nul = 0usize;
+    for &pair in sample.as_chunks::<2>().0 {
+        if pair[0] == 0 && pair[1] != 0 {
+            even_nul += 1;
+        } else if pair[1] == 0 && pair[0] != 0 {
+            odd_nul += 1;
+        }
+    }
+    (odd_nul * 3 >= pairs && even_nul * 10 <= pairs)
+        || (even_nul * 3 >= pairs && odd_nul * 10 <= pairs)
+}
+
+fn map_iconv_alias(trimmed: &str) -> &str {
+    if trimmed.eq_ignore_ascii_case("UHC") {
+        "EUC-KR"
+    } else if trimmed.eq_ignore_ascii_case("ISO-8859-11") || trimmed.eq_ignore_ascii_case("TIS-620")
+    {
+        "windows-874"
+    } else if trimmed.eq_ignore_ascii_case("GB2312") {
+        "GBK"
+    } else {
+        trimmed
+    }
+}
+
 fn resolve_encoding(label: &str) -> Result<&'static Encoding, SubtitleFormatError> {
     let trimmed = label.trim();
     if trimmed.is_empty() {
         return Err(SubtitleFormatError::InvalidEncoding(label.to_owned()));
     }
-    Encoding::for_label(trimmed.as_bytes())
+    if trimmed.eq_ignore_ascii_case("Local") {
+        return Ok(resolve_local_encoding());
+    }
+    let mapped = map_iconv_alias(trimmed);
+    Encoding::for_label(mapped.as_bytes())
         .ok_or_else(|| SubtitleFormatError::InvalidEncoding(label.to_owned()))
+}
+
+fn replacement_warning(name: &str, had_errors: bool) -> Option<String> {
+    had_errors
+        .then(|| format!("encoding `{name}` contained invalid byte sequences replaced with U+FFFD"))
+}
+
+fn decode_local_encoding(bytes: &[u8]) -> (Cow<'_, str>, String, bool, Option<String>) {
+    // Matching Aegisub's "Local" semantics: honor explicit BOMs and clean UTF-8 files,
+    // and otherwise decode with the OS active ANSI code page (`GetACP()` on Windows) or
+    // auto-detect when unmapped / CP65001 on non-UTF-8 inputs.
+    if has_bom_prefix(bytes) || looks_like_bomless_utf16(bytes) {
+        let (cow, detected) = decode_bytes_cow(bytes);
+        let warn = replacement_warning(detected.name, detected.had_errors);
+        return (cow, detected.name.to_owned(), detected.has_bom, warn);
+    }
+    if let Ok(valid_utf8) = std::str::from_utf8(bytes) {
+        return (Cow::Borrowed(valid_utf8), "UTF-8".to_owned(), false, None);
+    }
+    let os_local = if cfg!(windows) {
+        autosave::active_windows_ansi_codepage().and_then(windows_codepage_to_encoding)
+    } else {
+        None
+    };
+    if let Some(enc) = os_local.filter(|&e| e != UTF_8) {
+        let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
+        let warn = replacement_warning(enc.name(), had_errors);
+        return (cow, enc.name().to_owned(), false, warn);
+    }
+    let (cow, detected) = decode_bytes_cow(bytes);
+    let warn = replacement_warning(detected.name, detected.had_errors);
+    (cow, detected.name.to_owned(), detected.has_bom, warn)
+}
+
+fn try_decode_unicode_family<'a>(
+    bytes: &'a [u8],
+    trimmed: &str,
+) -> Option<(Cow<'a, str>, String, bool, Option<String>)> {
+    if trimmed.eq_ignore_ascii_case("UTF-32BE") {
+        let (rest, has_bom) = bytes
+            .strip_prefix(&[0x00, 0x00, 0xFE, 0xFF])
+            .map_or((bytes, false), |r| (r, true));
+        let (text, had_errors) = decode_utf32(rest, true);
+        return Some((
+            Cow::Owned(text),
+            "UTF-32BE".to_owned(),
+            has_bom,
+            replacement_warning("UTF-32BE", had_errors),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("UTF-32LE") {
+        let (rest, has_bom) = bytes
+            .strip_prefix(&[0xFF, 0xFE, 0x00, 0x00])
+            .map_or((bytes, false), |r| (r, true));
+        let (text, had_errors) = decode_utf32(rest, false);
+        return Some((
+            Cow::Owned(text),
+            "UTF-32LE".to_owned(),
+            has_bom,
+            replacement_warning("UTF-32LE", had_errors),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("UTF-32") {
+        if let Some(rest) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+            let (text, had_errors) = decode_utf32(rest, true);
+            return Some((
+                Cow::Owned(text),
+                "UTF-32BE".to_owned(),
+                true,
+                replacement_warning("UTF-32BE", had_errors),
+            ));
+        }
+        let (rest, has_bom) = bytes
+            .strip_prefix(&[0xFF, 0xFE, 0x00, 0x00])
+            .map_or((bytes, false), |r| (r, true));
+        let (text, had_errors) = decode_utf32(rest, false);
+        return Some((
+            Cow::Owned(text),
+            "UTF-32LE".to_owned(),
+            has_bom,
+            replacement_warning("UTF-32LE", had_errors),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("UTF-16") {
+        let (rest, enc, has_bom) = if let Some(r) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+            (r, UTF_16BE, true)
+        } else if let Some(r) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            (r, UTF_16LE, true)
+        } else {
+            (bytes, UTF_16LE, false)
+        };
+        let (cow, had_errors) = enc.decode_without_bom_handling(rest);
+        return Some((
+            cow,
+            enc.name().to_owned(),
+            has_bom,
+            replacement_warning(enc.name(), had_errors),
+        ));
+    }
+    None
+}
+
+/// Decodes `bytes` according to an explicit Aegisub/WHATWG encoding `label` (`"Local"`, `"VISCII"`,
+/// `"UTF-16"`, `"UTF-32"`, etc.), returning `(decoded_text, canonical_encoding_name, has_bom, warning)`.
+pub fn decode_subtitle_with_label<'a>(
+    bytes: &'a [u8],
+    enc_label: &str,
+) -> Result<(Cow<'a, str>, String, bool, Option<String>), SubtitleFormatError> {
+    let trimmed = enc_label.trim();
+    if trimmed.is_empty() {
+        return Err(SubtitleFormatError::InvalidEncoding(enc_label.to_owned()));
+    }
+    if trimmed.eq_ignore_ascii_case("VISCII") {
+        return Ok((
+            Cow::Owned(decode_viscii(bytes)),
+            "VISCII".to_owned(),
+            false,
+            None,
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("Local") {
+        return Ok(decode_local_encoding(bytes));
+    }
+    if let Some(decoded) = try_decode_unicode_family(bytes, trimmed) {
+        return Ok(decoded);
+    }
+
+    let enc = resolve_encoding(trimmed)?;
+    let (rest, has_bom) = if enc == UTF_8 {
+        bytes
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .map_or((bytes, false), |r| (r, true))
+    } else if enc == UTF_16LE {
+        bytes
+            .strip_prefix(&[0xFF, 0xFE])
+            .map_or((bytes, false), |r| (r, true))
+    } else if enc == UTF_16BE {
+        bytes
+            .strip_prefix(&[0xFE, 0xFF])
+            .map_or((bytes, false), |r| (r, true))
+    } else {
+        (bytes, false)
+    };
+    let (cow, had_errors) = enc.decode_without_bom_handling(rest);
+    Ok((
+        cow,
+        enc.name().to_owned(),
+        has_bom,
+        replacement_warning(enc.name(), had_errors),
+    ))
 }
 
 fn decode_with_options<'a>(
@@ -199,30 +517,7 @@ fn decode_with_options<'a>(
     encoding_opt: Option<&str>,
 ) -> Result<(Cow<'a, str>, String, bool, Option<String>), SubtitleFormatError> {
     if let Some(enc_label) = encoding_opt {
-        let enc = resolve_encoding(enc_label)?;
-        let (rest, has_bom) = if enc == UTF_8 {
-            bytes
-                .strip_prefix(&[0xEF, 0xBB, 0xBF])
-                .map_or((bytes, false), |r| (r, true))
-        } else if enc == UTF_16LE {
-            bytes
-                .strip_prefix(&[0xFF, 0xFE])
-                .map_or((bytes, false), |r| (r, true))
-        } else if enc == UTF_16BE {
-            bytes
-                .strip_prefix(&[0xFE, 0xFF])
-                .map_or((bytes, false), |r| (r, true))
-        } else {
-            (bytes, false)
-        };
-        let (cow, had_errors) = enc.decode_without_bom_handling(rest);
-        let warn = had_errors.then(|| {
-            format!(
-                "encoding `{}` contained invalid byte sequences replaced with U+FFFD",
-                enc.name()
-            )
-        });
-        Ok((cow, enc.name().to_owned(), has_bom, warn))
+        decode_subtitle_with_label(bytes, enc_label)
     } else {
         let (cow, detected) = decode_bytes_cow(bytes);
         let warn = detected.had_errors.then(|| {

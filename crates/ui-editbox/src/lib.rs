@@ -1787,7 +1787,7 @@ pub fn show_edit_box(
         },
     );
 
-    // ── Row 3: B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original | Auto Save
+    // ── Row 3: B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
         ui.spacing_mut().interact_size.y = 22.0;
@@ -1968,10 +1968,6 @@ pub fn show_edit_box(
             catalog
                 .get("editbox-show-original")
                 .unwrap_or("Show Original"),
-        );
-        ui.checkbox(
-            &mut state.auto_save,
-            catalog.get("editbox-auto-save").unwrap_or("Auto Save"),
         );
     });
 

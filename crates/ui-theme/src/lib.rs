@@ -167,11 +167,10 @@ fn insert_first_available_font(
     }
 }
 
-/// Builds [`FontDefinitions`] with the bundled Noto Sans UI font (full precomposed and combining
-/// Vietnamese coverage), optional proportional/monospace system fonts, and a shared CJK fallback
-/// chain (read once from disk and shared between proportional and monospace families).
+/// Builds startup-only [`FontDefinitions`] using exclusively the statically bundled Noto Sans
+/// font (zero disk I/O), so Frame 1 renders immediately with full ASCII and Vietnamese coverage.
 #[must_use]
-pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
+pub fn build_fast_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
 
     // Always install bundled Noto Sans as the primary proportional UI font and as Vietnamese
@@ -183,6 +182,32 @@ pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
     if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
         list.insert(0, BUNDLED_UI_FONT_NAME.to_owned());
     }
+    if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
+        list.push(BUNDLED_UI_FONT_NAME.to_owned());
+    }
+    defs
+}
+
+/// Spawns a low-overhead background thread to read optional system/CJK fallback fonts into
+/// [`FontDefinitions`] without stalling Frame-1 startup.
+#[must_use]
+pub fn spawn_background_font_loader(cfg: FontConfig) -> std::sync::mpsc::Receiver<FontDefinitions> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("hlouis-fonts".to_owned())
+        .spawn(move || {
+            let defs = build_font_definitions(&cfg);
+            let _ = tx.send(defs);
+        });
+    rx
+}
+
+/// Builds [`FontDefinitions`] with the bundled Noto Sans UI font (full precomposed and combining
+/// Vietnamese coverage), optional proportional/monospace system fonts, and a shared CJK fallback
+/// chain (read once from disk and shared between proportional and monospace families).
+#[must_use]
+pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
+    let mut defs = build_fast_font_definitions();
 
     insert_first_available_font(
         &mut defs,
@@ -198,9 +223,6 @@ pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
         &[FontFamily::Monospace],
         true,
     );
-    if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
-        list.push(BUNDLED_UI_FONT_NAME.to_owned());
-    }
     insert_first_available_font(
         &mut defs,
         "hlouis_cjk_vi",
@@ -615,6 +637,17 @@ impl ThemeController {
     pub fn install_fonts(&self, ctx: &egui::Context) {
         ctx.set_fonts(build_font_definitions(&self.fonts));
     }
+
+    /// Installs bundled Noto Sans synchronously for instant Frame-1 rendering and loads optional
+    /// disk fallback fonts on a background thread.
+    #[must_use]
+    pub fn install_fast_startup_fonts(
+        &self,
+        ctx: &egui::Context,
+    ) -> std::sync::mpsc::Receiver<FontDefinitions> {
+        ctx.set_fonts(build_fast_font_definitions());
+        spawn_background_font_loader(self.fonts.clone())
+    }
 }
 
 /// Renders a representative sample panel showing surfaces, buttons, grid rows, CPS badges, and
@@ -861,6 +894,47 @@ mod tests {
             harness.run();
             assert!(!open.get());
         }
+    }
+
+    #[test]
+    fn fast_startup_fonts_load_bundled_noto_sans_without_disk_paths() {
+        let fast = build_fast_font_definitions();
+        assert!(fast.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(!fast.font_data.contains_key("hlouis_ui_fallback"));
+        assert!(!fast.font_data.contains_key("hlouis_mono"));
+        assert!(!fast.font_data.contains_key("hlouis_cjk_vi"));
+        assert_eq!(
+            fast.families
+                .get(&FontFamily::Proportional)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some(BUNDLED_UI_FONT_NAME)
+        );
+        assert!(
+            fast.families
+                .get(&FontFamily::Monospace)
+                .is_some_and(|v| v.iter().any(|name| name == BUNDLED_UI_FONT_NAME))
+        );
+
+        let controller = ThemeController::new(
+            ThemeSpec::Dark,
+            FontConfig {
+                proportional_paths: Vec::new(),
+                monospace_paths: Vec::new(),
+                fallback_paths: Vec::new(),
+                ..FontConfig::default()
+            },
+        );
+        let ctx = egui::Context::default();
+        let rx = controller.install_fast_startup_fonts(&ctx);
+        let full = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("background font loader must deliver FontDefinitions");
+        assert!(full.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert_eq!(
+            build_font_definitions(&controller.fonts).families,
+            full.families
+        );
     }
 }
 

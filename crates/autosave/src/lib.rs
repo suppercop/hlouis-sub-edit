@@ -27,6 +27,19 @@ pub use policy::{
     list_autosave_groups, prune_expired_autosaves,
 };
 
+/// Returns the active Windows ANSI code page (`GetACP()`), or `None` on non-Windows platforms.
+#[must_use]
+pub fn active_windows_ansi_codepage() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        ffi::active_ansi_codepage()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;

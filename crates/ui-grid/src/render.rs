@@ -375,9 +375,27 @@ pub fn show_subtitle_grid_with_second_sub(
 
     // 3. Virtualised scrollable row area (zero vertical row gap so selection highlight sits tight).
     ui.spacing_mut().item_spacing.y = 0.0;
-    let row_height = state.row_height;
+    let row_height = state.row_height.max(1.0);
     let row_stride = row_height;
     let body_h = ui.available_height().max(row_stride);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let visible_full_rows = (body_h / row_height).floor().max(1.0) as usize;
+    let max_top_row = total_rows.saturating_sub(visible_full_rows);
+    #[allow(clippy::cast_precision_loss)]
+    let max_scroll_y = (max_top_row as f32) * row_height;
+    let snap_scroll_y = |y: f32| -> f32 {
+        if max_top_row == 0 || !y.is_finite() {
+            return 0.0;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let top_row =
+            ((y.clamp(0.0, max_scroll_y) / row_height).round().max(0.0) as usize).min(max_top_row);
+        #[allow(clippy::cast_precision_loss)]
+        {
+            (top_row as f32) * row_height
+        }
+    };
+    let mut prev_scroll_y = snap_scroll_y(state.model.scroll_y);
     let mut scroll_area = ScrollArea::vertical()
         .id_salt("hlouis_subtitle_grid_scroll")
         .animated(false)
@@ -386,20 +404,22 @@ pub fn show_subtitle_grid_with_second_sub(
         && let Some(active) = state.model.active_row()
         && let Some(vis_active) = state.model.visible_index_of(active)
     {
-        // Aegisub MakeRowVisible: only scroll when active row would leave the viewport, and
-        // then by the exact minimum amount using egui's true `row_stride`.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cur_top_row = ((prev_scroll_y / row_height).round().max(0.0) as usize).min(max_top_row);
+        let new_top_row = if vis_active < cur_top_row {
+            vis_active
+        } else if vis_active >= cur_top_row + visible_full_rows {
+            (vis_active + 1).saturating_sub(visible_full_rows)
+        } else {
+            cur_top_row
+        };
         #[allow(clippy::cast_precision_loss)]
-        let active_y = (vis_active as f32) * row_stride;
-        let cur_y = state.model.scroll_y;
-        let bottom_y = cur_y + body_h - row_stride;
-        if active_y < cur_y {
-            scroll_area = scroll_area.vertical_scroll_offset(active_y.max(0.0));
-        } else if active_y > bottom_y {
-            let target_y = (active_y + row_stride - body_h).max(0.0);
-            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        {
+            prev_scroll_y = (new_top_row.min(max_top_row) as f32) * row_height;
         }
         state.scroll_to_active_requested = false;
     }
+    scroll_area = scroll_area.vertical_scroll_offset(prev_scroll_y);
 
     state
         .ascii_galleys
@@ -430,7 +450,51 @@ pub fn show_subtitle_grid_with_second_sub(
     let mut ctx_menu_opened_row: Option<usize> = None;
     let mut ctx_menu_close = false;
 
-    let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, vis_range| {
+    #[allow(clippy::items_after_statements)]
+    fn show_snapped_rows<R>(
+        scroll_area: ScrollArea,
+        ui: &mut Ui,
+        cfg: (f32, usize, usize, f32),
+        add_contents: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
+    ) -> egui::scroll_area::ScrollAreaOutput<R> {
+        let (row_height, total_rows, visible_full_rows, max_scroll_y) = cfg;
+        scroll_area.show_viewport(ui, |ui, viewport| {
+            #[allow(clippy::cast_precision_loss)]
+            let content_h = if total_rows == 0 {
+                0.0
+            } else if total_rows <= visible_full_rows {
+                (total_rows as f32) * row_height
+            } else {
+                max_scroll_y + viewport.height()
+            };
+            ui.set_height(content_h);
+
+            let top_f = (viewport.min.y / row_height).max(0.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let min_row = if (top_f - top_f.round()).abs() < 0.05 {
+                (top_f.round() as usize).min(total_rows)
+            } else {
+                (top_f.floor() as usize).min(total_rows)
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let max_row =
+                (((viewport.max.y / row_height).ceil().max(0.0) as usize) + 1).min(total_rows);
+
+            #[allow(clippy::cast_precision_loss)]
+            let y_min = ui.max_rect().top() + (min_row as f32) * row_height;
+            #[allow(clippy::cast_precision_loss)]
+            let y_max = ui.max_rect().top() + (max_row as f32) * row_height;
+            let rect = Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |viewport_ui| {
+                viewport_ui.skip_ahead_auto_ids(min_row);
+                add_contents(viewport_ui, min_row..max_row)
+            })
+            .inner
+        })
+    }
+
+    let snap_cfg = (row_height, total_rows, visible_full_rows, max_scroll_y);
+    let out_scroll = show_snapped_rows(scroll_area, ui, snap_cfg, |ui, vis_range| {
         let viewport_scrolled =
             state.last_vis_start != usize::MAX && vis_range.start != state.last_vis_start;
         state.last_vis_start = vis_range.start;
@@ -438,14 +502,14 @@ pub fn show_subtitle_grid_with_second_sub(
         if a11y_enabled {
             let gid = ui.unique_id();
             a11y_grid_id = Some(gid);
-            #[allow(clippy::cast_precision_loss)]
-            let max_scroll = ((total_rows as f32) * row_height - body_h).max(0.0);
+            let grid_label = catalog.get("grid-a11y-label").unwrap_or("Subtitle Grid");
             a11y::emit_grid_container(
                 &ctx,
                 gid,
+                grid_label,
                 total_rows,
-                state.model.scroll_y,
-                max_scroll,
+                prev_scroll_y,
+                max_scroll_y,
                 ui.clip_rect(),
             );
         }
@@ -1511,7 +1575,82 @@ pub fn show_subtitle_grid_with_second_sub(
         state.paint_scratch = shapes;
     });
 
-    state.model.scroll_y = out_scroll.state.clamped_offset().y;
+    let raw_y = out_scroll.state.clamped_offset().y;
+    let snapped_y = if (raw_y - prev_scroll_y).abs() <= 1e-4 {
+        prev_scroll_y
+    } else {
+        let delta = raw_y - prev_scroll_y;
+        let (has_wheel_event, pointer_down) = ctx.input(|i| {
+            let wheel = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::MouseWheel { delta: d, .. } if d.x != 0.0 || d.y != 0.0
+                )
+            });
+            (wheel, i.pointer.any_down())
+        });
+        let credit_id = out_scroll.id.with("wheel_credit_y");
+        let mut credit = if has_wheel_event || pointer_down {
+            0.0_f32
+        } else {
+            ctx.data_mut(|d| d.get_temp::<f32>(credit_id).unwrap_or(0.0))
+        };
+        let next_y = if pointer_down && !has_wheel_event {
+            snap_scroll_y(raw_y)
+        } else {
+            let eff_delta = if credit != 0.0 && credit.signum() == delta.signum() {
+                if delta.abs() <= credit.abs() {
+                    credit -= delta;
+                    0.0
+                } else {
+                    let rem = delta - credit;
+                    credit = 0.0;
+                    rem
+                }
+            } else {
+                credit = 0.0;
+                delta
+            };
+            if eff_delta == 0.0 {
+                prev_scroll_y
+            } else if eff_delta.abs() < row_height {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let base_row =
+                    ((prev_scroll_y / row_height).round().max(0.0) as usize).min(max_top_row);
+                let next_row = if eff_delta > 0.0 {
+                    (base_row + 1).min(max_top_row)
+                } else {
+                    base_row.saturating_sub(1)
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let target_y = (next_row as f32) * row_height;
+                let step = target_y - prev_scroll_y;
+                if step != 0.0 {
+                    credit = step - eff_delta;
+                }
+                target_y
+            } else {
+                let target_y = snap_scroll_y(prev_scroll_y + eff_delta);
+                let step = target_y - prev_scroll_y;
+                if step != 0.0 && (step - eff_delta).signum() == step.signum() {
+                    credit = step - eff_delta;
+                }
+                target_y
+            }
+        };
+        if credit == 0.0 {
+            if !has_wheel_event && !pointer_down {
+                ctx.data_mut(|d| d.remove::<f32>(credit_id));
+            }
+        } else {
+            ctx.data_mut(|d| d.insert_temp(credit_id, credit));
+        }
+        if (next_y - prev_scroll_y).abs() > 1e-4 {
+            ctx.request_repaint();
+        }
+        next_y
+    };
+    state.model.scroll_y = snapped_y;
     if a11y_enabled && let Some(gid) = a11y_grid_id {
         a11y::finish_grid_container(&ctx, gid, a11y_active_node, state.model.scroll_y);
     }

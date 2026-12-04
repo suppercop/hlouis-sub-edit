@@ -657,6 +657,7 @@ pub fn spawn_new_window() -> Result<(), AppError> {
 /// 2. Starts a background thread to probe Matroska subtitle streams for `Open Subtitles from Video`.
 pub(crate) fn on_video_attached(app: &mut EditorApp) {
     app.shell.file_menu.video_has_subtitles = false;
+    app.ensure_default_untitled_line();
     if let Some(vpath) = app.video_path.clone() {
         let video_mat = app.shell.video_details.ycbcr_matrix;
         if video_mat != YCbCrMatrix::None {

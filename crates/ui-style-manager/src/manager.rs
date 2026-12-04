@@ -6,6 +6,7 @@ use ass_core::{AssStyle, EditCommand, ScriptFile};
 use egui::{Color32, Pos2, RichText, Role, ScrollArea, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use i18n_catalog::Catalog;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use style_editor::{duplicate_style, prepare_delete_style, sort_styles};
@@ -482,11 +483,17 @@ where
     }
 }
 
-const fn conflict_policy_label(policy: ConflictPolicy) -> &'static str {
+fn conflict_policy_label(policy: ConflictPolicy, catalog: &Catalog) -> &'static str {
     match policy {
-        ConflictPolicy::Overwrite => "Overwrite",
-        ConflictPolicy::RenameWithSuffix => "Rename (suffix)",
-        ConflictPolicy::Skip => "Skip existing",
+        ConflictPolicy::Overwrite => catalog
+            .get("dlg-styles-conflict-overwrite")
+            .unwrap_or("Overwrite"),
+        ConflictPolicy::RenameWithSuffix => catalog
+            .get("dlg-styles-conflict-rename")
+            .unwrap_or("Rename (suffix)"),
+        ConflictPolicy::Skip => catalog
+            .get("dlg-styles-conflict-skip")
+            .unwrap_or("Skip existing"),
     }
 }
 
@@ -514,7 +521,11 @@ pub fn show_styles_manager(
 
     // 1. Catalog selector & Conflict policy bar
     ui.horizontal_wrapped(|ui| {
-        let cat_lbl = ui.label("Catalog:");
+        let cat_lbl = ui.label(
+            catalog
+                .get("dlg-styles-catalog-label")
+                .unwrap_or("Catalog:"),
+        );
         let mut switched_catalog: Option<String> = None;
         let cat_cb = egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
             .selected_text(&state.active_catalog)
@@ -534,15 +545,39 @@ pub fn show_styles_manager(
                 .and_then(|c| if c.styles.is_empty() { None } else { Some(0) });
         }
 
+        let new_cat_a11y = catalog
+            .get("dlg-styles-new-catalog-a11y")
+            .unwrap_or("New catalog name");
         ui.add(
             egui::TextEdit::singleline(&mut state.new_catalog_name)
-                .hint_text("New catalog...")
+                .hint_text(
+                    catalog
+                        .get("dlg-styles-new-catalog-hint")
+                        .unwrap_or("New catalog..."),
+                )
                 .desired_width(110.0),
         )
-        .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "New catalog name"));
-        if ui.button("New Catalog").clicked() {
+        .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, new_cat_a11y));
+        if ui
+            .button(
+                catalog
+                    .get("dlg-styles-new-catalog-btn")
+                    .unwrap_or("New Catalog"),
+            )
+            .clicked()
+        {
             let name = if state.new_catalog_name.trim().is_empty() {
-                format!("Catalog {}", state.catalogs.len() + 1)
+                let mut num_buf = String::new();
+                let _ = write!(num_buf, "{}", state.catalogs.len() + 1);
+                let mut gen_name = String::new();
+                if !catalog.format_into(
+                    "dlg-styles-catalog-prefix",
+                    &[("num", &num_buf)],
+                    &mut gen_name,
+                ) {
+                    let _ = write!(gen_name, "Catalog {num_buf}");
+                }
+                gen_name
             } else {
                 state.new_catalog_name.trim().to_owned()
             };
@@ -550,13 +585,25 @@ pub fn show_styles_manager(
                 state.new_catalog_name.clear();
             }
         }
-        if ui.button("Delete Catalog").clicked() {
+        if ui
+            .button(
+                catalog
+                    .get("dlg-styles-delete-catalog-btn")
+                    .unwrap_or("Delete Catalog"),
+            )
+            .clicked()
+        {
             let _ = state.delete_active_catalog();
         }
         ui.separator();
-        let conflict_lbl = ui.label("On conflict:");
+        let conflict_lbl = ui.label(
+            catalog
+                .get("dlg-styles-on-conflict")
+                .unwrap_or("On conflict:"),
+        );
+        let cur_conflict_lbl = conflict_policy_label(state.conflict_policy, catalog);
         let conflict_cb = egui::ComboBox::from_id_salt("hlouis_style_mgr_conflict")
-            .selected_text(conflict_policy_label(state.conflict_policy))
+            .selected_text(cur_conflict_lbl)
             .width(120.0)
             .show_ui(ui, |ui| {
                 for p in [
@@ -564,7 +611,11 @@ pub fn show_styles_manager(
                     ConflictPolicy::Overwrite,
                     ConflictPolicy::Skip,
                 ] {
-                    ui.selectable_value(&mut state.conflict_policy, p, conflict_policy_label(p));
+                    ui.selectable_value(
+                        &mut state.conflict_policy,
+                        p,
+                        conflict_policy_label(p, catalog),
+                    );
                 }
             });
         conflict_cb.response.labelled_by(conflict_lbl.id);
@@ -574,16 +625,31 @@ pub fn show_styles_manager(
 
     // 2. Pending in-use delete warning banner
     if let Some(pending) = state.pending_delete.clone() {
-        ui.group(|ui| {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!(
-                    "Style '{}' is used by {} dialogue line(s). Delete anyway?",
-                    pending.style_name, pending.in_use_count
-                ),
+        let mut count_buf = String::new();
+        let _ = write!(count_buf, "{}", pending.in_use_count);
+        let mut warn_msg = String::new();
+        if !catalog.format_into(
+            "dlg-styles-delete-confirm",
+            &[("name", pending.style_name.as_str()), ("count", &count_buf)],
+            &mut warn_msg,
+        ) {
+            let _ = write!(
+                warn_msg,
+                "Style '{}' is used by {} dialogue line(s). Delete anyway?",
+                pending.style_name, pending.in_use_count
             );
+        }
+        ui.group(|ui| {
+            ui.colored_label(ui.visuals().warn_fg_color, warn_msg);
             ui.horizontal(|ui| {
-                if ui.button("Delete Anyway").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("dlg-styles-delete-anyway")
+                            .unwrap_or("Delete Anyway"),
+                    )
+                    .clicked()
+                {
                     match prepare_delete_style(script, &pending.style_name) {
                         Ok(plan) => {
                             action = StyleManagerUiAction::CommitScriptEdit {
@@ -617,7 +683,14 @@ pub fn show_styles_manager(
     if state.import_panel.open {
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Import Styles from Script").strong());
+                ui.label(
+                    RichText::new(
+                        catalog
+                            .get("dlg-styles-import-title")
+                            .unwrap_or("Import Styles from Script"),
+                    )
+                    .strong(),
+                );
                 if ui
                     .button(catalog.get("btn-close").unwrap_or("Close"))
                     .clicked()
@@ -627,13 +700,20 @@ pub fn show_styles_manager(
             });
             if state.headless_import_fallback {
                 ui.horizontal(|ui| {
-                    let path_lbl = ui.label("Script path:");
+                    let path_lbl = ui.label(
+                        catalog
+                            .get("dlg-styles-import-path")
+                            .unwrap_or("Script path:"),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut state.import_panel.source_path)
                             .desired_width(260.0),
                     )
                     .labelled_by(path_lbl.id);
-                    if ui.button("Load").clicked() {
+                    if ui
+                        .button(catalog.get("dlg-styles-import-load").unwrap_or("Load"))
+                        .clicked()
+                    {
                         let path = PathBuf::from(state.import_panel.source_path.trim());
                         if let Err(err) = state.load_import_script_file(&path) {
                             state.import_panel.status = Some(err);
@@ -643,13 +723,29 @@ pub fn show_styles_manager(
             }
             if !state.import_panel.loaded_styles.is_empty() {
                 ui.horizontal(|ui| {
-                    if ui.button("Select All").clicked() {
+                    if ui
+                        .button(catalog.get("dlg-styles-select-all").unwrap_or("Select All"))
+                        .clicked()
+                    {
                         state.import_panel.selected.fill(true);
                     }
-                    if ui.button("Select None").clicked() {
+                    if ui
+                        .button(
+                            catalog
+                                .get("dlg-styles-select-none")
+                                .unwrap_or("Select None"),
+                        )
+                        .clicked()
+                    {
                         state.import_panel.selected.fill(false);
                     }
-                    if ui.button("Import Selected").clicked()
+                    if ui
+                        .button(
+                            catalog
+                                .get("dlg-styles-import-selected")
+                                .unwrap_or("Import Selected"),
+                        )
+                        .clicked()
                         && let Some(act) = state.build_import_command(script)
                     {
                         action = act;
@@ -689,9 +785,22 @@ pub fn show_styles_manager(
     clamp_selection(&mut state.selected_script, script_styles.len());
 
     ui.columns(2, |cols| {
+        let mut count_buf = String::with_capacity(16);
+        let mut hdr_buf = String::with_capacity(48);
+        let mut row_buf = String::with_capacity(64);
+        let mut size_buf = String::with_capacity(16);
         // Left column: Storage
         cols[0].group(|ui| {
-            ui.label(RichText::new(format!("Storage ({storage_len})")).strong());
+            let _ = write!(count_buf, "{storage_len}");
+            if !catalog.format_into(
+                "dlg-styles-storage-heading",
+                &[("count", &count_buf)],
+                &mut hdr_buf,
+            ) {
+                hdr_buf.clear();
+                let _ = write!(hdr_buf, "Storage ({storage_len})");
+            }
+            ui.label(RichText::new(hdr_buf.as_str()).strong());
             let mut clicked_storage: Option<usize> = None;
             let mut double_clicked_storage: Option<usize> = None;
             ScrollArea::vertical()
@@ -701,13 +810,15 @@ pub fn show_styles_manager(
                     if let Some(cat) = state.active_catalog_ref() {
                         for (i, st) in cat.styles.iter().enumerate() {
                             let sel = state.selected_storage == Some(i);
-                            let label = format!(
+                            row_buf.clear();
+                            let _ = write!(
+                                row_buf,
                                 "{}  ({} {:.0}pt)",
                                 st.name(),
                                 st.fontname(),
                                 st.fontsize()
                             );
-                            let resp = ui.selectable_label(sel, label);
+                            let resp = ui.selectable_label(sel, row_buf.as_str());
                             if resp.clicked() {
                                 clicked_storage = Some(i);
                             }
@@ -736,7 +847,14 @@ pub fn show_styles_manager(
             let has_storage_sel = state.selected_storage.is_some_and(|i| i < storage_len);
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(has_storage_sel, egui::Button::new("Copy to Script >>"))
+                    .add_enabled(
+                        has_storage_sel,
+                        egui::Button::new(
+                            catalog
+                                .get("dlg-styles-copy-script-btn")
+                                .unwrap_or("Copy to Script >>"),
+                        ),
+                    )
                     .clicked()
                     && let Some(i) = state.selected_storage
                     && let Some(st) = state
@@ -841,29 +959,49 @@ pub fn show_styles_manager(
                 let can_down = state
                     .selected_storage
                     .is_some_and(|i| i + 1 < storage_len_now);
-                if move_icon_button(ui, MoveIcon::Top, can_up, "Move to Top")
-                    && let Some(i) = state.selected_storage
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Top,
+                    can_up,
+                    catalog.get("dlg-styles-move-top").unwrap_or("Move to Top"),
+                ) && let Some(i) = state.selected_storage
                 {
                     let _ = state.move_storage_style(i, 0);
                 }
-                if move_icon_button(ui, MoveIcon::Up, can_up, "Move Up")
-                    && let Some(i) = state.selected_storage
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Up,
+                    can_up,
+                    catalog.get("dlg-styles-move-up").unwrap_or("Move Up"),
+                ) && let Some(i) = state.selected_storage
                 {
                     let _ = state.move_storage_style(i, i - 1);
                 }
-                if move_icon_button(ui, MoveIcon::Down, can_down, "Move Down")
-                    && let Some(i) = state.selected_storage
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Down,
+                    can_down,
+                    catalog.get("dlg-styles-move-down").unwrap_or("Move Down"),
+                ) && let Some(i) = state.selected_storage
                 {
                     let _ = state.move_storage_style(i, i + 1);
                 }
-                if move_icon_button(ui, MoveIcon::Bottom, can_down, "Move to Bottom")
-                    && let Some(i) = state.selected_storage
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Bottom,
+                    can_down,
+                    catalog
+                        .get("dlg-styles-move-bottom")
+                        .unwrap_or("Move to Bottom"),
+                ) && let Some(i) = state.selected_storage
                     && storage_len_now > 0
                 {
                     let _ = state.move_storage_style(i, storage_len_now - 1);
                 }
                 ui.add_space(4.0);
-                if ui.button("Sort").clicked()
+                if ui
+                    .button(catalog.get("dlg-styles-sort").unwrap_or("Sort"))
+                    .clicked()
                     && let Some(cat) = state.active_catalog_mut()
                 {
                     cat.styles.sort_by_key(|a| a.name().to_lowercase());
@@ -874,14 +1012,25 @@ pub fn show_styles_manager(
 
         // Right column: Current Script
         cols[1].group(|ui| {
+            count_buf.clear();
+            let _ = write!(count_buf, "{}", script_styles.len());
+            if !catalog.format_into(
+                "dlg-styles-script-heading",
+                &[("count", &count_buf)],
+                &mut hdr_buf,
+            ) {
+                hdr_buf.clear();
+                let _ = write!(hdr_buf, "Current Script ({})", script_styles.len());
+            }
             if state.second_sub_available {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Current Script ({})", script_styles.len())).strong(),
-                    );
+                    ui.label(RichText::new(hdr_buf.as_str()).strong());
                     ui.separator();
                     if ui
-                        .selectable_label(!state.target_second_sub, "Main")
+                        .selectable_label(
+                            !state.target_second_sub,
+                            catalog.get("dlg-styles-main-target").unwrap_or("Main"),
+                        )
                         .clicked()
                         && state.target_second_sub
                     {
@@ -889,7 +1038,10 @@ pub fn show_styles_manager(
                         state.selected_script = None;
                     }
                     if ui
-                        .selectable_label(state.target_second_sub, "Second")
+                        .selectable_label(
+                            state.target_second_sub,
+                            catalog.get("dlg-styles-second-target").unwrap_or("Second"),
+                        )
                         .clicked()
                         && !state.target_second_sub
                     {
@@ -898,9 +1050,7 @@ pub fn show_styles_manager(
                     }
                 });
             } else {
-                ui.label(
-                    RichText::new(format!("Current Script ({})", script_styles.len())).strong(),
-                );
+                ui.label(RichText::new(hdr_buf.as_str()).strong());
             }
             ScrollArea::vertical()
                 .id_salt("hlouis_style_mgr_script_scroll")
@@ -909,22 +1059,51 @@ pub fn show_styles_manager(
                     for (i, st) in script_styles.iter().enumerate() {
                         let sel = state.selected_script == Some(i);
                         let used = usage.get(st.name()).copied().unwrap_or(0);
-                        let label = if used == 0 {
-                            format!(
-                                "{}  ({} {:.0}pt, unused)",
-                                st.name(),
-                                st.fontname(),
-                                st.fontsize()
-                            )
+                        size_buf.clear();
+                        let _ = write!(size_buf, "{:.0}", st.fontsize());
+                        if used == 0 {
+                            if !catalog.format_into(
+                                "dlg-styles-row-unused",
+                                &[
+                                    ("name", st.name()),
+                                    ("font", st.fontname()),
+                                    ("size", &size_buf),
+                                ],
+                                &mut row_buf,
+                            ) {
+                                row_buf.clear();
+                                let _ = write!(
+                                    row_buf,
+                                    "{}  ({} {}pt, unused)",
+                                    st.name(),
+                                    st.fontname(),
+                                    size_buf
+                                );
+                            }
                         } else {
-                            format!(
-                                "{}  ({} {:.0}pt, {used} lines)",
-                                st.name(),
-                                st.fontname(),
-                                st.fontsize()
-                            )
-                        };
-                        let resp = ui.selectable_label(sel, label);
+                            count_buf.clear();
+                            let _ = write!(count_buf, "{used}");
+                            if !catalog.format_into(
+                                "dlg-styles-row-used",
+                                &[
+                                    ("name", st.name()),
+                                    ("font", st.fontname()),
+                                    ("size", &size_buf),
+                                    ("count", &count_buf),
+                                ],
+                                &mut row_buf,
+                            ) {
+                                row_buf.clear();
+                                let _ = write!(
+                                    row_buf,
+                                    "{}  ({} {}pt, {used} lines)",
+                                    st.name(),
+                                    st.fontname(),
+                                    size_buf
+                                );
+                            }
+                        }
+                        let resp = ui.selectable_label(sel, row_buf.as_str());
                         if resp.clicked() {
                             state.selected_script = Some(i);
                         }
@@ -941,7 +1120,14 @@ pub fn show_styles_manager(
                 .is_some_and(|i| i < script_styles.len());
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(has_script_sel, egui::Button::new("<< Copy to Storage"))
+                    .add_enabled(
+                        has_script_sel,
+                        egui::Button::new(
+                            catalog
+                                .get("dlg-styles-copy-storage-btn")
+                                .unwrap_or("<< Copy to Storage"),
+                        ),
+                    )
                     .clicked()
                     && let Some(i) = state.selected_script
                     && let Some(st) = script_styles.get(i)
@@ -1035,7 +1221,11 @@ pub fn show_styles_manager(
                     && ui
                         .add_enabled(
                             has_script_sel,
-                            egui::Button::new("Copy style to the other subtitle"),
+                            egui::Button::new(
+                                catalog
+                                    .get("dlg-styles-copy-other")
+                                    .unwrap_or("Copy style to the other subtitle"),
+                            ),
                         )
                         .clicked()
                     && let Some(i) = state.selected_script
@@ -1058,8 +1248,12 @@ pub fn show_styles_manager(
                 let script_len = script_styles.len();
                 let can_up = state.selected_script.is_some_and(|i| i > 0);
                 let can_down = state.selected_script.is_some_and(|i| i + 1 < script_len);
-                if move_icon_button(ui, MoveIcon::Top, can_up, "Move to Top")
-                    && let Some(i) = state.selected_script
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Top,
+                    can_up,
+                    catalog.get("dlg-styles-move-top").unwrap_or("Move to Top"),
+                ) && let Some(i) = state.selected_script
                     && let Some(command) = move_script_style(script, i, 0)
                 {
                     state.selected_script = Some(0);
@@ -1068,8 +1262,12 @@ pub fn show_styles_manager(
                         command,
                     };
                 }
-                if move_icon_button(ui, MoveIcon::Up, can_up, "Move Up")
-                    && let Some(i) = state.selected_script
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Up,
+                    can_up,
+                    catalog.get("dlg-styles-move-up").unwrap_or("Move Up"),
+                ) && let Some(i) = state.selected_script
                     && let Some(command) = move_script_style(script, i, i - 1)
                 {
                     state.selected_script = Some(i - 1);
@@ -1078,8 +1276,12 @@ pub fn show_styles_manager(
                         command,
                     };
                 }
-                if move_icon_button(ui, MoveIcon::Down, can_down, "Move Down")
-                    && let Some(i) = state.selected_script
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Down,
+                    can_down,
+                    catalog.get("dlg-styles-move-down").unwrap_or("Move Down"),
+                ) && let Some(i) = state.selected_script
                     && let Some(command) = move_script_style(script, i, i + 1)
                 {
                     state.selected_script = Some(i + 1);
@@ -1088,8 +1290,14 @@ pub fn show_styles_manager(
                         command,
                     };
                 }
-                if move_icon_button(ui, MoveIcon::Bottom, can_down, "Move to Bottom")
-                    && let Some(i) = state.selected_script
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Bottom,
+                    can_down,
+                    catalog
+                        .get("dlg-styles-move-bottom")
+                        .unwrap_or("Move to Bottom"),
+                ) && let Some(i) = state.selected_script
                     && script_len > 0
                     && let Some(command) = move_script_style(script, i, script_len - 1)
                 {
@@ -1100,7 +1308,10 @@ pub fn show_styles_manager(
                     };
                 }
                 ui.add_space(4.0);
-                if ui.button("Sort").clicked() {
+                if ui
+                    .button(catalog.get("dlg-styles-sort").unwrap_or("Sort"))
+                    .clicked()
+                {
                     match sort_styles(script) {
                         Ok(command) => {
                             state.status_message = Some("Sorted script styles.".to_owned());
@@ -1175,5 +1386,67 @@ mod tests {
             "expected surfaced error message, got: {msg}"
         );
         assert!(state.catalogs.iter().any(|c| c.name == "Blocked"));
+    }
+
+    #[test]
+    fn styles_manager_renders_vietnamese_labels_without_english_leaks() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use i18n_catalog::Locale;
+
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let script = ScriptFile::new_default();
+        let mut state = StyleManagerState::new_in_memory();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(760.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let _ = show_styles_manager(ui, &mut state, &script, &cat_vi);
+            });
+        harness.run();
+
+        for expected in [
+            "Bộ sưu tập:",
+            "Tạo bộ mới",
+            "Xóa bộ",
+            "Khi trùng tên:",
+            "Chép sang kịch bản >>",
+            "<< Chép vào thư viện",
+            "Sắp xếp",
+        ] {
+            assert!(
+                harness.query_all_by_label(expected).next().is_some(),
+                "missing Vietnamese label {expected:?} in Styles Manager"
+            );
+        }
+        assert!(
+            harness
+                .query_all_by_value("Đổi tên (thêm hậu tố)")
+                .next()
+                .is_some(),
+            "missing Vietnamese conflict policy value in Styles Manager"
+        );
+        for leaked in [
+            "Catalog:",
+            "New Catalog",
+            "Delete Catalog",
+            "On conflict:",
+            "Rename (suffix)",
+            "Copy to Script >>",
+            "<< Copy to Storage",
+            "Sort",
+        ] {
+            assert!(
+                harness.query_all_by_label(leaked).next().is_none()
+                    && harness.query_all_by_value(leaked).next().is_none(),
+                "found English leak {leaked:?} in Vietnamese Styles Manager"
+            );
+        }
     }
 }

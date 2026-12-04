@@ -378,13 +378,42 @@ impl EditorApp {
         app
     }
 
-    /// Resets the editor to a fresh blank ASS script.
-    pub fn new_script(&mut self) {
+    /// Returns a fresh untitled ASS script pre-populated with one blank `0:00:00.00 -> 0:00:05.00`
+    /// dialogue row (`Default`, `""`) so fresh windows and video-first launches start ready to edit.
+    #[must_use]
+    pub fn default_untitled_script() -> ScriptFile {
         let mut script = ScriptFile::new_default();
         script.ensure_events_section_mut().insert_event(
             0,
             AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(500), ""),
         );
+        script
+    }
+
+    /// Inserts the default blank `0:00:00.00 -> 0:00:05.00` dialogue row when the active script
+    /// is still an untouched, empty `Untitled` document (`0` events, no path, not dirty, empty undo).
+    pub(crate) fn ensure_default_untitled_line(&mut self) {
+        if self.current_path.is_none()
+            && !self.shell.doc.is_dirty()
+            && self.shell.doc.undo_len() == 0
+            && self.shell.doc.script().events().count() == 0
+        {
+            let mut script = self.shell.doc.script().clone();
+            script.ensure_events_section_mut().insert_event(
+                0,
+                AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(500), ""),
+            );
+            self.shell.doc = DocumentController::new(script);
+            if self.shell.script_name.is_empty() {
+                "Untitled.ass".clone_into(&mut self.shell.script_name);
+            }
+            self.sync_ui_from_doc();
+        }
+    }
+
+    /// Resets the editor to a fresh blank ASS script.
+    pub fn new_script(&mut self) {
+        let script = Self::default_untitled_script();
         self.shell.doc = DocumentController::new(script);
         self.transport.invalidate();
         self.visual_drag.invalidate();
@@ -908,6 +937,14 @@ impl EditorApp {
             || self.shell.command_palette_open
     }
 
+    /// Alias of [`Self::has_open_modal_dialog`] exposing unified modal-open state to native
+    /// windowing layers (e.g. disabling main caption buttons while an egui modal is active).
+    #[inline]
+    #[must_use]
+    pub fn has_any_modal_open(&self) -> bool {
+        self.has_open_modal_dialog()
+    }
+
     /// Handles a window close request:
     /// - With Auto Save on and a file path: saves dirty subtitle(s) directly without asking.
     /// - With Auto Save on and an untitled dirty file: opens Save As (cancel aborts close).
@@ -1067,14 +1104,20 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Loads persisted [`AppSettings`] from `path` and syncs theme/language live.
-    pub fn load_settings(&mut self, path: &Path) -> Result<(), AppError> {
-        let raw = fs::read_to_string(path)?;
-        let loaded = AppSettings::load_json(&raw).map_err(|e| AppError::Settings(e.to_string()))?;
+    /// Applies already-parsed [`AppSettings`] loaded from `path` (avoids reading JSON twice
+    /// during native startup) and syncs theme/language/grid live.
+    pub fn apply_preloaded_settings(&mut self, path: &Path, loaded: AppSettings) {
         self.ui_state_persist.reset_baseline(&loaded);
         self.shell.settings = loaded;
         self.settings_path = Some(path.to_path_buf());
         self.apply_settings_to_shell();
+    }
+
+    /// Loads persisted [`AppSettings`] from `path` and syncs theme/language live.
+    pub fn load_settings(&mut self, path: &Path) -> Result<(), AppError> {
+        let raw = fs::read_to_string(path)?;
+        let loaded = AppSettings::load_json(&raw).map_err(|e| AppError::Settings(e.to_string()))?;
+        self.apply_preloaded_settings(path, loaded);
         Ok(())
     }
 

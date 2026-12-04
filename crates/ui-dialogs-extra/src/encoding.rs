@@ -5,7 +5,6 @@
 
 use ass_core::charset::{DetectedEncoding, decode_bytes};
 use egui::{Align, Key, Modifiers, RichText, ScrollArea, Ui};
-use encoding_rs::Encoding;
 use i18n_catalog::Catalog;
 use std::path::PathBuf;
 
@@ -71,44 +70,10 @@ pub const ENCODING_CHOICES: &[(&str, &str)] = &[
     ("windows-1252", "Western (Windows-1252)"),
 ];
 
-/// RFC 1456 VISCII mapping table for byte values `0x80..=0xFF`.
-const VISCII_HIGH_TABLE: [char; 128] = [
-    '\u{1EA0}', '\u{1EAE}', '\u{1EB0}', '\u{1EB6}', '\u{1EA4}', '\u{1EA6}', '\u{1EA8}', '\u{1EAC}',
-    '\u{1EBC}', '\u{1EB8}', '\u{1EBE}', '\u{1EC0}', '\u{1EC2}', '\u{1EC4}', '\u{1EC6}', '\u{1ED0}',
-    '\u{1ED2}', '\u{1ED4}', '\u{1ED6}', '\u{1ED8}', '\u{1EE2}', '\u{1EDA}', '\u{1EDC}', '\u{1EDE}',
-    '\u{1ECA}', '\u{1ECE}', '\u{1ECC}', '\u{1EC8}', '\u{1EE6}', '\u{0168}', '\u{1EE4}', '\u{1EF2}',
-    '\u{00D5}', '\u{1EAF}', '\u{1EB1}', '\u{1EB7}', '\u{1EA5}', '\u{1EA7}', '\u{1EA9}', '\u{1EAD}',
-    '\u{1EBD}', '\u{1EB9}', '\u{1EBF}', '\u{1EC1}', '\u{1EC3}', '\u{1EC5}', '\u{1EC7}', '\u{1ED1}',
-    '\u{1ED3}', '\u{1ED5}', '\u{1ED7}', '\u{1EE0}', '\u{01A0}', '\u{1ED9}', '\u{1EDD}', '\u{1EDF}',
-    '\u{1ECB}', '\u{1EF0}', '\u{1EE8}', '\u{1EEA}', '\u{1EEC}', '\u{01A1}', '\u{1EDB}', '\u{01AF}',
-    '\u{00C0}', '\u{00C1}', '\u{00C2}', '\u{00C3}', '\u{1EA2}', '\u{0102}', '\u{1EB3}', '\u{1EB5}',
-    '\u{00C8}', '\u{00C9}', '\u{00CA}', '\u{1EBA}', '\u{00CC}', '\u{00CD}', '\u{0128}', '\u{1EF3}',
-    '\u{0110}', '\u{1EE9}', '\u{00D2}', '\u{00D3}', '\u{00D4}', '\u{1EA1}', '\u{1EF7}', '\u{1EEB}',
-    '\u{1EED}', '\u{00D9}', '\u{00DA}', '\u{1EF9}', '\u{1EF5}', '\u{00DD}', '\u{1EE1}', '\u{01B0}',
-    '\u{00E0}', '\u{00E1}', '\u{00E2}', '\u{00E3}', '\u{1EA3}', '\u{0103}', '\u{1EEF}', '\u{1EAB}',
-    '\u{00E8}', '\u{00E9}', '\u{00EA}', '\u{1EBB}', '\u{00EC}', '\u{00ED}', '\u{0129}', '\u{1EC9}',
-    '\u{0111}', '\u{1EF1}', '\u{00F2}', '\u{00F3}', '\u{00F4}', '\u{00F5}', '\u{1ECF}', '\u{1ECD}',
-    '\u{1EE5}', '\u{00F9}', '\u{00FA}', '\u{0169}', '\u{1EE7}', '\u{00FD}', '\u{1EE3}', '\u{1EEE}',
-];
-
 /// Decodes raw bytes as RFC 1456 VISCII (including the 6 Vietnamese C0 code points).
 #[must_use]
 pub fn decode_viscii(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        let ch = match b {
-            0x02 => '\u{1EB2}', // Ẳ
-            0x05 => '\u{1EB4}', // Ẵ
-            0x06 => '\u{1EAA}', // Ẫ
-            0x14 => '\u{1EF6}', // Ỷ
-            0x19 => '\u{1EF8}', // Ỹ
-            0x1E => '\u{1EF4}', // Ỵ
-            0x00..=0x7F => char::from(b),
-            0x80..=0xFF => VISCII_HIGH_TABLE[usize::from(b - 0x80)],
-        };
-        out.push(ch);
-    }
-    out
+    subtitle_formats::decode_viscii(bytes)
 }
 
 /// Result of inspecting raw subtitle file bytes on open.
@@ -144,72 +109,16 @@ pub fn inspect_charset(bytes: &[u8]) -> CharsetInspection {
     }
 }
 
-fn decode_utf32(bytes: &[u8], be: bool) -> (String, bool) {
-    let mut out = String::with_capacity(bytes.len() / 4);
-    let mut had_errors = !bytes.len().is_multiple_of(4);
-    for &chunk in bytes.as_chunks::<4>().0 {
-        let code = if be {
-            u32::from_be_bytes(chunk)
-        } else {
-            u32::from_le_bytes(chunk)
-        };
-        if let Some(ch) = char::from_u32(code) {
-            if ch != '\u{FEFF}' || !out.is_empty() {
-                out.push(ch);
-            }
-        } else {
-            out.push('\u{FFFD}');
-            had_errors = true;
-        }
-    }
-    (out, had_errors)
-}
-
 /// Decodes `bytes` with the named encoding (`"Local"`, `"VISCII"`, UTF-16/32, or any WHATWG
-/// `encoding_rs` label).
+/// `encoding_rs` label) via [`subtitle_formats::decode_subtitle_with_label`].
 #[must_use]
 pub fn decode_with_encoding(bytes: &[u8], label: &str) -> (String, bool) {
-    if label.eq_ignore_ascii_case("VISCII") {
-        return (decode_viscii(bytes), false);
+    if let Ok((cow, _, _, warn)) = subtitle_formats::decode_subtitle_with_label(bytes, label) {
+        (cow.into_owned(), warn.is_some())
+    } else {
+        let (cow, _, had_errors) = encoding_rs::UTF_8.decode(bytes);
+        (cow.into_owned(), had_errors)
     }
-    if label.eq_ignore_ascii_case("Local") {
-        // System ANSI fallback: windows-1252 on Windows, UTF-8 on Unix-like systems.
-        let enc = if cfg!(windows) {
-            encoding_rs::WINDOWS_1252
-        } else {
-            encoding_rs::UTF_8
-        };
-        let (cow, _, had_errors) = enc.decode(bytes);
-        return (cow.into_owned(), had_errors);
-    }
-    if label.eq_ignore_ascii_case("UTF-16") {
-        let enc = if bytes.starts_with(&[0xFE, 0xFF]) {
-            encoding_rs::UTF_16BE
-        } else {
-            encoding_rs::UTF_16LE
-        };
-        let (cow, _, had_errors) = enc.decode(bytes);
-        return (cow.into_owned(), had_errors);
-    }
-    if label.eq_ignore_ascii_case("UTF-32BE") {
-        return decode_utf32(bytes, true);
-    }
-    if label.eq_ignore_ascii_case("UTF-32LE") {
-        return decode_utf32(bytes, false);
-    }
-    if label.eq_ignore_ascii_case("UTF-32") {
-        let be = bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]);
-        return decode_utf32(bytes, be);
-    }
-    let mapped = match label.to_ascii_uppercase().as_str() {
-        "UHC" => "EUC-KR",
-        "ISO-8859-11" | "TIS-620" => "windows-874",
-        "GB2312" => "GBK",
-        _ => label,
-    };
-    let enc = Encoding::for_label(mapped.as_bytes()).unwrap_or(encoding_rs::UTF_8);
-    let (cow, _, had_errors) = enc.decode(bytes);
-    (cow.into_owned(), had_errors)
 }
 
 /// Computes a safe preview byte prefix length (`<= max_len`) that avoids slicing in the middle
@@ -226,11 +135,15 @@ fn preview_sample_len(bytes: &[u8], max_len: usize, encoding: &str) -> usize {
     }
     let is_utf16 = encoding.eq_ignore_ascii_case("UTF-16")
         || encoding.eq_ignore_ascii_case("UTF-16LE")
-        || encoding.eq_ignore_ascii_case("UTF-16BE");
+        || encoding.eq_ignore_ascii_case("UTF-16BE")
+        || (encoding.eq_ignore_ascii_case("Local")
+            && (bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])));
     if is_utf16 {
         let aligned = max_len & !1;
         let is_be = encoding.eq_ignore_ascii_case("UTF-16BE")
-            || (encoding.eq_ignore_ascii_case("UTF-16") && bytes.starts_with(&[0xFE, 0xFF]));
+            || ((encoding.eq_ignore_ascii_case("UTF-16")
+                || encoding.eq_ignore_ascii_case("Local"))
+                && bytes.starts_with(&[0xFE, 0xFF]));
         let pat = if is_be {
             [0x00u8, b'\n']
         } else {
@@ -250,7 +163,11 @@ fn preview_sample_len(bytes: &[u8], max_len: usize, encoding: &str) -> usize {
     }
     if encoding.eq_ignore_ascii_case("UTF-8")
         || encoding.eq_ignore_ascii_case("UTF8")
-        || (encoding.eq_ignore_ascii_case("Local") && !cfg!(windows))
+        || (encoding.eq_ignore_ascii_case("Local")
+            && (bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+                || !cfg!(windows)
+                || subtitle_formats::resolve_local_encoding() == encoding_rs::UTF_8
+                || std::str::from_utf8(&bytes[..max_len.saturating_sub(4)]).is_ok()))
     {
         let mut start = max_len;
         let floor = max_len.saturating_sub(4);
@@ -666,5 +583,20 @@ mod tests {
         harness.key_press(Key::Escape);
         harness.run();
         assert_eq!(state.borrow().1, ChooseEncodingAction::Cancel);
+    }
+
+    #[test]
+    fn local_encoding_honors_bom_utf8_and_os_ansi_bytes() {
+        let (bom_text, bom_err) = decode_with_encoding(b"\xEF\xBB\xBFXin ch\xC3\xA0o", "Local");
+        assert_eq!(bom_text, "Xin chào");
+        assert!(!bom_err);
+
+        let (utf8_text, utf8_err) = decode_with_encoding("Tiếng Việt".as_bytes(), "local");
+        assert_eq!(utf8_text, "Tiếng Việt");
+        assert!(!utf8_err);
+
+        let cp1258 = b"1\n00:00:01,000 --> 00:00:02,000\nXin ch\xE0o Vi\xEA\xF2t\n";
+        let (decoded, _) = decode_with_encoding(cp1258, "Local");
+        assert!(decoded.contains("00:00:01,000 --> 00:00:02,000"));
     }
 }

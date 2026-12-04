@@ -3,9 +3,10 @@
 //! subtitles on the video, audio playback in sync (with pitch-preserving variable speed and
 //! 10-band graphic EQ), waveform/spectrum, grid and edit box.
 
+mod win32_window;
+
 use app_core::EditorApp;
 use app_native::{InstantClock, NativeAudioControl, native_editor_with_gpu_and_control};
-use ass_core::ScriptFile;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,18 +23,73 @@ fn detect_system_is_dark() -> bool {
     !matches!(dark_light::detect(), Ok(dark_light::Mode::Light))
 }
 
-fn load_startup_settings(app: &mut EditorApp, path: PathBuf) -> bool {
-    match app.load_settings(&path) {
-        Ok(()) => false,
-        Err(app_core::AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            app.settings_path = Some(path);
-            true
-        }
-        Err(e) => {
-            app.notify_error(format!("Settings could not be loaded: {e}"));
-            false
-        }
+struct PreloadedSettings {
+    path: PathBuf,
+    loaded: Option<settings::AppSettings>,
+    first_run: bool,
+    error: Option<String>,
+}
+
+fn preload_startup_settings(path: PathBuf) -> PreloadedSettings {
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => match settings::AppSettings::load_json(&raw) {
+            Ok(loaded) => PreloadedSettings {
+                path,
+                loaded: Some(loaded),
+                first_run: false,
+                error: None,
+            },
+            Err(e) => PreloadedSettings {
+                path,
+                loaded: None,
+                first_run: false,
+                error: Some(format!("Settings could not be loaded: {e}")),
+            },
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PreloadedSettings {
+            path,
+            loaded: None,
+            first_run: true,
+            error: None,
+        },
+        Err(e) => PreloadedSettings {
+            path,
+            loaded: None,
+            first_run: false,
+            error: Some(format!("Settings could not be loaded: {e}")),
+        },
     }
+}
+
+fn apply_preloaded_startup_settings(app: &mut EditorApp, pre: PreloadedSettings) -> bool {
+    if let Some(loaded) = pre.loaded {
+        app.apply_preloaded_settings(&pre.path, loaded);
+        false
+    } else if pre.first_run {
+        app.settings_path = Some(pre.path);
+        true
+    } else {
+        if let Some(err) = pre.error {
+            app.notify_error(err);
+        }
+        false
+    }
+}
+
+struct EditorShellConfig {
+    files: Vec<PathBuf>,
+    gpu: Option<egui_wgpu::RenderState>,
+    os_is_dark: bool,
+    preloaded_settings: Option<PreloadedSettings>,
+    normal_rect: win32_window::NormalWindowRect,
+    initial_maximized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupPhase {
+    Pending,
+    FirstFrameRendered,
+    RecoveryChecked,
 }
 
 struct EditorShell {
@@ -41,7 +97,7 @@ struct EditorShell {
     audio_ctrl: NativeAudioControl,
     clock: InstantClock,
     startup: Vec<PathBuf>,
-    startup_done: bool,
+    startup_phase: StartupPhase,
     last_titlebar_dark: Option<bool>,
     titlebar_sync_frames: u8,
     last_title: String,
@@ -50,19 +106,27 @@ struct EditorShell {
     last_synced_eq_enabled: bool,
     last_synced_eq_bands: [f32; 10],
     last_autosave_prefs: (bool, u64, usize, u32),
+    win32_hwnd: isize,
+    caption_attach_attempts: u8,
+    normal_rect: win32_window::NormalWindowRect,
+    initial_maximized: bool,
+    last_modal_caption_state: Option<(bool, bool)>,
 }
 
 impl EditorShell {
-    fn new(files: Vec<PathBuf>, gpu: Option<egui_wgpu::RenderState>) -> Self {
+    fn new(cfg: EditorShellConfig) -> Self {
         let (mut app, audio_ctrl, problems) =
-            native_editor_with_gpu_and_control(ScriptFile::new_default(), gpu);
-        app.shell.system_is_dark = detect_system_is_dark();
+            native_editor_with_gpu_and_control(EditorApp::default_untitled_script(), cfg.gpu);
+        app.shell.system_is_dark = cfg.os_is_dark;
         app.shell.audio.use_gpu_spectrum = true;
-        let first_run =
-            settings_file_path().is_some_and(|path| load_startup_settings(&mut app, path));
+        app.shell.enable_fast_startup_fonts();
+        let first_run = cfg
+            .preloaded_settings
+            .is_some_and(|pre| apply_preloaded_startup_settings(&mut app, pre));
         if first_run {
             app.check_first_run_aegisub_import(None);
         }
+        app.sync_ui_from_doc();
         for p in problems {
             app.notify_error(p);
         }
@@ -84,8 +148,8 @@ impl EditorShell {
             app,
             audio_ctrl,
             clock: InstantClock::default(),
-            startup: files,
-            startup_done: false,
+            startup: cfg.files,
+            startup_phase: StartupPhase::Pending,
             last_titlebar_dark: None,
             titlebar_sync_frames: 0,
             last_title: String::new(),
@@ -94,6 +158,27 @@ impl EditorShell {
             last_synced_eq_enabled: eq_enabled,
             last_synced_eq_bands: eq_bands,
             last_autosave_prefs,
+            win32_hwnd: 0,
+            caption_attach_attempts: 0,
+            normal_rect: cfg.normal_rect,
+            initial_maximized: cfg.initial_maximized,
+            last_modal_caption_state: None,
+        }
+    }
+
+    fn ensure_win32_hwnd(&mut self, ctx: &egui::Context) {
+        if self.win32_hwnd == 0 {
+            let hwnd = win32_window::find_main_hwnd();
+            if hwnd != 0 {
+                self.win32_hwnd = hwnd;
+                win32_window::install_caption_subclass(hwnd);
+                if self.initial_maximized {
+                    win32_window::sanitize_maximized_normal_placement(hwnd, self.normal_rect);
+                }
+            } else if self.caption_attach_attempts < 5 {
+                self.caption_attach_attempts = self.caption_attach_attempts.saturating_add(1);
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -136,6 +221,12 @@ impl EditorShell {
             let vp = i.viewport();
             (vp.inner_rect, vp.outer_rect, vp.maximized.unwrap_or(false))
         });
+        if maximized {
+            // Preserve the last non-maximized normal window bounds so Restore Down never
+            // reverts to maximized dimensions stored mid-session.
+            self.app.shell.settings.ui_state.window_maximized = true;
+            return;
+        }
         if let Some(rect) = inner {
             let pos = outer.map(|r| (r.min.x, r.min.y));
             self.app.capture_window_geometry(
@@ -143,7 +234,7 @@ impl EditorShell {
                 rect.height(),
                 pos.map(|(x, _)| x),
                 pos.map(|(_, y)| y),
-                maximized,
+                false,
             );
         }
     }
@@ -152,19 +243,49 @@ impl EditorShell {
 impl eframe::App for EditorShell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if !self.startup_done {
-            self.startup_done = true;
-            for p in std::mem::take(&mut self.startup) {
-                if let Err(e) = self.app.open_any(&p, &ctx) {
-                    self.app
-                        .notify_error(format!("Cannot open {}: {e}", p.display()));
+        match self.startup_phase {
+            StartupPhase::Pending => {
+                self.startup_phase = StartupPhase::FirstFrameRendered;
+                for p in std::mem::take(&mut self.startup) {
+                    if let Err(e) = self.app.open_any(&p, &ctx) {
+                        self.app
+                            .notify_error(format!("Cannot open {}: {e}", p.display()));
+                    }
                 }
+                ctx.request_repaint();
             }
-            let _ = self.app.check_crash_recovery();
+            StartupPhase::FirstFrameRendered => {
+                self.startup_phase = StartupPhase::RecoveryChecked;
+                let _ = self.app.check_crash_recovery();
+            }
+            StartupPhase::RecoveryChecked => {}
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.app.request_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        self.ensure_win32_hwnd(&ctx);
+        let initial_is_dark = self.app.is_dark_theme();
+        let initial_modal_open = self.app.has_any_modal_open();
+        if self.win32_hwnd != 0
+            && self.last_modal_caption_state != Some((initial_modal_open, initial_is_dark))
+        {
+            self.last_modal_caption_state = Some((initial_modal_open, initial_is_dark));
+            win32_window::sync_modal_caption_state(
+                self.win32_hwnd,
+                initial_modal_open,
+                initial_is_dark,
+            );
+        }
+        #[cfg(windows)]
+        render_windows_caption_bar(
+            ui,
+            &self.app,
+            self.win32_hwnd,
+            self.normal_rect,
+            self.initial_maximized,
+            initial_modal_open,
+            initial_is_dark,
+        );
         self.sync_audio_and_playback_speed();
         self.app.show(ui, &self.clock);
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
@@ -203,21 +324,353 @@ impl eframe::App for EditorShell {
             self.last_title.clone_from(&title);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         }
+        self.ensure_win32_hwnd(&ctx);
+        let modal_open = self.app.has_any_modal_open();
+        if self.win32_hwnd != 0 && self.last_modal_caption_state != Some((modal_open, is_dark)) {
+            self.last_modal_caption_state = Some((modal_open, is_dark));
+            win32_window::sync_modal_caption_state(self.win32_hwnd, modal_open, is_dark);
+            if modal_open != initial_modal_open || is_dark != initial_is_dark {
+                ctx.request_repaint();
+            }
+        }
     }
 
     fn on_exit(&mut self) {
+        if self.win32_hwnd != 0 {
+            win32_window::sync_modal_caption_state(
+                self.win32_hwnd,
+                false,
+                self.app.is_dark_theme(),
+            );
+        }
         self.app.flush_ui_state_save();
     }
 }
 
+#[cfg(windows)]
+#[allow(clippy::too_many_lines)]
+fn render_windows_caption_bar(
+    ui: &mut egui::Ui,
+    app: &EditorApp,
+    win32_hwnd: isize,
+    normal_rect: win32_window::NormalWindowRect,
+    initial_maximized: bool,
+    modal_open: bool,
+    is_dark: bool,
+) {
+    let ctx = ui.ctx().clone();
+    let pal = app.shell.theme.palette();
+    let bg = egui::Color32::from_rgba_unmultiplied(
+        pal.menu_bg.r,
+        pal.menu_bg.g,
+        pal.menu_bg.b,
+        pal.menu_bg.a,
+    );
+    let border_col = egui::Color32::from_rgba_unmultiplied(
+        pal.border.r,
+        pal.border.g,
+        pal.border.b,
+        pal.border.a,
+    );
+    let text_primary = egui::Color32::from_rgba_unmultiplied(
+        pal.text_primary.r,
+        pal.text_primary.g,
+        pal.text_primary.b,
+        pal.text_primary.a,
+    );
+    let text_disabled = egui::Color32::from_rgba_unmultiplied(
+        pal.text_disabled.r,
+        pal.text_disabled.g,
+        pal.text_disabled.b,
+        pal.text_disabled.a,
+    );
+    let accent = egui::Color32::from_rgba_unmultiplied(
+        pal.focus_ring.r,
+        pal.focus_ring.g,
+        pal.focus_ring.b,
+        pal.focus_ring.a,
+    );
+    let title_text = app.shell.window_title();
+    let is_maximized = if win32_hwnd != 0 {
+        win32_window::is_window_maximized(win32_hwnd)
+    } else {
+        ctx.input(|i| i.viewport().maximized.unwrap_or(initial_maximized))
+    };
+
+    let is_vi = app
+        .shell
+        .settings
+        .general
+        .language
+        .to_ascii_lowercase()
+        .starts_with("vi");
+    let min_label = if is_vi { "Thu nhỏ" } else { "Minimize" };
+    let max_label = if is_maximized {
+        if is_vi {
+            "Khôi phục"
+        } else {
+            "Restore Down"
+        }
+    } else if is_vi {
+        "Phóng to"
+    } else {
+        "Maximize"
+    };
+    let close_label = if is_vi { "Đóng cửa sổ" } else { "Close" };
+
+    egui::Panel::top("hlouis_caption_bar")
+        .exact_size(win32_window::CAPTION_HEIGHT_LOGICAL)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(bg).inner_margin(egui::Margin::ZERO))
+        .show(ui, |ui| {
+            let bar_rect = ui.max_rect();
+            let ppp = ui.ctx().pixels_per_point().clamp(0.5, 16.0);
+            let snap = |v: f32| (v * ppp).round() / ppp;
+            let snap_half = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
+            let btn_w = win32_window::CAPTION_BUTTON_WIDTH_LOGICAL;
+            let btn_h = win32_window::CAPTION_HEIGHT_LOGICAL;
+            let buttons_left = (bar_rect.right() - 3.0 * btn_w).max(bar_rect.left());
+
+            // Paint a crisp 1-physical-pixel bottom hairline separating caption from menu bar.
+            let line_y = snap_half(bar_rect.bottom() - 1.0 / ppp);
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(bar_rect.left(), line_y),
+                    egui::Pos2::new(bar_rect.right(), line_y),
+                ],
+                egui::Stroke::new(1.0 / ppp, border_col),
+            );
+
+            // Left app emblem + window title (dimmed when modal is open).
+            let emblem_size = 14.0_f32;
+            let emblem_rect = egui::Rect::from_center_size(
+                egui::Pos2::new(
+                    snap(bar_rect.left() + 10.0 + emblem_size * 0.5),
+                    snap(bar_rect.center().y),
+                ),
+                egui::Vec2::splat(emblem_size),
+            );
+            let emblem_fill = if modal_open { text_disabled } else { accent };
+            ui.painter()
+                .rect_filled(emblem_rect, egui::CornerRadius::same(3), emblem_fill);
+            let emblem_left = emblem_rect.left() + 3.0;
+            let emblem_right = emblem_rect.right() - 3.0;
+            let top_line_y = snap_half(emblem_rect.center().y - 1.5);
+            let bot_line_y = snap_half(emblem_rect.center().y + 2.0);
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(emblem_left, top_line_y),
+                    egui::Pos2::new(emblem_right, top_line_y),
+                ],
+                egui::Stroke::new(1.5, bg),
+            );
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(emblem_left, bot_line_y),
+                    egui::Pos2::new(emblem_right - 2.0, bot_line_y),
+                ],
+                egui::Stroke::new(1.5, bg),
+            );
+
+            let title_fg = if modal_open {
+                text_disabled
+            } else {
+                text_primary
+            };
+            let title_font = egui::TextStyle::Body.resolve(ui.style());
+            let title_galley = ui.fonts_mut(|f| f.layout_no_wrap(title_text, title_font, title_fg));
+            let title_left = emblem_rect.right() + 8.0;
+            let title_right = (buttons_left - 8.0).max(title_left);
+            let title_clip = egui::Rect::from_min_max(
+                egui::Pos2::new(title_left, bar_rect.top()),
+                egui::Pos2::new(title_right, bar_rect.bottom()),
+            );
+            let text_y = bar_rect.center().y - title_galley.size().y * 0.5;
+            ui.painter().with_clip_rect(title_clip).galley(
+                egui::Pos2::new(title_left, text_y),
+                title_galley,
+                title_fg,
+            );
+
+            // Right-aligned 3 caption buttons: Minimize (—), Maximize/Restore (□/❐), Close (✕).
+            let sense = if modal_open {
+                egui::Sense::hover()
+            } else {
+                egui::Sense::click()
+            };
+            let buttons = [
+                (
+                    "hlouis_cap_min",
+                    win32_window::CaptionButtonKind::Minimize,
+                    min_label,
+                    egui::Rect::from_min_size(
+                        egui::Pos2::new(buttons_left, bar_rect.top()),
+                        egui::Vec2::new(btn_w, btn_h),
+                    ),
+                ),
+                (
+                    "hlouis_cap_max",
+                    win32_window::CaptionButtonKind::MaximizeRestore,
+                    max_label,
+                    egui::Rect::from_min_size(
+                        egui::Pos2::new(buttons_left + btn_w, bar_rect.top()),
+                        egui::Vec2::new(btn_w, btn_h),
+                    ),
+                ),
+                (
+                    "hlouis_cap_close",
+                    win32_window::CaptionButtonKind::Close,
+                    close_label,
+                    egui::Rect::from_min_size(
+                        egui::Pos2::new(buttons_left + 2.0 * btn_w, bar_rect.top()),
+                        egui::Vec2::new(btn_w, btn_h),
+                    ),
+                ),
+            ];
+
+            for (id_tag, kind, label, btn_rect) in buttons {
+                let resp = ui.interact(btn_rect, ui.make_persistent_id(id_tag), sense);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, !modal_open, label)
+                });
+                let hovered = !modal_open && resp.hovered();
+                let pressed = !modal_open && resp.is_pointer_button_down_on();
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                }
+
+                let colors = win32_window::caption_button_colors(
+                    kind,
+                    is_dark,
+                    win32_window::CaptionInteraction::from_flags(modal_open, hovered, pressed),
+                    text_primary,
+                    text_disabled,
+                );
+                let painter = ui.painter();
+                if let Some(fill) = colors.bg {
+                    painter.rect_filled(btn_rect, 0.0, fill);
+                }
+
+                let cx = snap(btn_rect.center().x);
+                let cy = snap(btn_rect.center().y);
+                let glyph_stroke = egui::Stroke::new(1.0, colors.fg);
+
+                match kind {
+                    win32_window::CaptionButtonKind::Minimize => {
+                        let y_line = snap_half(btn_rect.center().y);
+                        painter.line_segment(
+                            [
+                                egui::Pos2::new(cx - 5.0, y_line),
+                                egui::Pos2::new(cx + 5.0, y_line),
+                            ],
+                            glyph_stroke,
+                        );
+                    }
+                    win32_window::CaptionButtonKind::MaximizeRestore => {
+                        if is_maximized {
+                            // Crisp overlapping back + front 8x8 rects (❐).
+                            let front = egui::Rect::from_min_size(
+                                egui::Pos2::new(cx - 5.0, cy - 3.0),
+                                egui::Vec2::splat(8.0),
+                            );
+                            painter.rect_stroke(front, 0.0, glyph_stroke, egui::StrokeKind::Inside);
+                            let bx0 = snap_half(cx - 2.5);
+                            let by0 = snap_half(cy - 4.5);
+                            let bx1 = snap_half(cx + 4.5);
+                            let by1 = snap_half(cy + 2.5);
+                            painter.line_segment(
+                                [egui::Pos2::new(bx0, front.top()), egui::Pos2::new(bx0, by0)],
+                                glyph_stroke,
+                            );
+                            painter.line_segment(
+                                [egui::Pos2::new(bx0, by0), egui::Pos2::new(bx1, by0)],
+                                glyph_stroke,
+                            );
+                            painter.line_segment(
+                                [egui::Pos2::new(bx1, by0), egui::Pos2::new(bx1, by1)],
+                                glyph_stroke,
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::Pos2::new(bx1, by1),
+                                    egui::Pos2::new(front.right(), by1),
+                                ],
+                                glyph_stroke,
+                            );
+                        } else {
+                            let max_box = egui::Rect::from_center_size(
+                                egui::Pos2::new(cx, cy),
+                                egui::Vec2::splat(10.0),
+                            );
+                            painter.rect_stroke(
+                                max_box,
+                                0.0,
+                                glyph_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                    }
+                    win32_window::CaptionButtonKind::Close => {
+                        let x_stroke = egui::Stroke::new(
+                            if hovered || pressed { 1.35 } else { 1.15 },
+                            colors.fg,
+                        );
+                        painter.line_segment(
+                            [
+                                egui::Pos2::new(cx - 5.0, cy - 5.0),
+                                egui::Pos2::new(cx + 5.0, cy + 5.0),
+                            ],
+                            x_stroke,
+                        );
+                        painter.line_segment(
+                            [
+                                egui::Pos2::new(cx + 5.0, cy - 5.0),
+                                egui::Pos2::new(cx - 5.0, cy + 5.0),
+                            ],
+                            x_stroke,
+                        );
+                    }
+                }
+
+                if !modal_open && resp.clicked() {
+                    match kind {
+                        win32_window::CaptionButtonKind::Minimize => {
+                            if win32_hwnd != 0 {
+                                win32_window::minimize_window(win32_hwnd);
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                        }
+                        win32_window::CaptionButtonKind::MaximizeRestore => {
+                            if win32_hwnd != 0 {
+                                win32_window::toggle_maximize_restore(win32_hwnd, normal_rect);
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                    !is_maximized,
+                                ));
+                            }
+                        }
+                        win32_window::CaptionButtonKind::Close => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+            }
+        });
+}
+
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if std::env::var_os("HLOUIS_VSYNC").is_none() {
+        wgpu_options.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
+    }
+    wgpu_options.surface.desired_maximum_frame_latency = Some(1);
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
         if std::env::var_os("WGPU_BACKEND").is_none() {
             setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::GL;
         }
         if std::env::var_os("WGPU_POWER_PREF").is_none() {
-            setup.power_preference = wgpu::PowerPreference::LowPower;
+            setup.power_preference = wgpu::PowerPreference::HighPerformance;
         }
         setup.device_descriptor = Arc::new(|adapter| {
             let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {
@@ -296,44 +749,38 @@ fn main() -> anyhow::Result<()> {
 
     let app_title = EditorApp::app_display_title();
     let os_is_dark = detect_system_is_dark();
-    let loaded_settings = settings_file_path()
-        .filter(|p| p.is_file())
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| settings::AppSettings::load_json_with_report(&s).ok())
-        .map(|(s, _)| s);
-    let initial_dark =
-        loaded_settings
-            .as_ref()
-            .map_or(os_is_dark, |s| match s.appearance.theme_mode {
-                settings::ThemeMode::Dark | settings::ThemeMode::EyeComfortDark => true,
-                settings::ThemeMode::Light | settings::ThemeMode::EyeComfortLight => false,
-                settings::ThemeMode::System => os_is_dark,
-            });
+    let mut preloaded_settings = settings_file_path().map(preload_startup_settings);
+    let initial_dark = preloaded_settings
+        .as_ref()
+        .and_then(|pre| pre.loaded.as_ref())
+        .map_or(os_is_dark, |s| match s.appearance.theme_mode {
+            settings::ThemeMode::Dark | settings::ThemeMode::EyeComfortDark => true,
+            settings::ThemeMode::Light | settings::ThemeMode::EyeComfortLight => false,
+            settings::ThemeMode::System => os_is_dark,
+        });
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_min_inner_size([840.0, 520.0])
+    let work_area = win32_window::primary_work_area();
+    let (normal_rect, initial_maximized) =
+        if let Some(s) = preloaded_settings.as_mut().and_then(|p| p.loaded.as_mut()) {
+            let normal = win32_window::sanitize_loaded_geometry(&mut s.ui_state, work_area);
+            (normal, s.ui_state.window_maximized)
+        } else {
+            (win32_window::centered_normal_rect(work_area), true)
+        };
+
+    let min_w = 840.0_f32.min(normal_rect.width);
+    let min_h = 520.0_f32.min(normal_rect.height);
+    let viewport = egui::ViewportBuilder::default()
+        .with_min_inner_size([min_w, min_h])
         .with_drag_and_drop(true)
-        .with_title(app_title.clone());
-    let mut centered = true;
-    if let Some(s) = &loaded_settings {
-        let u = &s.ui_state;
-        let w = u.window_width.unwrap_or(1400.0).max(840.0);
-        let h = u.window_height.unwrap_or(860.0).max(520.0);
-        viewport = viewport.with_inner_size([w, h]);
-        if let (Some(x), Some(y)) = (u.window_x, u.window_y) {
-            viewport = viewport.with_position([x, y]);
-            centered = false;
-        }
-        viewport = viewport.with_maximized(u.window_maximized);
-    } else {
-        viewport = viewport
-            .with_inner_size([1400.0, 860.0])
-            .with_maximized(true);
-    }
+        .with_title(app_title.clone())
+        .with_inner_size([normal_rect.width, normal_rect.height])
+        .with_position([normal_rect.x, normal_rect.y])
+        .with_maximized(initial_maximized);
 
     let native_options = eframe::NativeOptions {
         viewport,
-        centered,
+        centered: false,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
         ..Default::default()
@@ -354,7 +801,14 @@ fn main() -> anyhow::Result<()> {
             } else {
                 cc.wgpu_render_state.clone()
             };
-            Ok(Box::new(EditorShell::new(files, gpu)))
+            Ok(Box::new(EditorShell::new(EditorShellConfig {
+                files,
+                gpu,
+                os_is_dark,
+                preloaded_settings,
+                normal_rect,
+                initial_maximized,
+            })))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
@@ -363,6 +817,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ass_core::ScriptFile;
 
     #[test]
     fn startup_load_failure_leaves_settings_unbound() {
@@ -370,12 +825,163 @@ mod tests {
             std::env::temp_dir().join(format!("hlouis-editor-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = EditorApp::new(ScriptFile::new_default());
-        assert!(!load_startup_settings(&mut app, dir.clone()));
+        assert!(!apply_preloaded_startup_settings(
+            &mut app,
+            preload_startup_settings(dir.clone())
+        ));
         assert!(app.settings_path.is_none());
         assert!(app.notice.is_some());
         let absent = dir.join("editor-settings.json");
-        assert!(load_startup_settings(&mut app, absent.clone()));
+        assert!(apply_preloaded_startup_settings(
+            &mut app,
+            preload_startup_settings(absent.clone())
+        ));
         assert_eq!(app.settings_path, Some(absent));
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn shape_has_fill(shape: &egui::epaint::Shape, target: egui::Color32) -> bool {
+        match shape {
+            egui::epaint::Shape::Rect(r) => r.fill == target,
+            egui::epaint::Shape::Vec(v) => v.iter().any(|s| shape_has_fill(s, target)),
+            _ => false,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn windows_caption_bar_renders_hover_highlight_and_ignores_clicks_when_modal_open() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.settings.appearance.theme_mode = settings::ThemeMode::Light;
+        app.apply_settings_to_shell();
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 400.0));
+        let close_center = egui::Pos2::new(1000.0 - 23.0, 15.0);
+        let min_center = egui::Pos2::new(1000.0 - 115.0, 15.0);
+        let normal = win32_window::NormalWindowRect {
+            x: 100.0,
+            y: 100.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+
+        let run_bar = |events: Vec<egui::Event>, modal_open: bool| -> egui::FullOutput {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    render_windows_caption_bar(ui, &app, 0, normal, false, modal_open, false);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+
+        // 1. Warm up layout.
+        let _ = run_bar(vec![], false);
+
+        // 2. Hover Minimize button while modal is closed -> crisp Light hover fill (alpha 42) painted.
+        let hover_min = run_bar(vec![egui::Event::PointerMoved(min_center)], false);
+        let has_light_hover_fill = hover_min.shapes.iter().any(|cs| {
+            shape_has_fill(
+                &cs.shape,
+                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+            )
+        });
+        assert!(
+            has_light_hover_fill,
+            "expected visible Light hover highlight on Minimize button"
+        );
+
+        // 3. Hover + click Close button while modal is OPEN -> zero red fill and NO ViewportCommand::Close.
+        let _ = run_bar(vec![egui::Event::PointerMoved(close_center)], true);
+        let modal_press = run_bar(
+            vec![
+                egui::Event::PointerMoved(close_center),
+                egui::Event::PointerButton {
+                    pos: close_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+        );
+        let modal_release = run_bar(
+            vec![
+                egui::Event::PointerMoved(close_center),
+                egui::Event::PointerButton {
+                    pos: close_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            true,
+        );
+        let has_red_fill = [&modal_press, &modal_release].iter().any(|out| {
+            out.shapes.iter().any(|cs| {
+                shape_has_fill(&cs.shape, egui::Color32::from_rgb(196, 43, 28))
+                    || shape_has_fill(&cs.shape, egui::Color32::from_rgb(177, 38, 24))
+            })
+        });
+        assert!(
+            !has_red_fill,
+            "modal open must suppress close hover/press fill"
+        );
+        let sent_close = [&modal_press, &modal_release].iter().any(|out| {
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close))
+        });
+        assert!(!sent_close, "modal open must ignore caption Close click");
+
+        // 4. Click Close button when modal is CLOSED -> red hover/press fill + emits ViewportCommand::Close.
+        let hover_close = run_bar(vec![egui::Event::PointerMoved(close_center)], false);
+        assert!(
+            hover_close
+                .shapes
+                .iter()
+                .any(|cs| shape_has_fill(&cs.shape, egui::Color32::from_rgb(196, 43, 28))),
+            "expected Close hover red fill (#C42B1C)"
+        );
+        let _ = run_bar(
+            vec![
+                egui::Event::PointerMoved(close_center),
+                egui::Event::PointerButton {
+                    pos: close_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        let normal_release = run_bar(
+            vec![
+                egui::Event::PointerMoved(close_center),
+                egui::Event::PointerButton {
+                    pos: close_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        let sent_close_normal = normal_release
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close));
+        assert!(
+            sent_close_normal,
+            "expected Close command when modal is closed"
+        );
     }
 }

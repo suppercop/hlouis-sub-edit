@@ -263,6 +263,12 @@ fn show_modal_with_colors<R>(
         .fill(dialog_bg)
         .stroke(Stroke::new(1.0, border_col))
         .corner_radius(CornerRadius::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(32),
+        })
         .inner_margin(Margin::ZERO);
 
     let mut closed_x = false;
@@ -424,7 +430,9 @@ pub fn dialog_footer_right<R>(ui: &mut Ui, add_buttons: impl FnOnce(&mut Ui) -> 
     let avail = ui.available_width().max(180.0);
     let cache_id = ui.scope_id().with("dlg_footer_strip_w");
     let cached_w = ui.ctx().data(|d| d.get_temp::<f32>(cache_id));
-    let strip_w = cached_w.unwrap_or(avail).min(avail);
+    let strip_w = cached_w
+        .unwrap_or_else(|| (avail * 0.4).clamp(78.0, 220.0))
+        .min(avail);
     let outer =
         ui.allocate_ui_with_layout(Vec2::new(avail, 27.0), Layout::top_down(Align::Max), |ui| {
             ui.allocate_ui_with_layout(

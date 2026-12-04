@@ -762,7 +762,6 @@ pub fn show_log_window(
         .show_rows(ui, row_height, total_rows, |ui, range| {
             let wrap_width = ui.available_width();
             state.sync_galley_cache(&font_id, wrap_width.to_bits(), ppp_bits, colors);
-            let painter = ui.painter().clone();
             for row_idx in range {
                 let (level, ref line) = state.cached_rows[row_idx];
                 let color = match level {
@@ -771,11 +770,12 @@ pub fn show_log_window(
                     LogLevel::Trace | LogLevel::Debug => colors[3],
                     LogLevel::Info => colors[0],
                 };
-                let galley = state.cached_galleys[row_idx].get_or_insert_with(|| {
-                    painter.layout(line.clone(), font_id.clone(), color, wrap_width)
-                });
+                let galley = Arc::clone(state.cached_galleys[row_idx].get_or_insert_with(|| {
+                    ui.painter()
+                        .layout(line.clone(), font_id.clone(), color, wrap_width)
+                }));
                 let (_id, rect) = ui.allocate_space(galley.size());
-                painter.galley(rect.min, Arc::clone(galley), color);
+                ui.painter().galley(rect.min, galley, color);
             }
         });
 }

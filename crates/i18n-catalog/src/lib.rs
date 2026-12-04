@@ -178,7 +178,7 @@ impl Catalog {
 
 /// Parses a single-line-per-entry `.ftl` resource into zero-copy `(&'static str, &'static str)` pairs.
 fn parse_ftl_static(src: &'static str) -> FastMap {
-    let mut map = HashMap::with_capacity_and_hasher(320, BuildHasherDefault::default());
+    let mut map = HashMap::with_capacity_and_hasher(1280, BuildHasherDefault::default());
     for raw_line in src.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {

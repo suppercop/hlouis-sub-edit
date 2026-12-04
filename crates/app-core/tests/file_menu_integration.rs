@@ -715,3 +715,184 @@ fn w7_single_sub_track_mka_with_audio_track_auto_imports_without_picker() {
         "expected MKA subtitle line to be imported"
     );
 }
+
+#[test]
+fn w7_open_with_charset_default_local_loads_windows1258_srt_and_utf8_bom_without_error() {
+    use app_core::dialogs_extra_bridge::process_pending_extra_actions;
+    use app_core::file_menu::open_subtitle_interactive;
+    use ui_dialogs_extra::{ChooseEncodingAction, ChooseEncodingState};
+
+    let dir = tempdir().expect("tempdir");
+    let srt_path = dir.path().join("windows-1258.srt");
+    // Raw Windows-1258 bytes for "Xin chào Việt Nam" (0xE0 = à, 0xEA = ê, 0xF2 = combining dot below).
+    let cp1258_bytes =
+        b"1\r\n00:00:01,000 --> 00:00:03,000\r\nXin ch\xE0o Vi\xEA\xF2t Nam\r\n".to_vec();
+    std::fs::write(&srt_path, &cp1258_bytes).expect("write win1258 srt");
+
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.shell.choose_encoding =
+        ChooseEncodingState::from_bytes(srt_path.clone(), cp1258_bytes, "windows-1258");
+    assert_eq!(app.shell.choose_encoding.selected_encoding, "Local");
+
+    // Simulate clicking OK / pressing Enter with default "Local" still selected.
+    let ChooseEncodingAction::Confirm {
+        path, decoded_text, ..
+    } = app.shell.choose_encoding.confirm()
+    else {
+        panic!("expected ChooseEncodingAction::Confirm");
+    };
+    app.shell.pending_encoding_open = Some((path, decoded_text));
+    process_pending_extra_actions(&mut app);
+
+    assert!(
+        app.shell.file_menu.modal.is_none(),
+        "default Local encoding must not open ErrorLoading modal: {:?}",
+        app.shell.file_menu.modal
+    );
+    assert_eq!(app.shell.doc.script().events().count(), 1);
+
+    // Also verify open_subtitle_interactive(..., Some("Local")) on UTF-8 BOM SRT.
+    let bom_srt = dir.path().join("utf8_bom.srt");
+    let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+    bom_bytes.extend_from_slice("1\n00:00:02,000 --> 00:00:04,000\nXin chào!\n".as_bytes());
+    std::fs::write(&bom_srt, &bom_bytes).expect("write bom srt");
+    open_subtitle_interactive(&mut app, &bom_srt, Some("Local")).expect("open Local UTF-8 BOM");
+    assert_eq!(
+        app.shell.doc.script().events().next().expect("ev").text(),
+        "Xin chào!"
+    );
+}
+
+struct VideoFirstProvider {
+    inner: app_core::media::DummyVideoProvider,
+    pending_ready: bool,
+}
+
+impl VideoFirstProvider {
+    fn new() -> Self {
+        Self {
+            inner: app_core::media::DummyVideoProvider::new(1920, 1080, 24_000, 120),
+            pending_ready: true,
+        }
+    }
+}
+
+impl app_core::media::VideoProvider for VideoFirstProvider {
+    fn width(&self) -> u32 {
+        self.inner.width()
+    }
+    fn height(&self) -> u32 {
+        self.inner.height()
+    }
+    fn frame_count(&self) -> u32 {
+        self.inner.frame_count()
+    }
+    fn timecodes(&self) -> &keyframes::Timecodes {
+        self.inner.timecodes()
+    }
+    fn keyframes(&self) -> &[u32] {
+        self.inner.keyframes()
+    }
+    fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        self.inner.frame_rgba(frame)
+    }
+    fn poll(&mut self, out: &mut Vec<app_core::media::MediaEvent>) {
+        if self.pending_ready {
+            self.pending_ready = false;
+            out.push(app_core::media::MediaEvent::VideoReady(
+                app_core::media::VideoMeta {
+                    width: self.inner.width(),
+                    height: self.inner.height(),
+                    frame_count: self.inner.frame_count(),
+                    timecodes: self.inner.timecodes().clone(),
+                    keyframes: self.inner.keyframes().to_vec(),
+                    sar: (1, 1),
+                },
+            ));
+        }
+    }
+}
+
+struct VideoFirstFactory;
+impl app_core::media::MediaFactory for VideoFirstFactory {
+    fn open_video(
+        &mut self,
+        _path: &Path,
+        _ctx: &egui::Context,
+        _ass_text: String,
+    ) -> Result<Box<dyn app_core::media::VideoProvider>, String> {
+        Ok(Box::new(VideoFirstProvider::new()))
+    }
+
+    fn open_audio(
+        &mut self,
+        _path: &Path,
+        _ctx: &egui::Context,
+    ) -> Result<Box<dyn app_core::media::AudioProvider>, String> {
+        Ok(Box::new(app_core::media::WavAudioProvider::synthetic(
+            1_000, 16_000,
+        )))
+    }
+}
+
+#[test]
+fn w7_opening_video_before_subtitle_shows_one_line_clean_untitled_ass() {
+    let dir = tempdir().expect("tempdir");
+    let video_path = dir.path().join("video_first.mp4");
+    std::fs::write(&video_path, b"dummy").expect("write dummy video");
+
+    // 1. Fresh app created with `ScriptFile::new_default()` (0 rows), then opening a video first.
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.factory = Some(Box::new(VideoFirstFactory));
+    let ctx = egui::Context::default();
+    app.open_video(&video_path, &ctx).expect("open video first");
+
+    // Immediately after open_video, Untitled.ass has 1 clean default row and active_row == Some(0).
+    assert_eq!(app.shell.script_name, "Untitled.ass");
+    assert!(app.current_path.is_none());
+    assert_eq!(app.shell.doc.script().events().count(), 1);
+    let ev = app.shell.doc.script().events().next().expect("row 1");
+    assert_eq!(ev.start(), AssTime::ZERO);
+    assert_eq!(ev.end(), AssTime::from_cs(500));
+    assert_eq!(ev.style(), "Default");
+    assert_eq!(ev.text(), "");
+    assert_eq!(app.shell.doc.active_line(), Some(0));
+    assert_eq!(app.shell.grid.model.active_row(), Some(0));
+    assert!(!app.shell.doc.is_dirty());
+    assert_eq!(app.shell.doc.undo_len(), 0);
+    assert!(!app.shell.can_save_subtitles());
+
+    // Driving frames through VideoReady -> on_video_attached (including YCbCr auto-apply) keeps it clean.
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.show(ui, &TestZeroClock);
+        });
+    });
+    out.textures_delta.clear();
+
+    assert_eq!(app.shell.script_name, "Untitled.ass");
+    assert_eq!(app.shell.doc.script().events().count(), 1);
+    assert_eq!(app.shell.grid.model.active_row(), Some(0));
+    assert_eq!(app.shell.editbox.active_line, Some(0));
+    assert!(!app.shell.doc.is_dirty());
+    assert_eq!(app.shell.doc.undo_len(), 0);
+    assert!(!app.shell.can_save_subtitles());
+    assert!(app.request_close());
+    assert!(!app.close_prompt_open);
+
+    // 2. EditorApp::default_untitled_script() matches new_script() directly at startup / New Window.
+    let startup_app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+    assert_eq!(startup_app.shell.script_name, "Untitled.ass");
+    assert_eq!(startup_app.shell.doc.script().events().count(), 1);
+    assert_eq!(startup_app.shell.grid.model.active_row(), Some(0));
+    assert!(!startup_app.shell.doc.is_dirty());
+    assert_eq!(startup_app.shell.doc.undo_len(), 0);
+    assert!(!startup_app.shell.can_save_subtitles());
+}

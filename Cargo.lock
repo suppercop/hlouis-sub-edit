@@ -4737,6 +4737,7 @@ name = "subtitle-formats"
 version = "0.1.0"
 dependencies = [
  "ass-core",
+ "autosave",
  "criterion",
  "encoding_rs",
  "mkv-import",

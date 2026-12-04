@@ -880,3 +880,40 @@ fn accesskit_tree_exposes_editbox_text_and_controls() {
         );
     }
 }
+
+#[test]
+fn edit_box_no_longer_renders_auto_save_checkbox() {
+    use egui_kittest::kittest::Queryable;
+
+    let script = AssEvent::dialogue(
+        AssTime::from_cs(0),
+        AssTime::from_cs(200),
+        "Line 1".to_owned(),
+    );
+    let mut doc_script = ScriptFile::new_default();
+    doc_script.ensure_events_section_mut().push_event(script);
+    let mut doc = DocumentController::new(doc_script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(720.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !inited {
+                ui.ctx().set_fonts(fonts.clone());
+                inited = true;
+            }
+            let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+        });
+    harness.run();
+    assert!(
+        harness.query_by_label("Auto Save").is_none(),
+        "Auto Save toggle must live in the File menu, not the Subtitle Edit Box"
+    );
+    assert!(harness.query_by_label("Show Original").is_some());
+}

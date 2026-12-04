@@ -162,6 +162,7 @@ impl EditorApp {
         self.pending_reconcile = None;
         self.shell.detach_video();
         self.transport.invalidate();
+        self.ensure_default_untitled_line();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             self.notify_status(format!("Opening video {name} ..."));
         }

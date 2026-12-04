@@ -24,7 +24,7 @@ use ass_core::{EventKind, ScriptFile};
 use audio_view::TimelineMarkerIndex;
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
 use document::DocumentController;
-use egui::{CursorIcon, Key, Order, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{CursorIcon, Key, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use hlouis_tools::{build_style_counts, preview_clean, quick_select_by_style};
 use i18n_catalog::{Catalog, Locale};
 use keyframes::Timecodes;
@@ -196,6 +196,8 @@ pub struct AppShell {
     /// Last action emitted by the audio panel this frame (cleared by the host after handling).
     pub last_audio_action: Option<ui_audio::AudioPanelAction>,
     fonts_installed: bool,
+    async_startup_fonts: bool,
+    pending_font_defs: Option<std::sync::mpsc::Receiver<egui::FontDefinitions>>,
     last_theme_rev: u64,
     cached_palette: Arc<Palette>,
     cached_is_light: bool,
@@ -298,6 +300,8 @@ impl AppShell {
             last_video_action: None,
             last_audio_action: None,
             fonts_installed: false,
+            async_startup_fonts: false,
+            pending_font_defs: None,
             last_theme_rev: 0,
             cached_palette,
             cached_is_light,
@@ -311,6 +315,12 @@ impl AppShell {
             cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
             file_menu: file_menu_state::FileMenuState::default(),
         }
+    }
+
+    /// Enables non-blocking background system/CJK font loading on Frame 1 (for interactive GUI
+    /// startup; tests and headless benchmarks keep synchronous deterministic font installation).
+    pub fn enable_fast_startup_fonts(&mut self) {
+        self.async_startup_fonts = true;
     }
 
     /// Number of times active-line start/end timings were queried from the script.
@@ -1136,8 +1146,25 @@ impl AppShell {
         clock: &dyn Clock,
     ) {
         if !self.fonts_installed {
-            self.theme.install_fonts(ui.ctx());
+            if self.async_startup_fonts {
+                self.pending_font_defs = Some(self.theme.install_fast_startup_fonts(ui.ctx()));
+            } else {
+                self.theme.install_fonts(ui.ctx());
+            }
             self.fonts_installed = true;
+        } else if let Some(ref rx) = self.pending_font_defs {
+            match rx.try_recv() {
+                Ok(defs) => {
+                    if defs.font_data.keys().any(|k| k.starts_with("hlouis_")) {
+                        ui.ctx().set_fonts(defs);
+                    }
+                    self.pending_font_defs = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_font_defs = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         self.second_sub_ui.open = second_sub.is_some();
         self.second_sub_ui.editable = second_sub
@@ -1912,7 +1939,7 @@ impl AppShell {
                 &title,
                 &close_label,
                 def_size,
-                true,
+                active_dlg.is_resizable(),
                 &pal,
                 |ui| match active_dlg {
                     ActiveDialog::Preferences => {
@@ -2032,6 +2059,9 @@ impl AppShell {
             );
 
             if closed_x {
+                if active_dlg == ActiveDialog::UnsavedChangesPrompt {
+                    self.file_menu.pending_unsaved_action = None;
+                }
                 self.dialogs.open = None;
             }
             match prefs_action {
@@ -2142,18 +2172,26 @@ impl AppShell {
                 .get("dlg-cmd-palette-title")
                 .unwrap_or("Command Palette")
                 .to_owned();
+            let close_win_lbl = self
+                .catalog
+                .get("dlg-close-window")
+                .unwrap_or("Close window")
+                .to_owned();
+            let close_btn_lbl = self.catalog.get("btn-close").unwrap_or("Close").to_owned();
             let search_hint = self
                 .catalog
                 .get("dlg-cmd-palette-search")
                 .unwrap_or("Search commands")
                 .to_owned();
-            egui::Window::new(pal_title)
-                .id(ui.make_persistent_id("hlouis_command_palette_win"))
-                .open(&mut palette_open)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .order(Order::Foreground)
-                .collapsible(false)
-                .show(ui.ctx(), |ui| {
+            let (_, closed_x) = ui_theme::show_modal_dialog_window(
+                ui.ctx(),
+                ui.make_persistent_id("hlouis_command_palette_win"),
+                &pal_title,
+                &close_win_lbl,
+                Vec2::new(460.0, 420.0),
+                false,
+                &pal,
+                |ui| {
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.command_palette_query)
                             .hint_text(&search_hint),
@@ -2168,7 +2206,7 @@ impl AppShell {
                     let q = self.command_palette_query.to_ascii_lowercase();
                     egui::ScrollArea::vertical()
                         .id_salt("hlouis_cmd_palette_scroll")
-                        .max_height(320.0)
+                        .max_height(300.0)
                         .show(ui, |ui| {
                             for cmd in commands::COMMANDS
                                 .iter()
@@ -2187,8 +2225,12 @@ impl AppShell {
                                 chosen = Some("automation/template_doctor");
                             }
                         });
-                });
-            if !palette_open {
+                    if ui_theme::dialog_footer_buttons(ui, [(&close_btn_lbl, true, true)])[0] {
+                        palette_open = false;
+                    }
+                },
+            );
+            if closed_x || !palette_open {
                 self.command_palette_open = false;
             }
             if let Some(id) = chosen {

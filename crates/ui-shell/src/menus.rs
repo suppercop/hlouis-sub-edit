@@ -260,6 +260,26 @@ impl AppShell {
                     ui.close();
                 }
 
+                // 7b. Auto-Save toggle (moved out of Subtitle Edit Box row 3)
+                let auto_save_lbl = self
+                    .catalog
+                    .get("menu-file-auto-save")
+                    .unwrap_or("Auto-Save");
+                let auto_save_tip = self
+                    .catalog
+                    .get("menu-file-auto-save-tooltip")
+                    .unwrap_or(
+                        "Automatically save modified files when closing and mark changes for auto-save.",
+                    );
+                if ui
+                    .checkbox(&mut self.editbox.auto_save, auto_save_lbl)
+                    .on_hover_text(auto_save_tip)
+                    .changed()
+                {
+                    self.settings.general.save_on_close = self.editbox.auto_save;
+                    ui.close();
+                }
+
                 // 8. Export Subtitles...
                 let lbl_export = self
                     .catalog

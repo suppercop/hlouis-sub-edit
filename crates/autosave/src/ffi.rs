@@ -1,6 +1,7 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE, SYSTEMTIME};
+use windows_sys::Win32::Globalization::GetACP;
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -86,4 +87,11 @@ pub(crate) fn unix_secs_to_local_parts(unix_secs: u64) -> Option<(i64, u32, u32,
         u64::from(local_st.wMinute),
         u64::from(local_st.wSecond),
     ))
+}
+
+/// Returns the active Windows ANSI code page identifier (`GetACP()`).
+pub(crate) fn active_ansi_codepage() -> Option<u32> {
+    // SAFETY: `GetACP` takes no parameters and returns the current system ANSI code page ID.
+    let acp = unsafe { GetACP() };
+    (acp != 0).then_some(acp)
 }

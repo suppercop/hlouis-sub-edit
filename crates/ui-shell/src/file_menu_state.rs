@@ -397,7 +397,6 @@ impl AppShell {
 
     /// Renders `ActiveDialog::UnsavedChangesPrompt` with the active document's path/name.
     pub(crate) fn show_unsaved_prompt_in_shell(&mut self, ui: &mut Ui) -> Option<DialogAction> {
-        let mut out = None;
         let file_label = self
             .doc
             .path()
@@ -411,28 +410,28 @@ impl AppShell {
             .replace("{ $file }", file_label);
         ui.label(msg);
         ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui
-                .button(self.catalog.get("btn-save").unwrap_or("Save"))
-                .clicked()
-            {
-                out = Some(DialogAction::UnsavedSave);
-            }
-            if ui
-                .button(self.catalog.get("btn-dont-save").unwrap_or("Don't save"))
-                .clicked()
-            {
-                out = Some(DialogAction::UnsavedDontSave);
-            }
-            if ui
-                .button(self.catalog.get("btn-cancel").unwrap_or("Cancel"))
-                .clicked()
-            {
-                out = Some(DialogAction::UnsavedCancel);
-            }
-        });
-        out
+        let save_lbl = self.catalog.get("btn-save").unwrap_or("Save");
+        let dont_save_lbl = self.catalog.get("btn-dont-save").unwrap_or("Don't Save");
+        let cancel_lbl = self.catalog.get("btn-cancel").unwrap_or("Cancel");
+        let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let [save_c, dont_save_c, cancel_c] = ui_theme::dialog_footer_buttons(
+            ui,
+            [
+                (save_lbl, true, true),
+                (dont_save_lbl, true, false),
+                (cancel_lbl, true, false),
+            ],
+        );
+        if save_c || enter {
+            Some(DialogAction::UnsavedSave)
+        } else if dont_save_c {
+            Some(DialogAction::UnsavedDontSave)
+        } else if cancel_c || esc {
+            Some(DialogAction::UnsavedCancel)
+        } else {
+            None
+        }
     }
 
     /// Renders `ActiveDialog::OpenAutosave` and processes its action.

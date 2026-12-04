@@ -758,3 +758,57 @@ fn huge_20k_roundtrip_all_formats() {
         );
     }
 }
+
+#[test]
+fn local_encoding_opens_utf8_bom_utf16_and_legacy_ansi_srt_without_error() {
+    let local_opts = OpenOptions {
+        encoding: Some("Local".to_owned()),
+        ..OpenOptions::default()
+    };
+
+    // 1. UTF-8 with BOM + Vietnamese diacritics
+    let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+    utf8_bom.extend_from_slice(
+        "1\r\n00:00:01,000 --> 00:00:03,000\r\nXin chào thế giới\r\n".as_bytes(),
+    );
+    let res_bom = open_subtitle_bytes(&utf8_bom, "srt", &local_opts).expect("Local + UTF-8 BOM");
+    assert_eq!(
+        res_bom.script.events().next().expect("ev").text(),
+        "Xin chào thế giới"
+    );
+    assert!(res_bom.script.has_bom);
+
+    // 2. UTF-16LE with BOM
+    let srt_src = "1\r\n00:00:01,000 --> 00:00:03,000\r\nTiếng Việt 日本語\r\n";
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in srt_src.encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let res_u16 = open_subtitle_bytes(&utf16, "srt", &local_opts).expect("Local + UTF-16LE BOM");
+    assert_eq!(
+        res_u16.script.events().next().expect("ev").text(),
+        "Tiếng Việt 日本語"
+    );
+
+    // 3. BOM-less UTF-8
+    let res_u8 =
+        open_subtitle_bytes(srt_src.as_bytes(), "srt", &local_opts).expect("Local + UTF-8");
+    assert_eq!(
+        res_u8.script.events().next().expect("ev").text(),
+        "Tiếng Việt 日本語"
+    );
+
+    // 4. Raw Windows-1258 single-byte SRT must NEVER reject "Local" as unsupported encoding.
+    let (cp1258, _, _) = encoding_rs::WINDOWS_1258
+        .encode("1\n00:00:01,000 --> 00:00:03,000\nTi\u{00EA}\u{0301}ng Vi\u{00EA}\u{0323}t\n");
+    let res_ansi = open_subtitle_bytes(
+        &cp1258,
+        "srt",
+        &OpenOptions {
+            encoding: Some("local".to_owned()),
+            ..OpenOptions::default()
+        },
+    )
+    .expect("Local case-insensitive + legacy windows-1258 bytes must open cleanly");
+    assert_eq!(res_ansi.script.events().count(), 1);
+}

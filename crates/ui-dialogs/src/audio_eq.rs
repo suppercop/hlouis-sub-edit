@@ -673,12 +673,10 @@ pub fn show_audio_eq_dialog(
     }
 
     // 5. Footer
-    ui_theme::dialog_footer_right(ui, |ui| {
-        if ui_theme::dialog_button(ui, catalog.get("btn-close").unwrap_or("Close"), true).clicked()
-        {
-            out = Some(DialogAction::Close);
-        }
-    });
+    let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+    if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+        out = Some(DialogAction::Close);
+    }
 
     if changed {
         sync_eq_to_settings(eq, settings);
