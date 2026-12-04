@@ -1,8 +1,9 @@
 //! `MicroDVD` (`.sub`) subtitle reader and writer.
 //!
 //! Matches Aegisub 3.5.1 `src/subtitle_format_microdvd.cpp` (`{start}{end}text`, `[start][end]text`,
-//! `{1}{1}fps` header, `|` line breaks) and upgrades it with inline `MicroDVD` style tag support
-//! (`{Y:i}`/`{y:b}`/`{y:u}`/`{y:s}`, `{C:$BBGGRR}`/`{c:$BBGGRR}`, `{F:font}`, `{S:size}`).
+//! `{1}{1}fps` header, `|` line breaks, START/END mid-frame rule) and upgrades it with inline
+//! `MicroDVD` style tag support (`{Y:i}`/`{y:b}`/`{y:u}`/`{y:s}`, `{C:$BBGGRR}`/`{c:$BBGGRR}`,
+//! `{F:font}`, `{S:size}`).
 
 use crate::SubtitleFormatError;
 use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
@@ -11,9 +12,35 @@ use std::fmt::Write as _;
 /// Default fallback framerate when a `MicroDVD` file has no `{1}{1}fps` header and none is supplied.
 pub const DEFAULT_MICRODVD_FPS: f64 = 23.976;
 
+/// Aegisub 3.5.1's 12-entry FPS selection dialog choices for `.sub` files without an FPS header.
+pub const AEGISUB_FPS_CHOICES: &[(&str, Option<f64>)] = &[
+    ("From video (VFR)", None),
+    ("15.000 FPS", Some(15.0)),
+    ("23.976 FPS (Decimated NTSC)", Some(23.976)),
+    ("24.000 FPS (FILM)", Some(24.0)),
+    ("25.000 FPS (PAL)", Some(25.0)),
+    ("29.970 FPS (NTSC)", Some(29.97)),
+    ("30.000 FPS", Some(30.0)),
+    ("50.000 FPS (PAL x2)", Some(50.0)),
+    ("59.940 FPS (NTSC x2)", Some(59.94)),
+    ("60.000 FPS", Some(60.0)),
+    ("119.880 FPS (NTSC x4)", Some(119.88)),
+    ("120.000 FPS", Some(120.0)),
+];
+
 #[inline]
-fn frame_to_ass_time(frame: u64, fps: f64) -> AssTime {
-    let ms = ((frame as f64) * 1000.0 / fps).round();
+fn frame_to_ass_start_time(frame: u64, fps: f64) -> AssTime {
+    let ms = (((frame as f64) - 0.5) * 1000.0 / fps).round();
+    if ms <= 0.0 || !ms.is_finite() {
+        return AssTime::ZERO;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    AssTime::from_ms_rounded(ms as u64)
+}
+
+#[inline]
+fn frame_to_ass_end_time(frame: u64, fps: f64) -> AssTime {
+    let ms = (((frame as f64) + 0.5) * 1000.0 / fps).round();
     if ms <= 0.0 || !ms.is_finite() {
         return AssTime::ZERO;
     }
@@ -63,6 +90,26 @@ fn parse_microdvd_line(line: &str) -> Option<(u64, u64, &str)> {
     }
     let f2 = f2_str.parse::<u64>().ok()?;
     Some((f1, f2, &line[close2 + 1..]))
+}
+
+/// Returns `true` if `text` begins with a valid `MicroDVD` `{1}{1}<fps>` header line.
+#[must_use]
+pub fn has_fps_header(text: &str) -> bool {
+    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    for raw_line in body.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((_f1, _f2, payload)) = parse_microdvd_line(line) else {
+            continue;
+        };
+        return payload
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|fps| fps.is_finite() && fps > 0.0);
+    }
+    false
 }
 
 #[derive(Default)]
@@ -249,6 +296,10 @@ fn microdvd_text_to_ass_into(input: &str, out: &mut String) {
 }
 
 /// Parses a `MicroDVD` (`.sub`) file into an ASS [`ScriptFile`].
+///
+/// Returns [`SubtitleFormatError::MicroDvdFpsRequired`] when `fps_override` is `None` and the file
+/// contains valid `MicroDVD` lines without a `{1}{1}<fps>` header, so callers can present
+/// Aegisub's 12-entry FPS selection dialog ([`AEGISUB_FPS_CHOICES`]).
 pub fn open_microdvd(
     text: &str,
     fps_override: Option<f64>,
@@ -296,10 +347,13 @@ pub fn open_microdvd(
                 }
                 continue;
             }
+            if fps_override.is_none() {
+                return Err(SubtitleFormatError::MicroDvdFpsRequired);
+            }
         }
 
-        let start = frame_to_ass_time(f1, fps);
-        let end_raw = frame_to_ass_time(f2, fps);
+        let start = frame_to_ass_start_time(f1, fps);
+        let end_raw = frame_to_ass_end_time(f2, fps);
         let end = if end_raw < start {
             warnings.push(format!(
                 "line {line_no}: MicroDVD end frame ({f2}) is earlier than start frame ({f1})"

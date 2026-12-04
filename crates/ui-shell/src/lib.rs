@@ -332,7 +332,11 @@ impl AppShell {
     /// modified, and followed by audio/video indexing progress when active).
     #[must_use]
     pub fn window_title(&self) -> String {
-        let dirty = if self.doc.is_dirty() { "*" } else { "" };
+        let dirty = if self.doc.is_dirty() || self.file_menu.second_sub_dirty {
+            "*"
+        } else {
+            ""
+        };
         let mut parts: Vec<&str> = Vec::with_capacity(3);
         if let Some(ref v) = self.video_indexing_progress
             && !v.is_empty()
@@ -938,7 +942,13 @@ impl AppShell {
                 }
             }
             "video/timecodes/close" => self.close_timecodes(),
-            "subtitle/open/video" => self.dialogs.open = Some(ActiveDialog::MkvImport),
+            "subtitle/open/video" => {
+                if self.doc.is_dirty() || self.file_menu.second_sub_dirty {
+                    let _ = self.try_handle_file_menu_command(cmd_id);
+                } else {
+                    self.dialogs.open = Some(ActiveDialog::MkvImport);
+                }
+            }
             "app/about" => self.dialogs.open = Some(ActiveDialog::About),
             "app/log" => self.dialogs.open = Some(ActiveDialog::LogWindow),
             "automation/kara_templater" => {
@@ -1880,8 +1890,8 @@ impl AppShell {
                 .open(&mut still_open)
                 .order(Order::Foreground)
                 .frame(frame)
-                .pivot(Align2::CENTER_CENTER)
-                .default_pos(screen_center)
+                .pivot(Align2::LEFT_TOP)
+                .default_pos(screen_center - def_size * 0.5)
                 .default_size(def_size)
                 .collapsible(false)
                 .resizable(true)
@@ -1981,6 +1991,9 @@ impl AppShell {
                             self.loaded_timecodes.as_ref(),
                             &self.catalog,
                         );
+                    }
+                    ActiveDialog::UnsavedChangesPrompt => {
+                        dialog_action = self.show_unsaved_prompt_in_shell(ui);
                     }
                     ActiveDialog::OpenAutosave => {
                         open_autosave_action = self.show_open_autosave_in_shell(ui);
@@ -2096,6 +2109,8 @@ impl AppShell {
                 }
             }
         }
+
+        self.show_file_modal_in_shell(ui, &pal);
 
         // 5. Command Palette (Ctrl+Shift+P) incl. HLouis & Template Doctor commands.
         if self.command_palette_open {

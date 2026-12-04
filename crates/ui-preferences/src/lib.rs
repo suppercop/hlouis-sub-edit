@@ -212,6 +212,7 @@ pub struct PreferencesDialogState {
     pub hotkey_editor: hotkeys_editor::HotkeyEditorState,
     pub import_status: Option<String>,
     active_drag_slot: Option<usize>,
+    pending_drag_focus_slot: Option<usize>,
     chrome_cache: ChromeGalleyCache,
 }
 
@@ -224,6 +225,7 @@ impl Default for PreferencesDialogState {
             hotkey_editor: hotkeys_editor::HotkeyEditorState::default(),
             import_status: None,
             active_drag_slot: None,
+            pending_drag_focus_slot: None,
             chrome_cache: ChromeGalleyCache::default(),
         }
     }
@@ -493,11 +495,12 @@ pub fn show_preferences_dialog(
 /// Renders a labeled numeric `DragValue` row with zero child `Ui` scopes and zero per-frame
 /// number formatting or text shaping while idle; seamlessly hands off to native `egui::DragValue`
 /// on hover, click, drag, or focus.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     ui: &mut Ui,
     cache: &mut ChromeGalleyCache,
     active_slot: &mut Option<usize>,
+    pending_focus_slot: &mut Option<usize>,
     slot: usize,
     label_galley: Option<Arc<Galley>>,
     value: &mut T,
@@ -507,13 +510,28 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     if *active_slot == Some(slot) {
         ui.horizontal(|ui| {
             let lbl_id = label_galley.map(|lbl| ui.label(lbl).id);
-            let resp = ui.add(egui::DragValue::new(value).range(range));
+            let resp = ui.add(egui::DragValue::new(value).range(range).speed(1.0));
             let resp = if let Some(id) = lbl_id {
                 resp.labelled_by(id)
             } else {
                 resp
             };
-            if !resp.hovered() && !resp.dragged() && !resp.has_focus() && !resp.gained_focus() {
+            if *pending_focus_slot == Some(slot) {
+                *pending_focus_slot = None;
+                if ui.is_enabled() {
+                    resp.request_focus();
+                    ui.ctx().request_repaint();
+                }
+            }
+            let has_focus =
+                resp.has_focus() || resp.gained_focus() || ui.memory(|mem| mem.has_focus(resp.id));
+            let pointer_over = resp.hovered() || ui.rect_contains_pointer(resp.rect);
+            if !pointer_over
+                && !resp.dragged()
+                && !resp.clicked()
+                && !has_focus
+                && *active_slot == Some(slot)
+            {
                 *active_slot = None;
             }
         });
@@ -528,23 +546,69 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     let box_h = (num_galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y);
     let row_size = Vec2::new(lbl_size.x + gap + box_w, box_h.max(lbl_size.y));
 
-    let (row_rect, resp) = ui.allocate_exact_size(row_size, Sense::click_and_drag());
+    let (_, row_rect) = ui.allocate_space(row_size);
+    let lbl_y = row_rect.min.y
+        + ((ui.spacing().interact_size.y.max(lbl_size.y) - lbl_size.y) * 0.5).floor();
+    let lbl_rect = egui::Rect::from_min_size(egui::pos2(row_rect.min.x, lbl_y), lbl_size);
+    let box_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            row_rect.min.x + lbl_size.x + gap,
+            row_rect.center().y - box_h * 0.5,
+        ),
+        Vec2::new(box_w, box_h),
+    );
+
+    let enabled = ui.is_enabled();
+    let box_id = ui.scope_id().with(("pref_drag_box", slot));
+    let box_resp = ui.interact(box_rect, box_id, Sense::click_and_drag());
+    if enabled {
+        ui.memory_mut(|mem| mem.interested_in_focus(box_id, ui.layer_id()));
+    }
+
     let val_f64 = value.to_f64();
-    resp.widget_info(|| egui::WidgetInfo::drag_value(ui.is_enabled(), val_f64));
+    let min_f64 = range.start().to_f64();
+    let max_f64 = range.end().to_f64();
+    box_resp.widget_info(|| egui::WidgetInfo::drag_value(enabled, val_f64));
+
+    let has_accesskit = ui.ctx().has_accesskit_node(box_id);
+    if has_accesskit {
+        let lbl_id = label_galley.as_ref().map(|lbl| {
+            let id = ui.scope_id().with(("pref_drag_lbl", slot));
+            let lbl_resp = ui.interact(lbl_rect, id, Sense::hover());
+            lbl_resp
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, enabled, lbl.text()));
+            id
+        });
+        ui.ctx().accesskit_node_builder(box_id, |builder| {
+            use egui::accesskit::Action;
+            if let Some(id) = lbl_id {
+                builder.clear_label();
+                builder.push_labelled_by(id.accesskit_id());
+            }
+            if min_f64.is_finite() {
+                builder.set_min_numeric_value(min_f64);
+            }
+            if max_f64.is_finite() {
+                builder.set_max_numeric_value(max_f64);
+            }
+            builder.set_numeric_value_step(1.0);
+            builder.add_action(Action::SetValue);
+            if val_f64 < max_f64 {
+                builder.add_action(Action::Increment);
+            }
+            if val_f64 > min_f64 {
+                builder.add_action(Action::Decrement);
+            }
+            builder.set_value(num_galley.text());
+        });
+    }
+
     if ui.is_rect_visible(row_rect) {
         let painter = ui.painter();
         if let Some(ref lbl) = label_galley {
-            let lbl_pos = egui::pos2(row_rect.min.x, row_rect.center().y - lbl.size().y * 0.5);
-            painter.galley(lbl_pos, Arc::clone(lbl), ui.visuals().text_color());
+            painter.galley(lbl_rect.min, Arc::clone(lbl), ui.visuals().text_color());
         }
-        let box_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                row_rect.min.x + lbl_size.x + gap,
-                row_rect.center().y - box_h * 0.5,
-            ),
-            Vec2::new(box_w, box_h),
-        );
-        let visuals = ui.style().interact(&resp);
+        let visuals = ui.style().interact(&box_resp);
         painter.rect(
             box_rect,
             visuals.corner_radius,
@@ -558,11 +622,73 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
         );
         painter.galley(text_pos, num_galley, visuals.text_color());
     }
-    if resp.hovered() || resp.clicked() || resp.dragged() || resp.has_focus() {
-        *active_slot = Some(slot);
+
+    if enabled {
+        let box_has_focus = box_resp.has_focus();
+        if has_accesskit || box_has_focus {
+            let mut next_val = val_f64;
+            let mut changed = false;
+            ui.input_mut(|input| {
+                if has_accesskit {
+                    use egui::accesskit::{Action, ActionData};
+                    let delta = input.num_accesskit_action_requests(box_id, Action::Increment)
+                        as f64
+                        - input.num_accesskit_action_requests(box_id, Action::Decrement) as f64;
+                    if delta != 0.0 {
+                        next_val += delta;
+                        changed = true;
+                    }
+                    for req in input.accesskit_action_requests(box_id, Action::SetValue) {
+                        if let Some(ActionData::NumericValue(v)) = req.data {
+                            next_val = v;
+                            changed = true;
+                        }
+                    }
+                }
+                if box_has_focus {
+                    let key_delta = input
+                        .count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                        as f64
+                        - input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                            as f64;
+                    if key_delta != 0.0 {
+                        next_val += key_delta;
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                let clamped = next_val.round().clamp(min_f64, max_f64);
+                *value = T::from_f64(clamped);
+            }
+        }
+
+        if box_resp.dragged() || box_resp.is_pointer_button_down_on() {
+            let mdelta = box_resp.drag_delta();
+            let delta = f64::from(mdelta.x - mdelta.y);
+            if delta != 0.0 {
+                let precise = ui
+                    .data_mut(|d| d.get_temp::<f64>(box_id))
+                    .unwrap_or(val_f64)
+                    + delta;
+                ui.data_mut(|d| d.insert_temp::<f64>(box_id, precise));
+                let clamped = precise.round().clamp(min_f64, max_f64);
+                *value = T::from_f64(clamped);
+            }
+        } else {
+            if box_resp.drag_stopped() {
+                ui.data_mut(|d| d.remove::<f64>(box_id));
+            }
+            if box_resp.clicked() || box_resp.has_focus() || box_resp.gained_focus() {
+                *active_slot = Some(slot);
+                *pending_focus_slot = Some(slot);
+                ui.ctx().request_repaint();
+            } else if box_resp.hovered() {
+                *active_slot = Some(slot);
+            }
+        }
     }
 }
-
 fn show_autosave_fields(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
@@ -574,6 +700,7 @@ fn show_autosave_fields(
         ui,
         &mut state.chrome_cache,
         &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
         2,
         interval_lbl,
         &mut settings.autosave.interval_seconds,
@@ -587,6 +714,7 @@ fn show_autosave_fields(
         ui,
         &mut state.chrome_cache,
         &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
         3,
         keep_lbl,
         &mut settings.autosave.keep_count,
@@ -610,6 +738,7 @@ fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: 
         ui,
         &mut state.chrome_cache,
         &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
         0,
         undo_lbl,
         &mut settings.general.undo_levels,
@@ -623,6 +752,7 @@ fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: 
         ui,
         &mut state.chrome_cache,
         &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
         1,
         recent_lbl,
         &mut settings.general.max_recent_files,
@@ -1120,6 +1250,339 @@ mod tests {
         assert!(
             h2 > h1,
             "expected larger galley height after font size bump: {h1} -> {h2}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn general_numeric_fields_accesskit_keyboard_drag_and_persist() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct App {
+            state: PreferencesDialogState,
+            settings: Rc<RefCell<AppSettings>>,
+            theme_ctl: ThemeController,
+            commands: CommandRegistry,
+            cat: Catalog,
+            last_action: Rc<RefCell<PrefsDialogAction>>,
+        }
+
+        let settings = Rc::new(RefCell::new(AppSettings::default()));
+        let last_action = Rc::new(RefCell::new(PrefsDialogAction::None));
+
+        let mut app = App {
+            state: PreferencesDialogState::default(),
+            settings: Rc::clone(&settings),
+            theme_ctl: ThemeController::new(ThemeSpec::Dark, FontConfig::default()),
+            commands: CommandRegistry::new_default(),
+            cat: Catalog::for_locale(Locale::En),
+            last_action: Rc::clone(&last_action),
+        };
+
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(720.0, 520.0))
+            .build_ui(move |ui| {
+                let mut s = app.settings.borrow_mut();
+                let act = show_preferences_dialog(
+                    ui,
+                    &mut app.state,
+                    &mut s,
+                    &mut app.theme_ctl,
+                    &mut app.commands,
+                    &app.cat,
+                );
+                if act != PrefsDialogAction::None {
+                    *app.last_action.borrow_mut() = act;
+                }
+            });
+        harness.run();
+
+        // 1. Verify all 4 numeric fields are exposed to AccessKit with their labels & values.
+        let expected_fields = [
+            ("Undo levels:", 200.0_f64, 10.0_f64, 10_000.0_f64),
+            ("Max recent files:", 10.0, 1.0, 64.0),
+            ("Autosave interval (seconds):", 30.0, 10.0, 3600.0),
+            ("Keep versions per file:", 10.0, 1.0, 100.0),
+        ];
+        for (label, expected_val, min_v, max_v) in expected_fields {
+            let node = harness.get_by_label(label);
+            let ak = node.accesskit_node();
+            assert_eq!(
+                ak.numeric_value(),
+                Some(expected_val),
+                "AccessKit numeric_value mismatch for {label}"
+            );
+            assert_eq!(ak.min_numeric_value(), Some(min_v));
+            assert_eq!(ak.max_numeric_value(), Some(max_v));
+        }
+
+        // 2. Edit each field via click + type + Enter (direct click without prior hover).
+        let edits = [
+            ("Undo levels:", "350", 350_u64),
+            ("Max recent files:", "22", 22_u64),
+            ("Autosave interval (seconds):", "120", 120_u64),
+            ("Keep versions per file:", "15", 15_u64),
+        ];
+        for (label, typed, _expected) in edits {
+            let pos = harness.get_by_label(label).rect().center();
+            harness.hover_at(pos);
+            harness.run();
+            harness.event(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            });
+            harness.step();
+            harness.event(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+            harness.run();
+            harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+            harness.run();
+            harness.event(Event::Text(typed.to_owned()));
+            harness.run();
+            harness.key_press(Key::Enter);
+            harness.run();
+        }
+        {
+            let s = settings.borrow();
+            assert_eq!(s.general.undo_levels, 350);
+            assert_eq!(s.general.max_recent_files, 22);
+            assert_eq!(s.autosave.interval_seconds, 120);
+            assert_eq!(s.autosave.keep_count, 15);
+        }
+
+        // 3. Edit each field via Up / Down arrow keys.
+        for label in [
+            "Undo levels:",
+            "Max recent files:",
+            "Autosave interval (seconds):",
+            "Keep versions per file:",
+        ] {
+            let pos = harness.get_by_label(label).rect().center();
+            harness.hover_at(pos);
+            harness.run();
+            harness.event(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            });
+            harness.step();
+            harness.event(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            });
+            harness.run();
+            harness.key_press(Key::ArrowUp);
+            harness.run();
+            harness.key_press(Key::ArrowUp);
+            harness.run();
+            harness.key_press(Key::ArrowDown);
+            harness.run();
+            harness.key_press(Key::Enter);
+            harness.run();
+        }
+        {
+            let s = settings.borrow();
+            assert_eq!(s.general.undo_levels, 351);
+            assert_eq!(s.general.max_recent_files, 23);
+            assert_eq!(s.autosave.interval_seconds, 121);
+            assert_eq!(s.autosave.keep_count, 16);
+        }
+
+        // 4. Edit each field via mouse drag.
+        for label in [
+            "Undo levels:",
+            "Max recent files:",
+            "Autosave interval (seconds):",
+            "Keep versions per file:",
+        ] {
+            let rect = harness.get_by_label(label).rect();
+            let start = rect.center();
+            harness.hover_at(start);
+            harness.run();
+            harness.drag_at(start);
+            harness.run();
+            for step in 1..=5 {
+                let p = egui::pos2(start.x + (step as f32) * 2.0, start.y);
+                harness.event(Event::PointerMoved(p));
+                harness.run();
+            }
+            harness.drop_at(egui::pos2(start.x + 10.0, start.y));
+            harness.run();
+        }
+        {
+            let s = settings.borrow();
+            assert!(s.general.undo_levels > 351, "undo_levels did not drag");
+            assert!(
+                s.general.max_recent_files > 23,
+                "max_recent_files did not drag"
+            );
+            assert!(
+                s.autosave.interval_seconds > 121,
+                "interval_seconds did not drag"
+            );
+            assert!(s.autosave.keep_count > 16, "keep_count did not drag");
+        }
+
+        let expected_undo = settings.borrow().general.undo_levels;
+        let expected_recent = settings.borrow().general.max_recent_files;
+        let expected_interval = settings.borrow().autosave.interval_seconds;
+        let expected_keep = settings.borrow().autosave.keep_count;
+
+        // 5. Click OK and verify save -> reopen persistence.
+        harness.get_by_label("OK").click();
+        harness.run();
+        assert_eq!(*last_action.borrow(), PrefsDialogAction::ApplyAndClose);
+
+        let saved_json = settings.borrow().save_json().expect("save_json");
+        let reopened_settings = Rc::new(RefCell::new(
+            AppSettings::load_json(&saved_json).expect("load_json"),
+        ));
+        let mut reopened_state = PreferencesDialogState::default();
+        let mut reopened_theme = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let mut reopened_cmds = CommandRegistry::new_default();
+        let reopened_cat = Catalog::for_locale(Locale::En);
+        let reopened_ref = Rc::clone(&reopened_settings);
+        let mut harness2 = Harness::builder()
+            .with_size(egui::Vec2::new(720.0, 520.0))
+            .build_ui(move |ui| {
+                let mut s = reopened_ref.borrow_mut();
+                let _ = show_preferences_dialog(
+                    ui,
+                    &mut reopened_state,
+                    &mut s,
+                    &mut reopened_theme,
+                    &mut reopened_cmds,
+                    &reopened_cat,
+                );
+            });
+        harness2.run();
+
+        assert_eq!(
+            harness2
+                .get_by_label("Undo levels:")
+                .accesskit_node()
+                .numeric_value(),
+            Some(f64::from(expected_undo))
+        );
+        assert_eq!(
+            harness2
+                .get_by_label("Max recent files:")
+                .accesskit_node()
+                .numeric_value(),
+            Some(f64::from(expected_recent))
+        );
+        assert_eq!(
+            harness2
+                .get_by_label("Autosave interval (seconds):")
+                .accesskit_node()
+                .numeric_value(),
+            Some(expected_interval as f64)
+        );
+        assert_eq!(
+            harness2
+                .get_by_label("Keep versions per file:")
+                .accesskit_node()
+                .numeric_value(),
+            Some(expected_keep as f64)
+        );
+    }
+
+    #[test]
+    fn cached_drag_renders_identical_pixels_to_native_drag_value() {
+        use egui::epaint::{ClippedShape, Shape};
+
+        fn normalize_shapes(shapes: &[ClippedShape]) -> Vec<String> {
+            fn push_shape(s: &Shape, out: &mut Vec<String>) {
+                match s {
+                    Shape::Rect(r) => out.push(format!(
+                        "rect:{:?}:{:?}:{:?}:{:?}",
+                        r.rect, r.corner_radius, r.fill, r.stroke
+                    )),
+                    Shape::Text(t) => out.push(format!(
+                        "text:{:?}:{}:{}",
+                        t.pos,
+                        t.galley.text(),
+                        t.override_text_color
+                            .map_or_else(|| "none".to_owned(), |c| format!("{c:?}"))
+                    )),
+                    Shape::Vec(v) => {
+                        for child in v {
+                            push_shape(child, out);
+                        }
+                    }
+                    other => out.push(format!("other:{other:?}")),
+                }
+            }
+            let mut out = Vec::new();
+            for cs in shapes {
+                push_shape(&cs.shape, &mut out);
+            }
+            out
+        }
+
+        let cat = Catalog::for_locale(Locale::En);
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(400.0, 200.0),
+            )),
+            ..Default::default()
+        };
+
+        // Render cached path
+        let ctx_cached = egui::Context::default();
+        ctx_cached.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+        let mut cache = ChromeGalleyCache::default();
+        let mut active_slot = None;
+        let mut pending_focus = None;
+        let mut val_cached: u32 = 200;
+        let mut out_cached = ctx_cached.run_ui(raw(), |ui| {
+            cache.sync(ui, &cat);
+            let lbl = cache.undo_label.clone();
+            let v_u64 = u64::from(val_cached);
+            show_labeled_cached_drag(
+                ui,
+                &mut cache,
+                &mut active_slot,
+                &mut pending_focus,
+                0,
+                lbl,
+                &mut val_cached,
+                v_u64,
+                10..=10_000,
+            );
+        });
+        out_cached.textures_delta.clear();
+
+        // Render native horizontal(label + DragValue) path
+        let ctx_native = egui::Context::default();
+        ctx_native.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+        let mut val_native: u32 = 200;
+        let mut out_native = ctx_native.run_ui(raw(), |ui| {
+            ui.horizontal(|ui| {
+                let lbl = ui.label("Undo levels:");
+                ui.add(egui::DragValue::new(&mut val_native).range(10..=10_000))
+                    .labelled_by(lbl.id);
+            });
+        });
+        out_native.textures_delta.clear();
+
+        assert_eq!(
+            normalize_shapes(&out_cached.shapes),
+            normalize_shapes(&out_native.shapes),
+            "cached drag path shapes/pixels diverged from native DragValue"
         );
     }
 }

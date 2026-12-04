@@ -2,18 +2,38 @@
 //!
 //! Matches Aegisub 3.5.1 `src/subtitle_format_txt.cpp`:
 //! - Rejects `# timecode` files with a clear parse error
-//! - Supports configurable actor separator (`:`) and comment starter (`#`)
+//! - Supports configurable actor separator (`:`), comment starter (`#`), and `include_blank_lines`
 //! - On write, uses Aegisub's majority-actor heuristic (`num_actor_names > num_dialogue_lines / 2`)
 //!   and strips ASS override tags.
 
 use crate::SubtitleFormatError;
 use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
 
-/// Parses a plain-text transcript into an untimed ASS [`ScriptFile`].
-pub fn open_txt(
+/// Options matching Aegisub 3.5.1's Text import dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxtImportOptions {
+    /// Delimiter separating actor name from dialogue text (default `":"`).
+    pub actor_separator: String,
+    /// Prefix marking comment lines (default `"#"`).
+    pub comment_starter: String,
+    /// Whether blank lines produce empty dialogue lines (default `false`).
+    pub include_blank_lines: bool,
+}
+
+impl Default for TxtImportOptions {
+    fn default() -> Self {
+        Self {
+            actor_separator: ":".to_owned(),
+            comment_starter: "#".to_owned(),
+            include_blank_lines: false,
+        }
+    }
+}
+
+/// Parses a plain-text transcript into an untimed ASS [`ScriptFile`] using [`TxtImportOptions`].
+pub fn open_txt_with_options(
     text: &str,
-    actor_separator: char,
-    comment_starter: char,
+    opts: &TxtImportOptions,
 ) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
     if text.is_empty() {
         return Err(SubtitleFormatError::EmptyInput);
@@ -28,6 +48,9 @@ pub fn open_txt(
     for raw_line in body.lines() {
         let mut value = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if value.is_empty() {
+            if opts.include_blank_lines {
+                sec.push_event(AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, ""));
+            }
             continue;
         }
 
@@ -38,20 +61,23 @@ pub fn open_txt(
         }
 
         let mut is_comment = false;
-        if let Some(after_comment) = value.strip_prefix(comment_starter) {
+        if !opts.comment_starter.is_empty()
+            && let Some(after_comment) = value.strip_prefix(opts.comment_starter.as_str())
+        {
             is_comment = true;
             value = after_comment;
         }
 
         if !is_comment
+            && !opts.actor_separator.is_empty()
             && !value.is_empty()
             && !value.starts_with(' ')
             && !value.starts_with('\t')
-            && let Some(pos) = value.find(actor_separator)
+            && let Some(pos) = value.find(opts.actor_separator.as_str())
         {
             current_actor.clear();
             current_actor.push_str(value[..pos].trim());
-            value = &value[pos + actor_separator.len_utf8()..];
+            value = &value[pos + opts.actor_separator.len()..];
         }
 
         value = value.trim_start();
@@ -75,8 +101,24 @@ pub fn open_txt(
     Ok((script, warnings))
 }
 
+/// Parses a plain-text transcript into an untimed ASS [`ScriptFile`].
+pub fn open_txt(
+    text: &str,
+    actor_separator: char,
+    comment_starter: char,
+) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
+    let mut actor_buf = [0u8; 4];
+    let mut comment_buf = [0u8; 4];
+    let opts = TxtImportOptions {
+        actor_separator: actor_separator.encode_utf8(&mut actor_buf).to_owned(),
+        comment_starter: comment_starter.encode_utf8(&mut comment_buf).to_owned(),
+        include_blank_lines: false,
+    };
+    open_txt_with_options(text, &opts)
+}
+
 /// Strips `{...}` override blocks from ASS text into `out`.
-fn strip_ass_tags_into(text: &str, out: &mut String) {
+pub(crate) fn strip_ass_tags_into(text: &str, out: &mut String) {
     out.clear();
     let bytes = text.as_bytes();
     let mut i = 0usize;

@@ -219,14 +219,18 @@ pub struct AutosaveFileGroup {
     pub versions: Vec<AutosaveVersionEntry>,
 }
 
-/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as `YYYY-MM-DD HH:MM:SS`.
+/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as `YYYY-MM-DD HH:MM:SS` in UTC
+/// shifted by `offset_secs`.
 #[must_use]
-pub fn format_autosave_timestamp(unix_secs: u64) -> String {
+pub fn format_autosave_timestamp_with_offset(unix_secs: u64, offset_secs: i64) -> String {
     if unix_secs == 0 {
         return "unknown time".to_owned();
     }
-    let days = (unix_secs / SECS_PER_DAY).cast_signed();
-    let secs_of_day = unix_secs % SECS_PER_DAY;
+    let shifted = (unix_secs.cast_signed()).saturating_add(offset_secs);
+    let days = shifted.div_euclid(SECS_PER_DAY.cast_signed());
+    let secs_of_day = shifted
+        .rem_euclid(SECS_PER_DAY.cast_signed())
+        .cast_unsigned();
     let hour = secs_of_day / 3_600;
     let minute = (secs_of_day % 3_600) / 60;
     let second = secs_of_day % 60;
@@ -244,6 +248,22 @@ pub fn format_autosave_timestamp(unix_secs: u64) -> String {
     let year = y + i64::from(month <= 2);
 
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as local `YYYY-MM-DD HH:MM:SS`
+/// on Windows (falling back to UTC if timezone conversion fails or on non-Windows hosts).
+#[must_use]
+pub fn format_autosave_timestamp(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "unknown time".to_owned();
+    }
+    #[cfg(windows)]
+    if let Some((year, month, day, hour, minute, second)) =
+        crate::ffi::unix_secs_to_local_parts(unix_secs)
+    {
+        return format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
+    }
+    format_autosave_timestamp_with_offset(unix_secs, 0)
 }
 
 /// Parses an Aegisub `YYYY-MM-DD-HH-MM-SS` timestamp into Unix seconds (UTC).
@@ -578,9 +598,14 @@ mod tests {
         assert_eq!(groups.len(), 3);
 
         // Newest document first: ep03 (2026-12-02) -> ep01 (1700003600) -> ep02 (1700001800).
+        let ep03_utc = parse_aegisub_timestamp_secs("2026-12-02-19-47-52").expect("parse ep03");
         assert_eq!(groups[0].display_name, "ep03");
         assert_eq!(groups[0].versions.len(), 1);
-        assert_eq!(groups[0].versions[0].display_time, "2026-12-02 19:47:52");
+        assert_eq!(groups[0].versions[0].timestamp_unix_secs, ep03_utc);
+        assert_eq!(
+            groups[0].versions[0].display_time,
+            format_autosave_timestamp(ep03_utc)
+        );
 
         assert_eq!(groups[1].display_name, "ep01");
         assert_eq!(groups[1].stem_key, "ep01.0123456789abcdef");
@@ -597,5 +622,24 @@ mod tests {
         assert_eq!(groups[2].versions[0].path, b_mid);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_autosave_timestamp_with_offset_shifts_local_date_and_time() {
+        let utc_secs = parse_aegisub_timestamp_secs("2026-12-02-19-47-52").expect("parse");
+        assert_eq!(
+            format_autosave_timestamp_with_offset(utc_secs, 0),
+            "2026-12-02 19:47:52"
+        );
+        // UTC+07:00 crosses midnight to 2026-12-03 02:47:52.
+        assert_eq!(
+            format_autosave_timestamp_with_offset(utc_secs, 7 * 3_600),
+            "2026-12-03 02:47:52"
+        );
+        // Negative offset UTC-05:00.
+        assert_eq!(
+            format_autosave_timestamp_with_offset(utc_secs, -5 * 3_600),
+            "2026-12-02 14:47:52"
+        );
     }
 }

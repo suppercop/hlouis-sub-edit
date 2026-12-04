@@ -438,12 +438,19 @@ pub fn show_mkv_import_dialog(
         .get("mkv-import-bitmap-disabled")
         .unwrap_or("Bitmap track unsupported");
 
+    let row_spacing = ui.spacing().item_spacing.y;
+    #[allow(clippy::cast_precision_loss)]
+    let desired_list_height =
+        ((visible_count.max(1) as f32) * (row_height + row_spacing)).min(260.0);
+
     ui.horizontal(|ui| {
         // Left: virtualized complete track list (no 32-track cap)
         ui.vertical(|ui| {
             ui.set_min_width(420.0);
+            ui.set_min_height(desired_list_height);
             ScrollArea::vertical()
                 .id_salt("mkv_track_list")
+                .min_scrolled_height(desired_list_height)
                 .max_height(260.0)
                 .show_rows(ui, row_height, visible_count, |ui, range| {
                     let rows = state.picker.rows();
@@ -941,5 +948,45 @@ mod tests {
         // OK and Cancel buttons
         let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, &ok_label);
         let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, &cancel_label);
+    }
+
+    #[test]
+    fn four_tracks_show_all_four_rows_without_scrolling() {
+        let mut tracks = Vec::new();
+        for idx in 1u64..=4u64 {
+            tracks.push(mkv_subs::TrackInfo {
+                number: idx,
+                track_type: mkv_subs::TrackType::Subtitle,
+                codec_id: "S_TEXT/UTF8".to_owned(),
+                subtitle_codec: mkv_subs::SubtitleCodec::Srt,
+                language: Some("eng".to_owned()),
+                language_bcp47: None,
+                name: Some(format!("Track {idx}")),
+                is_default: idx == 1,
+                is_forced: false,
+                codec_private: None,
+                encodings: Vec::new(),
+            });
+        }
+        let mut st = MkvImportDialogState::from_picker(TrackPickerModel::from_tracks(&tracks));
+        let cat = Catalog::for_locale(Locale::En);
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(820.0, 540.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_mkv_import_dialog(ui, &mut st, &cat);
+            });
+        harness.run();
+
+        for idx in 1u64..=4u64 {
+            let suffix = if idx == 1 { " [Default]" } else { "" };
+            let label = format!("#{idx} S_TEXT/UTF8 | eng | Track {idx}{suffix}");
+            let node = harness.get_by_label(&label);
+            let rect = node.rect();
+            assert!(
+                rect.height() > 0.0,
+                "track {idx} should be visible without scrolling (rect={rect:?})"
+            );
+        }
     }
 }

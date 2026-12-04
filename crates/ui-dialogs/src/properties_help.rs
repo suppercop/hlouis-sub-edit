@@ -106,7 +106,7 @@ impl PropertiesExtraState {
 }
 
 const YCBCR_MATRICES: [&str; 9] = [
-    "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.240M", "PC.240M", "TV.FCC", "PC.FCC",
+    "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.FCC", "PC.FCC", "TV.240M", "PC.240M",
 ];
 
 const WRAP_STYLES: [(u8, &str, &str); 4] = [
@@ -182,10 +182,14 @@ pub fn show_properties_dialog(
                         &mut extra.update_details,
                     ),
                 ];
-                for (key, fallback, value) in rows {
+                for (idx, (key, fallback, value)) in rows.into_iter().enumerate() {
                     let lbl = ui.label(catalog.get(key).unwrap_or(fallback));
-                    ui.add(egui::TextEdit::singleline(value).desired_width(300.0))
+                    let resp = ui
+                        .add(egui::TextEdit::singleline(value).desired_width(300.0))
                         .labelled_by(lbl.id);
+                    if idx == 0 {
+                        crate::focus_first_on_open(ui, crate::ActiveDialog::Properties, &resp);
+                    }
                     ui.end_row();
                 }
             });
@@ -293,25 +297,36 @@ pub fn show_properties_dialog(
 
         let res_mismatch = extra.has_resolution_mismatch(d);
         let ycbcr_mismatch = extra.has_ycbcr_mismatch(d);
-        if res_mismatch || ycbcr_mismatch {
-            let mut parts = Vec::new();
-            if res_mismatch {
-                parts.push(format!(
-                    "Script resolution ({}x{}) does not match loaded video ({}x{})",
-                    d.play_res_x, d.play_res_y, extra.video_width, extra.video_height
-                ));
-            }
-            if ycbcr_mismatch {
-                parts.push(format!(
-                    "YCbCr Matrix ({}) does not match loaded video ({})",
-                    d.ycbcr_matrix, extra.video_ycbcr_matrix
-                ));
-            }
-            ui.colored_label(
-                rgba(palette.warning),
-                format!("Warning: {}", parts.join("; ")),
-            );
-        }
+        ScrollArea::vertical()
+            .id_salt("props_mismatch_warning_slot")
+            .min_scrolled_height(40.0)
+            .max_height(40.0)
+            .show(ui, |ui| {
+                ui.set_min_height(40.0);
+                if res_mismatch || ycbcr_mismatch {
+                    let mut parts = Vec::new();
+                    if res_mismatch {
+                        parts.push(format!(
+                            "Script resolution ({}x{}) does not match loaded video ({}x{})",
+                            d.play_res_x, d.play_res_y, extra.video_width, extra.video_height
+                        ));
+                    }
+                    if ycbcr_mismatch {
+                        parts.push(format!(
+                            "YCbCr Matrix ({}) does not match loaded video ({})",
+                            d.ycbcr_matrix, extra.video_ycbcr_matrix
+                        ));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("Warning: {}", parts.join("; ")))
+                                .color(rgba(palette.warning))
+                                .small(),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
     });
 
     // 3. Options section (Wrap Style + Scale Border and Shadow)
@@ -350,15 +365,17 @@ pub fn show_properties_dialog(
     });
 
     let valid = d.validate().is_ok();
-    if let Err(err) = d.validate() {
-        ui.colored_label(rgba(palette.error), err.to_string());
-    }
+    crate::reserved_status_slot(ui, 18.0, |ui| {
+        if let Err(err) = d.validate() {
+            ui.colored_label(rgba(palette.error), err.to_string());
+        }
+    });
     ui.separator();
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
                 valid,
-                egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
+                egui::Button::new(RichText::new(catalog.get("btn-ok").unwrap_or("OK")).strong()),
             )
             .clicked()
         {
@@ -377,10 +394,6 @@ pub fn show_properties_dialog(
             out = Some(DialogAction::OpenHelp(HelpTopic::Properties));
         }
     });
-
-    if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        out = Some(DialogAction::Close);
-    }
 
     out
 }

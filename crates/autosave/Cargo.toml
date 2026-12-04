@@ -8,7 +8,7 @@ license.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Time"] }
 
 [dev-dependencies]
 ass-core = { path = "../ass-core" }

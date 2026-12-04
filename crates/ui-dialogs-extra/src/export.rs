@@ -142,6 +142,8 @@ pub enum FramerateTransformMode {
     CfrToCfr,
     /// Variable framerate (using loaded video timecodes) to constant `output_fps`.
     VfrToCfr,
+    /// Constant `input_fps` to variable framerate (using loaded video timecodes).
+    CfrToVfr,
 }
 
 /// Framerate transform filter options (`src/export_framerate.cpp`).
@@ -555,18 +557,35 @@ fn build_exported_script_inner(
     let mut transform_err: Option<String> = None;
     let mut owned_tc_pair: Option<(Timecodes, Option<Timecodes>)> = None;
     if opts.framerate.enabled {
-        if let Some(output_tc) = fps_to_timecodes(opts.framerate.output_fps) {
-            match opts.framerate.mode {
-                FramerateTransformMode::VfrToCfr => {
-                    if timecodes.is_some() {
-                        owned_tc_pair = Some((output_tc, None));
-                    } else {
-                        transform_err = Some(
-                            "VFR framerate transform requires loaded video timecodes".to_owned(),
-                        );
-                    }
+        match opts.framerate.mode {
+            FramerateTransformMode::CfrToVfr => {
+                if timecodes.is_none() {
+                    transform_err =
+                        Some("VFR framerate transform requires loaded video timecodes".to_owned());
+                } else if let Some(input_tc) = fps_to_timecodes(opts.framerate.input_fps) {
+                    owned_tc_pair = Some((input_tc, None));
+                } else {
+                    transform_err = Some(format!(
+                        "invalid input FPS for framerate transform: {}",
+                        opts.framerate.input_fps
+                    ));
                 }
-                FramerateTransformMode::CfrToCfr => {
+            }
+            FramerateTransformMode::VfrToCfr => {
+                if timecodes.is_none() {
+                    transform_err =
+                        Some("VFR framerate transform requires loaded video timecodes".to_owned());
+                } else if let Some(output_tc) = fps_to_timecodes(opts.framerate.output_fps) {
+                    owned_tc_pair = Some((output_tc, None));
+                } else {
+                    transform_err = Some(format!(
+                        "invalid output FPS for framerate transform: {}",
+                        opts.framerate.output_fps
+                    ));
+                }
+            }
+            FramerateTransformMode::CfrToCfr => {
+                if let Some(output_tc) = fps_to_timecodes(opts.framerate.output_fps) {
                     if let Some(input_tc) = fps_to_timecodes(opts.framerate.input_fps) {
                         owned_tc_pair = Some((output_tc, Some(input_tc)));
                     } else {
@@ -575,33 +594,44 @@ fn build_exported_script_inner(
                             opts.framerate.input_fps
                         ));
                     }
+                } else {
+                    transform_err = Some(format!(
+                        "invalid output FPS for framerate transform: {}",
+                        opts.framerate.output_fps
+                    ));
                 }
             }
-        } else {
-            transform_err = Some(format!(
-                "invalid output FPS for framerate transform: {}",
-                opts.framerate.output_fps
-            ));
         }
     }
 
+    // Aegisub Export Transform Framerate:
+    // Forward (`reverse == false`): `dst.frame_to_time(src.time_to_frame(t))` where
+    // `src = output_tc`, `dst = input_tc` (e.g. 23.976 -> 25 scales times by ~25/23.976).
+    // Reverse (`reverse == true`): swaps `src` and `dst`.
     let tc_refs: Option<(&Timecodes, &Timecodes)> =
         owned_tc_pair
             .as_ref()
-            .and_then(|(output_tc, input_tc_opt)| {
-                match (opts.framerate.mode, input_tc_opt, timecodes) {
+            .and_then(|(primary_tc, secondary_tc_opt)| {
+                match (opts.framerate.mode, secondary_tc_opt, timecodes) {
+                    (FramerateTransformMode::CfrToVfr, _, Some(vfr_tc)) => {
+                        Some(if opts.framerate.reverse {
+                            (primary_tc, vfr_tc)
+                        } else {
+                            (vfr_tc, primary_tc)
+                        })
+                    }
                     (FramerateTransformMode::VfrToCfr, _, Some(vfr_tc)) => {
                         Some(if opts.framerate.reverse {
-                            (output_tc, vfr_tc)
+                            (vfr_tc, primary_tc)
                         } else {
-                            (vfr_tc, output_tc)
+                            (primary_tc, vfr_tc)
                         })
                     }
                     (FramerateTransformMode::CfrToCfr, Some(input_tc), _) => {
                         Some(if opts.framerate.reverse {
-                            (output_tc, input_tc)
+                            (input_tc, primary_tc)
                         } else {
-                            (input_tc, output_tc)
+                            (primary_tc, input_tc)
                         })
                     }
                     _ => None,
@@ -1107,14 +1137,25 @@ impl Default for ExportDialogState {
     }
 }
 
-const FPS_PRESETS: &[(&str, f64)] = &[
-    ("23.976", 24_000.0 / 1_001.0),
-    ("24", 24.0),
-    ("25", 25.0),
-    ("29.97", 30_000.0 / 1_001.0),
-    ("30", 30.0),
-    ("59.94", 60_000.0 / 1_001.0),
-];
+fn estimate_video_fps(tc: &Timecodes) -> f64 {
+    let t0 = tc.frame_to_time_ms(0, TimeType::Exact);
+    let t1000 = tc.frame_to_time_ms(1000, TimeType::Exact);
+    if t1000 > t0 {
+        let fps = 1_000_000.0 / (t1000 - t0) as f64;
+        for (num, den) in NTSC_RATES {
+            let ntsc = num as f64 / den as f64;
+            if (fps - ntsc).abs() < 0.01 {
+                return ntsc;
+            }
+        }
+        return (fps * 1000.0).round() / 1000.0;
+    }
+    let t1 = tc.frame_to_time_ms(1, TimeType::Exact);
+    if t1 > t0 {
+        return ((1000.0 / (t1 - t0) as f64) * 1000.0).round() / 1000.0;
+    }
+    24_000.0 / 1_001.0
+}
 
 fn format_from_extension(path: &Path, fallback: ExportFormat) -> ExportFormat {
     match path
@@ -1134,7 +1175,62 @@ fn format_from_extension(path: &Path, fallback: ExportFormat) -> ExportFormat {
     }
 }
 
+fn trigger_native_export(
+    state: &mut ExportDialogState,
+    script: &ScriptFile,
+    timecodes: Option<&Timecodes>,
+) -> ExportDialogAction {
+    if state.headless_no_rfd {
+        return ExportDialogAction::None;
+    }
+    let mut dlg = rfd::FileDialog::new().set_title("Export Subtitles");
+    for fmt in [
+        ExportFormat::Ass,
+        ExportFormat::Ssa,
+        ExportFormat::Srt,
+        ExportFormat::MicroDvd,
+        ExportFormat::PlainText,
+        ExportFormat::Ttxt,
+        ExportFormat::WebVtt,
+    ] {
+        dlg = dlg.add_filter(fmt.filter_name(), &[fmt.extension()]);
+    }
+    if let Some(dest) = dlg.save_file() {
+        let fmt = format_from_extension(&dest, state.options.format);
+        state.options.format = fmt;
+        match apply_export_filters(script, &state.filters, &state.options, timecodes) {
+            Ok((transformed, summary)) => {
+                let text =
+                    serialize_in_format(&transformed, fmt, state.options.framerate.output_fps);
+                let bytes = encode_export_text(&text, &state.text_encoding);
+                match fs::write(&dest, bytes) {
+                    Ok(()) => {
+                        let disp = dest.display().to_string();
+                        state.status_message = Some(format!(
+                            "Exported {} line(s) to {disp}",
+                            summary.output_events
+                        ));
+                        return ExportDialogAction::Exported {
+                            path_display: disp,
+                            lines: summary.output_events,
+                        };
+                    }
+                    Err(e) => {
+                        state.status_message =
+                            Some(format!("failed to write {}: {e}", dest.display()));
+                    }
+                }
+            }
+            Err(err) => state.status_message = Some(err),
+        }
+    }
+    ExportDialogAction::None
+}
+
 /// Renders the Aegisub 3.5.1 Export Subtitles dialog into `ui`.
+///
+/// Layout keeps its top-left fixed and grows to the right when Transform Framerate is ticked,
+/// with fixed-height description and status slots so buttons never shift under the cursor.
 #[allow(clippy::too_many_lines)]
 pub fn show_export_dialog(
     ui: &mut Ui,
@@ -1144,242 +1240,278 @@ pub fn show_export_dialog(
     catalog: &Catalog,
 ) -> ExportDialogAction {
     let mut action = ExportDialogAction::None;
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
 
     if !state.filters.is_empty() && state.selected_filter >= state.filters.len() {
         state.selected_filter = state.filters.len() - 1;
     }
 
-    // 1. Filters group (matching Aegisub 3.5.1 Export dialog)
-    ui.group(|ui| {
-        ui.label(RichText::new(catalog.get("dlg-export-filters").unwrap_or("Filters")).strong());
-        ScrollArea::vertical()
-            .id_salt("hlouis_export_filters_list")
-            .max_height(130.0)
-            .show(ui, |ui| {
-                for (idx, item) in state.filters.iter_mut().enumerate() {
-                    let is_sel = state.selected_filter == idx;
-                    let lbl = item.kind.label(catalog);
-                    ui.horizontal(|ui| {
-                        let chk_resp = ui.checkbox(&mut item.enabled, "");
-                        if chk_resp.changed() {
-                            state.selected_filter = idx;
-                            if item.kind == ExportFilterKind::TransformFramerate {
-                                state.options.framerate.enabled = item.enabled;
-                            }
-                        }
-                        if ui.selectable_label(is_sel, lbl).clicked() {
-                            state.selected_filter = idx;
+    let show_fps = state
+        .filters
+        .iter()
+        .any(|f| f.kind == ExportFilterKind::TransformFramerate && f.enabled);
+    if timecodes.is_none() && state.options.framerate.mode != FramerateTransformMode::CfrToCfr {
+        state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
+    }
+
+    ui.horizontal_top(|ui| {
+        // Left column (fixed width & height so top-left never shifts when filter panel opens)
+        ui.vertical(|ui| {
+            ui.set_width(340.0);
+
+            // 1. Filters group
+            ui.group(|ui| {
+                ui.label(
+                    RichText::new(catalog.get("dlg-export-filters").unwrap_or("Filters")).strong(),
+                );
+                ScrollArea::vertical()
+                    .id_salt("hlouis_export_filters_list")
+                    .min_scrolled_height(104.0)
+                    .max_height(104.0)
+                    .show(ui, |ui| {
+                        for (idx, item) in state.filters.iter_mut().enumerate() {
+                            let is_sel = state.selected_filter == idx;
+                            let lbl = item.kind.label(catalog);
+                            ui.horizontal(|ui| {
+                                let chk_resp = ui.checkbox(&mut item.enabled, "");
+                                if idx == 0 {
+                                    let init_id = ui.make_persistent_id("hlouis_export_focused");
+                                    if !ui.data(|d| d.get_temp::<bool>(init_id).unwrap_or(false)) {
+                                        chk_resp.request_focus();
+                                        ui.data_mut(|d| d.insert_temp(init_id, true));
+                                    }
+                                }
+                                if chk_resp.changed() {
+                                    state.selected_filter = idx;
+                                    if item.kind == ExportFilterKind::TransformFramerate {
+                                        state.options.framerate.enabled = item.enabled;
+                                    }
+                                }
+                                if ui.selectable_label(is_sel, lbl).clicked() {
+                                    state.selected_filter = idx;
+                                }
+                            });
                         }
                     });
+
+                // Button row: Move Up, Move Down, Select All, Select None
+                ui.horizontal(|ui| {
+                    let can_up =
+                        state.selected_filter > 0 && state.selected_filter < state.filters.len();
+                    let can_down = !state.filters.is_empty()
+                        && state.selected_filter + 1 < state.filters.len();
+                    if ui
+                        .add_enabled(
+                            can_up,
+                            egui::Button::new(
+                                catalog.get("dlg-export-move-up").unwrap_or("Move Up"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        state
+                            .filters
+                            .swap(state.selected_filter, state.selected_filter - 1);
+                        state.selected_filter -= 1;
+                    }
+                    if ui
+                        .add_enabled(
+                            can_down,
+                            egui::Button::new(
+                                catalog.get("dlg-export-move-down").unwrap_or("Move Down"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        state
+                            .filters
+                            .swap(state.selected_filter, state.selected_filter + 1);
+                        state.selected_filter += 1;
+                    }
+                    if ui
+                        .button(catalog.get("dlg-export-select-all").unwrap_or("Select All"))
+                        .clicked()
+                    {
+                        for item in &mut state.filters {
+                            item.enabled = true;
+                        }
+                        state.options.framerate.enabled = true;
+                    }
+                    if ui
+                        .button(
+                            catalog
+                                .get("dlg-export-select-none")
+                                .unwrap_or("Select None"),
+                        )
+                        .clicked()
+                    {
+                        for item in &mut state.filters {
+                            item.enabled = false;
+                        }
+                        state.options.framerate.enabled = false;
+                    }
+                });
+
+                // Fixed-height description box for the currently selected filter
+                ui.separator();
+                ui.allocate_ui(egui::Vec2::new(ui.available_width(), 48.0), |ui| {
+                    if let Some(sel_item) = state.filters.get(state.selected_filter) {
+                        ScrollArea::vertical()
+                            .id_salt("hlouis_export_filter_desc")
+                            .max_height(48.0)
+                            .show(ui, |ui| {
+                                ui.label(sel_item.kind.description(catalog));
+                            });
+                    }
+                });
+            });
+
+            // 2. Text encoding combo box
+            ui.horizontal(|ui| {
+                let enc_lbl = ui.label(
+                    catalog
+                        .get("dlg-export-text-encoding")
+                        .unwrap_or("Text encoding:"),
+                );
+                egui::ComboBox::from_id_salt("hlouis_export_text_encoding")
+                    .selected_text(state.text_encoding.as_str())
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for &(display, _) in EXPORT_ENCODINGS {
+                            ui.selectable_value(
+                                &mut state.text_encoding,
+                                display.to_owned(),
+                                display,
+                            );
+                        }
+                    })
+                    .response
+                    .labelled_by(enc_lbl.id);
+            });
+
+            // 3. Bottom buttons: Export..., Cancel, Help
+            ui.separator();
+            ui.horizontal(|ui| {
+                let export_lbl = catalog.get("dlg-export-btn").unwrap_or("Export...");
+                if ui.button(RichText::new(export_lbl).strong()).clicked() {
+                    action = trigger_native_export(state, script, timecodes);
+                }
+                if ui
+                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+                    .clicked()
+                {
+                    action = ExportDialogAction::Close;
+                }
+                if ui
+                    .button(catalog.get("btn-help").unwrap_or("Help"))
+                    .clicked()
+                {
+                    action = ExportDialogAction::Help;
                 }
             });
 
-        // Button row: Move Up, Move Down, Select All, Select None
-        ui.horizontal(|ui| {
-            let can_up = state.selected_filter > 0 && state.selected_filter < state.filters.len();
-            let can_down =
-                !state.filters.is_empty() && state.selected_filter + 1 < state.filters.len();
-            if ui
-                .add_enabled(
-                    can_up,
-                    egui::Button::new(catalog.get("dlg-export-move-up").unwrap_or("Move Up")),
-                )
-                .clicked()
-            {
-                state
-                    .filters
-                    .swap(state.selected_filter, state.selected_filter - 1);
-                state.selected_filter -= 1;
-            }
-            if ui
-                .add_enabled(
-                    can_down,
-                    egui::Button::new(catalog.get("dlg-export-move-down").unwrap_or("Move Down")),
-                )
-                .clicked()
-            {
-                state
-                    .filters
-                    .swap(state.selected_filter, state.selected_filter + 1);
-                state.selected_filter += 1;
-            }
-            if ui
-                .button(catalog.get("dlg-export-select-all").unwrap_or("Select All"))
-                .clicked()
-            {
-                for item in &mut state.filters {
-                    item.enabled = true;
+            // Reserved status message slot (fixed height so window never shifts)
+            ui.allocate_ui(egui::Vec2::new(ui.available_width(), 18.0), |ui| {
+                if let Some(ref msg) = state.status_message {
+                    ui.small(msg);
                 }
-                state.options.framerate.enabled = true;
-            }
-            if ui
-                .button(
-                    catalog
-                        .get("dlg-export-select-none")
-                        .unwrap_or("Select None"),
-                )
-                .clicked()
-            {
-                for item in &mut state.filters {
-                    item.enabled = false;
-                }
-                state.options.framerate.enabled = false;
-            }
+            });
         });
 
-        // Description box for the currently selected filter
-        ui.separator();
-        if let Some(sel_item) = state.filters.get(state.selected_filter) {
-            ScrollArea::vertical()
-                .id_salt("hlouis_export_filter_desc")
-                .max_height(64.0)
-                .show(ui, |ui| {
-                    ui.label(sel_item.kind.description(catalog));
-                });
+        // Right column: Transform Framerate panel (only shown when Transform Framerate is ticked)
+        if show_fps {
+            ui.add_space(8.0);
+            ui.vertical(|ui| {
+                ui.set_width(280.0);
+                ui.group(|ui| {
+                    ui.label(
+                        RichText::new(
+                            catalog
+                                .get("dlg-export-filter-framerate")
+                                .unwrap_or("Transform Framerate"),
+                        )
+                        .strong(),
+                    );
+                    ui.add_space(4.0);
 
-            let show_fps = sel_item.kind == ExportFilterKind::TransformFramerate
-                || state
-                    .filters
-                    .iter()
-                    .any(|f| f.kind == ExportFilterKind::TransformFramerate && f.enabled);
-            if show_fps {
-                ui.separator();
-                if timecodes.is_some() {
+                    // Input framerate: [value] [From video]
                     ui.horizontal(|ui| {
-                        ui.radio_value(
-                            &mut state.options.framerate.mode,
-                            FramerateTransformMode::CfrToCfr,
-                            "CFR -> CFR",
-                        );
-                        ui.radio_value(
-                            &mut state.options.framerate.mode,
-                            FramerateTransformMode::VfrToCfr,
-                            "VFR -> CFR",
-                        );
-                    });
-                } else {
-                    state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
-                }
-                ui.horizontal(|ui| {
-                    if state.options.framerate.mode == FramerateTransformMode::CfrToCfr {
-                        let in_lbl = ui.label("Input FPS:");
+                        let in_lbl = ui.label("Input framerate:");
                         ui.add(
                             egui::DragValue::new(&mut state.options.framerate.input_fps)
                                 .speed(0.01)
-                                .range(1.0..=240.0),
+                                .range(1.0..=240.0)
+                                .max_decimals(3),
                         )
                         .labelled_by(in_lbl.id);
-                    }
-                    let out_lbl = ui.label("Output FPS:");
-                    ui.add(
-                        egui::DragValue::new(&mut state.options.framerate.output_fps)
-                            .speed(0.01)
-                            .range(1.0..=240.0),
-                    )
-                    .labelled_by(out_lbl.id);
-                    ui.checkbox(&mut state.options.framerate.reverse, "Reverse");
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.small("Presets:");
-                    for &(label, fps) in FPS_PRESETS {
-                        if ui.small_button(label).clicked() {
-                            state.options.framerate.output_fps = fps;
+                        if ui
+                            .add_enabled(timecodes.is_some(), egui::Button::new("From video"))
+                            .clicked()
+                            && let Some(tc) = timecodes
+                        {
+                            state.options.framerate.input_fps = estimate_video_fps(tc);
                         }
-                    }
+                    });
+
+                    ui.add_space(4.0);
+                    // Output: (•) Variable / ( ) Constant [value]
+                    ui.horizontal_top(|ui| {
+                        ui.label("Output:");
+                        ui.vertical(|ui| {
+                            let is_var =
+                                state.options.framerate.mode == FramerateTransformMode::CfrToVfr;
+                            if ui
+                                .add_enabled(
+                                    timecodes.is_some(),
+                                    egui::RadioButton::new(is_var, "Variable"),
+                                )
+                                .clicked()
+                            {
+                                state.options.framerate.mode = FramerateTransformMode::CfrToVfr;
+                            }
+                            ui.horizontal(|ui| {
+                                let is_const = state.options.framerate.mode
+                                    == FramerateTransformMode::CfrToCfr;
+                                if ui
+                                    .add(egui::RadioButton::new(is_const, "Constant:"))
+                                    .clicked()
+                                {
+                                    state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
+                                }
+                                ui.add_enabled(
+                                    is_const,
+                                    egui::DragValue::new(&mut state.options.framerate.output_fps)
+                                        .speed(0.01)
+                                        .range(1.0..=240.0)
+                                        .max_decimals(3),
+                                );
+                            });
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut state.options.framerate.reverse,
+                        "Reverse transformation",
+                    );
                 });
-            }
+            });
         }
     });
 
-    // 2. Text encoding combo box
-    ui.horizontal(|ui| {
-        let enc_lbl = ui.label(
-            catalog
-                .get("dlg-export-text-encoding")
-                .unwrap_or("Text encoding:"),
-        );
-        egui::ComboBox::from_id_salt("hlouis_export_text_encoding")
-            .selected_text(state.text_encoding.as_str())
-            .width(280.0)
-            .show_ui(ui, |ui| {
-                for &(display, _) in EXPORT_ENCODINGS {
-                    ui.selectable_value(&mut state.text_encoding, display.to_owned(), display);
-                }
-            })
-            .response
-            .labelled_by(enc_lbl.id);
-    });
-
-    // 3. Bottom buttons: Export..., Cancel, Help
-    ui.separator();
-    ui.horizontal(|ui| {
-        let export_lbl = catalog.get("dlg-export-btn").unwrap_or("Export...");
-        if ui.button(export_lbl).clicked() && !state.headless_no_rfd {
-            let mut dlg = rfd::FileDialog::new().set_title("Export Subtitles");
-            for fmt in [
-                ExportFormat::Ass,
-                ExportFormat::Ssa,
-                ExportFormat::Srt,
-                ExportFormat::MicroDvd,
-                ExportFormat::PlainText,
-                ExportFormat::Ttxt,
-                ExportFormat::WebVtt,
-            ] {
-                dlg = dlg.add_filter(fmt.filter_name(), &[fmt.extension()]);
-            }
-            if let Some(dest) = dlg.save_file() {
-                let fmt = format_from_extension(&dest, state.options.format);
-                state.options.format = fmt;
-                match apply_export_filters(script, &state.filters, &state.options, timecodes) {
-                    Ok((transformed, summary)) => {
-                        let text = serialize_in_format(
-                            &transformed,
-                            fmt,
-                            state.options.framerate.output_fps,
-                        );
-                        let bytes = encode_export_text(&text, &state.text_encoding);
-                        match fs::write(&dest, bytes) {
-                            Ok(()) => {
-                                let disp = dest.display().to_string();
-                                state.status_message = Some(format!(
-                                    "Exported {} line(s) to {disp}",
-                                    summary.output_events
-                                ));
-                                action = ExportDialogAction::Exported {
-                                    path_display: disp,
-                                    lines: summary.output_events,
-                                };
-                            }
-                            Err(e) => {
-                                state.status_message =
-                                    Some(format!("failed to write {}: {e}", dest.display()));
-                            }
-                        }
-                    }
-                    Err(err) => state.status_message = Some(err),
-                }
-            }
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
+    let popup_open_now = egui::Popup::is_any_open(ui.ctx());
+    if popup_was_open {
+        let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    } else if action == ExportDialogAction::None && !popup_open_now {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            action = trigger_native_export(state, script, timecodes);
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             action = ExportDialogAction::Close;
         }
-        if ui
-            .button(catalog.get("btn-help").unwrap_or("Help"))
-            .clicked()
-        {
-            action = ExportDialogAction::Help;
-        }
-    });
-
-    if action == ExportDialogAction::None && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        action = ExportDialogAction::Close;
     }
 
-    if let Some(ref msg) = state.status_message {
-        ui.small(msg);
+    if action != ExportDialogAction::None {
+        ui.data_mut(|d| d.remove::<bool>(ui.make_persistent_id("hlouis_export_focused")));
     }
 
     action
@@ -1442,10 +1574,17 @@ mod tests {
         assert_eq!(clean_tags_text("Plain text"), "Plain text");
 
         let mut script = ass_core::parse_ass(
-            "[Script Info]\nScriptType: v4.00+\n\n\
-             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
-             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+            "[Script Info]
+ScriptType: v4.00+
+
+\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+\
              Dialogue: 0,0:00:01.00,0:00:02.00,MissingStyle,,0,0,0,,{}{\\b1}{\\i1}Hello{}\n\
              Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,World\n",
         )
@@ -1465,10 +1604,14 @@ mod tests {
         let script = ass_core::parse_ass(
             "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nExtra: drop\n\n\
              [Aegisub Project Garbage]\nLast Style Storage: Default\n\n\
-             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+\
              Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
-             Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n\
-             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
+
+\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+\
              Dialogue: 1,0:00:02.00,0:00:05.00,Sign,Alice,5,6,7,fx,{\\fad(100,200)\\t(0,500,\\fscx120)}Tiếng Việt\n\
              Dialogue: 0,0:00:06.00,0:00:08.50,Default,,0,0,0,,{\\fad(100,100)}Fast path fade\n\
              Dialogue: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,{\\fad(0,0)}Zero fade\n\
@@ -1520,9 +1663,9 @@ mod tests {
             let in_tc = fps_to_timecodes(opts.framerate.input_fps).expect("in");
             let out_tc = fps_to_timecodes(opts.framerate.output_fps).expect("out");
             let (src, dst) = if reverse {
-                (&out_tc, &in_tc)
-            } else {
                 (&in_tc, &out_tc)
+            } else {
+                (&out_tc, &in_tc)
             };
             transform_framerate_in_place(&mut reference, src, dst).expect("ref transform");
 
@@ -1531,5 +1674,93 @@ mod tests {
             assert_eq!(summary.output_events, 4);
             assert!(summary.stripped_garbage);
         }
+    }
+
+    #[test]
+    fn transform_framerate_23976_to_25_scales_up_matching_aegisub_fixture() {
+        // Matches Aegisub 3.5.1 23.976 -> 25 fps transform:
+        // 1.00s..3.00s -> 1.04s..3.13s, 4.00s..6.00s -> 4.17s..6.26s, 60.00s -> 62.56s (25/23.976 ~ 1.043).
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Comment: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Line 1\n\
+             Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Line 2\n\
+             Dialogue: 0,0:01:00.00,0:01:05.50,Default,,0,0,0,,Line 3\n",
+        )
+        .value;
+
+        let opts = ExportOptions {
+            format: ExportFormat::Ass,
+            framerate: FramerateTransformConfig {
+                enabled: true,
+                mode: FramerateTransformMode::CfrToCfr,
+                input_fps: 24_000.0 / 1_001.0,
+                output_fps: 25.0,
+                reverse: false,
+            },
+            clean_info: CleanScriptInfoConfig::default(),
+        };
+        let (out, _) = build_exported_script(&script, &opts);
+        let events: Vec<_> = out.events().collect();
+        assert!(
+            (102..=105).contains(&events[0].start().as_cs()),
+            "got {}",
+            events[0].start().as_cs()
+        );
+        assert!(
+            (310..=315).contains(&events[0].end().as_cs()),
+            "got {}",
+            events[0].end().as_cs()
+        );
+        assert!(
+            (415..=418).contains(&events[1].start().as_cs()),
+            "got {}",
+            events[1].start().as_cs()
+        );
+        assert!(
+            (623..=628).contains(&events[1].end().as_cs()),
+            "got {}",
+            events[1].end().as_cs()
+        );
+        assert!(
+            (6250..=6258).contains(&events[2].start().as_cs()),
+            "got {}",
+            events[2].start().as_cs()
+        );
+
+        // Reverse transformation scales back down (23.976/25)
+        let mut rev_opts = opts.clone();
+        rev_opts.framerate.reverse = true;
+        let (rev_out, _) = build_exported_script(&out, &rev_opts);
+        let rev_events: Vec<_> = rev_out.events().collect();
+        assert!(
+            (98..=100).contains(&rev_events[0].start().as_cs()),
+            "got {}",
+            rev_events[0].start().as_cs()
+        );
+        assert!(
+            (398..=400).contains(&rev_events[1].start().as_cs()),
+            "got {}",
+            rev_events[1].start().as_cs()
+        );
+
+        // VFR output (CfrToVfr) using video timecodes
+        let vfr_tc = Timecodes::from_cfr(25, 1).expect("25fps");
+        let vfr_opts = ExportOptions {
+            format: ExportFormat::Ass,
+            framerate: FramerateTransformConfig {
+                enabled: true,
+                mode: FramerateTransformMode::CfrToVfr,
+                input_fps: 24_000.0 / 1_001.0,
+                output_fps: 25.0,
+                reverse: false,
+            },
+            clean_info: CleanScriptInfoConfig::default(),
+        };
+        let (vfr_out, _) = build_exported_script_with_timecodes(&script, &vfr_opts, Some(&vfr_tc));
+        let vfr_s = vfr_out.events().next().expect("ev0").start().as_cs();
+        assert!((102..=105).contains(&vfr_s), "got {vfr_s}");
     }
 }

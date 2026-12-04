@@ -427,6 +427,13 @@ impl EditorApp {
         h = hash_u64(h, u64::from(ex.clean_info.strip_extra_info_keys));
         h = hash_u64(h, u64::from(ex.clean_info.strip_unused_styles));
         h = hash_u64(h, u64::from(ex.clean_info.strip_comments));
+        h = hash_u64(
+            h,
+            u64::from(self.shell.file_menu.suppress_non_ass_save_notice),
+        );
+        for p in &self.shell.file_menu.recent_files {
+            h = hash_str(h, &p.to_string_lossy());
+        }
 
         h
     }
@@ -491,6 +498,8 @@ impl EditorApp {
         ex.framerate.enabled = u.export_fps_enabled;
         ex.framerate.mode = if u.export_fps_mode.eq_ignore_ascii_case("VfrToCfr") {
             FramerateTransformMode::VfrToCfr
+        } else if u.export_fps_mode.eq_ignore_ascii_case("CfrToVfr") {
+            FramerateTransformMode::CfrToVfr
         } else {
             FramerateTransformMode::CfrToCfr
         };
@@ -506,6 +515,28 @@ impl EditorApp {
         ex.clean_info.strip_extra_info_keys = u.export_strip_extra_info;
         ex.clean_info.strip_unused_styles = u.export_strip_unused_styles;
         ex.clean_info.strip_comments = u.export_strip_comments;
+        if let Some(arr) = self
+            .shell
+            .settings
+            .unknown
+            .get("file_menu_recent_files")
+            .and_then(|v| v.as_array())
+        {
+            self.shell.file_menu.recent_files = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(PathBuf::from))
+                .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+                .collect();
+        }
+        if let Some(sup) = self
+            .shell
+            .settings
+            .unknown
+            .get("suppress_non_ass_save_notice")
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.shell.file_menu.suppress_non_ass_save_notice = sup;
+        }
 
         self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
         self.ui_state_persist.dirty_since = None;
@@ -563,6 +594,7 @@ impl EditorApp {
         u.export_fps_mode = match ex.framerate.mode {
             FramerateTransformMode::CfrToCfr => "CfrToCfr".to_owned(),
             FramerateTransformMode::VfrToCfr => "VfrToCfr".to_owned(),
+            FramerateTransformMode::CfrToVfr => "CfrToVfr".to_owned(),
         };
         u.export_input_fps = ex.framerate.input_fps;
         u.export_output_fps = ex.framerate.output_fps;
@@ -572,6 +604,33 @@ impl EditorApp {
         u.export_strip_extra_info = ex.clean_info.strip_extra_info_keys;
         u.export_strip_unused_styles = ex.clean_info.strip_unused_styles;
         u.export_strip_comments = ex.clean_info.strip_comments;
+        if self.shell.file_menu.recent_files.is_empty() {
+            self.shell.settings.unknown.remove("file_menu_recent_files");
+        } else {
+            let arr = self
+                .shell
+                .file_menu
+                .recent_files
+                .iter()
+                .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+                .map(|p| serde_json::Value::String(p.to_string_lossy().into_owned()))
+                .collect();
+            self.shell.settings.unknown.insert(
+                "file_menu_recent_files".to_owned(),
+                serde_json::Value::Array(arr),
+            );
+        }
+        if self.shell.file_menu.suppress_non_ass_save_notice {
+            self.shell.settings.unknown.insert(
+                "suppress_non_ass_save_notice".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        } else {
+            self.shell
+                .settings
+                .unknown
+                .remove("suppress_non_ass_save_notice");
+        }
     }
 
     /// Records the OS window geometry into `settings.ui_state` (for host apps / `eframe`).

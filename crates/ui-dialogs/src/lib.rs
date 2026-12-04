@@ -52,6 +52,88 @@ pub(crate) fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> Widge
     info
 }
 
+/// Reserves a fixed-height inline slot for warnings, hints, or validation errors so dialogs
+/// never resize or shift buttons under the cursor.
+#[inline]
+pub(crate) fn reserved_status_slot(ui: &mut Ui, height: f32, add_contents: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui(Vec2::new(ui.available_width(), height), add_contents);
+}
+
+/// Focuses `resp` on the first frame `active` is opened.
+pub(crate) fn focus_first_on_open(ui: &mut Ui, active: ActiveDialog, resp: &egui::Response) {
+    let id = ui.make_persistent_id("hlouis_dialog_last_open");
+    let prev = ui.data(|d| d.get_temp::<Option<ActiveDialog>>(id).flatten());
+    if prev != Some(active) {
+        resp.request_focus();
+        ui.data_mut(|d| d.insert_temp(id, Some(active)));
+    }
+}
+
+fn format_ass_time_ms(ms: i64) -> String {
+    let cs_total = ((ms.max(0) + 5) / 10).cast_unsigned();
+    let cs = cs_total % 100;
+    let total_secs = cs_total / 100;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3600;
+    format!("{hours}:{mins:02}:{secs:02}.{cs:02}")
+}
+
+fn parse_ass_time_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (hms, cs_str) = match s.split_once('.') {
+        Some((left, right)) => (left, Some(right)),
+        None => (s, None),
+    };
+    let cs: i64 = match cs_str {
+        Some(c) if c.len() == 1 => c.parse::<i64>().ok()? * 10,
+        Some(c) if c.len() == 2 => c.parse::<i64>().ok()?,
+        Some(c) if c.len() >= 3 => c[..2].parse::<i64>().ok()?,
+        Some(_) | None => 0,
+    };
+    let parts: Vec<&str> = hms.split(':').collect();
+    let (h, m, sec) = match parts.as_slice() {
+        [sec] => (0i64, 0i64, sec.parse::<i64>().ok()?),
+        [m, sec] => (0i64, m.parse::<i64>().ok()?, sec.parse::<i64>().ok()?),
+        [h, m, sec] => (
+            h.parse::<i64>().ok()?,
+            m.parse::<i64>().ok()?,
+            sec.parse::<i64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if h < 0 || !(0..60).contains(&m) || !(0..60).contains(&sec) || !(0..100).contains(&cs) {
+        return None;
+    }
+    Some(((h * 3600 + m * 60 + sec) * 100 + cs) * 10)
+}
+
+fn frame_to_ms_fps(frame: u32, fps: f64) -> i64 {
+    let rate = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        24_000.0 / 1_001.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let ms = ((f64::from(frame) * 1000.0) / rate).round() as i64;
+    ms
+}
+
+fn ms_to_frame_fps(ms: i64, fps: f64) -> u32 {
+    let rate = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        24_000.0 / 1_001.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        ((ms.max(0) as f64 * rate) / 1000.0).round().max(0.0) as u32
+    }
+}
+
 /// Trait for rendering a live style preview in the Style Editor (implemented by `libass` in the
 /// Windows app crate, mocked on Linux/tests).
 pub trait StylePreviewRenderer {
@@ -154,13 +236,13 @@ impl ActiveDialog {
             Self::Properties => Vec2::new(500.0, 520.0),
             Self::Help(_) => Vec2::new(520.0, 380.0),
             Self::UnsavedChangesPrompt => Vec2::new(420.0, 160.0),
+            Self::Export => Vec2::new(360.0, 360.0),
             Self::TemplateDoctor
             | Self::Hotkeys
             | Self::LogWindow
             | Self::KaraokeTemplater
             | Self::Attachments
-            | Self::ChooseEncoding
-            | Self::Export => Vec2::new(640.0, 360.0),
+            | Self::ChooseEncoding => Vec2::new(640.0, 360.0),
             _ => Vec2::new(480.0, 270.0),
         }
     }
@@ -322,6 +404,12 @@ pub struct DialogHostState {
     pub template_diags: Vec<Diagnostic>,
     // Audio Equalizer UI state & reusable scratch buffers
     pub audio_eq_ui: AudioEqUiState,
+    // Jump To live Frame <-> h:mm:ss.cc state
+    pub jump_to_fps: f64,
+    jump_to_frame_text: String,
+    jump_to_time_text: String,
+    jump_to_synced_frame: u32,
+    jump_to_synced_ms: i64,
 }
 
 impl Default for DialogHostState {
@@ -383,6 +471,11 @@ impl DialogHostState {
             kara_last_log: "Ready to execute karaoke templates.".to_owned(),
             template_diags: Vec::new(),
             audio_eq_ui: AudioEqUiState::default(),
+            jump_to_fps: 24_000.0 / 1_001.0,
+            jump_to_frame_text: "0".to_owned(),
+            jump_to_time_text: "0:00:00.00".to_owned(),
+            jump_to_synced_frame: 0,
+            jump_to_synced_ms: 0,
         }
     }
 }
@@ -438,6 +531,7 @@ pub fn show_active_dialog(
     catalog: &Catalog,
 ) -> Option<DialogAction> {
     let active = host.open?;
+    let popup_was_open = egui::Popup::is_any_open(ui.ctx());
     let mut out: Option<DialogAction> = None;
 
     match active {
@@ -446,6 +540,7 @@ pub fn show_active_dialog(
             ui.horizontal(|ui| {
                 ui.radio_value(&mut d.mode, ShiftModeKind::Time, "Time (cs)");
                 let t_resp = ui.add(egui::DragValue::new(&mut d.time_cs));
+                focus_first_on_open(ui, ActiveDialog::ShiftTimes, &t_resp);
                 t_resp.widget_info(|| {
                     labeled_drag_info(ui.is_enabled(), f64::from(d.time_cs), "Shift time (cs)")
                 });
@@ -635,7 +730,8 @@ pub fn show_active_dialog(
             let d = &mut host.models.find_replace;
             ui.horizontal(|ui| {
                 let lbl = ui.label("Find:");
-                ui.text_edit_singleline(&mut d.query).labelled_by(lbl.id);
+                let resp = ui.text_edit_singleline(&mut d.query).labelled_by(lbl.id);
+                focus_first_on_open(ui, ActiveDialog::FindReplace, &resp);
             });
             ui.horizontal(|ui| {
                 let lbl = ui.label("Replace:");
@@ -650,12 +746,14 @@ pub fn show_active_dialog(
                 ui.checkbox(&mut d.selected_only, "Selected lines only");
             });
             let valid = d.validate().is_ok();
-            if !valid {
-                ui.colored_label(
-                    rgba(palette.text_secondary),
-                    "Enter search text to find or replace.",
-                );
-            }
+            reserved_status_slot(ui, 18.0, |ui| {
+                if !valid {
+                    ui.colored_label(
+                        rgba(palette.text_secondary),
+                        "Enter search text to find or replace.",
+                    );
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
@@ -691,7 +789,8 @@ pub fn show_active_dialog(
             let d = &mut host.models.select_lines;
             ui.horizontal(|ui| {
                 let lbl = ui.label("Match text:");
-                ui.text_edit_singleline(&mut d.pattern).labelled_by(lbl.id);
+                let resp = ui.text_edit_singleline(&mut d.pattern).labelled_by(lbl.id);
+                focus_first_on_open(ui, ActiveDialog::SelectLines, &resp);
             });
             ui.horizontal(|ui| {
                 ui.label("Mode:");
@@ -714,9 +813,12 @@ pub fn show_active_dialog(
                 ui.checkbox(&mut d.invert, "Invert selection");
             });
             let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
-            }
+            let err_msg = d.validate().err().map(|e| e.to_string());
+            reserved_status_slot(ui, 18.0, |ui| {
+                if let Some(msg) = err_msg {
+                    ui.colored_label(rgba(palette.error), msg);
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
@@ -741,6 +843,7 @@ pub fn show_active_dialog(
             ui.horizontal(|ui| {
                 ui.label("Destination resolution:");
                 let dx = ui.add(egui::DragValue::new(&mut d.dest_x).range(1..=16384));
+                focus_first_on_open(ui, ActiveDialog::Resample, &dx);
                 dx.widget_info(|| {
                     labeled_drag_info(ui.is_enabled(), f64::from(d.dest_x), "Destination width")
                 });
@@ -775,9 +878,12 @@ pub fn show_active_dialog(
                 });
             });
             let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
-            }
+            let err_msg = d.validate().err().map(|e| e.to_string());
+            reserved_status_slot(ui, 18.0, |ui| {
+                if let Some(msg) = err_msg {
+                    ui.colored_label(rgba(palette.error), msg);
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
@@ -987,7 +1093,8 @@ pub fn show_active_dialog(
             let st = &mut host.style_editor;
             ui.horizontal(|ui| {
                 let lbl = ui.label("Style name:");
-                ui.text_edit_singleline(&mut st.name).labelled_by(lbl.id);
+                let resp = ui.text_edit_singleline(&mut st.name).labelled_by(lbl.id);
+                focus_first_on_open(ui, ActiveDialog::StyleEditor, &resp);
             });
             ui.group(|ui| {
                 ui.label(RichText::new("Font").strong());
@@ -1150,9 +1257,11 @@ pub fn show_active_dialog(
             });
 
             let name_valid = !st.name.trim().is_empty();
-            if !name_valid {
-                ui.colored_label(rgba(palette.error), "Style name cannot be empty.");
-            }
+            reserved_status_slot(ui, 18.0, |ui| {
+                if !name_valid {
+                    ui.colored_label(rgba(palette.error), "Style name cannot be empty.");
+                }
+            });
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
@@ -1209,9 +1318,12 @@ pub fn show_active_dialog(
                     .labelled_by(lbl.id);
             });
             let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
-            }
+            let err_msg = d.validate().err().map(|e| e.to_string());
+            reserved_status_slot(ui, 18.0, |ui| {
+                if let Some(msg) = err_msg {
+                    ui.colored_label(rgba(palette.error), msg);
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.add_enabled(valid, egui::Button::new("Start")).clicked() {
@@ -1227,22 +1339,69 @@ pub fn show_active_dialog(
         }
         ActiveDialog::JumpTo => {
             let d = &mut host.models.jump_to;
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut d.mode, JumpToMode::Frame, "Frame");
-                let fr = ui.add(egui::DragValue::new(&mut d.frame));
-                fr.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.frame), "Target frame")
-                });
-                ui.radio_value(&mut d.mode, JumpToMode::Time, "Time (ms)");
-                let tm = ui.add(egui::DragValue::new(&mut d.time_ms));
-                tm.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), d.time_ms as f64, "Target time (ms)")
-                });
-            });
-            let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
+            if d.frame != host.jump_to_synced_frame || d.time_ms != host.jump_to_synced_ms {
+                host.jump_to_frame_text = d.frame.to_string();
+                let sync_ms = if d.mode == JumpToMode::Time || d.time_ms > 0 {
+                    d.time_ms
+                } else {
+                    frame_to_ms_fps(d.frame, host.jump_to_fps)
+                };
+                host.jump_to_time_text = format_ass_time_ms(sync_ms);
+                host.jump_to_synced_frame = d.frame;
+                host.jump_to_synced_ms = d.time_ms;
             }
+
+            egui::Grid::new("jump_to_grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    let fr_lbl = ui.label("Frame:");
+                    let fr_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut host.jump_to_frame_text)
+                                .desired_width(140.0),
+                        )
+                        .labelled_by(fr_lbl.id);
+                    focus_first_on_open(ui, ActiveDialog::JumpTo, &fr_resp);
+                    if fr_resp.changed()
+                        && let Ok(parsed_frame) = host.jump_to_frame_text.trim().parse::<u32>()
+                    {
+                        d.mode = JumpToMode::Frame;
+                        d.frame = parsed_frame;
+                        d.time_ms = frame_to_ms_fps(parsed_frame, host.jump_to_fps);
+                        host.jump_to_time_text = format_ass_time_ms(d.time_ms);
+                        host.jump_to_synced_frame = d.frame;
+                        host.jump_to_synced_ms = d.time_ms;
+                    }
+                    ui.end_row();
+
+                    let tm_lbl = ui.label("Time:");
+                    let tm_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut host.jump_to_time_text)
+                                .desired_width(140.0),
+                        )
+                        .labelled_by(tm_lbl.id);
+                    if tm_resp.changed()
+                        && let Some(parsed_ms) = parse_ass_time_ms(&host.jump_to_time_text)
+                    {
+                        d.mode = JumpToMode::Time;
+                        d.time_ms = parsed_ms;
+                        d.frame = ms_to_frame_fps(parsed_ms, host.jump_to_fps);
+                        host.jump_to_frame_text = d.frame.to_string();
+                        host.jump_to_synced_frame = d.frame;
+                        host.jump_to_synced_ms = d.time_ms;
+                    }
+                    ui.end_row();
+                });
+
+            let valid = d.validate().is_ok();
+            let err_msg = d.validate().err().map(|e| e.to_string());
+            reserved_status_slot(ui, 18.0, |ui| {
+                if let Some(msg) = err_msg {
+                    ui.colored_label(rgba(palette.error), msg);
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui
@@ -1655,8 +1814,99 @@ pub fn show_active_dialog(
         }
     }
 
+    let popup_open_now = egui::Popup::is_any_open(ui.ctx());
+    if popup_was_open {
+        // Esc with a ComboBox popup open closes only the popup; consume Esc so the dialog
+        // and outer shell do not also cancel in the same keypress.
+        let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    } else if out.is_none() && !popup_open_now {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            out = match active {
+                ActiveDialog::ShiftTimes => Some(DialogAction::ApplyShiftTimes),
+                ActiveDialog::TimingPostProcessor => Some(DialogAction::ApplyTpp),
+                ActiveDialog::FindReplace => host.models.find_replace.validate().ok().map(|()| {
+                    host.models.find_replace.push_history();
+                    DialogAction::FindNext
+                }),
+                ActiveDialog::SelectLines => host
+                    .models
+                    .select_lines
+                    .validate()
+                    .ok()
+                    .map(|()| DialogAction::ApplySelectLines),
+                ActiveDialog::Resample => host
+                    .models
+                    .resample
+                    .validate()
+                    .ok()
+                    .map(|()| DialogAction::ApplyResample),
+                ActiveDialog::StyleEditor => (!host.style_editor.name.trim().is_empty())
+                    .then_some(DialogAction::ApplyStyleEditor),
+                ActiveDialog::Properties => host
+                    .models
+                    .properties
+                    .validate()
+                    .ok()
+                    .map(|()| DialogAction::ApplyProperties),
+                ActiveDialog::FontsCheck => host
+                    .models
+                    .fonts_check
+                    .validate()
+                    .ok()
+                    .map(|()| DialogAction::RunFontsCheck),
+                ActiveDialog::JumpTo => host
+                    .models
+                    .jump_to
+                    .validate()
+                    .ok()
+                    .map(|()| DialogAction::ApplyJumpTo),
+                ActiveDialog::Preferences => Some(DialogAction::SavePreferences),
+                ActiveDialog::MkvImport => {
+                    let tracks = host.mkv_picker.selected_track_numbers();
+                    (!tracks.is_empty()).then_some(DialogAction::ImportMkvTracks {
+                        tracks,
+                        mode: host.mkv_mode,
+                    })
+                }
+                ActiveDialog::CrashRecovery => Some(DialogAction::RecoverCrashFiles),
+                ActiveDialog::HlouisSelectByStyle => Some(DialogAction::ApplyHlouisSelectByStyle {
+                    styles: host.hlouis_selected_styles.clone(),
+                    include_comments: host.hlouis_include_comments,
+                }),
+                ActiveDialog::HlouisCleanWhitespace => {
+                    Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts))
+                }
+                ActiveDialog::KaraokeTemplater => Some(DialogAction::RunKaraokeTemplater),
+                ActiveDialog::UnsavedChangesPrompt => Some(DialogAction::UnsavedSave),
+                ActiveDialog::About
+                | ActiveDialog::LogWindow
+                | ActiveDialog::Hotkeys
+                | ActiveDialog::StyleManager
+                | ActiveDialog::TemplateDoctor
+                | ActiveDialog::Help(_) => Some(DialogAction::Close),
+                ActiveDialog::MismatchPrompt
+                | ActiveDialog::Attachments
+                | ActiveDialog::ChooseEncoding
+                | ActiveDialog::PasteOver
+                | ActiveDialog::SortLines
+                | ActiveDialog::VideoDetails
+                | ActiveDialog::Export
+                | ActiveDialog::AudioEqualizer
+                | ActiveDialog::OpenAutosave => None,
+            };
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            out = Some(if active == ActiveDialog::UnsavedChangesPrompt {
+                DialogAction::UnsavedCancel
+            } else {
+                DialogAction::Close
+            });
+        }
+    }
+
     if matches!(out, Some(DialogAction::Close | DialogAction::UnsavedCancel)) {
         host.open = None;
+        let id = ui.make_persistent_id("hlouis_dialog_last_open");
+        ui.data_mut(|d| d.remove::<Option<ActiveDialog>>(id));
     }
     out
 }

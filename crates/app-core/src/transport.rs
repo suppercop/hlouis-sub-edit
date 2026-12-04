@@ -973,7 +973,20 @@ impl EditorApp {
         for cmd in cmds {
             let res = self.run_host_command(&cmd, ctx, clock);
             if let Err(e) = res {
-                self.notify_error(format!("{cmd}: {e}"));
+                if matches!(
+                    cmd.as_str(),
+                    "subtitle/open"
+                        | "subtitle/open/charset"
+                        | "subtitle/open/recent"
+                        | "file/open_autosave_selected"
+                        | "subtitle/open/video"
+                        | "file/microdvd_fps_confirmed"
+                        | "file/txt_import_confirmed"
+                ) {
+                    crate::file_menu::show_error_loading_modal(self, &e.to_string());
+                } else {
+                    self.notify_error(format!("{cmd}: {e}"));
+                }
             }
         }
     }
@@ -991,45 +1004,74 @@ impl EditorApp {
     ) -> Result<(), AppError> {
         match cmd {
             "subtitle/open" => {
-                if let Some(p) = self.pick(PickKind::Subtitles) {
-                    self.open_file(&p)?;
+                let title = self
+                    .shell
+                    .catalog
+                    .get("dlg-pick-open-subtitles")
+                    .unwrap_or("Open subtitles")
+                    .to_owned();
+                if let Some(p) = self
+                    .file_dialogs
+                    .as_mut()
+                    .and_then(|d| d.pick_file_localized(PickKind::Subtitles, &title))
+                {
+                    if p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+                    {
+                        self.open_file(&p)?;
+                    } else {
+                        crate::file_menu::open_subtitle_interactive(self, &p, None)?;
+                    }
                     self.transport.invalidate();
                 }
             }
             "subtitle/save" => {
-                if self.current_path.is_some() {
+                if crate::second_sub_bridge::edit_target_is_second(self) {
+                    let _ = self.save_second_subtitle_or_save_as()?;
+                } else if self.current_path.is_some() {
                     self.save()?;
                 } else {
                     self.run_host_command("subtitle/save/as", ctx, clock)?;
                 }
             }
             "subtitle/save/as" => {
-                let name = self.shell.script_name.clone();
-                if let Some(dest) = self.file_dialogs.as_mut().and_then(|d| d.pick_save(&name)) {
-                    let is_non_ass = dest
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .and_then(subtitle_formats::SubtitleFormat::from_extension)
-                        .is_some_and(|fmt| fmt != subtitle_formats::SubtitleFormat::Ass);
-                    if is_non_ass {
-                        crate::file_menu::save_subtitle_any_format(self, &dest, "UTF-8")?;
-                    } else {
-                        self.save_as(&dest)?;
-                    }
-                }
+                let is_second = crate::second_sub_bridge::edit_target_is_second(self);
+                let _ = crate::file_menu::save_as_interactive(self, is_second)?;
             }
             "subtitle/open/video" => {
-                let src = if let Some(p) = self.video_path.clone().filter(|p| ext_of(p) == "mkv") {
-                    Some(p)
-                } else {
-                    self.pick(PickKind::Mkv)
-                };
+                let title = self
+                    .shell
+                    .catalog
+                    .get("dlg-pick-open-mkv")
+                    .unwrap_or("Open subtitles from video")
+                    .to_owned();
+                let src =
+                    if let Some(p) = self.video_path.clone().filter(|p| {
+                        subtitle_formats::SubtitleFormat::is_matroska_extension(&ext_of(p))
+                    }) {
+                        Some(p)
+                    } else {
+                        self.file_dialogs
+                            .as_mut()
+                            .and_then(|d| d.pick_file_localized(PickKind::Mkv, &title))
+                    };
                 if let Some(p) = src {
-                    self.open_mkv_subtitles(&p)?;
+                    crate::file_menu::open_mkv_subtitles_or_auto_import(self, &p)?;
                 }
             }
             "video/open" => {
-                if let Some(p) = self.pick(PickKind::Video) {
+                let title = self
+                    .shell
+                    .catalog
+                    .get("dlg-pick-open-video")
+                    .unwrap_or("Open video")
+                    .to_owned();
+                if let Some(p) = self
+                    .file_dialogs
+                    .as_mut()
+                    .and_then(|d| d.pick_file_localized(PickKind::Video, &title))
+                {
                     self.open_video(&p, ctx)?;
                 }
             }
@@ -1180,7 +1222,11 @@ impl EditorApp {
             | "app/new_window"
             | "app/exit/force"
             | "file/fonts_collector/start"
-            | "file/fonts_collector/browse" => {
+            | "file/fonts_collector/browse"
+            | "file/unsaved/save_and_continue"
+            | "file/microdvd_fps_confirmed"
+            | "file/txt_import_confirmed"
+            | "file/non_ass_save_confirmed" => {
                 crate::file_menu::run_file_menu_host_command(self, cmd, ctx)?;
             }
             other => {

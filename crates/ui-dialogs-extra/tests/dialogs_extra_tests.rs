@@ -308,3 +308,68 @@ fn fonts_collector_radios_untitled_disable_missing_glyph_log_help_cancel() {
     harness.run();
     assert_eq!(state.borrow().1, FontsCheckAction::Close);
 }
+
+#[test]
+fn export_transform_framerate_panel_shows_when_ticked_and_grows_right_with_fixed_top_left() {
+    let script = sample_script();
+    let cat = Catalog::for_locale(Locale::En);
+    let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("23.976");
+    let state = Rc::new(RefCell::new((
+        ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        },
+        None::<egui::Rect>,
+    )));
+    let state_ui = Rc::clone(&state);
+    let script_c = script.clone();
+    let cat_c = cat.clone();
+    let tc_c = tc.clone();
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(720.0, 420.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = state_ui.borrow_mut();
+            let (ref mut st, ref mut rect_out) = *g;
+            let resp = ui.scope(|ui| {
+                let _ = show_export_dialog(ui, st, &script_c, Some(&tc_c), &cat_c);
+            });
+            *rect_out = Some(resp.response.rect);
+        });
+    harness.run();
+
+    // Initially unticked: Transform Framerate panel is hidden
+    assert!(harness.query_by_label("Input framerate:").is_none());
+    let rect_before = state.borrow().1.expect("rect before");
+
+    // Tick Transform Framerate
+    {
+        let mut g = state.borrow_mut();
+        g.0.filters[1].enabled = true;
+        g.0.options.framerate.enabled = true;
+    }
+    harness.run();
+
+    // Panel appears with Aegisub controls
+    assert!(harness.query_by_label("Input framerate:").is_some());
+    assert!(harness.query_by_label("From video").is_some());
+    assert!(harness.query_by_label("Variable").is_some());
+    assert!(harness.query_by_label("Constant:").is_some());
+    assert!(harness.query_by_label("Reverse transformation").is_some());
+
+    let rect_after = state.borrow().1.expect("rect after");
+    assert!(
+        (rect_after.min.x - rect_before.min.x).abs() < 1.0
+            && (rect_after.min.y - rect_before.min.y).abs() < 1.0,
+        "top-left must stay fixed: before={rect_before:?}, after={rect_after:?}"
+    );
+    assert!(
+        rect_after.width() > rect_before.width() + 100.0,
+        "dialog must grow to the right: before={rect_before:?}, after={rect_after:?}"
+    );
+    assert!(
+        (rect_after.height() - rect_before.height()).abs() < 2.0,
+        "dialog height must not shift: before={rect_before:?}, after={rect_after:?}"
+    );
+}

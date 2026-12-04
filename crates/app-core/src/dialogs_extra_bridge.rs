@@ -2,14 +2,15 @@
 //! for Patch 68b (Attachments Manager, Missing Fonts Check, Charset Detection + Choose Encoding,
 //! Paste-Over dialog, Sort dialog).
 
-use crate::{AppError, EditorApp, parse_srt_to_script};
-use ass_core::{EditCommand, parse_ass};
+use crate::{AppError, EditorApp};
+use ass_core::{EditCommand, ScriptFile, parse_ass};
 use document::{CommitType, DiskStamp, DocumentController};
 use edit_ops::{PasteOverMask, paste_over};
 use script_props::{ScriptProperties, YCbCrMatrix, YCbCrMismatchDecision, check_ycbcr_mismatch};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{ChooseEncodingState, FontAvailability, VideoDetailsInfo, inspect_charset};
 
@@ -78,6 +79,34 @@ pub struct FontProviderBridge<'a>(pub &'a dyn crate::media::FontProvider);
 impl FontAvailability for FontProviderBridge<'_> {
     fn has_font(&self, family: &str) -> bool {
         self.0.has_font(family)
+    }
+
+    fn missing_glyphs(&self, spec: &fonts::FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
+        self.0
+            .missing_glyphs(&spec.family, spec.weight, spec.italic, glyphs)
+    }
+}
+
+/// Adapter exposing `app_core::media::FontProvider` as [`fonts::collector::FontFileProvider`].
+pub struct FontFileProviderBridge<'a>(pub &'a dyn crate::media::FontProvider);
+
+impl fonts::FontProvider for FontFileProviderBridge<'_> {
+    fn has_font(&self, spec: &fonts::FontSpec) -> bool {
+        self.0.has_font(&spec.family)
+    }
+
+    fn missing_glyphs(&self, spec: &fonts::FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
+        self.0
+            .missing_glyphs(&spec.family, spec.weight, spec.italic, glyphs)
+    }
+}
+
+impl fonts::FontFileProvider for FontFileProviderBridge<'_> {
+    fn font_files(&self, spec: &fonts::FontSpec) -> Vec<PathBuf> {
+        self.0
+            .font_file(&spec.family, spec.weight, spec.italic)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -152,6 +181,19 @@ pub fn load_decoded_subtitle(
     )
 }
 
+fn looks_like_ass_or_ssa(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.contains("[Script Info]")
+        || trimmed.contains("[V4+ Styles]")
+        || trimmed.contains("[V4 Styles]")
+        || trimmed.contains("[Events]")
+        || trimmed.contains("Dialogue:")
+        || trimmed.contains("Comment:")
+}
+
 fn load_with_stamp(
     app: &mut EditorApp,
     path: &Path,
@@ -164,7 +206,18 @@ fn load_with_stamp(
         .unwrap_or_default()
         .to_ascii_lowercase();
     if ext == "srt" {
-        let script = parse_srt_to_script(decoded_text)?;
+        let script = if decoded_text.trim().is_empty() {
+            ScriptFile::new_default()
+        } else {
+            let (parsed, _) = subtitle_formats::srt::open_srt(decoded_text)
+                .map_err(|e| AppError::Document(e.to_string()))?;
+            if parsed.events().count() == 0 {
+                return Err(AppError::Document(
+                    "Not a valid SubRip (.srt) file: no subtitle timestamps found.".to_owned(),
+                ));
+            }
+            parsed
+        };
         app.shell.doc = DocumentController::new(script);
         app.transport.invalidate();
         app.visual_drag.invalidate();
@@ -183,6 +236,12 @@ fn load_with_stamp(
         app.shell.script_name = format!("{stem}.ass");
         app.sync_ui_from_doc();
         return Ok(());
+    }
+
+    if !looks_like_ass_or_ssa(decoded_text) {
+        return Err(AppError::Document(
+            "Not a valid ASS/SSA subtitle file.".to_owned(),
+        ));
     }
 
     let script = parse_ass(decoded_text).value;
@@ -288,9 +347,10 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
             let _ = app.pending_encoding_stamp.take();
             let enc = (!app.shell.choose_encoding.selected_encoding.is_empty())
                 .then(|| app.shell.choose_encoding.selected_encoding.clone());
-            if let Err(err) = crate::file_menu::open_subtitle_any_format(app, &path, enc.as_deref())
+            if let Err(err) =
+                crate::file_menu::open_subtitle_interactive(app, &path, enc.as_deref())
             {
-                app.shell.status_message = format!("Open failed: {err}");
+                crate::file_menu::show_error_loading_modal(app, &err.to_string());
             }
         } else {
             let result = match app.pending_encoding_stamp.take() {
@@ -300,7 +360,7 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
                 _ => load_decoded_subtitle(app, &path, &decoded_text),
             };
             if let Err(err) = result {
-                app.shell.status_message = format!("Open failed: {err}");
+                crate::file_menu::show_error_loading_modal(app, &err.to_string());
             } else {
                 if app.pending_post_open.is_none() {
                     app.finish_subtitle_open_hooks(&path);

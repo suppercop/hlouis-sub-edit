@@ -1,9 +1,10 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE, SYSTEMTIME};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 /// Read the Windows creation time only while the specified process is live.
 pub(crate) fn live_start_time(pid: u32) -> io::Result<Option<u64>> {
@@ -51,4 +52,38 @@ pub(crate) fn live_start_time(pid: u32) -> io::Result<Option<u64>> {
     }
     Ok((exit_code == STILL_ACTIVE.cast_unsigned())
         .then_some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)))
+}
+
+/// Converts Unix epoch seconds (UTC) into local calendar components `(year, month, day, hour, minute, second)`
+/// using the current Windows timezone and DST rules.
+pub(crate) fn unix_secs_to_local_parts(unix_secs: u64) -> Option<(i64, u32, u32, u64, u64, u64)> {
+    // 11644473600 seconds between 1601-01-01 and 1970-01-01; FILETIME is in 100-ns intervals.
+    let ticks = unix_secs
+        .checked_add(11_644_473_600)?
+        .checked_mul(10_000_000)?;
+    let ft = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME::default();
+    // SAFETY: `ft` and `utc_st` are valid stack-allocated Win32 structs.
+    if unsafe { FileTimeToSystemTime(&raw const ft, &raw mut utc_st) } == 0 {
+        return None;
+    }
+    let mut local_st = SYSTEMTIME::default();
+    // SAFETY: `None`/null timezone selects the active system timezone; both `SYSTEMTIME` pointers are valid.
+    if unsafe {
+        SystemTimeToTzSpecificLocalTime(std::ptr::null(), &raw const utc_st, &raw mut local_st)
+    } == 0
+    {
+        return None;
+    }
+    Some((
+        i64::from(local_st.wYear),
+        u32::from(local_st.wMonth),
+        u32::from(local_st.wDay),
+        u64::from(local_st.wHour),
+        u64::from(local_st.wMinute),
+        u64::from(local_st.wSecond),
+    ))
 }

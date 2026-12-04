@@ -157,6 +157,11 @@ pub(crate) fn edit_target_is_second(app: &EditorApp) -> bool {
 /// Synchronizes UI toggles, waveform dashed markers, video switch, and Style Manager availability
 /// before `shell.show_with_providers_and_second_sub`. Zero allocations on steady-state frames.
 pub(crate) fn sync_pre_show(app: &mut EditorApp) {
+    app.shell.file_menu.second_sub_dirty = app
+        .second_sub
+        .as_ref()
+        .is_some_and(SecondSubController::has_unsaved_changes);
+    crate::file_menu::poll_video_sub_probe(app);
     let karaoke_on = app.shell.audio.karaoke_mode || app.shell.karaoke.is_some();
 
     let Some(ref mut sec) = app.second_sub else {

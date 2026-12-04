@@ -452,18 +452,9 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::Help(*topic));
             }
             DialogAction::UnsavedSave => {
-                let next = self.file_menu.pending_unsaved_action.take();
                 self.dialogs.open = None;
-                self.pending_commands.push("subtitle/save".to_owned());
-                match next {
-                    Some(UnsavedPendingAction::NewSubtitles) => {
-                        self.pending_commands.push("subtitle/new".to_owned());
-                    }
-                    Some(UnsavedPendingAction::Exit) => {
-                        self.pending_commands.push("app/exit/force".to_owned());
-                    }
-                    None => {}
-                }
+                self.pending_commands
+                    .push("file/unsaved/save_and_continue".to_owned());
             }
             DialogAction::UnsavedDontSave => {
                 let next = self.file_menu.pending_unsaved_action.take();
@@ -471,6 +462,27 @@ impl AppShell {
                 match next {
                     Some(UnsavedPendingAction::NewSubtitles) => {
                         self.pending_commands.push("subtitle/new".to_owned());
+                    }
+                    Some(UnsavedPendingAction::OpenSubtitles) => {
+                        self.pending_commands.push("subtitle/open".to_owned());
+                    }
+                    Some(UnsavedPendingAction::OpenCharset) => {
+                        self.pending_commands
+                            .push("subtitle/open/charset".to_owned());
+                    }
+                    Some(UnsavedPendingAction::OpenAutosaved) => {
+                        if let Some(dir) = self.file_menu.autosave_dir.clone() {
+                            self.file_menu.open_autosave.open_for_dir(dir);
+                        }
+                        self.dialogs.open = Some(ActiveDialog::OpenAutosave);
+                    }
+                    Some(UnsavedPendingAction::OpenFromVideo) => {
+                        self.pending_commands.push("subtitle/open/video".to_owned());
+                    }
+                    Some(UnsavedPendingAction::OpenRecent(path)) => {
+                        self.file_menu.pending_recent_open = Some(path);
+                        self.pending_commands
+                            .push("subtitle/open/recent".to_owned());
                     }
                     Some(UnsavedPendingAction::Exit) => {
                         self.pending_commands.push("app/exit/force".to_owned());

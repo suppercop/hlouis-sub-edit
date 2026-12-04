@@ -4,6 +4,12 @@
 #![forbid(unsafe_code)]
 
 use app_core::EditorApp;
+struct TestZeroClock;
+impl playback::Clock for TestZeroClock {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
 use app_core::dialogs_extra_bridge::process_pending_extra_actions;
 use app_core::file_menu::{
     apply_extended_properties, open_subtitle_any_format, save_subtitle_any_format,
@@ -259,4 +265,232 @@ fn properties_ok_is_one_undo_step_and_cancel_changes_nothing() {
         script_props::ScriptProperties::from_script(app.shell.doc.script()),
         initial_props
     );
+}
+
+#[test]
+fn w7_unsaved_prompt_guards_all_replacing_paths_and_second_sub_dirty() {
+    let mut s = ScriptFile::new_default();
+    s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+        AssTime::ZERO,
+        AssTime::from_cs(100),
+        "Init".to_owned(),
+    ));
+    let mut app = EditorApp::new_without_demo_media(s);
+    app.shell
+        .doc
+        .amend_text(0, "edit", "Unsaved line")
+        .expect("amend");
+    assert!(app.shell.doc.is_dirty());
+
+    for cmd in [
+        "subtitle/new",
+        "subtitle/open",
+        "subtitle/open/charset",
+        "subtitle/open/autosave",
+        "subtitle/open/video",
+        "subtitle/open/recent",
+    ] {
+        app.shell.dialogs.open = None;
+        app.shell.pending_commands.clear();
+        app.shell.execute_command(cmd);
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ActiveDialog::UnsavedChangesPrompt),
+            "command `{cmd}` must open UnsavedChangesPrompt when dirty"
+        );
+    }
+
+    // Clean main doc, dirty second sub -> title shows `*` and guard triggers.
+    let mut app2 = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app2.shell.file_menu.second_sub_dirty = true;
+    assert!(app2.shell.window_title().starts_with('*'));
+    assert!(app2.shell.can_save_subtitles());
+    app2.shell.execute_command("subtitle/open");
+    assert_eq!(
+        app2.shell.dialogs.open,
+        Some(ActiveDialog::UnsavedChangesPrompt)
+    );
+}
+
+#[test]
+fn w7_bad_ass_and_text_srt_open_error_modal_and_empty_srt_opens_blank() {
+    let dir = tempdir().expect("tempdir");
+    let bad_ass = dir.path().join("F-bad.ass");
+    let text_srt = dir.path().join("F-text.srt");
+    let empty_srt = dir.path().join("empty.srt");
+    std::fs::write(&bad_ass, b"this is not an ass file at all\n").expect("write bad ass");
+    std::fs::write(&text_srt, b"just plain text without timestamps\n").expect("write text srt");
+    std::fs::write(&empty_srt, b"").expect("write empty srt");
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "Keep me intact".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+
+    // Opening F-bad.ass via pending command -> modal Error loading file, old doc untouched.
+    app.shell.file_menu.pending_recent_open = Some(bad_ass);
+    app.shell
+        .pending_commands
+        .push("subtitle/open/recent".to_owned());
+    let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        app.show(ui, &TestZeroClock);
+    });
+    out.textures_delta.clear();
+    assert!(matches!(
+        app.shell.file_menu.modal,
+        Some(ui_shell::file_menu_state::FileModal::ErrorLoading { .. })
+    ));
+    assert_eq!(
+        app.shell.doc.script().events().next().expect("ev").text(),
+        "Keep me intact"
+    );
+
+    // Opening F-text.srt -> modal Error loading file, old doc untouched.
+    app.shell.file_menu.modal = None;
+    app.shell.file_menu.pending_recent_open = Some(text_srt);
+    app.shell
+        .pending_commands
+        .push("subtitle/open/recent".to_owned());
+    let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        app.show(ui, &TestZeroClock);
+    });
+    out.textures_delta.clear();
+    assert!(matches!(
+        app.shell.file_menu.modal,
+        Some(ui_shell::file_menu_state::FileModal::ErrorLoading { .. })
+    ));
+    assert_eq!(
+        app.shell.doc.script().events().next().expect("ev").text(),
+        "Keep me intact"
+    );
+
+    // Opening empty.srt -> blank editable doc.
+    app.shell.file_menu.modal = None;
+    open_subtitle_any_format(&mut app, &empty_srt, None).expect("open empty srt");
+    assert_eq!(app.current_path, None);
+    assert_eq!(app.shell.script_name, "empty.ass");
+}
+
+#[test]
+fn w7_autosave_keep_count_seed_12_prunes_to_10_and_discard_deletes_stale_files() {
+    let dir = tempdir().expect("tempdir");
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.autosave_cfg = autosave::AutosaveConfig::from_base_dir(dir.path());
+    app.shell.settings.autosave.keep_count = 10;
+    app.apply_settings_to_shell();
+    assert_eq!(app.autosave_cfg.max_keep, 10);
+
+    for i in 0..12u32 {
+        let payload = format!("[Script Info]\n; v{i}\n");
+        let _ = autosave::write_autosave_now(
+            &app.autosave_cfg.autosave_dir,
+            "seed12",
+            payload.as_bytes(),
+            app.autosave_cfg.max_keep,
+            None,
+        )
+        .expect("write autosave");
+    }
+    let groups = autosave::list_autosave_groups(&app.autosave_cfg.autosave_dir).expect("list");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].versions.len(), 10);
+
+    // Simulate crash recovery candidates and Discard -> files deleted from disk.
+    let stale_path = groups[0].versions[0].path.clone();
+    assert!(stale_path.exists());
+    app.recovery_candidates = vec![autosave::RecoveryCandidate {
+        path: stale_path.clone(),
+        modified: std::time::SystemTime::now(),
+    }];
+    app.execute_command("dialog/recovery/discard")
+        .expect("discard");
+    assert!(!stale_path.exists());
+    assert_eq!(app.recovery_candidates.len(), 0);
+}
+
+#[test]
+fn w7_ycbcr_auto_applies_on_video_load_and_save_as_non_ass_keeps_ass_dirty() {
+    let dir = tempdir().expect("tempdir");
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "{\\i1}Styled{\\i0} line".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+    let dummy_vid = dir.path().join("video.mkv");
+    std::fs::write(&dummy_vid, b"not-mkv").expect("write dummy");
+    app.attach_video_provider(
+        Box::new(app_core::media::DummyVideoProvider::new(1920, 1080, 24, 1)),
+        Some(dummy_vid),
+    );
+    let props = script_props::ScriptProperties::from_script(app.shell.doc.script());
+    assert_eq!(props.ycbcr_matrix, Some(script_props::YCbCrMatrix::Tv709));
+
+    // Save As .srt via shared writer -> keeps ASS in memory, stays dirty, records Recent, matches Export.
+    let ass_path = dir.path().join("orig.ass");
+    app.save_as(&ass_path).expect("save ass");
+    app.shell
+        .doc
+        .amend_text(0, "edit", "{\\i1}Edited{\\i0} line")
+        .expect("amend");
+    assert!(app.shell.doc.is_dirty());
+
+    let srt_dest = dir.path().join("exported_copy.srt");
+    save_subtitle_any_format(&mut app, &srt_dest, "UTF-8").expect("save srt");
+    assert_eq!(app.current_path.as_deref(), Some(ass_path.as_path()));
+    assert!(app.shell.doc.is_dirty(), "doc must stay dirty against .ass");
+    assert_eq!(app.shell.file_menu.recent_files.first(), Some(&srt_dest));
+    let written_srt = std::fs::read(&srt_dest).expect("read srt");
+    let direct_export = subtitle_formats::write_subtitle_bytes(
+        app.shell.doc.script(),
+        subtitle_formats::SubtitleFormat::Srt,
+        &subtitle_formats::WriteOptions::default(),
+    )
+    .expect("export srt");
+    assert_eq!(written_srt, direct_export);
+}
+
+#[test]
+fn w7_ctrl_s_saves_second_sub_when_edit_target_and_single_track_mka_auto_imports() {
+    let dir = tempdir().expect("tempdir");
+    let mut sec_script = ScriptFile::new_default();
+    sec_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Second sub line".to_owned(),
+        ));
+    let sec_path = dir.path().join("second.ass");
+    std::fs::write(&sec_path, ass_core::serialize_ass(&sec_script)).expect("write sec");
+
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.open_second_subtitle(&sec_path).expect("open sec");
+    app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+    app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+    {
+        let sec = app.second_sub.as_mut().expect("sec");
+        let cmd = ass_core::EditCommand::ModifyEventText {
+            index: 0,
+            before: "Second sub line".to_owned(),
+            after: "Updated second sub".to_owned(),
+        };
+        sec.commit_edit(cmd, document::CommitType::TEXT, "edit 2nd")
+            .expect("commit 2nd");
+    }
+    app.shell.execute_command("subtitle/save");
+    let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        app.show(ui, &TestZeroClock);
+    });
+    out.textures_delta.clear();
+    let saved_sec = std::fs::read_to_string(&sec_path).expect("read saved sec");
+    assert!(saved_sec.contains("Updated second sub"));
 }

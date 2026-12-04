@@ -1,7 +1,8 @@
 use ass_core::{AssEvent, AssStyle, AssTime, EventKind, LineEnding, ScriptFile};
 use subtitle_formats::{
-    OpenOptions, SubtitleFormat, SubtitleFormatError, WriteOptions, open_subtitle_bytes,
-    open_subtitle_text, ssa, write_subtitle_bytes, write_subtitle_text,
+    OpenOptions, SubtitleFormat, SubtitleFormatError, WriteOptions, ebu_stl, encore, microdvd,
+    open_subtitle_bytes, open_subtitle_text, ssa, transtation, txt, write_subtitle_bytes,
+    write_subtitle_text,
 };
 
 fn build_sample_script() -> ScriptFile {
@@ -56,6 +57,10 @@ fn extension_and_matroska_detection() {
         SubtitleFormat::from_extension(".vtt"),
         Some(SubtitleFormat::WebVtt)
     );
+    assert_eq!(
+        SubtitleFormat::from_extension(".stl"),
+        Some(SubtitleFormat::EbuStl)
+    );
     assert_eq!(SubtitleFormat::from_extension(".sup"), None);
 
     for fmt in [
@@ -66,6 +71,7 @@ fn extension_and_matroska_detection() {
         SubtitleFormat::PlainText,
         SubtitleFormat::Ttxt,
         SubtitleFormat::WebVtt,
+        SubtitleFormat::EbuStl,
     ] {
         assert_eq!(SubtitleFormat::from_extension(fmt.extension()), Some(fmt));
     }
@@ -273,6 +279,16 @@ Inverted clamped\r\n\r\n\
     // Empty cue at EOF does not fail (unlike Aegisub's FIRST_LINE_OF_BODY throw)
     assert_eq!(evs[3].text(), "");
 
+    // Item 4e: trim trailing space before line break on SRT import
+    let space_srt =
+        "1\n00:03:59,700 --> 00:04:02,470\nnhưng xem ra hắn còn \nquái vật hơn tôi tưởng đấy.\n";
+    let opened_sp = open_subtitle_text(space_srt, SubtitleFormat::Srt, &OpenOptions::default())
+        .expect("open trailing-space SRT");
+    assert_eq!(
+        opened_sp.script.events().next().expect("ev").text(),
+        r"nhưng xem ra hắn còn\Nquái vật hơn tôi tưởng đấy."
+    );
+
     // Write back: verify {\an8} preserved and unclosed tags auto-closed (Aegisub bug #809)
     let mut unclosed_script = ScriptFile::new_default();
     unclosed_script.line_ending = LineEnding::Lf;
@@ -289,13 +305,26 @@ Inverted clamped\r\n\r\n\
         &WriteOptions::default(),
     )
     .expect("write SRT");
-    assert!(
-        written.contains("{\\an8}<i><b>Top bold italic</b></i>")
-            || written.contains("{\\an8}<b><i>Top bold italic</i></b>")
-            || written.contains("{\\an8}<i><b>Top bold italic</i></b>")
-    );
-    assert!(written.contains("</b>"));
-    assert!(written.contains("</i>"));
+    assert!(written.contains("{\\an8}<i><b>Top bold italic</b></i>"));
+
+    // Item 4e: properly nested HTML tags on SRT export (no `<b><i>Hello </b>world</i>`)
+    let mut nested_script = ScriptFile::new_default();
+    nested_script.line_ending = LineEnding::Lf;
+    nested_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            r"{\b1\i1}Hello {\b0}world",
+        ));
+    let nested_srt = write_subtitle_text(
+        &nested_script,
+        SubtitleFormat::Srt,
+        &WriteOptions::default(),
+    )
+    .expect("write nested SRT");
+    assert!(nested_srt.contains("<b><i>Hello </i></b><i>world</i>"));
+    assert!(!nested_srt.contains("<b><i>Hello </b>world</i>"));
 }
 
 #[test]
@@ -372,6 +401,18 @@ fn ssa_golden_conversion_and_roundtrip() {
         reopened.script.events().next().expect("ev").text(),
         "SSA golden line"
     );
+
+    // Item 4a: SSA BackColour=2013265920 (0x78000000) with AlphaLevel=0 -> &H78000000 for OutlineColour & BackColour
+    let ssa_alpha = "[Script Info]\nScriptType: v4.00\n\n[V4 Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\nStyle: Default,Netflix Sans Med,78,16777215,255,0,2013265920,0,0,1,3.5,1.5,2,96,96,55,0,1\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Test\n";
+    let opened_alpha = open_subtitle_text(ssa_alpha, SubtitleFormat::Ssa, &OpenOptions::default())
+        .expect("open SSA with BackColour alpha");
+    let def_style = opened_alpha
+        .script
+        .styles()
+        .find(|s| s.name() == "Default")
+        .expect("Default style");
+    assert_eq!(def_style.outline_colour(), "&H78000000");
+    assert_eq!(def_style.back_colour(), "&H78000000");
 }
 
 #[test]
@@ -386,15 +427,43 @@ fn microdvd_golden_and_tricky_corpus() {
     assert_eq!(opened.warnings.len(), 1);
     let evs: Vec<&AssEvent> = opened.script.events().collect();
     assert_eq!(evs.len(), 3);
-    assert_eq!(evs[0].start().as_cs(), 100);
-    assert_eq!(evs[0].end().as_cs(), 300);
+    // Mid-frame rule: (25 - 0.5)/25*1000 = 980ms (98cs), (75 + 0.5)/25*1000 = 3020ms (302cs)
+    assert_eq!(evs[0].start().as_cs(), 98);
+    assert_eq!(evs[0].end().as_cs(), 302);
     assert_eq!(evs[0].text(), r"{\i1}Italic whole\NSecond line");
     assert_eq!(
         evs[1].text(),
         r"{\b1}{\c&H00FF00&}Local green bold{\b0\c}\NPlain line"
     );
-    assert_eq!(evs[2].start().as_cs(), 800);
-    assert_eq!(evs[2].end().as_cs(), 800);
+    assert_eq!(evs[2].start().as_cs(), 798);
+    assert_eq!(evs[2].end().as_cs(), 798);
+
+    // Item 4b: 15fps {449}{475} -> 0:00:29.90 .. 0:00:31.70 (matching S-d4-aegimp-sub.ass)
+    let sub15 = "{1}{1}15.000000\n{449}{475}CÔNG VIÊN GIẢI TRÍ VUI VẺ\n";
+    let opened15 = open_subtitle_text(sub15, SubtitleFormat::MicroDvd, &OpenOptions::default())
+        .expect("open 15fps sub");
+    let ev15 = opened15.script.events().next().expect("ev15");
+    assert_eq!(ev15.start().as_cs(), 2990);
+    assert_eq!(ev15.end().as_cs(), 3170);
+
+    // Item 4b: missing FPS header returns MicroDvdFpsRequired + 12-entry AEGISUB_FPS_CHOICES
+    let nofps = "{240}{480}First line|second\n{720}{1200}Third\n";
+    assert!(!microdvd::has_fps_header(nofps));
+    assert!(matches!(
+        open_subtitle_text(nofps, SubtitleFormat::MicroDvd, &OpenOptions::default()),
+        Err(SubtitleFormatError::MicroDvdFpsRequired)
+    ));
+    assert_eq!(microdvd::AEGISUB_FPS_CHOICES.len(), 12);
+    let with_override = open_subtitle_text(
+        nofps,
+        SubtitleFormat::MicroDvd,
+        &OpenOptions {
+            microdvd_fps: Some(24.0),
+            ..OpenOptions::default()
+        },
+    )
+    .expect("open with override fps");
+    assert_eq!(with_override.script.events().count(), 2);
 
     let written = write_subtitle_text(
         &opened.script,
@@ -406,7 +475,7 @@ fn microdvd_golden_and_tricky_corpus() {
     )
     .expect("write MicroDVD");
     assert!(written.starts_with("{1}{1}25.000000\n"));
-    assert!(written.contains("{25}{75}Italic whole|Second line\n"));
+    assert!(written.contains("{25}{76}Italic whole|Second line\n"));
 }
 
 #[test]
@@ -429,6 +498,24 @@ fn plain_text_transcript_golden_and_timecode_rejection() {
     assert_eq!(evs[2].name(), "Bob");
     assert_eq!(evs[3].name(), "Bob");
     assert_eq!(evs[3].text(), "Continuation for Bob");
+
+    // Item 4c: TxtImportOptions with custom separator, comment starter, and include_blank_lines
+    let txt_opts_input = "; note\nAlice -> Hi\n\nBob -> Yo\n";
+    let opts = txt::TxtImportOptions {
+        actor_separator: "->".to_owned(),
+        comment_starter: ";".to_owned(),
+        include_blank_lines: true,
+    };
+    let (script_opts, _) =
+        txt::open_txt_with_options(txt_opts_input, &opts).expect("open_txt_with_options");
+    let evs_opts: Vec<&AssEvent> = script_opts.events().collect();
+    assert_eq!(evs_opts.len(), 4);
+    assert_eq!(evs_opts[0].kind(), EventKind::Comment);
+    assert_eq!(evs_opts[1].name(), "Alice");
+    assert_eq!(evs_opts[1].text(), "Hi");
+    assert_eq!(evs_opts[2].kind(), EventKind::Dialogue);
+    assert_eq!(evs_opts[2].text(), "");
+    assert_eq!(evs_opts[3].name(), "Bob");
 
     let written = write_subtitle_text(
         &opened.script,
@@ -454,6 +541,23 @@ fn ttxt_v10_v11_golden_and_roundtrip() {
     assert_eq!(evs10[0].start().as_cs(), 100);
     assert_eq!(evs10[0].end().as_cs(), 350);
     assert_eq!(evs10[0].text(), r"First line\NSecond line");
+
+    // Item 4d: empty clearing sample ends previous event (0:00:31.70 not 0:00:34.76)
+    let v11_clearing = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<TextStream version=\"1.1\">\n\
+  <TextSample sampleTime=\"00:00:29.880\" xml:space=\"preserve\">Row 1</TextSample>\n\
+  <TextSample sampleTime=\"00:00:31.700\" xml:space=\"preserve\"></TextSample>\n\
+  <TextSample sampleTime=\"00:00:34.760\" xml:space=\"preserve\">Row 2</TextSample>\n\
+  <TextSample sampleTime=\"00:00:37.560\" xml:space=\"preserve\"></TextSample>\n\
+</TextStream>\n";
+    let opened_cl = open_subtitle_text(v11_clearing, SubtitleFormat::Ttxt, &OpenOptions::default())
+        .expect("open TTXT clearing");
+    let evs_cl: Vec<&AssEvent> = opened_cl.script.events().collect();
+    assert_eq!(evs_cl.len(), 2);
+    assert_eq!(evs_cl[0].start().as_cs(), 2988);
+    assert_eq!(evs_cl[0].end().as_cs(), 3170);
+    assert_eq!(evs_cl[1].start().as_cs(), 3476);
+    assert_eq!(evs_cl[1].end().as_cs(), 3756);
 
     let mut script = ScriptFile::new_default();
     script
@@ -515,6 +619,40 @@ NOTE1\r\n00:01.500 --> 00:03.000 align:center\r\nXin chào <i>Việt Nam</i>\r\n
     let reopened = open_subtitle_text(&written, SubtitleFormat::WebVtt, &OpenOptions::default())
         .expect("reopen VTT");
     assert_eq!(reopened.script.events().count(), 2);
+}
+
+#[test]
+fn ebu_stl_encore_and_transtation_writers() {
+    let mut script = ScriptFile::new_default();
+    script.line_ending = LineEnding::Lf;
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(340),
+            r"{\i1}Hello{\i0}\NWorld",
+        ));
+
+    let stl_bytes =
+        ebu_stl::write_ebu_stl(&script, &ebu_stl::EbuStlOptions::default()).expect("write EBU STL");
+    assert_eq!(stl_bytes.len(), 1024 + 128);
+    assert_eq!(&stl_bytes[0..3], b"850");
+    assert_eq!(&stl_bytes[3..11], b"STL25.01");
+    assert_eq!(&stl_bytes[238..243], b"00001");
+    assert_eq!(&stl_bytes[243..248], b"00001");
+    // TCI for 1.00s @ 25fps = [0, 0, 1, 0], TCO for 3.40s @ 25fps = [0, 0, 3, 10]
+    assert_eq!(&stl_bytes[1024 + 5..1024 + 9], &[0, 0, 1, 0]);
+    assert_eq!(&stl_bytes[1024 + 9..1024 + 13], &[0, 0, 3, 10]);
+    assert_eq!(&stl_bytes[1024 + 16..1024 + 27], b"Hello\x8aWorld");
+
+    let encore_txt = encore::write_encore(&script);
+    assert_eq!(encore_txt, "1 00:00:01:00 00:00:03:10 Hello\nWorld\n");
+
+    let transtation_txt = transtation::write_transtation(&script);
+    assert_eq!(
+        transtation_txt,
+        "SUB[0 N 00:00:01:00>00:00:03:10]\nHello\nWorld\n\n"
+    );
 }
 
 #[test]

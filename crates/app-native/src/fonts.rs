@@ -6,6 +6,8 @@ use fonts::FontSpec;
 use fonts_dwrite::DWriteFontProvider;
 use render::AssSubRenderer;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 /// [`FontProvider`] backed by the Windows DirectWrite system font collection.
 pub struct NativeFontProvider {
@@ -25,8 +27,29 @@ impl FontProvider for NativeFontProvider {
     fn has_font(&self, family: &str) -> bool {
         fonts::FontProvider::has_font(&self.inner, &FontSpec::new(family, 400, false))
     }
+
     fn available_fonts(&self) -> Vec<String> {
         self.inner.family_names()
+    }
+
+    fn missing_glyphs(
+        &self,
+        family: &str,
+        weight: u16,
+        italic: bool,
+        glyphs: &BTreeSet<char>,
+    ) -> Vec<char> {
+        fonts::FontProvider::missing_glyphs(
+            &self.inner,
+            &FontSpec::new(family, weight, italic),
+            glyphs,
+        )
+    }
+
+    fn font_file(&self, family: &str, weight: u16, italic: bool) -> Option<PathBuf> {
+        self.inner
+            .matched_face(&FontSpec::new(family, weight, italic))
+            .and_then(|matched| matched.file.map(|(path, _)| path))
     }
 }
 

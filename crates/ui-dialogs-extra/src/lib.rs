@@ -322,9 +322,9 @@ mod tests {
         assert_eq!(summary.output_events, 1);
         assert_eq!(summary.output_styles, 1);
         let ev = exported.events().next().expect("ev");
-        assert_eq!(ev.start().as_cs(), 499);
-        assert_eq!(ev.end().as_cs(), 999);
-        assert_eq!(ev.text(), r"{\fad(100,200)}Hello");
+        assert_eq!(ev.start().as_cs(), 1998);
+        assert_eq!(ev.end().as_cs(), 3998);
+        assert_eq!(ev.text(), r"{\fad(400,800)}Hello");
         assert!(
             exported
                 .script_info()
@@ -448,6 +448,6 @@ mod tests {
         };
         let (vfr_out, _) = build_exported_script_with_timecodes(&script, &vfr_opts, Some(&tc));
         let ev0 = vfr_out.events().next().expect("ev0");
-        assert_eq!(ev0.start().as_cs(), 94);
+        assert_eq!(ev0.start().as_cs(), 102);
     }
 }

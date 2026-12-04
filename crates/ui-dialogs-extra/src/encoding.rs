@@ -1,28 +1,75 @@
 //! Charset detection on open and "Choose Encoding" dialog when detection confidence is low
-//! or decoding produces replacement errors. Supports Windows-1258 and VISCII (RFC 1456).
+//! or decoding produces replacement errors. Offers Aegisub's full 58-entry iconv charset list
+//! (defaulting to `Local` / system ANSI), with Enter = OK and Esc closing an open combo popup
+//! before cancelling the dialog.
 
 use ass_core::charset::{DetectedEncoding, decode_bytes};
-use egui::{RichText, ScrollArea, Ui};
+use egui::{Key, Modifiers, Popup, RichText, ScrollArea, Ui};
 use encoding_rs::Encoding;
 use i18n_catalog::Catalog;
 use std::borrow::Cow;
 use std::path::PathBuf;
 
-/// Common subtitle encodings shown in the "Choose Encoding" dialog (including Windows-1258 & VISCII).
+/// Aegisub's full 58-entry iconv charset list (`(code, display_label)`), defaulting to `Local`.
 pub const ENCODING_CHOICES: &[(&str, &str)] = &[
-    ("UTF-8", "UTF-8"),
-    ("windows-1258", "Windows-1258 (Vietnamese)"),
-    ("VISCII", "VISCII (Vietnamese RFC 1456)"),
-    ("windows-1252", "Windows-1252 (Western European)"),
-    ("Shift_JIS", "Shift_JIS (Japanese)"),
-    ("GB18030", "GB18030 (Simplified Chinese)"),
-    ("Big5", "Big5 (Traditional Chinese)"),
-    ("EUC-KR", "EUC-KR (Korean)"),
-    ("windows-1251", "Windows-1251 (Cyrillic)"),
-    ("windows-1250", "Windows-1250 (Central European)"),
-    ("ISO-8859-1", "ISO-8859-1 (Latin-1)"),
-    ("UTF-16LE", "UTF-16LE"),
-    ("UTF-16BE", "UTF-16BE"),
+    ("Local", "Local"),
+    ("UTF-8", "Unicode (UTF-8)"),
+    ("UTF-16", "Unicode (UTF-16)"),
+    ("UTF-16BE", "Unicode (UTF-16BE)"),
+    ("UTF-16LE", "Unicode (UTF-16LE)"),
+    ("UTF-32", "Unicode (UTF-32)"),
+    ("UTF-32BE", "Unicode (UTF-32BE)"),
+    ("UTF-32LE", "Unicode (UTF-32LE)"),
+    ("UTF-7", "Unicode (UTF-7)"),
+    ("IBM864", "Arabic (IBM-864)"),
+    ("ISO-8859-6", "Arabic (ISO-8859-6)"),
+    ("windows-1256", "Arabic (Windows-1256)"),
+    ("ISO-8859-13", "Baltic (ISO-8859-13)"),
+    ("ISO-8859-4", "Baltic (ISO-8859-4)"),
+    ("windows-1257", "Baltic (Windows-1257)"),
+    ("ISO-8859-14", "Celtic (ISO-8859-14)"),
+    ("IBM852", "Central European (IBM-852)"),
+    ("ISO-8859-2", "Central European (ISO-8859-2)"),
+    ("windows-1250", "Central European (Windows-1250)"),
+    ("GB18030", "Chinese Simplified (GB18030)"),
+    ("GB2312", "Chinese Simplified (GB2312)"),
+    ("GBK", "Chinese Simplified (GBK)"),
+    ("ISO-2022-CN", "Chinese Simplified (ISO-2022-CN)"),
+    ("Big5", "Chinese Traditional (Big5)"),
+    ("Big5-HKSCS", "Chinese Traditional (Big5-HKSCS)"),
+    ("IBM866", "Cyrillic (CP-866)"),
+    ("IBM855", "Cyrillic (IBM-855)"),
+    ("ISO-8859-5", "Cyrillic (ISO-8859-5)"),
+    ("KOI8-R", "Cyrillic (KOI8-R)"),
+    ("KOI8-U", "Cyrillic (KOI8-U)"),
+    ("windows-1251", "Cyrillic (Windows-1251)"),
+    ("ISO-8859-7", "Greek (ISO-8859-7)"),
+    ("windows-1253", "Greek (Windows-1253)"),
+    ("IBM862", "Hebrew (IBM-862)"),
+    ("ISO-8859-8-I", "Hebrew (ISO-8859-8-I)"),
+    ("windows-1255", "Hebrew (Windows-1255)"),
+    ("EUC-JP", "Japanese (EUC-JP)"),
+    ("ISO-2022-JP", "Japanese (ISO-2022-JP)"),
+    ("Shift_JIS", "Japanese (Shift_JIS)"),
+    ("EUC-KR", "Korean (EUC-KR)"),
+    ("ISO-2022-KR", "Korean (ISO-2022-KR)"),
+    ("JOHAB", "Korean (JOHAB)"),
+    ("UHC", "Korean (UHC)"),
+    ("ISO-8859-10", "Nordic (ISO-8859-10)"),
+    ("ISO-8859-16", "Romanian (ISO-8859-16)"),
+    ("ISO-8859-3", "South European (ISO-8859-3)"),
+    ("ISO-8859-11", "Thai (ISO-8859-11)"),
+    ("TIS-620", "Thai (TIS-620)"),
+    ("windows-874", "Thai (Windows-874)"),
+    ("IBM857", "Turkish (IBM-857)"),
+    ("ISO-8859-9", "Turkish (ISO-8859-9)"),
+    ("windows-1254", "Turkish (Windows-1254)"),
+    ("VISCII", "Vietnamese (VISCII)"),
+    ("windows-1258", "Vietnamese (Windows-1258)"),
+    ("IBM850", "Western (IBM-850)"),
+    ("ISO-8859-1", "Western (ISO-8859-1)"),
+    ("ISO-8859-15", "Western (ISO-8859-15)"),
+    ("windows-1252", "Western (Windows-1252)"),
 ];
 
 /// RFC 1456 VISCII mapping table for byte values `0x80..=0xFF`.
@@ -98,29 +145,94 @@ pub fn inspect_charset(bytes: &[u8]) -> CharsetInspection {
     }
 }
 
-/// Decodes `bytes` with the named encoding (`"VISCII"` or any WHATWG `encoding_rs` label).
+fn decode_utf32(bytes: &[u8], be: bool) -> (String, bool) {
+    let mut out = String::with_capacity(bytes.len() / 4);
+    let mut had_errors = !bytes.len().is_multiple_of(4);
+    for &chunk in bytes.as_chunks::<4>().0 {
+        let code = if be {
+            u32::from_be_bytes(chunk)
+        } else {
+            u32::from_le_bytes(chunk)
+        };
+        if let Some(ch) = char::from_u32(code) {
+            if ch != '\u{FEFF}' || !out.is_empty() {
+                out.push(ch);
+            }
+        } else {
+            out.push('\u{FFFD}');
+            had_errors = true;
+        }
+    }
+    (out, had_errors)
+}
+
+/// Decodes `bytes` with the named encoding (`"Local"`, `"VISCII"`, UTF-16/32, or any WHATWG
+/// `encoding_rs` label).
 #[must_use]
 pub fn decode_with_encoding(bytes: &[u8], label: &str) -> (String, bool) {
     if label.eq_ignore_ascii_case("VISCII") {
         return (decode_viscii(bytes), false);
     }
-    let enc = Encoding::for_label(label.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    if label.eq_ignore_ascii_case("Local") {
+        // System ANSI fallback: windows-1252 on Windows, UTF-8 on Unix-like systems.
+        let enc = if cfg!(windows) {
+            encoding_rs::WINDOWS_1252
+        } else {
+            encoding_rs::UTF_8
+        };
+        let (cow, _, had_errors) = enc.decode(bytes);
+        return (cow.into_owned(), had_errors);
+    }
+    if label.eq_ignore_ascii_case("UTF-16") {
+        let enc = if bytes.starts_with(&[0xFE, 0xFF]) {
+            encoding_rs::UTF_16BE
+        } else {
+            encoding_rs::UTF_16LE
+        };
+        let (cow, _, had_errors) = enc.decode(bytes);
+        return (cow.into_owned(), had_errors);
+    }
+    if label.eq_ignore_ascii_case("UTF-32BE") {
+        return decode_utf32(bytes, true);
+    }
+    if label.eq_ignore_ascii_case("UTF-32LE") {
+        return decode_utf32(bytes, false);
+    }
+    if label.eq_ignore_ascii_case("UTF-32") {
+        let be = bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]);
+        return decode_utf32(bytes, be);
+    }
+    let mapped = match label.to_ascii_uppercase().as_str() {
+        "UHC" => "EUC-KR",
+        "ISO-8859-11" | "TIS-620" => "windows-874",
+        "GB2312" => "GBK",
+        _ => label,
+    };
+    let enc = Encoding::for_label(mapped.as_bytes()).unwrap_or(encoding_rs::UTF_8);
     let (cow, _, had_errors) = enc.decode(bytes);
     (cow.into_owned(), had_errors)
 }
 
 /// Computes a safe preview byte prefix length (`<= max_len`) that avoids slicing in the middle
-/// of a multi-byte UTF-8, Shift-JIS, GB18030, or UTF-16 code unit when `bytes.len() > max_len`.
+/// of a multi-byte UTF-8, Shift-JIS, GB18030, UTF-16, or UTF-32 code unit when `bytes.len() > max_len`.
 fn preview_sample_len(bytes: &[u8], max_len: usize, encoding: &str) -> usize {
     if bytes.len() <= max_len {
         return bytes.len();
     }
-    let is_utf16 =
-        encoding.eq_ignore_ascii_case("UTF-16LE") || encoding.eq_ignore_ascii_case("UTF-16BE");
+    if encoding.eq_ignore_ascii_case("UTF-32")
+        || encoding.eq_ignore_ascii_case("UTF-32LE")
+        || encoding.eq_ignore_ascii_case("UTF-32BE")
+    {
+        return max_len & !3;
+    }
+    let is_utf16 = encoding.eq_ignore_ascii_case("UTF-16")
+        || encoding.eq_ignore_ascii_case("UTF-16LE")
+        || encoding.eq_ignore_ascii_case("UTF-16BE");
     if is_utf16 {
-        // Align to an even byte boundary; prefer a UTF-16 newline if present.
         let aligned = max_len & !1;
-        let pat = if encoding.eq_ignore_ascii_case("UTF-16BE") {
+        let is_be = encoding.eq_ignore_ascii_case("UTF-16BE")
+            || (encoding.eq_ignore_ascii_case("UTF-16") && bytes.starts_with(&[0xFE, 0xFF]));
+        let pat = if is_be {
             [0x00u8, b'\n']
         } else {
             [b'\n', 0x00u8]
@@ -134,14 +246,9 @@ fn preview_sample_len(bytes: &[u8], max_len: usize, encoding: &str) -> usize {
         }
         return aligned;
     }
-    // For ASCII-superset encodings (UTF-8, Shift_JIS, GB18030, Big5, EUC-KR, Windows-125x, VISCII),
-    // `0x0A` (`\n`) never appears as a trail byte, so truncating at the last `\n` guarantees
-    // a clean multi-byte character boundary.
     if let Some(nl) = bytes[..max_len].iter().rposition(|&b| b == b'\n') {
         return nl + 1;
     }
-    // Single line longer than `max_len`: for UTF-8, walk back past any trailing incomplete
-    // multi-byte sequence so preview decoding does not report a spurious replacement error.
     if encoding.eq_ignore_ascii_case("UTF-8") || encoding.eq_ignore_ascii_case("UTF8") {
         let mut start = max_len;
         let floor = max_len.saturating_sub(4);
@@ -178,7 +285,7 @@ pub enum ChooseEncodingAction {
 }
 
 /// Persistent UI state for the "Choose Encoding" dialog.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ChooseEncodingState {
     pub file_path: PathBuf,
     pub raw_bytes: Vec<u8>,
@@ -188,15 +295,34 @@ pub struct ChooseEncodingState {
     pub preview_had_errors: bool,
 }
 
+impl Default for ChooseEncodingState {
+    fn default() -> Self {
+        Self {
+            file_path: PathBuf::new(),
+            raw_bytes: Vec::new(),
+            detected_name: String::new(),
+            selected_encoding: "Local".to_owned(),
+            preview_lines: Vec::new(),
+            preview_had_errors: false,
+        }
+    }
+}
+
 impl ChooseEncodingState {
-    /// Initializes the dialog state from a pending file's raw bytes and heuristic detection.
+    /// Initializes the dialog state from a pending file's raw bytes and heuristic detection
+    /// (defaulting to `"Local"` when no detected name is supplied).
     #[must_use]
     pub fn from_bytes(path: PathBuf, raw_bytes: Vec<u8>, detected_name: &str) -> Self {
+        let initial_enc = if detected_name.trim().is_empty() {
+            "Local".to_owned()
+        } else {
+            detected_name.to_owned()
+        };
         let mut state = Self {
             file_path: path,
             raw_bytes,
             detected_name: detected_name.to_owned(),
-            selected_encoding: detected_name.to_owned(),
+            selected_encoding: initial_enc,
             preview_lines: Vec::new(),
             preview_had_errors: false,
         };
@@ -246,12 +372,10 @@ pub fn show_choose_encoding(
     catalog: &Catalog,
 ) -> ChooseEncodingAction {
     let mut action = ChooseEncodingAction::None;
+    let popup_was_open = Popup::is_any_open(ui.ctx());
+
     if state.selected_encoding.trim().is_empty() {
-        if state.detected_name.trim().is_empty() {
-            "UTF-8".clone_into(&mut state.selected_encoding);
-        } else {
-            state.selected_encoding.clone_from(&state.detected_name);
-        }
+        "Local".clone_into(&mut state.selected_encoding);
         if !state.raw_bytes.is_empty() {
             state.refresh_preview();
         }
@@ -272,11 +396,12 @@ pub fn show_choose_encoding(
     ui.separator();
 
     let mut changed = false;
+    let mut combo_resp_opt = None;
     ui.horizontal(|ui| {
         let enc_lbl = ui.label("Character encoding:");
-        egui::ComboBox::from_id_salt("hlouis_choose_encoding_combo")
+        let resp = egui::ComboBox::from_id_salt("hlouis_choose_encoding_combo")
             .selected_text(choice_label(&state.selected_encoding).as_ref())
-            .width(240.0)
+            .width(260.0)
             .show_ui(ui, |ui| {
                 for &(code, label) in ENCODING_CHOICES {
                     if ui
@@ -289,9 +414,19 @@ pub fn show_choose_encoding(
             })
             .response
             .labelled_by(enc_lbl.id);
+        combo_resp_opt = Some(resp);
     });
     if changed {
         state.refresh_preview();
+    }
+
+    if let Some(combo_resp) = combo_resp_opt {
+        let init_id = ui.make_persistent_id("hlouis_choose_encoding_focused");
+        let already_focused = ui.data(|d| d.get_temp::<bool>(init_id).unwrap_or(false));
+        if !already_focused {
+            combo_resp.request_focus();
+            ui.data_mut(|d| d.insert_temp(init_id, true));
+        }
     }
 
     ui.group(|ui| {
@@ -304,17 +439,21 @@ pub fn show_choose_encoding(
                     ui.monospace(line);
                 }
             });
-        if state.preview_had_errors {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "Warning: replacement characters appeared with this encoding.",
-            );
-        }
+        ui.allocate_ui(egui::Vec2::new(ui.available_width(), 18.0), |ui| {
+            if state.preview_had_errors {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Warning: replacement characters appeared with this encoding.",
+                );
+            }
+        });
     });
 
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+        let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+        let ok_btn = ui.button(RichText::new(ok_lbl).strong());
+        if ok_btn.clicked() {
             action = state.confirm();
         }
         if ui
@@ -325,16 +464,45 @@ pub fn show_choose_encoding(
         }
     });
 
+    let popup_open_now = Popup::is_any_open(ui.ctx());
+    if popup_was_open {
+        // Esc with combo popup open closes only the popup; consume Esc so outer handlers
+        // do not cancel the dialog in the same keypress.
+        let _ = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+    } else if action == ChooseEncodingAction::None && !popup_open_now {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            action = state.confirm();
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            action = ChooseEncodingAction::Cancel;
+        }
+    }
+
+    if action != ChooseEncodingAction::None {
+        ui.data_mut(|d| d.remove::<bool>(ui.make_persistent_id("hlouis_choose_encoding_focused")));
+    }
+
     action
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use i18n_catalog::Locale;
+
+    #[test]
+    fn encoding_choices_has_58_aegisub_entries_defaulting_to_local() {
+        assert_eq!(ENCODING_CHOICES.len(), 58);
+        assert_eq!(ENCODING_CHOICES[0], ("Local", "Local"));
+        let st = ChooseEncodingState::default();
+        assert_eq!(st.selected_encoding, "Local");
+        let st_empty = ChooseEncodingState::from_bytes(PathBuf::from("a.srt"), b"hi".to_vec(), "");
+        assert_eq!(st_empty.selected_encoding, "Local");
+    }
 
     #[test]
     fn preview_sample_len_does_not_split_long_utf8_line() {
-        // 3-byte Vietnamese character 'ệ' (0xE1 0xBB 0x87) repeated > 4096 bytes with no newline.
         let long_line = "ệ".repeat(1500);
         assert!(long_line.len() > 4096);
         let state = ChooseEncodingState::from_bytes(
@@ -346,5 +514,56 @@ mod tests {
             !state.preview_had_errors,
             "UTF-8 preview must not slice mid-codepoint on a long single line"
         );
+    }
+
+    #[test]
+    fn enter_accepts_and_esc_with_combo_open_closes_only_popup() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let state = Rc::new(RefCell::new((
+            ChooseEncodingState::from_bytes(
+                PathBuf::from("test.srt"),
+                b"Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n".to_vec(),
+                "",
+            ),
+            ChooseEncodingAction::None,
+        )));
+        let state_ui = Rc::clone(&state);
+        let cat_c = cat.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(520.0, 360.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = state_ui.borrow_mut();
+                let (ref mut st, ref mut last) = *g;
+                let act = show_choose_encoding(ui, st, &cat_c);
+                if act != ChooseEncodingAction::None {
+                    *last = act;
+                }
+            });
+        harness.run();
+
+        // Open the combo popup by clicking it
+        harness.get_by_label("Character encoding:").click();
+        harness.run();
+        assert!(
+            Popup::is_any_open(&harness.ctx),
+            "combo popup should be open"
+        );
+
+        // Press Escape: must close only the popup, not cancel the dialog
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert_eq!(state.borrow().1, ChooseEncodingAction::None);
+
+        // Press Enter: must accept (OK default button)
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert!(matches!(
+            state.borrow().1,
+            ChooseEncodingAction::Confirm { .. }
+        ));
     }
 }

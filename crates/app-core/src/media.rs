@@ -254,6 +254,27 @@ pub enum PickKind {
 pub trait FileDialogs {
     fn pick_file(&mut self, kind: PickKind) -> Option<std::path::PathBuf>;
     fn pick_save(&mut self, suggested_name: &str) -> Option<std::path::PathBuf>;
+    /// Picks a destination directory (e.g. for Fonts Collector).
+    fn pick_folder(&mut self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// Picks a save destination with a custom dialog title and `(label, extensions)` filter list.
+    fn pick_save_filtered(
+        &mut self,
+        _title: &str,
+        suggested_name: &str,
+        _filters: &[(&str, &[&str])],
+    ) -> Option<std::path::PathBuf> {
+        self.pick_save(suggested_name)
+    }
+    /// Picks a file to open with a localized title (falls back to `pick_file`).
+    fn pick_file_localized(&mut self, kind: PickKind, _title: &str) -> Option<std::path::PathBuf> {
+        self.pick_file(kind)
+    }
+    /// Picks a folder with a localized title (falls back to `pick_folder`).
+    fn pick_folder_localized(&mut self, _title: &str) -> Option<std::path::PathBuf> {
+        self.pick_folder()
+    }
 }
 
 /// Trait compositing subtitles over an RGBA8 video frame at `time_ms`.
@@ -268,10 +289,24 @@ pub trait SubtitleRenderer {
     ) -> Vec<SubtitleBBox>;
 }
 
-/// Trait querying installed font families.
+/// Trait querying installed font families, glyph coverage, and backing font files.
 pub trait FontProvider {
     fn has_font(&self, family: &str) -> bool;
     fn available_fonts(&self) -> Vec<String>;
+    /// Returns any characters from `glyphs` not covered by the face matching `(family, weight, italic)`.
+    fn missing_glyphs(
+        &self,
+        _family: &str,
+        _weight: u16,
+        _italic: bool,
+        _glyphs: &std::collections::BTreeSet<char>,
+    ) -> Vec<char> {
+        Vec::new()
+    }
+    /// Returns the primary on-disk font file path for `(family, weight, italic)` if known.
+    fn font_file(&self, _family: &str, _weight: u16, _italic: bool) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Built-in procedural dummy video provider (solid slate-blue backdrop + crisp 5×7 frame counter)

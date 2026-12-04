@@ -4,9 +4,12 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod ass;
+pub mod ebu_stl;
+pub mod encore;
 pub mod microdvd;
 pub mod srt;
 pub mod ssa;
+pub mod transtation;
 pub mod ttxt;
 pub mod txt;
 pub mod vtt;
@@ -26,6 +29,9 @@ pub enum SubtitleFormat {
     PlainText,
     Ttxt,
     WebVtt,
+    EbuStl,
+    Encore,
+    TranStation,
 }
 
 impl SubtitleFormat {
@@ -48,6 +54,8 @@ impl SubtitleFormat {
             Some(Self::Ttxt)
         } else if clean.eq_ignore_ascii_case("vtt") {
             Some(Self::WebVtt)
+        } else if clean.eq_ignore_ascii_case("stl") {
+            Some(Self::EbuStl)
         } else {
             None
         }
@@ -61,9 +69,10 @@ impl SubtitleFormat {
             Self::Ssa => "ssa",
             Self::Srt => "srt",
             Self::MicroDvd => "sub",
-            Self::PlainText => "txt",
+            Self::PlainText | Self::Encore | Self::TranStation => "txt",
             Self::Ttxt => "ttxt",
             Self::WebVtt => "vtt",
+            Self::EbuStl => "stl",
         }
     }
 
@@ -82,12 +91,14 @@ impl SubtitleFormat {
 pub struct OpenOptions {
     /// Optional forced text encoding label (`None` = auto-detect via BOM / `chardetng`).
     pub encoding: Option<String>,
-    /// Optional `MicroDVD` framerate override (`None` = detect from `{1}{1}fps` or `23.976`).
+    /// Optional `MicroDVD` framerate override (`None` = detect from `{1}{1}fps` or return `MicroDvdFpsRequired`).
     pub microdvd_fps: Option<f64>,
     /// Actor delimiter character for plain-text transcripts (default `':'`).
     pub txt_actor_separator: char,
     /// Comment starter character for plain-text transcripts (default `'#'`).
     pub txt_comment_starter: char,
+    /// Whether blank lines in plain-text transcripts produce empty dialogue lines (default `false`).
+    pub txt_include_blank_lines: bool,
 }
 
 impl Default for OpenOptions {
@@ -97,6 +108,7 @@ impl Default for OpenOptions {
             microdvd_fps: None,
             txt_actor_separator: ':',
             txt_comment_starter: '#',
+            txt_include_blank_lines: false,
         }
     }
 }
@@ -137,6 +149,8 @@ pub enum SubtitleFormatError {
     EmptyInput,
     #[error("invalid or unsupported text encoding: {0}")]
     InvalidEncoding(String),
+    #[error("MicroDVD file has no FPS header; please choose a framerate")]
+    MicroDvdFpsRequired,
     #[error("subtitle parse error: {0}")]
     ParseError(String),
     #[error("I/O error: {0}")]
@@ -232,7 +246,20 @@ pub fn open_subtitle_text(
         SubtitleFormat::Srt => srt::open_srt(text)?,
         SubtitleFormat::MicroDvd => microdvd::open_microdvd(text, opts.microdvd_fps)?,
         SubtitleFormat::PlainText => {
-            txt::open_txt(text, opts.txt_actor_separator, opts.txt_comment_starter)?
+            let mut actor_buf = [0u8; 4];
+            let mut comment_buf = [0u8; 4];
+            let txt_opts = txt::TxtImportOptions {
+                actor_separator: opts
+                    .txt_actor_separator
+                    .encode_utf8(&mut actor_buf)
+                    .to_owned(),
+                comment_starter: opts
+                    .txt_comment_starter
+                    .encode_utf8(&mut comment_buf)
+                    .to_owned(),
+                include_blank_lines: opts.txt_include_blank_lines,
+            };
+            txt::open_txt_with_options(text, &txt_opts)?
         }
         SubtitleFormat::Ttxt => ttxt::open_ttxt(text)?,
         SubtitleFormat::WebVtt => {
@@ -241,6 +268,11 @@ pub fn open_subtitle_text(
                 w.push("WebVTT file contains 0 subtitle cues".to_owned());
             }
             (s, w)
+        }
+        SubtitleFormat::EbuStl | SubtitleFormat::Encore | SubtitleFormat::TranStation => {
+            return Err(SubtitleFormatError::UnsupportedFormat(
+                format.extension().to_owned(),
+            ));
         }
     };
 
@@ -266,6 +298,12 @@ pub fn write_subtitle_text(
         SubtitleFormat::PlainText => Ok(txt::write_txt(script)),
         SubtitleFormat::Ttxt => Ok(ttxt::write_ttxt(script)),
         SubtitleFormat::WebVtt => Ok(vtt::write_vtt(script)),
+        SubtitleFormat::Encore => Ok(encore::write_encore(script)),
+        SubtitleFormat::TranStation => Ok(transtation::write_transtation(script)),
+        SubtitleFormat::EbuStl => Err(SubtitleFormatError::UnsupportedFormat(
+            "EBU STL is a binary format; use write_subtitle_bytes or ebu_stl::write_ebu_stl"
+                .to_owned(),
+        )),
     }
 }
 
@@ -278,6 +316,10 @@ pub fn write_subtitle_bytes(
     format: SubtitleFormat,
     opts: &WriteOptions,
 ) -> Result<Vec<u8>, SubtitleFormatError> {
+    if format == SubtitleFormat::EbuStl {
+        return ebu_stl::write_ebu_stl(script, &ebu_stl::EbuStlOptions::default());
+    }
+
     let enc = resolve_encoding(&opts.encoding)?;
     let text = write_subtitle_text(script, format, opts)?;
 

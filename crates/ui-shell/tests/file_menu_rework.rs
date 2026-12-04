@@ -119,17 +119,25 @@ fn new_and_exit_prompt_respects_autosave_on_off() {
     );
     assert_eq!(shell.pending_commands, Vec::<String>::new());
 
-    // Dirty document with autosave ON: NO prompt — proceeds directly!
+    // W7 Item 1: Dirty document with autosave ON MUST still prompt on New and untitled Exit!
     shell.dialogs.open = None;
     shell.settings.autosave.enabled = true;
     shell.execute_command("subtitle/new");
-    assert_eq!(shell.dialogs.open, None);
-    assert_eq!(shell.pending_commands, vec!["subtitle/new".to_owned()]);
-    shell.pending_commands.clear();
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::UnsavedChangesPrompt));
+    assert_eq!(
+        shell.file_menu.pending_unsaved_action,
+        Some(UnsavedPendingAction::NewSubtitles)
+    );
+    assert_eq!(shell.pending_commands, Vec::<String>::new());
 
+    shell.dialogs.open = None;
     shell.execute_command("app/exit");
-    assert_eq!(shell.dialogs.open, None);
-    assert_eq!(shell.pending_commands, vec!["app/exit".to_owned()]);
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::UnsavedChangesPrompt));
+    assert_eq!(
+        shell.file_menu.pending_unsaved_action,
+        Some(UnsavedPendingAction::Exit)
+    );
+    assert_eq!(shell.pending_commands, Vec::<String>::new());
 }
 
 #[test]

@@ -304,6 +304,7 @@ impl EditorApp {
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
         dialogs_exec::sync_properties_from_script(&mut app);
+        app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
         app.init_ui_state_fingerprint();
         app
     }
@@ -372,6 +373,7 @@ impl EditorApp {
             pending_post_open: None,
         };
         dialogs_exec::sync_properties_from_script(&mut app);
+        app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
         app.init_ui_state_fingerprint();
         app
     }
@@ -402,6 +404,8 @@ impl EditorApp {
     /// Runs per-subtitle-file restore hooks once a subtitle file has actually been loaded into
     /// `self.shell.doc` (both immediate opens and deferred Choose Encoding confirmations).
     pub(crate) fn finish_subtitle_open_hooks(&mut self, path: &Path) {
+        self.shell.record_recent_file(path.to_path_buf());
+        self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
         self.check_remembered_video_for_subtitle(path);
         second_sub_bridge::restore_per_file_prefs(self, path);
         self.shell.restore_line_filter_for_path(path);
@@ -628,6 +632,7 @@ impl EditorApp {
 
     pub(crate) fn ensure_autosave_worker(&mut self) -> Result<&AutosaveWorker, AppError> {
         self.autosave_cfg.max_age_days = self.shell.settings.autosave.max_age_days;
+        self.autosave_cfg.max_keep = self.shell.settings.autosave.keep_count.max(1);
         let desired = (
             self.autosave_cfg.autosave_dir.clone(),
             self.autosave_cfg.max_keep,
@@ -1052,6 +1057,7 @@ impl EditorApp {
             .doc
             .set_undo_budget(undo_bytes, ass_core::DEFAULT_MIN_HISTORY_STEPS);
         self.autosave_cfg.max_age_days = self.shell.settings.autosave.max_age_days;
+        self.autosave_cfg.max_keep = self.shell.settings.autosave.keep_count.max(1);
         let aud = &self.shell.settings.audio;
         self.shell.audio.spectrum_mode = aud.spectrum;
         self.shell.audio.spectrum_freq_scale =
@@ -3170,6 +3176,7 @@ impl EditorApp {
         }
         self.rebuild_markers();
         dialogs_extra_bridge::sync_video_details_from_provider(self);
+        crate::file_menu::on_video_attached(self);
         if self.shell.settings.video.scene_detection {
             self.maybe_start_scene_detection();
         }

@@ -397,7 +397,7 @@ impl TrackPickerModel {
         let mut buf = String::with_capacity(128);
         for ev in extracted.script.events().take(max_lines) {
             if is_text_sub {
-                srt_text_to_ass_into_mode(ev.text(), strip_webvtt, &mut buf);
+                srt_text_to_ass_into_opts(ev.text(), strip_webvtt, true, &mut buf);
                 lines.push(buf.clone());
             } else {
                 lines.push(ev.text().to_owned());
@@ -468,7 +468,7 @@ pub fn import_tracks_with_warnings<R: Read + Seek>(
         None,
         |_, _| {},
         |raw, codec, out| {
-            srt_text_to_ass_append_mode(raw, *codec == SubtitleCodec::WebVtt, out);
+            srt_text_to_ass_append_opts(raw, *codec == SubtitleCodec::WebVtt, true, out);
         },
     )
     .map_err(|e| match e {
@@ -496,6 +496,12 @@ pub fn import_tracks_with_warnings<R: Read + Seek>(
                 reason: "track was not present in extracted output".to_owned(),
             });
         };
+        if matches!(
+            ext.track.subtitle_codec,
+            SubtitleCodec::Srt | SubtitleCodec::WebVtt
+        ) {
+            normalize_mkv_text_script_info(&mut ext.script);
+        }
         for w in ext.warnings.drain(..) {
             warnings.push(format!("Track {num}: {w}"));
         }
@@ -526,6 +532,19 @@ pub fn import_tracks<R: Read + Seek>(
 ) -> Result<ImportOutput, ImportError> {
     let (output, _warnings) = import_tracks_with_warnings(reader, track_numbers, mode)?;
     Ok(output)
+}
+
+fn normalize_mkv_text_script_info(script: &mut ScriptFile) {
+    let info = script.ensure_script_info_mut();
+    info.entries.retain(|e| {
+        !matches!(
+            e,
+            ass_core::KeyValueEntry::KeyValue { key, .. }
+                if key.eq_ignore_ascii_case("PlayResX") || key.eq_ignore_ascii_case("PlayResY")
+        )
+    });
+    info.set("WrapStyle", "0");
+    info.set("ScaledBorderAndShadow", "yes");
 }
 
 fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
@@ -642,7 +661,7 @@ pub fn convert_srt_events_to_ass(
 /// - HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;` → `\h`, `&#NNN;`, `&#xHHH;`)
 /// - `\r\n` / `\n` → `\N`
 pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
-    srt_text_to_ass_into_mode(input, true, out);
+    srt_text_to_ass_into_opts(input, true, false, out);
 }
 
 /// 256-byte LUT marking bytes that require special handling in SRT->ASS conversion.
@@ -724,6 +743,7 @@ struct StyleStack {
     bold: u16,
     underline: u16,
     strike: u16,
+    bare_close: bool,
 }
 
 impl StyleStack {
@@ -743,11 +763,12 @@ impl StyleStack {
 
     #[inline]
     fn close_style(&mut self, kind: u8, out: &mut String) {
+        let bare = self.bare_close;
         let (depth, tag) = match kind {
-            b'i' => (&mut self.italic, r"{\i0}"),
-            b'b' => (&mut self.bold, r"{\b0}"),
-            b'u' => (&mut self.underline, r"{\u0}"),
-            _ => (&mut self.strike, r"{\s0}"),
+            b'i' => (&mut self.italic, if bare { r"{\i}" } else { r"{\i0}" }),
+            b'b' => (&mut self.bold, if bare { r"{\b}" } else { r"{\b0}" }),
+            b'u' => (&mut self.underline, if bare { r"{\u}" } else { r"{\u0}" }),
+            _ => (&mut self.strike, if bare { r"{\s}" } else { r"{\s0}" }),
         };
         if *depth > 0 {
             *depth -= 1;
@@ -859,13 +880,23 @@ impl<'a> FontStack<'a> {
 }
 
 #[inline]
-fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) {
+fn srt_text_to_ass_into_opts(input: &str, strip_webvtt: bool, bare_close: bool, out: &mut String) {
     out.clear();
     out.reserve(input.len());
-    srt_text_to_ass_append_mode(input, strip_webvtt, out);
+    srt_text_to_ass_append_opts(input, strip_webvtt, bare_close, out);
 }
 
+#[inline]
 fn srt_text_to_ass_append_mode(input: &str, strip_webvtt: bool, out: &mut String) {
+    srt_text_to_ass_append_opts(input, strip_webvtt, false, out);
+}
+
+fn srt_text_to_ass_append_opts(
+    input: &str,
+    strip_webvtt: bool,
+    bare_close: bool,
+    out: &mut String,
+) {
     let bytes = input.as_bytes();
     let len = bytes.len();
 
@@ -878,7 +909,10 @@ fn srt_text_to_ass_append_mode(input: &str, strip_webvtt: bool, out: &mut String
         out.push_str(&input[..first]);
     }
 
-    let mut styles = StyleStack::default();
+    let mut styles = StyleStack {
+        bare_close,
+        ..StyleStack::default()
+    };
     let mut font_stack: Option<FontStack<'_>> = None;
     let mut no_more_gt = false;
     let mut i = first;
