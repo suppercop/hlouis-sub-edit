@@ -130,7 +130,8 @@ fn owner_trial_w6_51_downmix_balance_loudness_and_no_silence() {
         assert!(lr_db < 0.05, "{name}: L-R imbalance {lr_db:.3} dB");
 
         let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
-        let norm = 1.0 / (1.0 + surround_count * FRAC_1_SQRT_2);
+        let energy = 1.0 + surround_count * 0.5;
+        let norm = energy.sqrt().recip();
         assert!((mixer.coeff(0, 0) - norm).abs() < 1e-6);
         assert!((mixer.coeff(1, 1) - norm).abs() < 1e-6);
         assert!((mixer.coeff(0, 2) - FRAC_1_SQRT_2 * norm).abs() < 1e-6);
@@ -200,15 +201,20 @@ fn downmix_metadata_and_spatial_norm_match_swresample_and_preserve_stereo_mono()
     assert!((stereo_downmix_norm(ChannelLayout::Mono, eac3_levels) - 1.0).abs() < 1e-6);
 
     // 5.1(side) / 5.1(back) default (-3/-3 dB) vs stream metadata (-4.5/-6.0 dB):
-    // Spatial ON bed gain equals the exact stereo downmix row-sum normalization factor.
+    // Power-preserving RMS normalization ensures calibrated loudness matching Aegisub while
+    // stereo/mono stay strictly 1.0 and soft_limit prevents clipping.
     let default_levels = DownmixLevels::default();
-    let expected_default = 1.0 / (1.0 + FRAC_1_SQRT_2 + FRAC_1_SQRT_2);
+    let expected_default = FRAC_1_SQRT_2;
     assert!(
         (stereo_downmix_norm(ChannelLayout::Layout5Point1Side, default_levels) - expected_default)
             .abs()
             < 1e-6
     );
-    let expected_eac3 = 1.0 / (1.0 + eac3_levels.center_mix_level + eac3_levels.surround_mix_level);
+    let expected_eac3 = (1.0
+        + eac3_levels.center_mix_level * eac3_levels.center_mix_level
+        + eac3_levels.surround_mix_level * eac3_levels.surround_mix_level)
+        .sqrt()
+        .recip();
     let norm_eac3 = stereo_downmix_norm(ChannelLayout::Layout5Point1Side, eac3_levels);
     assert!((norm_eac3 - expected_eac3).abs() < 1e-6);
 
@@ -221,8 +227,7 @@ fn downmix_metadata_and_spatial_norm_match_swresample_and_preserve_stereo_mono()
     assert!((mixer.coeff(0, 2) - eac3_levels.center_mix_level * expected_eac3).abs() < 1e-6);
     assert!((mixer.coeff(0, 4) - eac3_levels.surround_mix_level * expected_eac3).abs() < 1e-6);
     assert!(mixer.coeff(0, 3).abs() < 1e-6);
-    assert!(mixer.row_abs_sum(0) <= 1.0 + 1e-6);
-    assert!(mixer.row_abs_sum(1) <= 1.0 + 1e-6);
+    assert!(mixer.needs_limiter());
 
     // OfflineRenderer picks up LayoutPcmSource::with_downmix automatically.
     let cache = build_multichannel_sines(48_000, 6, 48_000, 0.25);

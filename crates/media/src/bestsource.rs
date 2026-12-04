@@ -4,8 +4,18 @@ use crate::ffi::bestsource::{self as raw, OpenArgs, PartialIndex, RawBsAudio, Ra
 use crate::provider::{AudioInfo, AudioProvider, ProviderKind, VideoProvider};
 use crate::{MediaError, VideoInfo, pts_to_ms_rounded};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Once};
+
+static D3D11_PREWARM: Once = Once::new();
+
+fn trigger_d3d11_prewarm_async() {
+    D3D11_PREWARM.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("hlouis-d3d11-prewarm".to_owned())
+            .spawn(raw::prewarm_d3d11);
+    });
+}
 
 /// Where `BestSource` keeps its on-disk index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -266,6 +276,7 @@ impl BestSourceProvider {
     /// Opens the selected video track strictly from an existing valid on-disk index cache.
     /// Fails immediately without indexing if the cache is missing, stale, or corrupted.
     pub fn open_cached_only(path: &Path, opts: &BestSourceOptions) -> Result<Self, MediaError> {
+        trigger_d3d11_prewarm_async();
         let (cache_mode, cache_path) = opts.cache.mode_and_path();
         let args = OpenArgs {
             path,

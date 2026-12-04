@@ -1122,3 +1122,79 @@ fn eac3_downmix_metadata_is_extracted_by_streaming_and_bestsource() {
     assert!((bs_dm.center_mix_level - dm.center_mix_level).abs() < 0.01);
     assert!((bs_dm.surround_mix_level - dm.surround_mix_level).abs() < 0.01);
 }
+
+#[test]
+fn h264_long_gop_seeks_at_frame_43_and_136_match_sequential() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("h264-gop48-seek");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let path = dir.join("gop48.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=24",
+        "-frames:v",
+        "160",
+        "-c:v",
+        "libopenh264",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "48",
+        path.to_str().expect("fixture path"),
+    ]);
+
+    let cache_dir = dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let opts = BestSourceOptions {
+        cache: IndexCache::Dir(cache_dir),
+        ..BestSourceOptions::default()
+    };
+
+    let mut seq =
+        BestSourceProvider::open_with_progress(&path, &opts, &AtomicBool::new(false), |_, _| {})
+            .expect("initial open");
+    assert_eq!(seq.info().num_frames, 160);
+    assert_eq!(seq.info().keyframes, [0, 48, 96, 144]);
+
+    let mut rgba = Vec::new();
+    let mut ref_frames = Vec::with_capacity(160);
+    for frame in 0..160 {
+        let pts = seq
+            .decode_frame_into(frame, &mut rgba)
+            .expect("sequential frame");
+        ref_frames.push((pts, checksum(&rgba)));
+    }
+    drop(seq);
+
+    let mut seek = BestSourceProvider::open_cached_only(&path, &opts).expect("open cached");
+    assert_eq!(seek.info().keyframes, [0, 48, 96, 144]);
+    for &target in &[150, 43, 136, 0, 96, 43, 136] {
+        let pts = seek
+            .decode_frame_into(target, &mut rgba)
+            .expect("software seek frame");
+        assert_eq!(
+            (pts, checksum(&rgba)),
+            ref_frames[target],
+            "sw frame {target}"
+        );
+    }
+
+    // Exercise D3D11VA cold-GOP seeks below frame 100 (frame 43 -> gop 0, frame 136 -> gop 96)
+    // whenever a Windows GPU D3D11VA adapter is present on the test machine.
+    if let Ok(display) = seek.decode_d3d11(0) {
+        assert_eq!(display.pts_ms, ref_frames[0].0);
+        for &target in &[150, 43, 136, 44, 137, 43, 136] {
+            let display = seek.decode_d3d11(target).expect("D3D11VA seek frame");
+            assert_eq!(
+                (display.width, display.height, display.pts_ms),
+                (160, 120, ref_frames[target].0),
+                "d3d11 frame {target}"
+            );
+        }
+    }
+}

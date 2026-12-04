@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const BLOCK_FRAMES: usize = 65_536;
+const BLOCK_FRAMES: usize = audio_peaks::QUARTER_BLOCK_FRAMES;
 /// Seek-to-play policy: decode target block first without lookbehind and wait long enough for
 /// cold seek decode so `poll_pending_play` never starts on empty zero-filled audio.
 const PLAY_START_POLICY: PlayStartWaitPolicy = PlayStartWaitPolicy {
@@ -403,9 +403,18 @@ pub struct NativeAudio {
 }
 
 struct PendingPlay {
+    id: u64,
     start: u64,
     end: u64,
     deadline: Instant,
+}
+
+struct PendingPlayTrigger {
+    id: u64,
+    block: usize,
+    start: u64,
+    end: u64,
+    trigger: audio_out::PlaybackTrigger,
 }
 
 #[derive(Default)]
@@ -420,6 +429,9 @@ struct PriorityState {
 struct PriorityDecode {
     state: Mutex<PriorityState>,
     wake: Condvar,
+    pending_play: Mutex<Option<PendingPlayTrigger>>,
+    next_play_id: AtomicU64,
+    triggered_play_id: AtomicU64,
 }
 
 impl PriorityDecode {
@@ -440,6 +452,56 @@ impl PriorityDecode {
         }
     }
 
+    fn arm_play(
+        &self,
+        block: usize,
+        start: u64,
+        end: u64,
+        trigger: audio_out::PlaybackTrigger,
+    ) -> u64 {
+        let id = self
+            .next_play_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        *self
+            .pending_play
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(PendingPlayTrigger {
+            id,
+            block,
+            start,
+            end,
+            trigger,
+        });
+        id
+    }
+
+    fn disarm_play(&self) {
+        *self
+            .pending_play
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn fire_ready_play(&self, block: usize) -> bool {
+        let mut guard = self
+            .pending_play
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|p| p.block == block)
+            && let Some(slot) = guard.take()
+        {
+            slot.trigger.play(slot.start, slot.end);
+            self.triggered_play_id.store(slot.id, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    fn was_triggered(&self, id: u64) -> bool {
+        id != 0 && self.triggered_play_id.load(Ordering::Acquire) == id
+    }
+
     fn failed(&self, generation: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.requests.is_stale(generation) {
@@ -448,6 +510,7 @@ impl PriorityDecode {
     }
 
     fn finish(&self) {
+        self.disarm_play();
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -469,23 +532,36 @@ struct AudioBlocks {
 
 impl AudioBlocks {
     fn write(&self, block: usize, pcm: &[i16], state: BlockState) -> Result<bool, String> {
+        self.write_with_cache_hook(block, pcm, state, || {})
+    }
+
+    fn write_with_cache_hook(
+        &self,
+        block: usize,
+        pcm: &[i16],
+        state: BlockState,
+        on_cache_ready: impl FnOnce(),
+    ) -> Result<bool, String> {
         let _trace = perf_metrics::frame_trace::span("worker.audio_cache_write");
         let samples = pcm.into();
         let _writer = self
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !self
+        let inserted = self
             .cache
             .put_block_with_state(block, samples, state)
-            .map_err(|e| format!("audio cache: {e}"))?
-        {
+            .map_err(|e| format!("audio cache: {e}"))?;
+        // Trigger any pending seek-to-play immediately once PCM is readable in cache, before
+        // paying waveform pyramid folding or snapshot cloning latency.
+        on_cache_ready();
+        if !inserted {
             return Ok(false);
         }
         self.pyramid
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write_block_i16(block, pcm);
+            .write_quarter_block_i16(block, pcm);
         Ok(true)
     }
 
@@ -517,18 +593,24 @@ fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
             4 => {
                 out.extend(bytes.as_chunks::<4>().0.iter().map(|&c| {
                     let f = f64::from(f32::from_le_bytes(c));
+                    if !f.is_finite() {
+                        return 0;
+                    }
                     #[allow(clippy::cast_possible_truncation)]
                     {
-                        (f.clamp(-1.0, 1.0) * 32_767.0) as i16
+                        (f.clamp(-1.0, 1.0) * 32_767.0).round() as i16
                     }
                 }));
             }
             8 => {
                 out.extend(bytes.as_chunks::<8>().0.iter().map(|&c| {
                     let f = f64::from_le_bytes(c);
+                    if !f.is_finite() {
+                        return 0;
+                    }
                     #[allow(clippy::cast_possible_truncation)]
                     {
-                        (f.clamp(-1.0, 1.0) * 32_767.0) as i16
+                        (f.clamp(-1.0, 1.0) * 32_767.0).round() as i16
                     }
                 }));
             }
@@ -557,6 +639,13 @@ fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
                     .0
                     .iter()
                     .map(|&c| i16::from_le_bytes([c[2], c[3]])),
+            ),
+            8 => out.extend(
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| i16::from_le_bytes([c[6], c[7]])),
             ),
             _ => out.resize(count, 0),
         }
@@ -713,6 +802,7 @@ fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
         WaveformPyramid::new(info.sample_rate, channels).map_err(|e| format!("waveform: {e}"))?;
     pyr.reserve_frames(total);
     let mut cfg = AudioCacheConfig::new(info.sample_rate, channels, total, CACHE_RAM_BYTES);
+    cfg.block_frames = BLOCK_FRAMES;
     cfg.spill_dir = Some(std::env::temp_dir().join("hlouis-sub-edit-audio"));
     if let Some(d) = &cfg.spill_dir {
         std::fs::create_dir_all(d).map_err(|e| format!("audio cache directory: {e}"))?;
@@ -804,6 +894,48 @@ impl DecodeProgress<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_priority_block(
+    path: &Path,
+    blocks: &AudioBlocks,
+    priority: &PriorityDecode,
+    audio: &mut Option<StreamingAudio>,
+    next: &mut Option<usize>,
+    bytes: &mut Vec<u8>,
+    pcm: &mut Vec<i16>,
+    block: usize,
+    is_center: bool,
+) -> Result<bool, String> {
+    if blocks.cache.has_block(block).map_err(|e| e.to_string())? {
+        if is_center {
+            priority.fire_ready_play(block);
+        }
+        return Ok(false);
+    }
+    if audio.is_none() {
+        *audio = Some(StreamingAudio::open(path).map_err(|e| e.to_string())?);
+    }
+    let stream = audio.as_mut().ok_or("audio seek decoder unavailable")?;
+    if *next != Some(block) {
+        stream
+            .seek(block as u64 * BLOCK_FRAMES as u64)
+            .map_err(|e| e.to_string())?;
+    }
+    let got = stream
+        .read(BLOCK_FRAMES, bytes)
+        .map_err(|e| e.to_string())?;
+    *next = Some(block + 1);
+    if got == 0 {
+        return Ok(false);
+    }
+    convert_to_i16(bytes, stream.info(), pcm);
+    blocks.write_with_cache_hook(block, pcm, BlockState::Provisional, || {
+        if is_center {
+            priority.fire_ready_play(block);
+        }
+    })
+}
+
 fn fill_priority(
     path: &Path,
     blocks: &AudioBlocks,
@@ -865,29 +997,17 @@ fn fill_priority(
                 break;
             }
             drop(state);
-            let result = (|| {
-                if blocks.cache.has_block(block).map_err(|e| e.to_string())? {
-                    return Ok(false);
-                }
-                if audio.is_none() {
-                    audio = Some(StreamingAudio::open(path).map_err(|e| e.to_string())?);
-                }
-                let stream = audio.as_mut().ok_or("audio seek decoder unavailable")?;
-                if next != Some(block) {
-                    stream
-                        .seek(block as u64 * BLOCK_FRAMES as u64)
-                        .map_err(|e| e.to_string())?;
-                }
-                let got = stream
-                    .read(BLOCK_FRAMES, &mut bytes)
-                    .map_err(|e| e.to_string())?;
-                next = Some(block + 1);
-                if got == 0 {
-                    return Ok(false);
-                }
-                convert_to_i16(&bytes, stream.info(), &mut pcm);
-                blocks.write(block, &pcm, BlockState::Provisional)
-            })();
+            let result = decode_priority_block(
+                path,
+                blocks,
+                priority,
+                &mut audio,
+                &mut next,
+                &mut bytes,
+                &mut pcm,
+                block,
+                block == center,
+            );
             match result {
                 Ok(true) => {
                     let start = block as u64 * BLOCK_FRAMES as u64;
@@ -898,6 +1018,7 @@ fn fill_priority(
                     // The sequential decoder may have just landed the requested block between
                     // periodic DataChanged batches; wake the UI so `pending_play` starts now.
                     if block == center {
+                        priority.fire_ready_play(block);
                         decode.ctx.request_repaint();
                     }
                 }
@@ -950,7 +1071,7 @@ fn fill(
         block += 1;
 
         if ready {
-            decode.notify_data_changed(blocks, block_start..frame, false);
+            decode.notify_data_changed(blocks, block_start..frame, block <= 4);
         } else {
             let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
             let initial_pyramid = blocks.snapshot_pyramid();
@@ -1167,7 +1288,16 @@ impl NativeAudio {
             return;
         };
         let _trace = perf_metrics::frame_trace::span("ui.audio_pending");
+        if let Some(priority) = &loaded.priority
+            && priority.was_triggered(pending.id)
+        {
+            self.pending_play = None;
+            return;
+        }
         if loaded.cache.try_has_range(pending.start, 1) || Instant::now() >= pending.deadline {
+            if let Some(priority) = &loaded.priority {
+                priority.disarm_play();
+            }
             output.play(pending.start, pending.end);
             self.pending_play = None;
         } else {
@@ -1405,10 +1535,14 @@ impl AudioProvider for NativeAudio {
             .max(s + 1)
             .min(loaded.total_frames);
         self.pending_play = None;
+        if let Some(priority) = &loaded.priority {
+            priority.disarm_play();
+        }
         let Some(output) = &self.out else {
             // Audio output stream is still opening asynchronously; start as soon as it arrives.
             self.request_audio(s);
             self.pending_play = Some(PendingPlay {
+                id: 0,
                 start: s,
                 end: e,
                 deadline: Instant::now() + Duration::from_millis(250),
@@ -1426,13 +1560,20 @@ impl AudioProvider for NativeAudio {
                 output.play(s, e);
             }
             PlayStartDecision::WaitForBlock {
-                request, max_wait, ..
+                block,
+                request,
+                max_wait,
             } => {
                 output.stop();
-                if let Some(priority) = &loaded.priority {
+                let id = if let Some(priority) = &loaded.priority {
+                    let id = priority.arm_play(block, s, e, output.trigger());
                     priority.submit(request);
-                }
+                    id
+                } else {
+                    0
+                };
                 self.pending_play = Some(PendingPlay {
+                    id,
                     start: s,
                     end: e,
                     deadline: Instant::now() + max_wait,
@@ -1444,6 +1585,11 @@ impl AudioProvider for NativeAudio {
     }
     fn stop(&mut self) {
         self.pending_play = None;
+        if let Some(loaded) = &self.loaded
+            && let Some(priority) = &loaded.priority
+        {
+            priority.disarm_play();
+        }
         if let Some(o) = &self.out {
             o.stop();
         }
@@ -1808,7 +1954,8 @@ mod tests {
         const SR: u32 = 44_100;
         const DEV_SR: u32 = 48_000;
         const TOTAL: usize = 44_100 * 3;
-        let cfg = AudioCacheConfig::new(SR, 2, TOTAL as u64, 64 << 20);
+        let mut cfg = AudioCacheConfig::new(SR, 2, TOTAL as u64, 64 << 20);
+        cfg.block_frames = BLOCK_FRAMES;
         let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
         let mut blk = vec![0i16; BLOCK_FRAMES * 2];
         for f in 0..BLOCK_FRAMES {
@@ -1819,9 +1966,12 @@ mod tests {
             blk[f * 2 + 1] = -s;
         }
         cache.put_block(0, blk.into_boxed_slice()).expect("put");
-        cache
-            .put_block(1, vec![8_000i16; BLOCK_FRAMES * 2].into_boxed_slice())
-            .expect("put 1");
+        let full_blocks_through_end = ((SR as usize * 2) / BLOCK_FRAMES).min(TOTAL / BLOCK_FRAMES);
+        for b in 1..full_blocks_through_end {
+            cache
+                .put_block(b, vec![8_000i16; BLOCK_FRAMES * 2].into_boxed_slice())
+                .expect("put fill block");
+        }
 
         let (_tx, rx) = mpsc::channel();
         let ctx = egui::Context::default();
@@ -2155,5 +2305,55 @@ mod tests {
             lit_count > 200 * 100 / 50,
             "decoded tone must be visible, lit pixels: {lit_count}"
         );
+    }
+
+    #[test]
+    fn convert_to_i16_covers_all_ffmpeg_sample_formats() {
+        let mk_info = |bytes_per_sample, is_float| media::AudioInfo {
+            track: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: bytes_per_sample * 8,
+            bytes_per_sample,
+            is_float,
+            num_samples: 2,
+            start_time_s: 0.0,
+            channel_layout: 0,
+            downmix_info: None,
+        };
+        let mut out = Vec::new();
+        // u8: 0 -> -32768, 128 -> 0, 255 -> 32512
+        convert_to_i16(&[0u8, 128, 255], &mk_info(1, false), &mut out);
+        assert_eq!(out, [-32_768, 0, 32_512]);
+        // i16
+        convert_to_i16(&(-12_345i16).to_le_bytes(), &mk_info(2, false), &mut out);
+        assert_eq!(out, [-12_345]);
+        // s24 packed
+        convert_to_i16(&[0x00, 0x34, 0x12], &mk_info(3, false), &mut out);
+        assert_eq!(out, [0x1234]);
+        // s32
+        convert_to_i16(&0x5678_0000_i32.to_le_bytes(), &mk_info(4, false), &mut out);
+        assert_eq!(out, [0x5678]);
+        // s64
+        convert_to_i16(
+            &0x1234_0000_0000_0000_i64.to_le_bytes(),
+            &mk_info(8, false),
+            &mut out,
+        );
+        assert_eq!(out, [0x1234]);
+        // f32 including NaN/clamp
+        let mut f32_bytes = Vec::new();
+        for v in [0.5f32, -2.0, f32::NAN] {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        convert_to_i16(&f32_bytes, &mk_info(4, true), &mut out);
+        assert_eq!(out, [16_384, -32_767, 0]);
+        // f64 including NaN/clamp
+        let mut f64_bytes = Vec::new();
+        for v in [-0.5f64, 2.0, f64::NAN] {
+            f64_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        convert_to_i16(&f64_bytes, &mk_info(8, true), &mut out);
+        assert_eq!(out, [-16_384, 32_767, 0]);
     }
 }

@@ -480,6 +480,7 @@ pub(crate) struct Engine {
     playing: bool,
     applied_seq: u64,
     gain: f32,
+    end_fade_frames: usize,
 }
 
 impl Engine {
@@ -570,7 +571,16 @@ impl Engine {
             playing: false,
             applied_seq: 0,
             gain: 1.0,
+            end_fade_frames: 0,
         })
+    }
+
+    pub(crate) fn set_end_fade_enabled(&mut self, enabled: bool) {
+        self.end_fade_frames = if enabled {
+            (self.dev_rate as usize / 500).max(1)
+        } else {
+            0
+        };
     }
 
     pub(crate) const fn source_rate(&self) -> u32 {
@@ -1078,6 +1088,21 @@ impl Engine {
             out[written * self.dev_ch..].fill(0.0);
         }
 
+        if self.end_fade_frames > 0 && written > 0 && self.target > 0 {
+            let fade_len = (self.end_fade_frames as u64).min(self.target);
+            let fade_start = self.target - fade_len;
+            let chunk_end = emitted_before + written as u64;
+            if chunk_end > fade_start {
+                apply_end_fade(
+                    &mut out[..written * self.dev_ch],
+                    self.dev_ch,
+                    emitted_before,
+                    fade_start,
+                    fade_len,
+                );
+            }
+        }
+
         // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp.
         if !eq_bypassed && written > 0 {
             let active = &mut out[..written * self.dev_ch];
@@ -1149,6 +1174,24 @@ fn blend_crossfade(
     if *pos >= *len {
         *pos = 0;
         *len = 0;
+    }
+}
+
+#[inline]
+fn apply_end_fade(buf: &mut [f32], ch: usize, emitted_before: u64, fade_start: u64, fade_len: u64) {
+    let start_idx = usize::try_from(fade_start.saturating_sub(emitted_before)).unwrap_or(0);
+    let len_f = fade_len.max(1) as f64;
+    for (idx, frame) in buf.chunks_exact_mut(ch).enumerate().skip(start_idx) {
+        let abs_pos = emitted_before + idx as u64;
+        if abs_pos >= fade_start {
+            let step = abs_pos - fade_start + 1;
+            let t = (step as f64 / len_f).min(1.0);
+            #[allow(clippy::cast_possible_truncation)]
+            let env = f64::midpoint(1.0, (std::f64::consts::PI * t).cos()) as f32;
+            for sample in frame {
+                *sample *= env;
+            }
+        }
     }
 }
 
@@ -1344,7 +1387,10 @@ mod tests {
         let mut out = [0.0f32; 2];
         let quad_to_stereo = ChannelMixer::new(ChannelLayout::Quad, ChannelLayout::Stereo);
         quad_to_stereo.mix_frames(&[0.2, 0.4, 0.6, 0.8], &mut out, &mut g, 0.0);
-        let s = 1.0 / (1.0 + c);
+        let s = crate::layout::stereo_downmix_norm(
+            ChannelLayout::Quad,
+            crate::layout::DownmixLevels::default(),
+        );
         let exp_l = (0.2 + c * 0.6) * s;
         let exp_r = (0.4 + c * 0.8) * s;
         assert!((out[0] - exp_l).abs() < 1e-6 && (out[1] - exp_r).abs() < 1e-6);
@@ -1551,5 +1597,115 @@ mod tests {
             run2.extend_from_slice(&buf);
         }
         assert_eq!(run1, run2);
+    }
+
+    #[test]
+    fn live_end_fade_tapers_to_zero_deterministically_across_buffer_sizes() {
+        let src = tone_cache(48_000, 2, 48_000, 440.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new(src, 48_000, 2).unwrap();
+        eng.set_end_fade_enabled(true);
+
+        // Render 4_800 frames (100 ms) using 480-frame callbacks, then 320-frame callbacks.
+        shared.play(500, 5_300);
+        let mut run480 = Vec::new();
+        let mut b480 = vec![0.0f32; 480 * 2];
+        for _ in 0..10 {
+            eng.render(&shared, &mut b480, 0, 0);
+            run480.extend_from_slice(&b480);
+        }
+
+        shared.stop();
+        eng.render(&shared, &mut b480, 0, 0);
+
+        shared.play(500, 5_300);
+        let mut run320 = Vec::new();
+        let mut b320 = vec![0.0f32; 320 * 2];
+        for _ in 0..15 {
+            eng.render(&shared, &mut b320, 0, 0);
+            run320.extend_from_slice(&b320);
+        }
+
+        assert_eq!(run480, run320, "end fade must be buffer-size deterministic");
+        // Final sample tapers cleanly to zero without abrupt step discontinuity.
+        assert!(run480[run480.len() - 2].abs() < 1e-5);
+        assert!(run480[run480.len() - 1].abs() < 1e-5);
+    }
+
+    #[test]
+    fn engine_renders_all_sample_rates_and_multichannel_configs() {
+        // Owner requirement #78: support 22.05k..192k sample rates + multichannel up to 7.1.4
+        // without silence, NaN, clipping, or resampling instability.
+        for &src_rate in &[22_050u32, 44_100, 48_000, 88_200, 96_000, 192_000] {
+            for &src_layout in &[
+                ChannelLayout::Mono,
+                ChannelLayout::Stereo,
+                ChannelLayout::Layout5Point1Side,
+                ChannelLayout::Layout6Point1Back,
+                ChannelLayout::Layout7Point1,
+                ChannelLayout::from_ffmpeg_mask(crate::layout::MASK_7POINT1POINT4, 12),
+            ] {
+                let src_ch = src_layout.channels();
+                let frames = u64::from(src_rate);
+                let src = tone_cache(src_rate, src_ch, frames, 440.0);
+                let shared = Shared::new();
+                let mut eng =
+                    Engine::new_with_layouts(src, 48_000, src_ch, src_layout, src_layout).unwrap();
+                shared.play(0, frames / 2);
+                let mut buf = vec![0.0f32; 480 * usize::from(src_ch)];
+                let mut peak = 0.0f32;
+                for _ in 0..12 {
+                    eng.render(&shared, &mut buf, 0, 0);
+                    for &s in &buf {
+                        assert!(
+                            s.is_finite(),
+                            "non-finite sample for {src_rate} {src_layout:?}"
+                        );
+                        peak = peak.max(s.abs());
+                    }
+                }
+                assert!(
+                    peak > 0.05 && peak <= 1.05,
+                    "unexpected peak {peak} for {src_rate} {src_layout:?}"
+                );
+            }
+        }
+
+        // Verify 44.1 kHz -> 48 kHz set_eq(false) determinism matches baseline dry bypass.
+        let src = tone_cache(44_100, 6, 44_100 * 2, 440.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new_with_layouts(
+            src,
+            48_000,
+            2,
+            ChannelLayout::Layout5Point1Side,
+            ChannelLayout::Stereo,
+        )
+        .unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        shared.play(0, 44_100);
+        let mut dry = Vec::new();
+        for _ in 0..10 {
+            eng.render(&shared, &mut buf, 0, 0);
+            dry.extend_from_slice(&buf);
+        }
+
+        shared.set_eq(true, [4.0; BAND_COUNT]);
+        shared.play(0, 44_100);
+        for _ in 0..5 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+        shared.set_eq(false, [0.0; BAND_COUNT]);
+        shared.stop();
+        eng.render(&shared, &mut buf, 0, 0);
+
+        shared.play(0, 44_100);
+        let mut after_disable = Vec::new();
+        for _ in 0..10 {
+            eng.render(&shared, &mut buf, 0, 0);
+            after_disable.extend_from_slice(&buf);
+        }
+        assert_eq!(dry, after_disable);
     }
 }
