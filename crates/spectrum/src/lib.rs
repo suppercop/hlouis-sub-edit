@@ -928,6 +928,8 @@ impl RealtimeSpectrumRenderer {
         let max_bin = self.bins.saturating_sub(1);
         let max_bin_f = max_bin as f32;
         let denom = height_px.saturating_sub(1).max(1) as f32;
+        let sp_lo_norm = (300.0 / full_nyquist).clamp(0.0, 1.0);
+        let sp_hi_norm = (3_400.0 / full_nyquist).clamp(0.0, 1.0);
 
         for y in 0..height_px {
             let frac = (height_px - 1 - y) as f32 / denom;
@@ -938,7 +940,9 @@ impl RealtimeSpectrumRenderer {
             let b0 = (bin_f.floor() as usize).min(max_bin);
             let b1 = (b0 + 1).min(max_bin);
             let alpha = (bin_f - b0 as f32).clamp(0.0, 1.0);
-            self.row_bins.push((b0, b1, alpha, full_norm));
+            let lo_w = smoothstep(sp_lo_norm - 0.004, sp_lo_norm + 0.004, full_norm);
+            let hi_w = 1.0 - smoothstep(sp_hi_norm - 0.015, sp_hi_norm + 0.015, full_norm);
+            self.row_bins.push((b0, b1, alpha, lo_w * hi_w));
         }
         self.cached_row_key = (height_px, sample_rate, freq_scale, cutoff_bits);
     }
@@ -1148,13 +1152,10 @@ impl RealtimeSpectrumRenderer {
         let inv_span = 1.0 / (self.auto_db_ceil - self.auto_db_floor).max(1.0);
         let floor_db = self.auto_db_floor;
 
-        let nyquist = (spec.sample_rate as f32 * 0.5).max(SPECTRUM_MIN_HZ * 2.0);
         let hz_per_bin = (spec.sample_rate as f32) / (self.fft_size as f32).max(1.0);
         let sp_lo = ((300.0 / hz_per_bin).floor() as usize).clamp(1, self.bins.saturating_sub(1));
         let sp_hi = ((3_400.0 / hz_per_bin).ceil() as usize).clamp(sp_lo + 1, self.bins);
         let hi_lo = ((4_500.0 / hz_per_bin).floor() as usize).clamp(sp_hi, self.bins);
-        let sp_lo_norm = (300.0 / nyquist).clamp(0.0, 1.0);
-        let sp_hi_norm = (3_400.0 / nyquist).clamp(0.0, 1.0);
         if c0 == 0 {
             self.prev_bin_db.fill(SPECTRUM_MIN_DBFS);
         }
@@ -1194,19 +1195,24 @@ impl RealtimeSpectrumRenderer {
             let col_speech_db1 = -9.0 + speech_l1 * 13.0;
             self.prev_bin_db.copy_from_slice(&self.bin_db_second);
 
+            let out_adj0 = col_speech_db0.min(-3.0);
+            let diff_adj0 = col_speech_db0 - out_adj0;
+            let out_adj1 = col_speech_db1.min(-3.0);
+            let diff_adj1 = col_speech_db1 - out_adj1;
+
             for y in 0..spec.height_px {
-                let (b0, b1, alpha, v_bin) = self.row_bins[y];
+                let (b0, b1, alpha, speech_w) = self.row_bins[y];
                 let row_off = y * spec.width_px + x;
 
                 let db0 = self.bin_db[b0] + (self.bin_db[b1] - self.bin_db[b0]) * alpha;
-                let adj0 = speech_band_adjustment(col_speech_db0, v_bin, sp_lo_norm, sp_hi_norm);
+                let adj0 = out_adj0 + diff_adj0 * speech_w;
                 let lin0 = ((db0 + boost_db + adj0 - floor_db) * inv_span).clamp(0.0, 1.0);
                 out_rgba[row_off] =
                     lut.normal[usize::from(self.gamma_lut[(lin0 * 1023.0) as usize])];
 
                 let db1 = self.bin_db_second[b0]
                     + (self.bin_db_second[b1] - self.bin_db_second[b0]) * alpha;
-                let adj1 = speech_band_adjustment(col_speech_db1, v_bin, sp_lo_norm, sp_hi_norm);
+                let adj1 = out_adj1 + diff_adj1 * speech_w;
                 let lin1 = ((db1 + boost_db + adj1 - floor_db) * inv_span).clamp(0.0, 1.0);
                 out_rgba[row_off + 1] =
                     lut.normal[usize::from(self.gamma_lut[(lin1 * 1023.0) as usize])];
@@ -1228,10 +1234,12 @@ impl RealtimeSpectrumRenderer {
             let col_speech_db = -9.0 + speech_likelihood * 13.0;
             self.prev_bin_db.copy_from_slice(&self.bin_db);
 
+            let out_adj = col_speech_db.min(-3.0);
+            let diff_adj = col_speech_db - out_adj;
             for y in 0..spec.height_px {
-                let (b0, b1, alpha, v_bin) = self.row_bins[y];
+                let (b0, b1, alpha, speech_w) = self.row_bins[y];
                 let db = self.bin_db[b0] + (self.bin_db[b1] - self.bin_db[b0]) * alpha;
-                let band_adj = speech_band_adjustment(col_speech_db, v_bin, sp_lo_norm, sp_hi_norm);
+                let band_adj = out_adj + diff_adj * speech_w;
                 let linear = ((db + boost_db + band_adj - floor_db) * inv_span).clamp(0.0, 1.0);
                 let lut_idx = self.gamma_lut[(linear * 1023.0) as usize];
                 out_rgba[y * spec.width_px + x] = lut.normal[usize::from(lut_idx)];
@@ -1731,6 +1739,43 @@ mod tests {
                     actual.abs_diff(expected) <= 1,
                     "col={col} bin={bin}: packed={actual} vs single={expected}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn precomputed_speech_weight_matches_speech_band_adjustment_exact() {
+        let mut rt = RealtimeSpectrumRenderer::new(512);
+        for sr in [16_000u32, 48_000] {
+            let nyquist = (sr as f32 * 0.5).max(SPECTRUM_MIN_HZ * 2.0);
+            let sp_lo_norm = (300.0 / nyquist).clamp(0.0, 1.0);
+            let sp_hi_norm = (3_400.0 / nyquist).clamp(0.0, 1.0);
+            for scale in [
+                SpectrumFreqScale::Linear,
+                SpectrumFreqScale::Log,
+                SpectrumFreqScale::Mel,
+            ] {
+                rt.set_cutoff_hz(0.0);
+                rt.ensure_row_lut(128, sr, scale);
+                let denom = 127.0_f32;
+                let f_min = SPECTRUM_MIN_HZ.min(nyquist * 0.5);
+                let ratio = nyquist / f_min;
+                let mel_max = 2595.0_f32 * (1.0 + nyquist / 700.0).log10();
+                for (y, &(_, _, _, speech_w)) in rt.row_bins.iter().enumerate().take(128) {
+                    let frac = (127 - y) as f32 / denom;
+                    let v_bin = map_freq_scale_norm(frac, nyquist, f_min, ratio, mel_max, scale)
+                        .clamp(0.0, 1.0);
+                    for col_speech_db in [-9.0_f32, -2.5, 4.0] {
+                        let out_adj = col_speech_db.min(-3.0);
+                        let got = out_adj + (col_speech_db - out_adj) * speech_w;
+                        let want =
+                            speech_band_adjustment(col_speech_db, v_bin, sp_lo_norm, sp_hi_norm);
+                        assert!(
+                            (got - want).abs() <= 1e-6,
+                            "sr={sr} scale={scale:?} y={y}: got={got} want={want}"
+                        );
+                    }
+                }
             }
         }
     }

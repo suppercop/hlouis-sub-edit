@@ -8,7 +8,9 @@ use audio_cache::{
     AudioCache, AudioCacheConfig, BlockState, PlayStartDecision, PlayStartWaitPolicy,
     PriorityCoalescer, PriorityRequest,
 };
-use audio_out::{AudioOutput, ChannelLayout, LayoutPcmSource, OutputOptions, PcmSource};
+use audio_out::{
+    AudioOutput, ChannelLayout, DownmixLevels, LayoutPcmSource, OutputOptions, PcmSource,
+};
 use audio_peaks::{PeakBucket, WaveformPyramid};
 use media::StreamingAudio;
 use media::{
@@ -24,7 +26,18 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-const BLOCK_FRAMES: usize = 65_536;
+const BLOCK_FRAMES: usize = audio_peaks::QUARTER_BLOCK_FRAMES;
+/// Initial streaming decode slice emitted as `BlockState::Provisional` so the first waveform
+/// paints ASAP (~85 ms at 48 kHz), before completing the remainder of block 0 as `Exact`.
+const STREAM_FIRST_PROVISIONAL_FRAMES: usize = 4_096;
+
+/// Seek-to-play policy: decode target block first without lookbehind and wait long enough for
+/// cold seek decode so `poll_pending_play` never starts on empty zero-filled audio.
+const PLAY_START_POLICY: PlayStartWaitPolicy = PlayStartWaitPolicy {
+    max_wait: Duration::from_millis(25),
+    radius_before: 0,
+    radius_after: 1,
+};
 /// RAM budget of the decoded PCM cache; older blocks spill to a temp file beyond it.
 const CACHE_RAM_BYTES: usize = 160 * 1024 * 1024;
 /// Minimum interval between coalesced `DataChanged` / repaint notifications (~60 Hz).
@@ -113,7 +126,8 @@ enum Msg {
 struct Loaded {
     cache: Arc<AudioCache<i16>>,
     spectrum_pcm: spectrum::TilePcmReader,
-    spectrum_worker: Option<SpectrumWorker>,
+    spectrum_tx: Mutex<Option<Sender<SpectrumChunk>>>,
+    spectrum_worker: std::sync::OnceLock<Option<SpectrumWorker>>,
     ui_pyramid: Arc<WaveformPyramid>,
     pyramid_pub: Arc<PyramidPublisher>,
     pyramid_generation: u64,
@@ -393,15 +407,25 @@ pub struct NativeAudio {
 }
 
 struct PendingPlay {
+    id: u64,
     start: u64,
     end: u64,
     deadline: Instant,
+}
+
+struct PendingPlayTrigger {
+    id: u64,
+    block: usize,
+    start: u64,
+    end: u64,
+    trigger: audio_out::PlaybackTrigger,
 }
 
 #[derive(Default)]
 struct PriorityState {
     requests: PriorityCoalescer,
     last: Option<PriorityRequest>,
+    preopen: bool,
     finished: bool,
 }
 
@@ -409,9 +433,20 @@ struct PriorityState {
 struct PriorityDecode {
     state: Mutex<PriorityState>,
     wake: Condvar,
+    pending_play: Mutex<Option<PendingPlayTrigger>>,
+    next_play_id: AtomicU64,
+    triggered_play_id: AtomicU64,
 }
 
 impl PriorityDecode {
+    fn preopen(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.finished && !state.preopen {
+            state.preopen = true;
+            self.wake.notify_one();
+        }
+    }
+
     fn submit(&self, request: PriorityRequest) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.finished && state.last != Some(request) {
@@ -419,6 +454,70 @@ impl PriorityDecode {
             state.requests.submit(request);
             self.wake.notify_one();
         }
+    }
+
+    fn arm_play(
+        &self,
+        block: usize,
+        start: u64,
+        end: u64,
+        trigger: audio_out::PlaybackTrigger,
+    ) -> u64 {
+        let id = self
+            .next_play_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        *self
+            .pending_play
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(PendingPlayTrigger {
+            id,
+            block,
+            start,
+            end,
+            trigger,
+        });
+        id
+    }
+
+    fn disarm_play(&self) {
+        *self
+            .pending_play
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn update_play_end(&self, id: u64, end: u64) -> bool {
+        let mut guard = self
+            .pending_play
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(p) = guard.as_mut()
+            && p.id == id
+        {
+            p.end = end.max(p.start);
+            return true;
+        }
+        false
+    }
+
+    fn fire_ready_play(&self, block: usize) -> bool {
+        let mut guard = self
+            .pending_play
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|p| p.block == block)
+            && let Some(slot) = guard.take()
+        {
+            slot.trigger.play(slot.start, slot.end);
+            self.triggered_play_id.store(slot.id, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    fn was_triggered(&self, id: u64) -> bool {
+        id != 0 && self.triggered_play_id.load(Ordering::Acquire) == id
     }
 
     fn failed(&self, generation: u64) {
@@ -429,6 +528,7 @@ impl PriorityDecode {
     }
 
     fn finish(&self) {
+        self.disarm_play();
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -450,23 +550,36 @@ struct AudioBlocks {
 
 impl AudioBlocks {
     fn write(&self, block: usize, pcm: &[i16], state: BlockState) -> Result<bool, String> {
+        self.write_with_cache_hook(block, pcm, state, || {})
+    }
+
+    fn write_with_cache_hook(
+        &self,
+        block: usize,
+        pcm: &[i16],
+        state: BlockState,
+        on_cache_ready: impl FnOnce(),
+    ) -> Result<bool, String> {
         let _trace = perf_metrics::frame_trace::span("worker.audio_cache_write");
         let samples = pcm.into();
         let _writer = self
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !self
+        let inserted = self
             .cache
             .put_block_with_state(block, samples, state)
-            .map_err(|e| format!("audio cache: {e}"))?
-        {
+            .map_err(|e| format!("audio cache: {e}"))?;
+        // Trigger any pending seek-to-play immediately once PCM is readable in cache, before
+        // paying waveform pyramid folding or snapshot cloning latency.
+        on_cache_ready();
+        if !inserted {
             return Ok(false);
         }
         self.pyramid
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write_block_i16(block, pcm);
+            .write_quarter_block_i16(block, pcm);
         Ok(true)
     }
 
@@ -498,18 +611,24 @@ fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
             4 => {
                 out.extend(bytes.as_chunks::<4>().0.iter().map(|&c| {
                     let f = f64::from(f32::from_le_bytes(c));
+                    if !f.is_finite() {
+                        return 0;
+                    }
                     #[allow(clippy::cast_possible_truncation)]
                     {
-                        (f.clamp(-1.0, 1.0) * 32_767.0) as i16
+                        (f.clamp(-1.0, 1.0) * 32_767.0).round() as i16
                     }
                 }));
             }
             8 => {
                 out.extend(bytes.as_chunks::<8>().0.iter().map(|&c| {
                     let f = f64::from_le_bytes(c);
+                    if !f.is_finite() {
+                        return 0;
+                    }
                     #[allow(clippy::cast_possible_truncation)]
                     {
-                        (f.clamp(-1.0, 1.0) * 32_767.0) as i16
+                        (f.clamp(-1.0, 1.0) * 32_767.0).round() as i16
                     }
                 }));
             }
@@ -538,6 +657,13 @@ fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
                     .0
                     .iter()
                     .map(|&c| i16::from_le_bytes([c[2], c[3]])),
+            ),
+            8 => out.extend(
+                bytes
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| i16::from_le_bytes([c[6], c[7]])),
             ),
             _ => out.resize(count, 0),
         }
@@ -694,10 +820,8 @@ fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
         WaveformPyramid::new(info.sample_rate, channels).map_err(|e| format!("waveform: {e}"))?;
     pyr.reserve_frames(total);
     let mut cfg = AudioCacheConfig::new(info.sample_rate, channels, total, CACHE_RAM_BYTES);
+    cfg.block_frames = BLOCK_FRAMES;
     cfg.spill_dir = Some(std::env::temp_dir().join("hlouis-sub-edit-audio"));
-    if let Some(d) = &cfg.spill_dir {
-        std::fs::create_dir_all(d).map_err(|e| format!("audio cache directory: {e}"))?;
-    }
     let cache = Arc::new(AudioCache::<i16>::new(cfg).map_err(|e| format!("audio cache: {e}"))?);
     Ok(AudioBlocks {
         cache,
@@ -785,6 +909,48 @@ impl DecodeProgress<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_priority_block(
+    path: &Path,
+    blocks: &AudioBlocks,
+    priority: &PriorityDecode,
+    audio: &mut Option<StreamingAudio>,
+    next: &mut Option<usize>,
+    bytes: &mut Vec<u8>,
+    pcm: &mut Vec<i16>,
+    block: usize,
+    is_center: bool,
+) -> Result<bool, String> {
+    if blocks.cache.has_block(block).map_err(|e| e.to_string())? {
+        if is_center {
+            priority.fire_ready_play(block);
+        }
+        return Ok(false);
+    }
+    if audio.is_none() {
+        *audio = Some(StreamingAudio::open(path).map_err(|e| e.to_string())?);
+    }
+    let stream = audio.as_mut().ok_or("audio seek decoder unavailable")?;
+    if *next != Some(block) {
+        stream
+            .seek(block as u64 * BLOCK_FRAMES as u64)
+            .map_err(|e| e.to_string())?;
+    }
+    let got = stream
+        .read(BLOCK_FRAMES, bytes)
+        .map_err(|e| e.to_string())?;
+    *next = Some(block + 1);
+    if got == 0 {
+        return Ok(false);
+    }
+    convert_to_i16(bytes, stream.info(), pcm);
+    blocks.write_with_cache_hook(block, pcm, BlockState::Provisional, || {
+        if is_center {
+            priority.fire_ready_play(block);
+        }
+    })
+}
+
 fn fill_priority(
     path: &Path,
     blocks: &AudioBlocks,
@@ -797,12 +963,15 @@ fn fill_priority(
     let mut bytes = Vec::new();
     let mut pcm = Vec::new();
     loop {
-        let window = {
+        let (preopen, window) = {
             let mut state = priority
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            while !state.finished && !state.requests.has_pending() {
+            while !(state.finished
+                || state.requests.has_pending()
+                || state.preopen && audio.is_none())
+            {
                 state = priority
                     .wake
                     .wait(state)
@@ -811,14 +980,20 @@ fn fill_priority(
             if state.finished {
                 return;
             }
+            let do_preopen = state.preopen && audio.is_none();
+            state.preopen = false;
             let total = usize::try_from(blocks.cache.total_frames().div_ceil(BLOCK_FRAMES as u64))
                 .unwrap_or(usize::MAX);
             let center = state.last.map_or(0, |request| request.center_block);
-            state
+            let w = state
                 .requests
                 .take_window(total, |_| false)
-                .map(|(generation, window)| (generation, window, center))
+                .map(|(generation, window)| (generation, window, center));
+            (do_preopen, w)
         };
+        if preopen && audio.is_none() {
+            audio = StreamingAudio::open(path).ok();
+        }
         let Some((generation, window, center)) = window else {
             continue;
         };
@@ -837,29 +1012,17 @@ fn fill_priority(
                 break;
             }
             drop(state);
-            let result = (|| {
-                if blocks.cache.has_block(block).map_err(|e| e.to_string())? {
-                    return Ok(false);
-                }
-                if audio.is_none() {
-                    audio = Some(StreamingAudio::open(path).map_err(|e| e.to_string())?);
-                }
-                let stream = audio.as_mut().ok_or("audio seek decoder unavailable")?;
-                if next != Some(block) {
-                    stream
-                        .seek(block as u64 * BLOCK_FRAMES as u64)
-                        .map_err(|e| e.to_string())?;
-                }
-                let got = stream
-                    .read(BLOCK_FRAMES, &mut bytes)
-                    .map_err(|e| e.to_string())?;
-                next = Some(block + 1);
-                if got == 0 {
-                    return Ok(false);
-                }
-                convert_to_i16(&bytes, stream.info(), &mut pcm);
-                blocks.write(block, &pcm, BlockState::Provisional)
-            })();
+            let result = decode_priority_block(
+                path,
+                blocks,
+                priority,
+                &mut audio,
+                &mut next,
+                &mut bytes,
+                &mut pcm,
+                block,
+                block == center,
+            );
             match result {
                 Ok(true) => {
                     let start = block as u64 * BLOCK_FRAMES as u64;
@@ -870,6 +1033,7 @@ fn fill_priority(
                     // The sequential decoder may have just landed the requested block between
                     // periodic DataChanged batches; wake the UI so `pending_play` starts now.
                     if block == center {
+                        priority.fire_ready_play(block);
                         decode.ctx.request_repaint();
                     }
                 }
@@ -886,6 +1050,69 @@ fn fill_priority(
     }
 }
 
+fn emit_loaded_and_open_output(
+    info: &media::AudioInfo,
+    blocks: &AudioBlocks,
+    priority: Option<&Arc<PriorityDecode>>,
+    decode: &DecodeProgress<'_>,
+) -> Result<bool, String> {
+    let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
+    let initial_pyramid = blocks.snapshot_pyramid();
+    if decode
+        .tx
+        .send(Msg::Loaded {
+            cache: Arc::clone(&blocks.cache),
+            pyramid: initial_pyramid,
+            pyramid_pub: Arc::clone(&blocks.pyramid_pub),
+            sample_rate: info.sample_rate,
+            channels,
+            total_frames: blocks.cache.total_frames(),
+            priority: priority.cloned(),
+        })
+        .is_err()
+    {
+        return Ok(false);
+    }
+    decode.ctx.request_repaint();
+    // Open WASAPI output asynchronously so the first waveform paints immediately and
+    // sequential PCM decoding continues without stalling on device initialization.
+    let src_layout = ChannelLayout::from_ffmpeg_mask(info.channel_layout, channels);
+    let downmix = downmix_levels_from_info(info);
+    let out_source: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::with_downmix(
+        Arc::clone(&blocks.cache),
+        src_layout,
+        downmix,
+    ));
+    let out_opts = OutputOptions {
+        spatial_audio: decode.spatial_audio,
+    };
+    let out_tx = decode.tx.clone();
+    let out_ctx = decode.ctx.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("hlouis-audio-out-init".into())
+        .spawn(move || {
+            let output = AudioOutput::open_default_with_options(out_source, out_opts)
+                .map_err(|e| e.to_string());
+            let _ = out_tx.send(Msg::OutputReady(Box::new(output)));
+            out_ctx.request_repaint();
+        })
+    {
+        let fallback_source: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::with_downmix(
+            Arc::clone(&blocks.cache),
+            src_layout,
+            downmix,
+        ));
+        let output = AudioOutput::open_default_with_options(fallback_source, out_opts)
+            .map_err(|e| format!("{e} (async init unavailable: {err})"));
+        let _ = decode.tx.send(Msg::OutputReady(Box::new(output)));
+        decode.ctx.request_repaint();
+    }
+    if let Some(p) = priority {
+        p.preopen();
+    }
+    Ok(true)
+}
+
 /// Decodes the whole track block by block into the PCM cache and the waveform pyramid.
 fn fill(
     info: &media::AudioInfo,
@@ -900,6 +1127,44 @@ fn fill(
     let mut frame = 0u64;
     let mut ready = false;
     let mut block = 0usize;
+    if let Some(p) = priority {
+        if decode.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let first_req = BLOCK_FRAMES.min(STREAM_FIRST_PROVISIONAL_FRAMES);
+        let first_got = read(0, first_req, &mut bytes)?;
+        if first_got > 0 {
+            convert_to_i16(&bytes, info, &mut pcm);
+            blocks.write(0, &pcm, BlockState::Provisional)?;
+            if !emit_loaded_and_open_output(info, blocks, Some(p), decode)? {
+                return Ok(());
+            }
+            ready = true;
+            if decode.cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut rem_got = 0usize;
+            if first_got == first_req && first_req < BLOCK_FRAMES {
+                let rem_req = BLOCK_FRAMES - first_got;
+                rem_got = read(first_got as u64, rem_req, &mut bytes)?;
+                if rem_got > 0 {
+                    let mut rem_pcm = Vec::new();
+                    convert_to_i16(&bytes, info, &mut rem_pcm);
+                    pcm.extend_from_slice(&rem_pcm);
+                }
+            }
+            blocks.write(0, &pcm, BlockState::Exact)?;
+            let total_block0 = first_got + rem_got;
+            frame = total_block0 as u64;
+            block = 1;
+            decode.notify_data_changed(blocks, 0..frame, true);
+            if total_block0 < BLOCK_FRAMES {
+                decode.flush_data_changed(blocks);
+                decode.send(Msg::Done(frame));
+                return Ok(());
+            }
+        }
+    }
     loop {
         if decode.cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -922,51 +1187,10 @@ fn fill(
         block += 1;
 
         if ready {
-            decode.notify_data_changed(blocks, block_start..frame, false);
+            decode.notify_data_changed(blocks, block_start..frame, block <= 4);
         } else {
-            let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
-            let initial_pyramid = blocks.snapshot_pyramid();
-            if decode
-                .tx
-                .send(Msg::Loaded {
-                    cache: Arc::clone(&blocks.cache),
-                    pyramid: initial_pyramid,
-                    pyramid_pub: Arc::clone(&blocks.pyramid_pub),
-                    sample_rate: info.sample_rate,
-                    channels,
-                    total_frames: blocks.cache.total_frames(),
-                    priority: priority.cloned(),
-                })
-                .is_err()
-            {
+            if !emit_loaded_and_open_output(info, blocks, priority, decode)? {
                 return Ok(());
-            }
-            decode.ctx.request_repaint();
-            // Open WASAPI output asynchronously so the first waveform paints immediately and
-            // sequential PCM decoding continues without stalling on device initialization.
-            let src_layout = ChannelLayout::from_ffmpeg_mask(info.channel_layout, channels);
-            let out_source: Arc<dyn PcmSource> =
-                Arc::new(LayoutPcmSource::new(Arc::clone(&blocks.cache), src_layout));
-            let out_opts = OutputOptions {
-                spatial_audio: decode.spatial_audio,
-            };
-            let out_tx = decode.tx.clone();
-            let out_ctx = decode.ctx.clone();
-            if let Err(err) = std::thread::Builder::new()
-                .name("hlouis-audio-out-init".into())
-                .spawn(move || {
-                    let output = AudioOutput::open_default_with_options(out_source, out_opts)
-                        .map_err(|e| e.to_string());
-                    let _ = out_tx.send(Msg::OutputReady(Box::new(output)));
-                    out_ctx.request_repaint();
-                })
-            {
-                let fallback_source: Arc<dyn PcmSource> =
-                    Arc::new(LayoutPcmSource::new(Arc::clone(&blocks.cache), src_layout));
-                let output = AudioOutput::open_default_with_options(fallback_source, out_opts)
-                    .map_err(|e| format!("{e} (async init unavailable: {err})"));
-                let _ = decode.tx.send(Msg::OutputReady(Box::new(output)));
-                decode.ctx.request_repaint();
             }
             ready = true;
         }
@@ -985,6 +1209,18 @@ fn fill(
 /// `AVMEDIA_TYPE_AUDIO`.
 const fn bestsource_audio_type() -> i32 {
     1
+}
+
+fn downmix_levels_from_info(info: &media::AudioInfo) -> DownmixLevels {
+    match info.downmix_info {
+        Some(dm) => DownmixLevels {
+            center_mix_level: dm.center_mix_level,
+            surround_mix_level: dm.surround_mix_level,
+            lfe_mix_level: dm.lfe_mix_level,
+        }
+        .sanitized(),
+        None => DownmixLevels::default(),
+    }
 }
 
 impl NativeAudio {
@@ -1083,7 +1319,13 @@ impl NativeAudio {
     }
 
     fn request_preview(&self, frame: u64) {
-        if self.pending_play.is_none() && self.out.as_ref().is_none_or(|out| !out.is_playing()) {
+        if self.pending_play.is_none()
+            && self.out.as_ref().is_none_or(|out| !out.is_playing())
+            && self.loaded.as_ref().is_none_or(|l| {
+                let frontier = l.cache.sequential_frontier();
+                frontier == 0 || frame >= frontier.saturating_add((BLOCK_FRAMES as u64) * 4)
+            })
+        {
             self.request_audio(frame);
         }
     }
@@ -1111,7 +1353,16 @@ impl NativeAudio {
             return;
         };
         let _trace = perf_metrics::frame_trace::span("ui.audio_pending");
+        if let Some(priority) = &loaded.priority
+            && priority.was_triggered(pending.id)
+        {
+            self.pending_play = None;
+            return;
+        }
         if loaded.cache.try_has_range(pending.start, 1) || Instant::now() >= pending.deadline {
+            if let Some(priority) = &loaded.priority {
+                priority.disarm_play();
+            }
             output.play(pending.start, pending.end);
             self.pending_play = None;
         } else {
@@ -1122,7 +1373,11 @@ impl NativeAudio {
 
     fn frames_for_ms(&self, ms: i64) -> u64 {
         let Some(l) = &self.loaded else { return 0 };
-        u64::try_from(ms.max(0)).unwrap_or(0) * u64::from(l.sample_rate) / 1_000
+        let ms_u64 = u64::try_from(ms.max(0)).unwrap_or(0);
+        (ms_u64
+            .saturating_mul(u64::from(l.sample_rate))
+            .saturating_add(500))
+            / 1_000
     }
 
     /// Handles `Msg::Loaded` from the decoder thread (split out of `poll`).
@@ -1150,31 +1405,19 @@ impl NativeAudio {
             })
         };
         let (spec_tx, spec_rx) = mpsc::channel();
-        let spectrum_worker = match SpectrumWorker::spawn(
-            Arc::clone(&cache),
-            sample_rate,
-            channels,
-            spec_tx,
-            self.ctx.clone(),
-        ) {
-            Ok(worker) => {
-                let mut sc = self.scratch.borrow_mut();
-                sc.chunk = None;
-                sc.last_spectrum_req = None;
-                sc.spectrum_rx = Some(spec_rx);
-                Some(worker)
-            }
-            Err(err) => {
-                out.push(MediaEvent::Error(format!(
-                    "Audio spectrum worker unavailable: {err}"
-                )));
-                None
-            }
-        };
+        {
+            let mut sc = self.scratch.borrow_mut();
+            sc.chunk = None;
+            sc.last_spectrum_req = None;
+            sc.spectrum_rx = Some(spec_rx);
+        }
+        // Defer SpectrumWorker thread creation until spectrum mode is actually rendered so
+        // initial waveform paint does not contend on thread spawn.
         self.loaded = Some(Loaded {
             cache,
             spectrum_pcm,
-            spectrum_worker,
+            spectrum_tx: Mutex::new(Some(spec_tx)),
+            spectrum_worker: std::sync::OnceLock::new(),
             ui_pyramid: pyramid,
             pyramid_pub,
             pyramid_generation: 0,
@@ -1361,35 +1604,45 @@ impl AudioProvider for NativeAudio {
             .max(s + 1)
             .min(loaded.total_frames);
         self.pending_play = None;
+        if let Some(priority) = &loaded.priority {
+            priority.disarm_play();
+        }
         let Some(output) = &self.out else {
             // Audio output stream is still opening asynchronously; start as soon as it arrives.
             self.request_audio(s);
             self.pending_play = Some(PendingPlay {
+                id: 0,
                 start: s,
                 end: e,
                 deadline: Instant::now() + Duration::from_millis(250),
             });
             return;
         };
-        let decision =
-            PlayStartWaitPolicy::default().decide(s, loaded.total_frames, BLOCK_FRAMES, |_| {
-                loaded.priority.is_none()
-                    || s < loaded.cache.sequential_frontier()
-                    || loaded.cache.try_has_range(s, 1)
-            });
+        let decision = PLAY_START_POLICY.decide(s, loaded.total_frames, BLOCK_FRAMES, |_| {
+            loaded.priority.is_none()
+                || s < loaded.cache.sequential_frontier()
+                || loaded.cache.try_has_range(s, 1)
+        });
         match decision {
             PlayStartDecision::PlayNow => {
                 self.request_audio(s);
                 output.play(s, e);
             }
             PlayStartDecision::WaitForBlock {
-                request, max_wait, ..
+                block,
+                request,
+                max_wait,
             } => {
                 output.stop();
-                if let Some(priority) = &loaded.priority {
+                let id = if let Some(priority) = &loaded.priority {
+                    let id = priority.arm_play(block, s, e, output.trigger());
                     priority.submit(request);
-                }
+                    id
+                } else {
+                    0
+                };
                 self.pending_play = Some(PendingPlay {
+                    id,
                     start: s,
                     end: e,
                     deadline: Instant::now() + max_wait,
@@ -1401,8 +1654,34 @@ impl AudioProvider for NativeAudio {
     }
     fn stop(&mut self) {
         self.pending_play = None;
+        if let Some(loaded) = &self.loaded
+            && let Some(priority) = &loaded.priority
+        {
+            priority.disarm_play();
+        }
         if let Some(o) = &self.out {
             o.stop();
+        }
+    }
+    fn set_end_ms(&mut self, end_ms: i64) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let e = self.frames_for_ms(end_ms).min(loaded.total_frames);
+        if let Some(pending) = &mut self.pending_play {
+            let new_end = e.max(pending.start);
+            pending.end = new_end;
+            if let Some(priority) = &loaded.priority
+                && !priority.update_play_end(pending.id, new_end)
+                && let Some(output) = &self.out
+            {
+                output.set_end(new_end);
+                self.pending_play = None;
+            }
+            return;
+        }
+        if let Some(output) = &self.out {
+            output.set_end(e);
         }
     }
     fn play_pending(&self) -> bool {
@@ -1470,7 +1749,26 @@ impl AudioProvider for NativeAudio {
                     .range_revision(c.start_frame, c.end_frame)
                     .is_ok_and(|rev| rev == c.revision)
         });
-        if !covered && let Some(worker) = &l.spectrum_worker {
+        let worker_opt = if covered {
+            &None
+        } else {
+            l.spectrum_worker.get_or_init(|| {
+                let tx = l
+                    .spectrum_tx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()?;
+                SpectrumWorker::spawn(
+                    Arc::clone(&l.cache),
+                    l.sample_rate,
+                    self.channels.max(1),
+                    tx,
+                    self.ctx.clone(),
+                )
+                .ok()
+            })
+        };
+        if !covered && let Some(worker) = worker_opt {
             let c_s = want_s.saturating_sub(span);
             let c_e = want_e.saturating_add(span).min(l.total_frames);
             let revision = l.cache.range_revision(c_s, c_e).unwrap_or(0);
@@ -1565,6 +1863,291 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice()
+    }
+
+    fn best_pcm_lag(a: &[i16], b: &[i16]) -> (isize, f64) {
+        let mut best = (0isize, -1.0f64);
+        let limit = a.len().min(b.len()).min(48_000).saturating_sub(2500);
+        for lag in -2000isize..=2000 {
+            let mut num = 0.0f64;
+            let mut da = 0.0f64;
+            let mut db = 0.0f64;
+            for (i, &sample_a) in a.iter().enumerate().take(limit).skip(2000) {
+                let bi = i.saturating_add_signed(lag);
+                let x = f64::from(sample_a);
+                let y = f64::from(b[bi]);
+                num += x * y;
+                da += x * x;
+                db += y * y;
+            }
+            let corr = if da > 0.0 && db > 0.0 {
+                num / (da * db).sqrt()
+            } else {
+                0.0
+            };
+            if corr > best.1 {
+                best = (lag, corr);
+            }
+        }
+        best
+    }
+
+    fn check_streaming_ffmpeg_case(
+        ffmpeg: &Path,
+        dir: &Path,
+        name: &str,
+        ext: &str,
+        gen_args: &[&str],
+    ) {
+        let path = dir.join(format!("{name}.{ext}"));
+        let out = std::process::Command::new(ffmpeg)
+            .args(["-loglevel", "error", "-y"])
+            .args(gen_args)
+            .arg(&path)
+            .output()
+            .expect("encode fixture");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ref_out = std::process::Command::new(ffmpeg)
+            .args(["-loglevel", "error", "-i"])
+            .arg(&path)
+            .args(["-vn", "-f", "s16le", "-acodec", "pcm_s16le", "pipe:1"])
+            .output()
+            .expect("decode ref");
+        assert!(ref_out.status.success());
+        let ref_pcm: Vec<i16> = ref_out
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
+            .collect();
+
+        let mut sa = StreamingAudio::open(&path).expect("stream open");
+        let mut raw = Vec::new();
+        let _ = sa.read(48_000 * 3, &mut raw).expect("stream read");
+        let mut sa_pcm = Vec::new();
+        convert_to_i16(&raw, sa.info(), &mut sa_pcm);
+        let (seq_lag, seq_corr) = best_pcm_lag(&ref_pcm, &sa_pcm);
+        assert!(
+            seq_lag.abs() <= 2 && seq_corr > 0.99,
+            "{name} seq_lag={seq_lag} corr={seq_corr}"
+        );
+
+        let target = u64::from(sa.info().sample_rate) * 2;
+        sa.seek(target).expect("stream seek");
+        let _ = sa.read(48_000, &mut raw).expect("seek read");
+        let mut seek_pcm = Vec::new();
+        convert_to_i16(&raw, sa.info(), &mut seek_pcm);
+        let ch = sa.info().channels as usize;
+        let target_off = usize::try_from(target).expect("target fits usize") * ch;
+        let (seek_lag, seek_corr) =
+            best_pcm_lag(&ref_pcm[target_off.min(ref_pcm.len())..], &seek_pcm);
+        assert!(
+            seek_lag.abs() <= 2 && seek_corr > 0.99,
+            "{name} seek_lag={seek_lag} corr={seek_corr}"
+        );
+    }
+
+    #[test]
+    fn streaming_audio_aac_and_opus_match_ffmpeg_reference_positions() {
+        let native = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+            PathBuf::from,
+        );
+        let ffmpeg = std::env::var_os("HLOUIS_FFMPEG")
+            .map_or_else(|| native.join("tools/ffmpeg.exe"), PathBuf::from);
+        if !ffmpeg.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("audio fixture directory");
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "aac_mka",
+                "mka",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.4*sin(2*PI*(83*t+13*t*t))+0.2*sin(2*PI*439*t):s=48000:d=4",
+                    "-c:a",
+                    "aac",
+                ],
+            ),
+            (
+                "aac_mp4_44k",
+                "mp4",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.4*sin(2*PI*(83*t+13*t*t))+0.2*sin(2*PI*439*t):s=44100:d=4",
+                    "-c:a",
+                    "aac",
+                ],
+            ),
+            (
+                "opus_mka",
+                "mka",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.4*sin(2*PI*(83*t+13*t*t))+0.2*sin(2*PI*439*t):s=48000:d=4",
+                    "-c:a",
+                    "libopus",
+                ],
+            ),
+            (
+                "opus_mkv_vid",
+                "mkv",
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x64:rate=24000/1001:duration=4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=0.4*sin(2*PI*(83*t+13*t*t))+0.2*sin(2*PI*439*t):s=48000:d=4",
+                    "-c:v",
+                    "libopenh264",
+                    "-g",
+                    "24",
+                    "-c:a",
+                    "libopus",
+                ],
+            ),
+        ];
+
+        for &(name, ext, gen_args) in cases {
+            check_streaming_ffmpeg_case(&ffmpeg, dir.path(), name, ext, gen_args);
+        }
+    }
+
+    fn render_play_span(renderer: &mut audio_out::OfflineRenderer, s: u64, e: u64) -> Vec<f32> {
+        let mut buf = vec![0.0f32; 480 * 2];
+        let mut out = Vec::with_capacity(110 * buf.len());
+        renderer.play(s, e);
+        for _ in 0..110 {
+            renderer.render(&mut buf);
+            out.extend_from_slice(&buf);
+        }
+        out
+    }
+
+    #[test]
+    fn native_audio_play_start_is_deterministic_and_exact_length() {
+        const SR: u32 = 44_100;
+        const DEV_SR: u32 = 48_000;
+        const TOTAL: usize = 44_100 * 3;
+        let mut cfg = AudioCacheConfig::new(SR, 2, TOTAL as u64, 64 << 20);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let mut blk = vec![0i16; BLOCK_FRAMES * 2];
+        for f in 0..BLOCK_FRAMES {
+            let t = f as f64 / f64::from(SR);
+            #[allow(clippy::cast_possible_truncation)]
+            let s = (12_000.0 * (2.0 * std::f64::consts::PI * 330.0 * t).sin()) as i16;
+            blk[f * 2] = s;
+            blk[f * 2 + 1] = -s;
+        }
+        cache.put_block(0, blk.into_boxed_slice()).expect("put");
+        let full_blocks_through_end = ((SR as usize * 2) / BLOCK_FRAMES).min(TOTAL / BLOCK_FRAMES);
+        for b in 1..full_blocks_through_end {
+            cache
+                .put_block(b, vec![8_000i16; BLOCK_FRAMES * 2].into_boxed_slice())
+                .expect("put fill block");
+        }
+
+        let (_tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let audio = NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            loaded: Some(Loaded {
+                cache: Arc::clone(&cache),
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                total_frames: TOTAL as u64,
+                priority: None,
+            }),
+            out: None,
+            channels: 2,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx,
+            pending_play: None,
+        };
+
+        // `NativeAudio::frames_for_ms` + `PLAY_START_POLICY` wait guarantee.
+        let s = audio.frames_for_ms(250);
+        let e = audio.frames_for_ms(1_270);
+        assert!(PLAY_START_POLICY.max_wait >= Duration::from_millis(25));
+        assert!(matches!(
+            PLAY_START_POLICY.decide(s, TOTAL as u64, BLOCK_FRAMES, |_| {
+                cache.try_has_range(s, 1)
+            }),
+            PlayStartDecision::PlayNow
+        ));
+
+        let src: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(
+            Arc::clone(&cache),
+            ChannelLayout::Stereo,
+        ));
+        let mut renderer =
+            audio_out::OfflineRenderer::new(src, DEV_SR, 2).expect("offline renderer");
+
+        let run1 = render_play_span(&mut renderer, s, e);
+        // Enable EQ while stopped/playing then disable while stopped, matching UI flow.
+        let mut buf = vec![0.0f32; 480 * 2];
+        renderer.set_eq(true, [4.5; audio_eq::BAND_COUNT]);
+        renderer.play(s, e);
+        for _ in 0..10 {
+            renderer.render(&mut buf);
+        }
+        renderer.stop();
+        renderer.render(&mut buf);
+        renderer.set_eq(false, [0.0; audio_eq::BAND_COUNT]);
+        renderer.render(&mut buf);
+
+        let run2 = render_play_span(&mut renderer, s, e);
+        assert_eq!(
+            run1, run2,
+            "same start_ms after EQ toggle must render bit-identical PCM"
+        );
+        // Audible span: exact frame count for [250, 1270) ms at 48 kHz = 48_960 frames (tolerance 0).
+        let expected_dev_frames =
+            usize::try_from(((e - s) * u64::from(DEV_SR) + u64::from(SR) / 2) / u64::from(SR))
+                .expect("dev frames fit usize");
+        assert!(run1[expected_dev_frames * 2..].iter().all(|&x| x == 0.0));
+        assert!(
+            run1[(expected_dev_frames - 48)..expected_dev_frames * 2]
+                .iter()
+                .any(|&x| x.abs() > 1e-4)
+        );
     }
 
     #[test]
@@ -1681,6 +2264,7 @@ mod tests {
             num_samples: 3 * BLOCK_FRAMES as u64,
             start_time_s: 0.0,
             channel_layout: 0,
+            downmix_info: None,
         };
         let blocks = prepare_cache(&info).expect("PCM cache");
         let a = vec![1_000; BLOCK_FRAMES];
@@ -1741,9 +2325,6 @@ mod tests {
         let (_tx, rx) = mpsc::channel();
         let ctx = egui::Context::default();
         let (spec_tx, spec_rx) = mpsc::channel();
-        let spectrum_worker =
-            SpectrumWorker::spawn(Arc::clone(&cache), 48_000, 1, spec_tx, ctx.clone())
-                .expect("spectrum worker");
         let ui_pyramid = Arc::new(WaveformPyramid::new(48_000, 1).expect("pyr"));
         let audio = NativeAudio {
             rx,
@@ -1752,7 +2333,8 @@ mod tests {
             loaded: Some(Loaded {
                 cache: Arc::clone(&cache),
                 spectrum_pcm: Arc::new(|_, _, out| out.clear()),
-                spectrum_worker: Some(spectrum_worker),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
                 ui_pyramid,
                 pyramid_pub: Arc::new(PyramidPublisher::new()),
                 pyramid_generation: 0,
@@ -1812,6 +2394,298 @@ mod tests {
         assert!(
             lit_count > 200 * 100 / 50,
             "decoded tone must be visible, lit pixels: {lit_count}"
+        );
+    }
+
+    #[test]
+    fn convert_to_i16_covers_all_ffmpeg_sample_formats() {
+        let mk_info = |bytes_per_sample, is_float| media::AudioInfo {
+            track: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: bytes_per_sample * 8,
+            bytes_per_sample,
+            is_float,
+            num_samples: 2,
+            start_time_s: 0.0,
+            channel_layout: 0,
+            downmix_info: None,
+        };
+        let mut out = Vec::new();
+        // u8: 0 -> -32768, 128 -> 0, 255 -> 32512
+        convert_to_i16(&[0u8, 128, 255], &mk_info(1, false), &mut out);
+        assert_eq!(out, [-32_768, 0, 32_512]);
+        // i16
+        convert_to_i16(&(-12_345i16).to_le_bytes(), &mk_info(2, false), &mut out);
+        assert_eq!(out, [-12_345]);
+        // s24 packed
+        convert_to_i16(&[0x00, 0x34, 0x12], &mk_info(3, false), &mut out);
+        assert_eq!(out, [0x1234]);
+        // s32
+        convert_to_i16(&0x5678_0000_i32.to_le_bytes(), &mk_info(4, false), &mut out);
+        assert_eq!(out, [0x5678]);
+        // s64
+        convert_to_i16(
+            &0x1234_0000_0000_0000_i64.to_le_bytes(),
+            &mk_info(8, false),
+            &mut out,
+        );
+        assert_eq!(out, [0x1234]);
+        // f32 including NaN/clamp
+        let mut f32_bytes = Vec::new();
+        for v in [0.5f32, -2.0, f32::NAN] {
+            f32_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        convert_to_i16(&f32_bytes, &mk_info(4, true), &mut out);
+        assert_eq!(out, [16_384, -32_767, 0]);
+        // f64 including NaN/clamp
+        let mut f64_bytes = Vec::new();
+        for v in [-0.5f64, 2.0, f64::NAN] {
+            f64_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        convert_to_i16(&f64_bytes, &mk_info(8, true), &mut out);
+        assert_eq!(out, [-16_384, 32_767, 0]);
+    }
+
+    #[test]
+    fn frames_for_ms_rounds_to_nearest_frame() {
+        const SR: u32 = 44_100;
+        let mut cfg = AudioCacheConfig::new(SR, 2, u64::from(SR), 64 << 10);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let (_tx, rx) = mpsc::channel();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let audio = NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            loaded: Some(Loaded {
+                cache,
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                total_frames: u64::from(SR),
+                priority: None,
+            }),
+            out: None,
+            channels: 2,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx: egui::Context::default(),
+            pending_play: None,
+        };
+
+        assert_eq!(audio.frames_for_ms(-10), 0);
+        assert_eq!(audio.frames_for_ms(0), 0);
+        assert_eq!(audio.frames_for_ms(1), 44);
+        assert_eq!(audio.frames_for_ms(5), 221);
+        assert_eq!(audio.frames_for_ms(10), 441);
+    }
+
+    #[test]
+    fn native_audio_set_end_ms_updates_pending_play_without_restarting() {
+        const SR: u32 = 44_100;
+        let mut cfg = AudioCacheConfig::new(SR, 2, u64::from(SR), 64 << 10);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let (_tx, rx) = mpsc::channel();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let mut audio = NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            loaded: Some(Loaded {
+                cache,
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                total_frames: u64::from(SR),
+                priority: None,
+            }),
+            out: None,
+            channels: 2,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx: egui::Context::default(),
+            pending_play: None,
+        };
+
+        audio.play(100, 400);
+        let p = audio.pending_play.as_ref().expect("pending play armed");
+        assert_eq!(p.start, 4_410);
+        assert_eq!(p.end, 17_640);
+
+        audio.set_end_ms(800);
+        let p = audio.pending_play.as_ref().expect("still pending");
+        assert_eq!(p.start, 4_410);
+        assert_eq!(p.end, 35_280);
+
+        audio.set_end_ms(50);
+        let p = audio.pending_play.as_ref().expect("clamped pending");
+        assert_eq!(p.start, 4_410);
+        assert_eq!(p.end, 4_410);
+    }
+
+    fn spawn_gated_streaming_fill(
+        info: media::AudioInfo,
+        tx: Sender<Msg>,
+        gate_rx: Receiver<()>,
+        cancel: Arc<AtomicBool>,
+    ) -> JoinHandle<Result<(), String>> {
+        let blocks = prepare_cache(&info).expect("prepare cache");
+        let priority = Arc::new(PriorityDecode::default());
+        let ctx = egui::Context::default();
+        std::thread::spawn(move || {
+            let progress = DecodeProgress {
+                cancel: &cancel,
+                tx: &tx,
+                ctx: &ctx,
+                spatial_audio: false,
+                notifier: DataNotifier::new(),
+            };
+            let mut call_idx = 0usize;
+            fill(
+                &info,
+                &blocks,
+                Some(&priority),
+                &progress,
+                |start, req, out| {
+                    out.clear();
+                    if call_idx == 1 {
+                        let _ = gate_rx.recv();
+                    }
+                    call_idx += 1;
+                    let start_u = usize::try_from(start).unwrap_or(BLOCK_FRAMES);
+                    let avail = BLOCK_FRAMES.saturating_sub(start_u);
+                    let n = req.min(avail);
+                    out.reserve(n * 2);
+                    for i in 0..n {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        let sample = (((start_u + i) % 2000) + 100) as i16;
+                        out.extend_from_slice(&sample.to_le_bytes());
+                    }
+                    Ok(n)
+                },
+            )
+        })
+    }
+
+    #[test]
+    fn streaming_fill_emits_provisional_loaded_before_completing_block0() {
+        let info = media::AudioInfo {
+            track: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: 16,
+            bytes_per_sample: 2,
+            is_float: false,
+            num_samples: BLOCK_FRAMES as u64,
+            start_time_s: 0.0,
+            channel_layout: 0,
+            downmix_info: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let worker = spawn_gated_streaming_fill(info, tx, gate_rx, Arc::clone(&cancel));
+
+        let loaded_cache = loop {
+            match rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("Msg::Loaded before block0 tail")
+            {
+                Msg::Loaded { cache, .. } => break cache,
+                Msg::OutputReady(_) | Msg::Progress(_) | Msg::DataChanged(_) => {}
+                Msg::Done(_) | Msg::NoAudio | Msg::Error(_) => {
+                    panic!("unexpected terminal message before Loaded")
+                }
+            }
+        };
+
+        // `Loaded` arrives while block 0 is Provisional (remainder of block 0 hasn't finished yet).
+        assert_eq!(
+            loaded_cache.block_state(0).expect("block state"),
+            BlockState::Provisional
+        );
+        assert_eq!(loaded_cache.sequential_frontier(), 0);
+        let mut head = vec![0i16; STREAM_FIRST_PROVISIONAL_FRAMES];
+        assert_eq!(
+            loaded_cache
+                .read_frames(0, &mut head)
+                .expect("read provisional head"),
+            STREAM_FIRST_PROVISIONAL_FRAMES
+        );
+        assert_eq!(head[0], 100);
+        assert_eq!(
+            head[STREAM_FIRST_PROVISIONAL_FRAMES - 1],
+            i16::try_from(((STREAM_FIRST_PROVISIONAL_FRAMES - 1) % 2000) + 100).unwrap()
+        );
+
+        gate_tx.send(()).expect("release remainder of block 0");
+
+        let done_frames = loop {
+            match rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("Msg::Done after block0 exact")
+            {
+                Msg::Done(frames) => break frames,
+                Msg::OutputReady(_)
+                | Msg::Progress(_)
+                | Msg::DataChanged(_)
+                | Msg::Loaded { .. } => {}
+                Msg::NoAudio => panic!("unexpected Msg::NoAudio"),
+                Msg::Error(e) => panic!("unexpected error: {e}"),
+            }
+        };
+        worker.join().expect("worker join").expect("fill ok");
+        assert_eq!(done_frames, BLOCK_FRAMES as u64);
+        assert_eq!(
+            loaded_cache.block_state(0).expect("promoted Exact"),
+            BlockState::Exact
+        );
+        assert_eq!(loaded_cache.sequential_frontier(), BLOCK_FRAMES as u64);
+        let mut tail = vec![0i16; 4];
+        assert_eq!(
+            loaded_cache
+                .read_frames(STREAM_FIRST_PROVISIONAL_FRAMES as u64, &mut tail)
+                .expect("read block 0 tail"),
+            4
+        );
+        assert_eq!(
+            tail[0],
+            i16::try_from((STREAM_FIRST_PROVISIONAL_FRAMES % 2000) + 100).unwrap()
         );
     }
 }

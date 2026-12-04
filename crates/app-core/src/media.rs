@@ -187,6 +187,8 @@ pub trait AudioProvider {
     fn play(&mut self, _start_ms: i64, _end_ms: i64) {}
     /// Stops audible playback.
     fn stop(&mut self) {}
+    /// Updates the end timestamp (in ms) of active playback without restarting (no-op for silent providers).
+    fn set_end_ms(&mut self, _end_ms: i64) {}
     /// Whether playback is waiting for the first decoded audio block.
     fn play_pending(&self) -> bool {
         false

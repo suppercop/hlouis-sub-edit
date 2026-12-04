@@ -17,6 +17,7 @@ pub mod scene_detection;
 pub mod second_sub_bridge;
 mod spell_sync;
 mod style_manager_bridge;
+mod text_extents;
 pub mod transport;
 mod ui_state_sync;
 pub mod visual_tools_bridge;
@@ -41,7 +42,6 @@ use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
 use i18n_catalog::Locale;
 use kara_templater::{EngineConfig, KaraTemplater, strip_fx_lines};
-use karaskel::FontTextExtents;
 use media::{
     AudioColumnAdapter, AudioProvider, BasicFontProvider, DummyVideoProvider, FontProvider,
     PlainTextBoxRenderer, SubtitleRenderer, VideoProvider, VideoSupplierAdapter, WavAudioProvider,
@@ -55,77 +55,11 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use template_doctor::{fix_all_safe, lint_script};
+pub use text_extents::{AppTextExtents, app_text_extents};
 use thiserror::Error;
 use ui_dialogs::ActiveDialog;
 use ui_mkv_import::MkvImportDialogState;
 use ui_shell::AppShell;
-
-/// Builds the app's real TrueType/OpenType [`FontTextExtents`] provider for `script`, registering
-/// egui's bundled fonts (`Ubuntu-Light`, `Hack`) plus any matching system font files for styles
-/// referenced in `script` (falling back to scaled style metrics only when a font is unavailable).
-#[must_use]
-pub fn app_text_extents(script: &ScriptFile) -> FontTextExtents {
-    let mut provider = FontTextExtents::new();
-    let defs = egui::FontDefinitions::default();
-    for (name, data) in &defs.font_data {
-        let _ = provider.register_bytes(name, (*data.font).as_ref());
-        if name == "Hack" {
-            let _ = provider.register_bytes("Hack-Regular", (*data.font).as_ref());
-        }
-    }
-
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(windir) = std::env::var_os("WINDIR") {
-        search_dirs.push(PathBuf::from(windir).join("Fonts"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        search_dirs.push(
-            PathBuf::from(local)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Fonts"),
-        );
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        search_dirs.push(PathBuf::from("/usr/share/fonts"));
-    }
-
-    for style in script.styles() {
-        let fam = style.fontname().trim().trim_start_matches('@');
-        if fam.is_empty() || provider.face_for(fam).is_some() {
-            continue;
-        }
-        let candidates: &[&str] = match fam.to_ascii_lowercase().as_str() {
-            "arial" => &["arial.ttf", "Arial.ttf"],
-            "segoe ui" => &["segoeui.ttf", "SegoeUI.ttf"],
-            "times new roman" => &["times.ttf", "Times.ttf"],
-            "calibri" => &["calibri.ttf"],
-            "consolas" => &["consola.ttf"],
-            "tahoma" => &["tahoma.ttf"],
-            "verdana" => &["verdana.ttf"],
-            "trebuchet ms" => &["trebuc.ttf"],
-            _ => &[],
-        };
-        'search: for dir in &search_dirs {
-            for file in candidates {
-                let p = dir.join(file);
-                if p.is_file() && provider.register_file(fam, &p) {
-                    break 'search;
-                }
-            }
-            let truetype_path = dir.join(format!("{fam}.ttf"));
-            if truetype_path.is_file() && provider.register_file(fam, &truetype_path) {
-                break 'search;
-            }
-            let opentype_path = dir.join(format!("{fam}.otf"));
-            if opentype_path.is_file() && provider.register_file(fam, &opentype_path) {
-                break 'search;
-            }
-        }
-    }
-    provider
-}
 
 /// Post-open work deferred until after the first grid paint on large scripts (`>= 2,000` lines).
 #[derive(Debug, Clone)]
@@ -230,6 +164,7 @@ impl EditorApp {
     #[must_use]
     pub fn new(script: ScriptFile) -> Self {
         let mut shell = AppShell::new(script);
+        shell.hosted_by_app_core = true;
         let dummy_video = DummyVideoProvider::new(320, 180, 24_000, 120);
         shell.attach_video(
             dummy_video.timecodes().clone(),
@@ -315,6 +250,7 @@ impl EditorApp {
     #[must_use]
     pub fn new_without_demo_media(script: ScriptFile) -> Self {
         let mut shell = AppShell::new(script);
+        shell.hosted_by_app_core = true;
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let base_dir = std::env::temp_dir().join("hlouis-sub-edit");
@@ -1124,6 +1060,7 @@ impl EditorApp {
     /// Saves [`AppSettings`] to `path` atomically.
     pub fn save_settings(&mut self, path: &Path) -> Result<(), AppError> {
         self.snapshot_ui_state_into_settings();
+        self.shell.settings.audio.auto_commit = self.shell.audio.auto_commit;
         if self.settings_path.as_deref() == Some(path) {
             self.ui_state_persist
                 .save(path, &self.shell.settings, true)
@@ -1171,9 +1108,11 @@ impl EditorApp {
         self.shell.audio.spectrum_mode = aud.spectrum;
         self.shell.audio.spectrum_freq_scale =
             ui_audio::SpectrumFreqScale::from_u8(aud.spectrum_freq_scale);
+        self.shell.audio.auto_commit = aud.auto_commit;
         self.shell.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
         self.shell.audio.snap_to_lines = aud.snap_to_lines;
         self.shell.audio.snap_distance_px = aud.snap_distance_px as f32;
+        self.shell.dialogue_timing.config.auto_commit = aud.auto_commit;
         let sc = &self.shell.settings.spellcheck;
         self.shell.editbox.spellcheck_enabled = sc.enabled;
         self.shell.grid.spell.enabled = sc.enabled;
@@ -1256,6 +1195,7 @@ impl EditorApp {
             .collect();
         self.shell.dialogs.script_styles = styles;
         dialogs_exec::sync_properties_from_script(self);
+        self.sync_audio_selection_from_active_line();
     }
 
     /// First-screen UI sync for large opens (`>= 2,000` lines): syncs the first 64 rows and
@@ -1293,6 +1233,7 @@ impl EditorApp {
             .collect();
         self.shell.dialogs.script_styles = styles;
         dialogs_exec::sync_properties_from_script(self);
+        self.sync_audio_selection_from_active_line();
         deferred_lc
     }
 
@@ -1304,6 +1245,50 @@ impl EditorApp {
             .grid
             .sync_times_from_script(self.shell.doc.script());
         self.shell.editbox.active_line = None;
+        self.sync_audio_selection_from_active_line();
+    }
+
+    /// Keeps `shell.audio.active_selection` and `dialogue_timing` aligned with the active
+    /// document event after Undo, Redo, Shift Times, or line switches when no drag is active.
+    #[inline]
+    fn sync_audio_selection_from_active_line(&mut self) {
+        if self.shell.audio.dragging.is_some() {
+            return;
+        }
+        if let Some(active) = self.shell.doc.active_line()
+            && let Some(ev) = self
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(active))
+        {
+            let s = i64::from(ev.start().as_cs()) * 10;
+            let e = (i64::from(ev.end().as_cs()) * 10).max(s);
+            let need_sync = self.transport.last_active_line != Some(active) || {
+                let cur = self.shell.audio.active_selection;
+                let rounded_cur_s = i64::try_from(
+                    AssTime::from_ms_rounded(u64::try_from(cur.start_ms.max(0)).unwrap_or(0))
+                        .as_ms(),
+                )
+                .unwrap_or(i64::MAX);
+                let rounded_cur_e = i64::try_from(
+                    AssTime::from_ms_rounded(u64::try_from(cur.end_ms.max(0)).unwrap_or(0)).as_ms(),
+                )
+                .unwrap_or(i64::MAX)
+                .max(rounded_cur_s);
+                rounded_cur_s != s || rounded_cur_e != e
+            };
+            if need_sync {
+                self.shell.audio.active_selection = timing_controller::TimeRangeMs {
+                    start_ms: s,
+                    end_ms: e,
+                };
+                self.shell.audio.start_snapped_keyframe_ms = None;
+                self.shell.audio.end_snapped_keyframe_ms = None;
+                self.shell.dialogue_timing.select_line(active, ev);
+            }
+        }
     }
 
     /// Fast UI sync for text-only commits (`CommitType::TEXT`): preserves grid timings/overlaps,
@@ -1365,6 +1350,7 @@ impl EditorApp {
                     self.stage1_tracker
                         .on_undo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
+                    self.shell.sync_audio_selection_on_undo_redo();
                     self.shell.status_message = format!("Undo: {desc}");
                 }
             }
@@ -1389,6 +1375,7 @@ impl EditorApp {
                     self.stage1_tracker
                         .on_redo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
+                    self.shell.sync_audio_selection_on_undo_redo();
                     self.shell.status_message = format!("Redo: {desc}");
                 }
             }
@@ -1701,7 +1688,7 @@ impl EditorApp {
                 )?;
             }
             "time/snap/scene" => {
-                self.snap_selection_to_video_frames(&sel, active)?;
+                self.snap_selection_to_scene(&sel, active)?;
             }
             "time/continuous/start" | "time/continuous/end" => {
                 let mode = if cmd_id == "time/continuous/start" {
@@ -2347,6 +2334,88 @@ impl EditorApp {
         });
         if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
             self.commit_and_sync_tracked("snap to video frames", cmd, CommitType::TIMES, &tracked)?;
+        }
+        Ok(())
+    }
+
+    fn snap_selection_to_scene(&mut self, sel: &[usize], active: usize) -> Result<(), AppError> {
+        let kfs = self.active_video_keyframes();
+        if kfs.is_empty() {
+            return self.snap_selection_to_video_frames(sel, active);
+        }
+        let tc = self.active_video_timecodes();
+        let cur_frame = self
+            .shell
+            .playback
+            .as_ref()
+            .map_or(0, playback::PlaybackController::current_frame);
+        let next_idx = kfs.partition_point(|&kf| kf <= cur_frame);
+        let prev_kf = next_idx.checked_sub(1).map_or(0, |i| kfs[i]);
+        let next_kf_end = kfs.get(next_idx).map_or_else(
+            || self.video.frame_count().saturating_sub(1).max(prev_kf),
+            |&kf| kf.saturating_sub(1).max(prev_kf),
+        );
+        let start_ms = u64::try_from(
+            tc.frame_to_time_ms(prev_kf, keyframes::TimeType::Start)
+                .max(0),
+        )
+        .unwrap_or(0);
+        let end_ms = u64::try_from(
+            tc.frame_to_time_ms(next_kf_end, keyframes::TimeType::End)
+                .max(0),
+        )
+        .unwrap_or(0);
+        let new_start = AssTime::from_ms_rounded(start_ms);
+        let new_end = AssTime::from_ms_rounded(end_ms).max(new_start);
+        let targets: Vec<usize> = if sel.is_empty() {
+            vec![active]
+        } else {
+            sel.to_vec()
+        };
+        let Some(sec) = self.shell.doc.script().events_section() else {
+            return Ok(());
+        };
+        let mut changes = Vec::with_capacity(targets.len());
+        let mut tracked = Vec::with_capacity(targets.len() * 2);
+        for &idx in &targets {
+            let Some(ev) = sec.get_event(idx) else {
+                continue;
+            };
+            let s_opt = (ev.start() != new_start).then_some(new_start);
+            let e_opt = (ev.end() != new_end).then_some(new_end);
+            if s_opt.is_some() || e_opt.is_some() {
+                changes.push(ass_core::EventTimeChange {
+                    index: idx,
+                    before_start: ev.start(),
+                    before_end: ev.end(),
+                    after_start: new_start,
+                    after_end: new_end,
+                });
+                if s_opt.is_some() {
+                    tracked.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::Start,
+                        reconcile::TimingProvenance::KeyframeSnapped { frame: prev_kf },
+                        new_start,
+                    ));
+                }
+                if e_opt.is_some() {
+                    tracked.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::End,
+                        reconcile::TimingProvenance::KeyframeSnapped { frame: next_kf_end },
+                        new_end,
+                    ));
+                }
+            }
+        }
+        if !changes.is_empty() {
+            self.commit_and_sync_tracked(
+                "snap to scene",
+                EditCommand::ModifyEventTimes(changes),
+                CommitType::TIMES,
+                &tracked,
+            )?;
         }
         Ok(())
     }

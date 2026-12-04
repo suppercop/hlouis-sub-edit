@@ -28,6 +28,10 @@ const PARALLEL_CHUNK_BUCKETS: usize = 256;
 /// `64` L1, `16` L2, `4` L3, `1` L4), matching `audio_cache::DEFAULT_BLOCK_FRAMES`.
 pub const PYRAMID_BLOCK_FRAMES: usize = BASE_BUCKET_FRAMES * 256;
 
+/// Quarter-block frame count (`16,384` frames = `64` L0, `16` L1, `4` L2, `1` L3 buckets) aligned on
+/// L0..L3 boundaries for fast initial waveform paint and low-latency priority audio seeking.
+pub const QUARTER_BLOCK_FRAMES: usize = BASE_BUCKET_FRAMES * 64;
+
 /// Standard SMPTE / `FFmpeg` multichannel audio layouts for ITU-R BS.775 mono downmixing
 /// (matching Aegisub 3.5.1 `DownmixingAudioProvider` / `libswresample` defaults).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,27 +471,41 @@ impl WaveformPyramid {
         self.fold_higher_levels();
     }
 
-    /// Writes a single block-aligned chunk of interleaved `i16` PCM at `block_index`
+    /// Writes a block-aligned chunk of interleaved `i16` PCM at `block_index`
     /// (`block_index * PYRAMID_BLOCK_FRAMES`), updating all 5 mip levels in place.
     ///
-    /// Because `PYRAMID_BLOCK_FRAMES` (`65,536`) equals `256 * 4^4`, each block maps to exact,
-    /// non-overlapping bucket slices at every level (`256` L0, `64` L1, `16` L2, `4` L3, `1` L4).
     /// Zero heap allocations when pre-sized via [`Self::resize_for_frames`].
     pub fn write_block_i16(&mut self, block_index: usize, samples: &[i16]) {
+        self.write_aligned_buckets_i16(block_index, PYRAMID_BLOCK_FRAMES, 256, samples);
+    }
+
+    /// Writes a quarter-block-aligned chunk (`QUARTER_BLOCK_FRAMES = 16,384` frames = `64` L0
+    /// buckets) at `quarter_index`, updating all 5 mip levels cleanly including shared L4 parents.
+    pub fn write_quarter_block_i16(&mut self, quarter_index: usize, samples: &[i16]) {
+        self.write_aligned_buckets_i16(quarter_index, QUARTER_BLOCK_FRAMES, 64, samples);
+    }
+
+    fn write_aligned_buckets_i16(
+        &mut self,
+        block_index: usize,
+        block_frames: usize,
+        buckets_per_block: usize,
+        samples: &[i16],
+    ) {
         let ch = self.channels;
         let downmix = self.downmix;
-        let frame_count = (samples.len() / ch).min(PYRAMID_BLOCK_FRAMES);
+        let frame_count = (samples.len() / ch).min(block_frames);
         if frame_count == 0 {
             return;
         }
-        let Some(base_start) = block_index.checked_mul(256) else {
+        let Some(base_start) = block_index.checked_mul(buckets_per_block) else {
             return;
         };
         let num_l0 = frame_count.div_ceil(BASE_BUCKET_FRAMES);
         let Some(base_end) = base_start.checked_add(num_l0) else {
             return;
         };
-        let block_start_frame = (block_index as u64).saturating_mul(PYRAMID_BLOCK_FRAMES as u64);
+        let block_start_frame = (block_index as u64).saturating_mul(block_frames as u64);
         let block_end_frame = block_start_frame.saturating_add(frame_count as u64);
         if block_end_frame > self.total_frames {
             self.total_frames = block_end_frame;
@@ -513,7 +531,8 @@ impl WaveformPyramid {
             self.levels[0][base_start + full_buckets] = reduce_partial_i16(tail, ch, downmix);
         }
 
-        // Fold L0 -> L1 -> L2 -> L3 -> L4 strictly within this block's exact written slice.
+        // Fold L0 -> L1 -> L2 -> L3 -> L4 strictly within this chunk's aligned slice (and across
+        // sibling L3 entries into the shared L4 parent for quarter-block writes).
         let mut child_start = base_start;
         let mut child_count = num_l0;
         let mut child_full_frames = BASE_BUCKET_FRAMES as u64;
@@ -534,7 +553,10 @@ impl WaveformPyramid {
             let (prev_levels, cur_levels) = self.levels.split_at_mut(lvl);
             let prev = &prev_levels[lvl - 1];
             let cur = &mut cur_levels[0];
-            if child_last_frames == child_full_frames && child_count.is_multiple_of(MIP_RATIO) {
+            if child_last_frames == child_full_frames
+                && child_count.is_multiple_of(MIP_RATIO)
+                && child_start.is_multiple_of(MIP_RATIO)
+            {
                 let groups = prev[child_start..child_end].as_chunks::<MIP_RATIO>().0;
                 for (dst, &grp) in cur[parent_start..parent_end].iter_mut().zip(groups) {
                     *dst = PeakBucket::merge_4(grp);
@@ -542,7 +564,11 @@ impl WaveformPyramid {
             } else {
                 for p in 0..parent_count {
                     let c0 = (parent_start + p) * MIP_RATIO;
-                    let c1 = (c0 + MIP_RATIO).min(child_end);
+                    let c1 = if child_start.is_multiple_of(MIP_RATIO) {
+                        (c0 + MIP_RATIO).min(child_end)
+                    } else {
+                        (c0 + MIP_RATIO).min(prev.len())
+                    };
                     let is_tail_group = c1 == child_end && child_last_frames != child_full_frames;
                     let merged = if is_tail_group {
                         PeakBucket::merge_slice_weighted(
@@ -1384,6 +1410,45 @@ mod tests {
             seq.query_columns(start, end, px, &mut cols_seq);
             sparse.query_columns(start, end, px, &mut cols_sparse);
             assert_eq!(cols_sparse, cols_seq);
+        }
+    }
+
+    #[test]
+    fn write_quarter_block_i16_out_of_order_matches_sequential_push() {
+        let total = PYRAMID_BLOCK_FRAMES + QUARTER_BLOCK_FRAMES * 2 + 700;
+        let mut pcm = Vec::with_capacity(total * 2);
+        for i in 0..total {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let s = (((i.wrapping_mul(1_664_525)) >> 17) as i16) / 3;
+            pcm.push(s);
+            pcm.push(s.saturating_neg());
+        }
+
+        let mut seq = WaveformPyramid::new(48_000, 2).expect("seq");
+        seq.push_interleaved_i16(&pcm);
+        seq.finish();
+
+        let num_quarters = total.div_ceil(QUARTER_BLOCK_FRAMES);
+        let mut qpyr = WaveformPyramid::new(48_000, 2).expect("quarter");
+        qpyr.resize_for_frames(total as u64);
+        for q in (0..num_quarters).rev() {
+            let s = q * QUARTER_BLOCK_FRAMES * 2;
+            let e = ((q + 1) * QUARTER_BLOCK_FRAMES * 2).min(pcm.len());
+            qpyr.write_quarter_block_i16(q, &pcm[s..e]);
+        }
+        qpyr.finish();
+
+        assert_eq!(qpyr.total_frames(), seq.total_frames());
+        let mut cols_seq = Vec::new();
+        let mut cols_q = Vec::new();
+        for (start, end, px) in [
+            (0, total as u64, 512),
+            (0, total as u64, 8),
+            (QUARTER_BLOCK_FRAMES as u64, total as u64, 128),
+        ] {
+            seq.query_columns(start, end, px, &mut cols_seq);
+            qpyr.query_columns(start, end, px, &mut cols_q);
+            assert_eq!(cols_q, cols_seq);
         }
     }
 

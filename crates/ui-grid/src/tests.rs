@@ -422,10 +422,11 @@ fn compute_text_cps_counts_literal_backslashes() {
     assert_eq!(compute_text_cps(r"a\Nb", 0, 100), 2);
     assert_eq!(compute_text_cps(r"a\nb", 0, 100), 2);
     assert_eq!(compute_text_cps(r"a\hb", 0, 100), 2);
-    assert_eq!(compute_text_cps(r"a\xb", 0, 100), 4);
-    assert_eq!(compute_text_cps(r"a\\b", 0, 100), 4);
-    assert_eq!(compute_text_cps(r"a\", 0, 100), 2);
-    assert_eq!(compute_text_cps(r"a\{\i1}b", 0, 100), 3);
+    assert_eq!(compute_text_cps(r"a\xb", 0, 100), 3);
+    assert_eq!(compute_text_cps(r"a\b", 0, 100), 2);
+    assert_eq!(compute_text_cps(r"a\", 0, 100), 1);
+    assert_eq!(compute_text_cps(r"a\{\i1}b", 0, 100), 2);
+    assert_eq!(compute_text_cps("Naozumi...", 0, 102), 6);
 
     // Verify fused hydrate_row_text agrees with compute_text_cps.
     let cfg = GridDisplayConfig::default();
@@ -878,11 +879,21 @@ fn key_end_jumps_to_bottom_in_single_frame_on_large_script() {
     ));
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 320.0));
 
-    // Frame 1: top of grid.
-    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    // Warm up until ScrollArea's startup scrollbar fade settles cleanly.
+    for _ in 0..20 {
+        let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+    }
+    assert!(
+        !ctx.has_requested_repaint(),
+        "grid failed to settle idle: {:?}",
+        ctx.repaint_causes()
+    );
     assert!(state.spell.last_visible_range.contains(&0));
 
-    // Frame 2: press End -> settles at bottom row 4999 in one frame.
+    // Press End -> settles at bottom row 4999 in one frame with zero widget/grid/ScrollArea repaints.
     let end_key = vec![egui::Event::Key {
         key: Key::End,
         physical_key: None,
@@ -890,15 +901,56 @@ fn key_end_jumps_to_bottom_in_single_frame_on_large_script() {
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     }];
-    let (_, act) = run_grid_frame(&ctx, screen, end_key, &script, &mut state, None, &pal, &cat);
+    let (_, act_end) = run_grid_frame(&ctx, screen, end_key, &script, &mut state, None, &pal, &cat);
     assert_eq!(
-        act,
+        act_end,
         Some(GridAction::SelectionChanged { active: Some(4999) })
     );
     assert!(
         state.spell.last_visible_range.contains(&4999),
         "End key must bring last row into view immediately, got {:?}",
         state.spell.last_visible_range
+    );
+    // Advance one idle pass so egui swaps Frame N's `causes` into `ctx.repaint_causes()`.
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let end_causes = ctx.repaint_causes();
+    assert!(
+        end_causes.iter().all(|c| c.file.ends_with("context.rs")),
+        "Key::End queued unexpected widget/grid/ScrollArea repaint: {end_causes:?}"
+    );
+    for _ in 0..4 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    }
+    assert!(!ctx.has_requested_repaint());
+
+    // Press Home -> settles back at row 0 in one frame with zero widget/grid/ScrollArea repaints.
+    let home_key = vec![egui::Event::Key {
+        key: Key::Home,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let (_, act_home) = run_grid_frame(
+        &ctx, screen, home_key, &script, &mut state, None, &pal, &cat,
+    );
+    assert_eq!(
+        act_home,
+        Some(GridAction::SelectionChanged { active: Some(0) })
+    );
+    assert!(
+        state.spell.last_visible_range.contains(&0),
+        "Home key must bring first row into view immediately, got {:?}",
+        state.spell.last_visible_range
+    );
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let home_causes = ctx.repaint_causes();
+    assert!(
+        home_causes.iter().all(|c| c.file.ends_with("context.rs")),
+        "Key::Home queued unexpected widget/grid/ScrollArea repaint: {home_causes:?}"
     );
 }
 
@@ -1141,6 +1193,20 @@ fn vi_locale_emits_localized_grid_a11y_label() {
 }
 
 #[test]
+fn text_column_width_is_respected_and_not_overridden_by_avail_w() {
+    let mut state = SubtitleGridState::default();
+    let text_idx = SubtitleGridState::column_index(GridColumn::Text);
+    state.column_widths[text_idx] = 463.0;
+    let mut vis = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
+    let n = crate::render::compute_vis_cols_for_test(&state, 1280.0, false, &mut vis);
+    let text_col = vis[..n]
+        .iter()
+        .find(|(c, _, _, _)| *c == GridColumn::Text)
+        .expect("Text column visible");
+    assert!((text_col.3 - 463.0).abs() < 1e-3, "got {}", text_col.3);
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn top_visible_row_always_snapped_to_whole_row_for_non_multiple_viewport_heights() {
     let script = sample_script(40);
@@ -1288,4 +1354,163 @@ fn top_visible_row_always_snapped_to_whole_row_for_non_multiple_viewport_heights
     );
     assert_snapped(&state, "wheel down at bottom");
     assert!((state.model.scroll_y - expected_bottom_y).abs() < 0.01);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
+    let mut ascii_script = ScriptFile::new_default();
+    let sec = ascii_script.ensure_events_section_mut();
+    for i in 0..100u32 {
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 90),
+                format!(
+                    r"{{\an5}}Overflowing ASCII subtitle dialogue line number #{i} that easily exceeds 480 logical pixels wide across the grid"
+                ),
+            ),
+        );
+    }
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&ascii_script);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 420.0));
+
+    let clip_runs = |shapes: &[egui::epaint::ClippedShape]| -> usize {
+        let mut runs = 0usize;
+        let mut prev: Option<Rect> = None;
+        for cs in shapes {
+            if prev != Some(cs.clip_rect) {
+                runs += 1;
+                prev = Some(cs.clip_rect);
+            }
+        }
+        runs
+    };
+    let visit_texts = |shapes: &[egui::epaint::ClippedShape],
+                       f: &mut dyn FnMut(Rect, &egui::epaint::TextShape)| {
+        fn walk(clip: Rect, shape: &Shape, f: &mut dyn FnMut(Rect, &egui::epaint::TextShape)) {
+            match shape {
+                Shape::Text(ts) => f(clip, ts),
+                Shape::Vec(v) => {
+                    for s in v {
+                        walk(clip, s, f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in shapes {
+            walk(cs.clip_rect, &cs.shape, f);
+        }
+    };
+
+    // Frame 1: warm up scroll viewport; Frame 2: Key::End cold-scrolls to bottom rows so
+    // `fast_ascii` renders all visible Text rows and stops cleanly at col_w without per-row clips.
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &ascii_script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let end_key = vec![egui::Event::Key {
+        key: Key::End,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let (out_ascii, _) = run_grid_frame(
+        &ctx,
+        screen,
+        end_key,
+        &ascii_script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let ascii_runs = clip_runs(&out_ascii.shapes);
+    assert!(
+        ascii_runs <= 8,
+        "overflowing ASCII cells fragmented painter into {ascii_runs} clip runs (expected O(1) <= 8)"
+    );
+    let text_col_right = 8.0 + 40.0 + 74.0 + 74.0 + 34.0 + 92.0 + 480.0;
+    let mut checked_ascii_glyphs = 0usize;
+    visit_texts(&out_ascii.shapes, &mut |_clip, ts| {
+        if ts.pos.y > 30.0 && ts.pos.x > 312.0 {
+            checked_ascii_glyphs += 1;
+            assert!(
+                ts.pos.x + ts.galley.size().x <= text_col_right + 1.0,
+                "ASCII glyph overflowed Text column right edge: {} + {} > {}",
+                ts.pos.x,
+                ts.galley.size().x,
+                text_col_right
+            );
+        }
+    });
+    assert!(
+        checked_ascii_glyphs > 20,
+        "expected overflowing ASCII glyphs to be painted"
+    );
+
+    // Non-ASCII overflowing rows (Galley path) must batch into one column clip instead of 1/row.
+    let mut non_ascii_script = ScriptFile::new_default();
+    let nsec = non_ascii_script.ensure_events_section_mut();
+    for i in 0..100u32 {
+        nsec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 90),
+                format!(
+                    "Phụ đề tiếng Việt rất dài vượt quá bốn trăm tám mươi pixel chiều ngang ở dòng số #{i} (Ầ, ữ, ỗ)"
+                ),
+            ),
+        );
+    }
+    state.sync_from_script(&non_ascii_script);
+    let (out_non_ascii, _) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &non_ascii_script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let non_ascii_runs = clip_runs(&out_non_ascii.shapes);
+    assert!(
+        non_ascii_runs <= ascii_runs + 2,
+        "overflowing non-ASCII cells fragmented painter into {non_ascii_runs} clip runs (ascii={ascii_runs})"
+    );
+    let mut checked_non_ascii = 0usize;
+    visit_texts(&out_non_ascii.shapes, &mut |clip, ts| {
+        if ts.pos.y > 30.0 && ts.pos.x > 312.0 {
+            checked_non_ascii += 1;
+            assert!(
+                clip.max.x <= text_col_right + 1.0,
+                "non-ASCII galley clip rect missed Text column edge: {} > {}",
+                clip.max.x,
+                text_col_right
+            );
+        }
+    });
+    assert!(
+        checked_non_ascii >= 10,
+        "expected non-ASCII overflowing rows"
+    );
 }

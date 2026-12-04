@@ -568,9 +568,17 @@ fn hybrid_with_store_opens_exact_directly_the_second_time() {
     assert!(matches!(h.wait_upgrade(), UpgradeStatus::Switched));
     drop(h);
     assert!(store.has_index(clip));
-    let h2 = HybridVideo::open(clip, &opts, &cancel, |_, _| {}).expect("cached open");
+    let mut h2 = HybridVideo::open(clip, &opts, &cancel, |_, _| {}).expect("cached open");
     assert_eq!(h2.kind(), ProviderKind::BestSource);
     assert!(!h2.is_indexing());
+    assert!(h2.index_progress().is_none());
+    assert!(matches!(h2.wait_upgrade(), UpgradeStatus::Done));
+    assert!(matches!(h2.poll_audio(), AudioUpgradeStatus::Ready));
+    let mut aud = h2.take_audio().expect("cached audio attached");
+    let mut pcm = Vec::new();
+    aud.samples_into(0, 256, &mut pcm)
+        .expect("read cached audio samples");
+    assert_eq!(pcm.len(), 256 * aud.audio_info().frame_bytes());
 }
 
 #[test]
@@ -1069,4 +1077,298 @@ fn instant_transport_stream_keeps_distant_preview_approximate() {
         .decode_frame_into(75, &mut pixels)
         .expect("verified seek");
     assert!(video.decoded_frame_exact(75));
+}
+
+#[test]
+fn eac3_downmix_metadata_is_extracted_by_streaming_and_bestsource() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("eac3-downmix");
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let path = dir.join("eac3_51_dm.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=1",
+        "-af",
+        "pan=5.1(side)|c0=c0|c1=c0|c2=c0|c3=0.5*c0|c4=0.7*c0|c5=0.4*c0",
+        "-c:a",
+        "eac3",
+        "-center_mixlev",
+        "0.5946035",
+        "-surround_mixlev",
+        "0.5000000",
+        path.to_str().expect("fixture path"),
+    ]);
+
+    let stream = media::StreamingAudio::open(&path).expect("stream eac3");
+    let dm = stream
+        .info()
+        .downmix_info
+        .expect("streaming eac3 AV_FRAME_DATA_DOWNMIX_INFO");
+    assert!((dm.center_mix_level - 0.5946).abs() < 0.02, "{dm:?}");
+    assert!((dm.surround_mix_level - 0.50).abs() < 0.02, "{dm:?}");
+    assert!(dm.lfe_mix_level.abs() < 0.01, "{dm:?}");
+
+    let cancel = AtomicBool::new(false);
+    let bs = BestSourceAudio::open_with_progress(&path, &no_cache(), &cancel, |_, _| {})
+        .expect("bestsource eac3");
+    let bs_dm = bs
+        .audio_info()
+        .downmix_info
+        .expect("bestsource eac3 AV_FRAME_DATA_DOWNMIX_INFO");
+    assert!((bs_dm.center_mix_level - dm.center_mix_level).abs() < 0.01);
+    assert!((bs_dm.surround_mix_level - dm.surround_mix_level).abs() < 0.01);
+}
+
+#[test]
+fn h264_long_gop_seeks_at_frame_43_and_136_match_sequential() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("h264-gop48-seek");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let path = dir.join("gop48.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=24",
+        "-frames:v",
+        "160",
+        "-c:v",
+        "libopenh264",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "48",
+        path.to_str().expect("fixture path"),
+    ]);
+
+    let cache_dir = dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let opts = BestSourceOptions {
+        cache: IndexCache::Dir(cache_dir),
+        ..BestSourceOptions::default()
+    };
+
+    let mut seq =
+        BestSourceProvider::open_with_progress(&path, &opts, &AtomicBool::new(false), |_, _| {})
+            .expect("initial open");
+    assert_eq!(seq.info().num_frames, 160);
+    assert_eq!(seq.info().keyframes, [0, 48, 96, 144]);
+
+    let mut rgba = Vec::new();
+    let mut ref_frames = Vec::with_capacity(160);
+    for frame in 0..160 {
+        let pts = seq
+            .decode_frame_into(frame, &mut rgba)
+            .expect("sequential frame");
+        ref_frames.push((pts, checksum(&rgba)));
+    }
+    drop(seq);
+
+    let mut seek = BestSourceProvider::open_cached_only(&path, &opts).expect("open cached");
+    assert_eq!(seek.info().keyframes, [0, 48, 96, 144]);
+    for &target in &[150, 43, 136, 0, 96, 43, 136] {
+        let pts = seek
+            .decode_frame_into(target, &mut rgba)
+            .expect("software seek frame");
+        assert_eq!(
+            (pts, checksum(&rgba)),
+            ref_frames[target],
+            "sw frame {target}"
+        );
+    }
+
+    // Exercise D3D11VA cold-GOP seeks below frame 100 (frame 43 -> gop 0, frame 136 -> gop 96)
+    // whenever a Windows GPU D3D11VA adapter is present on the test machine.
+    if let Ok(display) = seek.decode_d3d11(0) {
+        assert_eq!(display.pts_ms, ref_frames[0].0);
+        for &target in &[150, 43, 136, 44, 137, 43, 136] {
+            let display = seek.decode_d3d11(target).expect("D3D11VA seek frame");
+            assert_eq!(
+                (display.width, display.height, display.pts_ms),
+                (160, 120, ref_frames[target].0),
+                "d3d11 frame {target}"
+            );
+        }
+    }
+}
+
+fn assert_quick_yuv_frame0(
+    dir: &Path,
+    name: &str,
+    encoder: &str,
+    extra: &[&str],
+    expected_depth: u32,
+) {
+    let path = dir.join(format!("{name}.mkv"));
+    let mut args = vec![
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=24",
+        "-frames:v",
+        "8",
+        "-c:v",
+        encoder,
+        "-enc_time_base",
+        "1:1000",
+    ];
+    args.extend_from_slice(extra);
+    args.push(path.to_str().expect("utf8 path"));
+    run_ffmpeg(&args);
+
+    let mut bs = open_bs(&path);
+    let map = bs.time_map().expect("bs time_map").clone();
+    let raw_pts = bs.info().frame_pts_ms.clone();
+    let mut planar = PlanarFrame::default();
+    bs.decode_planar_into(0, &mut planar)
+        .expect("bs planar frame 0");
+
+    let mut quick = QuickVideo::open(&path, -1, 0).expect("quick open");
+    assert!(
+        quick
+            .apply_packet_map(map, &raw_pts, (1, 1000))
+            .expect("apply packet map")
+    );
+
+    {
+        let display = quick
+            .decode_d3d11(0)
+            .expect("frame 0 d3d11 fast path")
+            .expect("frame 0 display pack present without D3D11VA reopen");
+        assert_eq!(display.depth, expected_depth, "{name} bit depth");
+        assert_eq!((display.width, display.height), (160, 120));
+        assert_eq!(display.pts_ms, raw_pts[0]);
+
+        let (mut y_packed, mut uv_packed) = (Vec::new(), Vec::new());
+        display.planes[0].copy_packed_to(&mut y_packed);
+        display.planes[1].copy_packed_to(&mut uv_packed);
+
+        if expected_depth == 8 {
+            assert_eq!(y_packed, planar.planes[0], "{name} NV12 Y plane parity");
+            assert_eq!(uv_packed.len(), planar.planes[1].len() * 2);
+            for (i, (&u, &v)) in planar.planes[1]
+                .iter()
+                .zip(planar.planes[2].iter())
+                .enumerate()
+            {
+                assert_eq!(uv_packed[2 * i], u, "{name} NV12 U[{i}]");
+                assert_eq!(uv_packed[2 * i + 1], v, "{name} NV12 V[{i}]");
+            }
+        } else {
+            assert_eq!(y_packed.len(), planar.planes[0].len());
+            for (i, (packed_bytes, ref_bytes)) in y_packed
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(planar.planes[0].as_chunks::<2>().0.iter())
+                .enumerate()
+            {
+                let got = u16::from_le_bytes(*packed_bytes);
+                let expected = (u16::from_le_bytes(*ref_bytes) & 0x3FF) << 6;
+                assert_eq!(got, expected, "{name} P010 Y[{i}]");
+            }
+            assert_eq!(uv_packed.len(), planar.planes[1].len() * 2);
+            let u_ref = planar.planes[1].as_chunks::<2>().0;
+            let v_ref = planar.planes[2].as_chunks::<2>().0;
+            let uv_got = uv_packed.as_chunks::<2>().0;
+            for (i, (&u_b, &v_b)) in u_ref.iter().zip(v_ref.iter()).enumerate() {
+                let got_u = u16::from_le_bytes(uv_got[2 * i]);
+                let got_v = u16::from_le_bytes(uv_got[2 * i + 1]);
+                assert_eq!(
+                    got_u,
+                    (u16::from_le_bytes(u_b) & 0x3FF) << 6,
+                    "{name} P010 U[{i}]"
+                );
+                assert_eq!(
+                    got_v,
+                    (u16::from_le_bytes(v_b) & 0x3FF) << 6,
+                    "{name} P010 V[{i}]"
+                );
+            }
+        }
+    }
+
+    // When hardware D3D11VA is available, stepping past frame 0 must cleanly transition
+    // into the hardware Display decoder without resetting or failing.
+    if let Ok(Some(f1)) = quick.decode_d3d11(1) {
+        assert_eq!((f1.width, f1.height, f1.pts_ms), (160, 120, raw_pts[1]));
+    }
+}
+
+#[test]
+fn quick_video_frame_zero_yuv_pack_matches_planar_nv12_and_p010() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("quick-frame0-yuv");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+
+    for &(name, encoder, extra, expected_depth) in &[
+        (
+            "nv12",
+            "libopenh264",
+            &["-pix_fmt", "yuv420p", "-g", "6"][..],
+            8,
+        ),
+        (
+            "p010",
+            "libaom-av1",
+            &["-cpu-used", "8", "-pix_fmt", "yuv420p10le", "-g", "4"][..],
+            10,
+        ),
+    ] {
+        assert_quick_yuv_frame0(&dir, name, encoder, extra, expected_depth);
+    }
+}
+
+#[test]
+fn open_cached_only_eager_d3d11_interoperates_with_sw_fallback() {
+    let Some(clip) = cfr_clip() else { return };
+    let cache_dir = work_dir().join("cached-eager-d3d11");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let opts = BestSourceOptions {
+        cache: IndexCache::Dir(cache_dir),
+        ..BestSourceOptions::default()
+    };
+
+    let bs =
+        BestSourceProvider::open_with_progress(clip, &opts, &AtomicBool::new(false), |_, _| {})
+            .expect("seed index cache");
+    drop(bs);
+
+    let mut cached = BestSourceProvider::open_cached_only(clip, &opts).expect("open cached");
+    let expected_pts = cached.info().frame_pts_ms.clone();
+    let mut sw0 = Vec::new();
+    let mut sw1 = Vec::new();
+    let p0 = cached.decode_frame_into(0, &mut sw0).expect("sw frame 0");
+    assert_eq!(p0, expected_pts[0]);
+
+    let has_d3d11 = if let Ok(d0) = cached.decode_d3d11(0) {
+        assert_eq!(
+            (d0.width, d0.height, d0.pts_ms),
+            (320, 240, expected_pts[0])
+        );
+        true
+    } else {
+        false
+    };
+    if has_d3d11 {
+        // Switching back to software decode and then returning to D3D11VA must keep parity.
+        let p1 = cached.decode_frame_into(1, &mut sw1).expect("sw frame 1");
+        assert_eq!(p1, expected_pts[1]);
+        let d2 = cached.decode_d3d11(2).expect("d3d11 resume frame 2");
+        assert_eq!(
+            (d2.width, d2.height, d2.pts_ms),
+            (320, 240, expected_pts[2])
+        );
+    }
 }

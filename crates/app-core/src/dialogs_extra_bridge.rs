@@ -234,12 +234,11 @@ fn load_with_stamp(
     decoded_text: &str,
     stamp: DiskStamp,
 ) -> Result<(), AppError> {
-    let ext = path
+    if path
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if ext == "srt" {
+        .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+    {
         let script = if decoded_text.trim().is_empty() {
             ScriptFile::new_default()
         } else {

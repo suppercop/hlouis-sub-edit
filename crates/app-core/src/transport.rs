@@ -35,6 +35,13 @@ const ACTIVITY_DEBOUNCE_NS: u64 = 100_000_000;
 /// Maximum number of earlier non-active overlapping lines pulled in for ASS transitive collisions.
 const MAX_TRANSITIVE_COLLISION_EXTRA: usize = 32;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveLinePlayback {
+    line_index: usize,
+    start_ms: i64,
+    end_ms: i64,
+}
+
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[derive(Debug, Default)]
 pub struct TransportState {
@@ -61,6 +68,7 @@ pub struct TransportState {
     /// Wall-clock playback started by an audio-only action (no video attached).
     pending_audio: Option<TimeRangeMs>,
     pub audio_only_end_ms: Option<i64>,
+    active_line_play: Option<ActiveLinePlayback>,
 }
 
 impl TransportState {
@@ -73,6 +81,7 @@ impl TransportState {
         self.playback_script_revision = None;
         self.snippet_cache_rev = None;
         self.requested_frame = None;
+        self.active_line_play = None;
     }
 }
 
@@ -679,12 +688,98 @@ impl EditorApp {
         {
             self.maybe_kickoff_vad_for_audio();
         }
+        self.sync_active_line_play_end(clock);
         if self.transport.audio_running
             && let Some(pos) = self.audio.as_ref().and_then(|a| a.position_ms())
             && let Some(pb) = self.shell.playback.as_mut()
             && pb.is_playing()
         {
             pb.update_audio_clock(pos, clock.now_ns());
+        }
+    }
+
+    fn arm_active_line_play(&mut self, line_index: usize, start_ms: i64, end_ms: i64) {
+        self.transport.active_line_play = Some(ActiveLinePlayback {
+            line_index,
+            start_ms: start_ms.max(0),
+            end_ms: end_ms.max(0),
+        });
+    }
+
+    /// Synchronizes an active `Play current line` range end with the tracked subtitle line's
+    /// latest timing (extending seamlessly or stopping cleanly if shortened behind the playhead).
+    pub fn sync_active_line_play_end(&mut self, clock: &dyn Clock) {
+        let Some(active) = self.transport.active_line_play else {
+            return;
+        };
+        let pb_playing = self
+            .shell
+            .playback
+            .as_ref()
+            .is_some_and(playback::PlaybackController::is_playing);
+        let audio_active = self.transport.audio_running
+            && (self
+                .audio
+                .as_ref()
+                .is_some_and(|a| a.position_ms().is_some() || a.play_pending())
+                || self.transport.pending_audio.is_some());
+        if !pb_playing && !audio_active && self.transport.pending_audio.is_none() {
+            self.transport.active_line_play = None;
+            return;
+        }
+        let Some((cur_idx, new_start_ms, new_end_ms)) = self.active_event_times() else {
+            self.transport.active_line_play = None;
+            return;
+        };
+        if cur_idx != active.line_index {
+            self.transport.active_line_play = None;
+            return;
+        }
+        if new_end_ms == active.end_ms && new_start_ms == active.start_ms {
+            return;
+        }
+        if new_end_ms <= new_start_ms {
+            self.stop_playback();
+            return;
+        }
+        let cur_ms = self
+            .audio
+            .as_ref()
+            .and_then(|a| a.position_ms())
+            .or_else(|| {
+                self.shell
+                    .playback
+                    .as_ref()
+                    .filter(|pb| pb.is_playing())
+                    .map(playback::PlaybackController::current_time_ms)
+            });
+        if let Some(pos_ms) = cur_ms
+            && pos_ms >= new_end_ms
+        {
+            self.stop_playback();
+            return;
+        }
+        if let Some(ref mut lp) = self.transport.active_line_play {
+            lp.start_ms = new_start_ms;
+            lp.end_ms = new_end_ms;
+        }
+        if let Some(pb) = self.shell.playback.as_mut()
+            && pb.is_playing()
+        {
+            pb.set_range_end_ms(new_end_ms, clock);
+            if !pb.is_playing() {
+                self.stop_playback();
+                return;
+            }
+        }
+        if let Some(a) = self.audio.as_mut() {
+            a.set_end_ms(new_end_ms);
+        }
+        if let Some(ref mut pending) = self.transport.pending_audio {
+            pending.end_ms = new_end_ms;
+        }
+        if self.transport.audio_running {
+            self.transport.audio_only_end_ms = Some(new_end_ms);
         }
     }
 
@@ -737,6 +832,7 @@ impl EditorApp {
     /// Starts audible playback of `[start_ms, end_ms]` and (when a video is attached) moves the
     /// playback controller to the same range so picture and sound run together.
     pub fn play_range(&mut self, start_ms: i64, end_ms: i64, clock: &dyn Clock) {
+        self.transport.active_line_play = None;
         self.shell.audio.user_scrolled_during_playback = false;
         let start_ms = start_ms.max(0);
         let end_ms = end_ms.max(start_ms.saturating_add(1));
@@ -780,6 +876,7 @@ impl EditorApp {
         self.transport.audio_running = false;
         self.transport.pending_audio = None;
         self.transport.audio_only_end_ms = None;
+        self.transport.active_line_play = None;
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.pause();
         }
@@ -804,14 +901,16 @@ impl EditorApp {
                         .audio
                         .as_ref()
                         .map_or(i64::MAX / 4, |a| a.duration_ms());
+                    self.transport.active_line_play = None;
                     self.start_audio(t, end);
                 } else {
                     self.stop_audio_only();
                 }
             }
             VideoPanelAction::PlayLine => {
-                if let Some((_, s, e)) = self.active_event_times() {
+                if let Some((idx, s, e)) = self.active_event_times() {
                     self.play_range(s, e, clock);
+                    self.arm_active_line_play(idx, s, e);
                 }
             }
             VideoPanelAction::Stop | VideoPanelAction::StepFrame(_) => self.stop_audio_only(),
@@ -831,6 +930,7 @@ impl EditorApp {
                         .audio
                         .as_ref()
                         .map_or(i64::MAX / 4, |a| a.duration_ms());
+                    self.transport.active_line_play = None;
                     self.start_audio(t, end);
                 }
             }
@@ -843,6 +943,7 @@ impl EditorApp {
     fn stop_audio_only(&mut self) {
         self.transport.pending_audio = None;
         self.transport.audio_only_end_ms = None;
+        self.transport.active_line_play = None;
         if let Some(a) = self.audio.as_mut() {
             a.stop();
         }
@@ -867,6 +968,11 @@ impl EditorApp {
             AudioPanelAction::Play(kind) => {
                 if let Some(r) = self.range_for(kind) {
                     self.play_range(r.start_ms, r.end_ms, clock);
+                    if kind == PlayRangeKind::CurrentLine
+                        && let Some((idx, s, e)) = self.active_event_times()
+                    {
+                        self.arm_active_line_play(idx, s, e);
+                    }
                 }
             }
             AudioPanelAction::PlayToEnd => {
@@ -878,6 +984,8 @@ impl EditorApp {
             AudioPanelAction::Commit => {
                 if let Err(e) = self.execute_command("audio/commit") {
                     self.notify_error(format!("Commit failed: {e}"));
+                } else {
+                    self.sync_active_line_play_end(clock);
                 }
             }
             AudioPanelAction::CommitAndNext => {
@@ -926,6 +1034,7 @@ impl EditorApp {
             }
             AudioPanelAction::SelectionChanged(_) => {
                 if self.shell.audio.auto_commit
+                    && self.shell.audio.dragging.is_none()
                     && let Err(e) = self.execute_command("audio/commit")
                 {
                     self.notify_error(format!("Commit failed: {e}"));
@@ -974,6 +1083,7 @@ impl EditorApp {
     /// Handles command IDs the shell forwards (open/save/audio...). Failures are always shown.
     fn handle_pending_commands(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         let cmds = std::mem::take(&mut self.shell.pending_commands);
+        let ran = !cmds.is_empty();
         for cmd in cmds {
             let res = self.run_host_command(&cmd, ctx, clock);
             if let Err(e) = res {
@@ -992,6 +1102,9 @@ impl EditorApp {
                     self.notify_error(format!("{cmd}: {e}"));
                 }
             }
+        }
+        if ran {
+            ctx.request_repaint();
         }
     }
 
@@ -1317,7 +1430,15 @@ impl EditorApp {
             self.handle_video_action(act, clock);
         }
         if let Some(act) = self.shell.last_audio_action.take() {
-            self.handle_audio_action(act, clock);
+            let already_applied = matches!(
+                act,
+                AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut
+            ) && self.shell.dialogue_timing.selection_ms()
+                == self.shell.audio.active_selection;
+            if !already_applied {
+                self.handle_audio_action(act, clock);
+            }
+            // handled above
         }
 
         // Playback ended (range finished or user paused): silence the audio.

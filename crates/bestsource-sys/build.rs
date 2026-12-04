@@ -58,10 +58,15 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        bs.join("videosource.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         bs.join("audiosource.cpp").display()
     );
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set"));
+    patch_video_header(&bs.join("videosource.h"), &out_dir);
     let patched_video = patch_videosource(&bs.join("videosource.cpp"), &out_dir);
     patch_audio_header(&bs.join("audiosource.h"), &out_dir);
     let patched_audio = patch_audiosource(&bs.join("audiosource.cpp"), &out_dir);
@@ -155,7 +160,7 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n#include <algorithm>\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nbool CanIdentifyAnchorByPts() noexcept;\nbool ShouldSkipD3D11Readback(int64_t frame_pts) noexcept;\nint TransferD3D11Frame(AVFrame *dst, const AVFrame *hw_frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}\n\nnamespace bs_d3d11_anchor {\nusing LookupFn = bool (*)(const void *ctx, int64_t pts, uint8_t *out_hash, size_t out_len);\ninline thread_local LookupFn g_lookup_fn = nullptr;\ninline thread_local const void *g_lookup_ctx = nullptr;\nstruct ScopedLookup {\n    LookupFn PrevFn = g_lookup_fn;\n    const void *PrevCtx = g_lookup_ctx;\n    ScopedLookup(LookupFn Fn, const void *Ctx) noexcept {\n        g_lookup_fn = Fn;\n        g_lookup_ctx = Ctx;\n    }\n    ~ScopedLookup() {\n        g_lookup_fn = PrevFn;\n        g_lookup_ctx = PrevCtx;\n    }\n};\n}",
+        "#include \"version.h\"\n#include <algorithm>\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nbool CanIdentifyAnchorByPts() noexcept;\nbool ShouldSkipD3D11Readback(int64_t frame_pts) noexcept;\nint TransferD3D11Frame(AVFrame *dst, const AVFrame *hw_frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}\n\nnamespace bs_d3d11_anchor {\nusing LookupFn = bool (*)(const void *ctx, int64_t pts, uint8_t *out_hash, size_t out_len);\ninline thread_local LookupFn g_lookup_fn = nullptr;\ninline thread_local const void *g_lookup_ctx = nullptr;\nstruct ScopedLookup {\n    LookupFn PrevFn = g_lookup_fn;\n    const void *PrevCtx = g_lookup_ctx;\n    ScopedLookup(LookupFn Fn, const void *Ctx) noexcept {\n        g_lookup_fn = Fn;\n        g_lookup_ctx = Ctx;\n    }\n    ~ScopedLookup() {\n        g_lookup_fn = PrevFn;\n        g_lookup_ctx = PrevCtx;\n    }\n};\ninline thread_local bool g_allow_nonref_skip = true;\nstruct ScopedDisableNonRefSkip {\n    bool Prev = g_allow_nonref_skip;\n    ScopedDisableNonRefSkip() noexcept { g_allow_nonref_skip = false; }\n    ~ScopedDisableNonRefSkip() { g_allow_nonref_skip = Prev; }\n};\n}",
         "videosource hooks decl",
     );
     patch_once(
@@ -202,7 +207,7 @@ fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
         "    const AVHWDeviceType Type = GPU ?",
-        "    if (auto *Device = bs_shim_hooks::D3D11Device()) {\n        SharedHWDevice = Device;\n        Threads = 1;\n        HWDeviceName = \"d3d11va\";\n    }\n    const AVHWDeviceType Type = (GPU || SharedHWDevice) ?",
+        "    if (auto *Device = bs_shim_hooks::D3D11Device()) {\n        SharedHWDevice = Device;\n        Threads = 1;\n        HWDeviceName = \"d3d11va\";\n    } else if (!GPU) {\n        SharedHWDevice = nullptr;\n    }\n    const AVHWDeviceType Type = (GPU || SharedHWDevice) ?",
         "D3D11VA display decoder",
     );
     patch_once(
@@ -257,8 +262,44 @@ fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
         "            Decoder->SkipFrames(N - PreRoll - FrameNumber);",
-        "            Decoder->SkipFrames(FirstOutput - FrameNumber);",
+        "            const int64_t D3D11Margin = (bs_d3d11_anchor::g_allow_nonref_skip &&\n                bs_shim_hooks::D3D11Device() && bs_shim_hooks::CanIdentifyAnchorByPts())\n                ? Decoder->D3D11SkipMarginFrames() : -1;\n            bool UsedNonRefSkip = false;\n            if (D3D11Margin > 0 && FirstOutput - FrameNumber >= D3D11Margin + 2 &&\n                FrameNumber >= 0 && FirstOutput < static_cast<int64_t>(TrackIndex.Frames.size())) {\n                bool MonotonicRange = TrackIndex.Frames[FrameNumber].PTS != AV_NOPTS_VALUE;\n                for (int64_t k = FrameNumber + 1; MonotonicRange && k <= FirstOutput; ++k) {\n                    if (TrackIndex.Frames[k].PTS == AV_NOPTS_VALUE ||\n                        TrackIndex.Frames[k].PTS <= TrackIndex.Frames[k - 1].PTS)\n                        MonotonicRange = false;\n                }\n                if (MonotonicRange) {\n                    const int64_t MarginFrame = FirstOutput - D3D11Margin;\n                    if (!Decoder->SkipNonRefD3D11(\n                            TrackIndex.Frames[MarginFrame].PTS,\n                            TrackIndex.Frames[FirstOutput - 1].PTS,\n                            FirstOutput)) {\n                        Decoder.reset();\n                        bs_d3d11_anchor::ScopedDisableNonRefSkip DisableSkip;\n                        return (SeekFrame >= 0) ? GetFrameInternal(N)\n                                                : GetFrameLinearInternal(N, -1, Depth, true);\n                    }\n                    UsedNonRefSkip = true;\n                }\n            }\n            if (!UsedNonRefSkip)\n                Decoder->SkipFrames(FirstOutput - FrameNumber);",
         "D3D11VA skip to requested frame",
+    );
+    patch_once(
+        text,
+        "bool LWVideoDecoder::SkipFrames(int64_t Count) {\n    while (Count-- > 0) {\n        if (DecodeSuccess) {\n            DecodeSuccess = DecodeNextFrame(true);\n            if (DecodeSuccess)\n                CurrentFrame++;\n        } else {\n            break;\n        }\n    }\n    return DecodeSuccess;\n}",
+        "bool LWVideoDecoder::SkipFrames(int64_t Count) {\n    while (Count-- > 0) {\n        if (DecodeSuccess) {\n            DecodeSuccess = DecodeNextFrame(true);\n            if (DecodeSuccess)\n                CurrentFrame++;\n        } else {\n            break;\n        }\n    }\n    return DecodeSuccess;\n}\n\nint64_t LWVideoDecoder::D3D11SkipMarginFrames() const noexcept {\n    if (!HWMode || !DecodeSuccess || !CodecContext || CodecContext->has_b_frames <= 0)\n        return -1;\n    if (CodecContext->codec_id != AV_CODEC_ID_H264 && CodecContext->codec_id != AV_CODEC_ID_HEVC)\n        return -1;\n    return std::clamp<int64_t>(static_cast<int64_t>(CodecContext->has_b_frames) * 2 + 2, 4, 10);\n}\n\nbool LWVideoDecoder::SkipNonRefD3D11(int64_t MarginPts, int64_t PrevTargetPts, int64_t TargetFrame) {\n    if (!HWMode || !DecodeSuccess || !CodecContext)\n        return false;\n    struct ScopedSkipDefault {\n        AVCodecContext *Ctx;\n        AVDiscard Prev;\n        ~ScopedSkipDefault() { Ctx->skip_frame = Prev; }\n    } Guard{ CodecContext, CodecContext->skip_frame };\n\n    CodecContext->skip_frame = AVDISCARD_NONREF;\n    int64_t LastPts = AV_NOPTS_VALUE;\n    while (DecodeSuccess) {\n        DecodeSuccess = DecodeNextFrame(true);\n        if (!DecodeSuccess || !HWFrame)\n            return false;\n        LastPts = HWFrame->pts;\n        if (LastPts != AV_NOPTS_VALUE && LastPts >= MarginPts)\n            break;\n    }\n    CodecContext->skip_frame = Guard.Prev;\n    if (LastPts == AV_NOPTS_VALUE || LastPts > PrevTargetPts)\n        return false;\n    while (LastPts < PrevTargetPts && DecodeSuccess) {\n        DecodeSuccess = DecodeNextFrame(true);\n        if (!DecodeSuccess || !HWFrame)\n            return false;\n        LastPts = HWFrame->pts;\n        if (LastPts == AV_NOPTS_VALUE || LastPts > PrevTargetPts)\n            return false;\n    }\n    if (LastPts != PrevTargetPts)\n        return false;\n    CurrentFrame = TargetFrame;\n    return true;\n}",
+        "D3D11VA non-reference frame skip",
+    );
+    patch_once(
+        text,
+        "    for (int64_t i = N - PreRoll; i >= 100; i--) {",
+        "    for (int64_t i = N - PreRoll; i >= (bs_shim_hooks::D3D11Device() ? 0 : 100); i--) {",
+        "D3D11VA seek threshold in GetSeekFrame",
+    );
+    patch_once(
+        text,
+        "    if (!Decoder->Seek(TrackIndex.Frames[SeekFrame].PTS)) {\n        BSDebugPrint(\"Unseekable file\", N);\n        SetLinearMode();\n        return GetFrameLinearInternal(N);",
+        "    if (!Decoder->Seek(TrackIndex.Frames[SeekFrame].PTS)) {\n        BSDebugPrint(\"Unseekable file\", N);\n        if (SeekFrame == 0 && bs_shim_hooks::D3D11Device()) {\n            Decoder.reset();\n            return GetFrameLinearInternal(N, -1, Depth, true);\n        }\n        SetLinearMode();\n        return GetFrameLinearInternal(N);",
+        "D3D11VA frame-0 seek fallback without LinearMode",
+    );
+    patch_once(
+        text,
+        "            int64_t SeekFrameNext = GetSeekFrame(SeekFrame - 100);\n            BSDebugPrint(\"Retrying seeking with\", N, SeekFrameNext);\n            if (SeekFrameNext < 100) { // #2 again",
+        "            int64_t SeekFrameNext = GetSeekFrame(SeekFrame - (bs_shim_hooks::D3D11Device() ? 1 : 100));\n            BSDebugPrint(\"Retrying seeking with\", N, SeekFrameNext);\n            if (SeekFrameNext < (bs_shim_hooks::D3D11Device() ? 0 : 100)) { // #2 again",
+        "D3D11VA retry seek step in SeekAndDecode",
+    );
+    patch_once(
+        text,
+        "    if (SeekFrame < 100)\n        return GetFrameLinearInternal(N);\n\n    // # 1 A suitable linear decoder exists and seeking is out of the question\n    for (int i = 0; i < MaxUsedVideoDecoders; i++) {\n        if (Decoders[i] && Decoders[i]->GetFrameNumber() <= N && Decoders[i]->GetFrameNumber() >= SeekFrame)\n            return GetFrameLinearInternal(N);\n    }",
+        "    if (SeekFrame < (bs_shim_hooks::D3D11Device() ? 0 : 100))\n        return GetFrameLinearInternal(N);\n\n    // # 1 A suitable linear decoder exists and seeking is out of the question\n    bool HasEmptySlot = false;\n    for (int i = 0; i < MaxUsedVideoDecoders; i++) {\n        if (!Decoders[i])\n            HasEmptySlot = true;\n        else if (Decoders[i]->GetFrameNumber() <= N && Decoders[i]->GetFrameNumber() >= SeekFrame)\n            return GetFrameLinearInternal(N);\n    }\n    if (SeekFrame == 0 && HasEmptySlot)\n        return GetFrameLinearInternal(N);",
+        "D3D11VA seek threshold in GetFrameInternal",
+    );
+    patch_once(
+        text,
+        "                        int64_t SeekFrameNext = GetSeekFrame(SeekFrame - 100);\n                        BSDebugPrint(\"Retrying seeking with\", N, SeekFrameNext);\n                        if (SeekFrameNext < 100) { // #2 again",
+        "                        int64_t SeekFrameNext = GetSeekFrame(SeekFrame - (bs_shim_hooks::D3D11Device() ? 1 : 100));\n                        BSDebugPrint(\"Retrying seeking with\", N, SeekFrameNext);\n                        if (SeekFrameNext < (bs_shim_hooks::D3D11Device() ? 0 : 100)) { // #2 again",
+        "D3D11VA retry seek step in GetFrameLinearInternal",
     );
     patch_once(
         text,
@@ -307,6 +348,19 @@ fn patch_d3d11(text: &mut String) {
                            TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame))) {",
         "D3D11VA skip the hash on timestamp-matched sequential playback",
     );
+}
+
+fn patch_video_header(video_header: &Path, out_dir: &Path) {
+    let mut header = std::fs::read_to_string(video_header)
+        .expect("read videosource.h")
+        .replace("\r\n", "\n");
+    patch_once(
+        &mut header,
+        "    [[nodiscard]] AVFrame *GetNextFrame();\n    bool SkipFrames(int64_t Count);",
+        "    [[nodiscard]] AVFrame *GetNextFrame();\n    bool SkipFrames(int64_t Count);\n    [[nodiscard]] int64_t D3D11SkipMarginFrames() const noexcept;\n    bool SkipNonRefD3D11(int64_t MarginPts, int64_t PrevTargetPts, int64_t TargetFrame);",
+        "videosource D3D11 skip declarations",
+    );
+    std::fs::write(out_dir.join("videosource.h"), header).expect("write patched videosource.h");
 }
 
 fn patch_audio_header(audio_header: &Path, out_dir: &Path) {

@@ -380,6 +380,7 @@ struct WorkerState {
     /// The audio index outcome (ready / no audio / failed) was already sent to the UI.
     audio_reported: bool,
     renderer: Option<AssSubRenderer>,
+    pending_renderer_rx: Option<mpsc::Receiver<Result<AssSubRenderer, String>>>,
     ass_script: AssContent,
     subtitle_redraw_pending: bool,
     instant_open: bool,
@@ -415,6 +416,38 @@ enum AssContent {
 }
 
 impl AssContent {
+    fn has_events_in(&self, check: RawWindowCheck) -> bool {
+        match self {
+            Self::Script(script, _) => script.events().any(|ev| {
+                ev.kind() == ass_core::EventKind::Dialogue
+                    && check.matches(ev.start().as_ms(), ev.end().as_ms())
+            }),
+            Self::Memory(text) => raw_ass_lines_have_events(text.lines(), check),
+            Self::File(path) => {
+                const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+                let Ok(meta) = std::fs::metadata(path) else {
+                    return true;
+                };
+                if meta.len() > MAX_SCAN_BYTES {
+                    return true;
+                }
+                let Ok(text) = std::fs::read_to_string(path) else {
+                    return true;
+                };
+                raw_ass_lines_have_events(text.lines(), check)
+            }
+        }
+    }
+
+    fn has_events_within(&self, window_ms: u64) -> bool {
+        self.has_events_in(RawWindowCheck::Within(window_ms))
+    }
+
+    fn has_events_at(&self, pts_ms: i64) -> bool {
+        let target_ms = u64::try_from(pts_ms.max(0)).unwrap_or(0);
+        self.has_events_in(RawWindowCheck::At(target_ms))
+    }
+
     fn amend(&mut self, edit: Option<(usize, String)>) -> Result<(), String> {
         if let Self::Script(_, current) = self {
             *current = edit;
@@ -463,6 +496,7 @@ impl WorkerState {
             last_exact_report: Instant::now(),
             audio_reported: false,
             renderer: None,
+            pending_renderer_rx: None,
             ass_script: AssContent::Memory(initial_ass),
             subtitle_redraw_pending: false,
             instant_open,
@@ -610,10 +644,47 @@ impl WorkerState {
         self.preindex_attempted = false;
     }
 
+    fn poll_pending_renderer(&mut self) -> Result<bool, String> {
+        let Some(rx) = &self.pending_renderer_rx else {
+            return Ok(false);
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.pending_renderer_rx = None;
+                let mut renderer = res?;
+                apply_ass_content(&mut renderer, &mut self.ass_script)?;
+                self.renderer = Some(renderer);
+                Ok(true)
+            }
+            Err(mpsc::TryRecvError::Empty) => Ok(false),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_renderer_rx = None;
+                Ok(false)
+            }
+        }
+    }
+
+    fn should_render_subtitles(&mut self, pts_ms: i64) -> Result<bool, String> {
+        if self.renderer.is_some() {
+            return Ok(true);
+        }
+        if self.poll_pending_renderer()? {
+            return Ok(true);
+        }
+        Ok(self.ass_script.has_events_at(pts_ms))
+    }
+
     fn ensure_renderer(&mut self, width: u32, height: u32) -> Result<&mut AssSubRenderer, String> {
         if self.renderer.is_none() {
-            let mut r = AssSubRenderer::new(width, height).map_err(|e| e.to_string())?;
+            let mut r = if let Some(rx) = self.pending_renderer_rx.take()
+                && let Ok(res) = rx.recv()
+            {
+                res?
+            } else {
+                AssSubRenderer::new(width, height).map_err(|e| e.to_string())?
+            };
             apply_ass_content(&mut r, &mut self.ass_script)?;
+            r.resize(width, height);
             self.renderer = Some(r);
         } else if let Some(r) = self.renderer.as_mut() {
             r.resize(width, height);
@@ -721,9 +792,12 @@ impl WorkerState {
         let start = Instant::now();
         let _trace = perf_metrics::frame_trace::span("worker.yuv_overlay");
         if let Some(yuv) = &mut frame.yuv {
-            yuv.overlay = self
-                .ensure_renderer(frame.width, frame.height)?
-                .subtitle_overlay(frame.pts_ms, frame.width, frame.height);
+            yuv.overlay = if self.should_render_subtitles(frame.pts_ms)? {
+                self.ensure_renderer(frame.width, frame.height)?
+                    .subtitle_overlay(frame.pts_ms, frame.width, frame.height)
+            } else {
+                None
+            };
         }
         frame.generation = self.generation;
         frame.request = self.frame_request;
@@ -766,6 +840,67 @@ impl WorkerState {
         }
         self.discard_lookahead();
         None
+    }
+
+    fn decode_hardware_for_render(
+        &mut self,
+        frame_index: usize,
+        cache_clean: bool,
+        playback: bool,
+        evt_tx: &mpsc::Sender<PlayerEvent>,
+    ) -> Result<Option<ReadyFrame>, String> {
+        let mut pre_overlay = None;
+        let decoded = if !playback
+            && self.hardware
+            && !self.hardware_failed
+            && self.renderer.is_some()
+            && let Some(video) = self.video.as_ref()
+            && let Some(&pts_ms) = video.info().frame_pts_ms.get(frame_index)
+        {
+            let (w, h) = (video.info().width, video.info().height);
+            let mut renderer = self.renderer.take();
+            let (decode_res, overlay_res) = std::thread::scope(|scope| {
+                let sub_job = scope.spawn(|| {
+                    let t = Instant::now();
+                    let overlay = renderer
+                        .as_mut()
+                        .and_then(|r| r.subtitle_overlay(pts_ms, w, h));
+                    (overlay, t.elapsed().as_secs_f32() * 1000.0)
+                });
+                let decode_res = self.decode_hardware(frame_index, playback, Some(evt_tx));
+                let overlay_res = sub_job.join().ok();
+                (decode_res, overlay_res)
+            });
+            self.renderer = renderer;
+            pre_overlay = overlay_res;
+            decode_res?
+        } else {
+            self.decode_hardware(frame_index, playback, Some(evt_tx))?
+        };
+        let Some(mut frame) = decoded else {
+            return Ok(None);
+        };
+        if cache_clean && let Some(rgba) = self.clean_paused_buffer(&frame.rgba) {
+            self.clean_paused_cache.push_back(CleanPausedFrame {
+                frame_index,
+                source_pts: frame.source_pts,
+                pts_ms: frame.pts_ms,
+                width: frame.width,
+                height: frame.height,
+                rgba,
+                yuv: frame.yuv.clone(),
+            });
+        }
+        if let Some((overlay, render_ms)) = pre_overlay {
+            if let Some(yuv) = &mut frame.yuv {
+                yuv.overlay = overlay;
+            }
+            frame.generation = self.generation;
+            frame.request = self.frame_request;
+            frame.render_ms = render_ms;
+            return Ok(Some(frame));
+        }
+        self.render_hardware(frame).map(Some)
     }
 
     fn render_frame(
@@ -812,19 +947,10 @@ impl WorkerState {
             self.clean_paused_cache.extend(cached);
             return self.render_hardware(frame);
         }
-        if let Some(frame) = self.decode_hardware(frame_index, playback, Some(evt_tx))? {
-            if cache_clean && let Some(rgba) = self.clean_paused_buffer(&frame.rgba) {
-                self.clean_paused_cache.push_back(CleanPausedFrame {
-                    frame_index,
-                    source_pts: frame.source_pts,
-                    pts_ms: frame.pts_ms,
-                    width: frame.width,
-                    height: frame.height,
-                    rgba,
-                    yuv: frame.yuv.clone(),
-                });
-            }
-            return self.render_hardware(frame);
+        if let Some(frame) =
+            self.decode_hardware_for_render(frame_index, cache_clean, playback, evt_tx)?
+        {
+            return Ok(frame);
         }
         self.render_software(frame_index, cache_clean, cached, evt_tx)
     }
@@ -894,16 +1020,25 @@ impl WorkerState {
         };
 
         let t_render = Instant::now();
-        let render_res = {
-            let renderer = self.ensure_renderer(width, height)?;
-            let _trace = perf_metrics::frame_trace::span("worker.rgba_overlay");
-            renderer.render_and_blend_rgba(pts_ms, &mut rgba, width, height)
+        let render_res = match self.should_render_subtitles(pts_ms) {
+            Ok(true) => match self.ensure_renderer(width, height) {
+                Ok(renderer) => {
+                    let _trace = perf_metrics::frame_trace::span("worker.rgba_overlay");
+                    renderer
+                        .render_and_blend_rgba(pts_ms, &mut rgba, width, height)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+                Err(err) => Err(err),
+            },
+            Ok(false) => Ok(()),
+            Err(err) => Err(err),
         };
         let render_ms = t_render.elapsed().as_secs_f32() * 1000.0;
 
         if let Err(err) = render_res {
             self.buffer_pool.push(rgba);
-            return Err(err.to_string());
+            return Err(err);
         }
 
         let preview_image = (self.playback_drive == PlaybackDrive::Transport)
@@ -924,6 +1059,96 @@ impl WorkerState {
             render_ms,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+enum RawWindowCheck {
+    Within(u64),
+    At(u64),
+}
+
+impl RawWindowCheck {
+    fn matches(self, start_ms: u64, end_ms: u64) -> bool {
+        match self {
+            Self::Within(window_ms) => start_ms <= window_ms,
+            Self::At(target_ms) => {
+                start_ms <= target_ms.saturating_add(40) && target_ms < end_ms.saturating_add(40)
+            }
+        }
+    }
+}
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let tail = s.get(..prefix.len())?;
+    tail.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+fn parse_events_format_cols(rest: &str) -> (usize, usize) {
+    let mut start_col = None;
+    let mut end_col = None;
+    for (idx, field) in rest.split(',').enumerate() {
+        if field.trim().eq_ignore_ascii_case("Start") {
+            start_col = Some(idx);
+        } else if field.trim().eq_ignore_ascii_case("End") {
+            end_col = Some(idx);
+        }
+    }
+    (start_col.unwrap_or(1), end_col.unwrap_or(2))
+}
+
+fn parse_dialogue_ms_range(rest: &str, start_col: usize, end_col: usize) -> Option<(u64, u64)> {
+    let need = start_col.max(end_col);
+    let mut start_str = None;
+    let mut end_str = None;
+    for (idx, part) in rest.splitn(need + 2, ',').enumerate() {
+        if idx == start_col {
+            start_str = Some(part);
+        }
+        if idx == end_col {
+            end_str = Some(part);
+        }
+        if idx >= need {
+            break;
+        }
+    }
+    let start = ass_core::AssTime::parse_ass(start_str?)?;
+    let end = ass_core::AssTime::parse_ass(end_str?)?;
+    Some((start.as_ms(), end.as_ms()))
+}
+
+fn raw_ass_lines_have_events<'a>(
+    lines: impl Iterator<Item = &'a str>,
+    check: RawWindowCheck,
+) -> bool {
+    let mut in_events = false;
+    let mut start_col = 1usize;
+    let mut end_col = 2usize;
+    for raw in lines {
+        let line = raw.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with(';') || line.starts_with("!:") {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !in_events {
+            continue;
+        }
+        if let Some(rest) = strip_prefix_ascii_ci(line, "Format:") {
+            (start_col, end_col) = parse_events_format_cols(rest);
+        } else if let Some(rest) = strip_prefix_ascii_ci(line, "Dialogue:") {
+            let Some((start_ms, end_ms)) = parse_dialogue_ms_range(rest, start_col, end_col) else {
+                // Malformed line: load libass synchronously rather than miss an active event.
+                return true;
+            };
+            if check.matches(start_ms, end_ms) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn apply_ass_content(
@@ -1113,6 +1338,25 @@ fn worker_loop(
             }
         }
 
+        match state.poll_pending_renderer() {
+            Ok(true) => {
+                if state.subtitle_redraw_pending
+                    || (state.video.is_some()
+                        && !state.playing
+                        && state
+                            .displayed_pts
+                            .is_some_and(|pts| state.ass_script.has_events_at(pts)))
+                {
+                    state.subtitle_redraw_pending = true;
+                    redraw_pending_subtitles(&mut state, evt_tx, queued_frames, ctx);
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let _ = evt_tx.send(PlayerEvent::AssError(err));
+                ctx.request_repaint();
+            }
+        }
         poll_exact_index(&mut state, evt_tx, queued_frames, ctx);
         manage_preindexer(&mut state, evt_tx, ctx);
         if queued_frames.load(Ordering::Relaxed) < MAX_QUEUED_FRAMES
@@ -1159,7 +1403,10 @@ fn recv_next_cmd(
     state: &WorkerState,
     queued_frames: &AtomicUsize,
 ) -> NextCmd {
-    let needs_poll = state.video.as_ref().is_some_and(HybridVideo::is_indexing)
+    let needs_poll = state
+        .video
+        .as_ref()
+        .is_some_and(|v| v.is_indexing() || v.has_pending_audio())
         || state.preindex.is_some()
         || (state.idle_preindex_siblings && !state.preindex_attempted && state.video.is_some());
     if state.playing && state.playback_drive == PlaybackDrive::Worker && state.video.is_some() {
@@ -1181,6 +1428,12 @@ fn recv_next_cmd(
             Ok(c) => NextCmd::Command(c),
             Err(mpsc::TryRecvError::Empty) => NextCmd::IdleTick,
             Err(mpsc::TryRecvError::Disconnected) => NextCmd::Disconnected,
+        }
+    } else if state.pending_renderer_rx.is_some() {
+        match cmd_rx.recv_timeout(Duration::from_millis(40)) {
+            Ok(c) => NextCmd::Command(c),
+            Err(mpsc::RecvTimeoutError::Timeout) => NextCmd::IdleTick,
+            Err(mpsc::RecvTimeoutError::Disconnected) => NextCmd::Disconnected,
         }
     } else if needs_poll {
         match cmd_rx.recv_timeout(EXACT_POLL_INTERVAL) {
@@ -1361,18 +1614,23 @@ fn finish_first_frame(
             decode_ms,
         } => {
             let t_render = Instant::now();
-            let render_res = match state.ensure_renderer(width, height) {
-                Ok(renderer) => {
-                    let _trace = perf_metrics::frame_trace::span("worker.rgba_overlay");
-                    renderer
-                        .render_and_blend_rgba(pts_ms, &mut rgba, width, height)
-                        .map_err(|e| e.to_string())
-                }
+            let render_res = match state.should_render_subtitles(pts_ms) {
+                Ok(true) => match state.ensure_renderer(width, height) {
+                    Ok(renderer) => {
+                        let _trace = perf_metrics::frame_trace::span("worker.rgba_overlay");
+                        renderer
+                            .render_and_blend_rgba(pts_ms, &mut rgba, width, height)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
+                    Err(err) => Err(err),
+                },
+                Ok(false) => Ok(()),
                 Err(err) => Err(err),
             };
             let render_ms = t_render.elapsed().as_secs_f32() * 1000.0;
             match render_res {
-                Ok(_) => {
+                Ok(()) => {
                     let preview_image = (state.playback_drive == PlaybackDrive::Transport)
                         .then(|| prepare_preview_image(&mut rgba, width, height));
                     Ok(ReadyFrame {
@@ -1455,24 +1713,43 @@ fn handle_open_video(
         ..HybridOptions::default()
     };
     let mut last_report = Instant::now();
+    let subtitles_needed_now =
+        state.renderer.is_none() && state.ass_script.has_events_within(2_000);
+    if state.renderer.is_none() && !subtitles_needed_now && state.pending_renderer_rx.is_none() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        if thread::Builder::new()
+            .name("hlouis-sub-renderer".to_owned())
+            .spawn(move || {
+                let _ = tx.send(AssSubRenderer::new(1920, 1080).map_err(|e| e.to_string()));
+            })
+            .is_ok()
+        {
+            state.pending_renderer_rx = Some(rx);
+        }
+    }
     let mut prebuilt_renderer = None;
     let predecoded_first = std::thread::scope(|scope| {
-        // Overlap libass + DirectWrite font provider initialization with BOTH opening the video
-        // index AND decoding frame 0 (including D3D11VA device creation on the first frame) so
-        // first-frame latency on indexed episodes does not pay them sequentially.
-        let renderer_job = state.renderer.is_none().then(|| {
-            let mut ass_script =
-                std::mem::replace(&mut state.ass_script, AssContent::Memory(String::new()));
-            scope.spawn(move || {
-                let res = AssSubRenderer::new(1920, 1080)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut r| {
-                        apply_ass_content(&mut r, &mut ass_script)?;
-                        Ok(r)
-                    });
-                (ass_script, res)
-            })
-        });
+        // Prewarm the shared D3D11VA device on a detached thread so software fallback or cold
+        // QuickVideo opens never stall waiting at scope exit if D3D11 init runs longer than frame 0.
+        if state.hardware && !state.hardware_failed {
+            let _ = std::thread::Builder::new()
+                .name("hlouis-d3d11-prewarm".into())
+                .spawn(media::BestSourceProvider::prewarm_d3d11);
+        }
+        let renderer_job =
+            (subtitles_needed_now && state.pending_renderer_rx.is_none()).then(|| {
+                let mut ass_script =
+                    std::mem::replace(&mut state.ass_script, AssContent::Memory(String::new()));
+                scope.spawn(move || {
+                    let res = AssSubRenderer::new(1920, 1080)
+                        .map_err(|e| e.to_string())
+                        .and_then(|mut r| {
+                            apply_ass_content(&mut r, &mut ass_script)?;
+                            Ok(r)
+                        });
+                    (ass_script, res)
+                })
+            });
         let res = HybridVideo::open(path, &opts, cancel, |current, total| {
             if open_id == latest_open_id.load(Ordering::Acquire)
                 && (last_report.elapsed() >= Duration::from_millis(50) || current == total)
@@ -1740,7 +2017,10 @@ fn manage_preindexer(
     if !state.idle_preindex_siblings {
         return;
     }
-    let active_indexing = state.video.as_ref().is_some_and(HybridVideo::is_indexing);
+    let active_indexing = state
+        .video
+        .as_ref()
+        .is_some_and(|v| v.is_indexing() || v.has_pending_audio());
     if active_indexing {
         return;
     }
@@ -2496,5 +2776,65 @@ mod tests {
                 PlayerCmd::SeekFrame(13)
             ]
         ));
+    }
+
+    #[test]
+    fn ass_visibility_prescreen_distinguishes_empty_delayed_and_open_time_events() {
+        let header = "[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+        let blank = AssContent::Memory(header.to_owned());
+        assert!(!blank.has_events_within(2_000));
+        assert!(!blank.has_events_at(0));
+
+        let commented_only = AssContent::Memory(format!(
+            "{header}Comment: 0,0:00:00.00,0:00:05.00,Default,,0000,0000,0000,,Ignored\n"
+        ));
+        assert!(!commented_only.has_events_within(2_000));
+        assert!(!commented_only.has_events_at(500));
+
+        let delayed = AssContent::Memory(format!(
+            "{header}Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0000,0000,0000,,Later\n"
+        ));
+        assert!(!delayed.has_events_within(2_000));
+        assert!(!delayed.has_events_at(0));
+        assert!(delayed.has_events_at(5_500));
+
+        let immediate = AssContent::Memory(format!(
+            "{header}Dialogue: 0,0:00:00.50,0:00:03.00,Default,,0000,0000,0000,,Immediate\n"
+        ));
+        assert!(immediate.has_events_within(2_000));
+        assert!(!immediate.has_events_at(0));
+        assert!(immediate.has_events_at(1_000));
+
+        let custom_format = AssContent::Memory(
+            "[Events]\nFormat: Text, Start, End\nDialogue: Hi,0:00:01.00,0:00:02.00\n".to_owned(),
+        );
+        assert!(custom_format.has_events_within(2_000));
+        assert!(custom_format.has_events_at(1_500));
+        assert!(!custom_format.has_events_at(4_000));
+
+        let parsed = ass_core::parse_ass(&format!(
+            "{header}Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0000,0000,0000,,ScriptLine\n"
+        ));
+        let script = AssContent::Script(Box::new(parsed.value), None);
+        assert!(!script.has_events_within(2_000));
+        assert!(!script.has_events_at(0));
+        assert!(script.has_events_at(4_500));
+
+        let temp_path =
+            std::env::temp_dir().join(format!("hlouis-ass-prescreen-{}.ass", std::process::id()));
+        std::fs::write(
+            &temp_path,
+            format!(
+                "{header}Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0000,0000,0000,,FileLine\n"
+            ),
+        )
+        .expect("write temp ass");
+        let file_content = AssContent::File(temp_path.clone());
+        assert!(!file_content.has_events_within(2_000));
+        assert!(!file_content.has_events_at(0));
+        assert!(file_content.has_events_at(10_500));
+        let _ = std::fs::remove_file(&temp_path);
     }
 }

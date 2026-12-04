@@ -19,3 +19,6 @@ criterion.workspace = true
 [[bench]]
 name = "fonts_dwrite"
 harness = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi"] }

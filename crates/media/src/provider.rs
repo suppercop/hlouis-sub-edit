@@ -14,7 +14,7 @@ use crate::{FfmsVideo, MediaError, VideoInfo};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -146,6 +146,41 @@ pub trait VideoProvider: Send {
     }
 }
 
+/// Stream-level downmix coefficients carried by `AV_FRAME_DATA_DOWNMIX_INFO` (e.g. E-AC3/AC3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioDownmixInfo {
+    /// Linear front-center mix level (`c`, e.g. `-4.5 dB` = `0.5946`).
+    pub center_mix_level: f32,
+    /// Linear surround mix level (`s`, e.g. `-6.0 dB` = `0.5`).
+    pub surround_mix_level: f32,
+    /// Linear LFE mix level (`0.0` when omitted).
+    pub lfe_mix_level: f32,
+}
+
+impl AudioDownmixInfo {
+    /// Converts raw `FFmpeg` `bs_audio_props` downmix fields into [`AudioDownmixInfo`], returning
+    /// `None` when the stream provided no valid metadata.
+    #[must_use]
+    pub fn from_ffmpeg_props(has: bool, center: f64, surround: f64, lfe: f64) -> Option<Self> {
+        if !has
+            || !center.is_finite()
+            || !surround.is_finite()
+            || !lfe.is_finite()
+            || !(0.0..=4.0).contains(&center)
+            || !(0.0..=4.0).contains(&surround)
+            || !(0.0..=4.0).contains(&lfe)
+        {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        Some(Self {
+            center_mix_level: center as f32,
+            surround_mix_level: surround as f32,
+            lfe_mix_level: lfe as f32,
+        })
+    }
+}
+
 /// Static audio track description.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioInfo {
@@ -159,6 +194,8 @@ pub struct AudioInfo {
     pub start_time_s: f64,
     /// `FFmpeg` native channel layout bitmask (`AVChannelLayout.u.mask`), or `0` if unknown.
     pub channel_layout: u64,
+    /// Stream downmix metadata (`AV_FRAME_DATA_DOWNMIX_INFO`), when embedded by the codec.
+    pub downmix_info: Option<AudioDownmixInfo>,
 }
 
 impl AudioInfo {
@@ -387,6 +424,52 @@ struct Shared {
     video: PhaseProgress,
 }
 
+/// Signals background index workers once frame 0 has decoded (or on upgrade wait/drop),
+/// avoiding disk/CPU contention during first-frame presentation without stalling tests.
+struct FirstFrameGate {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl FirstFrameGate {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*done {
+            *done = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_briefly(&self, max_wait: Duration, cancel: &AtomicBool) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + max_wait;
+        while !*done && !cancel.load(Ordering::Relaxed) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(done, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            done = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
 enum AudioResult {
     Ready(BestSourceAudio),
     NoAudio,
@@ -418,11 +501,13 @@ pub struct HybridVideo {
     scene_tap: Arc<SceneTap>,
     video_pending: Option<Receiver<Result<BestSourceProvider, MediaError>>>,
     audio_pending: Option<Receiver<AudioResult>>,
+    audio_indexing: Arc<AtomicBool>,
     audio: Option<BestSourceAudio>,
     audio_status: AudioState,
     worker: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<Shared>,
+    first_frame_gate: Arc<FirstFrameGate>,
     store: Option<IndexStore>,
     path: PathBuf,
     video_track: i32,
@@ -484,12 +569,7 @@ impl HybridVideo {
             CachedOpen::Miss(audio) => audio,
         };
 
-        if let Some(store) = &opts.store {
-            store
-                .ensure_dir_and_sweep()
-                .map_err(|e| MediaError::BestSource(format!("index cache: {e}")))?;
-        }
-
+        let first_frame_gate = Arc::new(FirstFrameGate::new());
         let partial = PartialIndex::new()?;
         let quick_threads = bs_opts.threads.min(4);
         let (mut active, fallback_notice) = open_fast_provider(
@@ -514,21 +594,30 @@ impl HybridVideo {
             .unwrap_or_else(|| Arc::new(crate::verify_scheduler::VerifyActivity::default()));
         let (vtx, vrx) = mpsc::channel();
         let (atx, arx) = mpsc::channel();
+        let audio_indexing = Arc::new(AtomicBool::new(cached_audio.is_none() && opts.index_audio));
+        let (audio_mode, audio_status) = if cached_audio.is_some() {
+            (AudioPhaseMode::SkipCached, AudioState::Ready)
+        } else if opts.index_audio {
+            (AudioPhaseMode::IndexIfPresent, AudioState::Pending)
+        } else {
+            (AudioPhaseMode::Disabled, AudioState::NoAudio)
+        };
         let worker = spawn_index_worker(WorkerArgs {
             path: path.to_path_buf(),
             bs_opts,
             audio_opts,
-            index_audio: opts.index_audio,
+            audio_mode,
             packet: (opts.instant_open && track >= 0).then_some((track, packet_tx)),
             activity: Arc::clone(&activity),
             scene_tap: Arc::clone(&scene_tap),
             isolate: opts.instant_open && verify::available(),
-            skip_audio: cached_audio.is_some(),
             priority: opts.priority,
             store: opts.store.clone(),
             partial: Some(partial.clone()),
             bg_cancel: Arc::clone(&bg_cancel),
             progress: Arc::clone(&progress),
+            first_frame_gate: Arc::clone(&first_frame_gate),
+            audio_indexing: Arc::clone(&audio_indexing),
             vtx: Some(vtx),
             atx,
         })?;
@@ -542,17 +631,13 @@ impl HybridVideo {
             scene_tap,
             video_pending: Some(vrx),
             audio_pending: (cached_audio.is_none() && opts.index_audio).then_some(arx),
-            audio_status: if cached_audio.is_some() {
-                AudioState::Ready
-            } else if opts.index_audio {
-                AudioState::Pending
-            } else {
-                AudioState::NoAudio
-            },
+            audio_indexing,
+            audio_status,
             audio: cached_audio,
             worker: Some(worker),
             cancel: bg_cancel,
             progress,
+            first_frame_gate,
             store: opts.store.clone(),
             path: path.to_path_buf(),
             video_track: opts.bestsource.track,
@@ -579,20 +664,9 @@ impl HybridVideo {
         if existing_entries.is_empty() {
             return Ok(CachedOpen::Miss(None));
         }
-        // When both video and audio cached indices may exist, open them in parallel so
-        // cached audio loading does not stall the video first-frame path.
-        let (video_res, preopened_audio) = if opts.index_audio {
-            std::thread::scope(|scope| {
-                let audio_job =
-                    scope.spawn(|| BestSourceAudio::open_cached_only(path, audio_opts).ok());
-                let video_res = BestSourceProvider::open_cached_only(path, bs_opts);
-                let audio_res = audio_job.join().ok().flatten();
-                (video_res, audio_res)
-            })
-        } else {
-            (BestSourceProvider::open_cached_only(path, bs_opts), None)
-        };
-        if let Ok(bs) = video_res {
+        // Open only the cached video index on the critical path; audio opens asynchronously
+        // via `finish_with_cached_video` so cached audio loading never stalls the first frame.
+        if let Ok(bs) = BestSourceProvider::open_cached_only(path, bs_opts) {
             let _ = IndexStore::touch_paths(existing_entries);
             scene_tap.mark_verifier_unavailable();
             let hybrid = Self::finish_with_cached_video(
@@ -600,7 +674,7 @@ impl HybridVideo {
                 opts,
                 bs,
                 audio_opts,
-                preopened_audio,
+                None,
                 Arc::clone(progress),
                 Arc::clone(bg_cancel),
                 Arc::clone(scene_tap),
@@ -611,9 +685,7 @@ impl HybridVideo {
             if opts.instant_open && verify::available() {
                 // An isolated verifier can replace a bad video index under its writer
                 // lock. Deleting the cache here could remove a concurrent publication.
-                preopened_audio.or_else(|| BestSourceAudio::open_cached_only(path, audio_opts).ok())
-            } else if preopened_audio.is_some() {
-                preopened_audio
+                BestSourceAudio::open_cached_only(path, audio_opts).ok()
             } else {
                 salvage_cached_audio(store, path, opts.index_audio, audio_opts)
             }
@@ -638,43 +710,39 @@ impl HybridVideo {
         let mut audio_pending = None;
         let mut worker = None;
         let mut audio_status = AudioState::NoAudio;
+        let audio_indexing = Arc::new(AtomicBool::new(false));
+        let first_frame_gate = Arc::new(FirstFrameGate::new());
 
         if opts.index_audio {
             if let Some(aud) = preopened_audio {
                 audio = Some(aud);
                 audio_status = AudioState::Ready;
             } else {
-                match track_types(path) {
-                    Ok(types) if !types.contains(&bestsource_sys::AVMEDIA_TYPE_AUDIO) => {
-                        audio_status = AudioState::NoAudio;
-                    }
-                    Ok(_) => {
-                        let (atx, arx) = mpsc::channel();
-                        worker = Some(spawn_index_worker(WorkerArgs {
-                            path: path.to_path_buf(),
-                            bs_opts: opts.bestsource.clone(),
-                            audio_opts: audio_opts.clone(),
-                            index_audio: true,
-                            packet: None,
-                            activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
-                            scene_tap: Arc::clone(&scene_tap),
-                            isolate: false,
-                            skip_audio: false,
-                            priority: opts.priority,
-                            store: opts.store.clone(),
-                            partial: None,
-                            bg_cancel: Arc::clone(&bg_cancel),
-                            progress: Arc::clone(&progress),
-                            vtx: None,
-                            atx,
-                        })?);
-                        audio_pending = Some(arx);
-                        audio_status = AudioState::Pending;
-                    }
-                    Err(e) => {
-                        audio_status = AudioState::Failed(e.to_string());
-                    }
-                }
+                // Attach cached audio (or fall back to indexing if absent) in the background so
+                // opening cached video never blocks the first frame or falsely reports indexing
+                // when only cached audio needs attaching.
+                let (atx, arx) = mpsc::channel();
+                worker = Some(spawn_index_worker(WorkerArgs {
+                    path: path.to_path_buf(),
+                    bs_opts: opts.bestsource.clone(),
+                    audio_opts: audio_opts.clone(),
+                    audio_mode: AudioPhaseMode::AttachCachedThenIndex,
+                    packet: None,
+                    activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
+                    scene_tap: Arc::clone(&scene_tap),
+                    isolate: false,
+                    priority: opts.priority,
+                    store: opts.store.clone(),
+                    partial: None,
+                    bg_cancel: Arc::clone(&bg_cancel),
+                    progress: Arc::clone(&progress),
+                    first_frame_gate: Arc::clone(&first_frame_gate),
+                    audio_indexing: Arc::clone(&audio_indexing),
+                    vtx: None,
+                    atx,
+                })?);
+                audio_pending = Some(arx);
+                audio_status = AudioState::Pending;
             }
         }
 
@@ -687,11 +755,13 @@ impl HybridVideo {
             scene_tap,
             video_pending: None,
             audio_pending,
+            audio_indexing,
             audio,
             audio_status,
             worker,
             cancel: bg_cancel,
             progress,
+            first_frame_gate,
             store: opts.store.clone(),
             path: path.to_path_buf(),
             video_track: opts.bestsource.track,
@@ -779,10 +849,18 @@ impl HybridVideo {
         self.activity.note();
     }
 
-    /// Whether background indexing (video or audio) is still running.
+    /// Whether background indexing (video or uncached audio) is still running.
+    ///
+    /// Background attachment of an already-cached audio index does not count as indexing.
     #[must_use]
     pub fn is_indexing(&self) -> bool {
-        self.video_pending.is_some() || self.audio_pending.is_some()
+        self.video_pending.is_some() || self.audio_indexing.load(Ordering::Acquire)
+    }
+
+    /// Whether background audio attachment/indexing is still in flight (including cached audio).
+    #[must_use]
+    pub fn has_pending_audio(&self) -> bool {
+        self.audio_pending.is_some()
     }
 
     /// Whether the video track specifically is still being indexed.
@@ -812,12 +890,14 @@ impl HybridVideo {
         if !self.is_indexing() {
             return None;
         }
-        let (phase, progress) =
-            if self.audio_pending.is_some() && matches!(self.audio_status, AudioState::Pending) {
-                (IndexPhase::Audio, &self.progress.audio)
-            } else {
-                (IndexPhase::Video, &self.progress.video)
-            };
+        let (phase, progress) = if self.audio_pending.is_some()
+            && self.audio_indexing.load(Ordering::Acquire)
+            && matches!(self.audio_status, AudioState::Pending)
+        {
+            (IndexPhase::Audio, &self.progress.audio)
+        } else {
+            (IndexPhase::Video, &self.progress.video)
+        };
         let cur = progress.cur.load(Ordering::Relaxed);
         let tot = progress.total.load(Ordering::Relaxed);
         let fraction = if tot > 0 {
@@ -890,6 +970,7 @@ impl HybridVideo {
                 Err(TryRecvError::Empty) => return AudioUpgradeStatus::Pending,
                 Err(TryRecvError::Disconnected) => {
                     self.audio_pending = None;
+                    self.audio_indexing.store(false, Ordering::Release);
                     self.audio_status = AudioState::Failed("audio indexing thread died".to_owned());
                     self.join_worker_if_idle();
                     return AudioUpgradeStatus::Failed(MediaError::BestSource(
@@ -903,12 +984,14 @@ impl HybridVideo {
                         let _ = store.touch(&self.path);
                     }
                     self.audio_pending = None;
+                    self.audio_indexing.store(false, Ordering::Release);
                     self.join_worker_if_idle();
                     return AudioUpgradeStatus::Ready;
                 }
                 Ok(AudioResult::NoAudio) => {
                     self.audio_status = AudioState::NoAudio;
                     self.audio_pending = None;
+                    self.audio_indexing.store(false, Ordering::Release);
                     self.join_worker_if_idle();
                     return AudioUpgradeStatus::NoAudio;
                 }
@@ -916,6 +999,7 @@ impl HybridVideo {
                     let msg = e.to_string();
                     self.audio_status = AudioState::Failed(msg);
                     self.audio_pending = None;
+                    self.audio_indexing.store(false, Ordering::Release);
                     self.join_worker_if_idle();
                     return AudioUpgradeStatus::Failed(e);
                 }
@@ -933,6 +1017,7 @@ impl HybridVideo {
 
     /// Blocks until the background worker (video + audio) finishes, then updates both states.
     pub fn wait_upgrade(&mut self) -> UpgradeStatus {
+        self.first_frame_gate.signal();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -1101,38 +1186,60 @@ fn open_fast_provider(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioPhaseMode {
+    Disabled,
+    SkipCached,
+    IndexIfPresent,
+    AttachCachedThenIndex,
+}
+
 struct WorkerArgs {
     path: PathBuf,
     bs_opts: BestSourceOptions,
     audio_opts: BestSourceOptions,
-    index_audio: bool,
+    audio_mode: AudioPhaseMode,
     packet: Option<(i32, mpsc::Sender<Result<PacketScan, MediaError>>)>,
     activity: Arc<crate::verify_scheduler::VerifyActivity>,
     scene_tap: Arc<SceneTap>,
     isolate: bool,
-    skip_audio: bool,
     priority: ThreadPriority,
     store: Option<IndexStore>,
     partial: Option<PartialIndex>,
     bg_cancel: Arc<AtomicBool>,
     progress: Arc<Shared>,
+    first_frame_gate: Arc<FirstFrameGate>,
+    audio_indexing: Arc<AtomicBool>,
     vtx: Option<mpsc::Sender<Result<BestSourceProvider, MediaError>>>,
     atx: mpsc::Sender<AudioResult>,
 }
 
 fn run_audio_phase(args: &WorkerArgs) {
-    if args.skip_audio {
+    if args.audio_mode == AudioPhaseMode::SkipCached {
+        args.audio_indexing.store(false, Ordering::Release);
         return;
     }
-    if !args.index_audio || args.bg_cancel.load(Ordering::Relaxed) {
+    if args.audio_mode == AudioPhaseMode::Disabled || args.bg_cancel.load(Ordering::Relaxed) {
+        args.audio_indexing.store(false, Ordering::Release);
         let _ = args.atx.send(AudioResult::NoAudio);
+        return;
+    }
+    if args.audio_mode == AudioPhaseMode::AttachCachedThenIndex
+        && let Ok(aud) = BestSourceAudio::open_cached_only(&args.path, &args.audio_opts)
+    {
+        if let Some(store) = &args.store {
+            let _ = store.touch(&args.path);
+        }
+        let _ = args.atx.send(AudioResult::Ready(aud));
         return;
     }
     match track_types(&args.path) {
         Ok(types) if !types.contains(&bestsource_sys::AVMEDIA_TYPE_AUDIO) => {
+            args.audio_indexing.store(false, Ordering::Release);
             let _ = args.atx.send(AudioResult::NoAudio);
         }
         Ok(_) => {
+            args.audio_indexing.store(true, Ordering::Release);
             args.progress.audio.start();
             let audio_res = (|| {
                 let _writer = if let crate::IndexCache::File(prefix) = &args.audio_opts.cache {
@@ -1151,6 +1258,7 @@ fn run_audio_phase(args: &WorkerArgs) {
                     |cur, tot| args.progress.audio.update(cur, tot),
                 )
             })();
+            args.audio_indexing.store(false, Ordering::Release);
             match audio_res {
                 Ok(aud) => {
                     if let Some(store) = &args.store {
@@ -1165,6 +1273,7 @@ fn run_audio_phase(args: &WorkerArgs) {
             }
         }
         Err(e) => {
+            args.audio_indexing.store(false, Ordering::Release);
             let _ = args.atx.send(AudioResult::Failed(e));
         }
     }
@@ -1233,13 +1342,33 @@ fn spawn_index_worker(args: WorkerArgs) -> Result<JoinHandle<()>, MediaError> {
         .name("bestsource-index".to_owned())
         .spawn(move || {
             set_index_priority(args.priority);
+            args.first_frame_gate
+                .wait_briefly(Duration::from_millis(40), &args.bg_cancel);
+            if args.bg_cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(store) = &args.store
+                && args.vtx.is_some()
+                && let Err(e) = store.ensure_dir_and_sweep()
+            {
+                let msg = format!("index cache: {e}");
+                args.audio_indexing.store(false, Ordering::Release);
+                let _ = args
+                    .atx
+                    .send(AudioResult::Failed(MediaError::BestSource(msg.clone())));
+                if let Some(tx) = &args.vtx {
+                    let _ = tx.send(Err(MediaError::BestSource(msg)));
+                }
+                return;
+            }
             if let Some((track, tx)) = &args.packet {
                 let result = scan_packets(&args.path, *track, &args.bg_cancel);
                 let _ = tx.send(result);
             }
-            let overlap = args.index_audio
-                && !args.skip_audio
-                && args.vtx.is_some()
+            let overlap = matches!(
+                args.audio_mode,
+                AudioPhaseMode::IndexIfPresent | AudioPhaseMode::AttachCachedThenIndex
+            ) && args.vtx.is_some()
                 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8)
                 && has_no_seek_penalty(&args.path);
             let video = if overlap {
@@ -1272,6 +1401,7 @@ fn spawn_index_worker(args: WorkerArgs) -> Result<JoinHandle<()>, MediaError> {
 impl Drop for HybridVideo {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.first_frame_gate.signal();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -1292,14 +1422,22 @@ impl VideoProvider for HybridVideo {
         &mut self,
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
-        self.active.decode_d3d11(frame_index)
+        let res = self.active.decode_d3d11(frame_index);
+        if matches!(res, Ok(Some(_))) {
+            self.first_frame_gate.signal();
+        }
+        res
     }
 
     fn decode_d3d11_playback(
         &mut self,
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
-        self.active.decode_d3d11_playback(frame_index)
+        let res = self.active.decode_d3d11_playback(frame_index);
+        if matches!(res, Ok(Some(_))) {
+            self.first_frame_gate.signal();
+        }
+        res
     }
 
     fn kind(&self) -> ProviderKind {
@@ -1323,11 +1461,13 @@ impl VideoProvider for HybridVideo {
         frame_index: usize,
         out_rgba: &mut Vec<u8>,
     ) -> Result<i64, MediaError> {
-        match self.active.decode_frame_into(frame_index, out_rgba) {
+        let res = match self.active.decode_frame_into(frame_index, out_rgba) {
             Ok(pts) => Ok(pts),
             Err(err @ (MediaError::Cancelled | MediaError::FrameOutOfRange { .. })) => Err(err),
             Err(err) => self.fallback_after_decode_error(frame_index, out_rgba, err),
-        }
+        };
+        self.first_frame_gate.signal();
+        res
     }
 
     fn next_keyframe(&self, current: usize) -> Option<usize> {

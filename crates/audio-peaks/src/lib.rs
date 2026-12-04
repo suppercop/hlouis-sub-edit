@@ -19,7 +19,7 @@ use thiserror::Error;
 pub use spectrum::{ColorScheme, SpectrumBuilder, SpectrumConfig, bin_to_rgba};
 pub use waveform::{
     ChannelLayout, DownmixMode, MultiChannelWaveformPyramid, PYRAMID_BLOCK_FRAMES, PeakBucket,
-    WaveformPyramid,
+    QUARTER_BLOCK_FRAMES, WaveformPyramid,
 };
 
 /// Errors returned by `audio-peaks`.

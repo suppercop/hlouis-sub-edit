@@ -46,6 +46,7 @@ pub(crate) struct Shared {
     cmd_start: AtomicU64,
     cmd_end: AtomicU64,
     cmd_play: AtomicBool,
+    wake_event: Mutex<usize>,
     volume_bits: AtomicU32,
     // Snapped playback speed (`0.5..=2.0`, default `1.0`).
     cmd_speed_bits: AtomicU64,
@@ -127,6 +128,7 @@ impl Shared {
             cmd_start: AtomicU64::new(0),
             cmd_end: AtomicU64::new(0),
             cmd_play: AtomicBool::new(false),
+            wake_event: Mutex::new(0),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             cmd_speed_bits: AtomicU64::new(DEFAULT_PLAYBACK_SPEED.to_bits()),
             eq_write_lock: Mutex::new(()),
@@ -163,50 +165,77 @@ impl Shared {
         u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// Requests playback of source frames `[start, end)`; returns the command sequence number.
-    pub(crate) fn play(&self, start: u64, end: u64) -> u64 {
-        let _guard = self
-            .cmd_write_lock
+    pub(crate) fn set_wake_event(&self, raw_handle: usize) {
+        let mut guard = self
+            .wake_event
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let v = self.cmd_version.load(Ordering::Relaxed);
-        self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        self.cmd_start.store(start, Ordering::Relaxed);
-        self.cmd_end.store(end.max(start), Ordering::Relaxed);
-        self.cmd_play.store(true, Ordering::Relaxed);
-        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+        *guard = raw_handle;
+    }
+
+    pub(crate) fn signal_wake(&self) {
+        let guard = self
+            .wake_event
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        crate::ffi::signal_event_handle(*guard);
+    }
+
+    /// Requests playback of source frames `[start, end)`; returns the command sequence number.
+    pub(crate) fn play(&self, start: u64, end: u64) -> u64 {
+        let seq = {
+            let _guard = self
+                .cmd_write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let v = self.cmd_version.load(Ordering::Relaxed);
+            self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
+            fence(Ordering::Release);
+            self.cmd_start.store(start, Ordering::Relaxed);
+            self.cmd_end.store(end.max(start), Ordering::Relaxed);
+            self.cmd_play.store(true, Ordering::Relaxed);
+            let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+            seq
+        };
+        self.signal_wake();
         seq
     }
 
     /// Requests a stop; returns the command sequence number.
     pub(crate) fn stop(&self) -> u64 {
-        let _guard = self
-            .cmd_write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let v = self.cmd_version.load(Ordering::Relaxed);
-        self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        self.cmd_play.store(false, Ordering::Relaxed);
-        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+        let seq = {
+            let _guard = self
+                .cmd_write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let v = self.cmd_version.load(Ordering::Relaxed);
+            self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
+            fence(Ordering::Release);
+            self.cmd_play.store(false, Ordering::Relaxed);
+            let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+            seq
+        };
+        self.signal_wake();
         seq
     }
 
     /// Moves the end of the current range without restarting playback.
     pub(crate) fn set_end(&self, end: u64) {
-        let _guard = self
-            .cmd_write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let v = self.cmd_version.load(Ordering::Relaxed);
-        self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        let start = self.cmd_start.load(Ordering::Relaxed);
-        self.cmd_end.store(end.max(start), Ordering::Relaxed);
-        self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+        {
+            let _guard = self
+                .cmd_write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let v = self.cmd_version.load(Ordering::Relaxed);
+            self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
+            fence(Ordering::Release);
+            let start = self.cmd_start.load(Ordering::Relaxed);
+            self.cmd_end.store(end.max(start), Ordering::Relaxed);
+            self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+        }
+        self.signal_wake();
     }
 
     pub(crate) fn set_volume(&self, volume: f32) {
@@ -439,6 +468,12 @@ fn device_frames_for_speed(src_frames: u64, src_rate: u32, dev_rate: u32, speed:
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailPadState {
+    Clean,
+    FlushedEndZeros,
+}
+
 /// Pull-model renderer running on the audio thread. Allocates only in [`Engine::new`].
 pub(crate) struct Engine {
     source: Arc<dyn PcmSource>,
@@ -470,6 +505,7 @@ pub(crate) struct Engine {
     crossfade_tail: Vec<f32>,
     crossfade_pos: usize,
     crossfade_len: usize,
+    tail_pad: TailPadState,
     cursor: u64,
     start: u64,
     end: u64,
@@ -480,6 +516,7 @@ pub(crate) struct Engine {
     playing: bool,
     applied_seq: u64,
     gain: f32,
+    end_fade_frames: usize,
 }
 
 impl Engine {
@@ -504,7 +541,7 @@ impl Engine {
         let dev_rate = dev_rate.max(1);
         let src_ch = usize::from(source.channels().max(1));
         let dev_ch = usize::from(dev_channels.max(1));
-        let mixer = ChannelMixer::new(src_layout, dev_layout);
+        let mixer = ChannelMixer::new_with_downmix(src_layout, dev_layout, source.downmix_levels());
         let resampler = if src_rate == dev_rate {
             None
         } else {
@@ -560,6 +597,7 @@ impl Engine {
             crossfade_tail: vec![0.0; CROSSFADE_FRAMES * src_ch],
             crossfade_pos: 0,
             crossfade_len: 0,
+            tail_pad: TailPadState::Clean,
             cursor: 0,
             start: 0,
             end: 0,
@@ -570,7 +608,16 @@ impl Engine {
             playing: false,
             applied_seq: 0,
             gain: 1.0,
+            end_fade_frames: 0,
         })
+    }
+
+    pub(crate) fn set_end_fade_enabled(&mut self, enabled: bool) {
+        self.end_fade_frames = if enabled {
+            (self.dev_rate as usize / 500).max(1)
+        } else {
+            0
+        };
     }
 
     pub(crate) const fn source_rate(&self) -> u32 {
@@ -579,6 +626,10 @@ impl Engine {
 
     pub(crate) const fn device_rate(&self) -> u32 {
         self.dev_rate
+    }
+
+    pub(crate) const fn is_actively_playing(&self) -> bool {
+        self.playing && self.emitted < self.target
     }
 
     fn finish_pending_eq_disable(&mut self) {
@@ -591,7 +642,7 @@ impl Engine {
     }
 
     fn restart(&mut self, start: u64, end: u64, speed: f64, target_gain: f32) {
-        let was_playing = self.playing;
+        let was_playing = self.is_actively_playing();
         self.total_frames = self.total_frames.max(self.source.total_frames());
         let end = end.min(self.total_frames);
         self.start = start.min(end);
@@ -612,6 +663,7 @@ impl Engine {
         self.fifo_len = 0;
         self.crossfade_pos = 0;
         self.crossfade_len = 0;
+        self.tail_pad = TailPadState::Clean;
         self.stretcher.reset();
         self.stretcher.set_speed(speed);
         self.finish_pending_eq_disable();
@@ -634,9 +686,10 @@ impl Engine {
         if let Some((ver, params)) = shared.try_read_eq(self.eq_version) {
             self.eq_version = ver;
             self.eq.set_auto_headroom(params.auto_headroom);
+            let live_playing = self.is_actively_playing() && shared.play_requested();
             if params.enabled {
                 self.eq_pending_disable = false;
-                if !self.playing {
+                if !live_playing {
                     // Stopped: snap immediately so the first rendered sample after `play()` uses
                     // the exact EQ settings with no ramp or residual from prior state.
                     self.eq.set_enabled(true);
@@ -654,7 +707,7 @@ impl Engine {
                     self.eq.set_all_gains_db(params.bands_db);
                 }
             } else if self.eq.is_enabled() {
-                if self.playing {
+                if live_playing {
                     // Click-free live disable: ramp smoothly to flat unity, then bypass once settled.
                     self.eq.set_all_gains_db([0.0; BAND_COUNT]);
                     self.eq_pending_disable = true;
@@ -668,7 +721,9 @@ impl Engine {
                 }
             }
         }
-        if self.eq_pending_disable && (!self.playing || self.eq.is_bit_identical_bypass()) {
+        if self.eq_pending_disable
+            && (!self.is_actively_playing() || self.eq.is_bit_identical_bypass())
+        {
             self.finish_pending_eq_disable();
         }
     }
@@ -777,6 +832,7 @@ impl Engine {
             self.fifo_len = 0;
             self.stretcher.reset();
             self.stretch_active = false;
+            self.tail_pad = TailPadState::Clean;
             if let Some(rs) = self.resampler.as_mut() {
                 rs.reset();
                 self.skip = rs.output_delay();
@@ -810,19 +866,53 @@ impl Engine {
                 }
             } else if self.playing {
                 self.total_frames = self.total_frames.max(self.source.total_frames());
-                let clamped_end = end.min(self.total_frames);
+                let clamped_end = end.min(self.total_frames).max(self.start);
                 if clamped_end != self.end {
-                    self.end = clamped_end.max(self.start);
+                    let old_end = self.end;
+                    self.end = clamped_end;
                     let src_rem = (self.end as f64 - self.src_emitted).max(0.0);
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let rem_dev = ((src_rem / self.src_per_dev) / self.active_speed)
                         .round()
                         .clamp(0.0, u64::MAX as f64) as u64;
                     self.target = self.emitted.saturating_add(rem_dev);
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let anchor = self
+                        .src_emitted
+                        .round()
+                        .clamp(self.start as f64, clamped_end as f64)
+                        as u64;
+                    if self.target <= self.emitted {
+                        self.reanchor_buffers(anchor, true);
+                    } else if clamped_end > old_end {
+                        if self.tail_pad == TailPadState::FlushedEndZeros {
+                            self.reanchor_buffers(anchor, false);
+                        } else {
+                            self.cursor = self.cursor.max(anchor);
+                        }
+                    }
                 }
             }
         }
         self.apply_speed_change(target_speed, cb_ns, latency_ns);
+    }
+
+    fn reanchor_buffers(&mut self, anchor: u64, clear_crossfade: bool) {
+        self.cursor = anchor;
+        self.fifo_pos = 0;
+        self.fifo_len = 0;
+        self.rs_pos = 0;
+        self.rs_len = 0;
+        if clear_crossfade {
+            self.crossfade_pos = 0;
+            self.crossfade_len = 0;
+        }
+        self.tail_pad = TailPadState::Clean;
+        self.stretcher.reset();
+        if let Some(rs) = self.resampler.as_mut() {
+            rs.reset();
+            self.skip = rs.output_delay();
+        }
     }
 
     /// Reads and (if needed) resamples one chunk into `self.rs_out`, updating `rs_pos`/`rs_len`.
@@ -843,10 +933,16 @@ impl Engine {
             } else {
                 0
             };
-            if got < n {
-                dst[got * ch..].fill(0.0);
+            if got > 0 {
+                self.cursor += got as u64;
+                self.rs_len = got;
+                return true;
             }
-            self.cursor += n as u64;
+            if self.emitted >= self.target {
+                return false;
+            }
+            dst.fill(0.0);
+            self.tail_pad = TailPadState::FlushedEndZeros;
             self.rs_len = n;
             return true;
         };
@@ -854,6 +950,9 @@ impl Engine {
         let avail = usize::try_from(self.end.saturating_sub(self.cursor))
             .unwrap_or(need)
             .min(need);
+        if avail == 0 && self.emitted >= self.target {
+            return false;
+        }
         let input = &mut self.in_buf[..need * ch];
         let got = if avail > 0 {
             self.source
@@ -864,8 +963,9 @@ impl Engine {
         };
         if got < need {
             input[got * ch..].fill(0.0);
+            self.tail_pad = TailPadState::FlushedEndZeros;
         }
-        self.cursor += need as u64;
+        self.cursor += got as u64;
         let out_frames = self.rs_out.len() / ch;
         let (Ok(inp), Ok(mut out)) = (
             InterleavedSlice::new(&self.in_buf[..need * ch], ch, need),
@@ -897,18 +997,18 @@ impl Engine {
                 let avail = usize::try_from(self.end.saturating_sub(self.cursor))
                     .unwrap_or(n)
                     .min(n);
-                let got = if avail > 0 {
-                    self.source
-                        .read_f32(self.cursor, &mut dst[..avail * ch])
-                        .min(avail)
-                } else {
-                    0
-                };
-                if got < n {
-                    dst[got * ch..].fill(0.0);
+                if avail == 0 {
+                    return false;
                 }
-                self.cursor += n as u64;
-                self.fifo_len = n;
+                let got = self
+                    .source
+                    .read_f32(self.cursor, &mut dst[..avail * ch])
+                    .min(avail);
+                if got == 0 {
+                    return false;
+                }
+                self.cursor += got as u64;
+                self.fifo_len = got;
                 return true;
             }
             if !self.produce_unscaled_to_rs_out() {
@@ -1071,6 +1171,21 @@ impl Engine {
             out[written * self.dev_ch..].fill(0.0);
         }
 
+        if self.end_fade_frames > 0 && written > 0 && self.target > 0 {
+            let fade_len = (self.end_fade_frames as u64).min(self.target);
+            let fade_start = self.target - fade_len;
+            let chunk_end = emitted_before + written as u64;
+            if chunk_end > fade_start {
+                apply_end_fade(
+                    &mut out[..written * self.dev_ch],
+                    self.dev_ch,
+                    emitted_before,
+                    fade_start,
+                    fade_len,
+                );
+            }
+        }
+
         // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp.
         if !eq_bypassed && written > 0 {
             let active = &mut out[..written * self.dev_ch];
@@ -1142,6 +1257,24 @@ fn blend_crossfade(
     if *pos >= *len {
         *pos = 0;
         *len = 0;
+    }
+}
+
+#[inline]
+fn apply_end_fade(buf: &mut [f32], ch: usize, emitted_before: u64, fade_start: u64, fade_len: u64) {
+    let start_idx = usize::try_from(fade_start.saturating_sub(emitted_before)).unwrap_or(0);
+    let len_f = fade_len.max(1) as f64;
+    for (idx, frame) in buf.chunks_exact_mut(ch).enumerate().skip(start_idx) {
+        let abs_pos = emitted_before + idx as u64;
+        if abs_pos >= fade_start {
+            let step = abs_pos - fade_start + 1;
+            let t = (step as f64 / len_f).min(1.0);
+            #[allow(clippy::cast_possible_truncation)]
+            let env = f64::midpoint(1.0, (std::f64::consts::PI * t).cos()) as f32;
+            for sample in frame {
+                *sample *= env;
+            }
+        }
     }
 }
 
@@ -1337,8 +1470,12 @@ mod tests {
         let mut out = [0.0f32; 2];
         let quad_to_stereo = ChannelMixer::new(ChannelLayout::Quad, ChannelLayout::Stereo);
         quad_to_stereo.mix_frames(&[0.2, 0.4, 0.6, 0.8], &mut out, &mut g, 0.0);
-        let exp_l = crate::layout::soft_limit(0.2 + c * 0.6);
-        let exp_r = crate::layout::soft_limit(0.4 + c * 0.8);
+        let s = crate::layout::stereo_downmix_norm(
+            ChannelLayout::Quad,
+            crate::layout::DownmixLevels::default(),
+        );
+        let exp_l = (0.2 + c * 0.6) * s;
+        let exp_r = (0.4 + c * 0.8) * s;
         assert!((out[0] - exp_l).abs() < 1e-6 && (out[1] - exp_r).abs() < 1e-6);
 
         let mut out6 = [9.0f32; 6];
@@ -1510,5 +1647,311 @@ mod tests {
         let snap = shared.snapshot();
         assert_eq!(snap.stretcher_latency_frames, 0);
         assert!(snap.src_pos_at_cb >= pos_mid);
+    }
+    #[test]
+    fn play_after_natural_completion_snaps_eq_and_gain_deterministically() {
+        let src = tone_cache(48_000, 2, 48_000, 440.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new(src, 48_000, 2).unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        // First run with EQ off: let it finish naturally without calling stop().
+        shared.play(1_200, 3_600);
+        let mut run1 = Vec::new();
+        for _ in 0..8 {
+            eng.render(&shared, &mut buf, 0, 0);
+            run1.extend_from_slice(&buf);
+        }
+
+        // Enable EQ, play, let finish, then disable EQ while idle (not stopped explicitly).
+        shared.set_eq(true, [6.0; BAND_COUNT]);
+        shared.play(1_200, 3_600);
+        for _ in 0..8 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+        shared.set_eq(false, [0.0; BAND_COUNT]);
+        eng.render(&shared, &mut buf, 0, 0);
+
+        // Second run must be bit-identical to run1 from sample 0.
+        shared.play(1_200, 3_600);
+        let mut run2 = Vec::new();
+        for _ in 0..8 {
+            eng.render(&shared, &mut buf, 0, 0);
+            run2.extend_from_slice(&buf);
+        }
+        assert_eq!(run1, run2);
+    }
+
+    #[test]
+    fn live_end_fade_tapers_to_zero_deterministically_across_buffer_sizes() {
+        let src = tone_cache(48_000, 2, 48_000, 440.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new(src, 48_000, 2).unwrap();
+        eng.set_end_fade_enabled(true);
+
+        // Render 4_800 frames (100 ms) using 480-frame callbacks, then 320-frame callbacks.
+        shared.play(500, 5_300);
+        let mut run480 = Vec::new();
+        let mut b480 = vec![0.0f32; 480 * 2];
+        for _ in 0..10 {
+            eng.render(&shared, &mut b480, 0, 0);
+            run480.extend_from_slice(&b480);
+        }
+
+        shared.stop();
+        eng.render(&shared, &mut b480, 0, 0);
+
+        shared.play(500, 5_300);
+        let mut run320 = Vec::new();
+        let mut b320 = vec![0.0f32; 320 * 2];
+        for _ in 0..15 {
+            eng.render(&shared, &mut b320, 0, 0);
+            run320.extend_from_slice(&b320);
+        }
+
+        assert_eq!(run480, run320, "end fade must be buffer-size deterministic");
+        // Final sample tapers cleanly to zero without abrupt step discontinuity.
+        assert!(run480[run480.len() - 2].abs() < 1e-5);
+        assert!(run480[run480.len() - 1].abs() < 1e-5);
+    }
+
+    #[test]
+    fn engine_renders_all_sample_rates_and_multichannel_configs() {
+        // Owner requirement #78: support 22.05k..192k sample rates + multichannel up to 7.1.4
+        // without silence, NaN, clipping, or resampling instability.
+        for &src_rate in &[22_050u32, 44_100, 48_000, 88_200, 96_000, 192_000] {
+            for &src_layout in &[
+                ChannelLayout::Mono,
+                ChannelLayout::Stereo,
+                ChannelLayout::Layout5Point1Side,
+                ChannelLayout::Layout6Point1Back,
+                ChannelLayout::Layout7Point1,
+                ChannelLayout::from_ffmpeg_mask(crate::layout::MASK_7POINT1POINT4, 12),
+            ] {
+                let src_ch = src_layout.channels();
+                let frames = u64::from(src_rate);
+                let src = tone_cache(src_rate, src_ch, frames, 440.0);
+                let shared = Shared::new();
+                let mut eng =
+                    Engine::new_with_layouts(src, 48_000, src_ch, src_layout, src_layout).unwrap();
+                shared.play(0, frames / 2);
+                let mut buf = vec![0.0f32; 480 * usize::from(src_ch)];
+                let mut peak = 0.0f32;
+                for _ in 0..12 {
+                    eng.render(&shared, &mut buf, 0, 0);
+                    for &s in &buf {
+                        assert!(
+                            s.is_finite(),
+                            "non-finite sample for {src_rate} {src_layout:?}"
+                        );
+                        peak = peak.max(s.abs());
+                    }
+                }
+                assert!(
+                    peak > 0.05 && peak <= 1.05,
+                    "unexpected peak {peak} for {src_rate} {src_layout:?}"
+                );
+            }
+        }
+
+        // Verify 44.1 kHz -> 48 kHz set_eq(false) determinism matches baseline dry bypass.
+        let src = tone_cache(44_100, 6, 44_100 * 2, 440.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new_with_layouts(
+            src,
+            48_000,
+            2,
+            ChannelLayout::Layout5Point1Side,
+            ChannelLayout::Stereo,
+        )
+        .unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        shared.play(0, 44_100);
+        let mut dry = Vec::new();
+        for _ in 0..10 {
+            eng.render(&shared, &mut buf, 0, 0);
+            dry.extend_from_slice(&buf);
+        }
+
+        shared.set_eq(true, [4.0; BAND_COUNT]);
+        shared.play(0, 44_100);
+        for _ in 0..5 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+        shared.set_eq(false, [0.0; BAND_COUNT]);
+        shared.stop();
+        eng.render(&shared, &mut buf, 0, 0);
+
+        shared.play(0, 44_100);
+        let mut after_disable = Vec::new();
+        for _ in 0..10 {
+            eng.render(&shared, &mut buf, 0, 0);
+            after_disable.extend_from_slice(&buf);
+        }
+        assert_eq!(dry, after_disable);
+    }
+
+    #[test]
+    fn engine_is_actively_playing_transitions_cleanly_on_play_and_stop() {
+        let src = tone_cache(48_000, 2, 48_000 * 2, 440.0);
+        let shared = Shared::new();
+        let mut eng =
+            Engine::new_with_layouts(src, 48_000, 2, ChannelLayout::Stereo, ChannelLayout::Stereo)
+                .unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        assert!(!eng.is_actively_playing());
+        shared.play(0, 2_400);
+        eng.render(&shared, &mut buf, 0, 0);
+        assert!(eng.is_actively_playing());
+
+        for _ in 0..8 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+        assert!(!eng.is_actively_playing());
+
+        shared.play(0, 48_000);
+        eng.render(&shared, &mut buf, 0, 0);
+        assert!(eng.is_actively_playing());
+        shared.stop();
+        for _ in 0..6 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+        assert!(!eng.is_actively_playing());
+    }
+
+    #[test]
+    fn offline_renderer_live_set_end_extends_without_silence_gap() {
+        let src = tone_cache(48_000, 2, 16_000, 440.0);
+        // Enable slight EQ gain so `is_bit_identical_bypass()` is false and `render_buffered`
+        // (1024-frame FIFO lookahead) runs at 1.0x.
+        let mut r = crate::OfflineRenderer::new(src, 48_000, 2).unwrap();
+        r.set_eq(true, [0.5; BAND_COUNT]);
+        // Pick an initial end not aligned to RESAMPLER_CHUNK (1024): previously `produce()`
+        // zero-padded [1500..2048) and jumped `cursor` to 2048, creating a ~548-frame gap on extend!
+        r.play(0, 1_500);
+        let mut rendered = Vec::new();
+        let mut buf = vec![0.0f32; 480 * 2];
+        for _ in 0..3 {
+            r.render(&mut buf);
+            rendered.extend_from_slice(&buf);
+        }
+        assert_eq!(rendered.len(), 1_440 * 2);
+
+        // Extend live mid-playback to 4_800 frames; audio must stay continuous through 1_500..4_800.
+        r.set_end(4_800);
+        for _ in 0..7 {
+            r.render(&mut buf);
+            rendered.extend_from_slice(&buf);
+        }
+        assert_eq!(rendered.len(), 4_800 * 2);
+
+        // Verify zero silence dropouts anywhere around old end [1_500..2_048) and continuous tone.
+        let near_zero_frames = rendered[1_440 * 2..4_800 * 2]
+            .chunks_exact(2)
+            .filter(|f| f[0].abs() < 1e-4 && f[1].abs() < 1e-4)
+            .count();
+        assert!(
+            near_zero_frames < 120,
+            "extending live end must not insert a zero-padded dropout around old end (near-zero frames={near_zero_frames})"
+        );
+        // After 4_800 frames, output must fall silent.
+        r.render(&mut buf);
+        assert!(
+            buf.iter().all(|&s| s == 0.0),
+            "must silence at extended end"
+        );
+
+        // Same live extend under sample-rate conversion (44.1 kHz -> 48 kHz) where flushed zeros
+        // can hit the resampler window right before extend.
+        let src_441 = tone_cache(44_100, 2, 16_000, 440.0);
+        let mut r_rs = crate::OfflineRenderer::new(src_441, 48_000, 2).unwrap();
+        r_rs.play(0, 1_500);
+        let mut out_rs = Vec::new();
+        for _ in 0..2 {
+            r_rs.render(&mut buf);
+            out_rs.extend_from_slice(&buf);
+        }
+        r_rs.set_end(4_410);
+        for _ in 0..8 {
+            r_rs.render(&mut buf);
+            out_rs.extend_from_slice(&buf);
+        }
+        // Check region around transition (~1_400..4_000 device frames) stays energetic.
+        let mid_slice = &out_rs[1_400 * 2..4_000 * 2];
+        let max_abs = mid_slice
+            .iter()
+            .copied()
+            .fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(
+            max_abs > 0.2,
+            "resampled live extend dropped out (max_abs={max_abs})"
+        );
+
+        // Same live extend under WSOLA time-stretching (1.25x).
+        let src_stretch = tone_cache(48_000, 2, 24_000, 440.0);
+        let mut r_st = crate::OfflineRenderer::new(src_stretch, 48_000, 2).unwrap();
+        r_st.set_playback_speed(1.25);
+        r_st.play(0, 2_000);
+        let mut out_st = Vec::new();
+        for _ in 0..3 {
+            r_st.render(&mut buf);
+            out_st.extend_from_slice(&buf);
+        }
+        r_st.set_end(8_000);
+        for _ in 0..10 {
+            r_st.render(&mut buf);
+            out_st.extend_from_slice(&buf);
+        }
+        let st_mid = &out_st[1_400 * 2..5_600 * 2];
+        let st_max = st_mid.iter().copied().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(
+            st_max > 0.2,
+            "stretched live extend dropped out (st_max={st_max})"
+        );
+    }
+
+    #[test]
+    fn offline_renderer_live_set_end_shortens_ahead_and_behind_playhead() {
+        let src = tone_cache(48_000, 2, 24_000, 440.0);
+        // 1) Shorten ahead of current playhead: stops cleanly at new end without overshoot.
+        let mut r = crate::OfflineRenderer::new(src.clone(), 48_000, 2).unwrap();
+        r.play(0, 12_000);
+        let mut buf = vec![0.0f32; 480 * 2];
+        for _ in 0..2 {
+            r.render(&mut buf);
+            assert!(buf.iter().any(|&v| v != 0.0));
+        }
+        // Currently emitted = 960. Shorten end to 1_920 (ahead of 960).
+        r.set_end(1_920);
+        for _ in 0..2 {
+            r.render(&mut buf);
+            assert!(
+                buf.iter().any(|&v| v != 0.0),
+                "must play up to shortened end"
+            );
+        }
+        r.render(&mut buf);
+        assert!(
+            buf.iter().all(|&v| v == 0.0),
+            "must silence immediately after shortened end 1_920"
+        );
+
+        // 2) Shorten behind playhead with buffered FIFO (EQ enabled so FIFO already buffered 2_048):
+        // must drop stale buffered FIFO frames immediately and output zero silence.
+        let mut r_eq = crate::OfflineRenderer::new(src, 48_000, 2).unwrap();
+        r_eq.set_eq(true, [2.0; BAND_COUNT]);
+        r_eq.play(0, 12_000);
+        for _ in 0..3 {
+            r_eq.render(&mut buf);
+        }
+        // Emitted = 1_440, FIFO already holds frames past 1_440; shorten end behind playhead to 1_200.
+        r_eq.set_end(1_200);
+        r_eq.render(&mut buf);
+        assert!(
+            buf.iter().all(|&v| v == 0.0),
+            "shortening behind playhead must not drain stale FIFO frames past target"
+        );
     }
 }

@@ -312,4 +312,20 @@ mod tests {
             PriorityRequest::new(2, 1, 3)
         );
     }
+    #[test]
+    fn low_latency_play_start_policy_skips_lookbehind() {
+        let policy = PlayStartWaitPolicy {
+            max_wait: Duration::from_millis(12),
+            radius_before: 0,
+            radius_after: 1,
+        };
+        assert_eq!(
+            policy.decide(131_072, 300_000, 65_536, |_| false),
+            PlayStartDecision::WaitForBlock {
+                block: 2,
+                request: PriorityRequest::new(2, 0, 1),
+                max_wait: Duration::from_millis(12),
+            }
+        );
+    }
 }
