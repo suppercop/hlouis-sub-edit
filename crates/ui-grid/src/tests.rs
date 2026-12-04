@@ -879,11 +879,21 @@ fn key_end_jumps_to_bottom_in_single_frame_on_large_script() {
     ));
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 320.0));
 
-    // Frame 1: top of grid.
-    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    // Warm up until ScrollArea's startup scrollbar fade settles cleanly.
+    for _ in 0..20 {
+        let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+    }
+    assert!(
+        !ctx.has_requested_repaint(),
+        "grid failed to settle idle: {:?}",
+        ctx.repaint_causes()
+    );
     assert!(state.spell.last_visible_range.contains(&0));
 
-    // Frame 2: press End -> settles at bottom row 4999 in one frame.
+    // Press End -> settles at bottom row 4999 in one frame with zero widget/grid/ScrollArea repaints.
     let end_key = vec![egui::Event::Key {
         key: Key::End,
         physical_key: None,
@@ -891,15 +901,56 @@ fn key_end_jumps_to_bottom_in_single_frame_on_large_script() {
         repeat: false,
         modifiers: egui::Modifiers::NONE,
     }];
-    let (_, act) = run_grid_frame(&ctx, screen, end_key, &script, &mut state, None, &pal, &cat);
+    let (_, act_end) = run_grid_frame(&ctx, screen, end_key, &script, &mut state, None, &pal, &cat);
     assert_eq!(
-        act,
+        act_end,
         Some(GridAction::SelectionChanged { active: Some(4999) })
     );
     assert!(
         state.spell.last_visible_range.contains(&4999),
         "End key must bring last row into view immediately, got {:?}",
         state.spell.last_visible_range
+    );
+    // Advance one idle pass so egui swaps Frame N's `causes` into `ctx.repaint_causes()`.
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let end_causes = ctx.repaint_causes();
+    assert!(
+        end_causes.iter().all(|c| c.file.ends_with("context.rs")),
+        "Key::End queued unexpected widget/grid/ScrollArea repaint: {end_causes:?}"
+    );
+    for _ in 0..4 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    }
+    assert!(!ctx.has_requested_repaint());
+
+    // Press Home -> settles back at row 0 in one frame with zero widget/grid/ScrollArea repaints.
+    let home_key = vec![egui::Event::Key {
+        key: Key::Home,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let (_, act_home) = run_grid_frame(
+        &ctx, screen, home_key, &script, &mut state, None, &pal, &cat,
+    );
+    assert_eq!(
+        act_home,
+        Some(GridAction::SelectionChanged { active: Some(0) })
+    );
+    assert!(
+        state.spell.last_visible_range.contains(&0),
+        "Home key must bring first row into view immediately, got {:?}",
+        state.spell.last_visible_range
+    );
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let home_causes = ctx.repaint_causes();
+    assert!(
+        home_causes.iter().all(|c| c.file.ends_with("context.rs")),
+        "Key::Home queued unexpected widget/grid/ScrollArea repaint: {home_causes:?}"
     );
 }
 

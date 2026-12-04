@@ -800,3 +800,100 @@ fn standalone_shell_undo_redo_syncs_audio_markers_and_dialogue_timing() {
         }
     );
 }
+
+#[test]
+fn key_home_end_without_media_settles_in_one_frame_without_trailing_repaint() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..100u32 {
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 80),
+                format!("Line #{i}"),
+            ),
+        );
+    }
+
+    let mut shell = AppShell::new(script);
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 640.0));
+    let run_frame = |sh: &mut AppShell, events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                sh.show(ui, None, None, &ZeroClock);
+            },
+        );
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    // Warm up until ScrollArea and startup animations settle with no media attached.
+    for _ in 0..20 {
+        let repaint = run_frame(&mut shell, Vec::new());
+        if !repaint && !ctx.has_requested_repaint() {
+            break;
+        }
+    }
+    assert!(
+        !ctx.has_requested_repaint(),
+        "AppShell failed to settle idle: {:?}",
+        ctx.repaint_causes()
+    );
+    assert_eq!(shell.doc.active_line(), Some(0));
+
+    let _ = run_frame(
+        &mut shell,
+        vec![egui::Event::Key {
+            key: egui::Key::End,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(shell.doc.active_line(), Some(99));
+    assert_eq!(shell.grid.model.active_row(), Some(99));
+    assert!(shell.grid.spell.last_visible_range.contains(&99));
+    let _ = run_frame(&mut shell, Vec::new());
+    let end_causes = ctx.repaint_causes();
+    assert!(
+        end_causes.iter().all(|c| c.file.ends_with("context.rs")),
+        "AppShell Key::End without media queued unexpected repaint: {end_causes:?}"
+    );
+    for _ in 0..4 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        let _ = run_frame(&mut shell, Vec::new());
+    }
+    assert!(!ctx.has_requested_repaint());
+
+    let _ = run_frame(
+        &mut shell,
+        vec![egui::Event::Key {
+            key: egui::Key::Home,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(shell.doc.active_line(), Some(0));
+    assert_eq!(shell.grid.model.active_row(), Some(0));
+    assert!(shell.grid.spell.last_visible_range.contains(&0));
+    let _ = run_frame(&mut shell, Vec::new());
+    let home_causes = ctx.repaint_causes();
+    assert!(
+        home_causes.iter().all(|c| c.file.ends_with("context.rs")),
+        "AppShell Key::Home without media queued unexpected repaint: {home_causes:?}"
+    );
+}

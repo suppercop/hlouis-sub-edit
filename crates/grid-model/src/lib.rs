@@ -256,6 +256,46 @@ impl OverlapIndex {
         }
     }
 
+    /// O(N) fast path for uniform timing shifts (e.g. `Shift Times` without clamping at `0` or
+    /// `u32::MAX`). Updates `rows`, `sorted_starts`, and `prefix_max_end` in place while keeping
+    /// pairwise overlaps unchanged. Returns `false` if any row changed length, `is_comment`, or
+    /// shifted by a different delta so the caller can fall back to [`Self::rebuild`].
+    pub fn try_uniform_shift(&mut self, rows: &[RowTiming]) -> bool {
+        let Some(&first_new) = rows.first() else {
+            return self.rows.is_empty();
+        };
+        let Some(&first_old) = self.rows.first() else {
+            return false;
+        };
+        if rows.len() != self.rows.len() {
+            return false;
+        }
+        let delta = i64::from(first_new.start_cs) - i64::from(first_old.start_cs);
+        for (before, after) in self.rows.iter().zip(rows.iter()) {
+            if before.is_comment != after.is_comment
+                || i64::from(after.start_cs) - i64::from(before.start_cs) != delta
+                || i64::from(after.end_cs) - i64::from(before.end_cs) != delta
+            {
+                return false;
+            }
+        }
+        self.rows.copy_from_slice(rows);
+        if delta != 0 {
+            #[allow(clippy::cast_sign_loss)]
+            let delta_hi = (delta as u64) << 32;
+            for packed in &mut self.sorted_starts {
+                *packed = packed.wrapping_add(delta_hi);
+            }
+            for max_end in &mut self.prefix_max_end {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    *max_end = (i64::from(*max_end) + delta) as u32;
+                }
+            }
+        }
+        true
+    }
+
     #[inline]
     fn is_active_timing(t: RowTiming) -> bool {
         !t.is_comment && t.end_cs > t.start_cs
@@ -618,7 +658,9 @@ impl GridModel {
             self.load_rows(rows);
             return;
         }
-        self.overlap.rebuild(rows);
+        if !self.overlap.try_uniform_shift(rows) {
+            self.overlap.rebuild(rows);
+        }
     }
 
     /// Replaces the cached [`LineClassIndex`] without rebuilding timings or selection.
@@ -2339,5 +2381,105 @@ mod tests {
 
         model.select_all();
         assert_eq!(model.single_selected_active(), None);
+    }
+
+    #[test]
+    fn uniform_shift_fast_path_matches_rebuild_and_clamped_shift_falls_back() {
+        let base = vec![
+            RowTiming {
+                start_cs: 500,
+                end_cs: 700,
+                is_comment: false,
+            },
+            RowTiming {
+                start_cs: 650,
+                end_cs: 800,
+                is_comment: false,
+            },
+            RowTiming {
+                start_cs: 900,
+                end_cs: 1_100,
+                is_comment: false,
+            },
+            // Unsorted start + comment + zero-duration edge cases.
+            RowTiming {
+                start_cs: 680,
+                end_cs: 920,
+                is_comment: true,
+            },
+            RowTiming {
+                start_cs: 400,
+                end_cs: 450,
+                is_comment: false,
+            },
+            RowTiming {
+                start_cs: 850,
+                end_cs: 850,
+                is_comment: false,
+            },
+        ];
+        let assert_matches_fresh = |fast: &GridModel, rows: &[RowTiming]| {
+            let mut fresh = GridModel::new();
+            fresh.load_rows(rows);
+            assert_eq!(fast.overlap.overlaps, fresh.overlap.overlaps);
+            assert_eq!(fast.overlap.sorted_starts, fresh.overlap.sorted_starts);
+            assert_eq!(fast.overlap.prefix_max_end, fresh.overlap.prefix_max_end);
+            assert_eq!(fast.overlap.rows, fresh.overlap.rows);
+        };
+
+        let mut model = GridModel::new();
+        model.load_rows(&base);
+
+        // 1. Zero-delta shift hits fast path and keeps state identical.
+        assert!(model.overlap.try_uniform_shift(&base));
+        assert_matches_fresh(&model, &base);
+
+        // 2. Uniform forward shift (+350 cs) updates timings in O(N) identically to rebuild.
+        let fwd: Vec<RowTiming> = base
+            .iter()
+            .map(|r| RowTiming {
+                start_cs: r.start_cs + 350,
+                end_cs: r.end_cs + 350,
+                is_comment: r.is_comment,
+            })
+            .collect();
+        assert!(model.overlap.try_uniform_shift(&fwd));
+        assert_matches_fresh(&model, &fwd);
+
+        // 3. Unclamped uniform backward shift (-150 cs from fwd) hits fast path identically.
+        let back_unclamped: Vec<RowTiming> = fwd
+            .iter()
+            .map(|r| RowTiming {
+                start_cs: r.start_cs - 150,
+                end_cs: r.end_cs - 150,
+                is_comment: r.is_comment,
+            })
+            .collect();
+        assert!(model.overlap.try_uniform_shift(&back_unclamped));
+        assert_matches_fresh(&model, &back_unclamped);
+
+        // Follow-up incremental single-row edit after fast-path shift remains exact.
+        let edited_row = RowTiming {
+            start_cs: 600,
+            end_cs: 900,
+            is_comment: false,
+        };
+        let mut after_edit = back_unclamped.clone();
+        after_edit[2] = edited_row;
+        model.update_row_timing(2, edited_row);
+        assert_matches_fresh(&model, &after_edit);
+
+        // 4. Clamped-at-zero backward shift (-750 cs) introduces new overlap -> must fall back.
+        let back_clamped: Vec<RowTiming> = after_edit
+            .iter()
+            .map(|r| RowTiming {
+                start_cs: r.start_cs.saturating_sub(750),
+                end_cs: r.end_cs.saturating_sub(750),
+                is_comment: r.is_comment,
+            })
+            .collect();
+        assert!(!model.overlap.try_uniform_shift(&back_clamped));
+        model.update_timings_only(&back_clamped);
+        assert_matches_fresh(&model, &back_clamped);
     }
 }
