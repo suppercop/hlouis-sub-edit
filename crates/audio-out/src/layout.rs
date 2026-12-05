@@ -175,17 +175,6 @@ pub const SPATIAL_OBJ_TOP_BACK_RIGHT: u32 = 1 << 12;
 /// `AudioObjectType_BackCenter` (`SpatialAudioClient.h`).
 pub const SPATIAL_OBJ_BACK_CENTER: u32 = 1 << 17;
 
-/// Bitmask of all surround / height static spatial audio object types.
-pub const SPATIAL_SURROUND_OBJ_MASK: u32 = SPATIAL_OBJ_SIDE_LEFT
-    | SPATIAL_OBJ_SIDE_RIGHT
-    | SPATIAL_OBJ_BACK_LEFT
-    | SPATIAL_OBJ_BACK_RIGHT
-    | SPATIAL_OBJ_BACK_CENTER
-    | SPATIAL_OBJ_TOP_FRONT_LEFT
-    | SPATIAL_OBJ_TOP_FRONT_RIGHT
-    | SPATIAL_OBJ_TOP_BACK_LEFT
-    | SPATIAL_OBJ_TOP_BACK_RIGHT;
-
 /// Static channel order for `5.0` spatial bed.
 pub const SPATIAL_BED_5POINT0: &[u32] = &[
     SPATIAL_OBJ_FRONT_LEFT,

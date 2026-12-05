@@ -24,6 +24,87 @@ impl Default for WorkArea {
     }
 }
 
+/// Client-space physical pixel rectangle `[left, right) x [top, bottom)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalRectPx {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Physical pixel hit target and millisecond span for lock-free Win32 `WM_LBUTTONDOWN` fast-play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastPlayTargetConfig {
+    pub rect_px: PhysicalRectPx,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Converts a logical `egui::Rect` into client-space physical pixels at `pixels_per_point`.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn physical_rect_from_logical(
+    rect: eframe::egui::Rect,
+    pixels_per_point: f32,
+) -> Option<PhysicalRectPx> {
+    if !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+        || !rect.min.x.is_finite()
+        || !rect.min.y.is_finite()
+        || !rect.max.x.is_finite()
+        || !rect.max.y.is_finite()
+    {
+        return None;
+    }
+    let left = (rect.min.x * pixels_per_point).round() as i32;
+    let top = (rect.min.y * pixels_per_point).round() as i32;
+    let right = (rect.max.x * pixels_per_point).round() as i32;
+    let bottom = (rect.max.y * pixels_per_point).round() as i32;
+    (left < right && top < bottom).then_some(PhysicalRectPx {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+/// Returns `true` when client-pixel `(x, y)` lies inside `[left, right) x [top, bottom)`.
+#[must_use]
+pub const fn point_in_physical_rect(x: i32, y: i32, rect: PhysicalRectPx) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+/// Unpacks signed 16-bit screen/client coordinates `(x, y)` from a Win32 `LPARAM`.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn unpack_lparam_xy(lparam: isize) -> (i32, i32) {
+    (
+        i32::from((lparam & 0xFFFF) as i16),
+        i32::from(((lparam >> 16) & 0xFFFF) as i16),
+    )
+}
+
+fn try_trigger_fast_play_slot(
+    x: i32,
+    y: i32,
+    modal_blocked: bool,
+    target: Option<FastPlayTargetConfig>,
+    control: Option<&app_native::NativeAudioControl>,
+) -> bool {
+    if modal_blocked {
+        return false;
+    }
+    let Some(target) = target else {
+        return false;
+    };
+    if target.start_ms >= target.end_ms || !point_in_physical_rect(x, y, target.rect_px) {
+        return false;
+    }
+    control.is_some_and(|c| c.try_fast_play_ms(target.start_ms, target.end_ms))
+}
+
 /// Logical height (points) of the custom Windows caption strip rendered at the top of the frame.
 pub const CAPTION_HEIGHT_LOGICAL: f32 = 30.0;
 /// Logical width (points) of each right-aligned caption button (`—`, `□`/`❐`, `✕`).
@@ -277,9 +358,10 @@ pub fn sanitize_loaded_geometry(u: &mut UiStatePrefs, work: WorkArea) -> NormalW
 
 #[cfg(windows)]
 mod native {
-    use super::{NormalWindowRect, WorkArea};
+    use super::{FastPlayTargetConfig, NormalWindowRect, WorkArea};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock, PoisonError};
 
     const GW_OWNER: u32 = 4;
     const SPI_GETWORKAREA: u32 = 0x0030;
@@ -295,6 +377,7 @@ mod native {
     const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
     const WM_NCRBUTTONDOWN: u32 = 0x00A4;
     const WM_SYSCOMMAND: u32 = 0x0112;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
 
     const HTSYSMENU: isize = 3;
     const HTMINBUTTON: isize = 8;
@@ -326,6 +409,18 @@ mod native {
     static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
     static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static MODAL_CAPTION_BLOCKED: AtomicBool = AtomicBool::new(false);
+    static FAST_PLAY_ENABLED: AtomicBool = AtomicBool::new(false);
+    static FAST_PLAY_SLOT: OnceLock<Mutex<FastPlaySlot>> = OnceLock::new();
+
+    #[derive(Default)]
+    struct FastPlaySlot {
+        target: Option<FastPlayTargetConfig>,
+        control: Option<app_native::NativeAudioControl>,
+    }
+
+    fn fast_play_slot() -> &'static Mutex<FastPlaySlot> {
+        FAST_PLAY_SLOT.get_or_init(|| Mutex::new(FastPlaySlot::default()))
+    }
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
@@ -593,6 +688,33 @@ mod native {
         }
     }
 
+    fn handle_fast_play_lbuttondown(lparam: isize) {
+        if FAST_PLAY_ENABLED.load(Ordering::Acquire)
+            && !MODAL_CAPTION_BLOCKED.load(Ordering::Acquire)
+            && let Some(slot) = FAST_PLAY_SLOT.get()
+            && let Ok(guard) = slot.try_lock()
+        {
+            let (x, y) = super::unpack_lparam_xy(lparam);
+            let _ = super::try_trigger_fast_play_slot(
+                x,
+                y,
+                false,
+                guard.target,
+                guard.control.as_ref(),
+            );
+        }
+    }
+
+    fn reset_fast_play_on_destroy() {
+        FAST_PLAY_ENABLED.store(false, Ordering::Release);
+        if let Some(slot) = FAST_PLAY_SLOT.get()
+            && let Ok(mut guard) = slot.try_lock()
+        {
+            guard.target = None;
+            guard.control = None;
+        }
+    }
+
     unsafe extern "system" fn caption_subclass_proc(
         hwnd: isize,
         msg: u32,
@@ -608,6 +730,7 @@ mod native {
                 }
             }
             MODAL_CAPTION_BLOCKED.store(false, Ordering::Release);
+            reset_fast_play_on_destroy();
             SUBCLASSED_HWND.store(0, Ordering::Release);
             PREV_WNDPROC.store(0, Ordering::Release);
         } else if msg == WM_NCCALCSIZE && wparam != 0 {
@@ -629,10 +752,7 @@ mod native {
                 return ret;
             }
         } else if msg == WM_NCHITTEST {
-            #[allow(clippy::cast_possible_truncation)]
-            let x = i32::from((lparam & 0xFFFF) as i16);
-            #[allow(clippy::cast_possible_truncation)]
-            let y = i32::from(((lparam >> 16) & 0xFFFF) as i16);
+            let (x, y) = super::unpack_lparam_xy(lparam);
             let mut client_rc = Rect::default();
             let mut origin = Point::default();
             // SAFETY: `hwnd` is valid and `client_rc`/`origin` are stack-allocated out structs.
@@ -669,6 +789,8 @@ mod native {
                 }
                 return hit;
             }
+        } else if msg == WM_LBUTTONDOWN {
+            handle_fast_play_lbuttondown(lparam);
         } else if MODAL_CAPTION_BLOCKED.load(Ordering::Acquire) {
             match msg {
                 WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN =>
@@ -772,6 +894,26 @@ mod native {
         }
     }
 
+    /// Registers or clears the `NativeAudioControl` used by Win32 `WM_LBUTTONDOWN` fast-play.
+    pub fn set_fast_play_control(control: Option<app_native::NativeAudioControl>) {
+        let mut guard = fast_play_slot()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.control = control;
+    }
+
+    /// Publishes or clears the active `"Play selection (S)"` physical hit rect & range.
+    pub fn sync_fast_play_target(target: Option<FastPlayTargetConfig>) {
+        if target.is_none() {
+            FAST_PLAY_ENABLED.store(false, Ordering::Release);
+        }
+        let mut guard = fast_play_slot()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.target = target;
+        FAST_PLAY_ENABLED.store(target.is_some(), Ordering::Release);
+    }
+
     /// Synchronizes Win32 title-bar dimming and close/caption button blocking with modal state.
     pub fn sync_modal_caption_state(hwnd: isize, blocked: bool, is_dark: bool) {
         MODAL_CAPTION_BLOCKED.store(blocked, Ordering::Release);
@@ -805,13 +947,13 @@ mod native {
 #[cfg(windows)]
 pub use native::{
     find_main_hwnd, install_caption_subclass, is_window_maximized, minimize_window,
-    primary_work_area, sanitize_maximized_normal_placement, sync_modal_caption_state,
-    toggle_maximize_restore,
+    primary_work_area, sanitize_maximized_normal_placement, set_fast_play_control,
+    sync_fast_play_target, sync_modal_caption_state, toggle_maximize_restore,
 };
 
 #[cfg(not(windows))]
 mod stub {
-    use super::{NormalWindowRect, WorkArea};
+    use super::{FastPlayTargetConfig, NormalWindowRect, WorkArea};
 
     /// Returns a 1080p default work area on non-Windows hosts.
     #[must_use]
@@ -844,14 +986,20 @@ mod stub {
     pub const fn toggle_maximize_restore(_hwnd: isize, _normal: NormalWindowRect) {}
 
     /// No-op on non-Windows hosts.
+    pub fn set_fast_play_control(_control: Option<app_native::NativeAudioControl>) {}
+
+    /// No-op on non-Windows hosts.
+    pub const fn sync_fast_play_target(_target: Option<FastPlayTargetConfig>) {}
+
+    /// No-op on non-Windows hosts.
     pub const fn sync_modal_caption_state(_hwnd: isize, _blocked: bool, _is_dark: bool) {}
 }
 
 #[cfg(not(windows))]
 pub use stub::{
     find_main_hwnd, install_caption_subclass, is_window_maximized, minimize_window,
-    primary_work_area, sanitize_maximized_normal_placement, sync_modal_caption_state,
-    toggle_maximize_restore,
+    primary_work_area, sanitize_maximized_normal_placement, set_fast_play_control,
+    sync_fast_play_target, sync_modal_caption_state, toggle_maximize_restore,
 };
 
 #[cfg(test)]
@@ -1120,5 +1268,74 @@ mod tests {
                 assert_eq!(c.fg, disabled);
             }
         }
+    }
+
+    #[test]
+    fn fast_play_physical_rect_conversion_hit_test_and_modal_gate() {
+        let logical = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(120.0, 240.0),
+            eframe::egui::vec2(19.0, 19.0),
+        );
+        let px = physical_rect_from_logical(logical, 1.25).expect("valid scaled rect");
+        assert_eq!(
+            px,
+            PhysicalRectPx {
+                left: 150,
+                top: 300,
+                right: 174,
+                bottom: 324,
+            }
+        );
+        assert!(point_in_physical_rect(150, 300, px));
+        assert!(point_in_physical_rect(173, 323, px));
+        assert!(!point_in_physical_rect(149, 310, px));
+        assert!(!point_in_physical_rect(174, 310, px));
+        assert!(!point_in_physical_rect(160, 324, px));
+
+        assert_eq!(physical_rect_from_logical(logical, 0.0), None);
+        assert_eq!(physical_rect_from_logical(logical, f32::NAN), None);
+        assert_eq!(
+            physical_rect_from_logical(eframe::egui::Rect::NOTHING, 1.0),
+            None
+        );
+
+        // Signed Win32 LPARAM unpacking preserves negative coordinates cleanly.
+        let neg_x = (-12i16).cast_unsigned() as usize;
+        let pos_y = 320i16.cast_unsigned() as usize;
+        let lparam = ((pos_y << 16) | neg_x).cast_signed();
+        assert_eq!(unpack_lparam_xy(lparam), (-12, 320));
+
+        // Modal open, miss, and empty range never attempt trigger dispatch.
+        let cfg = FastPlayTargetConfig {
+            rect_px: px,
+            start_ms: 100,
+            end_ms: 500,
+        };
+        let ctrl = app_native::NativeAudioControl::new();
+        assert!(!try_trigger_fast_play_slot(
+            160,
+            310,
+            true,
+            Some(cfg),
+            Some(&ctrl)
+        ));
+        assert!(!try_trigger_fast_play_slot(
+            10,
+            310,
+            false,
+            Some(cfg),
+            Some(&ctrl)
+        ));
+        assert!(!try_trigger_fast_play_slot(
+            160,
+            310,
+            false,
+            Some(FastPlayTargetConfig {
+                rect_px: px,
+                start_ms: 500,
+                end_ms: 500,
+            }),
+            Some(&ctrl)
+        ));
     }
 }

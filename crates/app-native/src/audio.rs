@@ -1,7 +1,7 @@
 //! [`NativeAudio`]: background `BestSource` audio decode into an [`AudioCache`], waveform peaks
 //! ([`WaveformPyramid`]), off-UI-thread STFT spectrum, and WASAPI playback through [`AudioOutput`].
 
-use crate::audio_control::NativeAudioControl;
+use crate::audio_control::{FastPlayTarget, FastTrigger, NativeAudioControl, frames_for_ms_u64};
 use crate::video::{AudioGate, GateState};
 use app_core::media::{AudioProvider, MediaEvent};
 use audio_cache::{
@@ -34,6 +34,10 @@ const STREAM_FIRST_PAINT_BLOCKS: usize = 3;
 /// (~10.9 s at 48 kHz). Urgent UI refreshes stay active, preview priority opens are suppressed,
 /// and background `PriorityDecode::preopen` / audio output init defer until this window finishes.
 const INITIAL_WAVEFORM_BLOCKS: usize = 8;
+
+/// Maximum age of a Win32 `WM_LBUTTONDOWN` fast-play trigger that `NativeAudio::play` treats
+/// as already started when the forwarded click reaches egui.
+const FAST_PLAY_DEDUP_WINDOW: Duration = Duration::from_millis(60);
 
 /// Seek-to-play policy: decode target block first without lookbehind and wait long enough for
 /// cold seek decode so `poll_pending_play` never starts on empty zero-filled audio.
@@ -408,6 +412,7 @@ pub struct NativeAudio {
     applied_eq_version: u64,
     ctx: egui::Context,
     pending_play: Option<PendingPlay>,
+    fast_play_owner: u64,
 }
 
 struct PendingPlay {
@@ -1274,6 +1279,7 @@ impl NativeAudio {
             })
             .map_err(|e| format!("cannot start the audio decoder: {e}"))?;
         let volume = control.volume();
+        let fast_play_owner = control.alloc_fast_play_owner();
         Ok(Self {
             rx,
             cancel,
@@ -1297,7 +1303,23 @@ impl NativeAudio {
             applied_eq_version: u64::MAX,
             ctx: ctx.clone(),
             pending_play: None,
+            fast_play_owner,
         })
+    }
+
+    fn sync_fast_play_target(&self) {
+        if let (Some(loaded), Some(output)) = (&self.loaded, &self.out) {
+            self.control.set_fast_play_target(FastPlayTarget {
+                owner_id: self.fast_play_owner,
+                trigger: FastTrigger::Output(output.trigger()),
+                cache: Arc::clone(&loaded.cache),
+                sample_rate: loaded.sample_rate,
+                total_frames: loaded.total_frames,
+                fully_decoded: loaded.priority.is_none(),
+            });
+        } else {
+            self.control.clear_fast_play_target(self.fast_play_owner);
+        }
     }
 
     fn sync_control_to_output(&mut self, force: bool) {
@@ -1386,11 +1408,7 @@ impl NativeAudio {
 
     fn frames_for_ms(&self, ms: i64) -> u64 {
         let Some(l) = &self.loaded else { return 0 };
-        let ms_u64 = u64::try_from(ms.max(0)).unwrap_or(0);
-        (ms_u64
-            .saturating_mul(u64::from(l.sample_rate))
-            .saturating_add(500))
-            / 1_000
+        frames_for_ms_u64(u64::try_from(ms.max(0)).unwrap_or(0), l.sample_rate)
     }
 
     /// Handles `Msg::Loaded` from the decoder thread (split out of `poll`).
@@ -1441,11 +1459,13 @@ impl NativeAudio {
         out.push(MediaEvent::AudioReady {
             duration_ms: self.duration_ms(),
         });
+        self.sync_fast_play_target();
     }
 }
 
 impl Drop for NativeAudio {
     fn drop(&mut self) {
+        self.control.clear_fast_play_target(self.fast_play_owner);
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -1558,9 +1578,12 @@ impl AudioProvider for NativeAudio {
                     Ok(o) => {
                         self.out = Some(o);
                         self.sync_control_to_output(true);
+                        self.sync_fast_play_target();
                     }
                     Err(e) => {
+                        self.out = None;
                         self.pending_play = None;
+                        self.control.clear_fast_play_target(self.fast_play_owner);
                         out.push(MediaEvent::Error(format!(
                             "Audio output unavailable ({e}); waveform works but nothing will play"
                         )));
@@ -1568,9 +1591,14 @@ impl AudioProvider for NativeAudio {
                 },
                 Msg::Progress(s) => out.push(MediaEvent::Status(s)),
                 Msg::DataChanged(frames) => {
+                    let mut frames_changed = false;
                     if let Some(loaded) = &mut self.loaded {
                         if loaded.priority.is_some() {
-                            loaded.total_frames = loaded.cache.total_frames();
+                            let new_total = loaded.cache.total_frames();
+                            if new_total != loaded.total_frames {
+                                loaded.total_frames = new_total;
+                                frames_changed = true;
+                            }
                         }
                         let sr = u64::from(loaded.sample_rate.max(1));
                         // Include PCM around each column's center used by the viewport's FFT.
@@ -1581,12 +1609,16 @@ impl AudioProvider for NativeAudio {
                             end_ms: i64::try_from(end).unwrap_or(i64::MAX),
                         });
                     }
+                    if frames_changed && self.out.is_some() {
+                        self.sync_fast_play_target();
+                    }
                 }
                 Msg::Done(frames) => {
                     if let Some(loaded) = &mut self.loaded {
                         loaded.total_frames = frames;
                         loaded.priority = None;
                     }
+                    self.sync_fast_play_target();
                     out.push(MediaEvent::Status("Audio decoded".to_owned()));
                 }
                 Msg::NoAudio => out.push(MediaEvent::Status(
@@ -1619,6 +1651,14 @@ impl AudioProvider for NativeAudio {
         self.pending_play = None;
         if let Some(priority) = &loaded.priority {
             priority.disarm_play();
+        }
+        if self.out.is_some()
+            && self
+                .control
+                .take_recent_fast_play(s, e, FAST_PLAY_DEDUP_WINDOW)
+        {
+            self.request_audio(s);
+            return;
         }
         let Some(output) = &self.out else {
             // Audio output stream is still opening asynchronously; start as soon as it arrives.
@@ -1667,6 +1707,7 @@ impl AudioProvider for NativeAudio {
     }
     fn stop(&mut self) {
         self.pending_play = None;
+        self.control.clear_recent_fast_play();
         if let Some(loaded) = &self.loaded
             && let Some(priority) = &loaded.priority
         {
@@ -2113,6 +2154,7 @@ mod tests {
             applied_eq_version: 0,
             ctx,
             pending_play: None,
+            fast_play_owner: 0,
         };
 
         // `NativeAudio::frames_for_ms` + `PLAY_START_POLICY` wait guarantee.
@@ -2373,6 +2415,7 @@ mod tests {
             applied_eq_version: 0,
             ctx,
             pending_play: None,
+            fast_play_owner: 0,
         };
         let blocks = TOTAL.div_ceil(65_536);
         // Only the first block is decoded; the view (4.0 - 5.0 s) is still undecoded.
@@ -2502,6 +2545,7 @@ mod tests {
             applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            fast_play_owner: 0,
         };
 
         assert_eq!(audio.frames_for_ms(-10), 0);
@@ -2553,6 +2597,7 @@ mod tests {
             applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            fast_play_owner: 0,
         };
 
         audio.play(100, 400);
@@ -2817,6 +2862,7 @@ mod tests {
             applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            fast_play_owner: 0,
         };
 
         // At frontier == 0 and frontier < INITIAL_WAVEFORM_BLOCKS, initial waveform preview does
@@ -2936,5 +2982,76 @@ mod tests {
             "expected urgent DataChanged per initial post-Loaded block, got {}",
             data_changes.len()
         );
+    }
+
+    #[test]
+    fn native_audio_fast_play_dedup_and_drop_cleanup() {
+        const SR: u32 = 48_000;
+        let total = u64::from(SR) * 2;
+        let mut cfg = AudioCacheConfig::new(SR, 2, total, 4 * 1024 * 1024);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        cache
+            .put_block(0, vec![0i16; BLOCK_FRAMES * 2].into_boxed_slice())
+            .expect("block 0");
+        let source: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(
+            Arc::clone(&cache),
+            ChannelLayout::Stereo,
+        ));
+        let ctrl = NativeAudioControl::new();
+        let owner_id = ctrl.alloc_fast_play_owner();
+        let (_tx, rx) = mpsc::channel();
+        let (spec_tx, spec_rx) = mpsc::channel();
+
+        if let Ok(output) = AudioOutput::open_default(source) {
+            let mut audio = NativeAudio {
+                rx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                thread: None,
+                loaded: Some(Loaded {
+                    cache,
+                    spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                    spectrum_tx: Mutex::new(Some(spec_tx)),
+                    spectrum_worker: std::sync::OnceLock::new(),
+                    ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
+                    pyramid_pub: Arc::new(PyramidPublisher::new()),
+                    pyramid_generation: 0,
+                    sample_rate: SR,
+                    total_frames: total,
+                    priority: None,
+                }),
+                out: Some(output),
+                channels: 2,
+                scratch: RefCell::new(Scratch {
+                    chunk: None,
+                    spectrum_rx: Some(spec_rx),
+                    last_spectrum_req: None,
+                    cached_lut: None,
+                    rgba: Vec::new(),
+                    pcm: Vec::new(),
+                    peaks: Vec::new(),
+                }),
+                volume: 1.0,
+                control: ctrl.clone(),
+                applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+                applied_volume_bits: 1.0f32.to_bits(),
+                applied_eq_version: 0,
+                ctx: egui::Context::default(),
+                pending_play: None,
+                fast_play_owner: owner_id,
+            };
+            audio.sync_fast_play_target();
+
+            assert!(ctrl.try_fast_play_ms(100, 600));
+            // `NativeAudio::play` consumes the recent fast-play entry so it does not double-start.
+            audio.play(100, 600);
+            let s = audio.frames_for_ms(100);
+            let e = audio.frames_for_ms(600);
+            assert!(!ctrl.take_recent_fast_play(s, e, FAST_PLAY_DEDUP_WINDOW));
+
+            // Dropping NativeAudio clears its armed fast-play target cleanly.
+            drop(audio);
+            assert!(!ctrl.try_fast_play_ms(100, 600));
+        }
     }
 }

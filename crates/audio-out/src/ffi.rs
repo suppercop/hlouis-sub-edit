@@ -7,8 +7,7 @@
 use crate::engine::{Engine, Shared};
 use crate::layout::{
     ChannelLayout, MAX_MIX_CHANNELS, SPATIAL_BED_5POINT1_BACK, SPATIAL_BED_5POINT1_SIDE,
-    SPATIAL_OBJ_FRONT_LEFT, SPATIAL_OBJ_FRONT_RIGHT, SPATIAL_SURROUND_OBJ_MASK,
-    spatial_bed_candidates, spatial_object_mask,
+    SPATIAL_OBJ_FRONT_LEFT, SPATIAL_OBJ_FRONT_RIGHT, spatial_bed_candidates, spatial_object_mask,
 };
 use crate::source::PcmSource;
 use std::ffi::c_void;
@@ -584,7 +583,6 @@ struct ActivatedSpatialStream {
     max_frames: u32,
     engine: Engine,
     spatial_bed_gain: f32,
-    last_cmd_seq: u64,
 }
 
 const SPATIAL_BED_STEREO: &[u32] = &[SPATIAL_OBJ_FRONT_LEFT, SPATIAL_OBJ_FRONT_RIGHT];
@@ -678,35 +676,14 @@ impl Drop for SpatialAudioStream {
     }
 }
 
-fn query_device_mix_channels(device: *mut IMMDevice) -> u16 {
-    let mut client: *mut IAudioClient = null_mut();
-    // SAFETY: `device` is a live `IMMDevice*`; `IID_IAUDIO_CLIENT` is static.
-    let hr = unsafe {
-        ((*(*device).lp_vtbl).activate)(
-            device,
-            &raw const IID_IAUDIO_CLIENT,
-            CLSCTX_ALL,
-            null_mut(),
-            (&raw mut client).cast::<*mut c_void>(),
-        )
-    };
-    if hr < 0 || client.is_null() {
-        return 2;
-    }
-    let mut fmt_ptr: *mut WAVEFORMATEX = null_mut();
-    // SAFETY: `client` is a live `IAudioClient*`.
-    let fmt_hr = unsafe { ((*(*client).lp_vtbl).get_mix_format)(client, &raw mut fmt_ptr) };
-    // SAFETY: releasing `client` after querying the mix format.
-    unsafe { release_com(client) };
-    if fmt_hr < 0 || fmt_ptr.is_null() {
-        return 2;
-    }
-    // SAFETY: `fmt_ptr` is readable for `WAVEFORMATEX` and must be freed via `CoTaskMemFree`.
-    unsafe {
-        let ch = (*fmt_ptr).nChannels.max(1);
-        CoTaskMemFree(fmt_ptr.cast::<c_void>());
-        ch
-    }
+#[inline]
+const fn should_allow_spatial_client(
+    dyn_hr: i32,
+    mask_hr: i32,
+    max_dynamic: u32,
+    native_mask: u32,
+) -> bool {
+    dyn_hr >= 0 && mask_hr >= 0 && native_mask != 0 && max_dynamic > 0
 }
 
 fn try_activate_bed_stream(
@@ -771,7 +748,6 @@ fn try_activate_bed_stream(
 fn open_enabled_spatial_client() -> Option<(*mut ISpatialAudioClient, u32, u32, Vec<ObjectFormat>)>
 {
     let device = default_render_device()?;
-    let endpoint_channels = query_device_mix_channels(device);
     let mut client: *mut ISpatialAudioClient = null_mut();
     // SAFETY: `device` is a live `IMMDevice*`; `IID_ISPATIAL_AUDIO_CLIENT` is static.
     let hr = unsafe {
@@ -814,17 +790,9 @@ fn open_enabled_spatial_client() -> Option<(*mut ISpatialAudioClient, u32, u32, 
         ((*(*client).lp_vtbl).get_native_static_object_type_mask)(client, &raw mut native_mask)
     };
 
-    // Standard endpoints with Spatial Sound OFF report max_dynamic == 0 and no surround static bed.
-    // Some speaker OEM spatializers (e.g. Dolby Atmos for Speakers on 2-ch endpoints) expose a
-    // surround native static mask while reporting max_dynamic == 0, so allow 2-ch endpoints that
-    // expose surround bits in `native_mask` to try spatial activation.
-    let static_speaker_spatial =
-        endpoint_channels <= 2 && (native_mask & SPATIAL_SURROUND_OBJ_MASK) != 0;
-    if dyn_hr < 0
-        || mask_hr < 0
-        || native_mask == 0
-        || (max_dynamic == 0 && !static_speaker_spatial)
-    {
+    // Never bypass `max_dynamic == 0`: endpoints with Windows Spatial Sound OFF must route
+    // through low-latency WASAPI even when OEM speaker drivers expose non-zero `native_mask`.
+    if !should_allow_spatial_client(dyn_hr, mask_hr, max_dynamic, native_mask) {
         // SAFETY: releasing `client` when Spatial Sound is disabled or unsupported.
         unsafe { release_com(client) };
         return None;
@@ -893,7 +861,6 @@ fn try_activate_spatial_client(
                         max_frames,
                         engine,
                         spatial_bed_gain: bed_gain,
-                        last_cmd_seq: 0,
                     });
                 }
                 if !wake_event.is_null() {
@@ -962,9 +929,7 @@ fn render_spatial_pass(
         let buf = &mut interleaved[..needed];
         let period_ns = (u64::from(act.max_frames) * 1_000_000_000) / u64::from(act.dev_rate);
         let now = shared.now_ns();
-        let cmd_seq = shared.command_seq();
         act.engine.render(shared, buf, now, period_ns);
-        act.last_cmd_seq = cmd_seq;
 
         for (ch_idx, &obj_type) in act.object_types.iter().enumerate().take(MAX_MIX_CHANNELS) {
             let slot = &mut active_objects[ch_idx];
@@ -1063,33 +1028,6 @@ fn recover_spatial_stream(
     false
 }
 
-fn flush_spatial_idle_and_start(
-    act: &mut ActivatedSpatialStream,
-    active_objects: &mut [*mut ISpatialAudioObject; MAX_MIX_CHANNELS],
-    cmd_seq: u64,
-) -> bool {
-    // MSDN requires all active `ISpatialAudioObject` COM instances to be released prior to Reset().
-    for obj in active_objects.iter_mut() {
-        // SAFETY: `obj` is either null or a live `ISpatialAudioObject*` owned by this thread.
-        unsafe { release_com(*obj) };
-        *obj = null_mut();
-    }
-    // SAFETY: `act.stream` is live; Stop -> Reset -> Start drops the idle 0..10 ms silence wait.
-    let stop_hr = unsafe { ((*(*act.stream).lp_vtbl).stop)(act.stream) };
-    if stop_hr < 0 {
-        return false;
-    }
-    // SAFETY: `act.stream` is stopped and all static audio objects were released.
-    let reset_hr = unsafe { ((*(*act.stream).lp_vtbl).reset)(act.stream) };
-    if reset_hr < 0 {
-        return false;
-    }
-    act.last_cmd_seq = cmd_seq;
-    // SAFETY: `act.stream` was reset cleanly; Start triggers an immediate buffer-ready event.
-    let start_hr = unsafe { ((*(*act.stream).lp_vtbl).start)(act.stream) };
-    start_hr >= 0
-}
-
 fn pump_spatial_pass(
     act: &mut ActivatedSpatialStream,
     active_objects: &mut [*mut ISpatialAudioObject; MAX_MIX_CHANNELS],
@@ -1181,20 +1119,9 @@ fn run_spatial_thread(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let invalidated = if wait_res == WAIT_OBJECT_0 + 1 {
-            let cmd_seq = shared.command_seq();
-            if !act.engine.is_actively_playing()
-                && cmd_seq != act.last_cmd_seq
-                && shared.play_requested()
-            {
-                if flush_spatial_idle_and_start(&mut act, &mut active_objects, cmd_seq) {
-                    continue;
-                }
-                true
-            } else {
-                continue;
-            }
-        } else if wait_res == WAIT_OBJECT_0 {
+        // `wake_event` exits `Drop` cleanly without tearing down persistent spatial objects or
+        // adding a Stop/Reset/Start cadence hitch when `Shared::play` transitions from idle.
+        let invalidated = if wait_res == WAIT_OBJECT_0 {
             pump_spatial_pass(&mut act, &mut active_objects, &mut interleaved, &shared)
         } else {
             continue;
@@ -1961,7 +1888,6 @@ mod tests {
             max_frames: 480,
             engine,
             spatial_bed_gain: 1.22,
-            last_cmd_seq: 0,
         };
         let mut objects: [*mut ISpatialAudioObject; MAX_MIX_CHANNELS] =
             [null_mut(); MAX_MIX_CHANNELS];
@@ -1978,5 +1904,15 @@ mod tests {
         assert!(act.wake_event.is_null());
         assert_eq!(*event_raw.lock().unwrap_or_else(PoisonError::into_inner), 0);
         shared.play(10, 480);
+    }
+
+    #[test]
+    fn spatial_client_gate_rejects_max_dynamic_zero_even_with_surround_native_mask() {
+        let oem_speaker_mask = spatial_object_mask(SPATIAL_BED_5POINT1_SIDE);
+        assert!(!should_allow_spatial_client(0, 0, 0, oem_speaker_mask));
+        assert!(!should_allow_spatial_client(0, 0, 128, 0));
+        assert!(!should_allow_spatial_client(-1, 0, 128, oem_speaker_mask));
+        assert!(!should_allow_spatial_client(0, -1, 128, oem_speaker_mask));
+        assert!(should_allow_spatial_client(0, 0, 128, oem_speaker_mask));
     }
 }

@@ -47,7 +47,8 @@ use ui_theme::{rgba, snap_px};
 
 use ruler::{RulerCacheKey, RulerLabelKey, paint_time_ruler};
 use toolbar::{
-    AudioToolIcon, SliderColors, ToolbarColors, audio_tool_button, vertical_blue_slider,
+    AudioToolIcon, SliderColors, ToolbarColors, audio_tool_button, audio_tool_button_with_rect,
+    vertical_blue_slider,
 };
 
 /// Trait supplying waveform peak columns (and optional mono PCM samples for the real FFT
@@ -191,6 +192,8 @@ pub struct AudioPanelState {
     pub play_cursor_ms: Option<i64>,
     pub user_scrolled_during_playback: bool,
     pub video_marker_ms: Option<i64>,
+    /// Screen-space logical rect of `"Play selection (S)"` captured during `show_audio_panel`.
+    pub play_selection_rect: Option<Rect>,
     pub active_selection: TimeRangeMs,
     pub inactive_spans: Vec<TimeRangeMs>,
     /// Detected VAD speech segments painted as subtle indicator bars along the timeline bottom.
@@ -609,6 +612,7 @@ impl AudioPanelState {
             play_cursor_ms: None,
             user_scrolled_during_playback: false,
             video_marker_ms: None,
+            play_selection_rect: None,
             active_selection: TimeRangeMs {
                 start_ms: 0,
                 end_ms: 2_000,
@@ -1178,6 +1182,7 @@ pub fn show_audio_panel_with_snap(
     palette_rev: u64,
     _catalog: &Catalog,
 ) -> Option<AudioPanelAction> {
+    state.play_selection_rect = None;
     let mut action: Option<AudioPanelAction> = None;
     let ppp = ui.ctx().pixels_per_point();
     let generation = state.galley_epoch.sync(ui.ctx());
@@ -3389,14 +3394,18 @@ pub fn show_audio_panel_with_snap(
             action = Some(AudioPanelAction::NextLine);
         }
         push_sep(ui, &mut state.shapes_buf);
-        if audio_tool_button(
+        let (play_sel_clicked, play_sel_rect) = audio_tool_button_with_rect(
             ui,
             &mut state.shapes_buf,
             AudioToolIcon::PlaySel,
             false,
             &tcols,
             "Play selection (S)",
-        ) {
+        );
+        state.play_selection_rect = (play_sel_rect.is_positive()
+            && ui.clip_rect().intersects(play_sel_rect))
+        .then_some(play_sel_rect);
+        if play_sel_clicked {
             action = Some(AudioPanelAction::Play(PlayRangeKind::Selection));
         }
         if audio_tool_button(

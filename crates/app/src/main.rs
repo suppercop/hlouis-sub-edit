@@ -111,6 +111,8 @@ struct EditorShell {
     normal_rect: win32_window::NormalWindowRect,
     initial_maximized: bool,
     last_modal_caption_state: Option<(bool, bool)>,
+    last_fast_play_control_hwnd: isize,
+    last_fast_play_target: Option<win32_window::FastPlayTargetConfig>,
 }
 
 impl EditorShell {
@@ -163,6 +165,8 @@ impl EditorShell {
             normal_rect: cfg.normal_rect,
             initial_maximized: cfg.initial_maximized,
             last_modal_caption_state: None,
+            last_fast_play_control_hwnd: 0,
+            last_fast_play_target: None,
         }
     }
 
@@ -286,6 +290,7 @@ impl eframe::App for EditorShell {
             initial_modal_open,
             initial_is_dark,
         );
+        self.app.shell.audio.play_selection_rect = None;
         self.sync_audio_and_playback_speed();
         self.app.show(ui, &self.clock);
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
@@ -333,9 +338,13 @@ impl eframe::App for EditorShell {
                 ctx.request_repaint();
             }
         }
+        self.sync_fast_play_state(&ctx, modal_open);
     }
 
     fn on_exit(&mut self) {
+        self.last_fast_play_target = None;
+        win32_window::sync_fast_play_target(None);
+        win32_window::set_fast_play_control(None);
         if self.win32_hwnd != 0 {
             win32_window::sync_modal_caption_state(
                 self.win32_hwnd,
@@ -345,6 +354,69 @@ impl eframe::App for EditorShell {
         }
         self.app.flush_ui_state_save();
     }
+}
+
+impl EditorShell {
+    fn sync_fast_play_state(&mut self, ctx: &egui::Context, modal_open: bool) {
+        if self.win32_hwnd != 0 && self.last_fast_play_control_hwnd != self.win32_hwnd {
+            self.last_fast_play_control_hwnd = self.win32_hwnd;
+            win32_window::set_fast_play_control(Some(self.audio_ctrl.clone()));
+        }
+        let fast_target = compute_fast_play_target(
+            &self.app,
+            self.win32_hwnd,
+            modal_open,
+            ctx.pixels_per_point(),
+        );
+        if fast_target != self.last_fast_play_target {
+            self.last_fast_play_target = fast_target;
+            win32_window::sync_fast_play_target(fast_target);
+        }
+    }
+}
+
+fn compute_fast_play_target(
+    app: &EditorApp,
+    hwnd: isize,
+    modal_open: bool,
+    pixels_per_point: f32,
+) -> Option<win32_window::FastPlayTargetConfig> {
+    if hwnd == 0 || modal_open {
+        return None;
+    }
+    let audio = app.audio.as_ref()?;
+    if audio.duration_ms() <= 0 {
+        return None;
+    }
+    let speed = playback::snap_playback_speed(app.shell.settings.playback_speed);
+    if (speed - playback::DEFAULT_PLAYBACK_SPEED).abs() > f64::EPSILON {
+        return None;
+    }
+    let logical_rect = app.shell.audio.play_selection_rect?;
+    let rect_px = win32_window::physical_rect_from_logical(logical_rect, pixels_per_point)?;
+    let (start_i64, end_i64) = if app.shell.audio.karaoke_mode
+        && let Some(karaoke) = app.shell.karaoke.as_ref()
+        && let Some(range) = karaoke.play_syllable_range(karaoke.active_syllable())
+    {
+        range
+    } else {
+        app.shell.doc.active_line()?;
+        let sel = app.shell.audio.active_selection;
+        let start_cs =
+            ass_core::AssTime::from_ms_rounded(u64::try_from(sel.start_ms.max(0)).unwrap_or(0))
+                .as_cs();
+        let end_cs =
+            ass_core::AssTime::from_ms_rounded(u64::try_from(sel.end_ms.max(0)).unwrap_or(0))
+                .as_cs();
+        (i64::from(start_cs) * 10, i64::from(end_cs) * 10)
+    };
+    let start_ms = u64::try_from(start_i64.max(0)).unwrap_or(0);
+    let end_ms = u64::try_from(end_i64.max(0)).unwrap_or(0);
+    (start_ms < end_ms).then_some(win32_window::FastPlayTargetConfig {
+        rect_px,
+        start_ms,
+        end_ms,
+    })
 }
 
 #[cfg(windows)]
@@ -983,5 +1055,55 @@ mod tests {
             sent_close_normal,
             "expected Close command when modal is closed"
         );
+    }
+
+    #[test]
+    fn compute_fast_play_target_respects_modal_speed_rect_and_cs_rounding() {
+        let mut app = EditorApp::new(EditorApp::default_untitled_script());
+        app.shell.audio.play_selection_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(100.0, 200.0),
+            egui::vec2(19.0, 19.0),
+        ));
+        app.shell.audio.active_selection.start_ms = 1_234;
+        app.shell.audio.active_selection.end_ms = 2_567;
+        app.shell.settings.playback_speed = 1.0;
+
+        let target = compute_fast_play_target(&app, 42, false, 1.5)
+            .expect("expected valid fast-play target");
+        assert_eq!(
+            target,
+            win32_window::FastPlayTargetConfig {
+                rect_px: win32_window::PhysicalRectPx {
+                    left: 150,
+                    top: 300,
+                    right: 179,
+                    bottom: 329,
+                },
+                start_ms: 1_230,
+                end_ms: 2_570,
+            }
+        );
+
+        // Modal open, speed != 1.0, missing rect, zero HWND, empty span, or missing audio -> None.
+        assert_eq!(compute_fast_play_target(&app, 42, true, 1.5), None);
+        assert_eq!(compute_fast_play_target(&app, 0, false, 1.5), None);
+
+        app.shell.settings.playback_speed = 1.25;
+        assert_eq!(compute_fast_play_target(&app, 42, false, 1.5), None);
+        app.shell.settings.playback_speed = 1.0;
+
+        app.shell.audio.active_selection.end_ms = 1_230;
+        assert_eq!(compute_fast_play_target(&app, 42, false, 1.5), None);
+        app.shell.audio.active_selection.end_ms = 2_567;
+
+        app.shell.audio.play_selection_rect = None;
+        assert_eq!(compute_fast_play_target(&app, 42, false, 1.5), None);
+        app.shell.audio.play_selection_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(100.0, 200.0),
+            egui::vec2(19.0, 19.0),
+        ));
+
+        app.audio = None;
+        assert_eq!(compute_fast_play_target(&app, 42, false, 1.5), None);
     }
 }

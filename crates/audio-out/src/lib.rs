@@ -230,13 +230,13 @@ const DOWNMIX_STACK_SAMPLES: usize = 160 * layout::MAX_MIX_CHANNELS;
 /// multichannel (`> 2` ch) calibration against Windows speaker wideners & HRTFs.
 const SURROUND_SIDE_CROSSFEED: f32 = 0.15;
 /// Trim applied to live surround downmix when routing through standard WASAPI (`Spatial Off`)
-/// to match Aegisub/Spatial-renderer loudness (`-0.97 dB` vs `0.85`).
-const SURROUND_WASAPI_TRIM: f32 = 0.76;
+/// to match Aegisub/Spatial-renderer loudness (`-1.21 dB`, targeting `-28.2 LUFS`).
+const SURROUND_WASAPI_TRIM: f32 = 0.87;
 /// Gain applied to calibrated surround downmix feeding Windows Spatial Audio static beds (`+1.90 dB`).
 const SURROUND_SPATIAL_BED_GAIN: f32 = 1.245;
 /// Pre-compensation scaling on stereo `Side = 0.5 * (L - R)` before Windows Spatial Audio
-/// crosstalk canceller (`65%` reduction in crosstalk leakage and speaker widener skew).
-const SPATIAL_STEREO_SIDE_GAIN: f32 = 0.35;
+/// crosstalk canceller (`75%` reduction in crosstalk leakage and speaker widener skew).
+const SPATIAL_STEREO_SIDE_GAIN: f32 = 0.25;
 /// Gain applied to native 2-ch stereo static beds under Windows Spatial Audio (`+1.73 dB`)
 /// to compensate `ISpatialAudioClient` bed level vs `IAudioClient3`.
 const SPATIAL_STEREO_BED_GAIN: f32 = 1.22;
@@ -1320,7 +1320,7 @@ mod tests {
             assert!((buf_shaped[f * 2] - buf_raw[f * 2]).abs() < 1e-6);
             assert!((buf_shaped[f * 2 + 1] - buf_raw[f * 2 + 1]).abs() < 1e-6);
         }
-        // Asymmetric region: Mid preserved cleanly, Side scaled by exact `0.35`, zero clipping.
+        // Asymmetric region: Mid preserved cleanly, Side scaled by `SPATIAL_STEREO_SIDE_GAIN` (0.25), zero clipping.
         for f in (FRAMES / 2)..FRAMES {
             let mid_raw = f32::midpoint(buf_raw[f * 2], buf_raw[f * 2 + 1]);
             let mid_shaped = f32::midpoint(buf_shaped[f * 2], buf_shaped[f * 2 + 1]);
@@ -1336,5 +1336,21 @@ mod tests {
             AudioCache::<i16>::new(AudioCacheConfig::new(SR, 1, FRAMES as u64, 1 << 20)).unwrap(),
         ) as Arc<dyn PcmSource>;
         assert_eq!(SpatialStereoSource::wrap(mono).channels(), 1);
+    }
+
+    #[test]
+    fn audio_out_fix3_calibration_constants_keep_headroom_and_side_attenuation() {
+        assert!((SURROUND_WASAPI_TRIM - 0.87).abs() < 1e-6);
+        assert!((SURROUND_SPATIAL_BED_GAIN - 1.245).abs() < 1e-6);
+        assert!((SURROUND_SIDE_CROSSFEED - 0.15).abs() < 1e-6);
+        assert!((SPATIAL_STEREO_SIDE_GAIN - 0.25).abs() < 1e-6);
+        assert!((SPATIAL_STEREO_BED_GAIN - 1.22).abs() < 1e-6);
+
+        // Full-scale opposite polarity input stays strictly unclipped under spatial side gain.
+        let mut lr = [-1.0f32, 1.0, 1.0, -1.0];
+        apply_mid_side_shaping(&mut lr, SPATIAL_STEREO_SIDE_GAIN, 1.0);
+        assert!((lr[0] + SPATIAL_STEREO_SIDE_GAIN).abs() < 1e-6);
+        assert!((lr[1] - SPATIAL_STEREO_SIDE_GAIN).abs() < 1e-6);
+        assert!(lr.iter().all(|v| v.abs() <= 1.0));
     }
 }

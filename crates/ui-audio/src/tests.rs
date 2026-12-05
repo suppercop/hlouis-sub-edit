@@ -2155,3 +2155,85 @@ fn sub_6px_primary_drag_moves_and_snaps_end_marker_while_stationary_click_is_noo
     assert_eq!(k_rel, Some(AudioPanelAction::KaraokeCommit));
     assert!(state.karaoke_dragging_boundary.is_none());
 }
+
+#[test]
+fn play_selection_rect_tracks_visible_toolbar_button_and_resets_when_clipped() {
+    let mut state = AudioPanelState::new(120_000);
+    let provider = SineProvider;
+    let markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(fonts);
+    let mut captured = None;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 260.0))),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                );
+                captured = state.play_selection_rect;
+            });
+        },
+    );
+    out.textures_delta.clear();
+    let rect = captured.expect("visible audio toolbar must record PlaySel rect");
+    assert!((rect.width() - 19.0).abs() < 0.1);
+    assert!((rect.height() - 19.0).abs() < 0.1);
+
+    // Clicking inside the recorded rect triggers Play(Selection).
+    let pos = rect.center();
+    let mut pressed_action = None;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 260.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                pressed_action = show_audio_panel(
+                    ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                );
+            });
+        },
+    );
+    out.textures_delta.clear();
+    assert_eq!(
+        pressed_action,
+        Some(AudioPanelAction::Play(PlayRangeKind::Selection))
+    );
+
+    // Clipping the panel offscreen clears stale play_selection_rect.
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 260.0))),
+            ..Default::default()
+        },
+        |ui| {
+            ui.set_clip_rect(Rect::from_min_size(
+                Pos2::new(5000.0, 5000.0),
+                Vec2::splat(10.0),
+            ));
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+        },
+    );
+    out.textures_delta.clear();
+    assert_eq!(state.play_selection_rect, None);
+}
