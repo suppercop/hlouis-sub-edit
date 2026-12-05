@@ -537,6 +537,28 @@ pub(crate) fn default_device_channel_mask() -> Option<u32> {
     }
 }
 
+/// Queries whether Windows Spatial Sound (`ISpatialAudioClient` — Windows Sonic or Dolby
+/// Atmos) is currently enabled on the default render endpoint (`max_dynamic > 0`).
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn is_spatial_audio_enabled() -> bool {
+    let Ok(_com) = ComGuard::init_mta() else {
+        return false;
+    };
+    let Some((client, _native_mask, _max_dynamic, _formats)) = open_enabled_spatial_client() else {
+        return false;
+    };
+    // SAFETY: `client` was returned live from `open_enabled_spatial_client` with refcount >= 1.
+    unsafe { release_com(client) };
+    true
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub(crate) fn is_spatial_audio_enabled() -> bool {
+    false
+}
+
 /// Active Windows Spatial Audio (`ISpatialAudioClient`) render stream running on a dedicated
 /// event-driven thread.
 pub(crate) struct SpatialAudioStream {
@@ -1602,62 +1624,6 @@ fn recover_low_latency_stream(
     false
 }
 
-fn flush_idle_and_start(
-    act: &mut ActivatedLowLatency,
-    shared: &Shared,
-    cmd_seq: u64,
-    t0: Instant,
-) -> bool {
-    // SAFETY: `act.client` is a live `IAudioClient3*`; Stop -> Reset clears queued idle silence
-    // before filling a fresh 2-period playback buffer and restarting the stream.
-    let stop_hr = unsafe { ((*(*act.client).lp_vtbl).stop)(act.client) };
-    if stop_hr < 0 {
-        return false;
-    }
-    // SAFETY: `act.client` is stopped; Reset resets padding to 0.
-    let reset_hr = unsafe { ((*(*act.client).lp_vtbl).reset)(act.client) };
-    if reset_hr < 0 {
-        return false;
-    }
-    let fill_frames = act.period_frames.saturating_mul(2).min(act.buffer_frames);
-    if fill_frames > 0 {
-        let mut raw_buf: *mut u8 = null_mut();
-        // SAFETY: `act.render_client` is live; padding is 0 after Reset, and fill_frames <= buffer_frames.
-        let gb_hr = unsafe {
-            ((*(*act.render_client).lp_vtbl).get_buffer)(
-                act.render_client,
-                fill_frames,
-                &raw mut raw_buf,
-            )
-        };
-        if gb_hr < 0 || raw_buf.is_null() {
-            return false;
-        }
-        let sample_len = (fill_frames as usize).saturating_mul(act.dev_ch_usize);
-        // SAFETY: WASAPI `GetBuffer` returns an `f32`-aligned float render buffer for IEEE float
-        // mix formats covering `fill_frames * nChannels` floats.
-        #[allow(clippy::cast_ptr_alignment)]
-        let dst = unsafe { std::slice::from_raw_parts_mut(raw_buf.cast::<f32>(), sample_len) };
-        let now = shared.now_ns();
-        act.engine.render(shared, dst, now, 0);
-        act.last_cmd_seq = cmd_seq;
-        // SAFETY: balanced with `GetBuffer(fill_frames)`.
-        let rb_hr = unsafe {
-            ((*(*act.render_client).lp_vtbl).release_buffer)(act.render_client, fill_frames, 0)
-        };
-        if rb_hr < 0 {
-            return false;
-        }
-        let busy = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        shared.record_callback(busy, u64::from(fill_frames));
-    } else {
-        act.last_cmd_seq = cmd_seq;
-    }
-    // SAFETY: `act.client` has freshly rendered audio and is ready to resume.
-    let start_hr = unsafe { ((*(*act.client).lp_vtbl).start)(act.client) };
-    start_hr >= 0
-}
-
 fn pump_low_latency_period(
     act: &mut ActivatedLowLatency,
     shared: &Shared,
@@ -1755,14 +1721,9 @@ fn run_low_latency_thread(
 
         let t0 = Instant::now();
         let cmd_seq = shared.command_seq();
-        let invalidated = if cmd_seq != act.last_cmd_seq
-            && shared.play_requested()
-            && !act.engine.is_actively_playing()
-        {
-            !flush_idle_and_start(&mut act, &shared, cmd_seq, t0)
-        } else {
-            pump_low_latency_period(&mut act, &shared, cmd_seq, t0)
-        };
+        // Stay running through idle periods (`target_queued = period_frames`) so `wake_event`
+        // immediately refills audio without forcing Realtek+Dolby Atmos APO cold-start on Stop/Reset.
+        let invalidated = pump_low_latency_period(&mut act, &shared, cmd_seq, t0);
 
         if invalidated && !stop.load(Ordering::Acquire) {
             if recover_low_latency_stream(&source, &shared, &stop, &mut act) {

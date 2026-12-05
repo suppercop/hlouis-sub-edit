@@ -1817,13 +1817,33 @@ struct bs_stream_audio {
         return start;
     }
 
+    bool MatchesStreamFormat(const AVFrame *f) const {
+        return f && f->format == format && f->ch_layout.nb_channels == channels &&
+               f->sample_rate == sample_rate && f->nb_samples > 0;
+    }
+
+    AVFrame *SafeNextFrame() {
+        try {
+            return decoder->GetNextFrame();
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
     void AdvanceFrame() {
         av_frame_free(&frame);
-        if (next_frame) {
-            frame = next_frame;
-            next_frame = nullptr;
-        } else {
-            frame = decoder->GetNextFrame();
+        while (true) {
+            if (next_frame) {
+                frame = next_frame;
+                next_frame = nullptr;
+            } else {
+                frame = SafeNextFrame();
+            }
+            if (!frame)
+                break;
+            if (MatchesStreamFormat(frame))
+                break;
+            av_frame_free(&frame);
         }
         offset = 0;
     }
@@ -1869,7 +1889,13 @@ extern "C" int bs_stream_audio_open_track(const char *path, int track, bs_stream
         audio->seek_floor = raw_first;
         audio->preroll = raw_first;
         audio->packet_anchor = raw_first + f->nb_samples;
-        audio->next_frame = audio->decoder->GetNextFrame();
+        while (AVFrame *peek = audio->SafeNextFrame()) {
+            if (audio->MatchesStreamFormat(peek)) {
+                audio->next_frame = peek;
+                break;
+            }
+            av_frame_free(&peek);
+        }
         if (audio->next_frame) {
             const auto second = audio->FrameSample(audio->next_frame);
             const auto tick = av_rescale_q(1, audio->time_base, AVRational{1, audio->sample_rate});
@@ -1937,6 +1963,10 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
             }
             while (delta > 0 && audio->frame) {
                 const AVFrame *f = audio->frame;
+                if (!audio->MatchesStreamFormat(f) || f->nb_samples <= audio->offset) {
+                    audio->AdvanceFrame();
+                    continue;
+                }
                 if (audio->preroll < 0) {
                     const auto skip_pre =
                         std::min<int64_t>(f->nb_samples - audio->offset, -audio->preroll);
@@ -1975,7 +2005,13 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
             audio->offset = 0;
             audio->preroll = 0;
             audio->decoder->SetFrameNumber(0, 0);
-            audio->frame = audio->decoder->GetNextFrame();
+            while (AVFrame *f = audio->SafeNextFrame()) {
+                if (audio->MatchesStreamFormat(f)) {
+                    audio->frame = f;
+                    break;
+                }
+                av_frame_free(&f);
+            }
             if (!audio->frame)
                 return SeekOutcome::PastEnd;
             out_start = audio->NormalizedSeekStart(audio->frame);
@@ -2034,15 +2070,18 @@ extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t
         }
         while (*written < frames && audio->frame) {
             const AVFrame *f = audio->frame;
-            if (f->format != format || f->ch_layout.nb_channels != audio->channels ||
-                f->sample_rate != audio->sample_rate)
-                throw BestSourceException("audio format changed during streaming decode");
-            if (f->nb_samples < audio->offset)
-                throw BestSourceException("invalid audio frame sample count");
+            if (!audio->MatchesStreamFormat(f) || f->nb_samples <= audio->offset) {
+                audio->AdvanceFrame();
+                continue;
+            }
             if (audio->preroll < 0) {
                 const auto skip = std::min<int64_t>(f->nb_samples - audio->offset, -audio->preroll);
                 audio->offset += static_cast<int>(skip);
                 audio->preroll += skip;
+                if (audio->offset >= f->nb_samples) {
+                    audio->AdvanceFrame();
+                    continue;
+                }
             }
             const size_t count = std::min(frames - *written, static_cast<size_t>(f->nb_samples - audio->offset));
             auto *out = dst + *written * stride;

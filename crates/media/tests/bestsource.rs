@@ -1838,6 +1838,16 @@ fn quick_video_d3d11_strictly_increasing_seeks_and_non_monotonic_fallback() {
             .expect("apply strictly increasing packet map")
     );
 
+    // Frame 0 may return a software PrepareFallbackDisplayFrame on GPU-less runners; probe frame 1
+    // first so headless hosts without D3D11VA return cleanly before running D3D11VA seek checks.
+    let f1 = match quick.decode_d3d11(1) {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return,
+        Err(e) if e.is_permanent_hardware_error() => return,
+        Err(e) => panic!("D3D11VA probe frame 1 failed unexpectedly: {e}"),
+    };
+    assert_eq!((f1.width, f1.height, f1.pts_ms), (160, 120, raw_pts[1]));
+
     if let Ok(Some(f0)) = quick.decode_d3d11(0) {
         assert_eq!((f0.width, f0.height, f0.pts_ms), (160, 120, raw_pts[0]));
         // Cold GOP seeks + short-forward catchups (>=10 frames SkipNonRefD3D11 & <10 frames SkipFrames).
@@ -2093,4 +2103,102 @@ fn list_audio_tracks_and_open_track_select_distinct_streams_sequential_and_seek(
     }
 
     assert!(media::StreamingAudio::open_track(&clip, 99).is_err());
+}
+
+fn build_spliced_mp3_avi(dir: &Path) -> PathBuf {
+    let part1 = dir.join("part1.mp3");
+    let part2 = dir.join("part2.mp3");
+    let part3 = dir.join("part3.mp3");
+    let combined = dir.join("combined.mp3");
+    let avi = dir.join("spliced_mp3.avi");
+
+    for (out_path, freq, sr, ch, br, dur) in [
+        (&part1, "440", "44100", "2", "128k", "1.0"),
+        (&part2, "880", "22050", "1", "64k", "0.4"),
+        (&part3, "440", "44100", "2", "128k", "1.0"),
+    ] {
+        run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={freq}:sample_rate={sr}:duration={dur}"),
+            "-c:a",
+            "libmp3lame",
+            "-ar",
+            sr,
+            "-ac",
+            ch,
+            "-b:a",
+            br,
+            "-write_xing",
+            "0",
+            "-id3v2_version",
+            "0",
+            out_path.to_str().expect("mp3 segment path"),
+        ]);
+    }
+
+    let mut raw_mp3 = std::fs::read(&part1).expect("read part1");
+    raw_mp3.extend_from_slice(&std::fs::read(&part2).expect("read part2"));
+    // Append invalid/corrupt bytes around an MP3 syncword between mismatched segments.
+    raw_mp3.extend_from_slice(&[0xFF, 0xFB, 0xFF, 0xFF, 0x00, 0x11, 0x22, 0x33]);
+    raw_mp3.extend_from_slice(&std::fs::read(&part3).expect("read part3"));
+    std::fs::write(&combined, &raw_mp3).expect("write combined mp3");
+
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=64x64:r=25:d=2.4",
+        "-i",
+        combined.to_str().expect("combined mp3 path"),
+        "-c:v",
+        "libopenh264",
+        "-c:a",
+        "copy",
+        avi.to_str().expect("avi path"),
+    ]);
+    avi
+}
+
+#[test]
+fn streaming_audio_skips_mismatched_and_corrupt_mp3_frames_through_eof_and_seek() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("corrupt-mp3-avi");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let avi = build_spliced_mp3_avi(&dir);
+
+    let mut stream = media::StreamingAudio::open_track(&avi, -1).expect("open spliced mp3 avi");
+    let info = stream.info().clone();
+    assert_eq!(info.sample_rate, 44_100);
+    assert_eq!(info.channels, 2);
+
+    let mut buf = Vec::new();
+    let mut total_read = 0usize;
+    loop {
+        let got = stream
+            .read(8_192, &mut buf)
+            .expect("streaming read across mismatched/corrupt MP3 must never error");
+        if got == 0 {
+            break;
+        }
+        total_read += got;
+    }
+    assert!(
+        total_read > 65_000,
+        "expected > 1.4s of valid 44.1 kHz stereo PCM through mismatched splice to EOF, got {total_read}"
+    );
+
+    // Seeking across the mismatched segment (near 1.1s, 1.6s, and back to 0.2s) succeeds cleanly.
+    for &target_frame in &[48_500u64, 70_000, 8_820, 44_100] {
+        stream
+            .seek(target_frame)
+            .expect("seek across mismatched MP3 frame must not error");
+        let _ = stream
+            .read(4_096, &mut buf)
+            .expect("read after seek across mismatched MP3 frame must not error");
+    }
 }

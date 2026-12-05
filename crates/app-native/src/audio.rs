@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 const BLOCK_FRAMES: usize = audio_peaks::QUARTER_BLOCK_FRAMES;
 /// Number of contiguous `BLOCK_FRAMES` blocks decoded before emitting the very first `Msg::Loaded`
-/// UI snapshot (`2 * 65_536 = 131,072` frames ~ `2.73 s` at 48 kHz) for fast cold waveform open.
-const STREAM_FIRST_PAINT_BLOCKS: usize = 2;
+/// UI snapshot (`1 * 65_536 = 65_536` frames ~ `1.365 s` at 48 kHz) for fast cold waveform open.
+const STREAM_FIRST_PAINT_BLOCKS: usize = 1;
 /// Number of sequential `BLOCK_FRAMES` blocks covering the initial default waveform viewport
 /// (~10.9 s at 48 kHz). Urgent UI refreshes stay active, preview priority opens are suppressed,
 /// and background `PriorityDecode::preopen` / audio output init defer until this window finishes.
@@ -124,6 +124,10 @@ enum Msg {
         priority: Option<Arc<PriorityDecode>>,
     },
     OutputReady(Box<Result<AudioOutput, String>>),
+    AudioTracks {
+        entries: Vec<app_core::media::AudioTrackEntry>,
+        active_stream_index: Option<i32>,
+    },
     Progress(String),
     DataChanged(std::ops::Range<u64>),
     Done(u64),
@@ -688,7 +692,7 @@ fn decode_thread(
 ) -> Result<(), String> {
     if stream {
         match StreamingAudio::open_track(path, track) {
-            Ok(audio) => return decode_stream(path, audio, decode),
+            Ok(audio) => return decode_stream(path, track, audio, decode),
             Err(error) => match track_types(path) {
                 Ok(types) if !types.contains(&bestsource_audio_type()) => {
                     let _ = decode.tx.send(Msg::NoAudio);
@@ -764,16 +768,24 @@ fn decode_thread(
 
     let info = audio.audio_info().clone();
     let blocks = prepare_cache(&info)?;
-    fill(&info, &blocks, None, decode, |frame, count, bytes| {
-        audio
-            .samples_into(frame, count, bytes)
-            .map_err(|e| format!("audio decode at {frame}: {e}"))?;
-        Ok(count)
-    })
+    fill_with_track_probe(
+        &info,
+        &blocks,
+        None,
+        (track < 0).then_some(path),
+        decode,
+        |frame, count, bytes| {
+            audio
+                .samples_into(frame, count, bytes)
+                .map_err(|e| format!("audio decode at {frame}: {e}"))?;
+            Ok(count)
+        },
+    )
 }
 
 fn decode_stream(
     path: &Path,
+    track: i32,
     mut audio: StreamingAudio,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
@@ -788,10 +800,11 @@ fn decode_stream(
                 fill_priority(path, resolved_track, &blocks, &priority, decode);
             })
             .map_err(|e| format!("cannot start the audio seek worker: {e}"))?;
-        let result = fill(
+        let result = fill_with_track_probe(
             &info,
             &blocks,
             Some(&priority),
+            (track < 0).then_some(path),
             decode,
             |frame, count, bytes| {
                 audio
@@ -809,7 +822,9 @@ fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
     let total = info.num_samples;
     let mut pyr =
         WaveformPyramid::new(info.sample_rate, channels).map_err(|e| format!("waveform: {e}"))?;
-    pyr.reserve_frames(total);
+    // Pre-reserve only the initial viewport window to avoid an upfront ~20 MB zero-fill stall
+    // before the first waveform paint; subsequent blocks grow the pyramid levels incrementally.
+    pyr.reserve_frames(total.min((INITIAL_WAVEFORM_BLOCKS * BLOCK_FRAMES) as u64));
     let mut cfg = AudioCacheConfig::new(info.sample_rate, channels, total, CACHE_RAM_BYTES);
     cfg.block_frames = BLOCK_FRAMES;
     cfg.spill_dir = Some(std::env::temp_dir().join("hlouis-sub-edit-audio"));
@@ -1118,11 +1133,36 @@ fn spawn_audio_output_init(
     }
 }
 
+fn emit_audio_tracks(path: &Path, active_stream_index: i32, decode: &DecodeProgress<'_>) {
+    if decode.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(tracks) = media::list_audio_tracks(path) {
+        decode.send(Msg::AudioTracks {
+            entries: crate::factory::to_audio_track_entries(tracks),
+            active_stream_index: Some(active_stream_index),
+        });
+        decode.ctx.request_repaint();
+    }
+}
+
 /// Decodes the whole track block by block into the PCM cache and the waveform pyramid.
+#[cfg(test)]
 fn fill(
     info: &media::AudioInfo,
     blocks: &AudioBlocks,
     priority: Option<&Arc<PriorityDecode>>,
+    decode: &DecodeProgress<'_>,
+    read: impl FnMut(u64, usize, &mut Vec<u8>) -> Result<usize, String>,
+) -> Result<(), String> {
+    fill_with_track_probe(info, blocks, priority, None, decode, read)
+}
+
+fn fill_with_track_probe(
+    info: &media::AudioInfo,
+    blocks: &AudioBlocks,
+    priority: Option<&Arc<PriorityDecode>>,
+    mut track_probe_path: Option<&Path>,
     decode: &DecodeProgress<'_>,
     mut read: impl FnMut(u64, usize, &mut Vec<u8>) -> Result<usize, String>,
 ) -> Result<(), String> {
@@ -1185,6 +1225,9 @@ fn fill(
             preopened = true;
             p.preopen();
         }
+        if output_opened && let Some(track_path) = track_probe_path.take() {
+            emit_audio_tracks(track_path, info.track, decode);
+        }
         if eof {
             break;
         }
@@ -1197,6 +1240,9 @@ fn fill(
     }
     if !output_opened {
         spawn_audio_output_init(info, blocks, decode);
+    }
+    if let Some(track_path) = track_probe_path.take() {
+        emit_audio_tracks(track_path, info.track, decode);
     }
     decode.flush_data_changed(blocks);
     decode.send(Msg::Done(frame));
@@ -1589,6 +1635,13 @@ impl AudioProvider for NativeAudio {
                         )));
                     }
                 },
+                Msg::AudioTracks {
+                    entries,
+                    active_stream_index,
+                } => out.push(MediaEvent::AudioTracks {
+                    entries,
+                    active_stream_index,
+                }),
                 Msg::Progress(s) => out.push(MediaEvent::Status(s)),
                 Msg::DataChanged(frames) => {
                     let mut frames_changed = false;
@@ -2679,7 +2732,7 @@ mod tests {
 
     #[test]
     fn streaming_fill_emits_loaded_after_first_paint_blocks_and_defers_output_init() {
-        assert_eq!(STREAM_FIRST_PAINT_BLOCKS, 2);
+        assert_eq!(STREAM_FIRST_PAINT_BLOCKS, 1);
         let total_blocks = INITIAL_WAVEFORM_BLOCKS + 1;
         let total_samples = (total_blocks * BLOCK_FRAMES) as u64;
         let info = test_audio_info(1, total_samples);
@@ -2705,7 +2758,7 @@ mod tests {
                 Msg::OutputReady(_) => {
                     panic!("audio output init must defer until INITIAL_WAVEFORM_BLOCKS complete")
                 }
-                Msg::Progress(_) | Msg::DataChanged(_) => {}
+                Msg::AudioTracks { .. } | Msg::Progress(_) | Msg::DataChanged(_) => {}
                 Msg::Done(_) | Msg::NoAudio | Msg::Error(_) => {
                     panic!("unexpected terminal message before Loaded")
                 }
@@ -2749,7 +2802,10 @@ mod tests {
             {
                 Msg::OutputReady(_) => output_count += 1,
                 Msg::Done(frames) => break frames,
-                Msg::Progress(_) | Msg::DataChanged(_) | Msg::Loaded { .. } => {}
+                Msg::AudioTracks { .. }
+                | Msg::Progress(_)
+                | Msg::DataChanged(_)
+                | Msg::Loaded { .. } => {}
                 Msg::NoAudio => panic!("unexpected Msg::NoAudio"),
                 Msg::Error(e) => panic!("unexpected error: {e}"),
             }
@@ -3054,5 +3110,166 @@ mod tests {
             drop(audio);
             assert!(!ctrl.try_fast_play_ms(100, 600));
         }
+    }
+
+    fn make_two_track_test_mkv() -> Option<(tempfile::TempDir, PathBuf)> {
+        let exe = std::env::var_os("HLOUIS_FFMPEG").map_or_else(
+            || {
+                let root = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
+                    || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    PathBuf::from,
+                );
+                root.join("tools/ffmpeg.exe")
+            },
+            PathBuf::from,
+        );
+        if !exe.is_file() {
+            return None;
+        }
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let clip = dir.path().join("two_tracks.mkv");
+        assert!(
+            std::process::Command::new(exe)
+                .args([
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=220:sample_rate=48000:duration=0.4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=0.4",
+                    "-map",
+                    "0:a",
+                    "-map",
+                    "1:a",
+                    "-c:a:0",
+                    "aac",
+                    "-c:a:1",
+                    "aac",
+                    "-metadata:s:a:0",
+                    "language=jpn",
+                    "-metadata:s:a:1",
+                    "language=eng",
+                ])
+                .arg(&clip)
+                .status()
+                .expect("generate multi-audio fixture")
+                .success()
+        );
+        Some((dir, clip))
+    }
+
+    fn run_synthetic_track_probe_fill(
+        info: &media::AudioInfo,
+        track_probe_path: Option<&Path>,
+    ) -> Vec<Msg> {
+        let blocks = prepare_cache(info).expect("prepare cache");
+        let cancel = AtomicBool::new(false);
+        let ctx = egui::Context::default();
+        let priority = Arc::new(PriorityDecode::default());
+        let (tx, rx) = mpsc::channel();
+        let progress = DecodeProgress {
+            cancel: &cancel,
+            tx: &tx,
+            ctx: &ctx,
+            spatial_audio: false,
+            notifier: DataNotifier::new(),
+        };
+        let total = info.num_samples;
+        fill_with_track_probe(
+            info,
+            &blocks,
+            Some(&priority),
+            track_probe_path,
+            &progress,
+            |start, req, out| {
+                out.clear();
+                let avail = usize::try_from(total.saturating_sub(start)).unwrap_or(0);
+                let n = req.min(avail);
+                out.resize(n * 4, 0);
+                Ok(n)
+            },
+        )
+        .expect("fill with track probe");
+
+        let mut msgs: Vec<Msg> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_output = false;
+        while (!saw_output || !msgs.iter().any(|m| matches!(m, Msg::Done(_))))
+            && Instant::now() < deadline
+        {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(50)) {
+                if matches!(msg, Msg::OutputReady(_)) {
+                    saw_output = true;
+                }
+                msgs.push(msg);
+            }
+        }
+        assert!(saw_output, "expected Msg::OutputReady");
+        msgs
+    }
+
+    #[test]
+    fn fill_with_track_probe_defers_audio_track_listing_until_after_initial_viewport() {
+        let Some((_dir, clip)) = make_two_track_test_mkv() else {
+            return;
+        };
+
+        let total_samples = ((INITIAL_WAVEFORM_BLOCKS + 1) * BLOCK_FRAMES) as u64;
+        let mut info = test_audio_info(2, total_samples);
+        info.track = 1;
+
+        // Auto-track initial open (`Some(&clip)`) emits Loaded first, then OutputReady, then AudioTracks.
+        let msgs = run_synthetic_track_probe_fill(&info, Some(&clip));
+        let pos_loaded = msgs
+            .iter()
+            .position(|m| matches!(m, Msg::Loaded { .. }))
+            .expect("Msg::Loaded");
+        let last_initial_change = msgs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| match m {
+                Msg::DataChanged(r)
+                    if r.end <= ((INITIAL_WAVEFORM_BLOCKS * BLOCK_FRAMES) as u64) =>
+                {
+                    Some(idx)
+                }
+                _ => None,
+            })
+            .max()
+            .expect("initial viewport Msg::DataChanged");
+        let pos_tracks = msgs
+            .iter()
+            .position(|m| matches!(m, Msg::AudioTracks { .. }))
+            .expect("Msg::AudioTracks");
+        let pos_done = msgs
+            .iter()
+            .position(|m| matches!(m, Msg::Done(_)))
+            .expect("Msg::Done");
+        assert!(pos_loaded < last_initial_change);
+        assert!(last_initial_change < pos_tracks);
+        assert!(pos_tracks < pos_done);
+
+        match &msgs[pos_tracks] {
+            Msg::AudioTracks {
+                entries,
+                active_stream_index,
+            } => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(*active_stream_index, Some(1));
+            }
+            _ => unreachable!(),
+        }
+
+        // Explicit track selection (`None`) skips emitting Msg::AudioTracks.
+        let explicit_msgs = run_synthetic_track_probe_fill(&info, None);
+        assert!(
+            !explicit_msgs
+                .iter()
+                .any(|m| matches!(m, Msg::AudioTracks { .. }))
+        );
     }
 }

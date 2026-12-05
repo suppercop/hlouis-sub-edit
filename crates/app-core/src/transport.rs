@@ -183,7 +183,7 @@ impl EditorApp {
                     self.audio_path = Some(path.to_path_buf());
                     self.vad_cache.clear();
                     self.detach_audio_preserving_view_prefs();
-                    self.populate_audio_tracks(path);
+                    self.sync_or_defer_audio_tracks(path);
                 }
                 Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
                 None => {}
@@ -201,7 +201,7 @@ impl EditorApp {
             self.audio_path = Some(path.to_path_buf());
             self.vad_cache.clear();
             self.detach_audio_preserving_view_prefs();
-            self.populate_audio_tracks(path);
+            self.sync_or_defer_audio_tracks(path);
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 self.notify_status(format!("Decoding audio {name} ..."));
             }
@@ -212,6 +212,19 @@ impl EditorApp {
             Err(AppError::Media(
                 "no native audio backend is available in this build".to_owned(),
             ))
+        }
+    }
+
+    fn sync_or_defer_audio_tracks(&mut self, path: &Path) {
+        if self
+            .factory
+            .as_ref()
+            .is_some_and(|f| f.populates_audio_tracks_async())
+        {
+            self.shell.audio_tracks.clear();
+            self.shell.active_audio_track = None;
+        } else {
+            self.populate_audio_tracks(path);
         }
     }
 
@@ -706,6 +719,17 @@ impl EditorApp {
                 );
             }
             MediaEvent::AudioReady { duration_ms } => self.handle_audio_ready(duration_ms),
+            MediaEvent::AudioTracks {
+                entries,
+                active_stream_index,
+            } => {
+                self.shell.audio_tracks = entries
+                    .into_iter()
+                    .map(|entry| (entry.stream_index, entry.label))
+                    .collect();
+                self.shell.active_audio_track = active_stream_index
+                    .or_else(|| self.shell.audio_tracks.first().map(|(idx, _)| *idx));
+            }
             MediaEvent::AudioDataChanged { start_ms, end_ms } => {
                 let _trace = perf_metrics::frame_trace::span("ui.audio_invalidate");
                 self.shell.audio.invalidate_decoded_range(start_ms, end_ms);
@@ -2709,5 +2733,96 @@ mod debounce_tests {
         app.media_post_show(&ctx, &clock);
         assert_eq!(app.shell.audio_tracks, Vec::new());
         assert_eq!(app.shell.active_audio_track, None);
+    }
+
+    #[test]
+    fn async_audio_track_population_skips_sync_listing_on_open_and_updates_on_event() {
+        use crate::media::{AudioProvider, WavAudioProvider};
+
+        struct AsyncTrackFactory {
+            sync_listed: Arc<Mutex<usize>>,
+        }
+
+        impl crate::media::MediaFactory for AsyncTrackFactory {
+            fn open_video(
+                &mut self,
+                _path: &Path,
+                _ctx: &egui::Context,
+                _ass_text: String,
+            ) -> Result<Box<dyn VideoProvider>, String> {
+                Ok(Box::new(DummyVideoProvider::new(64, 64, 24_000, 24)))
+            }
+
+            fn open_audio(
+                &mut self,
+                _path: &Path,
+                _ctx: &egui::Context,
+            ) -> Result<Box<dyn AudioProvider>, String> {
+                Ok(Box::new(WavAudioProvider::synthetic(10_000, 48_000)))
+            }
+
+            fn list_audio_tracks(
+                &self,
+                _path: &Path,
+            ) -> Result<Vec<crate::media::AudioTrackEntry>, String> {
+                *self.sync_listed.lock().expect("lock") += 1;
+                Ok(Vec::new())
+            }
+
+            fn populates_audio_tracks_async(&self) -> bool {
+                true
+            }
+        }
+
+        let sync_listed = Arc::new(Mutex::new(0usize));
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.factory = Some(Box::new(AsyncTrackFactory {
+            sync_listed: Arc::clone(&sync_listed),
+        }));
+        let ctx = egui::Context::default();
+
+        // Both open_video (auto audio) and open_audio defer track enumeration when async.
+        app.open_video(Path::new("async-tracks.mkv"), &ctx)
+            .expect("open video");
+        assert_eq!(*sync_listed.lock().expect("lock"), 0);
+        assert_eq!(app.shell.audio_tracks, Vec::new());
+        assert_eq!(app.shell.active_audio_track, None);
+
+        app.open_audio(Path::new("async-tracks-only.mka"), &ctx)
+            .expect("open audio");
+        assert_eq!(*sync_listed.lock().expect("lock"), 0);
+        assert_eq!(app.shell.audio_tracks, Vec::new());
+        assert_eq!(app.shell.active_audio_track, None);
+
+        // Background event populates submenu tracks and active stream index on arrival.
+        app.handle_media_event(MediaEvent::AudioTracks {
+            entries: vec![
+                crate::media::AudioTrackEntry {
+                    stream_index: 1,
+                    label: "#1: Main [jpn] (aac, 2ch, 48 kHz)".to_owned(),
+                    channels: 2,
+                    sample_rate: 48_000,
+                    codec: "aac".to_owned(),
+                    language: "jpn".to_owned(),
+                    title: "Main".to_owned(),
+                    is_default: true,
+                },
+                crate::media::AudioTrackEntry {
+                    stream_index: 3,
+                    label: "#2: Alt [eng] (opus, 2ch, 48 kHz)".to_owned(),
+                    channels: 2,
+                    sample_rate: 48_000,
+                    codec: "opus".to_owned(),
+                    language: "eng".to_owned(),
+                    title: "Alt".to_owned(),
+                    is_default: false,
+                },
+            ],
+            active_stream_index: Some(3),
+        });
+        assert_eq!(app.shell.audio_tracks.len(), 2);
+        assert_eq!(app.shell.audio_tracks[0].0, 1);
+        assert_eq!(app.shell.audio_tracks[1].0, 3);
+        assert_eq!(app.shell.active_audio_track, Some(3));
     }
 }

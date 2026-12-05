@@ -707,10 +707,23 @@ impl WorkerState {
         playback: bool,
         evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
     ) -> Result<Option<ReadyFrame>, String> {
+        let mut video = self.video.take();
+        let res = self.decode_hardware_from(video.as_mut(), frame_index, playback, evt_tx);
+        self.video = video;
+        res
+    }
+
+    fn decode_hardware_from<V: media::VideoProvider>(
+        &mut self,
+        video: Option<&mut V>,
+        frame_index: usize,
+        playback: bool,
+        evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
+    ) -> Result<Option<ReadyFrame>, String> {
         if !self.hardware || self.hardware_failed {
             return Ok(None);
         }
-        let Some(video) = &mut self.video else {
+        let Some(video) = video else {
             return Ok(None);
         };
         let _trace = perf_metrics::frame_trace::span("worker.yuv_decode");
@@ -2891,8 +2904,7 @@ mod tests {
         assert_eq!(state.buffer_pool.len(), 1);
     }
 
-    #[test]
-    fn unsupported_hardware_codec_disables_hardware_quietly_without_fallback_notice() {
+    fn make_ffv1_test_avi() -> Option<(tempfile::TempDir, PathBuf)> {
         let exe = std::env::var_os("HLOUIS_FFMPEG").map_or_else(
             || {
                 let root = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
@@ -2904,7 +2916,7 @@ mod tests {
             PathBuf::from,
         );
         if !exe.is_file() {
-            return;
+            return None;
         }
         let dir = tempfile::tempdir().expect("fixture dir");
         let path = dir.path().join("sw_only_ffv1.avi");
@@ -2925,7 +2937,106 @@ mod tests {
                 .expect("generate ffv1 fixture")
                 .success()
         );
+        Some((dir, path))
+    }
 
+    fn assert_mock_hardware_codec_behavior(
+        state: &mut WorkerState,
+        tx: &mpsc::Sender<PlayerEvent>,
+        rx: &mpsc::Receiver<PlayerEvent>,
+    ) {
+        struct MockHwSource {
+            info: media::VideoInfo,
+            err_msg: &'static str,
+        }
+
+        impl media::VideoProvider for MockHwSource {
+            fn kind(&self) -> media::ProviderKind {
+                media::ProviderKind::BestSource
+            }
+
+            fn info(&self) -> &media::VideoInfo {
+                &self.info
+            }
+
+            fn decode_frame_into(
+                &mut self,
+                _frame_index: usize,
+                _out_rgba: &mut Vec<u8>,
+            ) -> Result<i64, media::MediaError> {
+                Ok(0)
+            }
+
+            fn decode_d3d11(
+                &mut self,
+                _frame_index: usize,
+            ) -> Result<Option<media::DisplayFrame<'_>>, media::MediaError> {
+                Err(media::MediaError::BestSource(self.err_msg.to_owned()))
+            }
+        }
+
+        let dummy_info = media::VideoInfo {
+            width: 64,
+            height: 64,
+            num_frames: 10,
+            fps_num: 25,
+            fps_den: 1,
+            fps: 25.0,
+            duration_ms: 400.0,
+            keyframes: vec![0],
+            frame_pts_ms: vec![0; 10],
+            sar_num: 1,
+            sar_den: 1,
+        };
+
+        // Unsupported SW-only codecs disable HW quietly without banner.
+        state.hardware = true;
+        state.hardware_failed = false;
+        let mut unsupported_mock = MockHwSource {
+            info: dummy_info.clone(),
+            err_msg: "Decoder msmpeg4v3 does not support device type d3d11va",
+        };
+        assert!(
+            state
+                .decode_hardware_from(Some(&mut unsupported_mock), 0, false, Some(tx))
+                .expect("unsupported codec falls back cleanly")
+                .is_none()
+        );
+        assert!(state.hardware_failed);
+        assert!(
+            rx.try_recv().is_err(),
+            "unsupported hardware codec must not emit PlayerEvent::HardwareFallback"
+        );
+
+        // Genuine hardware device creation failure disables HW AND notifies HardwareFallback.
+        state.hardware_failed = false;
+        let mut device_fail_mock = MockHwSource {
+            info: dummy_info,
+            err_msg: "Failed to create a D3D11VA device",
+        };
+        assert!(
+            state
+                .decode_hardware_from(Some(&mut device_fail_mock), 0, false, Some(tx))
+                .expect("device failure falls back cleanly")
+                .is_none()
+        );
+        assert!(state.hardware_failed);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PlayerEvent::HardwareFallback(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_hardware_codec_disables_hardware_quietly_without_fallback_notice() {
+        let mut state = test_state();
+        let (tx, rx) = mpsc::channel();
+        assert_mock_hardware_codec_behavior(&mut state, &tx, &rx);
+
+        // Live FFV1 integration check (skips cleanly on GPU-less runners where D3D11 device init fails).
+        let Some((_dir, path)) = make_ffv1_test_avi() else {
+            return;
+        };
         let options = HybridOptions {
             bestsource: media::BestSourceOptions {
                 cache: media::IndexCache::Disabled,
@@ -2939,19 +3050,23 @@ mod tests {
             .expect("open ffv1");
         assert!(matches!(video.wait_upgrade(), UpgradeStatus::Switched));
 
-        let mut state = test_state();
+        // Probe whether host actually has a D3D11VA adapter before running live codec fallback check.
+        let has_d3d11_device = !matches!(
+            video.decode_d3d11(0),
+            Err(e) if !e.is_unsupported_hardware_codec() && e.is_permanent_hardware_error()
+        );
+
         state.video = Some(video);
         state.hardware = true;
         state.hardware_failed = false;
-
-        let (tx, rx) = mpsc::channel();
-        let res = state.decode_hardware(0, false, Some(&tx));
-        assert!(
-            res.expect("decode_hardware should fall back cleanly")
-                .is_none()
-        );
-        if state.hardware_failed {
-            // Permanent hardware disable for software-only codecs must NOT emit a fallback banner.
+        while rx.try_recv().is_ok() {}
+        if has_d3d11_device {
+            let res = state.decode_hardware(0, false, Some(&tx));
+            assert!(
+                res.expect("decode_hardware should fall back cleanly")
+                    .is_none()
+            );
+            assert!(state.hardware_failed);
             assert!(
                 !matches!(rx.try_recv(), Ok(PlayerEvent::HardwareFallback(_))),
                 "unsupported hardware codec must stay silently on software without HardwareFallback event"
@@ -2959,6 +3074,7 @@ mod tests {
         }
 
         // Opening a new video resets `hardware_failed` before D3D11 prewarm.
+        state.hardware_failed = true;
         let latest = AtomicU64::new(2);
         let queued = AtomicUsize::new(0);
         let cancel = Arc::new(AtomicBool::new(true));

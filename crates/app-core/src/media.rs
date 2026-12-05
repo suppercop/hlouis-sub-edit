@@ -53,6 +53,11 @@ pub enum MediaEvent {
     VideoFrameNumbersChanged,
     /// Decoded audio is available with this total duration.
     AudioReady { duration_ms: i64 },
+    /// Container audio tracks discovered asynchronously off the UI thread.
+    AudioTracks {
+        entries: Vec<AudioTrackEntry>,
+        active_stream_index: Option<i32>,
+    },
     /// More decoded audio became available: redraw waveform/spectrum.
     AudioDataChanged { start_ms: i64, end_ms: i64 },
     /// Informational progress (indexing %, ETA, provider fallback notices, ...).
@@ -266,6 +271,11 @@ pub trait MediaFactory {
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
         self.open_audio(path, ctx)
+    }
+    /// Returns `true` when `open_audio` emits [`MediaEvent::AudioTracks`] asynchronously from its
+    /// background worker instead of requiring synchronous [`Self::list_audio_tracks`] during open.
+    fn populates_audio_tracks_async(&self) -> bool {
+        false
     }
 }
 

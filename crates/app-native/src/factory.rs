@@ -43,6 +43,23 @@ impl NativeFactory {
     }
 }
 
+pub(crate) fn to_audio_track_entries(tracks: Vec<media::AudioTrackDesc>) -> Vec<AudioTrackEntry> {
+    tracks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, track)| AudioTrackEntry {
+            label: track.display_label(idx + 1),
+            stream_index: track.stream_index,
+            channels: track.channels,
+            sample_rate: track.sample_rate,
+            codec: track.codec,
+            language: track.language,
+            title: track.title,
+            is_default: track.is_default,
+        })
+        .collect()
+}
+
 impl MediaFactory for NativeFactory {
     fn set_video_index_preferences(&mut self, preindex: bool, max_mb: u64) {
         self.index_preferences = Some((preindex, max_mb));
@@ -81,20 +98,11 @@ impl MediaFactory for NativeFactory {
 
     fn list_audio_tracks(&self, path: &Path) -> Result<Vec<AudioTrackEntry>, String> {
         let tracks = media::list_audio_tracks(path).map_err(|e| e.to_string())?;
-        Ok(tracks
-            .into_iter()
-            .enumerate()
-            .map(|(idx, track)| AudioTrackEntry {
-                label: track.display_label(idx + 1),
-                stream_index: track.stream_index,
-                channels: track.channels,
-                sample_rate: track.sample_rate,
-                codec: track.codec,
-                language: track.language,
-                title: track.title,
-                is_default: track.is_default,
-            })
-            .collect())
+        Ok(to_audio_track_entries(tracks))
+    }
+
+    fn populates_audio_tracks_async(&self) -> bool {
+        true
     }
 
     fn open_audio_track(
