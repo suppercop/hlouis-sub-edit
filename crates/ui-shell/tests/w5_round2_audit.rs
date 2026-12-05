@@ -93,6 +93,7 @@ const ALL_DIALOGS: &[(ActiveDialog, &str)] = &[
     (ActiveDialog::PasteOver, "Cancel"),
     (ActiveDialog::SortLines, "Cancel"),
     (ActiveDialog::VideoDetails, "Close"),
+    (ActiveDialog::DummyVideo, "Cancel"),
     (ActiveDialog::Export, "Cancel"),
     (ActiveDialog::AudioEqualizer, "Close"),
 ];

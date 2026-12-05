@@ -1097,24 +1097,24 @@ fn assert_subtitle_and_video_menu_w8_structure(harness: &mut Harness<'_>) {
     assert!(harness.query_by_label("Sort Selected Lines").is_some());
     assert!(harness.query_by_label("Select All").is_some());
     assert!(harness.query_by_label("Second Subtitle").is_none());
-    assert!(harness.query_by_label("Open Second Subtitle...").is_some());
+    assert!(harness.query_by_label("Open Second Subtitles...").is_some());
     assert!(
         harness
-            .query_by_label("Open Second Subtitle from Video...")
+            .query_by_label("Open Second Subtitles from Video...")
             .is_some()
     );
-    assert!(harness.query_by_label("Mode Second Subtitle").is_some());
-    assert!(harness.query_by_label("Close Second Subtitle").is_some());
+    assert!(harness.query_by_label("Mode Second Subtitles").is_some());
+    assert!(harness.query_by_label("Close Second Subtitles").is_some());
     harness.key_press(Key::Escape);
     harness.run();
 
-    // Video menu zoom entries capped at 100% (no 150%/200%).
+    // Video menu zoom entries include Fit..100% plus 200% (no 150%).
     harness.get_by_label("Video").click();
     harness.run();
     assert!(harness.query_by_label("Zoom Fit").is_some());
     assert!(harness.query_by_label("Zoom 100%").is_some());
     assert!(harness.query_by_label("Zoom 150%").is_none());
-    assert!(harness.query_by_label("Zoom 200%").is_none());
+    assert!(harness.query_by_label("Zoom 200%").is_some());
     harness.key_press(Key::Escape);
     harness.run();
 }
@@ -1270,4 +1270,498 @@ fn audio_track_submenu_disables_single_track_and_queues_selected_track() {
         .click();
     harness.run();
     assert_eq!(shell.borrow().pending_audio_track_select, Some(2));
+}
+
+fn build_w8_w9_menu_test_shell() -> (AppShell, tempfile::TempDir) {
+    let mut script = ScriptFile::new_default();
+    let evs = script.ensure_events_section_mut();
+    evs.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), r"{\pos(10,10)}   "),
+    );
+    let mut note_ev = AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Note line");
+    note_ev.set_kind(ass_core::EventKind::Comment);
+    evs.insert_event(1, note_ev);
+    evs.insert_event(
+        2,
+        AssEvent::dialogue(
+            AssTime::from_cs(400),
+            AssTime::from_cs(600),
+            r"{\i1}Visible text",
+        ),
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let long_file = dir
+        .path()
+        .join("very_long_episode_name_1080p_bluray_10bit_flac_dual_audio_v3_final.ass");
+    std::fs::write(&long_file, "[Script Info]\n").expect("write");
+
+    let mut shell = AppShell::new(script);
+    shell.record_recent_file(long_file);
+    shell.doc.set_selection(Some(0), &[0]);
+    (shell, dir)
+}
+
+#[test]
+fn w8_w9_menu_widths_and_recent_elision() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (shell, _dir) = build_w8_w9_menu_test_shell();
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+
+    let (auto_mid_x, def_vid_right_x) = {
+        let s = shell_rc.borrow();
+        let auto_r = s.menu_bar_btn_rects[6].expect("Automation button rect");
+        let vid_r = s
+            .default_video_pane_right_x
+            .expect("default video pane right x");
+        (auto_r.center().x, vid_r)
+    };
+    harness.get_by_label("File").click();
+    harness.run();
+    let save_rect = harness.get_by_label("Save Subtitles").rect();
+    assert!(
+        (save_rect.right() - auto_mid_x).abs() <= 8.0,
+        "File menu right ({}) must align near Automation mid ({auto_mid_x})",
+        save_rect.right()
+    );
+    harness.get_by_label("Recent").hover();
+    harness.run();
+    let recent_item_rect = harness
+        .get_by_label_contains("very_long_episode_name")
+        .rect();
+    assert!(
+        recent_item_rect.right() <= def_vid_right_x + 4.0,
+        "Recent submenu item right ({}) exceeded default video right ({def_vid_right_x})",
+        recent_item_rect.right()
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness
+        .query_all_by_label("Edit")
+        .next()
+        .expect("Edit")
+        .click();
+    harness.run();
+    let edit_item_rect = harness.get_by_label("Nothing to undo").rect();
+    assert!(
+        (edit_item_rect.width() - save_rect.width()).abs() <= 1.0,
+        "Edit width ({}) must equal File width ({})",
+        edit_item_rect.width(),
+        save_rect.width()
+    );
+    let long_norm_rect = harness
+        .get_by_label("Normalize tone marks (selected lines)")
+        .rect();
+    assert!(
+        (long_norm_rect.width() - save_rect.width()).abs() <= 1.0,
+        "long Edit item must elide cleanly rather than widen menu ({} vs {})",
+        long_norm_rect.width(),
+        save_rect.width()
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness.get_by_label("Subtitle").click();
+    harness.run();
+    let sub_item_rect = harness.get_by_label("Styles Manager...").rect();
+    assert!(
+        (sub_item_rect.width() - save_rect.width()).abs() <= 1.0,
+        "Subtitle width ({}) must equal File width ({})",
+        sub_item_rect.width(),
+        save_rect.width()
+    );
+}
+
+#[test]
+fn w8_w9_translation_dimming_and_second_sub_mode_persist() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (shell, _dir) = build_w8_w9_menu_test_shell();
+    assert!(
+        !shell.can_open_translation_assistant(),
+        "tags-only dialogue must dim Translation Assistant"
+    );
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+
+    harness.get_by_label("Subtitle").click();
+    harness.run();
+    harness.get_by_label("Translation Assistant...").click();
+    harness.run();
+    assert!(
+        shell_rc.borrow().dialogs.open.is_none(),
+        "clicking disabled Translation Assistant must not open a dialog"
+    );
+
+    harness.get_by_label("Subtitle").click();
+    harness.run();
+    harness.get_by_label("Mode Second Subtitles").hover();
+    harness.run();
+    harness.get_by_label("Editable").click();
+    harness.run();
+    assert!(shell_rc.borrow().second_sub_ui.editable);
+
+    harness.get_by_label("Subtitle").click();
+    harness.run();
+    harness.get_by_label("Mode Second Subtitles").hover();
+    harness.run();
+    harness.get_by_label("Reference only").click();
+    harness.run();
+    assert!(!shell_rc.borrow().second_sub_ui.editable);
+
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.doc.set_selection(Some(2), &[2]);
+        assert!(s.can_open_translation_assistant());
+    }
+    harness.get_by_label("Subtitle").click();
+    harness.run();
+    harness.get_by_label("Translation Assistant...").click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ActiveDialog::TranslationAssistant),
+        "Translation Assistant must become enabled and openable on visible dialogue"
+    );
+}
+
+#[test]
+fn video_menu_dummy_video_track_hdr_and_deinterlace_controls() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shell = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
+    {
+        let mut s = shell.borrow_mut();
+        s.video_tracks = vec![
+            (0, "#1: 1920x1080 (hevc)".to_owned()),
+            (2, "#2: 1280x720 (h264)".to_owned()),
+        ];
+        s.active_video_track = Some(0);
+    }
+    let shell_ui = Rc::clone(&shell);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Video Track").hover();
+    harness.run();
+    harness.get_by_label("#2: 1280x720 (h264)").click();
+    harness.run();
+    assert_eq!(shell.borrow().pending_video_track_select, Some(2));
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("HDR Mode").hover();
+    harness.run();
+    harness.get_by_label("Tone-map to SDR").click();
+    harness.run();
+    assert_eq!(
+        shell.borrow().settings.video.hdr_mode,
+        settings::HdrDisplayMode::ToneMapSdr
+    );
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Deinterlace").hover();
+    harness.run();
+    harness.get_by_label("Top Field First (TFF)").click();
+    harness.run();
+    assert_eq!(
+        shell.borrow().settings.video.deinterlace_mode,
+        settings::DeinterlaceMode::TopFieldFirst
+    );
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Use Dummy Video...").click();
+    harness.run();
+    assert_eq!(
+        shell.borrow().dialogs.open,
+        Some(ui_dialogs::ActiveDialog::DummyVideo)
+    );
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(shell.borrow().pending_dummy_video.is_some());
+    assert_eq!(shell.borrow().dialogs.open, None);
+}
+
+#[test]
+fn w9_p3_subtitle_select_arrange_and_second_sub_tools_menus() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (mut shell, _dir) = build_w8_w9_menu_test_shell();
+    shell.second_sub_ui.open = true;
+    shell.second_sub_ui.editable = true;
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+    let def_vid_right_x = shell_rc
+        .borrow()
+        .default_video_pane_right_x
+        .expect("default video right x");
+
+    harness.get_by_label("Subtitle").click();
+    harness.run();
+    let sel_all_r = harness.get_by_label("Select All").rect();
+    let sel_lines_r = harness.get_by_label("Select Lines...").rect();
+    assert!(
+        sel_lines_r.top() > sel_all_r.top() && (sel_lines_r.top() - sel_all_r.bottom()) < 8.0,
+        "Select Lines... must sit immediately below Select All"
+    );
+    let mode_sec_r = harness.get_by_label("Mode Second Subtitles").rect();
+    let arrange_r = harness.get_by_label("Arrange Lines...").rect();
+    let tools_r = harness.get_by_label("Second Subtitles Tools").rect();
+    let close_sec_r = harness.get_by_label("Close Second Subtitles").rect();
+    assert!(
+        arrange_r.top() > mode_sec_r.top()
+            && tools_r.top() > arrange_r.top()
+            && close_sec_r.top() > tools_r.top(),
+        "Subtitle Group 3 order mismatch"
+    );
+
+    harness.get_by_label("Second Subtitles Tools").hover();
+    harness.run();
+    let save_sec_r = harness.get_by_label("Save Second Subtitles").rect();
+    assert!(
+        save_sec_r.right() <= def_vid_right_x + 4.0,
+        "Second Subtitles Tools submenu right ({}) must stay flush with video right ({def_vid_right_x})",
+        save_sec_r.right()
+    );
+    for lbl in [
+        "Save Second Subtitles",
+        "Copy Text from Second Subtitles",
+        "Apply Second Timing to Main",
+        "Apply Main Timing to Second",
+        "Show Second Column in Grid",
+        "Preview Second Subtitles on Video",
+    ] {
+        assert!(harness.query_by_label(lbl).is_some(), "missing `{lbl}`");
+    }
+
+    harness.get_by_label("Select Lines...").click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ui_dialogs::ActiveDialog::SelectLines)
+    );
+}
+
+fn build_harness_for_w9_p3_menus() -> (std::rc::Rc<std::cell::RefCell<AppShell>>, Harness<'static>)
+{
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = AppShell::new(ass_core::ScriptFile::new_default());
+    shell.file_menu.video_path_loaded = true;
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+    (shell_rc, harness)
+}
+
+#[test]
+fn w9_p3_timing_and_video_menus() {
+    let (shell_rc, mut harness) = build_harness_for_w9_p3_menus();
+
+    // Timing menu
+    harness.get_by_label("Timing").click();
+    harness.run();
+    for lbl in [
+        "Shift Times...",
+        "Timing Post-Processor...",
+        "Transform Framerate...",
+        "Snap Start to Video",
+        "Snap End to Video",
+        "Snap to Scene",
+        "Shift Subtitles to Current Frame",
+        "Make Times Continuous",
+        "Add Lead-In",
+        "Add Lead-Out",
+        "Jump to Next Speech",
+    ] {
+        assert!(
+            harness.query_all_by_label(lbl).next().is_some(),
+            "missing Timing `{lbl}`"
+        );
+    }
+    harness.get_by_label("Transform Framerate...").click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ui_dialogs::ActiveDialog::TransformFramerate)
+    );
+    shell_rc.borrow_mut().dialogs.open = None;
+    harness.run();
+
+    // Video menu: AR Override, Overscan Mask, Check Frame Accuracy, Zoom 200%
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Override Aspect Ratio").hover();
+    harness.run();
+    harness.get_by_label("Cinematic (2.35:1)").click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().video.display.aspect_mode,
+        ui_video::AspectRatioMode::Cinematic235
+    );
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Show Overscan Mask").click();
+    harness.run();
+    assert!(shell_rc.borrow().video.show_overscan);
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Zoom 200%").click();
+    harness.run();
+    assert_eq!(shell_rc.borrow().video.zoom_tenths, 2000);
+}
+
+#[test]
+fn w9_p3_audio_view_help_menus_and_vi_parity() {
+    let (shell_rc, mut harness) = build_harness_for_w9_p3_menus();
+
+    // Audio menu: Blank/Noise/Save Clip, 4 checkboxes, Playback Speed presets
+    harness.get_by_label("Audio").click();
+    harness.run();
+    for lbl in [
+        "Open Audio from Video",
+        "Open 2h30m Blank Audio",
+        "Open 2h30m Noise Audio",
+        "Save Audio Clip...",
+        "Auto-Commit Timing Changes",
+        "Next Line on Commit",
+        "Auto-Scroll Audio",
+        "Vertical Zoom/Volume Link",
+    ] {
+        assert!(
+            harness.query_by_label(lbl).is_some(),
+            "missing Audio `{lbl}`"
+        );
+    }
+    harness.get_by_label("Playback Speed").hover();
+    harness.run();
+    harness.get_by_label("4.0x").click();
+    harness.run();
+    assert!((shell_rc.borrow().settings.playback_speed - 4.0).abs() < 1e-6);
+
+    // View menu: Tags Display Mode, Show Main Toolbar, Command Palette
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Tags Display Mode").hover();
+    harness.run();
+    harness.get_by_label("Hide Tags").click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().grid.display_cfg.mode,
+        syntax_highlight::TagDisplayMode::Hide
+    );
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Show Main Toolbar").click();
+    harness.run();
+    assert!(!shell_rc.borrow().show_main_toolbar);
+
+    // Help menu: Help Topics -> Select Lines, Check for Updates
+    harness.get_by_label("Help").click();
+    harness.run();
+    harness.get_by_label("Help Topics").hover();
+    harness.run();
+    harness.get_by_label("Select Lines").click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ui_dialogs::ActiveDialog::Help(
+            ui_dialogs::HelpTopic::SelectLines
+        ))
+    );
+    shell_rc.borrow_mut().dialogs.open = None;
+    harness.run();
+    harness.get_by_label("Help").click();
+    harness.run();
+    harness.get_by_label("Check for Updates...").click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ui_dialogs::ActiveDialog::UpdateChecker)
+    );
+    shell_rc.borrow_mut().dialogs.open = None;
+
+    // Vietnamese parity & Arrange Lines non-collision check
+    shell_rc.borrow_mut().set_locale(i18n_catalog::Locale::Vi);
+    harness.run();
+    harness.get_by_label("Phụ đề").click();
+    harness.run();
+    assert!(harness.query_by_label("Xếp thứ tự tùy chọn...").is_some());
+    assert!(harness.query_by_label("Tác vụ phụ đề thứ hai").is_some());
 }

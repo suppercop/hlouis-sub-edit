@@ -1487,13 +1487,13 @@ fn paint_overscan_mask(painter: &egui::Painter, video_rect: Rect, palette: &Pale
     painter.rect_stroke(
         action_rect,
         0.0,
-        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 160)),
+        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 175)),
         egui::StrokeKind::Inside,
     );
     painter.rect_stroke(
         title_rect,
         0.0,
-        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.warning), 160)),
+        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.warning), 175)),
         egui::StrokeKind::Inside,
     );
 }

@@ -32,13 +32,13 @@ use layout::{ComputedLayout, LayoutState, ViewMode};
 use menus::CachedMenuLabels;
 use perf_metrics::PerfMetrics;
 use playback::{Clock, PlaybackConfig, PlaybackController};
-use settings::AppSettings;
+use settings::{AppSettings, ThemeMode};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use template_doctor::lint_script;
-use theme::{Palette, ThemeSpec};
+use theme::{BaseTheme, Palette, ThemeSpec};
 use timing_controller::{
     DialogueTimingController, QuickTimingConfig, SnapIndex, TimingControllerConfig,
     compute_quick_timing_next_speech,
@@ -48,10 +48,11 @@ use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel_with_snap}
 use ui_dialogs::{ActiveDialog, DialogAction, DialogHostState, show_active_dialog};
 use ui_dialogs_extra::{
     AttachmentsAction, AttachmentsDialogState, ChooseEncodingAction, ChooseEncodingState,
-    ExportDialogAction, ExportDialogState, FontAvailability, FontsCheckAction, FontsCheckState,
-    PasteOverAction, PasteOverState, SortDialogAction, SortDialogState, VideoDetailsInfo,
-    YCbCrMismatchAction, YCbCrMismatchInfo, build_set_ycbcr_command, detect_ycbcr_mismatch,
-    resolve_split_byte_offset, show_attachments_manager, show_choose_encoding, show_export_dialog,
+    DummyVideoAction, DummyVideoConfig, DummyVideoDialogState, ExportDialogAction,
+    ExportDialogState, FontAvailability, FontsCheckAction, FontsCheckState, PasteOverAction,
+    PasteOverState, SortDialogAction, SortDialogState, VideoDetailsInfo, YCbCrMismatchAction,
+    YCbCrMismatchInfo, build_set_ycbcr_command, detect_ycbcr_mismatch, resolve_split_byte_offset,
+    show_attachments_manager, show_choose_encoding, show_dummy_video_dialog, show_export_dialog,
     show_fonts_check, show_paste_over, show_sort_dialog, show_video_details, show_ycbcr_mismatch,
 };
 use ui_editbox::{
@@ -139,6 +140,16 @@ pub struct AppShell {
     pub active_audio_track: Option<i32>,
     /// Deferred audio track switch selected from the `Audio -> Audio Track` menu.
     pub pending_audio_track_select: Option<i32>,
+    /// Available video tracks `(stream_index, display_label)` discovered on the open video container.
+    pub video_tracks: Vec<(i32, String)>,
+    /// Active video `stream_index` currently playing/displayed (`None` when single/untracked).
+    pub active_video_track: Option<i32>,
+    /// Deferred video track switch selected from the `Video -> Video Track` menu.
+    pub pending_video_track_select: Option<i32>,
+    /// Persistent state for the "Use Dummy Video" dialog (`Video -> Use Dummy Video...`).
+    pub dummy_video_dialog: DummyVideoDialogState,
+    /// Pending dummy-video configuration confirmed via the dialog (`app-core` consumes each frame).
+    pub pending_dummy_video: Option<DummyVideoConfig>,
     pub dialogue_timing: DialogueTimingController,
     dialogue_timing_sync_key: Option<(usize, u64)>,
     last_video_marker_key: Option<(u32, u64)>,
@@ -209,6 +220,8 @@ pub struct AppShell {
     cached_is_light: bool,
     cached_palette_rev: u64,
     cached_menu_labels: CachedMenuLabels,
+    pub(crate) menu_bar_btn_rects: [Option<Rect>; 9],
+    pub(crate) default_video_pane_right_x: Option<f32>,
     cached_layout: Option<(u32, u32, LayoutState, ComputedLayout)>,
     cached_active_timing: Option<(u64, usize, i64, i64)>,
     active_timing_lookups: u64,
@@ -216,15 +229,28 @@ pub struct AppShell {
     pub second_sub_ui: SecondSubShellUi,
     cached_filter_status: line_filter_ui::CachedFilterStatus,
     pub file_menu: file_menu_state::FileMenuState,
+    /// Whether the main top vector-icon toolbar strip is shown (`View -> Show Main Toolbar`).
+    pub show_main_toolbar: bool,
     /// When `true` (set by `app_core::EditorApp`), `"edit/undo"` and `"edit/redo"` are queued into
     /// `pending_commands` so `EditorApp` handles `second_sub`, `stage1_tracker`, and full UI/audio
     /// synchronization on the same frame.
     pub hosted_by_app_core: bool,
 }
 
+struct ShellInitParts {
+    grid: SubtitleGridState,
+    dialogs: DialogHostState,
+    theme: ThemeController,
+    cached_palette: Arc<Palette>,
+    cached_is_light: bool,
+    cached_palette_rev: u64,
+    catalog: Catalog,
+    cached_menu_labels: CachedMenuLabels,
+}
+
 impl AppShell {
-    /// Initializes the grid and dialog state from `script` during shell construction.
-    fn init_grid_and_dialogs(script: &ScriptFile) -> (SubtitleGridState, DialogHostState) {
+    /// Initializes grid, dialogs, theme, and localized menu labels from `script`.
+    fn init_parts(script: &ScriptFile) -> ShellInitParts {
         let mut grid = SubtitleGridState::default();
         grid.sync_from_script(script);
         grid.model.set_folds(ass_core::extract_folds(script));
@@ -234,36 +260,49 @@ impl AppShell {
         if !script_style_names.is_empty() {
             dialogs.script_styles = script_style_names;
         }
-        (grid, dialogs)
-    }
-
-    /// Creates a new shell initialized with `script` and no media attached.
-    #[must_use]
-    pub fn new(script: ScriptFile) -> Self {
-        let (grid, dialogs) = Self::init_grid_and_dialogs(&script);
-        let doc = DocumentController::new(script);
         let theme = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
         let cached_palette = Arc::new(theme.palette().clone());
         let cached_is_light = palette_is_light(&cached_palette);
         let cached_palette_rev = theme.revision();
         let catalog = Catalog::for_locale(Locale::En);
         let cached_menu_labels = CachedMenuLabels::from_catalog(&catalog);
+        ShellInitParts {
+            grid,
+            dialogs,
+            theme,
+            cached_palette,
+            cached_is_light,
+            cached_palette_rev,
+            catalog,
+            cached_menu_labels,
+        }
+    }
+
+    /// Creates a new shell initialized with `script` and no media attached.
+    #[must_use]
+    pub fn new(script: ScriptFile) -> Self {
+        let p = Self::init_parts(&script);
         let mut shell = Self {
-            doc,
+            doc: DocumentController::new(script),
             settings: AppSettings::default(),
             layout_state: LayoutState::default(),
             video_split: VideoSplit::Auto,
-            theme,
-            catalog,
+            theme: p.theme,
+            catalog: p.catalog,
             commands: CommandRegistry::new_default(),
             playback: None,
-            grid,
+            grid: p.grid,
             editbox: EditBoxState::default(),
             audio: AudioPanelState::new(0),
             audio_markers: TimelineMarkerIndex::new(Vec::new(), Vec::new()),
             audio_tracks: Vec::new(),
             active_audio_track: None,
             pending_audio_track_select: None,
+            video_tracks: Vec::new(),
+            active_video_track: None,
+            pending_video_track_select: None,
+            dummy_video_dialog: DummyVideoDialogState::default(),
+            pending_dummy_video: None,
             dialogue_timing: DialogueTimingController::new(TimingControllerConfig::default(), 0),
             dialogue_timing_sync_key: None,
             last_video_marker_key: None,
@@ -273,7 +312,7 @@ impl AppShell {
             karaoke: None,
             karaoke_sync_key: None,
             video: VideoPanelState::new(0, 0),
-            dialogs,
+            dialogs: p.dialogs,
             prefs_dialog: PreferencesDialogState::default(),
             mkv_dialog: MkvImportDialogState::default(),
             style_manager: StyleManagerState::default(),
@@ -308,9 +347,7 @@ impl AppShell {
             audio_indexing_progress: None,
             dropped_files: Vec::new(),
             last_autosave_ns: 0,
-            autosave_interval_ns: settings::AutosavePrefs::default()
-                .interval_seconds
-                .saturating_mul(1_000_000_000),
+            autosave_interval_ns: 0,
             system_is_dark: true,
             last_pane_rects: LastPaneRects::default(),
             pending_commands: Vec::new(),
@@ -322,10 +359,12 @@ impl AppShell {
             async_startup_fonts: false,
             pending_font_defs: None,
             last_theme_rev: 0,
-            cached_palette,
-            cached_is_light,
-            cached_palette_rev,
-            cached_menu_labels,
+            cached_palette: p.cached_palette,
+            cached_is_light: p.cached_is_light,
+            cached_palette_rev: p.cached_palette_rev,
+            cached_menu_labels: p.cached_menu_labels,
+            menu_bar_btn_rects: [None; 9],
+            default_video_pane_right_x: None,
             cached_layout: None,
             cached_active_timing: None,
             active_timing_lookups: 0,
@@ -333,8 +372,10 @@ impl AppShell {
             second_sub_ui: SecondSubShellUi::default(),
             cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
             file_menu: file_menu_state::FileMenuState::default(),
+            show_main_toolbar: true,
             hosted_by_app_core: false,
         };
+        shell.sync_autosave_interval_from_settings();
         shell.sync_audio_from_prefs();
         shell
     }
@@ -591,6 +632,9 @@ impl AppShell {
         self.playback = None;
         self.video = VideoPanelState::new(0, 0);
         self.audio.video_marker_ms = None;
+        self.video_tracks.clear();
+        self.active_video_track = None;
+        self.pending_video_track_select = None;
     }
 
     /// Attaches real audio duration and timeline markers while preserving the user's zoom,
@@ -602,6 +646,10 @@ impl AppShell {
         let prev_volume = self.audio.volume;
         let prev_spectrum = self.audio.spectrum_mode;
         let prev_auto_commit = self.audio.auto_commit;
+        let prev_auto_next = self.audio.auto_next;
+        let prev_auto_scroll = self.audio.auto_scroll;
+        let prev_link = self.audio.link_zoom_volume;
+        let prev_karaoke = self.audio.karaoke_mode;
         let prev_auto_snap = self.audio.auto_snap_keyframes;
         let prev_snap_lines = self.audio.snap_to_lines;
         let prev_snap_px = self.audio.snap_distance_px;
@@ -613,6 +661,10 @@ impl AppShell {
         self.audio.volume = prev_volume;
         self.audio.spectrum_mode = prev_spectrum;
         self.audio.auto_commit = prev_auto_commit;
+        self.audio.auto_next = prev_auto_next;
+        self.audio.auto_scroll = prev_auto_scroll;
+        self.audio.link_zoom_volume = prev_link;
+        self.audio.karaoke_mode = prev_karaoke;
         self.audio.auto_snap_keyframes = prev_auto_snap;
         self.audio.snap_to_lines = prev_snap_lines;
         self.audio.snap_distance_px = prev_snap_px;
@@ -756,8 +808,26 @@ impl AppShell {
         self.dialogue_timing.set_audio_duration_ms(0);
     }
 
-    /// Switches theme specification live at runtime.
+    /// Switches theme specification live at runtime and updates `settings.appearance`.
     pub fn set_theme(&mut self, spec: ThemeSpec) {
+        self.settings.appearance.theme_mode = match spec {
+            ThemeSpec::Light => ThemeMode::Light,
+            ThemeSpec::Dark => ThemeMode::Dark,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength,
+            } => {
+                self.settings.appearance.eye_comfort_strength = strength.min(100);
+                ThemeMode::EyeComfortLight
+            }
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength,
+            } => {
+                self.settings.appearance.eye_comfort_strength = strength.min(100);
+                ThemeMode::EyeComfortDark
+            }
+        };
         let _ = self.theme.set_spec(spec);
     }
 
@@ -839,6 +909,102 @@ impl AppShell {
             }
             "time/shift" => self.dialogs.open = Some(ActiveDialog::ShiftTimes),
             "tool/timing_processor" => self.dialogs.open = Some(ActiveDialog::TimingPostProcessor),
+            "tool/transform_framerate" => {
+                let video_fps = self.playback.as_ref().map(|pb| {
+                    let tc = pb.timecodes();
+                    if let Some((num, den)) = tc.cfr_rational() {
+                        (num as f64) / (den.max(1) as f64)
+                    } else {
+                        let d = (tc.frame_to_time_ms(1, keyframes::TimeType::Exact)
+                            - tc.frame_to_time_ms(0, keyframes::TimeType::Exact))
+                        .max(1) as f64;
+                        1_000.0 / d
+                    }
+                });
+                let has_vfr = self
+                    .loaded_timecodes
+                    .as_ref()
+                    .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes))
+                    .is_some_and(|tc| tc.cfr_rational().is_none());
+                self.dialogs.transform_fps.video_fps = video_fps;
+                self.dialogs.transform_fps.has_video_vfr = has_vfr;
+                if let Some(fps) = video_fps
+                    && fps.is_finite()
+                    && fps > 0.0
+                {
+                    self.dialogs.transform_fps.input_fps = fps;
+                }
+                self.dialogs.open = Some(ActiveDialog::TransformFramerate);
+            }
+            "video/frame_check" => {
+                self.dialogs.frame_check.video_loaded = self.playback.is_some();
+                self.dialogs.open = Some(ActiveDialog::FrameCheck);
+            }
+            "app/check_updates" => {
+                self.dialogs.open = Some(ActiveDialog::UpdateChecker);
+            }
+            "app/command_palette" => {
+                self.command_palette_open = true;
+            }
+            "app/toggle/toolbar" => {
+                self.show_main_toolbar = !self.show_main_toolbar;
+                self.settings.interface.show_toolbar = self.show_main_toolbar;
+            }
+            "grid/tags/show" => {
+                self.settings.interface.hide_overrides_mode = 0;
+                self.grid
+                    .apply_interface_prefs(&self.settings.interface, self.doc.script());
+            }
+            "grid/tags/simplify" => {
+                self.settings.interface.hide_overrides_mode = 1;
+                self.grid
+                    .apply_interface_prefs(&self.settings.interface, self.doc.script());
+            }
+            "grid/tags/hide" => {
+                self.settings.interface.hide_overrides_mode = 2;
+                self.grid
+                    .apply_interface_prefs(&self.settings.interface, self.doc.script());
+            }
+            "video/opt/autoscroll" => {
+                self.video.auto_scroll_video = !self.video.auto_scroll_video;
+            }
+            "video/show_overscan" => {
+                self.video.show_overscan = !self.video.show_overscan;
+            }
+            "video/opt/ar/default"
+            | "video/opt/ar/full"
+            | "video/opt/ar/wide"
+            | "video/opt/ar/cinematic" => {
+                self.video.display.aspect_mode = match cmd_id {
+                    "video/opt/ar/full" => ui_video::AspectRatioMode::Fullscreen4x3,
+                    "video/opt/ar/wide" => ui_video::AspectRatioMode::Widescreen16x9,
+                    "video/opt/ar/cinematic" => ui_video::AspectRatioMode::Cinematic235,
+                    _ => ui_video::AspectRatioMode::Default,
+                };
+                let mode_lbl = match cmd_id {
+                    "video/opt/ar/full" => self
+                        .catalog
+                        .get("menu-vid-ar-full")
+                        .unwrap_or("Fullscreen (4:3)"),
+                    "video/opt/ar/wide" => self
+                        .catalog
+                        .get("menu-vid-ar-wide")
+                        .unwrap_or("Widescreen (16:9)"),
+                    "video/opt/ar/cinematic" => self
+                        .catalog
+                        .get("menu-vid-ar-cinematic")
+                        .unwrap_or("Cinematic (2.35:1)"),
+                    _ => self.catalog.get("menu-vid-ar-default").unwrap_or("Default"),
+                };
+                let mut msg = String::new();
+                if !self
+                    .catalog
+                    .format_into("status-ar-override", &[("mode", mode_lbl)], &mut msg)
+                {
+                    msg = format!("Aspect ratio override: {mode_lbl}");
+                }
+                self.status_message = msg;
+            }
             "timing/jump_to_next_speech" => {
                 if self.audio.vad_segments.is_empty() {
                     self.pending_commands.push(cmd_id.to_owned());
@@ -911,6 +1077,43 @@ impl AppShell {
             "subtitle/sort/dialog" => self.dialogs.open = Some(ActiveDialog::SortLines),
             "subtitle/export" => self.dialogs.open = Some(ActiveDialog::Export),
             "video/details" => self.dialogs.open = Some(ActiveDialog::VideoDetails),
+            "video/open/dummy" => self.dialogs.open = Some(ActiveDialog::DummyVideo),
+            "video/hdr_mode/auto" => {
+                self.settings.video.hdr_mode = settings::HdrDisplayMode::Auto;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "video/hdr_mode/passthrough" => {
+                self.settings.video.hdr_mode = settings::HdrDisplayMode::HdrPassthrough;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "video/hdr_mode/tone_map" => {
+                self.settings.video.hdr_mode = settings::HdrDisplayMode::ToneMapSdr;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "video/deinterlace/auto" => {
+                self.settings.video.deinterlace_mode = settings::DeinterlaceMode::Auto;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "video/deinterlace/tff" => {
+                self.settings.video.deinterlace_mode = settings::DeinterlaceMode::TopFieldFirst;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "video/deinterlace/bff" => {
+                self.settings.video.deinterlace_mode = settings::DeinterlaceMode::BottomFieldFirst;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "video/deinterlace/off" => {
+                self.settings.video.deinterlace_mode = settings::DeinterlaceMode::Off;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "subtitle/second/mode_reference" => {
+                self.second_sub_ui.editable = false;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "subtitle/second/mode_editable" => {
+                self.second_sub_ui.editable = true;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
             "video/ycbcr_check" => {
                 if let Some(info) = detect_ycbcr_mismatch(
                     self.doc.script(),
@@ -1006,8 +1209,13 @@ impl AppShell {
                 self.video.zoom_mode = ui_video::ZoomMode::Fixed;
                 self.video_split = VideoSplit::Auto;
             }
-            "video/zoom/100" | "video/zoom/200" => {
+            "video/zoom/100" => {
                 self.video.zoom_tenths = 1000;
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/200" => {
+                self.video.zoom_tenths = 2000;
                 self.video.zoom_mode = ui_video::ZoomMode::Fixed;
                 self.video_split = VideoSplit::Auto;
             }
@@ -1353,9 +1561,9 @@ impl AppShell {
             }
         }
         self.second_sub_ui.open = second_sub.is_some();
-        self.second_sub_ui.editable = second_sub
-            .as_ref()
-            .is_some_and(|s| s.mode == second_sub::SecondSubMode::Editable);
+        if let Some(ref sec) = second_sub {
+            self.second_sub_ui.editable = sec.mode == second_sub::SecondSubMode::Editable;
+        }
         let pal_rev = self.theme.revision();
         if self.last_theme_rev != pal_rev {
             self.theme.apply_style(ui.ctx());
@@ -1541,8 +1749,9 @@ impl AppShell {
         let mut toolbar_cmd: Option<&'static str> = None;
         let mut pal = Arc::clone(&self.cached_palette);
         let mut pal_rev = self.cached_palette_rev;
+        let top_h = if self.show_main_toolbar { 48.0 } else { 24.0 };
         Panel::top("hlouis_top_chrome")
-            .exact_size(48.0)
+            .exact_size(top_h)
             .show(ui, |ui| {
                 self.show_menu_bar(ui, pal_rev);
                 let cur_rev = self.theme.revision();
@@ -1554,16 +1763,18 @@ impl AppShell {
                     pal = Arc::clone(&self.cached_palette);
                     pal_rev = cur_rev;
                 }
-                let sep_y = ui.cursor().top();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(ui.max_rect().left(), sep_y),
-                        Pos2::new(ui.max_rect().right(), sep_y),
-                    ],
-                    Stroke::new(1.0, rgba(pal.border)),
-                );
-                ui.add_space(2.0);
-                toolbar_cmd = self.toolbar_strip.show(ui, &pal, ppp, self.cached_is_light);
+                if self.show_main_toolbar {
+                    let sep_y = ui.cursor().top();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(ui.max_rect().left(), sep_y),
+                            Pos2::new(ui.max_rect().right(), sep_y),
+                        ],
+                        Stroke::new(1.0, rgba(pal.border)),
+                    );
+                    ui.add_space(2.0);
+                    toolbar_cmd = self.toolbar_strip.show(ui, &pal, ppp, self.cached_is_light);
+                }
             });
         if let Some(cmd) = toolbar_cmd {
             self.execute_command(cmd);
@@ -1602,12 +1813,13 @@ impl AppShell {
                 // top height for Fixed zooms (`50%`, `75%`, `100%`) so switching back to `Fit`
                 // restores the user's exact base split ratio cleanly.
                 let mut effective_layout = self.layout_state;
+                let eff_aspect = self.video.effective_display_aspect();
                 effective_layout.video_aspect = (self.playback.is_some()
                     && self.video_split == VideoSplit::Auto
                     && self.video.zoom_mode == ui_video::ZoomMode::Fit
-                    && self.video.display_aspect.is_finite()
-                    && self.video.display_aspect > 0.0)
-                    .then_some(self.video.display_aspect);
+                    && eff_aspect.is_finite()
+                    && eff_aspect > 0.0)
+                    .then_some(eff_aspect);
                 effective_layout.preferred_video_size = if self.playback.is_some()
                     && self.video_split == VideoSplit::Auto
                     && self.video.zoom_mode == ui_video::ZoomMode::Fixed
@@ -1642,6 +1854,10 @@ impl AppShell {
                     }
                     _ => {
                         let computed = effective_layout.compute_logical(avail_w, avail_h);
+                        self.default_video_pane_right_x = LayoutState::default()
+                            .compute_logical(avail_w, avail_h)
+                            .video
+                            .map(|v| avail.left() + v.x + v.w);
                         self.cached_layout = Some((
                             avail_w.to_bits(),
                             avail_h.to_bits(),
@@ -2133,6 +2349,7 @@ impl AppShell {
             let mut paste_over_action = PasteOverAction::None;
             let mut sort_action = SortDialogAction::None;
             let mut video_details_close = false;
+            let mut dummy_video_action = DummyVideoAction::None;
             let mut ycbcr_action = YCbCrMismatchAction::None;
             let mut export_action = ExportDialogAction::None;
             let mut open_autosave_action = recovery::OpenAutosaveAction::None;
@@ -2230,6 +2447,13 @@ impl AppShell {
                         video_details_close =
                             show_video_details(ui, &self.video_details, &self.catalog);
                     }
+                    ActiveDialog::DummyVideo => {
+                        dummy_video_action = show_dummy_video_dialog(
+                            ui,
+                            &mut self.dummy_video_dialog,
+                            &self.catalog,
+                        );
+                    }
                     ActiveDialog::MismatchPrompt => {
                         ycbcr_action = show_ycbcr_mismatch(ui, &self.ycbcr_mismatch, &self.catalog);
                     }
@@ -2277,6 +2501,7 @@ impl AppShell {
                     );
                     self.grid
                         .apply_interface_prefs(&self.settings.interface, self.doc.script());
+                    self.show_main_toolbar = self.settings.interface.show_toolbar;
                     self.sync_audio_from_prefs();
                     self.dialogs.open = None;
                 }
@@ -2322,6 +2547,16 @@ impl AppShell {
             );
             if video_details_close {
                 self.dialogs.open = None;
+            }
+            match dummy_video_action {
+                DummyVideoAction::None => {}
+                DummyVideoAction::Apply(cfg) => {
+                    self.pending_dummy_video = Some(cfg);
+                    self.dialogs.open = None;
+                }
+                DummyVideoAction::Cancel => {
+                    self.dialogs.open = None;
+                }
             }
             match ycbcr_action {
                 YCbCrMismatchAction::None => {}
@@ -2578,6 +2813,42 @@ impl AppShell {
             ta.translation_buf.clear();
         }
         ta.request_focus = request_focus;
+    }
+
+    /// Returns `true` when `Translation Assistant...` can operate on the active line
+    /// (must be a `Dialogue` line with non-empty visible text outside override `{...}` blocks).
+    #[must_use]
+    pub fn can_open_translation_assistant(&self) -> bool {
+        let Some(active) = self.doc.active_line() else {
+            return false;
+        };
+        let Some(ev) = self
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(active))
+        else {
+            return false;
+        };
+        ev.kind() == EventKind::Dialogue && has_non_whitespace_outside_tags(ev.text())
+    }
+}
+
+fn has_non_whitespace_outside_tags(mut s: &str) -> bool {
+    loop {
+        if let Some(open) = s.find('{') {
+            if !s[..open].trim().is_empty() {
+                return true;
+            }
+            let after = &s[open + 1..];
+            if let Some(close) = after.find('}') {
+                s = &after[close + 1..];
+            } else {
+                return !after.trim().is_empty();
+            }
+        } else {
+            return !s.trim().is_empty();
+        }
     }
 }
 

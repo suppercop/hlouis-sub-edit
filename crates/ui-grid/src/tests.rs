@@ -1070,7 +1070,7 @@ fn column_header_edge_drag_resizes_start_column_and_persists_in_settings() {
     );
 
     // Default CentralPanel inner margin is 8.0 px on each side.
-    // Visible columns on sample_script: LineNumber (40.0), Start (74.0), End (74.0), Cps (34.0), Style (92.0), Text.
+    // Visible columns on sample_script: LineNumber (38.0), Start (74.0), End (74.0), Cps (38.0), Style (82.8), Text.
     let start_edge_x = 8.0 + ln_w + initial_start_w;
     let header_mid_y = 8.0 + state.row_height * 0.5;
 
@@ -1447,7 +1447,7 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
         ascii_runs <= 8,
         "overflowing ASCII cells fragmented painter into {ascii_runs} clip runs (expected O(1) <= 8)"
     );
-    let text_col_right = 8.0 + 40.0 + 74.0 + 74.0 + 34.0 + 92.0 + 480.0;
+    let text_col_right = 8.0 + 38.0 + 74.0 + 74.0 + 38.0 + 82.8 + 480.0;
     let mut checked_ascii_glyphs = 0usize;
     visit_texts(&out_ascii.shapes, &mut |_clip, ts| {
         if ts.pos.y > 30.0 && ts.pos.x > 312.0 {
@@ -1587,4 +1587,15 @@ fn all_column_headers_are_left_aligned_at_hx_plus_6() {
             "column {col:?} ({lbl}) header not left-aligned: got x={found_x}, expected hx+6={expected_x}"
         );
     }
+}
+
+#[test]
+fn default_column_widths_match_w9_specs() {
+    let state = SubtitleGridState::default();
+    let ln = state.column_widths[SubtitleGridState::column_index(GridColumn::LineNumber)];
+    let cps = state.column_widths[SubtitleGridState::column_index(GridColumn::Cps)];
+    let style = state.column_widths[SubtitleGridState::column_index(GridColumn::Style)];
+    assert!((ln - 38.0).abs() < f32::EPSILON, "LineNumber={ln}");
+    assert!((cps - 38.0).abs() < f32::EPSILON, "Cps={cps}");
+    assert!((style - 82.8).abs() < f32::EPSILON, "Style={style}");
 }

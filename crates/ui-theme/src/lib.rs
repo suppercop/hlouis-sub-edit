@@ -24,7 +24,7 @@ pub use menu_icons::{MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas, draw_menu
 pub use modal::{
     dialog_button, dialog_button_enabled, dialog_footer_buttons, dialog_footer_right,
     fast_dialog_button, fast_dialog_footer_right, show_modal_dialog_window,
-    show_submodal_dialog_window, sunken_list_frame,
+    show_submodal_dialog_window, sunken_list_frame, titled_group_box,
 };
 
 use egui::style::{Selection, WidgetVisuals, Widgets};
@@ -721,6 +721,34 @@ mod tests {
                     inited = true;
                 }
                 show_theme_sample_panel(ui, &pal);
+            });
+            harness.run();
+        }
+    }
+
+    #[test]
+    fn titled_group_box_renders_in_light_dark_and_eye_comfort() {
+        for spec in [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 60,
+            },
+        ] {
+            let ctrl = ThemeController::new(spec, FontConfig::default());
+            let style = build_style(ctrl.palette(), is_dark_spec(spec), ctrl.fonts());
+            let mut inited = false;
+            let mut harness = Harness::new_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_global_style(style.clone());
+                    inited = true;
+                }
+                let inner_val = titled_group_box(ui, "Group Title", |ui| {
+                    ui.label("Inside group");
+                    42usize
+                });
+                assert_eq!(inner_val, 42);
             });
             harness.run();
         }

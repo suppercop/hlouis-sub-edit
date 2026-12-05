@@ -20,6 +20,7 @@ settings = { path = "../settings" }
 template-doctor = { path = "../template-doctor" }
 theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }
+version-check = { path = "../version-check" }
 
 [dev-dependencies]
 criterion.workspace = true

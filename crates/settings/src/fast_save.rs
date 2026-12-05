@@ -2,7 +2,8 @@
 
 use crate::{
     AppSettings, CURRENT_SCHEMA_VERSION, DEFAULT_SETTINGS_JSON, DEFAULT_UI_STATE_JSON,
-    DEFAULT_WAVE2_TAIL_JSON, HiddenTagMarker, SettingsError, ThemeMode, UiStatePrefs,
+    DEFAULT_WAVE2_TAIL_JSON, DeinterlaceMode, HdrDisplayMode, HiddenTagMarker, SettingsError,
+    ThemeMode, UiStatePrefs,
 };
 use std::fmt::Write as _;
 
@@ -147,6 +148,8 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && !s.video.detached_video
         && !s.video.idle_preindex_siblings
         && !s.video.scene_detection
+        && s.video.hdr_mode.is_auto()
+        && s.video.deinterlace_mode.is_auto()
         && s.timing.enable_lead_in
         && s.timing.enable_lead_out
         && s.timing.enable_adjacent
@@ -489,6 +492,25 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_bool(&mut out, s.video.scene_detection);
     out.push_str(",\n    \"frame_cache_max_mb\": ");
     push_u64(&mut out, s.video.frame_cache_max_mb);
+    if !s.video.hdr_mode.is_auto() {
+        out.push_str(",\n    \"hdr_mode\": \"");
+        out.push_str(match s.video.hdr_mode {
+            HdrDisplayMode::Auto => "Auto",
+            HdrDisplayMode::HdrPassthrough => "HdrPassthrough",
+            HdrDisplayMode::ToneMapSdr => "ToneMapSdr",
+        });
+        out.push('"');
+    }
+    if !s.video.deinterlace_mode.is_auto() {
+        out.push_str(",\n    \"deinterlace_mode\": \"");
+        out.push_str(match s.video.deinterlace_mode {
+            DeinterlaceMode::Auto => "Auto",
+            DeinterlaceMode::TopFieldFirst => "TopFieldFirst",
+            DeinterlaceMode::BottomFieldFirst => "BottomFieldFirst",
+            DeinterlaceMode::Off => "Off",
+        });
+        out.push('"');
+    }
     out.push_str("\n  },\n  \"timing\": {\n    \"default_duration_ms\": ");
     push_i64(&mut out, s.timing.default_duration_ms);
     out.push_str(",\n    \"enable_lead_in\": ");

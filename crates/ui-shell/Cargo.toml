@@ -30,6 +30,7 @@ script-props = { path = "../script-props" }
 second-sub = { path = "../second-sub" }
 settings = { path = "../settings" }
 spellcheck = { path = "../spellcheck" }
+syntax-highlight = { path = "../syntax-highlight" }
 template-doctor = { path = "../template-doctor" }
 theme = { path = "../theme" }
 timing-controller = { path = "../timing-controller" }

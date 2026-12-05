@@ -13,6 +13,7 @@ use ui_theme::rgba;
 /// Contextual help topic opened from a dialog's Help button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HelpTopic {
+    Overview,
     Properties,
     Attachments,
     FontsCollector,
@@ -21,6 +22,10 @@ pub enum HelpTopic {
     StylingAssistant,
     TranslationAssistant,
     ResampleResolution,
+    ShiftTimes,
+    Tpp,
+    SelectLines,
+    KaraokeTemplater,
 }
 
 /// Extra Aegisub 3.5.1 Script Properties fields and loaded-video metadata held alongside
@@ -420,6 +425,24 @@ const fn help_topic_content(
     &'static [(&'static str, &'static str)],
 ) {
     match topic {
+        HelpTopic::Overview => (
+            "dlg-help-overview-heading",
+            "HLouis Sub Edit Overview",
+            &[
+                (
+                    "dlg-help-overview-body",
+                    "HLouis Sub Edit combines Aegisub 3.5.1 subtitle timing, visual typesetting, \
+                     karaoke templating, and Vietnamese typography tools in pure Rust with Undo/Redo \
+                     across edits.",
+                ),
+                (
+                    "dlg-help-overview-workflow",
+                    "Use File/Audio/Video to open media, Subtitle to edit styles or select lines, \
+                     Timing to shift or snap subtitles, and View -> Command Palette (Ctrl+Shift+P) \
+                     to jump to any command.",
+                ),
+            ],
+        ),
         HelpTopic::Properties => (
             "dlg-help-properties-heading",
             "Script Properties Help",
@@ -572,6 +595,61 @@ const fn help_topic_content(
                     "Choose Stretch, Add borders, Remove borders, or Manual (unlocks individual or \
                      Symmetrical margin offsets). Use From script / From video and YCbCr Matrix \
                      to match color space conversion cleanly.",
+                ),
+            ],
+        ),
+        HelpTopic::ShiftTimes => (
+            "dlg-help-shift-heading",
+            "Shift Times Help",
+            &[(
+                "dlg-help-shift-body",
+                "Shift timestamps by time or video frames forward or backward across All rows, \
+                 Selected rows, or Selection onwards. Switch between Start and End times, \
+                 Start times only, or End times only.",
+            )],
+        ),
+        HelpTopic::Tpp => (
+            "dlg-help-tpp-heading",
+            "Timing Post-Processor Help",
+            &[(
+                "dlg-help-tpp-body",
+                "Adds automatic lead-in and lead-out, makes adjacent lines continuous within \
+                 thresholds, snaps line boundaries to keyframes, and prevents brief overlaps \
+                 cleanly in one undoable action.",
+            )],
+        ),
+        HelpTopic::SelectLines => (
+            "dlg-help-select-heading",
+            "Select Lines Help",
+            &[
+                (
+                    "dlg-help-select-overview",
+                    "Match filters events against the active line's Text, Style, Actor, or Effect \
+                     using Exact match, Contains, or Regular Expression match (case-sensitive or \
+                     inverted with Doesn't Match).",
+                ),
+                (
+                    "dlg-help-select-actions",
+                    "Match dialogues/comments limits whether Dialogues, Comments, or both are \
+                     tested. Action applies the result via Set selection, Add to selection, \
+                     Subtract from selection, or Intersect with selection. OK applies and closes; \
+                     Apply keeps the dialog open.",
+                ),
+            ],
+        ),
+        HelpTopic::KaraokeTemplater => (
+            "dlg-help-kara-heading",
+            "Karaoke Templater Help",
+            &[
+                (
+                    "dlg-help-kara-overview",
+                    "Generates timed ASS effect lines from 'template' and 'code' comment lines \
+                     using syllable tags (\\k/\\kf/\\ko) and LuaJIT expressions.",
+                ),
+                (
+                    "dlg-help-kara-doctor",
+                    "Use Template Doctor in Automation to inspect common template typos or run \
+                     templater fixes safely.",
                 ),
             ],
         ),

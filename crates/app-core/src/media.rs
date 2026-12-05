@@ -5,7 +5,7 @@
 
 use ass_core::{EventKind, ScriptFile};
 use audio_peaks::PeakBucket;
-use keyframes::Timecodes;
+use keyframes::{TimeType, Timecodes};
 use std::io::Cursor;
 use std::path::Path;
 use ui_audio::AudioColumnProvider;
@@ -51,6 +51,13 @@ pub enum MediaEvent {
     VideoVerificationFailed(String),
     /// The decoded timeline changed the packet-derived frame numbering.
     VideoFrameNumbersChanged,
+    /// Container video track list discovered during open.
+    VideoTracks {
+        entries: Vec<VideoTrackInfo>,
+        active_stream_index: Option<i32>,
+    },
+    /// Container Display Matrix rotation in clockwise degrees (`0`, `90`, `180`, `270`).
+    VideoDisplayRotation(i32),
     /// Decoded audio is available with this total duration.
     AudioReady { duration_ms: i64 },
     /// Container audio tracks discovered asynchronously off the UI thread.
@@ -69,6 +76,18 @@ pub enum MediaEvent {
 }
 
 /// Trait supplying decoded video frames, timecodes, and keyframes.
+/// Metadata for a single selectable video stream in a container (`list_video_tracks` /
+/// [`MediaEvent::VideoTracks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoTrackInfo {
+    pub stream_index: i32,
+    pub label: String,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_default: bool,
+}
+
 pub trait VideoProvider {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
@@ -80,6 +99,10 @@ pub trait VideoProvider {
     }
     /// Returns tightly packed RGBA8 pixels (`width * height * 4`) for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]>;
+    /// Returns raw (uncomposited) RGBA8 pixels (`width * height * 4`) for `frame` when available.
+    fn raw_frame_rgba(&self, _frame: u32) -> Option<&[u8]> {
+        None
+    }
     /// Index of the last frame delivered by an asynchronous provider.
     fn presented_frame(&self) -> Option<u32> {
         None
@@ -170,6 +193,28 @@ pub trait VideoProvider {
     /// Optional content-addressed cache key for scene detection (overrides file hashing for synthetic videos).
     fn scene_cache_key(&self) -> Option<String> {
         None
+    }
+
+    /// Container Display Matrix rotation in clockwise degrees (`0`, `90`, `180`, `270`).
+    fn display_rotation_deg(&self) -> i32 {
+        0
+    }
+
+    /// Returns `true` when the host app should composite active subtitles over returned RGBA
+    /// frames using its configured [`SubtitleRenderer`] (used by [`ConfiguredDummyVideoProvider`]).
+    fn needs_host_subtitle_compositing(&self) -> bool {
+        false
+    }
+
+    /// Composites `script` at `frame`'s timestamp onto the provider's output frame buffer using
+    /// `renderer`. Providers that burn subtitles natively (`app-native` / `LibassRenderer`) can
+    /// ignore this call.
+    fn composite_subtitles_with(
+        &mut self,
+        _frame: u32,
+        _script: &ScriptFile,
+        _renderer: &dyn SubtitleRenderer,
+    ) {
     }
 }
 
@@ -275,6 +320,34 @@ pub trait MediaFactory {
     /// Returns `true` when `open_audio` emits [`MediaEvent::AudioTracks`] asynchronously from its
     /// background worker instead of requiring synchronous [`Self::list_audio_tracks`] during open.
     fn populates_audio_tracks_async(&self) -> bool {
+        false
+    }
+
+    /// Enumerates selectable video streams inside `path` (empty if single-stream or unsupported).
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the container cannot be probed.
+    fn list_video_tracks(&self, _path: &Path) -> Result<Vec<VideoTrackInfo>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Opens a specific `stream_index` video track from `path` (defaults to `open_video` if the
+    /// factory does not override track selection).
+    ///
+    /// # Errors
+    /// Returns a human-readable error if opening the selected track fails.
+    fn open_video_track(
+        &mut self,
+        path: &Path,
+        _track: i32,
+        ctx: &egui::Context,
+        ass_text: String,
+    ) -> Result<Box<dyn VideoProvider>, String> {
+        self.open_video(path, ctx, ass_text)
+    }
+
+    /// Returns `true` when `open_video` emits [`MediaEvent::VideoTracks`] asynchronously.
+    fn populates_video_tracks_async(&self) -> bool {
         false
     }
 }
@@ -478,6 +551,9 @@ impl VideoProvider for DummyVideoProvider {
         let idx = (frame as usize) % self.ring.len();
         Some(&self.ring[idx])
     }
+    fn raw_frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        self.frame_rgba(frame)
+    }
     fn revision(&self, frame: u32) -> u64 {
         (u64::from(frame) + 1) ^ self.subtitle_epoch.rotate_left(17)
     }
@@ -552,6 +628,210 @@ impl crate::scene_detection::SceneFrameSource for DummySceneSource {
         out_y8.resize(len, 0);
         out_y8.fill(luma);
         true
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn fps_to_rational(fps: f64) -> (u64, u64) {
+    if !fps.is_finite() || fps <= 0.0 {
+        return (24_000, 1_001);
+    }
+    for (num, den) in [
+        (24_000u64, 1_001u64),
+        (30_000, 1_001),
+        (60_000, 1_001),
+        (120_000, 1_001),
+    ] {
+        if (fps - (num as f64 / den as f64)).abs() < 0.01 {
+            return (num, den);
+        }
+    }
+    let rounded = fps.round();
+    if (fps - rounded).abs() < 1e-4 && rounded >= 1.0 {
+        return (rounded.clamp(1.0, 1_000.0) as u64, 1);
+    }
+    let scaled = (fps * 1_000.0).round().clamp(1.0, 1_000_000.0) as u64;
+    (scaled, 1_000)
+}
+
+/// Configurable Dummy Video provider matching Aegisub's solid / checkerboard color canvas with
+/// cached host-composited ASS subtitles (`needs_host_subtitle_compositing() == true`).
+pub struct ConfiguredDummyVideoProvider {
+    config: ui_dialogs_extra::DummyVideoConfig,
+    timecodes: Timecodes,
+    keyframes: Vec<u32>,
+    base_rgba: Vec<u8>,
+    composited_rgba: Vec<u8>,
+    presented_frame: Option<u32>,
+    subtitle_epoch: u64,
+    composite_epoch: u64,
+    composited_key: Option<(u32, u64)>,
+    last_subtitles: String,
+}
+
+impl ConfiguredDummyVideoProvider {
+    /// Creates a new Dummy Video provider from `config`, clamping dimensions, FPS, and length.
+    #[must_use]
+    pub fn new(config: ui_dialogs_extra::DummyVideoConfig) -> Self {
+        let cfg = config.clamped();
+        let (num, den) = fps_to_rational(cfg.fps);
+        let Ok(timecodes) =
+            Timecodes::from_cfr(num, den).or_else(|_| Timecodes::from_cfr(24_000, 1_001))
+        else {
+            unreachable!();
+        };
+        let geom_cfg = video_geometry::DummyVideoConfig {
+            fps: cfg.fps,
+            frames: cfg.frame_count,
+            width: cfg.width,
+            height: cfg.height,
+            red: cfg.color_rgb[0],
+            green: cfg.color_rgb[1],
+            blue: cfg.color_rgb[2],
+            checkerboard: cfg.checkerboard,
+        };
+        let byte_len = geom_cfg.rgba_byte_len();
+        let mut base_rgba = vec![0u8; byte_len];
+        let _ = video_geometry::render_dummy_frame_rgba(&geom_cfg, 0, &mut base_rgba);
+        Self {
+            config: cfg,
+            timecodes,
+            keyframes: Vec::new(),
+            base_rgba,
+            composited_rgba: Vec::new(),
+            presented_frame: Some(0),
+            subtitle_epoch: 0,
+            composite_epoch: 0,
+            composited_key: None,
+            last_subtitles: String::new(),
+        }
+    }
+
+    /// Returns the clamped dummy configuration.
+    #[must_use]
+    pub const fn config(&self) -> ui_dialogs_extra::DummyVideoConfig {
+        self.config
+    }
+}
+
+impl VideoProvider for ConfiguredDummyVideoProvider {
+    fn width(&self) -> u32 {
+        self.config.width
+    }
+
+    fn height(&self) -> u32 {
+        self.config.height
+    }
+
+    fn frame_count(&self) -> u32 {
+        self.config.frame_count
+    }
+
+    fn timecodes(&self) -> &Timecodes {
+        &self.timecodes
+    }
+
+    fn keyframes(&self) -> &[u32] {
+        &self.keyframes
+    }
+
+    fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        if frame >= self.config.frame_count {
+            return None;
+        }
+        if self.composited_key == Some((frame, self.subtitle_epoch))
+            && self.composited_rgba.len() == self.base_rgba.len()
+        {
+            Some(&self.composited_rgba)
+        } else {
+            Some(&self.base_rgba)
+        }
+    }
+
+    fn raw_frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        (frame < self.config.frame_count).then_some(self.base_rgba.as_slice())
+    }
+
+    fn presented_frame(&self) -> Option<u32> {
+        self.presented_frame
+    }
+
+    fn presented_frame_exact(&self, frame: u32) -> bool {
+        self.presented_frame == Some(frame)
+    }
+
+    fn revision(&self, frame: u32) -> u64 {
+        let comp = if self.composited_key == Some((frame, self.subtitle_epoch)) {
+            self.composite_epoch
+        } else {
+            0
+        };
+        (u64::from(frame) + 1) ^ self.subtitle_epoch.rotate_left(17) ^ comp.rotate_left(33)
+    }
+
+    fn prefetch_frame(&mut self, frame: u32) {
+        self.presented_frame = Some(frame.min(self.config.frame_count.saturating_sub(1)));
+    }
+
+    fn seek_and_present_frame(&mut self, frame: u32) {
+        self.presented_frame = Some(frame.min(self.config.frame_count.saturating_sub(1)));
+    }
+
+    fn set_subtitles(&mut self, ass_text: String) {
+        self.last_subtitles = ass_text;
+        self.subtitle_epoch = self.subtitle_epoch.wrapping_add(1);
+    }
+
+    fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
+        self.last_subtitles = ass_text;
+        self.subtitle_epoch = epoch;
+    }
+
+    fn set_playback_subtitles_with_epoch(
+        &mut self,
+        _script: &ass_core::ScriptFile,
+        _edit: Option<(usize, &str)>,
+        _reuse_snapshot: bool,
+        epoch: u64,
+    ) -> bool {
+        self.subtitle_epoch = epoch;
+        true
+    }
+
+    fn last_subtitle_epoch(&self) -> u64 {
+        self.subtitle_epoch
+    }
+
+    fn needs_host_subtitle_compositing(&self) -> bool {
+        true
+    }
+
+    fn composite_subtitles_with(
+        &mut self,
+        frame: u32,
+        script: &ScriptFile,
+        renderer: &dyn SubtitleRenderer,
+    ) {
+        let clamped = frame.min(self.config.frame_count.saturating_sub(1));
+        if self.composited_key == Some((clamped, self.subtitle_epoch))
+            && self.composited_rgba.len() == self.base_rgba.len()
+        {
+            return;
+        }
+        if self.composited_rgba.len() != self.base_rgba.len() {
+            self.composited_rgba.resize(self.base_rgba.len(), 0);
+        }
+        self.composited_rgba.copy_from_slice(&self.base_rgba);
+        let time_ms = self.timecodes.frame_to_time_ms(clamped, TimeType::Exact);
+        let _ = renderer.render_over_frame(
+            script,
+            time_ms,
+            self.config.width,
+            self.config.height,
+            &mut self.composited_rgba,
+        );
+        self.composite_epoch = self.composite_epoch.wrapping_add(1);
+        self.composited_key = Some((clamped, self.subtitle_epoch));
     }
 }
 
@@ -858,6 +1138,195 @@ impl AudioProvider for WavAudioProvider {
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let rms = ((sq as f64 / slice.len().max(1) as f64).sqrt()) as u16;
+            out.push(PeakBucket {
+                min: mn,
+                max: mx,
+                rms,
+            });
+        }
+    }
+}
+
+/// Synthesis kind for [`ProceduralAudioProvider`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProceduralAudioKind {
+    Blank,
+    Noise,
+}
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+const fn procedural_noise_sample(sample_idx: u64) -> i16 {
+    let h0 = splitmix64(sample_idx);
+    let h1 = splitmix64(sample_idx.saturating_add(1));
+    let v0 = ((h0 >> 48) as i32) - 32_768;
+    let v1 = ((h1 >> 48) as i32) - 32_768;
+    (((v0 + v1) >> 1) / 20) as i16
+}
+
+/// O(1)-memory synthetic audio provider supporting 2h30m (`9_000_000 ms`) Blank / Noise timing
+/// tracks without multi-hundred-megabyte PCM buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct ProceduralAudioProvider {
+    sample_rate: u32,
+    duration_ms: i64,
+    kind: ProceduralAudioKind,
+}
+
+impl ProceduralAudioProvider {
+    /// Default Aegisub synthetic track duration: 2 hours 30 minutes (`9_000_000 ms`) at 48 kHz.
+    pub const DEFAULT_DURATION_MS: i64 = 150 * 60 * 1_000;
+    pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+
+    #[must_use]
+    pub const fn blank_2h30m() -> Self {
+        Self {
+            sample_rate: Self::DEFAULT_SAMPLE_RATE,
+            duration_ms: Self::DEFAULT_DURATION_MS,
+            kind: ProceduralAudioKind::Blank,
+        }
+    }
+
+    #[must_use]
+    pub const fn noise_2h30m() -> Self {
+        Self {
+            sample_rate: Self::DEFAULT_SAMPLE_RATE,
+            duration_ms: Self::DEFAULT_DURATION_MS,
+            kind: ProceduralAudioKind::Noise,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn total_samples(&self) -> usize {
+        if self.duration_ms <= 0 {
+            return 0;
+        }
+        let total = (self.duration_ms.cast_unsigned() as u128)
+            .saturating_mul(self.sample_rate as u128)
+            / 1_000;
+        if total > usize::MAX as u128 {
+            usize::MAX
+        } else {
+            total as usize
+        }
+    }
+}
+
+impl AudioProvider for ProceduralAudioProvider {
+    fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
+        let total = self.total_samples();
+        let kind = self.kind;
+        Some(std::sync::Arc::new(move |start, count, out| {
+            out.clear();
+            if start >= total || count == 0 {
+                return;
+            }
+            let end = start.saturating_add(count).min(total);
+            match kind {
+                ProceduralAudioKind::Blank => out.resize(end - start, 0),
+                ProceduralAudioKind::Noise => {
+                    out.reserve(end - start);
+                    for i in start..end {
+                        out.push(procedural_noise_sample(i as u64));
+                    }
+                }
+            }
+        }))
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        1
+    }
+    fn duration_ms(&self) -> i64 {
+        self.duration_ms
+    }
+    fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
+        out.clear();
+        let total = self.total_samples();
+        if start_sample >= total || count == 0 {
+            return;
+        }
+        let end = start_sample.saturating_add(count).min(total);
+        match self.kind {
+            ProceduralAudioKind::Blank => out.resize(end - start_sample, 0),
+            ProceduralAudioKind::Noise => {
+                out.reserve(end - start_sample);
+                for i in start_sample..end {
+                    out.push(procedural_noise_sample(i as u64));
+                }
+            }
+        }
+    }
+    fn query_peaks_into(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        width_px: usize,
+        out: &mut Vec<PeakBucket>,
+    ) {
+        out.clear();
+        if width_px == 0 {
+            return;
+        }
+        if self.kind == ProceduralAudioKind::Blank {
+            out.resize(
+                width_px,
+                PeakBucket {
+                    min: 0,
+                    max: 0,
+                    rms: 0,
+                },
+            );
+            return;
+        }
+        let total = self.total_samples();
+        let sr = f64::from(self.sample_rate.max(1));
+        let span_ms = end_ms.saturating_sub(start_ms).max(1) as f64;
+        for col in 0..width_px {
+            let t0 = start_ms as f64 + (col as f64 / width_px as f64) * span_ms;
+            let t1 = start_ms as f64 + ((col + 1) as f64 / width_px as f64) * span_ms;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s0 = ((t0.max(0.0) * sr) / 1_000.0) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s1 = (((t1.max(0.0) * sr) / 1_000.0) as usize)
+                .max(s0.saturating_add(1))
+                .min(total);
+            if s0 >= s1 {
+                out.push(PeakBucket {
+                    min: 0,
+                    max: 0,
+                    rms: 0,
+                });
+                continue;
+            }
+            let step = ((s1 - s0) / 32).max(1);
+            let mut mn = i16::MAX;
+            let mut mx = i16::MIN;
+            let mut sq = 0u64;
+            let mut samples_seen = 0u64;
+            let mut idx = s0;
+            while idx < s1 {
+                let smp = procedural_noise_sample(idx as u64);
+                mn = mn.min(smp);
+                mx = mx.max(smp);
+                let v = i64::from(smp);
+                sq = sq.saturating_add((v * v).unsigned_abs());
+                samples_seen += 1;
+                idx = idx.saturating_add(step);
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rms = ((sq as f64 / samples_seen.max(1) as f64).sqrt()) as u16;
             out.push(PeakBucket {
                 min: mn,
                 max: mx,

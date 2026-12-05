@@ -10,6 +10,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod attachments;
+pub mod dummy_video;
 pub mod encoding;
 pub mod export;
 pub mod fonts_check;
@@ -24,6 +25,9 @@ pub use attachments::{
     GRAPHIC_EXTENSIONS, ass_uudecode, ass_uuencode, attach_bytes, build_attach_command,
     build_delete_attachment_command, delete_attachment, extract_attachment_bytes, list_attachments,
     show_attachments_manager,
+};
+pub use dummy_video::{
+    DummyVideoAction, DummyVideoConfig, DummyVideoDialogState, show_dummy_video_dialog,
 };
 pub use encoding::{
     CharsetInspection, ChooseEncodingAction, ChooseEncodingState, ENCODING_CHOICES, decode_viscii,
@@ -449,5 +453,74 @@ mod tests {
         let (vfr_out, _) = build_exported_script_with_timecodes(&script, &vfr_opts, Some(&tc));
         let ev0 = vfr_out.events().next().expect("ev0");
         assert_eq!(ev0.start().as_cs(), 104);
+    }
+
+    #[test]
+    fn dummy_video_dialog_presets_checkerboard_and_vi_locale() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let mut state = DummyVideoDialogState::default();
+        assert_eq!(state.config.width, 1280);
+        assert_eq!(state.config.height, 720);
+        assert!(state.config.checkerboard);
+        assert_eq!(state.config.resulting_hms(), "0:02:46.83");
+
+        for locale in [i18n_catalog::Locale::En, i18n_catalog::Locale::Vi] {
+            let mut st = DummyVideoDialogState::default();
+            let mut fonts_installed = false;
+            let tc = ui_theme::ThemeController::new(
+                theme::ThemeSpec::Dark,
+                ui_theme::FontConfig::default(),
+            );
+            let mut h = Harness::builder()
+                .with_size(Vec2::new(440.0, 300.0))
+                .build_ui(move |ui| {
+                    if !fonts_installed {
+                        tc.install_fonts(ui.ctx());
+                        fonts_installed = true;
+                    }
+                    let c = i18n_catalog::Catalog::for_locale(locale);
+                    let _ = show_dummy_video_dialog(ui, &mut st, &c);
+                });
+            h.run();
+            let title_key = if locale == i18n_catalog::Locale::Vi {
+                "Màu nền:"
+            } else {
+                "Color:"
+            };
+            assert!(
+                h.query_by_label_contains(title_key).is_some(),
+                "missing localized dummy video label `{title_key}`"
+            );
+        }
+
+        let ok_clicked = std::sync::Arc::new(std::sync::Mutex::new(DummyVideoAction::None));
+        let ok_ref = std::sync::Arc::clone(&ok_clicked);
+        state.config.width = 1920;
+        state.config.height = 1080;
+        state.config.fps = 60.0;
+        state.config.frame_count = 600;
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(440.0, 300.0))
+            .build_ui(move |ui| {
+                let c = i18n_catalog::Catalog::for_locale(i18n_catalog::Locale::En);
+                let act = show_dummy_video_dialog(ui, &mut state, &c);
+                if act != DummyVideoAction::None {
+                    *ok_ref.lock().expect("lock") = act;
+                }
+            });
+        h.run();
+        h.get_by_label("OK").click();
+        h.run();
+        let captured = *ok_clicked.lock().expect("lock");
+        match captured {
+            DummyVideoAction::Apply(cfg) => {
+                assert_eq!(cfg.width, 1920);
+                assert_eq!(cfg.height, 1080);
+                assert_eq!(cfg.frame_count, 600);
+                assert!((cfg.fps - 60.0).abs() < 1e-6);
+            }
+            other => panic!("expected Apply action, got {other:?}"),
+        }
     }
 }

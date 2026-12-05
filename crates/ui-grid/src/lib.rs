@@ -635,12 +635,12 @@ impl Default for SubtitleGridState {
                 GridColumn::Second,
             ],
             column_widths: [
-                40.0,  // LineNumber
+                38.0,  // LineNumber
                 42.0,  // Layer (hidden by default)
                 74.0,  // Start
                 74.0,  // End
-                34.0,  // Cps
-                92.0,  // Style
+                38.0,  // Cps
+                82.8,  // Style
                 84.0,  // Actor (hidden by default)
                 84.0,  // Effect (hidden by default)
                 38.0,  // MarginL (hidden by default)

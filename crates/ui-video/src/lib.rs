@@ -270,7 +270,7 @@ impl VideoPanelState {
     pub fn fixed_zoom_draw_size(&self) -> (f32, f32) {
         let (vw, vh) = self.display_video_dims();
         let video_aspect = self.effective_display_aspect();
-        let scale = (f32::from(self.zoom_tenths.clamp(125, 1000)) / 1000.0).max(0.125);
+        let scale = (f32::from(self.zoom_tenths.clamp(125, 2000)) / 1000.0).max(0.125);
         let base_h = match self.display.rotation {
             Rotation::Deg0 | Rotation::Deg180 => vh,
             Rotation::Deg90 | Rotation::Deg270 => vw,
@@ -1749,6 +1749,35 @@ mod tests {
         );
         out.textures_delta.clear();
         assert!(out.shapes.len() >= 2);
+    }
+
+    #[test]
+    fn overscan_mask_emits_two_single_rect_strokes() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.show_overscan = true;
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        let vr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vr),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let painter = ui.painter_at(vr);
+                    paint_visual_overlay(&painter, vr, 1280.0, 720.0, &mut state, &pal, 1.0);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        // CentralPanel bg + 2 single rect_stroke calls for 5% Action Safe and 10% Title Safe
+        // (regression guard against ~800 dashed line_segment primitives).
+        assert!(
+            out.shapes.len() <= 6,
+            "expected single rect_stroke per safe zone, got {} shapes",
+            out.shapes.len()
+        );
     }
 
     #[test]

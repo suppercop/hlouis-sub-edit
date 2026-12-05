@@ -36,13 +36,11 @@ static VIDEO_SUB_PROBE_RX: Mutex<Vec<(PathBuf, mpsc::Receiver<bool>)>> = Mutex::
 const OPEN_ALL_SUB_EXTS: &[&str] = &[
     "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
 ];
-const OPEN_VIDEO_EXTS: &[&str] = &[
-    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "vob", "wmv", "flv", "mpg", "mpeg",
-    "ogv",
-];
 const OPEN_AUDIO_EXTS: &[&str] = &[
-    "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "mka", "ac3", "eac3", "dts", "aiff", "mkv",
-    "mp4",
+    "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "wma", "mka", "ac3", "eac3", "dts", "aif",
+    "aiff", "ape", "wv", "tta", "amr", "caf", "mp2", "mpa", "thd", "truehd", "mlp", "dtshd", "oga",
+    "w64", "mkv", "mp4", "m4v", "mov", "webm", "avi", "ts", "m2ts", "mts", "flv", "wmv", "ogv",
+    "3gp", "mxf",
 ];
 const OPEN_MKV_EXTS: &[&str] = &["mkv", "mks", "mka"];
 
@@ -149,7 +147,7 @@ pub fn open_filters_localized(
         ],
         PickKind::Video => vec![(
             catalog.get("dlg-fmt-video").unwrap_or("Video"),
-            OPEN_VIDEO_EXTS,
+            crate::transport::VIDEO_EXTENSIONS,
         )],
         PickKind::Audio => vec![(
             catalog.get("dlg-fmt-audio").unwrap_or("Audio / video"),
@@ -651,6 +649,28 @@ pub fn spawn_new_window() -> Result<(), AppError> {
     Ok(())
 }
 
+/// Captures a live settings snapshot on the UI thread, persists it on a background thread before
+/// spawning a new window so child windows inherit the exact active theme, language, layout,
+/// grid widths, and audio/video preferences with zero UI hitch.
+///
+/// # Errors
+/// Returns [`AppError::Io`] if resolving the executable or spawning the launcher thread fails.
+pub fn persist_live_settings_and_spawn_new_window(app: &mut EditorApp) -> Result<(), AppError> {
+    let exe = std::env::current_exe()?;
+    let (settings_path, base, live) = app.prepare_new_window_settings_snapshot();
+    if let Some(path) = settings_path {
+        std::thread::Builder::new()
+            .name("hlouis-new-window".to_owned())
+            .spawn(move || {
+                let _ = settings::merge_settings_file(&path, &base, &live);
+                let _ = std::process::Command::new(exe).spawn();
+            })?;
+    } else {
+        let _child = std::process::Command::new(exe).spawn()?;
+    }
+    Ok(())
+}
+
 /// Called when a video finishes attaching in `EditorApp::attach_video_and_sync`:
 /// 1. Silently applies the video's `YCbCr Matrix` to `[Script Info]` when `video_path.is_some()` and
 ///    `video_matrix != YCbCrMatrix::None` (without opening any mismatch popup).
@@ -954,7 +974,7 @@ pub(crate) fn run_file_menu_host_command(
             }
         }
         "app/new_window" => {
-            spawn_new_window()?;
+            persist_live_settings_and_spawn_new_window(app)?;
         }
         "app/exit/force" => {
             app.close_confirmed = true;
