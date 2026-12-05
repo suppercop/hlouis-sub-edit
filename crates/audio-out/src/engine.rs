@@ -335,19 +335,33 @@ impl Shared {
         }
     }
 
+    /// Reads `(seq, start, end, play_requested)` atomically with respect to concurrent
+    /// [`Self::play`], [`Self::stop`], and [`Self::set_end`] calls via the `cmd_version` seqlock.
+    pub(crate) fn command_state(&self) -> (u64, u64, u64, bool) {
+        loop {
+            let v1 = self.cmd_version.load(Ordering::Acquire);
+            if v1 & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let seq = self.cmd_seq.load(Ordering::Relaxed);
+            let start = self.cmd_start.load(Ordering::Relaxed);
+            let end = self.cmd_end.load(Ordering::Relaxed);
+            let play = self.cmd_play.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if self.cmd_version.load(Ordering::Relaxed) == v1 {
+                return (seq, start, end, play);
+            }
+            std::hint::spin_loop();
+        }
+    }
+
     pub(crate) fn play_requested(&self) -> bool {
-        self.cmd_play.load(Ordering::Relaxed)
+        self.command_state().3
     }
 
     pub(crate) fn command_seq(&self) -> u64 {
-        self.cmd_seq.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn command_range(&self) -> (u64, u64) {
-        (
-            self.cmd_start.load(Ordering::Relaxed),
-            self.cmd_end.load(Ordering::Relaxed),
-        )
+        self.command_state().0
     }
 
     fn publish(&self, s: &ClockSnapshot) {
@@ -486,6 +500,7 @@ pub(crate) struct Engine {
     total_frames: u64,
     resampler: Option<Fft<f32>>,
     stretcher: WsolaTimeStretcher,
+    stretch_refill_iters: usize,
     stretch_active: bool,
     active_speed: f64,
     prev_speed: f64,
@@ -524,10 +539,37 @@ impl Engine {
         source: Arc<dyn PcmSource>,
         dev_rate: u32,
         dev_channels: u16,
-    ) -> Result<Self, rubato::ResamplerConstructionError> {
+    ) -> Result<Self, crate::AudioOutError> {
         let src_layout = source.channel_layout();
         let dev_layout = ChannelLayout::from_channel_count(dev_channels.max(1));
         Self::new_with_layouts(source, dev_rate, dev_channels, src_layout, dev_layout)
+    }
+
+    fn validate_layouts(
+        source: &dyn PcmSource,
+        dev_channels: u16,
+        src_layout: ChannelLayout,
+        dev_layout: ChannelLayout,
+    ) -> Result<(usize, usize), crate::AudioOutError> {
+        let raw_src_ch = source.channels();
+        if raw_src_ch == 0 || dev_channels == 0 {
+            return Err(crate::AudioOutError::Config(format!(
+                "channel count must be >= 1 (source={raw_src_ch}, device={dev_channels})"
+            )));
+        }
+        if src_layout.channels() != raw_src_ch {
+            return Err(crate::AudioOutError::Config(format!(
+                "source layout channels ({}) mismatch source channels ({raw_src_ch})",
+                src_layout.channels()
+            )));
+        }
+        if dev_layout.channels() != dev_channels {
+            return Err(crate::AudioOutError::Config(format!(
+                "device layout channels ({}) mismatch device channels ({dev_channels})",
+                dev_layout.channels()
+            )));
+        }
+        Ok((usize::from(raw_src_ch), usize::from(dev_channels)))
     }
 
     pub(crate) fn new_with_layouts(
@@ -536,22 +578,25 @@ impl Engine {
         dev_channels: u16,
         src_layout: ChannelLayout,
         dev_layout: ChannelLayout,
-    ) -> Result<Self, rubato::ResamplerConstructionError> {
+    ) -> Result<Self, crate::AudioOutError> {
+        let (src_ch, dev_ch) =
+            Self::validate_layouts(source.as_ref(), dev_channels, src_layout, dev_layout)?;
         let src_rate = source.sample_rate().max(1);
         let dev_rate = dev_rate.max(1);
-        let src_ch = usize::from(source.channels().max(1));
-        let dev_ch = usize::from(dev_channels.max(1));
         let mixer = ChannelMixer::new_with_downmix(src_layout, dev_layout, source.downmix_levels());
         let resampler = if src_rate == dev_rate {
             None
         } else {
-            Some(Fft::<f32>::new(
-                src_rate as usize,
-                dev_rate as usize,
-                RESAMPLER_CHUNK,
-                src_ch,
-                FixedSync::Input,
-            )?)
+            Some(
+                Fft::<f32>::new(
+                    src_rate as usize,
+                    dev_rate as usize,
+                    RESAMPLER_CHUNK,
+                    src_ch,
+                    FixedSync::Input,
+                )
+                .map_err(|e| crate::AudioOutError::Resampler(e.to_string()))?,
+            )
         };
         let stretcher = WsolaTimeStretcher::new(dev_rate, src_ch);
         let mut eq = GraphicEq::new(dev_rate, dev_ch.max(DEFAULT_MAX_CHANNELS));
@@ -565,7 +610,20 @@ impl Engine {
             .map_or(RESAMPLER_CHUNK, Resampler::input_frames_max);
         let fifo_frames = out_max
             .max(RESAMPLER_CHUNK)
-            .max(stretcher.latency_frames() * 2);
+            .max(stretcher.max_latency_frames() * 2);
+        let est_out_per_chunk = usize::try_from(
+            ((RESAMPLER_CHUNK as u64) * u64::from(dev_rate) / u64::from(src_rate)).max(1),
+        )
+        .unwrap_or(1);
+        let skip_chunks = resampler
+            .as_ref()
+            .map_or(0, |rs| rs.output_delay().div_ceil(est_out_per_chunk));
+        let stretch_refill_iters = stretcher
+            .max_refill_frames()
+            .div_ceil(est_out_per_chunk)
+            .saturating_add(skip_chunks)
+            .saturating_add(8)
+            .max(MAX_STRETCH_REFILL_ITERS);
 
         Ok(Self {
             total_frames: source.total_frames(),
@@ -578,6 +636,7 @@ impl Engine {
             src_per_dev: f64::from(src_rate) / f64::from(dev_rate),
             resampler,
             stretcher,
+            stretch_refill_iters,
             stretch_active: false,
             active_speed: DEFAULT_PLAYBACK_SPEED,
             prev_speed: DEFAULT_PLAYBACK_SPEED,
@@ -782,64 +841,71 @@ impl Engine {
                 self.fifo_len = 0;
             }
         } else if was_stretched && !now_stretched {
-            // non-1.0x -> 1.0x: capture a full CROSSFADE_FRAMES tail from the stretcher before
-            // resetting so the transition back to zero-latency 1.0x bypass is always click-free
-            // (even when `fifo_len == 0` at 48 kHz / 480-frame WASAPI callbacks).
-            self.stretcher.set_speed(DEFAULT_PLAYBACK_SPEED);
-            let ch = self.src_ch;
-            let mut captured = 0usize;
-            if self.fifo_len > 0 {
-                let take = self.fifo_len.min(CROSSFADE_FRAMES);
-                self.crossfade_tail[..take * ch]
-                    .copy_from_slice(&self.fifo[self.fifo_pos * ch..(self.fifo_pos + take) * ch]);
-                captured = take;
-            }
-            for _ in 0..MAX_STRETCH_REFILL_ITERS {
-                if captured >= CROSSFADE_FRAMES {
-                    break;
-                }
-                if self.rs_len == 0 && !self.produce_unscaled_to_rs_out() {
-                    break;
-                }
-                let input_slice = &self.rs_out[self.rs_pos * ch..(self.rs_pos + self.rs_len) * ch];
-                let outcome = self.stretcher.process(
-                    input_slice,
-                    &mut self.crossfade_tail[captured * ch..CROSSFADE_FRAMES * ch],
-                );
-                self.rs_pos += outcome.input_frames_consumed;
-                self.rs_len -= outcome.input_frames_consumed;
-                if self.rs_len == 0 {
-                    self.rs_pos = 0;
-                }
-                captured += outcome.output_frames_written;
-                if outcome.output_frames_written == 0 && outcome.input_frames_consumed == 0 {
-                    break;
-                }
-            }
-            self.crossfade_pos = 0;
-            self.crossfade_len = captured;
-
-            // Re-anchor direct 1.0x read cursor at the current audible source frame.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let anchor = self
-                .src_emitted
-                .round()
-                .clamp(self.start as f64, self.end as f64) as u64;
-            self.cursor = anchor;
-            self.rs_pos = 0;
-            self.rs_len = 0;
-            self.fifo_pos = 0;
-            self.fifo_len = 0;
-            self.stretcher.reset();
-            self.stretch_active = false;
-            self.tail_pad = TailPadState::Clean;
-            if let Some(rs) = self.resampler.as_mut() {
-                rs.reset();
-                self.skip = rs.output_delay();
-            }
+            self.transition_from_stretch_to_direct();
         } else {
             // non-1.0x -> non-1.0x: WSOLA raised-cosine COLA handles in-place speed changes.
             self.stretcher.set_speed(new_speed);
+        }
+    }
+
+    fn transition_from_stretch_to_direct(&mut self) {
+        // non-1.0x -> 1.0x: capture a full CROSSFADE_FRAMES tail from the stretcher before
+        // resetting so the transition back to zero-latency 1.0x bypass is always click-free
+        // (even when `fifo_len == 0` at 48 kHz / 480-frame WASAPI callbacks).
+        self.stretcher.set_speed(DEFAULT_PLAYBACK_SPEED);
+        let ch = self.src_ch;
+        let mut captured = 0usize;
+        if self.fifo_len > 0 {
+            let take = self.fifo_len.min(CROSSFADE_FRAMES);
+            self.crossfade_tail[..take * ch]
+                .copy_from_slice(&self.fifo[self.fifo_pos * ch..(self.fifo_pos + take) * ch]);
+            captured = take;
+        }
+        for _ in 0..self.stretch_refill_iters {
+            if captured >= CROSSFADE_FRAMES {
+                break;
+            }
+            if self.rs_len == 0 && !self.produce_unscaled_to_rs_out() {
+                break;
+            }
+            if self.rs_len == 0 {
+                continue;
+            }
+            let input_slice = &self.rs_out[self.rs_pos * ch..(self.rs_pos + self.rs_len) * ch];
+            let outcome = self.stretcher.process(
+                input_slice,
+                &mut self.crossfade_tail[captured * ch..CROSSFADE_FRAMES * ch],
+            );
+            self.rs_pos += outcome.input_frames_consumed;
+            self.rs_len -= outcome.input_frames_consumed;
+            if self.rs_len == 0 {
+                self.rs_pos = 0;
+            }
+            captured += outcome.output_frames_written;
+            if outcome.output_frames_written == 0 && outcome.input_frames_consumed == 0 {
+                break;
+            }
+        }
+        self.crossfade_pos = 0;
+        self.crossfade_len = captured;
+
+        // Re-anchor direct 1.0x read cursor at the current audible source frame.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let anchor = self
+            .src_emitted
+            .round()
+            .clamp(self.start as f64, self.end as f64) as u64;
+        self.cursor = anchor;
+        self.rs_pos = 0;
+        self.rs_len = 0;
+        self.fifo_pos = 0;
+        self.fifo_len = 0;
+        self.stretcher.reset();
+        self.stretch_active = false;
+        self.tail_pad = TailPadState::Clean;
+        if let Some(rs) = self.resampler.as_mut() {
+            rs.reset();
+            self.skip = rs.output_delay();
         }
     }
 
@@ -926,24 +992,24 @@ impl Engine {
             let avail = usize::try_from(self.end.saturating_sub(self.cursor))
                 .unwrap_or(n)
                 .min(n);
-            let got = if avail > 0 {
-                self.source
-                    .read_f32(self.cursor, &mut dst[..avail * ch])
-                    .min(avail)
-            } else {
-                0
-            };
-            if got > 0 {
-                self.cursor += got as u64;
-                self.rs_len = got;
+            if avail == 0 {
+                if self.emitted >= self.target {
+                    return false;
+                }
+                dst.fill(0.0);
+                self.tail_pad = TailPadState::FlushedEndZeros;
+                self.rs_len = n;
                 return true;
             }
-            if self.emitted >= self.target {
-                return false;
+            let got = self
+                .source
+                .read_f32(self.cursor, &mut dst[..avail * ch])
+                .min(avail);
+            if got < avail {
+                dst[got * ch..avail * ch].fill(0.0);
             }
-            dst.fill(0.0);
-            self.tail_pad = TailPadState::FlushedEndZeros;
-            self.rs_len = n;
+            self.cursor += avail as u64;
+            self.rs_len = avail;
             return true;
         };
         let need = rs.input_frames_next();
@@ -963,9 +1029,11 @@ impl Engine {
         };
         if got < need {
             input[got * ch..].fill(0.0);
+        }
+        if avail < need {
             self.tail_pad = TailPadState::FlushedEndZeros;
         }
-        self.cursor += got as u64;
+        self.cursor += avail as u64;
         let out_frames = self.rs_out.len() / ch;
         let (Ok(inp), Ok(mut out)) = (
             InterleavedSlice::new(&self.in_buf[..need * ch], ch, need),
@@ -1004,11 +1072,11 @@ impl Engine {
                     .source
                     .read_f32(self.cursor, &mut dst[..avail * ch])
                     .min(avail);
-                if got == 0 {
-                    return false;
+                if got < avail {
+                    dst[got * ch..avail * ch].fill(0.0);
                 }
-                self.cursor += got as u64;
-                self.fifo_len = got;
+                self.cursor += avail as u64;
+                self.fifo_len = avail;
                 return true;
             }
             if !self.produce_unscaled_to_rs_out() {
@@ -1025,9 +1093,12 @@ impl Engine {
 
         // Stretched path: feed unscaled device-rate chunks into WsolaTimeStretcher until output
         // frames are ready.
-        for _ in 0..MAX_STRETCH_REFILL_ITERS {
+        for _ in 0..self.stretch_refill_iters {
             if self.rs_len == 0 && !self.produce_unscaled_to_rs_out() {
                 return false;
+            }
+            if self.rs_len == 0 {
+                continue;
             }
             let input_slice = &self.rs_out[self.rs_pos * ch..(self.rs_pos + self.rs_len) * ch];
             let outcome = self.stretcher.process(input_slice, &mut self.fifo[..]);
@@ -1953,5 +2024,202 @@ mod tests {
             buf.iter().all(|&v| v == 0.0),
             "shortening behind playhead must not drain stale FIFO frames past target"
         );
+    }
+
+    #[test]
+    fn engine_36ch_custom_layout_plays_at_1x_and_2x() {
+        let ch = 36u16;
+        let frames = 48_000u64;
+        let src = tone_cache(48_000, ch, frames, 440.0);
+        let custom = ChannelLayout::Custom(ch);
+
+        // Passthrough 36 -> 36 at 1.0x and 2.0x.
+        let shared = Shared::new();
+        let mut eng = Engine::new_with_layouts(src.clone(), 48_000, ch, custom, custom).unwrap();
+        shared.play(0, frames);
+        let mut buf = vec![0.0f32; 480 * usize::from(ch)];
+        eng.render(&shared, &mut buf, 0, 0);
+        assert!(buf.iter().any(|&v| v.abs() > 0.05));
+
+        shared.set_playback_speed(2.0);
+        let mut stretched_peak = 0.0f32;
+        for _ in 0..10 {
+            eng.render(&shared, &mut buf, 0, 0);
+            for &s in &buf {
+                assert!(s.is_finite());
+                stretched_peak = stretched_peak.max(s.abs());
+            }
+        }
+        assert!(stretched_peak > 0.05);
+
+        // Downmix 36 -> Stereo at 2.0x.
+        let mut eng_dm =
+            Engine::new_with_layouts(src, 48_000, 2, custom, ChannelLayout::Stereo).unwrap();
+        let shared_dm = Shared::new();
+        shared_dm.set_playback_speed(2.0);
+        shared_dm.play(0, frames);
+        let mut out_dm = vec![0.0f32; 480 * 2];
+        let mut dm_peak = 0.0f32;
+        for _ in 0..10 {
+            eng_dm.render(&shared_dm, &mut out_dm, 0, 0);
+            for &s in &out_dm {
+                assert!(s.is_finite());
+                dm_peak = dm_peak.max(s.abs());
+            }
+        }
+        assert!(dm_peak > 0.01);
+    }
+
+    #[test]
+    fn engine_rejects_zero_or_mismatched_channel_layouts() {
+        let src = tone_cache(48_000, 2, 4_096, 440.0);
+        assert!(
+            Engine::new_with_layouts(
+                src.clone(),
+                48_000,
+                0,
+                ChannelLayout::Stereo,
+                ChannelLayout::Stereo
+            )
+            .is_err()
+        );
+        assert!(
+            Engine::new_with_layouts(
+                src.clone(),
+                48_000,
+                2,
+                ChannelLayout::Mono,
+                ChannelLayout::Stereo
+            )
+            .is_err()
+        );
+        assert!(
+            Engine::new_with_layouts(src, 48_000, 2, ChannelLayout::Stereo, ChannelLayout::Mono)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn high_sample_rate_4x_stretch_does_not_drop_out_after_first_hop() {
+        for (src_rate, dev_rate) in [(192_000u32, 192_000u32), (384_000u32, 192_000u32)] {
+            let frames = u64::from(src_rate) * 5;
+            let src = tone_cache(src_rate, 2, frames, 440.0);
+            let mut r = crate::OfflineRenderer::new(src, dev_rate, 2).unwrap();
+            r.set_playback_speed(4.0);
+            r.play(0, frames);
+            let total_chunks =
+                usize::try_from(frames * u64::from(dev_rate) / u64::from(src_rate) / 4 / 480)
+                    .unwrap();
+            let mut buf = vec![0.0f32; 480 * 2];
+            let mut silent_chunks = 0usize;
+            let mid = total_chunks / 2;
+            for c in 0..total_chunks {
+                if c == mid {
+                    // Transition 4.0x -> 1.0x mid-stream must capture full crossfade tail cleanly.
+                    r.set_playback_speed(1.0);
+                }
+                r.render(&mut buf);
+                let peak = buf.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                if c == mid {
+                    assert!(
+                        peak > 0.05,
+                        "4.0x->1.0x transition at ({src_rate}->{dev_rate}) dropped out (peak={peak})"
+                    );
+                }
+                if peak < 1e-4 && c > 2 && c + 8 < total_chunks {
+                    silent_chunks += 1;
+                }
+            }
+            assert_eq!(
+                silent_chunks, 0,
+                "4.0x stretch at ({src_rate} -> {dev_rate}) dropped out mid-stream"
+            );
+        }
+    }
+
+    #[test]
+    fn eq_and_resampled_paths_advance_past_uncached_cache_hole() {
+        let mut cfg = AudioCacheConfig::new(48_000, 2, 16_384, 64 << 20);
+        cfg.block_frames = 2_048;
+        let cache = Arc::new(AudioCache::<f32>::new(cfg).unwrap());
+        for b in 1..8usize {
+            let mut data = vec![0.0f32; 2_048 * 2];
+            for i in 0..2_048 {
+                let t = (b * 2_048 + i) as f64 / 48_000.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let v = (0.5 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32;
+                data[i * 2] = v;
+                data[i * 2 + 1] = v;
+            }
+            cache.put_block(b, data.into_boxed_slice()).unwrap();
+        }
+
+        // Same-rate with EQ active: block 0 is uncached -> silence, then blocks 1.. must play.
+        let mut r_eq = crate::OfflineRenderer::new(cache.clone(), 48_000, 2).unwrap();
+        r_eq.set_eq(true, [0.0; BAND_COUNT]);
+        r_eq.play(0, 16_384);
+        let mut buf = vec![0.0f32; 512 * 2];
+        for _ in 0..4 {
+            r_eq.render(&mut buf);
+        }
+        let mut peak_after_hole = 0.0f32;
+        for _ in 0..8 {
+            r_eq.render(&mut buf);
+            peak_after_hole = buf.iter().fold(peak_after_hole, |m, &x| m.max(x.abs()));
+        }
+        assert!(
+            peak_after_hole > 0.1,
+            "EQ path stalled on initial uncached block (peak={peak_after_hole})"
+        );
+
+        // Resampled path (48k -> 44.1k): block 0 uncached, blocks 1.. must play cleanly.
+        let mut r_rs = crate::OfflineRenderer::new(cache, 44_100, 2).unwrap();
+        r_rs.play(0, 16_384);
+        for _ in 0..4 {
+            r_rs.render(&mut buf);
+        }
+        let mut rs_peak_after = 0.0f32;
+        for _ in 0..8 {
+            r_rs.render(&mut buf);
+            rs_peak_after = buf.iter().fold(rs_peak_after, |m, &x| m.max(x.abs()));
+        }
+        assert!(
+            rs_peak_after > 0.1,
+            "resampled path stalled on initial uncached block (peak={rs_peak_after})"
+        );
+    }
+
+    #[test]
+    fn shared_command_state_seqlock_never_observes_torn_play_range() {
+        let shared = Arc::new(Shared::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let writer_shared = Arc::clone(&shared);
+        let writer_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 1u64..10_000 {
+                let start = i * 100;
+                writer_shared.play(start, start + 1_000);
+                if i % 7 == 0 {
+                    writer_shared.set_end(start + 2_000);
+                }
+            }
+            writer_done.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let mut prev_seq = 0u64;
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let (seq, start, end, play) = shared.command_state();
+            assert!(seq >= prev_seq);
+            prev_seq = seq;
+            if play && start > 0 {
+                let span = end.saturating_sub(start);
+                assert!(
+                    span == 1_000 || span == 2_000,
+                    "torn command range observed: seq={seq} start={start} end={end}"
+                );
+            }
+        }
+        writer.join().unwrap();
     }
 }

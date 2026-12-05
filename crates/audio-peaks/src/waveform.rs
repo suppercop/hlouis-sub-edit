@@ -525,70 +525,77 @@ impl WaveformPyramid {
         );
 
         let rem_start = full_buckets * BASE_BUCKET_FRAMES;
-        let tail_frames = frame_count - rem_start;
         if rem_start < frame_count {
             let tail = &samples[rem_start * ch..frame_count * ch];
             self.levels[0][base_start + full_buckets] = reduce_partial_i16(tail, ch, downmix);
         }
 
-        // Fold L0 -> L1 -> L2 -> L3 -> L4 strictly within this chunk's aligned slice (and across
-        // sibling L3 entries into the shared L4 parent for quarter-block writes).
+        // Fold L0 -> L1 -> L2 -> L3 -> L4 using `self.total_frames` for valid sibling child
+        // ranges and exact tail frame weights so out-of-order writes and overestimated
+        // `resize_for_frames` capacities never merge phantom zeros or drop sibling groups.
         let mut child_start = base_start;
         let mut child_count = num_l0;
-        let mut child_full_frames = BASE_BUCKET_FRAMES as u64;
-        let mut child_last_frames = if tail_frames > 0 {
-            tail_frames as u64
-        } else {
-            BASE_BUCKET_FRAMES as u64
-        };
+        let mut child_stride = BASE_BUCKET_FRAMES as u64;
 
         for lvl in 1..NUM_MIP_LEVELS {
             let child_end = child_start.saturating_add(child_count);
             let parent_start = child_start / MIP_RATIO;
-            let parent_count = child_count.div_ceil(MIP_RATIO);
-            let parent_end = parent_start.saturating_add(parent_count);
+            let parent_end = child_end.div_ceil(MIP_RATIO);
+            let parent_count = parent_end - parent_start;
             if self.levels[lvl].len() < parent_end {
                 self.levels[lvl].resize(parent_end, PeakBucket::default());
             }
+            let valid_children = usize::try_from(self.total_frames.div_ceil(child_stride))
+                .unwrap_or(self.levels[lvl - 1].len())
+                .min(self.levels[lvl - 1].len());
+            let tail_mod = self.total_frames % child_stride;
+            let last_child_frames = if self.total_frames > 0 && tail_mod == 0 {
+                child_stride
+            } else {
+                tail_mod.max(1)
+            };
+
             let (prev_levels, cur_levels) = self.levels.split_at_mut(lvl);
             let prev = &prev_levels[lvl - 1];
             let cur = &mut cur_levels[0];
-            if child_last_frames == child_full_frames
+
+            let all_full_aligned = child_start.is_multiple_of(MIP_RATIO)
                 && child_count.is_multiple_of(MIP_RATIO)
-                && child_start.is_multiple_of(MIP_RATIO)
-            {
+                && child_end <= valid_children
+                && (child_end < valid_children || last_child_frames == child_stride);
+            if all_full_aligned {
                 let groups = prev[child_start..child_end].as_chunks::<MIP_RATIO>().0;
                 for (dst, &grp) in cur[parent_start..parent_end].iter_mut().zip(groups) {
                     *dst = PeakBucket::merge_4(grp);
                 }
             } else {
                 for p in 0..parent_count {
-                    let c0 = (parent_start + p) * MIP_RATIO;
-                    let c1 = if child_start.is_multiple_of(MIP_RATIO) {
-                        (c0 + MIP_RATIO).min(child_end)
-                    } else {
-                        (c0 + MIP_RATIO).min(prev.len())
-                    };
-                    let is_tail_group = c1 == child_end && child_last_frames != child_full_frames;
+                    let parent_idx = parent_start + p;
+                    let c0 = parent_idx * MIP_RATIO;
+                    let c1 = (c0 + MIP_RATIO).min(valid_children);
+                    if c1 <= c0 {
+                        continue;
+                    }
+                    let is_tail_group = c1 == valid_children && last_child_frames != child_stride;
                     let merged = if is_tail_group {
                         PeakBucket::merge_slice_weighted(
                             &prev[c0..c1],
-                            child_full_frames,
-                            child_last_frames,
+                            child_stride,
+                            last_child_frames,
                         )
+                    } else if c1 - c0 == MIP_RATIO {
+                        PeakBucket::merge_4([prev[c0], prev[c0 + 1], prev[c0 + 2], prev[c0 + 3]])
                     } else {
                         PeakBucket::merge_slice(&prev[c0..c1])
                     };
-                    cur[parent_start + p] = merged;
+                    cur[parent_idx] = merged;
                 }
             }
-            // Keep folded_counts synchronized so a subsequent finish() does not append duplicates.
-            self.folded_counts[lvl - 1] = self.levels[lvl - 1].len();
+            // Keep folded_counts synchronized up to `valid_children` so a subsequent finish() does
+            // not append duplicates or fold pre-sized phantom tail buckets.
+            self.folded_counts[lvl - 1] = valid_children;
 
-            let last_group_children = ((child_end - (parent_end - 1) * MIP_RATIO) as u64).max(1);
-            let next_full_frames = child_full_frames * (MIP_RATIO as u64);
-            child_last_frames += (last_group_children - 1) * child_full_frames;
-            child_full_frames = next_full_frames;
+            child_stride *= MIP_RATIO as u64;
             child_start = parent_start;
             child_count = parent_count;
         }
@@ -656,8 +663,11 @@ impl WaveformPyramid {
         let mut child_full_frames = BASE_BUCKET_FRAMES as u64;
         let mut child_last_frames = tail_frames;
         for lvl in 1..NUM_MIP_LEVELS {
-            let src_len = self.levels[lvl - 1].len();
-            let done = self.folded_counts[lvl - 1];
+            let raw_len = self.levels[lvl - 1].len();
+            let src_len = usize::try_from(self.total_frames.div_ceil(child_full_frames))
+                .unwrap_or(raw_len)
+                .min(raw_len);
+            let done = self.folded_counts[lvl - 1].min(src_len);
             if done < src_len {
                 let merged = PeakBucket::merge_slice_weighted(
                     &self.levels[lvl - 1][done..src_len],
@@ -729,9 +739,21 @@ impl WaveformPyramid {
         } else {
             PeakBucket::default()
         };
-        let stored_len = buckets.len();
-        let max_b = stored_len + usize::from(include_partial);
         let full_bucket_frames = 1u64 << bucket_shift;
+        let stored_len = if !include_partial
+            && buckets
+                .len()
+                .checked_sub(1)
+                .and_then(|n| (n as u64).checked_shl(bucket_shift))
+                .is_some_and(|cov| cov >= self.total_frames)
+        {
+            usize::try_from(self.total_frames.div_ceil(full_bucket_frames))
+                .unwrap_or(buckets.len())
+                .min(buckets.len())
+        } else {
+            buckets.len()
+        };
+        let max_b = stored_len + usize::from(include_partial);
         let last_stored_frames = if !include_partial
             && stored_len > 0
             && (stored_len as u64)
@@ -1045,10 +1067,73 @@ impl MultiChannelWaveformPyramid {
         }
     }
 
-    /// Pushes interleaved `i16` PCM samples into every channel pyramid.
+    /// Pushes interleaved `i16` PCM samples into every channel pyramid in a single L1-local pass.
     pub fn push_interleaved_i16(&mut self, samples: &[i16]) {
+        let ch = self.channels.len();
+        if ch == 0 {
+            return;
+        }
+        if ch == 1 {
+            self.channels[0].push_interleaved_i16(samples);
+            return;
+        }
+        let frame_count = samples.len() / ch;
+        if frame_count == 0 {
+            return;
+        }
         for pyr in &mut self.channels {
-            pyr.push_interleaved_i16(samples);
+            pyr.total_frames = pyr.total_frames.saturating_add(frame_count as u64);
+        }
+
+        let mut frame_idx = 0usize;
+        let cur_partial = self.channels[0].partial_count;
+        if cur_partial > 0 {
+            let need = BASE_BUCKET_FRAMES - cur_partial;
+            let take = need.min(frame_count);
+            for frame in samples[..take * ch].chunks_exact(ch) {
+                for (pyr, &sample) in self.channels.iter_mut().zip(frame) {
+                    pyr.partial_min = pyr.partial_min.min(sample);
+                    pyr.partial_max = pyr.partial_max.max(sample);
+                    let s = i64::from(sample);
+                    pyr.partial_sum_sq += (s * s).cast_unsigned();
+                    pyr.partial_count += 1;
+                }
+            }
+            frame_idx += take;
+            if self.channels[0].partial_count == BASE_BUCKET_FRAMES {
+                for pyr in &mut self.channels {
+                    pyr.flush_partial_bucket();
+                }
+            }
+        }
+
+        let remaining_frames = frame_count - frame_idx;
+        let full_buckets = remaining_frames / BASE_BUCKET_FRAMES;
+        if full_buckets > 0 {
+            let base_slice =
+                &samples[frame_idx * ch..(frame_idx + full_buckets * BASE_BUCKET_FRAMES) * ch];
+            let base_idx_start = self.channels[0].levels[0].len();
+            for pyr in &mut self.channels {
+                pyr.levels[0].resize(base_idx_start + full_buckets, PeakBucket::default());
+            }
+            fill_multichannel_l0_buckets(&mut self.channels, base_slice, ch, base_idx_start);
+            frame_idx += full_buckets * BASE_BUCKET_FRAMES;
+        }
+
+        if frame_idx < frame_count {
+            for frame in samples[frame_idx * ch..frame_count * ch].chunks_exact(ch) {
+                for (pyr, &sample) in self.channels.iter_mut().zip(frame) {
+                    pyr.partial_min = pyr.partial_min.min(sample);
+                    pyr.partial_max = pyr.partial_max.max(sample);
+                    let s = i64::from(sample);
+                    pyr.partial_sum_sq += (s * s).cast_unsigned();
+                    pyr.partial_count += 1;
+                }
+            }
+        }
+
+        for pyr in &mut self.channels {
+            pyr.fold_higher_levels();
         }
     }
 
@@ -1224,6 +1309,95 @@ fn mix_frame_i16(frame: &[i16], downmix: DownmixMode) -> i16 {
             }
             _ => mix_frame_equal_i16(frame),
         },
+    }
+}
+
+fn fill_multichannel_l0_buckets(
+    channels: &mut [WaveformPyramid],
+    base_slice: &[i16],
+    ch: usize,
+    base_idx_start: usize,
+) {
+    match ch {
+        2 => {
+            let mut p0 = [0i16; BASE_BUCKET_FRAMES];
+            let mut p1 = [0i16; BASE_BUCKET_FRAMES];
+            for (b_off, chunk) in base_slice
+                .as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                for (i, frame) in chunk.as_chunks::<2>().0.iter().enumerate() {
+                    p0[i] = frame[0];
+                    p1[i] = frame[1];
+                }
+                channels[0].levels[0][base_idx_start + b_off] = reduce_mono_i16_256(&p0);
+                channels[1].levels[0][base_idx_start + b_off] = reduce_mono_i16_256(&p1);
+            }
+        }
+        6 => {
+            let mut planes = [[0i16; BASE_BUCKET_FRAMES]; 6];
+            for (b_off, chunk) in base_slice
+                .as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                for (i, frame) in chunk.as_chunks::<6>().0.iter().enumerate() {
+                    for c in 0..6 {
+                        planes[c][i] = frame[c];
+                    }
+                }
+                for (c, plane) in planes.iter().enumerate() {
+                    channels[c].levels[0][base_idx_start + b_off] = reduce_mono_i16_256(plane);
+                }
+            }
+        }
+        8 => {
+            let mut planes = [[0i16; BASE_BUCKET_FRAMES]; 8];
+            for (b_off, chunk) in base_slice
+                .as_chunks::<{ BASE_BUCKET_FRAMES * 8 }>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                for (i, frame) in chunk.as_chunks::<8>().0.iter().enumerate() {
+                    for c in 0..8 {
+                        planes[c][i] = frame[c];
+                    }
+                }
+                for (c, plane) in planes.iter().enumerate() {
+                    channels[c].levels[0][base_idx_start + b_off] = reduce_mono_i16_256(plane);
+                }
+            }
+        }
+        _ => {
+            let mut mins = vec![i16::MAX; ch];
+            let mut maxs = vec![i16::MIN; ch];
+            let mut sums = vec![0u64; ch];
+            for (b_off, chunk) in base_slice.chunks_exact(BASE_BUCKET_FRAMES * ch).enumerate() {
+                mins.fill(i16::MAX);
+                maxs.fill(i16::MIN);
+                sums.fill(0);
+                for frame in chunk.chunks_exact(ch) {
+                    for c in 0..ch {
+                        let s = frame[c];
+                        mins[c] = mins[c].min(s);
+                        maxs[c] = maxs[c].max(s);
+                        let v = i64::from(s);
+                        sums[c] += (v * v).cast_unsigned();
+                    }
+                }
+                for c in 0..ch {
+                    channels[c].levels[0][base_idx_start + b_off] = PeakBucket {
+                        min: mins[c],
+                        max: maxs[c],
+                        rms: integer_sqrt_u64(sums[c] >> 8),
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -1732,5 +1906,75 @@ mod tests {
         // Huge block_index must not overflow or panic.
         pyr.write_block_i16(usize::MAX, &[100i16; 256]);
         assert_eq!(pyr.total_frames(), 1280);
+    }
+
+    #[test]
+    fn write_quarter_block_out_of_order_with_overestimated_resize_matches_incremental_l4() {
+        let total = 65_000usize; // Quarter 0..2 full (16_384 each), Quarter 3 partial (15_848).
+        let mut pcm = Vec::with_capacity(total);
+        for i in 0..total {
+            #[allow(clippy::cast_possible_truncation)]
+            let s = (((i as f64) * 0.031).sin() * 22_000.0) as i16;
+            pcm.push(s);
+        }
+
+        let mut inc = WaveformPyramid::new(48_000, 1).expect("inc");
+        inc.push_interleaved_i16(&pcm);
+        inc.finish();
+
+        let mut ooo = WaveformPyramid::new(48_000, 1).expect("ooo");
+        ooo.resize_for_frames(100_000);
+        // Write partial quarter 3 first, then 1, 2, and 0 last (child_start == 0!).
+        ooo.write_quarter_block_i16(3, &pcm[3 * QUARTER_BLOCK_FRAMES..total]);
+        ooo.write_quarter_block_i16(1, &pcm[QUARTER_BLOCK_FRAMES..2 * QUARTER_BLOCK_FRAMES]);
+        ooo.write_quarter_block_i16(2, &pcm[2 * QUARTER_BLOCK_FRAMES..3 * QUARTER_BLOCK_FRAMES]);
+        ooo.write_quarter_block_i16(0, &pcm[..QUARTER_BLOCK_FRAMES]);
+
+        assert_eq!(ooo.total_frames(), total as u64);
+        assert_eq!(ooo.levels[4][0], inc.levels[4][0]);
+
+        let mut q_inc = Vec::new();
+        let mut q_ooo = Vec::new();
+        inc.query_columns(0, total as u64, 1, &mut q_inc);
+        ooo.query_columns(0, total as u64, 1, &mut q_ooo);
+        assert_eq!(q_ooo, q_inc);
+    }
+
+    #[test]
+    fn multichannel_single_pass_i16_is_bit_identical_to_per_channel_pyramids() {
+        for ch in [1u16, 2, 4, 6, 8, 12] {
+            let total = 2_600usize;
+            let mut pcm = Vec::with_capacity(total * usize::from(ch));
+            for f in 0..total {
+                for c in 0..usize::from(ch) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let v = (((f as f64) * 0.019 + (c as f64) * 0.7).sin() * 28_000.0) as i16;
+                    pcm.push(v);
+                }
+            }
+
+            let mut multi = MultiChannelWaveformPyramid::new(48_000, ch).expect("multi");
+            // Push across unaligned splits to test partial carry, full 256-frame SIMD, and tail!
+            multi.push_interleaved_i16(&pcm[..100 * usize::from(ch)]);
+            multi.push_interleaved_i16(&pcm[100 * usize::from(ch)..]);
+            multi.finish();
+
+            let mut ref_pyrs = Vec::new();
+            for c in 0..ch {
+                let mut p =
+                    WaveformPyramid::with_downmix(48_000, ch, DownmixMode::SingleChannel(c))
+                        .expect("single");
+                p.push_interleaved_i16(&pcm[..100 * usize::from(ch)]);
+                p.push_interleaved_i16(&pcm[100 * usize::from(ch)..]);
+                p.finish();
+                ref_pyrs.push(p);
+            }
+
+            for (c, ref_pyr) in ref_pyrs.iter().enumerate() {
+                let got = multi.channel(c).expect("channel");
+                assert_eq!(got.total_frames(), ref_pyr.total_frames());
+                assert_eq!(got.levels, ref_pyr.levels, "mip mismatch ch={ch} idx={c}");
+            }
+        }
     }
 }

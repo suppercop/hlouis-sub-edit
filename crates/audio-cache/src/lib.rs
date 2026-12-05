@@ -565,6 +565,28 @@ impl<S: PcmSample> AudioCache<S> {
     }
 
     #[inline]
+    fn slot_frames(&self, slot: &BlockSlot<S>) -> u64 {
+        if slot.state == BlockState::Empty {
+            return 0;
+        }
+        if let Some(ref data) = slot.data {
+            if data.len() == self.block_samples {
+                self.config.block_frames as u64
+            } else {
+                self.samples_to_frames(data.len()) as u64
+            }
+        } else if slot.on_disk {
+            if slot.spilled_bytes == self.block_bytes {
+                self.config.block_frames as u64
+            } else {
+                self.samples_to_frames(slot.spilled_bytes / S::BYTES) as u64
+            }
+        } else {
+            0
+        }
+    }
+
+    #[inline]
     fn range_is_cached(&self, inner: &CacheInner<S>, start_frame: u64, frame_count: usize) -> bool {
         if frame_count == 0 {
             return true;
@@ -575,12 +597,21 @@ impl<S: PcmSample> AudioCache<S> {
         let end_frame = start_frame
             .saturating_add(frame_count as u64)
             .min(inner.total_frames);
+        let bf = self.config.block_frames as u64;
         let first_block = self.frame_to_block(start_frame);
         let last_block = self.frame_to_block(end_frame - 1);
-        inner
-            .slots
-            .get(first_block..=last_block)
-            .is_some_and(|slots| slots.iter().all(|slot| slot.state != BlockState::Empty))
+        let Some(slots) = inner.slots.get(first_block..=last_block) else {
+            return false;
+        };
+        for (offset, slot) in slots.iter().enumerate() {
+            let b_idx = first_block + offset;
+            let b_start = (b_idx as u64).saturating_mul(bf);
+            let need_frames = end_frame.min(b_start.saturating_add(bf)) - b_start;
+            if self.slot_frames(slot) < need_frames {
+                return false;
+            }
+        }
+        true
     }
 
     /// Latest PCM write intersecting a range. Spill reads do not change it.
@@ -783,27 +814,54 @@ impl<S: PcmSample> AudioCache<S> {
             }
             inner.lru_push_back(block_index);
 
-            if state == BlockState::Exact
-                && (block_index == inner.sequential_frontier_block || total_grew)
-            {
-                let old_frontier_block = inner.sequential_frontier_block;
-                while inner
-                    .slots
-                    .get(inner.sequential_frontier_block)
-                    .is_some_and(|s| s.state == BlockState::Exact)
-                {
-                    inner.sequential_frontier_block += 1;
-                }
-                if inner.sequential_frontier_block != old_frontier_block || total_grew {
-                    let frontier = ((inner.sequential_frontier_block as u64).saturating_mul(bf))
-                        .min(inner.total_frames);
-                    self.sequential_frontier.store(frontier, Ordering::Release);
-                }
-            }
+            self.update_sequential_frontier(
+                &mut inner,
+                block_index,
+                state,
+                block_frame_len,
+                total_grew,
+            );
         }
         drop(replaced_old);
         drop(last_evicted);
         Ok(true)
+    }
+
+    #[inline]
+    fn update_sequential_frontier(
+        &self,
+        inner: &mut CacheInner<S>,
+        block_index: usize,
+        state: BlockState,
+        block_frame_len: u64,
+        total_grew: bool,
+    ) {
+        let bf = self.config.block_frames as u64;
+        if state == BlockState::Exact
+            && block_frame_len < bf
+            && block_index < inner.sequential_frontier_block
+        {
+            inner.sequential_frontier_block = block_index;
+        }
+        if (state == BlockState::Exact && block_index <= inner.sequential_frontier_block)
+            || total_grew
+        {
+            while inner
+                .slots
+                .get(inner.sequential_frontier_block)
+                .is_some_and(|s| s.state == BlockState::Exact && self.slot_frames(s) >= bf)
+            {
+                inner.sequential_frontier_block += 1;
+            }
+            let full_end = (inner.sequential_frontier_block as u64).saturating_mul(bf);
+            let tail_exact = inner
+                .slots
+                .get(inner.sequential_frontier_block)
+                .filter(|s| s.state == BlockState::Exact)
+                .map_or(0, |s| self.slot_frames(s));
+            let frontier = full_end.saturating_add(tail_exact).min(inner.total_frames);
+            self.sequential_frontier.store(frontier, Ordering::Release);
+        }
     }
 
     #[inline(always)]
@@ -1070,7 +1128,7 @@ impl<S: PcmSample> AudioCache<S> {
             // RAM-only cache: once evicted, the block's PCM is gone and must be marked Empty.
             // Lower sequential_frontier before clearing state so lock-free `has_range` never
             // observes a stale frontier for an evicted block.
-            if idx < inner.sequential_frontier_block {
+            if idx <= inner.sequential_frontier_block {
                 inner.sequential_frontier_block = idx;
                 let bf = self.config.block_frames as u64;
                 let frontier = ((inner.sequential_frontier_block as u64).saturating_mul(bf))
@@ -1159,21 +1217,29 @@ where
     P: FnMut(u64, u64) + Send + 'static,
 {
     thread::spawn(move || {
-        let num_blocks = usize::try_from(
-            cache
-                .total_frames()
-                .div_ceil(cache.config().block_frames as u64)
-                .max(1),
-        )
-        .unwrap_or(1);
-        for b_idx in 0..num_blocks {
+        let has_known_total = cache.total_frames() > 0;
+        let mut b_idx = 0usize;
+        loop {
             if cancel.load(Ordering::Acquire) {
                 break;
+            }
+            if has_known_total {
+                let dynamic_total_blocks = usize::try_from(
+                    cache
+                        .total_frames()
+                        .div_ceil(cache.config().block_frames as u64)
+                        .max(1),
+                )
+                .unwrap_or(1);
+                if b_idx >= dynamic_total_blocks {
+                    break;
+                }
             }
             match producer(b_idx) {
                 Ok(Some(block)) => {
                     cache.put_block(b_idx, block)?;
                     on_progress(cache.filled_frames(), cache.total_frames());
+                    b_idx += 1;
                 }
                 Ok(None) => break,
                 Err(msg) => return Err(AudioCacheError::Producer(msg)),
@@ -1563,6 +1629,9 @@ mod tests {
         let handle = spawn_background_fill(
             Arc::clone(&cache),
             |b_idx| {
+                if b_idx >= 1 {
+                    return Ok(None);
+                }
                 let sample = i16::try_from(b_idx + 1).expect("sample");
                 Ok(Some(vec![sample; 100].into_boxed_slice()))
             },
@@ -1814,5 +1883,64 @@ mod tests {
             assert_eq!(spill.read_frames(start, &mut check).expect("reload"), bf);
             assert_eq!(&check, expected);
         }
+    }
+
+    #[test]
+    fn sequential_frontier_short_block_does_not_false_positive_uncached_tail() {
+        let cfg = AudioCacheConfig::new(48_000, 1, 131_072, 16 * 1024 * 1024);
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+
+        // Block 0 only holds 10_000 of 65_536 frames: [0..10_000) is cached, [10_000..11_024) is NOT.
+        cache
+            .put_block(0, vec![7i16; 10_000].into_boxed_slice())
+            .expect("put short block 0");
+        assert_eq!(cache.sequential_frontier(), 10_000);
+        assert!(cache.has_range(0, 10_000).expect("cached prefix"));
+        assert!(
+            !cache
+                .has_range(10_000, 1_024)
+                .expect("uncached tail of block 0")
+        );
+        assert!(!cache.try_has_range(10_000, 1_024));
+
+        // Filling block 1 does not advance frontier across the uncached gap in block 0.
+        cache
+            .put_block(1, vec![9i16; 65_536].into_boxed_slice())
+            .expect("put block 1");
+        assert_eq!(cache.sequential_frontier(), 10_000);
+        assert!(!cache.has_range(10_000, 1_024).expect("still uncached"));
+        assert!(cache.has_range(65_536, 1_024).expect("block 1 cached"));
+
+        // Overwriting block 0 with full 65_536 Exact advances frontier across both blocks.
+        cache
+            .put_block(0, vec![8i16; 65_536].into_boxed_slice())
+            .expect("put full block 0");
+        assert_eq!(cache.sequential_frontier(), 131_072);
+        assert!(cache.has_range(10_000, 1_024).expect("now cached"));
+    }
+
+    #[test]
+    fn spawn_background_fill_probes_all_blocks_when_initial_total_frames_is_zero() {
+        let mut cfg = AudioCacheConfig::new(48_000, 1, 0, 1024 * 1024);
+        cfg.block_frames = 1_024;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = spawn_background_fill(
+            Arc::clone(&cache),
+            |b_idx| {
+                if b_idx < 4 {
+                    let s = i16::try_from(b_idx + 1).expect("sample");
+                    Ok(Some(vec![s; 1_024].into_boxed_slice()))
+                } else {
+                    Ok(None)
+                }
+            },
+            cancel,
+            |_, _| {},
+        );
+        handle.join().expect("join").expect("fill");
+        assert_eq!(cache.filled_frames(), 4_096);
+        assert_eq!(cache.total_frames(), 4_096);
+        assert!(cache.has_range(0, 4_096).expect("all 4 blocks cached"));
     }
 }

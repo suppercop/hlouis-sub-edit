@@ -154,6 +154,34 @@ fn convert_i16_to_f32(src: &[i16], dst: &mut [f32]) {
     }
 }
 
+#[cold]
+fn read_f32_large_channels(
+    cache: &AudioCache<i16>,
+    start_frame: u64,
+    ch: usize,
+    total: usize,
+    out: &mut [f32],
+) -> usize {
+    let step_frames = (16_384 / ch).max(1);
+    let mut scratch = vec![0i16; step_frames * ch];
+    let mut done = 0usize;
+    while done < total {
+        let want = step_frames.min(total - done);
+        let n = cache
+            .read_frames(start_frame + done as u64, &mut scratch[..want * ch])
+            .unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        convert_i16_to_f32(&scratch[..n * ch], &mut out[done * ch..(done + n) * ch]);
+        done += n;
+        if n < want {
+            break;
+        }
+    }
+    done
+}
+
 impl PcmSource for AudioCache<i16> {
     fn sample_rate(&self) -> u32 {
         self.config().sample_rate
@@ -169,9 +197,15 @@ impl PcmSource for AudioCache<i16> {
 
     fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
         let ch = usize::from(self.config().channels.max(1));
-        let mut scratch = [0i16; I16_SCRATCH];
-        let step_frames = I16_SCRATCH / ch;
         let total = out.len() / ch;
+        if total == 0 {
+            return 0;
+        }
+        let step_frames = I16_SCRATCH / ch;
+        if step_frames == 0 {
+            return read_f32_large_channels(self, start_frame, ch, total, out);
+        }
+        let mut scratch = [0i16; I16_SCRATCH];
         let mut done = 0usize;
         while done < total {
             let want = step_frames.min(total - done);
@@ -188,5 +222,33 @@ impl PcmSource for AudioCache<i16> {
             }
         }
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio_cache::AudioCacheConfig;
+
+    #[test]
+    fn audio_cache_i16_read_f32_handles_more_than_2048_channels() {
+        let ch = 2049u16;
+        let frames = 3u64;
+        let mut cfg = AudioCacheConfig::new(48_000, ch, frames, 1 << 20);
+        cfg.block_frames = 4;
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+        let ch_usize = usize::from(ch);
+        let mut block = vec![0i16; 3 * ch_usize];
+        block[0] = 16_384;
+        block[ch_usize - 1] = -16_384;
+        block[2 * ch_usize + 1024] = 8_192;
+        cache.put_block(0, block.into_boxed_slice()).expect("put");
+
+        let mut out = vec![0.0f32; 3 * ch_usize];
+        let read = cache.read_f32(0, &mut out);
+        assert_eq!(read, 3);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert!((out[ch_usize - 1] + 0.5).abs() < 1e-6);
+        assert!((out[2 * ch_usize + 1024] - 0.25).abs() < 1e-6);
     }
 }

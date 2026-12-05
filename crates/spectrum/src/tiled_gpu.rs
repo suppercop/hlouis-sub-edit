@@ -739,6 +739,7 @@ impl TiledSpectrumLru {
 pub type TilePcmReader = Arc<dyn Fn(usize, usize, &mut Vec<i16>) + Send + Sync>;
 
 struct TileJob {
+    seq: u64,
     epoch: u64,
     key: GpuTileKey,
     sample_rate: u32,
@@ -746,8 +747,10 @@ struct TileJob {
 }
 
 struct WorkerState {
+    next_seq: u64,
     hi_queue: VecDeque<TileJob>,
     bg_queue: VecDeque<TileJob>,
+    bg_promoted: HashMap<GpuTileKey, u64>,
     results: VecDeque<(u64, GpuSpectrumTile)>,
     closed: bool,
 }
@@ -759,6 +762,7 @@ pub struct AsyncSpectrumTileWorker {
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
     hi_in_flight: HashSet<GpuTileKey>,
     bg_in_flight: HashSet<GpuTileKey>,
+    ready_scratch: VecDeque<(u64, GpuSpectrumTile)>,
     handle: Option<JoinHandle<()>>,
     spawn_failed: bool,
 }
@@ -777,8 +781,10 @@ impl AsyncSpectrumTileWorker {
             epoch: Arc::new(AtomicU64::new(1)),
             shared: Arc::new((
                 Mutex::new(WorkerState {
+                    next_seq: 1,
                     hi_queue: VecDeque::new(),
                     bg_queue: VecDeque::new(),
+                    bg_promoted: HashMap::new(),
                     results: VecDeque::new(),
                     closed: false,
                 }),
@@ -786,6 +792,7 @@ impl AsyncSpectrumTileWorker {
             )),
             hi_in_flight: HashSet::new(),
             bg_in_flight: HashSet::new(),
+            ready_scratch: VecDeque::new(),
             handle: None,
             spawn_failed: false,
         }
@@ -818,6 +825,25 @@ impl AsyncSpectrumTileWorker {
                                 break j;
                             }
                             if let Some(j) = st.bg_queue.pop_front() {
+                                if st.bg_queue.is_empty() {
+                                    if st
+                                        .bg_promoted
+                                        .get(&j.key)
+                                        .is_some_and(|&promo_seq| j.seq < promo_seq)
+                                    {
+                                        st.bg_promoted.clear();
+                                        continue;
+                                    }
+                                    st.bg_promoted.clear();
+                                    break j;
+                                }
+                                if st
+                                    .bg_promoted
+                                    .get(&j.key)
+                                    .is_some_and(|&promo_seq| j.seq < promo_seq)
+                                {
+                                    continue;
+                                }
                                 break j;
                             }
                             st = cvar
@@ -869,6 +895,7 @@ impl AsyncSpectrumTileWorker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.hi_queue.clear();
         st.bg_queue.clear();
+        st.bg_promoted.clear();
         st.results.clear();
         next_ep
     }
@@ -894,10 +921,13 @@ impl AsyncSpectrumTileWorker {
         let mut st = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = st.next_seq;
+        st.next_seq = st.next_seq.wrapping_add(1);
         if was_bg {
-            st.bg_queue.retain(|j| j.key != key);
+            st.bg_promoted.insert(key, seq);
         }
         st.hi_queue.push_back(TileJob {
+            seq,
             epoch: ep,
             key,
             sample_rate,
@@ -924,7 +954,10 @@ impl AsyncSpectrumTileWorker {
         let mut st = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = st.next_seq;
+        st.next_seq = st.next_seq.wrapping_add(1);
         st.bg_queue.push_back(TileJob {
+            seq,
             epoch: ep,
             key,
             sample_rate,
@@ -936,18 +969,16 @@ impl AsyncSpectrumTileWorker {
     /// Drains any completed tiles matching the current epoch into `lru` (O(ready), non-blocking).
     pub fn poll_ready(&mut self, lru: &mut TiledSpectrumLru) -> usize {
         let cur = self.epoch.load(Ordering::Relaxed);
-        let (lock, _) = &*self.shared;
-        let mut drained = Vec::new();
+        self.ready_scratch.clear();
         {
+            let (lock, _) = &*self.shared;
             let mut st = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while let Some(item) = st.results.pop_front() {
-                drained.push(item);
-            }
+            std::mem::swap(&mut self.ready_scratch, &mut st.results);
         }
         let mut added = 0usize;
-        for (ep, tile) in drained {
+        while let Some((ep, tile)) = self.ready_scratch.pop_front() {
             if ep == cur {
                 self.hi_in_flight.remove(&tile.key);
                 self.bg_in_flight.remove(&tile.key);
@@ -1275,5 +1306,96 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn worker_skips_promoted_background_job_and_reuses_ready_scratch() {
+        let sr = 48_000u32;
+        let pcm = Arc::new(sine_pcm(sr, 1));
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let bg_k0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hi_k0_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let gate_k1 = Arc::clone(&gate);
+        let pcm_k1 = Arc::clone(&pcm);
+        let k1_reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+            let (lock, cv) = &*gate_k1;
+            let mut st = lock.lock().unwrap();
+            if !st.0 {
+                st.0 = true;
+                cv.notify_all();
+                while !st.1 {
+                    st = cv.wait(st).unwrap();
+                }
+            }
+            drop(st);
+            buf.clear();
+            let s1 = (s0 + count).min(pcm_k1.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&pcm_k1[s0..s1]);
+            }
+        });
+
+        let bg_calls_cb = Arc::clone(&bg_k0_calls);
+        let pcm_bg = Arc::clone(&pcm);
+        let bg_k0_reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+            bg_calls_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            buf.clear();
+            let s1 = (s0 + count).min(pcm_bg.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&pcm_bg[s0..s1]);
+            }
+        });
+
+        let hi_calls_cb = Arc::clone(&hi_k0_calls);
+        let pcm_hi = Arc::clone(&pcm);
+        let hi_k0_reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+            hi_calls_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            buf.clear();
+            let s1 = (s0 + count).min(pcm_hi.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&pcm_hi[s0..s1]);
+            }
+        });
+
+        let mut worker = AsyncSpectrumTileWorker::new();
+        let k0 = GpuTileKey {
+            zoom_bucket: 1,
+            tile_idx: 0,
+        };
+        let k1 = GpuTileKey {
+            zoom_bucket: 1,
+            tile_idx: 1,
+        };
+        worker.request_background_tile(k1, sr, k1_reader);
+        // Wait until worker is actively executing k1 before queueing & promoting k0.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+            worker.request_background_tile(k0, sr, bg_k0_reader);
+            worker.request_tile(k0, sr, hi_k0_reader);
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        let mut lru = TiledSpectrumLru::new(8);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while worker.pending_count() > 0 && std::time::Instant::now() < deadline {
+            worker.poll_ready(&mut lru);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        worker.poll_ready(&mut lru);
+        assert_eq!(worker.pending_count(), 0);
+        assert!(lru.get(k0).is_some());
+        assert!(lru.get(k1).is_some());
+        assert_eq!(
+            bg_k0_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "stale bg job for promoted k0 must be skipped in O(1)"
+        );
+        assert!(hi_k0_calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 }

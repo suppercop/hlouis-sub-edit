@@ -102,6 +102,11 @@ fn fast_log2_clamped(p: f32) -> f32 {
     exp as f32 + log2_m
 }
 
+#[inline]
+fn sanitize_f32(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
 /// Incremental Hann-windowed STFT spectrogram builder producing `u8`-quantized spectrum columns.
 pub struct SpectrumBuilder {
     config: SpectrumConfig,
@@ -109,7 +114,13 @@ pub struct SpectrumBuilder {
     hann: Vec<f32>,
     /// Pre-scaled Hann window (`hann[i] / (32768.0 * channels)`) for direct `i16` ingestion.
     hann_i16_scaled: Vec<f32>,
+    /// Pre-scaled Hann window (`hann[i] / channels`) for direct `f32` ingestion.
+    f32_window_scaled: Vec<f32>,
     fft: Arc<dyn Fft<f32>>,
+    /// Cached FFT working buffer (eliminates per-push `Vec<Complex<f32>>` allocations).
+    fft_buf: Vec<Complex<f32>>,
+    /// Cached FFT scratch buffer (eliminates per-push `Vec<Complex<f32>>` allocations).
+    fft_scratch: Vec<Complex<f32>>,
     /// Carry-over mono `f32` samples across incremental chunks.
     carry: Vec<f32>,
     /// Flat column-major buffer: column `c`, bin `b` is at `data[c * bins_per_col + b]`.
@@ -152,16 +163,23 @@ impl SpectrumBuilder {
             .collect();
         let i16_ch_scale = (1.0 / 32_768.0_f32) / f32::from(config.channels);
         let hann_i16_scaled: Vec<f32> = hann.iter().map(|&h| h * i16_ch_scale).collect();
+        let f32_ch_scale = 1.0 / f32::from(config.channels);
+        let f32_window_scaled: Vec<f32> = hann.iter().map(|&h| h * f32_ch_scale).collect();
 
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(n);
+        let fft_buf = vec![Complex::new(0.0_f32, 0.0); n];
+        let fft_scratch = vec![Complex::new(0.0_f32, 0.0); fft.get_inplace_scratch_len()];
 
         Ok(Self {
             config,
             bins_per_col: n / 2 + 1,
             hann,
             hann_i16_scaled,
+            f32_window_scaled,
             fft,
+            fft_buf,
+            fft_scratch,
             carry: Vec::with_capacity(n * 2),
             data: Vec::new(),
             num_columns: 0,
@@ -281,33 +299,82 @@ impl SpectrumBuilder {
         }
     }
 
-    /// Pushes interleaved `f32` PCM samples incrementally.
+    /// Pushes interleaved `f32` PCM samples incrementally and computes all newly ready STFT columns.
     pub fn push_interleaved_f32(&mut self, samples: &[f32]) {
         let ch = usize::from(self.config.channels);
         let frames = samples.len() / ch;
         if frames == 0 {
             return;
         }
+        let n = self.config.fft_size;
+        let hop = self.config.hop_size;
+
+        // Zero-copy direct fast path when carry is empty and >= 1 full FFT window arrives.
+        if self.carry.is_empty() && frames >= n {
+            let direct_cols = (frames - n) / hop + 1;
+            self.process_direct_f32(&samples[..frames * ch], ch, direct_cols);
+            let direct_consumed = direct_cols * hop;
+            if direct_consumed < frames {
+                self.append_f32_to_carry(&samples[direct_consumed * ch..frames * ch], ch);
+            }
+            return;
+        }
+
+        if frames >= n * 2 {
+            let carry_len = self.carry.len();
+            let bridge_frames = (n - 1).min(frames);
+            self.append_f32_to_carry(&samples[..bridge_frames * ch], ch);
+            self.process_carry();
+            let total_fed = carry_len + bridge_frames;
+            let consumed_total = total_fed - self.carry.len();
+            let consumed_from_samples = consumed_total.saturating_sub(carry_len);
+
+            if frames > consumed_from_samples && frames - consumed_from_samples >= n {
+                let rem_samples = &samples[consumed_from_samples * ch..frames * ch];
+                let rem_frames = frames - consumed_from_samples;
+                let direct_cols = (rem_frames - n) / hop + 1;
+                self.process_direct_f32(rem_samples, ch, direct_cols);
+                let direct_consumed = direct_cols * hop;
+                self.carry.clear();
+                let tail_start = (consumed_from_samples + direct_consumed) * ch;
+                self.append_f32_to_carry(&samples[tail_start..frames * ch], ch);
+                return;
+            }
+            self.append_f32_to_carry(&samples[bridge_frames * ch..frames * ch], ch);
+            self.process_carry();
+            return;
+        }
+
+        self.append_f32_to_carry(&samples[..frames * ch], ch);
+        self.process_carry();
+    }
+
+    fn append_f32_to_carry(&mut self, samples: &[f32], ch: usize) {
+        let frames = samples.len() / ch;
+        if frames == 0 {
+            return;
+        }
         self.carry.reserve(frames);
         match ch {
-            1 => self.carry.extend_from_slice(&samples[..frames]),
+            1 => self
+                .carry
+                .extend(samples[..frames].iter().map(|&s| sanitize_f32(s))),
             2 => self.carry.extend(
                 samples
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|p| f32::midpoint(p[0], p[1])),
+                    .map(|p| f32::midpoint(sanitize_f32(p[0]), sanitize_f32(p[1]))),
             ),
             _ => {
                 let inv = 1.0 / f32::from(self.config.channels);
                 self.carry.extend(
                     samples
                         .chunks_exact(ch)
-                        .map(|f| f.iter().sum::<f32>() * inv),
+                        .map(|f| f.iter().map(|&s| sanitize_f32(s)).sum::<f32>() * inv),
                 );
             }
         }
-        self.process_carry();
     }
 
     /// Samples a column into `out_rows` pixels using logarithmic frequency mapping (`min_hz..=nyquist`).
@@ -337,6 +404,17 @@ impl SpectrumBuilder {
         }
     }
 
+    #[inline]
+    fn quant_params(&self) -> (f32, f32, f32) {
+        let norm = 4.0 / (self.config.fft_size as f32);
+        let norm_sq = norm * norm;
+        let db_per_log2 = 10.0 * std::f32::consts::LOG10_2;
+        let db_scale = 255.0 / (self.config.max_db - self.config.min_db);
+        let log2_scale = db_per_log2 * db_scale;
+        let min_log2 = self.config.min_db / db_per_log2;
+        (norm_sq, min_log2, log2_scale)
+    }
+
     fn process_direct_i16(&mut self, samples: &[i16], ch: usize, new_cols: usize) {
         if new_cols == 0 {
             return;
@@ -347,12 +425,7 @@ impl SpectrumBuilder {
         let old_len = self.data.len();
         self.data.resize(old_len + new_cols * bins, 0);
 
-        let norm = 4.0 / (n as f32);
-        let norm_sq = norm * norm;
-        let db_per_log2 = 10.0 * std::f32::consts::LOG10_2;
-        let db_scale = 255.0 / (self.config.max_db - self.config.min_db);
-        let log2_scale = db_per_log2 * db_scale;
-        let min_log2 = self.config.min_db / db_per_log2;
+        let (norm_sq, min_log2, log2_scale) = self.quant_params();
         let hann_scaled = &self.hann_i16_scaled;
         let fft = &self.fft;
         let out_slice = &mut self.data[old_len..];
@@ -398,8 +471,8 @@ impl SpectrumBuilder {
             }
         }
 
-        let mut buf = vec![Complex::new(0.0_f32, 0.0); n];
-        let mut scratch = vec![Complex::new(0.0_f32, 0.0); fft.get_inplace_scratch_len()];
+        let buf = &mut self.fft_buf;
+        let scratch = &mut self.fft_scratch;
         run_direct_i16_cols(
             samples,
             ch,
@@ -410,8 +483,86 @@ impl SpectrumBuilder {
             bins,
             hann_scaled,
             fft.as_ref(),
-            &mut buf,
-            &mut scratch,
+            buf,
+            scratch,
+            norm_sq,
+            min_log2,
+            log2_scale,
+            out_slice,
+        );
+        self.num_columns += new_cols;
+    }
+
+    fn process_direct_f32(&mut self, samples: &[f32], ch: usize, new_cols: usize) {
+        if new_cols == 0 {
+            return;
+        }
+        let n = self.config.fft_size;
+        let hop = self.config.hop_size;
+        let bins = self.bins_per_col;
+        let old_len = self.data.len();
+        self.data.resize(old_len + new_cols * bins, 0);
+
+        let (norm_sq, min_log2, log2_scale) = self.quant_params();
+        let hann_scaled = &self.f32_window_scaled;
+        let fft = &self.fft;
+        let out_slice = &mut self.data[old_len..];
+
+        #[cfg(feature = "rayon")]
+        {
+            const CHUNK_COLS: usize = 256;
+            if new_cols >= CHUNK_COLS * 2 {
+                out_slice
+                    .par_chunks_mut(CHUNK_COLS * bins)
+                    .enumerate()
+                    .for_each_init(
+                        || {
+                            (
+                                vec![Complex::new(0.0_f32, 0.0); n],
+                                vec![Complex::new(0.0_f32, 0.0); fft.get_inplace_scratch_len()],
+                            )
+                        },
+                        |(buf, scratch), (chunk_idx, out_chunk)| {
+                            let start_col = chunk_idx * CHUNK_COLS;
+                            let cols_in_chunk = out_chunk.len() / bins;
+                            run_direct_f32_cols(
+                                samples,
+                                ch,
+                                start_col,
+                                hop,
+                                n,
+                                cols_in_chunk,
+                                bins,
+                                hann_scaled,
+                                fft.as_ref(),
+                                buf,
+                                scratch,
+                                norm_sq,
+                                min_log2,
+                                log2_scale,
+                                out_chunk,
+                            );
+                        },
+                    );
+                self.num_columns += new_cols;
+                return;
+            }
+        }
+
+        let buf = &mut self.fft_buf;
+        let scratch = &mut self.fft_scratch;
+        run_direct_f32_cols(
+            samples,
+            ch,
+            0,
+            hop,
+            n,
+            new_cols,
+            bins,
+            hann_scaled,
+            fft.as_ref(),
+            buf,
+            scratch,
             norm_sq,
             min_log2,
             log2_scale,
@@ -432,12 +583,7 @@ impl SpectrumBuilder {
         let old_len = self.data.len();
         self.data.resize(old_len + new_cols * bins, 0);
 
-        let norm = 4.0 / (n as f32);
-        let norm_sq = norm * norm;
-        let db_per_log2 = 10.0 * std::f32::consts::LOG10_2;
-        let db_scale = 255.0 / (self.config.max_db - self.config.min_db);
-        let log2_scale = db_per_log2 * db_scale;
-        let min_log2 = self.config.min_db / db_per_log2;
+        let (norm_sq, min_log2, log2_scale) = self.quant_params();
         let hann = &self.hann;
         let fft = &self.fft;
         let carry = &self.carry;
@@ -478,8 +624,8 @@ impl SpectrumBuilder {
                         },
                     );
             } else {
-                let mut buf = vec![Complex::new(0.0_f32, 0.0); n];
-                let mut scratch = vec![Complex::new(0.0_f32, 0.0); fft.get_inplace_scratch_len()];
+                let buf = &mut self.fft_buf;
+                let scratch = &mut self.fft_scratch;
                 run_serial_cols(
                     carry,
                     hop,
@@ -488,8 +634,8 @@ impl SpectrumBuilder {
                     bins,
                     hann,
                     fft.as_ref(),
-                    &mut buf,
-                    &mut scratch,
+                    buf,
+                    scratch,
                     norm_sq,
                     min_log2,
                     log2_scale,
@@ -500,8 +646,8 @@ impl SpectrumBuilder {
 
         #[cfg(not(feature = "rayon"))]
         {
-            let mut buf = vec![Complex::new(0.0_f32, 0.0); n];
-            let mut scratch = vec![Complex::new(0.0_f32, 0.0); fft.get_inplace_scratch_len()];
+            let buf = &mut self.fft_buf;
+            let scratch = &mut self.fft_scratch;
             run_serial_cols(
                 carry,
                 hop,
@@ -510,8 +656,8 @@ impl SpectrumBuilder {
                 bins,
                 hann,
                 fft.as_ref(),
-                &mut buf,
-                &mut scratch,
+                buf,
+                scratch,
                 norm_sq,
                 min_log2,
                 log2_scale,
@@ -737,6 +883,104 @@ fn run_direct_i16_cols(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_direct_f32_cols(
+    samples: &[f32],
+    ch: usize,
+    start_col: usize,
+    hop: usize,
+    n: usize,
+    cols_in_chunk: usize,
+    bins: usize,
+    hann_scaled: &[f32],
+    fft: &dyn Fft<f32>,
+    buf: &mut [Complex<f32>],
+    scratch: &mut [Complex<f32>],
+    norm_sq: f32,
+    min_log2: f32,
+    log2_scale: f32,
+    out_slice: &mut [u8],
+) {
+    let pairs = cols_in_chunk / 2;
+    for p in 0..pairs {
+        let off0 = (start_col + p * 2) * hop;
+        let off1 = off0 + hop;
+        match ch {
+            1 => {
+                let s0 = &samples[off0..off0 + n];
+                let s1 = &samples[off1..off1 + n];
+                for (((dst, &v0), &v1), &w) in buf
+                    .iter_mut()
+                    .zip(s0.iter())
+                    .zip(s1.iter())
+                    .zip(hann_scaled.iter())
+                {
+                    *dst = Complex::new(sanitize_f32(v0) * w, sanitize_f32(v1) * w);
+                }
+            }
+            2 => {
+                let s0 = samples[off0 * 2..(off0 + n) * 2].as_chunks::<2>().0;
+                let s1 = samples[off1 * 2..(off1 + n) * 2].as_chunks::<2>().0;
+                for (((dst, p0), p1), &w) in buf
+                    .iter_mut()
+                    .zip(s0.iter())
+                    .zip(s1.iter())
+                    .zip(hann_scaled.iter())
+                {
+                    let a = (sanitize_f32(p0[0]) + sanitize_f32(p0[1])) * w;
+                    let b = (sanitize_f32(p1[0]) + sanitize_f32(p1[1])) * w;
+                    *dst = Complex::new(a, b);
+                }
+            }
+            _ => {
+                for (i, &w) in hann_scaled.iter().enumerate() {
+                    let f0 = &samples[(off0 + i) * ch..(off0 + i + 1) * ch];
+                    let f1 = &samples[(off1 + i) * ch..(off1 + i + 1) * ch];
+                    let a: f32 = f0.iter().map(|&s| sanitize_f32(s)).sum();
+                    let b: f32 = f1.iter().map(|&s| sanitize_f32(s)).sum();
+                    buf[i] = Complex::new(a * w, b * w);
+                }
+            }
+        }
+        fft.process_with_scratch(buf, scratch);
+        let base = p * 2 * bins;
+        let (out0, rest) = out_slice[base..base + 2 * bins].split_at_mut(bins);
+        unpack_two_real_cols(buf, n, norm_sq, min_log2, log2_scale, out0, rest);
+    }
+
+    if cols_in_chunk % 2 == 1 {
+        let c = cols_in_chunk - 1;
+        let off = (start_col + c) * hop;
+        match ch {
+            1 => {
+                let s = &samples[off..off + n];
+                for ((dst, &v), &w) in buf.iter_mut().zip(s.iter()).zip(hann_scaled.iter()) {
+                    *dst = Complex::new(sanitize_f32(v) * w, 0.0);
+                }
+            }
+            2 => {
+                let s = samples[off * 2..(off + n) * 2].as_chunks::<2>().0;
+                for ((dst, p), &w) in buf.iter_mut().zip(s.iter()).zip(hann_scaled.iter()) {
+                    let v = (sanitize_f32(p[0]) + sanitize_f32(p[1])) * w;
+                    *dst = Complex::new(v, 0.0);
+                }
+            }
+            _ => {
+                for (i, &w) in hann_scaled.iter().enumerate() {
+                    let f = &samples[(off + i) * ch..(off + i + 1) * ch];
+                    let v: f32 = f.iter().map(|&s| sanitize_f32(s)).sum();
+                    buf[i] = Complex::new(v * w, 0.0);
+                }
+            }
+        }
+        fft.process_with_scratch(buf, scratch);
+        let out = &mut out_slice[c * bins..(c + 1) * bins];
+        for (dst, c_val) in out.iter_mut().zip(buf.iter()) {
+            *dst = quantize_power(c_val.norm_sqr() * norm_sq, min_log2, log2_scale);
+        }
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn compute_one_col(
@@ -892,6 +1136,85 @@ mod tests {
                         "ch={ch} col={col} bin={bin} diverged: empty={ve} fast={va} vs plain={vb}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn push_interleaved_f32_sanitizes_nan_inf_and_direct_matches_incremental() {
+        let sr = 48_000u32;
+        let frames = 5_000usize;
+        let bin_1500 = 32usize; // round((1500 / 24000) * 512)
+
+        for ch in [1u16, 2, 6] {
+            let ch_us = usize::from(ch);
+            let mut pcm = Vec::with_capacity(frames * ch_us);
+            for i in 0..frames {
+                let v = (TAU * 1_500.0 * (i as f32) / (sr as f32)).sin() * 0.6;
+                for c in 0..ch_us {
+                    pcm.push(v + (c as f32) * 0.01);
+                }
+            }
+
+            let mut fast = SpectrumBuilder::new(SpectrumConfig::new(sr, ch)).expect("fast f32");
+            fast.push_interleaved_f32(&pcm);
+
+            let mut plain = SpectrumBuilder::new(SpectrumConfig::new(sr, ch)).expect("plain f32");
+            for chunk in pcm.chunks(333 * ch_us) {
+                plain.push_interleaved_f32(chunk);
+            }
+            assert_eq!(fast.num_columns(), plain.num_columns());
+            for col in 0..fast.num_columns() {
+                let a = fast.column(col).expect("fast");
+                let b = plain.column(col).expect("plain");
+                for (bin, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
+                    assert!(
+                        va.abs_diff(vb) <= 1,
+                        "f32 ch={ch} col={col} bin={bin}: {va} vs {vb}"
+                    );
+                }
+            }
+
+            // Inject NaN & +/-Inf into window around frame 1024; 1500 Hz peak must remain intact.
+            let mut poisoned = pcm.clone();
+            poisoned[1_024 * ch_us] = f32::NAN;
+            poisoned[1_025 * ch_us] = f32::INFINITY;
+            poisoned[1_026 * ch_us] = f32::NEG_INFINITY;
+
+            let mut sb_poison_direct =
+                SpectrumBuilder::new(SpectrumConfig::new(sr, ch)).expect("poison direct");
+            sb_poison_direct.push_interleaved_f32(&poisoned);
+            for col in 0..sb_poison_direct.num_columns() {
+                let bins = sb_poison_direct.column(col).expect("col");
+                let peak_near = bins
+                    [bin_1500.saturating_sub(1)..=(bin_1500 + 1).min(bins.len() - 1)]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    peak_near > 200,
+                    "NaN/Inf wiped column {col} ch={ch} (peak_near={peak_near})"
+                );
+            }
+
+            let mut sb_poison_small =
+                SpectrumBuilder::new(SpectrumConfig::new(sr, ch)).expect("poison small");
+            for chunk in poisoned.chunks(333 * ch_us) {
+                sb_poison_small.push_interleaved_f32(chunk);
+            }
+            for col in 0..sb_poison_small.num_columns() {
+                let bins = sb_poison_small.column(col).expect("col");
+                let peak_near = bins
+                    [bin_1500.saturating_sub(1)..=(bin_1500 + 1).min(bins.len() - 1)]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    peak_near > 200,
+                    "NaN/Inf carry wiped column {col} ch={ch} (peak_near={peak_near})"
+                );
             }
         }
     }
