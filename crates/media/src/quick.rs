@@ -4,7 +4,7 @@
 
 use crate::ffi::bestsource::{PartialIndex, RawBsQuick};
 use crate::provider::{ProviderKind, VideoProvider};
-use crate::{MediaError, VideoInfo, pts_to_ms_rounded};
+use crate::{MediaError, VideoFrameProps, VideoInfo, VideoStreamMetadata, pts_to_ms_rounded};
 use std::path::Path;
 
 /// Approximate, index-free video provider that upgrades frame-by-frame to exact seeking as a
@@ -16,6 +16,7 @@ pub struct QuickVideo {
     tb_den: i64,
     partial: Option<PartialIndex>,
     packet_map: Option<keyframes::FrameTimeMap>,
+    stream_meta: VideoStreamMetadata,
     last_pts_ns: Option<i64>,
     last_hardware_frame: Option<usize>,
     keyframe_preview: bool,
@@ -71,6 +72,11 @@ pub(crate) fn validate_quick_props(
 }
 
 impl QuickVideo {
+    /// Opens a specific `track` stream index (or negative relative track) without indexing.
+    pub fn open_track(path: &Path, track: i32, threads: i32) -> Result<Self, MediaError> {
+        Self::open_with_partial(path, track, threads, None)
+    }
+
     /// Opens `path` and decodes frame 0 (no indexing). `track < 0` = n-th video track.
     pub fn open(path: &Path, track: i32, threads: i32) -> Result<Self, MediaError> {
         Self::open_with_partial(path, track, threads, None)
@@ -100,6 +106,7 @@ impl QuickVideo {
                 first_ms + pts_to_ms_rounded(i.saturating_mul(fps_den), 1000, fps_num)
             })
             .collect();
+        let stream_meta = VideoStreamMetadata::from_quick_props(&p);
         Ok(Self {
             raw,
             info: VideoInfo {
@@ -119,10 +126,56 @@ impl QuickVideo {
             tb_den,
             partial,
             packet_map: None,
+            stream_meta,
             last_pts_ns: None,
             last_hardware_frame: None,
             keyframe_preview: false,
         })
+    }
+
+    /// Stream-level colorimetry, HDR, interlacing, and rotation metadata.
+    #[must_use]
+    pub const fn stream_metadata(&self) -> VideoStreamMetadata {
+        self.stream_meta
+    }
+
+    /// Metadata extracted from the most recently decoded frame.
+    #[must_use]
+    pub fn last_frame_props(&self) -> VideoFrameProps {
+        VideoFrameProps::from_raw(&self.raw.last_frame_props())
+    }
+
+    /// Decodes frame `frame_index` to RGBA8 with optional software HDR LUT tone-mapping.
+    pub fn decode_frame_rgba_with_options(
+        &mut self,
+        frame_index: usize,
+        out_rgba: &mut Vec<u8>,
+        tone_map_hdr: bool,
+    ) -> Result<i64, MediaError> {
+        if frame_index >= self.info.num_frames {
+            return Err(MediaError::FrameOutOfRange {
+                frame: frame_index,
+                total: self.info.num_frames,
+            });
+        }
+        let total = (self.info.width as usize)
+            .checked_mul(self.info.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(MediaError::InvalidMetadata)?;
+        out_rgba.resize(total, 0);
+        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
+        let pts = self.raw.frame_rgba_opt(
+            n,
+            out_rgba,
+            self.info.width,
+            self.info.height,
+            tone_map_hdr,
+        )?;
+        self.last_hardware_frame = None;
+        let props = self.raw.props();
+        let ns = crate::timestamp_ns(pts, props.time_base_num, props.time_base_den);
+        self.last_pts_ns = (ns != i64::MIN).then_some(ns);
+        Ok(pts_to_ms_rounded(pts, self.tb_num_ms, self.tb_den))
     }
 
     /// Replaces or detaches the shared [`PartialIndex`].
@@ -237,31 +290,29 @@ impl VideoProvider for QuickVideo {
         &self.info
     }
 
+    fn stream_metadata(&self) -> VideoStreamMetadata {
+        self.stream_meta
+    }
+
+    fn last_frame_props(&self) -> VideoFrameProps {
+        QuickVideo::last_frame_props(self)
+    }
+
     fn decode_frame_into(
         &mut self,
         frame_index: usize,
         out_rgba: &mut Vec<u8>,
     ) -> Result<i64, MediaError> {
-        if frame_index >= self.info.num_frames {
-            return Err(MediaError::FrameOutOfRange {
-                frame: frame_index,
-                total: self.info.num_frames,
-            });
-        }
-        let total = (self.info.width as usize)
-            .checked_mul(self.info.height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(MediaError::InvalidMetadata)?;
-        out_rgba.resize(total, 0);
-        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
-        let pts = self
-            .raw
-            .frame_rgba(n, out_rgba, self.info.width, self.info.height)?;
-        self.last_hardware_frame = None;
-        let props = self.raw.props();
-        let ns = crate::timestamp_ns(pts, props.time_base_num, props.time_base_den);
-        self.last_pts_ns = (ns != i64::MIN).then_some(ns);
-        Ok(pts_to_ms_rounded(pts, self.tb_num_ms, self.tb_den))
+        self.decode_frame_rgba_with_options(frame_index, out_rgba, false)
+    }
+
+    fn decode_frame_with_options_into(
+        &mut self,
+        frame_index: usize,
+        out_rgba: &mut Vec<u8>,
+        tone_map_hdr: bool,
+    ) -> Result<i64, MediaError> {
+        self.decode_frame_rgba_with_options(frame_index, out_rgba, tone_map_hdr)
     }
 
     fn next_keyframe(&self, current: usize) -> Option<usize> {
@@ -298,6 +349,7 @@ mod tests {
             duration: 10_010,
             sar_num: 1,
             sar_den: 1,
+            ..Default::default()
         }
     }
 

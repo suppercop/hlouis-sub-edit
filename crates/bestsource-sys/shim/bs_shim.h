@@ -62,7 +62,28 @@ typedef struct bs_video_props {
     int sub_sampling_h;
     int sar_num;        /* sample aspect ratio, 0/0 when unknown */
     int sar_den;
+    int interlaced_frame;
+    int top_field_first;
+    int colorspace;     /* AVCOL_SPC_* (15 = AVCOL_SPC_IPT_C2) */
+    int primaries;      /* AVCOL_PRI_* */
+    int transfer;       /* AVCOL_TRC_* */
+    uint32_t max_cll;
+    uint32_t max_fall;
+    double mastering_max_nits;
+    int rotation_deg;   /* clockwise normalized to 0, 90, 180, 270 */
 } bs_video_props;
+
+typedef struct bs_frame_props {
+    int interlaced_frame;
+    int top_field_first;
+    int colorspace;
+    int primaries;
+    int transfer;
+    uint32_t max_cll;
+    uint32_t max_fall;
+    double mastering_max_nits;
+    int rotation_deg;
+} bs_frame_props;
 
 typedef struct bs_audio_props {
     int track;
@@ -94,10 +115,23 @@ typedef struct bs_audio_track_info {
     char title[128];
 } bs_audio_track_info;
 
+typedef struct bs_video_track_info {
+    int stream_index;
+    int width;
+    int height;
+    int is_default;
+    int is_forced;
+    int rotation_deg; /* clockwise normalized to 0, 90, 180, 270 */
+    char codec[32];
+    char language[16];
+    char title[128];
+} bs_video_track_info;
+
 /* Tracks in the file: returns the count (>= 0) or BS_ERR. `media_types` (AVMediaType per track)
    is filled up to `cap` entries when non-null. */
 int bs_track_list(const char *path_utf8, int *media_types, int cap, char *err, size_t err_len);
 int bs_audio_track_list(const char *path_utf8, bs_audio_track_info *out, int cap, char *err, size_t err_len);
+int bs_video_track_list(const char *path_utf8, bs_video_track_info *out, int cap, char *err, size_t err_len);
 
 /* track < 0 means "the n-th video track" (-1 = first). cache_path may be NULL or "" for the
    default per-user cache. threads <= 0 means automatic. */
@@ -120,6 +154,7 @@ void bs_video_close(bs_video *v);
 void bs_video_set_cancel(bs_video *v, bs_cancel_cb cb, void *user);
 void bs_video_set_limits(bs_video *v, size_t max_cache_bytes, int max_decoders);
 void bs_video_get_props(const bs_video *v, bs_video_props *out);
+void bs_video_get_frame_props(const bs_video *v, bs_frame_props *out);
 /* Fills `count` frames starting at 0: pts in time base units, keyframe flag 0/1. */
 int bs_video_frame_table(const bs_video *v, int64_t *pts, uint8_t *keyframe, int64_t count);
 /* Decodes frame n and converts it to tightly or `stride`-packed RGBA8 of width x height. */
@@ -129,6 +164,13 @@ typedef struct bs_display_frame {
     int width, height, depth, matrix, full_range, primaries, transfer;
     int coefficients[4];
     uint64_t lookahead_budget;
+    int interlaced_frame;
+    int top_field_first;
+    int colorspace;
+    uint32_t max_cll;
+    uint32_t max_fall;
+    double mastering_max_nits;
+    int rotation_deg;
 } bs_display_frame;
 
 /* Pre-warms the shared D3D11VA hardware device on any thread (idempotent). */
@@ -139,6 +181,8 @@ int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_fr
 
 int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptrdiff_t stride, int width,
                             int height, int64_t *pts_out, char *err, size_t err_len);
+int bs_video_get_frame_rgba_opt(bs_video *v, int64_t n, uint8_t *dst, ptrdiff_t stride, int width,
+                                int height, int tone_map_hdr, int64_t *pts_out, char *err, size_t err_len);
 /* Decodes frame n as planar data in its native format (1 byte per sample for <= 8 bits, else 2).
    Plane 0 is luma/G, 1 and 2 chroma/B,R. For gray, planes 1 and 2 are ignored. */
 int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const dst[3],
@@ -176,6 +220,15 @@ typedef struct bs_quick_props {
     int64_t duration;  /* time base units, 0 when unknown */
     int sar_num;       /* sample aspect ratio, 0/0 when unknown */
     int sar_den;
+    int interlaced_frame;
+    int top_field_first;
+    int colorspace;
+    int primaries;
+    int transfer;
+    uint32_t max_cll;
+    uint32_t max_fall;
+    double mastering_max_nits;
+    int rotation_deg;
 } bs_quick_props;
 
 int bs_quick_open(const char *path_utf8, int track, int threads, bs_quick **out, char *err, size_t err_len);
@@ -184,10 +237,13 @@ void bs_quick_close(bs_quick *q);
 /* An empty output means the packet target did not match a decoded frame. */
 int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame *out, char *err, size_t err_len);
 void bs_quick_get_props(const bs_quick *q, bs_quick_props *out);
+void bs_quick_get_frame_props(const bs_quick *q, bs_frame_props *out);
 /* Decodes the frame displayed at frame slot n (CFR estimate) into RGBA8. Sequential n is cheap;
    anything else seeks to the previous keyframe and decodes forward. */
 int bs_quick_get_frame_rgba(bs_quick *q, int64_t n, uint8_t *dst, ptrdiff_t stride, int width, int height,
                             int64_t *pts_out, char *err, size_t err_len);
+int bs_quick_get_frame_rgba_opt(bs_quick *q, int64_t n, uint8_t *dst, ptrdiff_t stride, int width, int height,
+                                int tone_map_hdr, int64_t *pts_out, char *err, size_t err_len);
 
 typedef int (*bs_packet_cb)(void *user, int64_t pts, int64_t dts, int64_t pos, int key);
 int bs_scan_packets(const char *path, int track, bs_packet_cb cb, void *user,

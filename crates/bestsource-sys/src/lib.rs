@@ -27,6 +27,37 @@ pub const BS_CACHE_ALWAYS_ABSOLUTE: c_int = 4;
 pub const AVMEDIA_TYPE_VIDEO: c_int = 0;
 pub const AVMEDIA_TYPE_AUDIO: c_int = 1;
 
+/// Common `FFmpeg` `AVColorSpace` constants surfaced on frame and stream props.
+pub const AVCOL_SPC_RGB: c_int = 0;
+pub const AVCOL_SPC_BT709: c_int = 1;
+pub const AVCOL_SPC_UNSPECIFIED: c_int = 2;
+pub const AVCOL_SPC_FCC: c_int = 4;
+pub const AVCOL_SPC_BT470BG: c_int = 5;
+pub const AVCOL_SPC_SMPTE170M: c_int = 6;
+pub const AVCOL_SPC_SMPTE240M: c_int = 7;
+pub const AVCOL_SPC_YCGCO: c_int = 8;
+pub const AVCOL_SPC_BT2020_NCL: c_int = 9;
+pub const AVCOL_SPC_BT2020_CL: c_int = 10;
+pub const AVCOL_SPC_IPT_C2: c_int = 15;
+
+/// Common `FFmpeg` `AVColorPrimaries` constants.
+pub const AVCOL_PRI_BT709: c_int = 1;
+pub const AVCOL_PRI_UNSPECIFIED: c_int = 2;
+pub const AVCOL_PRI_BT470BG: c_int = 5;
+pub const AVCOL_PRI_SMPTE170M: c_int = 6;
+pub const AVCOL_PRI_BT2020: c_int = 9;
+pub const AVCOL_PRI_SMPTE432: c_int = 12;
+
+/// Common `FFmpeg` `AVColorTransferCharacteristic` constants.
+pub const AVCOL_TRC_BT709: c_int = 1;
+pub const AVCOL_TRC_UNSPECIFIED: c_int = 2;
+pub const AVCOL_TRC_SMPTE170M: c_int = 6;
+pub const AVCOL_TRC_IEC61966_2_1: c_int = 13;
+pub const AVCOL_TRC_BT2020_10: c_int = 14;
+pub const AVCOL_TRC_BT2020_12: c_int = 15;
+pub const AVCOL_TRC_SMPTE2084: c_int = 16;
+pub const AVCOL_TRC_ARIB_STD_B67: c_int = 18;
+
 pub type bs_progress_cb = Option<
     unsafe extern "C" fn(user: *mut c_void, track: c_int, current: i64, total: i64) -> c_int,
 >;
@@ -76,6 +107,29 @@ pub struct bs_video_props {
     pub sub_sampling_h: c_int,
     pub sar_num: c_int,
     pub sar_den: c_int,
+    pub interlaced_frame: c_int,
+    pub top_field_first: c_int,
+    pub colorspace: c_int,
+    pub primaries: c_int,
+    pub transfer: c_int,
+    pub max_cll: u32,
+    pub max_fall: u32,
+    pub mastering_max_nits: f64,
+    pub rotation_deg: c_int,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct bs_frame_props {
+    pub interlaced_frame: c_int,
+    pub top_field_first: c_int,
+    pub colorspace: c_int,
+    pub primaries: c_int,
+    pub transfer: c_int,
+    pub max_cll: u32,
+    pub max_fall: u32,
+    pub mastering_max_nits: f64,
+    pub rotation_deg: c_int,
 }
 
 #[repr(C)]
@@ -97,6 +151,36 @@ impl Default for bs_audio_track_info {
             channels: 0,
             sample_rate: 0,
             is_default: 0,
+            codec: [0; 32],
+            language: [0; 16],
+            title: [0; 128],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct bs_video_track_info {
+    pub stream_index: c_int,
+    pub width: c_int,
+    pub height: c_int,
+    pub is_default: c_int,
+    pub is_forced: c_int,
+    pub rotation_deg: c_int,
+    pub codec: [c_char; 32],
+    pub language: [c_char; 16],
+    pub title: [c_char; 128],
+}
+
+impl Default for bs_video_track_info {
+    fn default() -> Self {
+        Self {
+            stream_index: 0,
+            width: 0,
+            height: 0,
+            is_default: 0,
+            is_forced: 0,
+            rotation_deg: 0,
             codec: [0; 32],
             language: [0; 16],
             title: [0; 128],
@@ -137,6 +221,13 @@ pub struct bs_display_frame {
     pub transfer: c_int,
     pub coefficients: [c_int; 4],
     pub lookahead_budget: u64,
+    pub interlaced_frame: c_int,
+    pub top_field_first: c_int,
+    pub colorspace: c_int,
+    pub max_cll: u32,
+    pub max_fall: u32,
+    pub mastering_max_nits: f64,
+    pub rotation_deg: c_int,
 }
 
 unsafe extern "C" {
@@ -159,6 +250,13 @@ unsafe extern "C" {
     pub fn bs_audio_track_list(
         path_utf8: *const c_char,
         out: *mut bs_audio_track_info,
+        cap: c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_video_track_list(
+        path_utf8: *const c_char,
+        out: *mut bs_video_track_info,
         cap: c_int,
         err: *mut c_char,
         err_len: usize,
@@ -218,6 +316,7 @@ unsafe extern "C" {
     pub fn bs_video_set_cancel(v: *mut bs_video, cb: bs_cancel_cb, user: *mut c_void);
     pub fn bs_video_set_limits(v: *mut bs_video, max_cache_bytes: usize, max_decoders: c_int);
     pub fn bs_video_get_props(v: *const bs_video, out: *mut bs_video_props);
+    pub fn bs_video_get_frame_props(v: *const bs_video, out: *mut bs_frame_props);
     pub fn bs_video_frame_table(
         v: *const bs_video,
         pts: *mut i64,
@@ -241,6 +340,18 @@ unsafe extern "C" {
         stride: isize,
         width: c_int,
         height: c_int,
+        pts_out: *mut i64,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_video_get_frame_rgba_opt(
+        v: *mut bs_video,
+        n: i64,
+        dst: *mut u8,
+        stride: isize,
+        width: c_int,
+        height: c_int,
+        tone_map_hdr: c_int,
         pts_out: *mut i64,
         err: *mut c_char,
         err_len: usize,
@@ -306,6 +417,7 @@ unsafe extern "C" {
         err_len: usize,
     ) -> c_int;
     pub fn bs_quick_get_props(q: *const bs_quick, out: *mut bs_quick_props);
+    pub fn bs_quick_get_frame_props(q: *const bs_quick, out: *mut bs_frame_props);
     pub fn bs_quick_get_frame_rgba(
         q: *mut bs_quick,
         n: i64,
@@ -313,6 +425,18 @@ unsafe extern "C" {
         stride: isize,
         width: c_int,
         height: c_int,
+        pts_out: *mut i64,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_quick_get_frame_rgba_opt(
+        q: *mut bs_quick,
+        n: i64,
+        dst: *mut u8,
+        stride: isize,
+        width: c_int,
+        height: c_int,
+        tone_map_hdr: c_int,
         pts_out: *mut i64,
         err: *mut c_char,
         err_len: usize,
@@ -426,6 +550,15 @@ pub struct bs_quick_props {
     pub duration: i64,
     pub sar_num: c_int,
     pub sar_den: c_int,
+    pub interlaced_frame: c_int,
+    pub top_field_first: c_int,
+    pub colorspace: c_int,
+    pub primaries: c_int,
+    pub transfer: c_int,
+    pub max_cll: u32,
+    pub max_fall: u32,
+    pub mastering_max_nits: f64,
+    pub rotation_deg: c_int,
 }
 
 #[cfg(test)]
