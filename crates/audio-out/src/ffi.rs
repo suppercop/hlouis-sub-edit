@@ -27,7 +27,7 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetEvent,
-    SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForMultipleObjects, WaitForSingleObject,
+    SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForMultipleObjects,
 };
 use windows_sys::Win32::System::WindowsProgramming::{QueryProcessCycleTime, QueryThreadCycleTime};
 use windows_sys::core::{GUID, HRESULT};
@@ -542,6 +542,7 @@ pub(crate) fn default_device_channel_mask() -> Option<u32> {
 /// event-driven thread.
 pub(crate) struct SpatialAudioStream {
     stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     event_raw: Arc<Mutex<usize>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -576,12 +577,14 @@ impl ObjectFormat {
 struct ActivatedSpatialStream {
     stream: *mut ISpatialAudioObjectRenderStream,
     event: HANDLE,
+    wake_event: HANDLE,
     object_types: &'static [u32],
     dev_rate: u32,
     bed_layout: crate::layout::ChannelLayout,
     max_frames: u32,
     engine: Engine,
     spatial_bed_gain: f32,
+    last_cmd_seq: u64,
 }
 
 const SPATIAL_BED_STEREO: &[u32] = &[SPATIAL_OBJ_FRONT_LEFT, SPATIAL_OBJ_FRONT_RIGHT];
@@ -616,6 +619,7 @@ impl SpatialAudioStream {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
+        let shared_thread = Arc::clone(&shared);
         let event_raw = Arc::new(Mutex::new(0usize));
         let event_thread = Arc::clone(&event_raw);
         let (init_tx, init_rx) = mpsc::sync_channel::<Option<SpatialStreamInfo>>(1);
@@ -626,7 +630,7 @@ impl SpatialAudioStream {
                 run_spatial_thread(
                     source,
                     fallback_source,
-                    shared,
+                    shared_thread,
                     bed_gain,
                     stop_thread,
                     event_thread,
@@ -639,6 +643,7 @@ impl SpatialAudioStream {
             Some((
                 Self {
                     stop,
+                    shared,
                     event_raw,
                     thread: Some(thread),
                 },
@@ -654,6 +659,7 @@ impl SpatialAudioStream {
 impl Drop for SpatialAudioStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.shared.signal_wake();
         {
             let guard = self
                 .event_raw
@@ -863,28 +869,38 @@ fn try_activate_spatial_client(
                 try_activate_bed_stream(client, object_mask, fmt, max_frames)
             {
                 let dev_rate = fmt.sample_rate().max(1);
-                if let Ok(mut engine) = Engine::new_with_layouts(
-                    Arc::clone(source),
-                    dev_rate,
-                    bed_layout.channels(),
-                    src_layout,
-                    bed_layout,
-                ) {
+                // SAFETY: creates an auto-reset unsignaled wake event handle for instant play onset.
+                let wake_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+                if !wake_event.is_null()
+                    && let Ok(mut engine) = Engine::new_with_layouts(
+                        Arc::clone(source),
+                        dev_rate,
+                        bed_layout.channels(),
+                        src_layout,
+                        bed_layout,
+                    )
+                {
                     engine.set_end_fade_enabled(true);
                     // SAFETY: `client` is no longer needed once stream activation succeeds.
                     unsafe { release_com(client) };
                     return Some(ActivatedSpatialStream {
                         stream,
                         event,
+                        wake_event,
                         object_types,
                         dev_rate,
                         bed_layout,
                         max_frames,
                         engine,
                         spatial_bed_gain: bed_gain,
+                        last_cmd_seq: 0,
                     });
                 }
-                // SAFETY: engine creation failed after activating `stream`; release cleanly.
+                if !wake_event.is_null() {
+                    // SAFETY: `wake_event` was created above but Engine setup failed.
+                    unsafe { CloseHandle(wake_event) };
+                }
+                // SAFETY: engine/event creation failed after activating `stream`; release cleanly.
                 unsafe {
                     let _ = ((*(*stream).lp_vtbl).stop)(stream);
                     release_com(stream);
@@ -900,24 +916,35 @@ fn try_activate_spatial_client(
 }
 
 unsafe fn release_spatial_resources(
-    stream: *mut ISpatialAudioObjectRenderStream,
+    act: &mut ActivatedSpatialStream,
     active_objects: &mut [*mut ISpatialAudioObject; MAX_MIX_CHANNELS],
-    event: HANDLE,
     event_raw: &Mutex<usize>,
+    shared: &Shared,
 ) {
+    shared.set_wake_event(0);
     {
         let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = 0;
     }
-    // SAFETY: called only on the spatial worker thread that owns `stream`, `active_objects`, and `event`.
+    // SAFETY: called only on the spatial worker thread that owns `act` and `active_objects`.
     unsafe {
-        let _ = ((*(*stream).lp_vtbl).stop)(stream);
+        if !act.stream.is_null() {
+            let _ = ((*(*act.stream).lp_vtbl).stop)(act.stream);
+        }
         for obj in active_objects.iter_mut() {
             release_com(*obj);
             *obj = null_mut();
         }
-        release_com(stream);
-        CloseHandle(event);
+        release_com(act.stream);
+        act.stream = null_mut();
+        if !act.event.is_null() {
+            CloseHandle(act.event);
+            act.event = null_mut();
+        }
+        if !act.wake_event.is_null() {
+            CloseHandle(act.wake_event);
+            act.wake_event = null_mut();
+        }
     }
 }
 
@@ -935,7 +962,9 @@ fn render_spatial_pass(
         let buf = &mut interleaved[..needed];
         let period_ns = (u64::from(act.max_frames) * 1_000_000_000) / u64::from(act.dev_rate);
         let now = shared.now_ns();
+        let cmd_seq = shared.command_seq();
         act.engine.render(shared, buf, now, period_ns);
+        act.last_cmd_seq = cmd_seq;
 
         for (ch_idx, &obj_type) in act.object_types.iter().enumerate().take(MAX_MIX_CHANNELS) {
             let slot = &mut active_objects[ch_idx];
@@ -1018,6 +1047,7 @@ fn recover_spatial_stream(
             (act.max_frames as usize).saturating_mul(usize::from(act.bed_layout.channels())),
             0.0,
         );
+        shared.set_wake_event(act.wake_event as usize);
         let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = act.event as usize;
         return true;
@@ -1031,6 +1061,33 @@ fn recover_spatial_stream(
         drop(cpal_fallback);
     }
     false
+}
+
+fn flush_spatial_idle_and_start(
+    act: &mut ActivatedSpatialStream,
+    active_objects: &mut [*mut ISpatialAudioObject; MAX_MIX_CHANNELS],
+    cmd_seq: u64,
+) -> bool {
+    // MSDN requires all active `ISpatialAudioObject` COM instances to be released prior to Reset().
+    for obj in active_objects.iter_mut() {
+        // SAFETY: `obj` is either null or a live `ISpatialAudioObject*` owned by this thread.
+        unsafe { release_com(*obj) };
+        *obj = null_mut();
+    }
+    // SAFETY: `act.stream` is live; Stop -> Reset -> Start drops the idle 0..10 ms silence wait.
+    let stop_hr = unsafe { ((*(*act.stream).lp_vtbl).stop)(act.stream) };
+    if stop_hr < 0 {
+        return false;
+    }
+    // SAFETY: `act.stream` is stopped and all static audio objects were released.
+    let reset_hr = unsafe { ((*(*act.stream).lp_vtbl).reset)(act.stream) };
+    if reset_hr < 0 {
+        return false;
+    }
+    act.last_cmd_seq = cmd_seq;
+    // SAFETY: `act.stream` was reset cleanly; Start triggers an immediate buffer-ready event.
+    let start_hr = unsafe { ((*(*act.stream).lp_vtbl).start)(act.stream) };
+    start_hr >= 0
 }
 
 fn pump_spatial_pass(
@@ -1088,6 +1145,7 @@ fn run_spatial_thread(
         return;
     };
 
+    shared.set_wake_event(act.wake_event as usize);
     {
         let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = act.event as usize;
@@ -1101,7 +1159,7 @@ fn run_spatial_thread(
         let mut active_objects = [null_mut(); MAX_MIX_CHANNELS];
         // SAFETY: caller dropped before receiving; stop and release cleanly.
         unsafe {
-            release_spatial_resources(act.stream, &mut active_objects, act.event, &event_raw);
+            release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared);
         }
         return;
     }
@@ -1117,23 +1175,37 @@ fn run_spatial_thread(
         [null_mut(); MAX_MIX_CHANNELS];
 
     while !stop.load(Ordering::Acquire) {
-        // SAFETY: `act.event` is a live Win32 event handle owned by this thread until exit.
-        let wait_res = unsafe { WaitForSingleObject(act.event, 100) };
+        let handles = [act.event, act.wake_event];
+        // SAFETY: both `HANDLE`s are live Win32 events owned by `act` until loop exit / release.
+        let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if wait_res != WAIT_OBJECT_0 {
+        let invalidated = if wait_res == WAIT_OBJECT_0 + 1 {
+            let cmd_seq = shared.command_seq();
+            if !act.engine.is_actively_playing()
+                && cmd_seq != act.last_cmd_seq
+                && shared.play_requested()
+            {
+                if flush_spatial_idle_and_start(&mut act, &mut active_objects, cmd_seq) {
+                    continue;
+                }
+                true
+            } else {
+                continue;
+            }
+        } else if wait_res == WAIT_OBJECT_0 {
+            pump_spatial_pass(&mut act, &mut active_objects, &mut interleaved, &shared)
+        } else {
             continue;
-        }
+        };
 
-        if pump_spatial_pass(&mut act, &mut active_objects, &mut interleaved, &shared)
-            && !stop.load(Ordering::Acquire)
-        {
+        if invalidated && !stop.load(Ordering::Acquire) {
             // Stream invalidated (e.g. spatial sound toggled or audio service reset): release and
             // try re-activating Spatial Audio, or fall back cleanly to WASAPI cpal on the same Shared.
             // SAFETY: owns all COM/Win32 resources released here.
             unsafe {
-                release_spatial_resources(act.stream, &mut active_objects, act.event, &event_raw);
+                release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared);
             }
             if recover_spatial_stream(
                 &source,
@@ -1152,7 +1224,7 @@ fn run_spatial_thread(
     }
 
     // SAFETY: stopping and releasing all COM/Win32 resources on the thread that created them.
-    unsafe { release_spatial_resources(act.stream, &mut active_objects, act.event, &event_raw) };
+    unsafe { release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared) };
 }
 
 fn query_supported_f32_object_formats(client: *mut ISpatialAudioClient) -> Vec<ObjectFormat> {
@@ -1780,6 +1852,7 @@ fn run_low_latency_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
     #[test]
     fn shared_wake_event_signaled_on_play_and_cleared_on_unregister() {
@@ -1849,5 +1922,61 @@ mod tests {
             []
         );
         assert_eq!(spatial_client_bed_candidates(ChannelLayout::Mono), []);
+    }
+
+    #[test]
+    fn spatial_stream_wake_registration_and_release_clears_wake_handle() {
+        use crate::layout::ChannelLayout;
+
+        let shared = Shared::new();
+        // SAFETY: dummy Win32 events for verifying wake registration and cleanup without COM.
+        let dummy_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+        // SAFETY: auto-reset event registered as `wake_event` on `Shared`.
+        let wake_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+        assert!(!dummy_event.is_null() && !wake_event.is_null());
+
+        let cache = Arc::new(
+            audio_cache::AudioCache::<i16>::new(audio_cache::AudioCacheConfig::new(
+                48_000,
+                2,
+                48_000,
+                1024 * 1024,
+            ))
+            .expect("cache"),
+        );
+        let src: Arc<dyn PcmSource> = Arc::new(crate::source::LayoutPcmSource::new(
+            cache,
+            ChannelLayout::Stereo,
+        ));
+        let engine =
+            Engine::new_with_layouts(src, 48_000, 2, ChannelLayout::Stereo, ChannelLayout::Stereo)
+                .expect("engine");
+        let mut act = ActivatedSpatialStream {
+            stream: null_mut(),
+            event: dummy_event,
+            wake_event,
+            object_types: SPATIAL_BED_STEREO,
+            dev_rate: 48_000,
+            bed_layout: ChannelLayout::Stereo,
+            max_frames: 480,
+            engine,
+            spatial_bed_gain: 1.22,
+            last_cmd_seq: 0,
+        };
+        let mut objects: [*mut ISpatialAudioObject; MAX_MIX_CHANNELS] =
+            [null_mut(); MAX_MIX_CHANNELS];
+        let event_raw = Mutex::new(dummy_event as usize);
+
+        shared.set_wake_event(act.wake_event as usize);
+        shared.play(0, 480);
+        // SAFETY: `wake_event` is live and signaled by `Shared::play`.
+        assert_eq!(unsafe { WaitForSingleObject(wake_event, 0) }, WAIT_OBJECT_0);
+
+        // SAFETY: `act.stream` is null (guarded cleanly); `event_raw`, `shared`, and both events are cleared.
+        unsafe { release_spatial_resources(&mut act, &mut objects, &event_raw, &shared) };
+        assert!(act.event.is_null());
+        assert!(act.wake_event.is_null());
+        assert_eq!(*event_raw.lock().unwrap_or_else(PoisonError::into_inner), 0);
+        shared.play(10, 480);
     }
 }
