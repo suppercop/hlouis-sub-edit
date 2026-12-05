@@ -229,6 +229,8 @@ pub struct AppShell {
     pub second_sub_ui: SecondSubShellUi,
     cached_filter_status: line_filter_ui::CachedFilterStatus,
     pub file_menu: file_menu_state::FileMenuState,
+    /// Whether the main top vector-icon toolbar strip is shown (`View -> Show Main Toolbar`).
+    pub show_main_toolbar: bool,
     /// When `true` (set by `app_core::EditorApp`), `"edit/undo"` and `"edit/redo"` are queued into
     /// `pending_commands` so `EditorApp` handles `second_sub`, `stage1_tracker`, and full UI/audio
     /// synchronization on the same frame.
@@ -370,6 +372,7 @@ impl AppShell {
             second_sub_ui: SecondSubShellUi::default(),
             cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
             file_menu: file_menu_state::FileMenuState::default(),
+            show_main_toolbar: true,
             hosted_by_app_core: false,
         };
         shell.sync_autosave_interval_from_settings();
@@ -643,6 +646,10 @@ impl AppShell {
         let prev_volume = self.audio.volume;
         let prev_spectrum = self.audio.spectrum_mode;
         let prev_auto_commit = self.audio.auto_commit;
+        let prev_auto_next = self.audio.auto_next;
+        let prev_auto_scroll = self.audio.auto_scroll;
+        let prev_link = self.audio.link_zoom_volume;
+        let prev_karaoke = self.audio.karaoke_mode;
         let prev_auto_snap = self.audio.auto_snap_keyframes;
         let prev_snap_lines = self.audio.snap_to_lines;
         let prev_snap_px = self.audio.snap_distance_px;
@@ -654,6 +661,10 @@ impl AppShell {
         self.audio.volume = prev_volume;
         self.audio.spectrum_mode = prev_spectrum;
         self.audio.auto_commit = prev_auto_commit;
+        self.audio.auto_next = prev_auto_next;
+        self.audio.auto_scroll = prev_auto_scroll;
+        self.audio.link_zoom_volume = prev_link;
+        self.audio.karaoke_mode = prev_karaoke;
         self.audio.auto_snap_keyframes = prev_auto_snap;
         self.audio.snap_to_lines = prev_snap_lines;
         self.audio.snap_distance_px = prev_snap_px;
@@ -898,6 +909,102 @@ impl AppShell {
             }
             "time/shift" => self.dialogs.open = Some(ActiveDialog::ShiftTimes),
             "tool/timing_processor" => self.dialogs.open = Some(ActiveDialog::TimingPostProcessor),
+            "tool/transform_framerate" => {
+                let video_fps = self.playback.as_ref().map(|pb| {
+                    let tc = pb.timecodes();
+                    if let Some((num, den)) = tc.cfr_rational() {
+                        (num as f64) / (den.max(1) as f64)
+                    } else {
+                        let d = (tc.frame_to_time_ms(1, keyframes::TimeType::Exact)
+                            - tc.frame_to_time_ms(0, keyframes::TimeType::Exact))
+                        .max(1) as f64;
+                        1_000.0 / d
+                    }
+                });
+                let has_vfr = self
+                    .loaded_timecodes
+                    .as_ref()
+                    .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes))
+                    .is_some_and(|tc| tc.cfr_rational().is_none());
+                self.dialogs.transform_fps.video_fps = video_fps;
+                self.dialogs.transform_fps.has_video_vfr = has_vfr;
+                if let Some(fps) = video_fps
+                    && fps.is_finite()
+                    && fps > 0.0
+                {
+                    self.dialogs.transform_fps.input_fps = fps;
+                }
+                self.dialogs.open = Some(ActiveDialog::TransformFramerate);
+            }
+            "video/frame_check" => {
+                self.dialogs.frame_check.video_loaded = self.playback.is_some();
+                self.dialogs.open = Some(ActiveDialog::FrameCheck);
+            }
+            "app/check_updates" => {
+                self.dialogs.open = Some(ActiveDialog::UpdateChecker);
+            }
+            "app/command_palette" => {
+                self.command_palette_open = true;
+            }
+            "app/toggle/toolbar" => {
+                self.show_main_toolbar = !self.show_main_toolbar;
+                self.settings.interface.show_toolbar = self.show_main_toolbar;
+            }
+            "grid/tags/show" => {
+                self.settings.interface.hide_overrides_mode = 0;
+                self.grid
+                    .apply_interface_prefs(&self.settings.interface, self.doc.script());
+            }
+            "grid/tags/simplify" => {
+                self.settings.interface.hide_overrides_mode = 1;
+                self.grid
+                    .apply_interface_prefs(&self.settings.interface, self.doc.script());
+            }
+            "grid/tags/hide" => {
+                self.settings.interface.hide_overrides_mode = 2;
+                self.grid
+                    .apply_interface_prefs(&self.settings.interface, self.doc.script());
+            }
+            "video/opt/autoscroll" => {
+                self.video.auto_scroll_video = !self.video.auto_scroll_video;
+            }
+            "video/show_overscan" => {
+                self.video.show_overscan = !self.video.show_overscan;
+            }
+            "video/opt/ar/default"
+            | "video/opt/ar/full"
+            | "video/opt/ar/wide"
+            | "video/opt/ar/cinematic" => {
+                self.video.display.aspect_mode = match cmd_id {
+                    "video/opt/ar/full" => ui_video::AspectRatioMode::Fullscreen4x3,
+                    "video/opt/ar/wide" => ui_video::AspectRatioMode::Widescreen16x9,
+                    "video/opt/ar/cinematic" => ui_video::AspectRatioMode::Cinematic235,
+                    _ => ui_video::AspectRatioMode::Default,
+                };
+                let mode_lbl = match cmd_id {
+                    "video/opt/ar/full" => self
+                        .catalog
+                        .get("menu-vid-ar-full")
+                        .unwrap_or("Fullscreen (4:3)"),
+                    "video/opt/ar/wide" => self
+                        .catalog
+                        .get("menu-vid-ar-wide")
+                        .unwrap_or("Widescreen (16:9)"),
+                    "video/opt/ar/cinematic" => self
+                        .catalog
+                        .get("menu-vid-ar-cinematic")
+                        .unwrap_or("Cinematic (2.35:1)"),
+                    _ => self.catalog.get("menu-vid-ar-default").unwrap_or("Default"),
+                };
+                let mut msg = String::new();
+                if !self
+                    .catalog
+                    .format_into("status-ar-override", &[("mode", mode_lbl)], &mut msg)
+                {
+                    msg = format!("Aspect ratio override: {mode_lbl}");
+                }
+                self.status_message = msg;
+            }
             "timing/jump_to_next_speech" => {
                 if self.audio.vad_segments.is_empty() {
                     self.pending_commands.push(cmd_id.to_owned());
@@ -1102,8 +1209,13 @@ impl AppShell {
                 self.video.zoom_mode = ui_video::ZoomMode::Fixed;
                 self.video_split = VideoSplit::Auto;
             }
-            "video/zoom/100" | "video/zoom/200" => {
+            "video/zoom/100" => {
                 self.video.zoom_tenths = 1000;
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/200" => {
+                self.video.zoom_tenths = 2000;
                 self.video.zoom_mode = ui_video::ZoomMode::Fixed;
                 self.video_split = VideoSplit::Auto;
             }
@@ -1637,8 +1749,9 @@ impl AppShell {
         let mut toolbar_cmd: Option<&'static str> = None;
         let mut pal = Arc::clone(&self.cached_palette);
         let mut pal_rev = self.cached_palette_rev;
+        let top_h = if self.show_main_toolbar { 48.0 } else { 24.0 };
         Panel::top("hlouis_top_chrome")
-            .exact_size(48.0)
+            .exact_size(top_h)
             .show(ui, |ui| {
                 self.show_menu_bar(ui, pal_rev);
                 let cur_rev = self.theme.revision();
@@ -1650,16 +1763,18 @@ impl AppShell {
                     pal = Arc::clone(&self.cached_palette);
                     pal_rev = cur_rev;
                 }
-                let sep_y = ui.cursor().top();
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(ui.max_rect().left(), sep_y),
-                        Pos2::new(ui.max_rect().right(), sep_y),
-                    ],
-                    Stroke::new(1.0, rgba(pal.border)),
-                );
-                ui.add_space(2.0);
-                toolbar_cmd = self.toolbar_strip.show(ui, &pal, ppp, self.cached_is_light);
+                if self.show_main_toolbar {
+                    let sep_y = ui.cursor().top();
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(ui.max_rect().left(), sep_y),
+                            Pos2::new(ui.max_rect().right(), sep_y),
+                        ],
+                        Stroke::new(1.0, rgba(pal.border)),
+                    );
+                    ui.add_space(2.0);
+                    toolbar_cmd = self.toolbar_strip.show(ui, &pal, ppp, self.cached_is_light);
+                }
             });
         if let Some(cmd) = toolbar_cmd {
             self.execute_command(cmd);
@@ -1698,12 +1813,13 @@ impl AppShell {
                 // top height for Fixed zooms (`50%`, `75%`, `100%`) so switching back to `Fit`
                 // restores the user's exact base split ratio cleanly.
                 let mut effective_layout = self.layout_state;
+                let eff_aspect = self.video.effective_display_aspect();
                 effective_layout.video_aspect = (self.playback.is_some()
                     && self.video_split == VideoSplit::Auto
                     && self.video.zoom_mode == ui_video::ZoomMode::Fit
-                    && self.video.display_aspect.is_finite()
-                    && self.video.display_aspect > 0.0)
-                    .then_some(self.video.display_aspect);
+                    && eff_aspect.is_finite()
+                    && eff_aspect > 0.0)
+                    .then_some(eff_aspect);
                 effective_layout.preferred_video_size = if self.playback.is_some()
                     && self.video_split == VideoSplit::Auto
                     && self.video.zoom_mode == ui_video::ZoomMode::Fixed
@@ -2385,6 +2501,7 @@ impl AppShell {
                     );
                     self.grid
                         .apply_interface_prefs(&self.settings.interface, self.doc.script());
+                    self.show_main_toolbar = self.settings.interface.show_toolbar;
                     self.sync_audio_from_prefs();
                     self.dialogs.open = None;
                 }

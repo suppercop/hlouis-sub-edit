@@ -23,6 +23,18 @@ pub const COMMANDS: &[CommandMeta] = &[
         "command/app.cpp",
     ),
     cmd(
+        "app/check_updates",
+        "cmd-app-check-updates",
+        "cmd-app-check-updates-help",
+        "hlouis/app",
+    ),
+    cmd(
+        "app/command_palette",
+        "cmd-app-command-palette",
+        "cmd-app-command-palette-help",
+        "hlouis/app",
+    ),
+    cmd(
         "app/display/audio_subs",
         "cmd-app-display-audio-subs",
         "cmd-app-display-audio-subs-help",
@@ -827,10 +839,22 @@ pub const COMMANDS: &[CommandMeta] = &[
         "command/tool.cpp",
     ),
     cmd(
+        "tool/transform_framerate",
+        "cmd-tool-transform-framerate",
+        "cmd-tool-transform-framerate-help",
+        "command/tool.cpp",
+    ),
+    cmd(
         "video/close",
         "cmd-video-close",
         "cmd-video-close-help",
         "command/video.cpp",
+    ),
+    cmd(
+        "video/frame_check",
+        "cmd-video-frame-check",
+        "cmd-video-frame-check-help",
+        "hlouis/video",
     ),
     cmd(
         "video/detach",
@@ -968,6 +992,12 @@ pub const COMMANDS: &[CommandMeta] = &[
         "video/opt/ar/wide",
         "cmd-video-opt-ar-wide",
         "cmd-video-opt-ar-wide-help",
+        "command/video.cpp",
+    ),
+    cmd(
+        "video/opt/ar/cinematic",
+        "cmd-video-opt-ar-cinematic",
+        "cmd-video-opt-ar-cinematic-help",
         "command/video.cpp",
     ),
     cmd(

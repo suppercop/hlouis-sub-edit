@@ -635,6 +635,16 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     ),
     (
         HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::CTRL, b'5' as u16),
+        "time/snap/scene",
+    ),
+    (
+        HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'P' as u16),
+        "app/command_palette",
+    ),
+    (
+        HotkeyContext::Default,
         KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'S' as u16),
         "subtitle/save/as",
     ),

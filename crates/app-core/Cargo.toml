@@ -20,6 +20,7 @@ dialogs-model = { path = "../dialogs-model" }
 document = { path = "../document" }
 edit-ops = { path = "../edit-ops" }
 frame-cache = { path = "../frame-cache" }
+frame-check = { path = "../frame-check" }
 frame-tools = { path = "../frame-tools" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = { workspace = true, features = ["default_fonts"] }
@@ -61,6 +62,7 @@ ui-dialogs-extra = { path = "../ui-dialogs-extra" }
 ui-style-manager = { path = "../ui-style-manager" }
 ui-theme = { path = "../ui-theme" }
 ui-video = { path = "../ui-video" }
+version-check = { path = "../version-check" }
 video-geometry = { path = "../video-geometry" }
 
 [dev-dependencies]

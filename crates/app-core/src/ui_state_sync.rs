@@ -505,6 +505,7 @@ impl EditorApp {
         self.shell.audio.volume = u.audio_volume.clamp(0.0, 2.0);
         self.shell.audio.link_zoom_volume = u.audio_link_zoom_volume;
         self.shell.audio.spectrum_mode = u.audio_spectrum_mode;
+        self.shell.show_main_toolbar = self.shell.settings.interface.show_toolbar;
         self.shell.editbox.auto_save = self.shell.settings.general.save_on_close;
 
         self.shell.layout_state.top_height_ratio = u.top_height_ratio.clamp(0.15, 0.88);

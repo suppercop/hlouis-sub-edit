@@ -11,9 +11,9 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use theme::Palette;
 
 /// Number of icons in [`MenuIcon`].
-pub const MENU_ICON_COUNT: usize = 37;
+pub const MENU_ICON_COUNT: usize = 40;
 
-/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), and `Subtitle` (25..37).
+/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), and `Subtitle` (25..40).
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenuIcon {
@@ -57,10 +57,13 @@ pub enum MenuIcon {
     SecondSubFromVideo = 34,
     SecondSubMode = 35,
     SecondSubClose = 36,
+    SelectLines = 37,
+    ArrangeLines = 38,
+    SecondSubTools = 39,
 }
 
 impl MenuIcon {
-    /// All 37 menu icons in atlas slot order.
+    /// All 40 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,
         Self::OpenSubtitles,
@@ -99,6 +102,9 @@ impl MenuIcon {
         Self::SecondSubFromVideo,
         Self::SecondSubMode,
         Self::SecondSubClose,
+        Self::SelectLines,
+        Self::ArrangeLines,
+        Self::SecondSubTools,
     ];
 
     /// Atlas slot index (`0..MENU_ICON_COUNT`).
@@ -159,7 +165,7 @@ impl MenuIcon {
     }
 }
 
-/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 37 [`MenuIcon`] glyphs
+/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 40 [`MenuIcon`] glyphs
 /// at `slot_px × slot_px` resolution (crisp at 100%–200% DPI) themed strictly from `palette`.
 #[must_use]
 pub fn build_menu_icon_atlas(slot_px: usize, palette: &Palette) -> ColorImage {
@@ -202,6 +208,9 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::SecondSubFromVideo => draw_second_from_video(slot, &c),
         MenuIcon::SecondSubMode => draw_second_mode(slot, &c),
         MenuIcon::SecondSubClose => draw_second_close(slot, &c),
+        MenuIcon::SelectLines => draw_select_lines(slot, &c),
+        MenuIcon::ArrangeLines => draw_arrange_lines(slot, &c),
+        MenuIcon::SecondSubTools => draw_second_sub_tools(slot, &c),
         _ => {}
     }
 }
@@ -441,6 +450,44 @@ fn draw_second_close(s: &mut IconSlot<'_>, c: &IconColors) {
     let _ = FRAC_PI_2;
 }
 
+fn draw_select_lines(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Stacked script rows + highlighted middle cyber selection pill + filter/check pip
+    s.line(2.2, 3.8, 8.2, 3.8, 1.15, c.muted);
+    s.fill_rect(1.8, 6.2, 9.4, 9.8, 0.7, c.cyber_fill);
+    s.stroke_rect(1.8, 6.2, 9.4, 9.8, 0.7, 1.0, c.cyber);
+    s.line(3.2, 8.0, 8.0, 8.0, 1.1, c.fg);
+    s.line(2.2, 12.2, 7.6, 12.2, 1.15, c.muted);
+    // Target filter funnel & check mark right
+    s.fill_tri([10.0, 3.0], [14.4, 3.0], [12.2, 6.8], c.cyber);
+    s.line(12.2, 6.6, 12.2, 9.2, 1.2, c.fg);
+    s.line(10.0, 11.8, 11.6, 13.4, 1.3, c.cyber);
+    s.line(11.6, 13.4, 14.4, 10.2, 1.3, c.cyber);
+}
+
+fn draw_arrange_lines(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Reorder rails left + bidirectional swap chevrons right
+    s.fill_rect(2.0, 2.8, 8.2, 6.0, 0.6, c.panel_fill);
+    s.stroke_rect(2.0, 2.8, 8.2, 6.0, 0.6, 1.0, c.fg);
+    s.fill_rect(2.0, 10.0, 8.2, 13.2, 0.6, c.cyber_fill);
+    s.stroke_rect(2.0, 10.0, 8.2, 13.2, 0.6, 1.0, c.cyber);
+    s.line(12.0, 3.6, 12.0, 12.4, 1.25, c.fg);
+    s.fill_tri([12.0, 2.0], [9.8, 5.2], [14.2, 5.2], c.cyber);
+    s.fill_tri([12.0, 14.0], [9.8, 10.8], [14.2, 10.8], c.cyber);
+}
+
+fn draw_second_sub_tools(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Muted main plate top + active second-sub rail + cyber precision node bottom-right
+    s.stroke_rect(1.8, 2.4, 11.8, 6.4, 0.7, 1.0, c.muted);
+    s.line(3.4, 4.4, 9.6, 4.4, 1.0, c.muted);
+    s.fill_rect(1.8, 8.0, 10.2, 12.6, 0.7, c.cyber_fill);
+    s.stroke_rect(1.8, 8.0, 10.2, 12.6, 0.7, 1.0, c.cyber);
+    s.line(3.4, 10.3, 8.2, 10.3, 1.1, c.fg);
+    // Utility precision core node
+    s.fill_circle(11.8, 11.4, 2.8, c.panel_fill);
+    s.stroke_circle(11.8, 11.4, 2.6, 1.1, c.cyber);
+    s.fill_circle(11.8, 11.4, 1.0, c.fg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn all_37_menu_icons_are_non_empty_and_distinct_across_dpi_and_themes() {
+    fn all_40_menu_icons_are_non_empty_and_distinct_across_dpi_and_themes() {
         let themes = [
             ThemeSpec::Light,
             ThemeSpec::Dark,

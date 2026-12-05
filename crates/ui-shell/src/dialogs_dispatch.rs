@@ -458,6 +458,9 @@ impl AppShell {
                 self.forward_dialog_command("dialog/shift_times/apply", true);
             }
             DialogAction::ApplyTpp => self.forward_dialog_command("dialog/tpp/apply", true),
+            DialogAction::ApplyTransformFramerate => {
+                self.forward_dialog_command("dialog/transform_framerate/apply", true);
+            }
             DialogAction::FindNext => self.forward_dialog_command("dialog/find/next", false),
             DialogAction::ReplaceOne => {
                 self.forward_dialog_command("dialog/find/replace_one", false);
@@ -468,8 +471,23 @@ impl AppShell {
             DialogAction::ApplySelectLines => {
                 self.forward_dialog_command("dialog/select_lines/apply", true);
             }
+            DialogAction::ApplySelectLinesKeepOpen => {
+                self.forward_dialog_command("dialog/select_lines/apply", false);
+            }
             DialogAction::ApplyResample => {
                 self.forward_dialog_command("dialog/resample/apply", true);
+            }
+            DialogAction::RunFrameCheck => {
+                self.dialogs.frame_check.checking = true;
+                self.dialogs.frame_check.error = None;
+                self.pending_commands
+                    .push("dialog/frame_check/run".to_owned());
+            }
+            DialogAction::CheckUpdatesNow => {
+                self.dialogs.update_checker.checking = true;
+                self.dialogs.update_checker.dialog.status = None;
+                self.pending_commands
+                    .push("dialog/check_updates/run".to_owned());
             }
             DialogAction::StyleManager(sm_act) => match sm_act {
                 StyleManagerAction::Edit => {
@@ -518,6 +536,7 @@ impl AppShell {
                     .sync_from_prefs(&self.settings.appearance, self.system_is_dark, 12 * 60);
                 self.grid
                     .apply_interface_prefs(&self.settings.interface, self.doc.script());
+                self.show_main_toolbar = self.settings.interface.show_toolbar;
                 self.sync_audio_from_prefs();
                 self.pending_error = None;
                 self.dialogs.open = None;

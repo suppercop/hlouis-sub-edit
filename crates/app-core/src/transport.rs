@@ -31,7 +31,8 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 /// File extensions opened as audio-only sources.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "wma", "mka", "ac3", "dts", "eac3", "aif",
-    "aiff", "ape", "wv", "tta", "amr", "caf",
+    "aiff", "ape", "wv", "tta", "amr", "caf", "mp2", "mpa", "thd", "truehd", "mlp", "dtshd", "oga",
+    "w64",
 ];
 
 /// Minimum interval between foreground-activity notifications to the background verifier (100 ms).
@@ -81,6 +82,12 @@ pub struct TransportState {
     pub(crate) last_composited_key: Option<(u32, u64, bool)>,
     /// Display prefs & frame index to restore once a switched video track emits `VideoReady`.
     pub(crate) pending_track_restore: Option<PendingVideoTrackRestore>,
+    /// Background `frame-check` report receiver (polled cleanly off the UI thread).
+    pub(crate) frame_check_rx:
+        Option<std::sync::mpsc::Receiver<Result<frame_check::FrameCheckReport, String>>>,
+    /// Opt-in background `version-check` release status receiver.
+    pub(crate) update_check_rx:
+        Option<std::sync::mpsc::Receiver<Result<version_check::UpdateStatus, String>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +206,7 @@ impl EditorApp {
         self.scene_detect.cancel();
         self.video = video;
         self.video_path = Some(path.to_path_buf());
+        self.shell.file_menu.video_path_loaded = true;
         self.record_video_for_current_subtitle(path);
         self.shell.video_indexing_progress = None;
         self.stage1_tracker.clear();
@@ -1085,6 +1093,9 @@ impl EditorApp {
         }
 
         self.poll_scene_detection();
+        crate::tools_host::poll_background_frame_check(self);
+        crate::tools_host::poll_background_update_check(self);
+        self.shell.file_menu.video_path_loaded = self.video_path.is_some();
         self.shell.video.frame_accuracy = if self
             .shell
             .playback
@@ -1374,7 +1385,7 @@ impl EditorApp {
         }
     }
 
-    fn stop_audio_only(&mut self) {
+    pub(crate) fn stop_audio_only(&mut self) {
         self.transport.pending_audio = None;
         self.transport.audio_only_end_ms = None;
         self.transport.active_line_play = None;
@@ -1554,6 +1565,7 @@ impl EditorApp {
         self.stage1_timeline = None;
         self.pending_reconcile = None;
         self.video_path = None;
+        self.shell.file_menu.video_path_loaded = false;
         self.keyframe_ms.clear();
         self.transport.manual_rotation_override = false;
         self.transport.pending_track_restore = None;
@@ -1786,6 +1798,12 @@ impl EditorApp {
                     self.arm_active_line_play(idx, s, e);
                 }
             }
+            "playback/speed_sync" => {
+                let speed = self.shell.settings.playback_speed;
+                if let Some(pb) = self.shell.playback.as_mut() {
+                    pb.set_speed_at(speed, clock);
+                }
+            }
             other => {
                 // Remaining IDs are handled by the editing command layer.
                 self.execute_command(other)?;
@@ -1991,6 +2009,14 @@ impl EditorApp {
             }
         }
         if self.composite_dummy_video_if_needed() {
+            ctx.request_repaint();
+        }
+        if let Some(pb) = self.shell.playback.as_mut()
+            && (pb.speed() - self.shell.settings.playback_speed).abs() > 1e-6
+        {
+            pb.set_speed_at(self.shell.settings.playback_speed, clock);
+        }
+        if self.transport.frame_check_rx.is_some() || self.transport.update_check_rx.is_some() {
             ctx.request_repaint();
         }
     }

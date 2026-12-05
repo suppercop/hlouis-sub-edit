@@ -18,6 +18,7 @@ pub mod second_sub_bridge;
 mod spell_sync;
 mod style_manager_bridge;
 mod text_extents;
+pub mod tools_host;
 pub mod transport;
 mod ui_state_sync;
 pub mod visual_tools_bridge;
@@ -1721,6 +1722,24 @@ impl EditorApp {
             "time/snap/scene" => {
                 self.snap_selection_to_scene(&sel, active)?;
             }
+            "time/frame/current" => {
+                self.shift_selection_to_current_frame(&sel, active)?;
+            }
+            "audio/open/blank" => {
+                tools_host::open_procedural_audio(self, media::ProceduralAudioKind::Blank);
+            }
+            "audio/open/noise" => {
+                tools_host::open_procedural_audio(self, media::ProceduralAudioKind::Noise);
+            }
+            "audio/save/clip" => {
+                tools_host::save_audio_clip_dialog(self)?;
+            }
+            "video/frame/save" => {
+                tools_host::save_video_frame_dialog(self, false)?;
+            }
+            "video/frame/save/raw" => {
+                tools_host::save_video_frame_dialog(self, true)?;
+            }
             "time/continuous/start" | "time/continuous/end" => {
                 let mode = if cmd_id == "time/continuous/start" {
                     frame_tools::ContinuousMode::ChangeStart
@@ -2377,6 +2396,84 @@ impl EditorApp {
                 &tracked,
             )?;
         }
+        Ok(())
+    }
+
+    fn shift_selection_to_current_frame(
+        &mut self,
+        sel: &[usize],
+        active: usize,
+    ) -> Result<(), AppError> {
+        let Some(frame) = self
+            .shell
+            .playback
+            .as_ref()
+            .map(playback::PlaybackController::current_frame)
+        else {
+            return Ok(());
+        };
+        let tc = self.active_video_timecodes();
+        let target_cs = tc.frame_to_time_cs(frame, keyframes::TimeType::Start);
+        let active_start_cs = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(active))
+            .map_or(0, |ev| ev.start().as_cs());
+        let delta_cs = i64::from(target_cs) - i64::from(active_start_cs);
+        let mut sel_set: BTreeSet<usize> = sel.iter().copied().collect();
+        if sel_set.is_empty() {
+            sel_set.insert(active);
+        }
+        let target_time_str = AssTime::from_cs(target_cs).to_ass_string();
+        if delta_cs == 0 {
+            let count_str = sel_set.len().to_string();
+            let mut msg = String::new();
+            if !self.shell.catalog.format_into(
+                "status-shift-current-frame",
+                &[("count", &count_str), ("time", &target_time_str)],
+                &mut msg,
+            ) {
+                msg = format!("Shifted {count_str} line(s) to current frame ({target_time_str})");
+            }
+            self.shell.status_message = msg;
+            return Ok(());
+        }
+        let mag = u32::try_from(delta_cs.unsigned_abs()).unwrap_or(u32::MAX);
+        let opts = ShiftOptions {
+            amount: ShiftAmount::TimeCs(mag),
+            direction: if delta_cs >= 0 {
+                ShiftDirection::Forward
+            } else {
+                ShiftDirection::Backward
+            },
+            target: ShiftTarget::Both,
+            affect: ShiftAffect::Selected(&sel_set),
+        };
+        let cmd = shift_times(self.shell.doc.script(), opts)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+            let tracked = self.collect_time_edits_for_cmd(&cmd, |_, _, _| {
+                reconcile::TimingProvenance::FrameLocked { frame }
+            });
+            self.commit_and_sync_tracked(
+                "shift subtitles to current frame",
+                cmd,
+                CommitType::TIMES,
+                &tracked,
+            )?;
+        }
+        let count_str = sel_set.len().to_string();
+        let mut msg = String::new();
+        if !self.shell.catalog.format_into(
+            "status-shift-current-frame",
+            &[("count", &count_str), ("time", &target_time_str)],
+            &mut msg,
+        ) {
+            msg = format!("Shifted {count_str} line(s) to current frame ({target_time_str})");
+        }
+        self.shell.status_message = msg;
         Ok(())
     }
 

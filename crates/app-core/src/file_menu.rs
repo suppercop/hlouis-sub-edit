@@ -38,8 +38,9 @@ const OPEN_ALL_SUB_EXTS: &[&str] = &[
 ];
 const OPEN_AUDIO_EXTS: &[&str] = &[
     "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "wma", "mka", "ac3", "eac3", "dts", "aif",
-    "aiff", "ape", "wv", "tta", "amr", "caf", "mkv", "mp4", "m4v", "mov", "webm", "avi", "ts",
-    "m2ts", "mts", "flv", "wmv", "ogv", "3gp", "mxf",
+    "aiff", "ape", "wv", "tta", "amr", "caf", "mp2", "mpa", "thd", "truehd", "mlp", "dtshd", "oga",
+    "w64", "mkv", "mp4", "m4v", "mov", "webm", "avi", "ts", "m2ts", "mts", "flv", "wmv", "ogv",
+    "3gp", "mxf",
 ];
 const OPEN_MKV_EXTS: &[&str] = &["mkv", "mks", "mka"];
 

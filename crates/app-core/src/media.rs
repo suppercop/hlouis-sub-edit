@@ -99,6 +99,10 @@ pub trait VideoProvider {
     }
     /// Returns tightly packed RGBA8 pixels (`width * height * 4`) for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]>;
+    /// Returns raw (uncomposited) RGBA8 pixels (`width * height * 4`) for `frame` when available.
+    fn raw_frame_rgba(&self, _frame: u32) -> Option<&[u8]> {
+        None
+    }
     /// Index of the last frame delivered by an asynchronous provider.
     fn presented_frame(&self) -> Option<u32> {
         None
@@ -547,6 +551,9 @@ impl VideoProvider for DummyVideoProvider {
         let idx = (frame as usize) % self.ring.len();
         Some(&self.ring[idx])
     }
+    fn raw_frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        self.frame_rgba(frame)
+    }
     fn revision(&self, frame: u32) -> u64 {
         (u64::from(frame) + 1) ^ self.subtitle_epoch.rotate_left(17)
     }
@@ -739,6 +746,10 @@ impl VideoProvider for ConfiguredDummyVideoProvider {
         } else {
             Some(&self.base_rgba)
         }
+    }
+
+    fn raw_frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        (frame < self.config.frame_count).then_some(self.base_rgba.as_slice())
     }
 
     fn presented_frame(&self) -> Option<u32> {
@@ -1127,6 +1138,195 @@ impl AudioProvider for WavAudioProvider {
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let rms = ((sq as f64 / slice.len().max(1) as f64).sqrt()) as u16;
+            out.push(PeakBucket {
+                min: mn,
+                max: mx,
+                rms,
+            });
+        }
+    }
+}
+
+/// Synthesis kind for [`ProceduralAudioProvider`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProceduralAudioKind {
+    Blank,
+    Noise,
+}
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+const fn procedural_noise_sample(sample_idx: u64) -> i16 {
+    let h0 = splitmix64(sample_idx);
+    let h1 = splitmix64(sample_idx.saturating_add(1));
+    let v0 = ((h0 >> 48) as i32) - 32_768;
+    let v1 = ((h1 >> 48) as i32) - 32_768;
+    (((v0 + v1) >> 1) / 20) as i16
+}
+
+/// O(1)-memory synthetic audio provider supporting 2h30m (`9_000_000 ms`) Blank / Noise timing
+/// tracks without multi-hundred-megabyte PCM buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct ProceduralAudioProvider {
+    sample_rate: u32,
+    duration_ms: i64,
+    kind: ProceduralAudioKind,
+}
+
+impl ProceduralAudioProvider {
+    /// Default Aegisub synthetic track duration: 2 hours 30 minutes (`9_000_000 ms`) at 48 kHz.
+    pub const DEFAULT_DURATION_MS: i64 = 150 * 60 * 1_000;
+    pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+
+    #[must_use]
+    pub const fn blank_2h30m() -> Self {
+        Self {
+            sample_rate: Self::DEFAULT_SAMPLE_RATE,
+            duration_ms: Self::DEFAULT_DURATION_MS,
+            kind: ProceduralAudioKind::Blank,
+        }
+    }
+
+    #[must_use]
+    pub const fn noise_2h30m() -> Self {
+        Self {
+            sample_rate: Self::DEFAULT_SAMPLE_RATE,
+            duration_ms: Self::DEFAULT_DURATION_MS,
+            kind: ProceduralAudioKind::Noise,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    const fn total_samples(&self) -> usize {
+        if self.duration_ms <= 0 {
+            return 0;
+        }
+        let total = (self.duration_ms.cast_unsigned() as u128)
+            .saturating_mul(self.sample_rate as u128)
+            / 1_000;
+        if total > usize::MAX as u128 {
+            usize::MAX
+        } else {
+            total as usize
+        }
+    }
+}
+
+impl AudioProvider for ProceduralAudioProvider {
+    fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
+        let total = self.total_samples();
+        let kind = self.kind;
+        Some(std::sync::Arc::new(move |start, count, out| {
+            out.clear();
+            if start >= total || count == 0 {
+                return;
+            }
+            let end = start.saturating_add(count).min(total);
+            match kind {
+                ProceduralAudioKind::Blank => out.resize(end - start, 0),
+                ProceduralAudioKind::Noise => {
+                    out.reserve(end - start);
+                    for i in start..end {
+                        out.push(procedural_noise_sample(i as u64));
+                    }
+                }
+            }
+        }))
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+    fn channels(&self) -> u16 {
+        1
+    }
+    fn duration_ms(&self) -> i64 {
+        self.duration_ms
+    }
+    fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
+        out.clear();
+        let total = self.total_samples();
+        if start_sample >= total || count == 0 {
+            return;
+        }
+        let end = start_sample.saturating_add(count).min(total);
+        match self.kind {
+            ProceduralAudioKind::Blank => out.resize(end - start_sample, 0),
+            ProceduralAudioKind::Noise => {
+                out.reserve(end - start_sample);
+                for i in start_sample..end {
+                    out.push(procedural_noise_sample(i as u64));
+                }
+            }
+        }
+    }
+    fn query_peaks_into(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        width_px: usize,
+        out: &mut Vec<PeakBucket>,
+    ) {
+        out.clear();
+        if width_px == 0 {
+            return;
+        }
+        if self.kind == ProceduralAudioKind::Blank {
+            out.resize(
+                width_px,
+                PeakBucket {
+                    min: 0,
+                    max: 0,
+                    rms: 0,
+                },
+            );
+            return;
+        }
+        let total = self.total_samples();
+        let sr = f64::from(self.sample_rate.max(1));
+        let span_ms = end_ms.saturating_sub(start_ms).max(1) as f64;
+        for col in 0..width_px {
+            let t0 = start_ms as f64 + (col as f64 / width_px as f64) * span_ms;
+            let t1 = start_ms as f64 + ((col + 1) as f64 / width_px as f64) * span_ms;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s0 = ((t0.max(0.0) * sr) / 1_000.0) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s1 = (((t1.max(0.0) * sr) / 1_000.0) as usize)
+                .max(s0.saturating_add(1))
+                .min(total);
+            if s0 >= s1 {
+                out.push(PeakBucket {
+                    min: 0,
+                    max: 0,
+                    rms: 0,
+                });
+                continue;
+            }
+            let step = ((s1 - s0) / 32).max(1);
+            let mut mn = i16::MAX;
+            let mut mx = i16::MIN;
+            let mut sq = 0u64;
+            let mut samples_seen = 0u64;
+            let mut idx = s0;
+            while idx < s1 {
+                let smp = procedural_noise_sample(idx as u64);
+                mn = mn.min(smp);
+                mx = mx.max(smp);
+                let v = i64::from(smp);
+                sq = sq.saturating_add((v * v).unsigned_abs());
+                samples_seen += 1;
+                idx = idx.saturating_add(step);
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rms = ((sq as f64 / samples_seen.max(1) as f64).sqrt()) as u16;
             out.push(PeakBucket {
                 min: mn,
                 max: mx,

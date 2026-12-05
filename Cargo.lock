@@ -285,6 +285,7 @@ dependencies = [
  "fonts",
  "fonts-dwrite",
  "frame-cache",
+ "frame-check",
  "frame-tools",
  "hlouis-tools",
  "hound",
@@ -324,6 +325,7 @@ dependencies = [
  "ui-style-manager",
  "ui-theme",
  "ui-video",
+ "version-check",
  "video-geometry",
 ]
 
@@ -5148,6 +5150,7 @@ dependencies = [
  "template-doctor",
  "theme",
  "ui-theme",
+ "version-check",
 ]
 
 [[package]]
@@ -5265,6 +5268,7 @@ dependencies = [
  "second-sub",
  "settings",
  "spellcheck",
+ "syntax-highlight",
  "tempfile",
  "template-doctor",
  "theme",

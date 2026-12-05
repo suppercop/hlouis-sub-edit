@@ -270,7 +270,7 @@ impl VideoPanelState {
     pub fn fixed_zoom_draw_size(&self) -> (f32, f32) {
         let (vw, vh) = self.display_video_dims();
         let video_aspect = self.effective_display_aspect();
-        let scale = (f32::from(self.zoom_tenths.clamp(125, 1000)) / 1000.0).max(0.125);
+        let scale = (f32::from(self.zoom_tenths.clamp(125, 2000)) / 1000.0).max(0.125);
         let base_h = match self.display.rotation {
             Rotation::Deg0 | Rotation::Deg180 => vh,
             Rotation::Deg90 | Rotation::Deg270 => vw,

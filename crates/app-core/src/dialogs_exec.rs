@@ -91,6 +91,34 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         Some(ActiveDialog::Find | ActiveDialog::FindReplace) => {
             app.shell.dialogs.find_status_msg = None;
         }
+        Some(ActiveDialog::TransformFramerate) => {
+            let tc = app.active_video_timecodes();
+            let vfps = if app.shell.playback.is_some() {
+                if let Some((num, den)) = tc.cfr_rational() {
+                    Some((num as f64) / (den.max(1) as f64))
+                } else {
+                    let d = (tc.frame_to_time_ms(1, keyframes::TimeType::Exact)
+                        - tc.frame_to_time_ms(0, keyframes::TimeType::Exact))
+                    .max(1) as f64;
+                    Some(1_000.0 / d)
+                }
+            } else {
+                None
+            };
+            let has_vfr = app.shell.playback.is_some() && tc.cfr_rational().is_none();
+            let tf = &mut app.shell.dialogs.transform_fps;
+            tf.video_fps = vfps;
+            tf.has_video_vfr = has_vfr;
+            if let Some(fps) = vfps
+                && fps.is_finite()
+                && fps > 0.0
+            {
+                tf.input_fps = fps;
+            }
+        }
+        Some(ActiveDialog::FrameCheck) => {
+            app.shell.dialogs.frame_check.video_loaded = app.shell.playback.is_some();
+        }
         _ => {}
     }
 }
@@ -106,6 +134,18 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         }
         "dialog/tpp/apply" => {
             apply_tpp_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/transform_framerate/apply" => {
+            crate::tools_host::apply_transform_framerate_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/frame_check/run" => {
+            crate::tools_host::start_background_frame_check(app);
+            Ok(true)
+        }
+        "dialog/check_updates/run" => {
+            crate::tools_host::start_background_update_check(app);
             Ok(true)
         }
         "dialog/find/next" => {

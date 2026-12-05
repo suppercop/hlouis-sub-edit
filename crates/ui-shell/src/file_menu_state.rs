@@ -136,6 +136,8 @@ pub struct FileMenuState {
     pub recent_files: Vec<PathBuf>,
     /// Whether the currently loaded video container exposes at least one subtitle stream.
     pub video_has_subtitles: bool,
+    /// Whether a real video file path is currently open (enables `Audio -> Open Audio from Video`).
+    pub video_path_loaded: bool,
     /// Whether the editable second subtitle has unsaved changes (synced by `app-core`).
     pub second_sub_dirty: bool,
     /// Whether the non-ASS Save As loss notice is suppressed ("Do not show again").
@@ -178,6 +180,7 @@ impl Default for FileMenuState {
         Self {
             recent_files: Vec::new(),
             video_has_subtitles: false,
+            video_path_loaded: false,
             second_sub_dirty: false,
             suppress_non_ass_save_notice: false,
             autosave_dir: None,

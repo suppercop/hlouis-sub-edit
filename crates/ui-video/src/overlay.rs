@@ -1478,23 +1478,55 @@ fn push_cubic_bezier_samples(out: &mut Vec<Pos2>, p0: Pos2, p1: Pos2, p2: Pos2, 
     }
 }
 
+fn draw_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke, dash: f32, gap: f32) {
+    let step = (dash + gap).max(2.0);
+    let mut x = rect.left();
+    while x < rect.right() {
+        let x1 = (x + dash).min(rect.right());
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x1, rect.top())],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(x, rect.bottom()), Pos2::new(x1, rect.bottom())],
+            stroke,
+        );
+        x += step;
+    }
+    let mut y = rect.top();
+    while y < rect.bottom() {
+        let y1 = (y + dash).min(rect.bottom());
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.left(), y1)],
+            stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(rect.right(), y), Pos2::new(rect.right(), y1)],
+            stroke,
+        );
+        y += step;
+    }
+}
+
 fn paint_overscan_mask(painter: &egui::Painter, video_rect: Rect, palette: &Palette, inv_ppp: f32) {
     // SMPTE/EBU broadcast safe zones: 5% Action Safe (90%) and 10% Title Safe (80%).
     let action_inset = Vec2::new(video_rect.width() * 0.05, video_rect.height() * 0.05);
     let title_inset = Vec2::new(video_rect.width() * 0.10, video_rect.height() * 0.10);
     let action_rect = video_rect.shrink2(action_inset);
     let title_rect = video_rect.shrink2(title_inset);
-    painter.rect_stroke(
+    draw_dashed_rect(
+        painter,
         action_rect,
-        0.0,
-        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 160)),
-        egui::StrokeKind::Inside,
+        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 175)),
+        6.0,
+        4.0,
     );
-    painter.rect_stroke(
+    draw_dashed_rect(
+        painter,
         title_rect,
-        0.0,
-        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.warning), 160)),
-        egui::StrokeKind::Inside,
+        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.warning), 175)),
+        6.0,
+        4.0,
     );
 }
 

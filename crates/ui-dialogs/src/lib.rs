@@ -21,6 +21,7 @@
 pub mod assistants;
 pub mod audio_eq;
 pub mod properties_help;
+pub mod tools_dialogs;
 
 pub use assistants::{
     ResampleExtraState, StylingAssistantState, TranslationAssistantState,
@@ -34,11 +35,14 @@ pub use properties_help::{
     HelpTopic, PropertiesExtraState, show_help_dialog, show_properties_dialog,
     show_unsaved_changes_prompt,
 };
+pub use tools_dialogs::{
+    FrameCheckDialogState, FrameCheckRow, TransformFramerateDialogState, UpdateCheckerUiState,
+};
 
 use commands::CommandRegistry;
 use dialogs_model::{
-    DialogFieldKind, DialogsState, FontsCheckAction, JumpToMode, SelectActionKind, SelectMatchKind,
-    ShiftAffectKind, ShiftDirectionKind, ShiftModeKind, ShiftTargetKind, StyleManagerAction,
+    DialogsState, FontsCheckAction, JumpToMode, ShiftAffectKind, ShiftDirectionKind, ShiftModeKind,
+    ShiftTargetKind, StyleManagerAction,
 };
 use egui::{
     Color32, Galley, RichText, Role, ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
@@ -162,6 +166,7 @@ pub trait StylePreviewRenderer {
 pub enum ActiveDialog {
     ShiftTimes,
     TimingPostProcessor,
+    TransformFramerate,
     Find,
     FindReplace,
     SelectLines,
@@ -190,9 +195,11 @@ pub enum ActiveDialog {
     SortLines,
     VideoDetails,
     DummyVideo,
+    FrameCheck,
     Export,
     AudioEqualizer,
     OpenAutosave,
+    UpdateChecker,
     Help(HelpTopic),
     UnsavedChangesPrompt,
 }
@@ -204,9 +211,10 @@ impl ActiveDialog {
         let (key, fallback) = match self {
             Self::ShiftTimes => ("dlg-shift-title", "Shift Times"),
             Self::TimingPostProcessor => ("dlg-tpp-title", "Timing Post-Processor"),
+            Self::TransformFramerate => ("dlg-tfps-title", "Transform Framerate"),
             Self::Find => ("dlg-find-only-title", "Find"),
             Self::FindReplace => ("dlg-find-title", "Replace"),
-            Self::SelectLines => ("dlg-select-title", "Select Lines"),
+            Self::SelectLines => ("dlg-select-title", "Select"),
             Self::Resample => ("dlg-resample-title", "Resample Resolution"),
             Self::StylingAssistant => ("dlg-styling-assistant-title", "Styling assistant"),
             Self::TranslationAssistant => {
@@ -236,9 +244,12 @@ impl ActiveDialog {
             Self::SortLines => ("dlg-sort-title", "Sort Lines"),
             Self::VideoDetails => ("dlg-video-details-title", "Video Details"),
             Self::DummyVideo => ("dlg-dummy-video-title", "Dummy video options"),
+            Self::FrameCheck => ("dlg-frame-check-title", "Frame Accuracy Check"),
             Self::Export => ("dlg-export-title", "Export"),
             Self::AudioEqualizer => ("dlg-eq-title", "Audio Equalizer"),
             Self::OpenAutosave => ("dlg-autosave-title", "Open autosave file"),
+            Self::UpdateChecker => ("update-title", "Check for Updates"),
+            Self::Help(HelpTopic::Overview) => ("dlg-help-overview-title", "Help · Overview"),
             Self::Help(HelpTopic::Properties) => {
                 ("dlg-help-properties-title", "Help · Script Properties")
             }
@@ -260,6 +271,12 @@ impl ActiveDialog {
             }
             Self::Help(HelpTopic::ResampleResolution) => {
                 ("dlg-help-resample-title", "Help · Resample Resolution")
+            }
+            Self::Help(HelpTopic::ShiftTimes) => ("dlg-help-shift-title", "Help · Shift Times"),
+            Self::Help(HelpTopic::Tpp) => ("dlg-help-tpp-title", "Help · Timing Post-Processor"),
+            Self::Help(HelpTopic::SelectLines) => ("dlg-help-select-title", "Help · Select"),
+            Self::Help(HelpTopic::KaraokeTemplater) => {
+                ("dlg-help-kara-title", "Help · Karaoke Templater")
             }
             Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
         };
@@ -286,6 +303,8 @@ impl ActiveDialog {
             | Self::TranslationAssistant
             | Self::VideoDetails
             | Self::AudioEqualizer
+            | Self::FrameCheck
+            | Self::UpdateChecker
             | Self::Help(_) => true,
             Self::UnsavedChangesPrompt
             | Self::MismatchPrompt
@@ -304,6 +323,7 @@ impl ActiveDialog {
             | Self::HlouisSelectByStyle
             | Self::ShiftTimes
             | Self::TimingPostProcessor
+            | Self::TransformFramerate
             | Self::SelectLines => false,
         }
     }
@@ -318,6 +338,10 @@ impl ActiveDialog {
             Self::AudioEqualizer => Vec2::new(720.0, 440.0),
             Self::OpenAutosave => Vec2::new(680.0, 380.0),
             Self::Properties => Vec2::new(500.0, 520.0),
+            Self::SelectLines => Vec2::new(360.0, 495.0),
+            Self::FrameCheck => Vec2::new(560.0, 380.0),
+            Self::UpdateChecker => Vec2::new(480.0, 340.0),
+            Self::TransformFramerate => Vec2::new(400.0, 265.0),
             Self::Help(_) => Vec2::new(520.0, 380.0),
             Self::UnsavedChangesPrompt => Vec2::new(420.0, 160.0),
             Self::Export => Vec2::new(400.0, 390.0),
@@ -360,11 +384,15 @@ pub enum DialogAction {
     Close,
     ApplyShiftTimes,
     ApplyTpp,
+    ApplyTransformFramerate,
     FindNext,
     ReplaceOne,
     ReplaceAll,
     ApplySelectLines,
+    ApplySelectLinesKeepOpen,
     ApplyResample,
+    RunFrameCheck,
+    CheckUpdatesNow,
     StyleManager(StyleManagerAction),
     ApplyStyleEditor,
     ApplyProperties,
@@ -512,6 +540,9 @@ pub struct DialogHostState {
     pub resample_extra: ResampleExtraState,
     pub styling_assistant: StylingAssistantState,
     pub translation_assistant: TranslationAssistantState,
+    pub transform_fps: TransformFramerateDialogState,
+    pub frame_check: FrameCheckDialogState,
+    pub update_checker: UpdateCheckerUiState,
     // Jump To live Frame <-> h:mm:ss.cc state
     pub jump_to_fps: f64,
     jump_to_frame_text: String,
@@ -584,6 +615,9 @@ impl DialogHostState {
             resample_extra: ResampleExtraState::default(),
             styling_assistant: StylingAssistantState::default(),
             translation_assistant: TranslationAssistantState::default(),
+            transform_fps: TransformFramerateDialogState::default(),
+            frame_check: FrameCheckDialogState::default(),
+            update_checker: UpdateCheckerUiState::default(),
             jump_to_fps: 24_000.0 / 1_001.0,
             jump_to_frame_text: "0".to_owned(),
             jump_to_time_text: "0:00:00.00".to_owned(),
@@ -619,32 +653,6 @@ fn color_swatch_row(ui: &mut Ui, label: &str, rgba_arr: &mut [u8; 4], border: Co
             info.label = Some(format!("{trimmed} Alpha"));
             info
         });
-    });
-}
-
-fn field_kind_radios(ui: &mut Ui, field: &mut DialogFieldKind, catalog: &Catalog) {
-    ui.horizontal(|ui| {
-        ui.label(catalog.get("dlg-field-label").unwrap_or("Field:"));
-        ui.radio_value(
-            field,
-            DialogFieldKind::Text,
-            catalog.get("dlg-field-text").unwrap_or("Text"),
-        );
-        ui.radio_value(
-            field,
-            DialogFieldKind::Style,
-            catalog.get("dlg-field-style").unwrap_or("Style"),
-        );
-        ui.radio_value(
-            field,
-            DialogFieldKind::Actor,
-            catalog.get("dlg-field-actor").unwrap_or("Actor"),
-        );
-        ui.radio_value(
-            field,
-            DialogFieldKind::Effect,
-            catalog.get("dlg-field-effect").unwrap_or("Effect"),
-        );
     });
 }
 
@@ -1148,50 +1156,16 @@ pub fn show_active_dialog(
             out = assistants::show_find_or_replace_dialog(ui, host, palette, catalog, true);
         }
         ActiveDialog::SelectLines => {
-            let d = &mut host.models.select_lines;
-            ui.horizontal(|ui| {
-                let lbl = ui.label("Match text:");
-                let resp = ui.text_edit_singleline(&mut d.pattern).labelled_by(lbl.id);
-                focus_first_on_open(ui, ActiveDialog::SelectLines, &resp);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Mode:");
-                ui.radio_value(&mut d.mode, SelectMatchKind::Contains, "Contains");
-                ui.radio_value(&mut d.mode, SelectMatchKind::Exact, "Exact");
-                ui.radio_value(&mut d.mode, SelectMatchKind::Regex, "Regex");
-            });
-            field_kind_radios(ui, &mut d.field, catalog);
-            ui.horizontal(|ui| {
-                ui.label("Action:");
-                ui.radio_value(&mut d.action, SelectActionKind::Set, "Set");
-                ui.radio_value(&mut d.action, SelectActionKind::Add, "Add");
-                ui.radio_value(&mut d.action, SelectActionKind::Subtract, "Subtract");
-                ui.radio_value(&mut d.action, SelectActionKind::Intersect, "Intersect");
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut d.match_dialogue, "Dialogue");
-                ui.checkbox(&mut d.match_comments, "Comments");
-                ui.checkbox(&mut d.case_sensitive, "Case sensitive");
-                ui.checkbox(&mut d.invert, "Invert selection");
-            });
-            let valid = d.validate().is_ok();
-            let err_msg = d.validate().err().map(|e| e.to_string());
-            reserved_status_slot(ui, 18.0, |ui| {
-                if let Some(msg) = err_msg {
-                    ui.colored_label(rgba(palette.error), msg);
-                }
-            });
-            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
-                ui,
-                [(ok_lbl, valid, true), (cancel_lbl, true, false)],
-            );
-            if ok_c {
-                out = Some(DialogAction::ApplySelectLines);
-            } else if canc_c {
-                out = Some(DialogAction::Close);
-            }
+            out = tools_dialogs::show_select_lines_dialog(ui, host, palette, catalog);
+        }
+        ActiveDialog::TransformFramerate => {
+            out = tools_dialogs::show_transform_framerate_dialog(ui, host, catalog);
+        }
+        ActiveDialog::FrameCheck => {
+            out = tools_dialogs::show_frame_check_dialog(ui, host, palette, catalog);
+        }
+        ActiveDialog::UpdateChecker => {
+            out = tools_dialogs::show_update_checker_dialog(ui, host, palette, catalog);
         }
         ActiveDialog::Resample => {
             out = assistants::show_resample_dialog(ui, host, palette, catalog);
@@ -2270,6 +2244,14 @@ pub fn show_active_dialog(
                 out = match active {
                     ActiveDialog::ShiftTimes => Some(DialogAction::ApplyShiftTimes),
                     ActiveDialog::TimingPostProcessor => Some(DialogAction::ApplyTpp),
+                    ActiveDialog::TransformFramerate => {
+                        let tf = &host.transform_fps;
+                        (tf.input_fps.is_finite()
+                            && tf.input_fps > 0.0
+                            && tf.output_fps.is_finite()
+                            && tf.output_fps > 0.0)
+                            .then_some(DialogAction::ApplyTransformFramerate)
+                    }
                     ActiveDialog::Find | ActiveDialog::FindReplace => {
                         host.models.find_replace.validate().ok().map(|()| {
                             host.models.find_replace.push_history();
@@ -2341,11 +2323,13 @@ pub fn show_active_dialog(
                     | ActiveDialog::SortLines
                     | ActiveDialog::VideoDetails
                     | ActiveDialog::DummyVideo
+                    | ActiveDialog::FrameCheck
                     | ActiveDialog::Export
                     | ActiveDialog::AudioEqualizer
                     | ActiveDialog::StylingAssistant
                     | ActiveDialog::TranslationAssistant
-                    | ActiveDialog::OpenAutosave => None,
+                    | ActiveDialog::OpenAutosave
+                    | ActiveDialog::UpdateChecker => None,
                 };
             } else if esc_pressed
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -2433,6 +2417,7 @@ mod tests {
         let all_dialogs = [
             ActiveDialog::ShiftTimes,
             ActiveDialog::TimingPostProcessor,
+            ActiveDialog::TransformFramerate,
             ActiveDialog::Find,
             ActiveDialog::FindReplace,
             ActiveDialog::SelectLines,
@@ -2452,11 +2437,14 @@ mod tests {
             ActiveDialog::About,
             ActiveDialog::LogWindow,
             ActiveDialog::DummyVideo,
+            ActiveDialog::FrameCheck,
+            ActiveDialog::UpdateChecker,
             ActiveDialog::HlouisSelectByStyle,
             ActiveDialog::HlouisCleanWhitespace,
             ActiveDialog::KaraokeTemplater,
             ActiveDialog::TemplateDoctor,
             ActiveDialog::AudioEqualizer,
+            ActiveDialog::Help(HelpTopic::Overview),
             ActiveDialog::Help(HelpTopic::Properties),
             ActiveDialog::Help(HelpTopic::Attachments),
             ActiveDialog::Help(HelpTopic::FontsCollector),
@@ -2465,6 +2453,10 @@ mod tests {
             ActiveDialog::Help(HelpTopic::StylingAssistant),
             ActiveDialog::Help(HelpTopic::TranslationAssistant),
             ActiveDialog::Help(HelpTopic::ResampleResolution),
+            ActiveDialog::Help(HelpTopic::ShiftTimes),
+            ActiveDialog::Help(HelpTopic::Tpp),
+            ActiveDialog::Help(HelpTopic::SelectLines),
+            ActiveDialog::Help(HelpTopic::KaraokeTemplater),
             ActiveDialog::UnsavedChangesPrompt,
         ];
         let themes = [
@@ -3045,5 +3037,158 @@ mod tests {
             !DialogHostState::default().kara_run_doctor_first,
             "Karaoke Templater must run without Template Doctor aborting by default"
         );
+    }
+
+    #[test]
+    fn select_dialog_matches_aegisub_groups_footer_and_keep_open_apply() {
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        assert_eq!(ActiveDialog::SelectLines.title(&cat), "Select");
+        let vi = Catalog::for_locale(Locale::Vi);
+        assert_eq!(ActiveDialog::SelectLines.title(&vi), "Chọn dòng");
+        assert!(!ActiveDialog::SelectLines.is_resizable());
+        assert_eq!(
+            ActiveDialog::SelectLines.default_size(),
+            Vec2::new(360.0, 495.0)
+        );
+
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        state.borrow_mut().0.open = Some(ActiveDialog::SelectLines);
+        let state_ui = Rc::clone(&state);
+        let mut h = Harness::builder()
+            .with_size(ActiveDialog::SelectLines.default_size())
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = state_ui.borrow_mut();
+                let (ref mut host, ref mut settings, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat) {
+                    *last = Some(act);
+                }
+            });
+        h.run();
+
+        for group in [
+            "Match",
+            "Mode",
+            "In Field",
+            "Match dialogues/comments",
+            "Action",
+            "Matches",
+            "Doesn't Match",
+            "Match case",
+            "Exact match",
+            "Contains",
+            "Regular Expression match",
+            "Dialogues",
+            "Comments",
+            "Set selection",
+            "Add to selection",
+            "Subtract from selection",
+            "Intersect with selection",
+            "Apply",
+            "Help",
+        ] {
+            assert!(
+                h.query_by_label(group).is_some(),
+                "missing Select label `{group}`"
+            );
+        }
+
+        h.get_by_label("Apply").click();
+        h.run();
+        assert_eq!(
+            state.borrow().2,
+            Some(DialogAction::ApplySelectLinesKeepOpen)
+        );
+        assert_eq!(
+            state.borrow().0.open,
+            Some(ActiveDialog::SelectLines),
+            "Apply must keep Select dialog open"
+        );
+
+        state.borrow_mut().2 = None;
+        h.get_by_label("Help").click();
+        h.run();
+        assert_eq!(
+            state.borrow().2,
+            Some(DialogAction::OpenHelp(HelpTopic::SelectLines))
+        );
+    }
+
+    #[test]
+    fn transform_fps_frame_check_and_update_dialogs_emit_expected_actions() {
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        let state_ui = Rc::clone(&state);
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(620.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = state_ui.borrow_mut();
+                let (ref mut host, ref mut settings, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat) {
+                    *last = Some(act);
+                }
+            });
+
+        // 1. Transform Framerate
+        state.borrow_mut().0.open = Some(ActiveDialog::TransformFramerate);
+        h.run();
+        h.get_by_label("Reverse (swap Input/Output)").click();
+        h.run();
+        assert!((state.borrow().0.transform_fps.input_fps - 25.0).abs() < 1e-4);
+        h.get_by_label("OK").click();
+        h.run();
+        assert_eq!(
+            state.borrow().2,
+            Some(DialogAction::ApplyTransformFramerate)
+        );
+
+        // 2. Frame Check
+        {
+            let mut g = state.borrow_mut();
+            g.2 = None;
+            g.0.frame_check.video_loaded = true;
+            g.0.open = Some(ActiveDialog::FrameCheck);
+        }
+        h.run();
+        h.get_by_label("Run Check").click();
+        h.run();
+        assert_eq!(state.borrow().2, Some(DialogAction::RunFrameCheck));
+
+        // 3. Update Checker (opt-in disabled initially -> enable -> Check Now)
+        {
+            let mut g = state.borrow_mut();
+            g.2 = None;
+            g.0.open = Some(ActiveDialog::UpdateChecker);
+        }
+        h.run();
+        assert!(!state.borrow().0.update_checker.dialog.opt_in);
+        h.get_by_label("Enable optional update checks (GitHub Releases)")
+            .click();
+        h.run();
+        assert!(state.borrow().0.update_checker.dialog.opt_in);
+        h.get_by_label("Check Now").click();
+        h.run();
+        assert_eq!(state.borrow().2, Some(DialogAction::CheckUpdatesNow));
     }
 }
