@@ -60,7 +60,7 @@ pub use bestsource::{
     BestSourceAudio, BestSourceOptions, BestSourceProvider, DisplayFrame, IndexCache, PlanarFormat,
     PlanarFrame, track_types,
 };
-pub use ffi::bestsource::{DisplayPlane, PartialIndex};
+pub use ffi::bestsource::{AudioTrackDesc, DisplayPlane, PartialIndex, list_audio_tracks};
 pub use ffi::win::{
     PreviewPresence, ThreadPriority, process_cpu_time, process_memory_bytes,
     set_current_process_high_qos, set_current_thread_eco_qos, set_current_thread_priority,
@@ -104,6 +104,19 @@ impl MediaError {
             Self::BestSource(msg)
                 if msg.contains("could not create a D3D11VA")
                     || msg.contains("D3D11VA is disabled for this file")
+                    || msg.contains("does not support device type")
+                    || msg.contains("could not decode the first D3D11VA preview frame")
+                    || msg.contains("Failed to create a ")
+        )
+    }
+
+    /// Returns `true` when the active hardware backend does not support this video codec
+    /// (software-only formats such as FFV1 or `DivX3`), so playback should remain quietly on SW.
+    #[must_use]
+    pub fn is_unsupported_hardware_codec(&self) -> bool {
+        matches!(
+            self,
+            Self::BestSource(msg) if msg.contains("does not support device type")
         )
     }
 }
@@ -838,5 +851,67 @@ mod tests {
             rgba.len(),
             (info.width as usize) * (info.height as usize) * 4
         );
+    }
+
+    #[test]
+    fn media_error_classifies_permanent_hardware_errors_and_unsupported_codecs() {
+        let unsupported = MediaError::BestSource(
+            "Codec msmpeg4v3 does not support device type d3d11va".to_owned(),
+        );
+        assert!(unsupported.is_permanent_hardware_error());
+        assert!(unsupported.is_unsupported_hardware_codec());
+
+        let first_frame_fail =
+            MediaError::BestSource("could not decode the first D3D11VA preview frame".to_owned());
+        assert!(first_frame_fail.is_permanent_hardware_error());
+        assert!(!first_frame_fail.is_unsupported_hardware_codec());
+
+        let create_fail =
+            MediaError::BestSource("Failed to create a D3D11VA decoder context".to_owned());
+        assert!(create_fail.is_permanent_hardware_error());
+        assert!(!create_fail.is_unsupported_hardware_codec());
+
+        let transient = MediaError::BestSource("D3D11VA transient frame seek mismatch".to_owned());
+        assert!(!transient.is_permanent_hardware_error());
+        assert!(!transient.is_unsupported_hardware_codec());
+    }
+
+    #[test]
+    fn audio_track_desc_display_label_formats_cleanly_with_and_without_optional_fields() {
+        let full = AudioTrackDesc {
+            stream_index: 1,
+            channels: 6,
+            sample_rate: 48_000,
+            is_default: true,
+            codec: "opus".to_owned(),
+            language: "jpn".to_owned(),
+            title: "Japanese - Opus 5.1".to_owned(),
+        };
+        assert_eq!(
+            full.display_label(1),
+            "#1: Japanese - Opus 5.1 [jpn] (opus, 6ch, 48 kHz)"
+        );
+
+        let minimal = AudioTrackDesc {
+            stream_index: 2,
+            channels: 0,
+            sample_rate: 0,
+            is_default: false,
+            codec: "aac".to_owned(),
+            language: String::new(),
+            title: String::new(),
+        };
+        assert_eq!(minimal.display_label(2), "#2 (aac)");
+
+        let fractional_rate = AudioTrackDesc {
+            stream_index: 3,
+            channels: 2,
+            sample_rate: 44_100,
+            is_default: false,
+            codec: String::new(),
+            language: "eng".to_owned(),
+            title: String::new(),
+        };
+        assert_eq!(fractional_rate.display_label(3), "#3 [eng] (2ch, 44.1 kHz)");
     }
 }

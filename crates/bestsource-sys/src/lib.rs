@@ -79,6 +79,32 @@ pub struct bs_video_props {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct bs_audio_track_info {
+    pub stream_index: c_int,
+    pub channels: c_int,
+    pub sample_rate: c_int,
+    pub is_default: c_int,
+    pub codec: [c_char; 32],
+    pub language: [c_char; 16],
+    pub title: [c_char; 128],
+}
+
+impl Default for bs_audio_track_info {
+    fn default() -> Self {
+        Self {
+            stream_index: 0,
+            channels: 0,
+            sample_rate: 0,
+            is_default: 0,
+            codec: [0; 32],
+            language: [0; 16],
+            title: [0; 128],
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct bs_audio_props {
     pub track: c_int,
@@ -126,6 +152,13 @@ unsafe extern "C" {
     pub fn bs_track_list(
         path_utf8: *const c_char,
         media_types: *mut c_int,
+        cap: c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_audio_track_list(
+        path_utf8: *const c_char,
+        out: *mut bs_audio_track_info,
         cap: c_int,
         err: *mut c_char,
         err_len: usize,
@@ -342,6 +375,14 @@ unsafe extern "C" {
     pub fn bs_quick_last_exact(q: *const bs_quick, frame: i64) -> c_int;
     pub fn bs_stream_audio_open(
         path: *const c_char,
+        out: *mut *mut bs_stream_audio,
+        props: *mut bs_audio_props,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_stream_audio_open_track(
+        path: *const c_char,
+        track: c_int,
         out: *mut *mut bs_stream_audio,
         props: *mut bs_audio_props,
         err: *mut c_char,

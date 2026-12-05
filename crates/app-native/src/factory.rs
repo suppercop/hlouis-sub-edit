@@ -3,7 +3,9 @@
 use crate::audio::NativeAudio;
 use crate::audio_control::NativeAudioControl;
 use crate::video::{AudioGate, NativeVideo};
-use app_core::media::{AudioProvider, FileDialogs, MediaFactory, PickKind, VideoProvider};
+use app_core::media::{
+    AudioProvider, AudioTrackEntry, FileDialogs, MediaFactory, PickKind, VideoProvider,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -72,6 +74,38 @@ impl MediaFactory for NativeFactory {
     ) -> Result<Box<dyn AudioProvider>, String> {
         Ok(Box::new(NativeAudio::stream_with_control(
             path,
+            ctx,
+            self.audio_control.clone(),
+        )?))
+    }
+
+    fn list_audio_tracks(&self, path: &Path) -> Result<Vec<AudioTrackEntry>, String> {
+        let tracks = media::list_audio_tracks(path).map_err(|e| e.to_string())?;
+        Ok(tracks
+            .into_iter()
+            .enumerate()
+            .map(|(idx, track)| AudioTrackEntry {
+                label: track.display_label(idx + 1),
+                stream_index: track.stream_index,
+                channels: track.channels,
+                sample_rate: track.sample_rate,
+                codec: track.codec,
+                language: track.language,
+                title: track.title,
+                is_default: track.is_default,
+            })
+            .collect())
+    }
+
+    fn open_audio_track(
+        &mut self,
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+    ) -> Result<Box<dyn AudioProvider>, String> {
+        Ok(Box::new(NativeAudio::stream_track_with_control(
+            path,
+            track,
             ctx,
             self.audio_control.clone(),
         )?))

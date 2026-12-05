@@ -730,11 +730,13 @@ impl WorkerState {
                 return Err(media::MediaError::Cancelled.to_string());
             }
             Err(err) => {
-                if let Some(evt_tx) = evt_tx {
-                    if err.is_permanent_hardware_error() {
-                        self.hardware_failed = true;
-                    }
-                    self.discard_lookahead();
+                if err.is_permanent_hardware_error() {
+                    self.hardware_failed = true;
+                }
+                self.discard_lookahead();
+                if let Some(evt_tx) = evt_tx
+                    && !err.is_unsupported_hardware_codec()
+                {
                     let _ = evt_tx.send(PlayerEvent::HardwareFallback(err.to_string()));
                 }
                 return Ok(None);
@@ -1693,6 +1695,7 @@ fn handle_open_video(
     state.current_video_path = None;
     // Closing the previous file cancels its background index (HybridVideo::drop).
     state.video = None;
+    state.hardware_failed = false;
     state.audio_reported = false;
     state.buffer_pool.clear();
     state.buffer_pool.shrink_to_fit();
@@ -2886,5 +2889,89 @@ mod tests {
         assert!(state.lookahead.is_empty());
         assert!(state.clean_paused_cache.is_empty());
         assert_eq!(state.buffer_pool.len(), 1);
+    }
+
+    #[test]
+    fn unsupported_hardware_codec_disables_hardware_quietly_without_fallback_notice() {
+        let exe = std::env::var_os("HLOUIS_FFMPEG").map_or_else(
+            || {
+                let root = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
+                    || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    PathBuf::from,
+                );
+                root.join("tools/ffmpeg.exe")
+            },
+            PathBuf::from,
+        );
+        if !exe.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let path = dir.path().join("sw_only_ffv1.avi");
+        assert!(
+            std::process::Command::new(exe)
+                .args([
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x64:rate=25:duration=0.4",
+                    "-c:v",
+                    "ffv1",
+                ])
+                .arg(&path)
+                .status()
+                .expect("generate ffv1 fixture")
+                .success()
+        );
+
+        let options = HybridOptions {
+            bestsource: media::BestSourceOptions {
+                cache: media::IndexCache::Disabled,
+                ..Default::default()
+            },
+            index_audio: false,
+            store: None,
+            ..HybridOptions::default()
+        };
+        let mut video = HybridVideo::open(&path, &options, &AtomicBool::new(false), |_, _| {})
+            .expect("open ffv1");
+        assert!(matches!(video.wait_upgrade(), UpgradeStatus::Switched));
+
+        let mut state = test_state();
+        state.video = Some(video);
+        state.hardware = true;
+        state.hardware_failed = false;
+
+        let (tx, rx) = mpsc::channel();
+        let res = state.decode_hardware(0, false, Some(&tx));
+        assert!(
+            res.expect("decode_hardware should fall back cleanly")
+                .is_none()
+        );
+        if state.hardware_failed {
+            // Permanent hardware disable for software-only codecs must NOT emit a fallback banner.
+            assert!(
+                !matches!(rx.try_recv(), Ok(PlayerEvent::HardwareFallback(_))),
+                "unsupported hardware codec must stay silently on software without HardwareFallback event"
+            );
+        }
+
+        // Opening a new video resets `hardware_failed` before D3D11 prewarm.
+        let latest = AtomicU64::new(2);
+        let queued = AtomicUsize::new(0);
+        let cancel = Arc::new(AtomicBool::new(true));
+        handle_open_video(
+            &path,
+            1,
+            &cancel,
+            &mut state,
+            &tx,
+            &latest,
+            &queued,
+            &egui::Context::default(),
+        );
+        assert!(!state.hardware_failed);
     }
 }

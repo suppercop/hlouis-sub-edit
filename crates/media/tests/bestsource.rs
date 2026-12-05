@@ -1949,3 +1949,148 @@ fn mpeg2_open_gop_d3d11_and_sw_seeks_match_sequential() {
         }
     }
 }
+
+fn measure_pcm_ch0_hz(raw: &[u8], info: &media::AudioInfo) -> f64 {
+    let f32_samples = interleaved_bytes_to_f32(raw, info);
+    let ch = usize::try_from(info.channels).expect("channels").max(1);
+    let mut up_crossings = 0usize;
+    let mut prev = 0.0f32;
+    let mut frames_counted = 0usize;
+    for (idx, chunk) in f32_samples.chunks_exact(ch).enumerate() {
+        let cur = chunk[0];
+        if idx > 0 && prev <= 0.0 && cur > 0.0 {
+            up_crossings += 1;
+        }
+        prev = cur;
+        frames_counted += 1;
+    }
+    let dur_s = frames_counted as f64 / f64::from(info.sample_rate.max(1));
+    if dur_s > 0.0 {
+        up_crossings as f64 / dur_s
+    } else {
+        0.0
+    }
+}
+
+fn build_multi_audio_clip(clip: &Path) {
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=64x64:r=24:d=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:sample_rate=48000:duration=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:sample_rate=48000:duration=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=1320:sample_rate=44100:duration=3",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-map",
+        "3:a",
+        "-c:v",
+        "libopenh264",
+        "-c:a:0",
+        "aac",
+        "-ac:a:0",
+        "2",
+        "-c:a:1",
+        "libopus",
+        "-ac:a:1",
+        "2",
+        "-c:a:2",
+        "aac",
+        "-ac:a:2",
+        "2",
+        "-metadata:s:a:0",
+        "language=jpn",
+        "-metadata:s:a:0",
+        "title=Dialogue 2.0",
+        "-metadata:s:a:1",
+        "language=eng",
+        "-metadata:s:a:1",
+        "title=Commentary",
+        "-metadata:s:a:2",
+        "language=und",
+        "-metadata:s:a:2",
+        "title=Instrumental",
+        "-disposition:a:0",
+        "default",
+        clip.to_str().expect("clip path"),
+    ]);
+}
+
+#[test]
+fn list_audio_tracks_and_open_track_select_distinct_streams_sequential_and_seek() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("multi-audio-tracks");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let clip = dir.join("multi.mkv");
+    build_multi_audio_clip(&clip);
+
+    let tracks = media::list_audio_tracks(&clip).expect("list audio tracks");
+    assert_eq!(tracks.len(), 3, "expected 3 audio streams in MKV");
+    assert_eq!(tracks[0].language, "jpn");
+    assert_eq!(tracks[0].title, "Dialogue 2.0");
+    assert!(tracks[0].is_default);
+    assert_eq!(tracks[0].codec, "aac");
+    assert_eq!(tracks[0].sample_rate, 48_000);
+    assert_eq!(tracks[1].language, "eng");
+    assert_eq!(tracks[1].title, "Commentary");
+    assert_eq!(tracks[1].codec, "opus");
+    assert_eq!(tracks[1].sample_rate, 48_000);
+    assert_eq!(tracks[2].title, "Instrumental");
+    assert_eq!(tracks[2].codec, "aac");
+    assert_eq!(tracks[2].sample_rate, 44_100);
+    assert!(
+        tracks[0]
+            .display_label(1)
+            .starts_with("#1: Dialogue 2.0 [jpn]")
+    );
+
+    let expected_hz = [220.0_f64, 660.0_f64, 1_320.0_f64];
+    for (idx, (desc, want_hz)) in tracks.iter().zip(expected_hz.iter()).enumerate() {
+        let mut stream =
+            media::StreamingAudio::open_track(&clip, desc.stream_index).expect("open track");
+        let info = stream.info().clone();
+        assert_eq!(info.track, desc.stream_index, "resolved track index #{idx}");
+
+        let half_sec = usize::try_from(info.sample_rate / 2).expect("half sec");
+        let mut raw = Vec::new();
+        // Skip first 4,096 frames so codec priming ramps do not skew frequency measurement.
+        let _ = stream.read(4_096, &mut raw).expect("warm read");
+        let got = stream.read(half_sec, &mut raw).expect("seq read");
+        assert!(got > half_sec / 2);
+        let seq_hz = measure_pcm_ch0_hz(&raw, &info);
+        assert!(
+            (seq_hz - want_hz).abs() < 35.0,
+            "track #{idx} sequential hz {seq_hz} != expected {want_hz}"
+        );
+
+        // Seek to ~1.5 s and confirm distinct frequency holds across seek.
+        let target = u64::from(info.sample_rate) * 3 / 2;
+        stream.seek(target).expect("track seek");
+        let got_seek = stream.read(half_sec, &mut raw).expect("seek read");
+        assert!(got_seek > half_sec / 2);
+        let seek_hz = measure_pcm_ch0_hz(&raw, &info);
+        assert!(
+            (seek_hz - want_hz).abs() < 35.0,
+            "track #{idx} seek hz {seek_hz} != expected {want_hz}"
+        );
+    }
+
+    assert!(media::StreamingAudio::open_track(&clip, 99).is_err());
+}

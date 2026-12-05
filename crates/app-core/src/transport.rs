@@ -183,6 +183,7 @@ impl EditorApp {
                     self.audio_path = Some(path.to_path_buf());
                     self.vad_cache.clear();
                     self.detach_audio_preserving_view_prefs();
+                    self.populate_audio_tracks(path);
                 }
                 Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
                 None => {}
@@ -200,6 +201,7 @@ impl EditorApp {
             self.audio_path = Some(path.to_path_buf());
             self.vad_cache.clear();
             self.detach_audio_preserving_view_prefs();
+            self.populate_audio_tracks(path);
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 self.notify_status(format!("Decoding audio {name} ..."));
             }
@@ -211,6 +213,69 @@ impl EditorApp {
                 "no native audio backend is available in this build".to_owned(),
             ))
         }
+    }
+
+    fn populate_audio_tracks(&mut self, path: &Path) {
+        let Ok(tracks) = self
+            .factory
+            .as_ref()
+            .map(|f| f.list_audio_tracks(path))
+            .transpose()
+        else {
+            return;
+        };
+        if let Some(entries) = tracks {
+            self.shell.audio_tracks = entries
+                .into_iter()
+                .map(|entry| (entry.stream_index, entry.label))
+                .collect();
+            self.shell.active_audio_track = self.shell.audio_tracks.first().map(|(idx, _)| *idx);
+        }
+    }
+
+    /// Switches the active container audio track to `stream_index`, preserving UI view prefs.
+    pub fn select_audio_track(
+        &mut self,
+        stream_index: i32,
+        ctx: &egui::Context,
+    ) -> Result<(), AppError> {
+        let path = self
+            .audio_path
+            .clone()
+            .or_else(|| self.video_path.clone())
+            .ok_or_else(|| AppError::Media("no audio or video source is open".to_owned()))?;
+        let Some(factory) = self.factory.as_mut() else {
+            return Err(AppError::Media(
+                "no native audio backend is available in this build".to_owned(),
+            ));
+        };
+        let audio = factory
+            .open_audio_track(&path, stream_index, ctx)
+            .map_err(AppError::Media)?;
+        self.stop_audio_only();
+        self.audio = Some(audio);
+        self.audio_path = Some(path);
+        self.vad_cache.clear();
+        let tracks = std::mem::take(&mut self.shell.audio_tracks);
+        self.detach_audio_preserving_view_prefs();
+        self.shell.audio_tracks = tracks;
+        self.shell.active_audio_track = Some(stream_index);
+        let label = self
+            .shell
+            .audio_tracks
+            .iter()
+            .find(|(idx, _)| *idx == stream_index)
+            .map_or_else(|| format!("#{stream_index}"), |(_, lbl)| lbl.clone());
+        let mut msg = String::new();
+        if !self.shell.catalog.format_into(
+            "status-audio-track-switched",
+            &[("track", label.as_str())],
+            &mut msg,
+        ) {
+            msg = format!("Audio track: {label}");
+        }
+        self.notify_status(msg);
+        Ok(())
     }
 
     /// Opens any supported media or subtitle file by extension (drag and drop / command line).
@@ -1486,6 +1551,11 @@ impl EditorApp {
             self.stage1_tracker.clear_redo();
         }
         self.handle_pending_commands(ctx, clock);
+        if let Some(track_idx) = self.shell.pending_audio_track_select.take()
+            && let Err(e) = self.select_audio_track(track_idx, ctx)
+        {
+            self.notify_error(format!("Audio track: {e}"));
+        }
 
         if let Some(act) = self.shell.last_video_action.take() {
             self.handle_video_action(act, clock);
@@ -2531,5 +2601,113 @@ mod debounce_tests {
         assert_eq!(vp.last_subtitle_epoch(), 1);
         vp.set_subtitles_with_epoch("stale".to_owned(), 1);
         assert_eq!(vp.last_subtitles(), "fresh");
+    }
+
+    #[test]
+    fn select_audio_track_reopens_requested_track_preserving_tracks_and_view_prefs() {
+        use crate::media::{AudioProvider, WavAudioProvider};
+
+        struct TrackSwitchFactory {
+            opened_tracks: Arc<Mutex<Vec<i32>>>,
+            tracks: Vec<crate::media::AudioTrackEntry>,
+        }
+
+        impl crate::media::MediaFactory for TrackSwitchFactory {
+            fn open_video(
+                &mut self,
+                _path: &Path,
+                _ctx: &egui::Context,
+                _ass_text: String,
+            ) -> Result<Box<dyn VideoProvider>, String> {
+                Ok(Box::new(DummyVideoProvider::new(64, 64, 24_000, 24)))
+            }
+
+            fn open_audio(
+                &mut self,
+                path: &Path,
+                ctx: &egui::Context,
+            ) -> Result<Box<dyn AudioProvider>, String> {
+                self.open_audio_track(path, -1, ctx)
+            }
+
+            fn list_audio_tracks(
+                &self,
+                _path: &Path,
+            ) -> Result<Vec<crate::media::AudioTrackEntry>, String> {
+                Ok(self.tracks.clone())
+            }
+
+            fn open_audio_track(
+                &mut self,
+                _path: &Path,
+                track: i32,
+                _ctx: &egui::Context,
+            ) -> Result<Box<dyn AudioProvider>, String> {
+                self.opened_tracks.lock().expect("lock").push(track);
+                Ok(Box::new(WavAudioProvider::synthetic(10_000, 48_000)))
+            }
+        }
+
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let tracks = vec![
+            crate::media::AudioTrackEntry {
+                stream_index: 1,
+                label: "#1: Stereo [jpn] (aac, 2ch, 48 kHz)".to_owned(),
+                channels: 2,
+                sample_rate: 48_000,
+                codec: "aac".to_owned(),
+                language: "jpn".to_owned(),
+                title: "Stereo".to_owned(),
+                is_default: true,
+            },
+            crate::media::AudioTrackEntry {
+                stream_index: 2,
+                label: "#2: Commentary [eng] (opus, 2ch, 48 kHz)".to_owned(),
+                channels: 2,
+                sample_rate: 48_000,
+                codec: "opus".to_owned(),
+                language: "eng".to_owned(),
+                title: "Commentary".to_owned(),
+                is_default: false,
+            },
+        ];
+
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(3));
+        app.factory = Some(Box::new(TrackSwitchFactory {
+            opened_tracks: Arc::clone(&opened),
+            tracks,
+        }));
+        let ctx = egui::Context::default();
+        app.open_audio(Path::new("multi-audio.mkv"), &ctx)
+            .expect("open audio");
+        assert_eq!(app.shell.active_audio_track, Some(1));
+        assert_eq!(app.shell.audio_tracks.len(), 2);
+
+        app.shell.audio.spectrum_mode = false;
+        app.shell.audio.h_zoom = 5.5;
+        app.shell.pending_audio_track_select = Some(2);
+        let clock = ManualClock(AtomicU64::new(0));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+
+        assert_eq!(*opened.lock().expect("lock"), vec![-1, 2]);
+        assert_eq!(app.shell.active_audio_track, Some(2));
+        assert_eq!(app.shell.audio_tracks.len(), 2);
+        assert!(!app.shell.audio.spectrum_mode);
+        assert!((app.shell.audio.h_zoom - 5.5).abs() < 1e-6);
+        assert!(app.shell.status_message.contains("Commentary"));
+
+        app.shell.pending_commands.push("audio/close".to_owned());
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(app.shell.audio_tracks, Vec::new());
+        assert_eq!(app.shell.active_audio_track, None);
     }
 }

@@ -1157,6 +1157,72 @@ extern "C" int bs_track_list(const char *path_utf8, int *media_types, int cap, c
     });
 }
 
+template <size_t N>
+static void CopyCStringSafe(char (&dst)[N], const char *src) noexcept {
+    static_assert(N > 0);
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    while (i + 1 < N && src[i] != '\0') {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+extern "C" int bs_audio_track_list(const char *path_utf8, bs_audio_track_info *out, int cap, char *err, size_t err_len) {
+    if (!path_utf8 || (cap > 0 && !out)) {
+        SetErr(err, err_len, "null argument");
+        return BS_ERR;
+    }
+    return Guard(err, err_len, [&]() -> int {
+        AVFormatContext *raw = nullptr;
+        if (avformat_open_input(&raw, path_utf8, nullptr, nullptr) < 0 || !raw)
+            throw BestSourceException("cannot open file to inspect audio tracks");
+        const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
+        const std::unique_ptr<AVFormatContext, decltype(close)> ctx(raw, close);
+
+        bool needs_probe = false;
+        for (unsigned i = 0; i < raw->nb_streams; ++i) {
+            const AVCodecParameters *par = raw->streams[i]->codecpar;
+            if (par && par->codec_type == AVMEDIA_TYPE_AUDIO &&
+                (par->sample_rate <= 0 || par->ch_layout.nb_channels <= 0)) {
+                needs_probe = true;
+                break;
+            }
+        }
+        if (needs_probe)
+            bs_shim_hooks::ProbeAudioStreamInfo(raw, -1);
+
+        int count = 0;
+        for (unsigned i = 0; i < raw->nb_streams; ++i) {
+            const AVStream *st = raw->streams[i];
+            const AVCodecParameters *par = st->codecpar;
+            if (!par || par->codec_type != AVMEDIA_TYPE_AUDIO)
+                continue;
+            if (out && count < cap) {
+                bs_audio_track_info &dst = out[count];
+                dst = {};
+                dst.stream_index = static_cast<int>(i);
+                dst.channels = par->ch_layout.nb_channels > 0 ? par->ch_layout.nb_channels : 0;
+                dst.sample_rate = par->sample_rate > 0 ? par->sample_rate : 0;
+                dst.is_default = (st->disposition & AV_DISPOSITION_DEFAULT) ? 1 : 0;
+                const char *codec_name =
+                    par->codec_id != AV_CODEC_ID_NONE ? avcodec_get_name(par->codec_id) : "";
+                CopyCStringSafe(dst.codec, codec_name);
+                const AVDictionaryEntry *lang = av_dict_get(st->metadata, "language", nullptr, 0);
+                CopyCStringSafe(dst.language, lang ? lang->value : nullptr);
+                const AVDictionaryEntry *title = av_dict_get(st->metadata, "title", nullptr, 0);
+                CopyCStringSafe(dst.title, title ? title->value : nullptr);
+            }
+            ++count;
+        }
+        return count;
+    });
+}
+
 extern "C" int bs_video_open_with_partial_and_scene(const char *path_utf8, int track, int threads, int cache_mode,
                                                     const char *cache_path_utf8, bs_partial_index *partial,
                                                     bs_progress_cb progress, void *progress_user,
@@ -1768,8 +1834,8 @@ struct bs_stream_audio {
     }
 };
 
-extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props,
-                                    char *err, size_t err_len) {
+extern "C" int bs_stream_audio_open_track(const char *path, int track, bs_stream_audio **out, bs_audio_props *props,
+                                          char *err, size_t err_len) {
     if (!path || !out || !props) {
         SetErr(err, err_len, "null argument");
         return BS_ERR;
@@ -1779,7 +1845,7 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
         ScopedAudioProbe probe;
         auto audio = std::make_unique<bs_stream_audio>();
         const std::map<std::string, std::string> options;
-        audio->decoder = std::make_unique<LWAudioDecoder>(CreateProbablyUTF8Path(path), -1, 2, options, 0.0);
+        audio->decoder = std::make_unique<LWAudioDecoder>(CreateProbablyUTF8Path(path), track, 2, options, 0.0);
         LWAudioProperties stream = {};
         audio->decoder->GetAudioProperties(stream);
         if (stream.TimeBase.Num <= 0 || stream.TimeBase.Den <= 0)
@@ -1841,6 +1907,11 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
         *out = audio.release();
         return BS_OK;
     });
+}
+
+extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props,
+                                    char *err, size_t err_len) {
+    return bs_stream_audio_open_track(path, -1, out, props, err, err_len);
 }
 
 extern "C" void bs_stream_audio_close(bs_stream_audio *audio) { delete audio; }
@@ -2250,7 +2321,8 @@ struct bs_quick {
         if (Last && Last->data[0] && LastExact && N > LastN && N - LastN <= 48) {
             // During hardware catch-up, decode skipped frames without transferring them to the CPU.
             // A packet-count mismatch is handled by the exact PTS check and the seek below.
-            if (bs_shim_hooks::D3D11Device() && S.StrictlyIncreasing && S.HasSkipMargin && N - LastN >= 10) {
+            if (bs_shim_hooks::D3D11Device() && S.StrictlyIncreasing && S.HasSkipMargin && N - LastN >= 10 &&
+                Dec->D3D11SkipMarginFrames() > 0) {
                 if (Dec->SkipNonRefD3D11(S.MarginPts, S.PrevTargetPts, N)) {
                     if (DecodeForwardExact(N, S.TargetPts))
                         return true;
@@ -2274,7 +2346,7 @@ struct bs_quick {
                 continue;
             }
             if (bs_shim_hooks::D3D11Device() && S.StrictlyIncreasing && S.HasSkipMargin &&
-                P != AV_NOPTS_VALUE && P < S.MarginPts) {
+                P != AV_NOPTS_VALUE && P < S.MarginPts && Dec->D3D11SkipMarginFrames() > 0) {
                 av_frame_free(&F);
                 if (Dec->SkipNonRefD3D11(S.MarginPts, S.PrevTargetPts, N)) {
                     AVFrame *Target = Dec->GetNextFrame();

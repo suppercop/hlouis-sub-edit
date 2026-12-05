@@ -84,9 +84,20 @@ typedef struct bs_audio_props {
 int bs_version(void);
 void bs_set_ffmpeg_log_level(int level);
 
+typedef struct bs_audio_track_info {
+    int stream_index;
+    int channels;
+    int sample_rate;
+    int is_default;
+    char codec[32];
+    char language[16];
+    char title[128];
+} bs_audio_track_info;
+
 /* Tracks in the file: returns the count (>= 0) or BS_ERR. `media_types` (AVMediaType per track)
    is filled up to `cap` entries when non-null. */
 int bs_track_list(const char *path_utf8, int *media_types, int cap, char *err, size_t err_len);
+int bs_audio_track_list(const char *path_utf8, bs_audio_track_info *out, int cap, char *err, size_t err_len);
 
 /* track < 0 means "the n-th video track" (-1 = first). cache_path may be NULL or "" for the
    default per-user cache. threads <= 0 means automatic. */
@@ -196,6 +207,8 @@ int bs_quick_last_exact(const bs_quick *q, int64_t frame);
 int bs_quick_enable_keyframe_preview(bs_quick *q);
 typedef struct bs_stream_audio bs_stream_audio;
 int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props, char *err, size_t err_len);
+int bs_stream_audio_open_track(const char *path, int track, bs_stream_audio **out, bs_audio_props *props,
+                               char *err, size_t err_len);
 void bs_stream_audio_close(bs_stream_audio *audio);
 int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char *err, size_t err_len);
 int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t frames, size_t *written, char *err, size_t err_len);

@@ -200,6 +200,119 @@ pub(crate) fn scan_packets(
     })
 }
 
+fn fixed_cstr(buf: &[c_char]) -> String {
+    // SAFETY: `c_char` and `u8` have identical layout and alignment (`1` byte).
+    let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
+
+/// Container-level audio stream metadata discovered without reading media packets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrackDesc {
+    pub stream_index: i32,
+    pub channels: u32,
+    pub sample_rate: u32,
+    pub is_default: bool,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+}
+
+impl AudioTrackDesc {
+    /// Human-readable track label for the Audio Track selection menu.
+    #[must_use]
+    pub fn display_label(&self, ordinal_1based: usize) -> String {
+        use std::fmt::Write;
+
+        let mut out = format!("#{ordinal_1based}");
+        let title = self.title.trim();
+        if !title.is_empty() {
+            let _ = write!(out, ": {title}");
+        }
+        let lang = self.language.trim();
+        if !lang.is_empty() {
+            let _ = write!(out, " [{lang}]");
+        }
+        let mut has_detail = false;
+        let codec = self.codec.trim();
+        if !codec.is_empty() {
+            out.push_str(" (");
+            out.push_str(codec);
+            has_detail = true;
+        }
+        if self.channels > 0 {
+            out.push_str(if has_detail { ", " } else { " (" });
+            let _ = write!(out, "{}ch", self.channels);
+            has_detail = true;
+        }
+        if self.sample_rate > 0 {
+            out.push_str(if has_detail { ", " } else { " (" });
+            if self.sample_rate.is_multiple_of(1_000) {
+                let _ = write!(out, "{} kHz", self.sample_rate / 1_000);
+            } else {
+                let _ = write!(out, "{:.1} kHz", f64::from(self.sample_rate) / 1_000.0);
+            }
+            has_detail = true;
+        }
+        if has_detail {
+            out.push(')');
+        }
+        out
+    }
+}
+
+/// Lists every audio track in `path` from container metadata in stream order.
+pub fn list_audio_tracks(path: &Path) -> Result<Vec<AudioTrackDesc>, MediaError> {
+    let path = c_path(path)?;
+    let mut raw = vec![sys::bs_audio_track_info::default(); 32];
+    let mut err = [0; ERR_LEN];
+    // SAFETY: `path` is NUL-terminated and `raw` holds `raw.len()` initialized entries.
+    let mut total = unsafe {
+        sys::bs_audio_track_list(
+            path.as_ptr(),
+            raw.as_mut_ptr(),
+            c_int::try_from(raw.len()).unwrap_or(c_int::MAX),
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if total < 0 {
+        return Err(MediaError::BestSource(err_string(&err)));
+    }
+    let count = usize::try_from(total).unwrap_or(0);
+    if count > raw.len() {
+        raw.resize(count, sys::bs_audio_track_info::default());
+        err = [0; ERR_LEN];
+        // SAFETY: resized buffer holds `count` entries for the full track list.
+        total = unsafe {
+            sys::bs_audio_track_list(
+                path.as_ptr(),
+                raw.as_mut_ptr(),
+                c_int::try_from(raw.len()).unwrap_or(c_int::MAX),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if total < 0 {
+            return Err(MediaError::BestSource(err_string(&err)));
+        }
+    }
+    let filled = usize::try_from(total).unwrap_or(0).min(raw.len());
+    Ok(raw[..filled]
+        .iter()
+        .map(|entry| AudioTrackDesc {
+            stream_index: entry.stream_index,
+            channels: u32::try_from(entry.channels).unwrap_or(0),
+            sample_rate: u32::try_from(entry.sample_rate).unwrap_or(0),
+            is_default: entry.is_default != 0,
+            codec: fixed_cstr(&entry.codec),
+            language: fixed_cstr(&entry.language),
+            title: fixed_cstr(&entry.title),
+        })
+        .collect())
+}
+
 /// Sequential decoder for progressively filling the PCM cache.
 pub struct StreamingAudio {
     handle: NonNull<sys::bs_stream_audio>,
@@ -208,14 +321,19 @@ pub struct StreamingAudio {
 
 impl StreamingAudio {
     pub fn open(path: &Path) -> Result<Self, MediaError> {
+        Self::open_track(path, -1)
+    }
+
+    pub fn open_track(path: &Path, track: i32) -> Result<Self, MediaError> {
         let path = c_path(path)?;
         let mut handle = std::ptr::null_mut();
         let mut p = sys::bs_audio_props::default();
         let mut err = [0; ERR_LEN];
         // SAFETY: the input string and output buffers live through the call.
         let rc = unsafe {
-            sys::bs_stream_audio_open(
+            sys::bs_stream_audio_open_track(
                 path.as_ptr(),
+                track,
                 &raw mut handle,
                 &raw mut p,
                 err.as_mut_ptr(),

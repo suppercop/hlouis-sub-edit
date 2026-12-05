@@ -1213,3 +1213,61 @@ fn all_9_menus_have_spacious_rows_and_aligned_gutter() {
         harness.run();
     }
 }
+
+#[test]
+fn audio_track_submenu_disables_single_track_and_queues_selected_track() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shell = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
+    shell.borrow_mut().audio_tracks = vec![(1, "#1: Stereo [jpn] (aac, 2ch, 48 kHz)".to_owned())];
+    let shell_ui = Rc::clone(&shell);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+
+    // Single-track container: Audio Track submenu is present, disabled (hover opens nothing), and keeps row height 25px.
+    harness.get_by_label("Audio").click();
+    harness.run();
+    let track_item = harness.get_by_label("Audio Track");
+    assert!(track_item.rect().height() >= 24.5);
+    track_item.hover();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("#1: Stereo [jpn] (aac, 2ch, 48 kHz)")
+            .is_none()
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    // Multi-track container: submenu enables and clicking track #2 queues pending selection.
+    {
+        let mut s = shell.borrow_mut();
+        s.audio_tracks = vec![
+            (1, "#1: Stereo [jpn] (aac, 2ch, 48 kHz)".to_owned()),
+            (2, "#2: Commentary [eng] (opus, 2ch, 48 kHz)".to_owned()),
+        ];
+        s.active_audio_track = Some(1);
+    }
+    harness.run();
+    harness.get_by_label("Audio").click();
+    harness.run();
+    harness.get_by_label("Audio Track").hover();
+    harness.run();
+    harness
+        .get_by_label("#2: Commentary [eng] (opus, 2ch, 48 kHz)")
+        .click();
+    harness.run();
+    assert_eq!(shell.borrow().pending_audio_track_select, Some(2));
+}

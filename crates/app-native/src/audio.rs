@@ -681,39 +681,25 @@ fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
 
 fn decode_thread(
     path: &Path,
+    track: i32,
     gate: Option<&AudioGate>,
     stream: bool,
-    cancel: &AtomicBool,
-    tx: &Sender<Msg>,
-    ctx: &egui::Context,
-    spatial_audio: bool,
+    decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     if stream {
-        match StreamingAudio::open(path) {
-            Ok(audio) => {
-                return decode_stream(
-                    path,
-                    audio,
-                    &DecodeProgress {
-                        cancel,
-                        tx,
-                        ctx,
-                        spatial_audio,
-                        notifier: DataNotifier::new(),
-                    },
-                );
-            }
+        match StreamingAudio::open_track(path, track) {
+            Ok(audio) => return decode_stream(path, audio, decode),
             Err(error) => match track_types(path) {
                 Ok(types) if !types.contains(&bestsource_audio_type()) => {
-                    let _ = tx.send(Msg::NoAudio);
-                    ctx.request_repaint();
+                    let _ = decode.tx.send(Msg::NoAudio);
+                    decode.ctx.request_repaint();
                     return Ok(());
                 }
                 Ok(_) => {
-                    let _ = tx.send(Msg::Progress(format!(
+                    let _ = decode.tx.send(Msg::Progress(format!(
                         "Streaming audio unavailable ({error}); indexing audio"
                     )));
-                    ctx.request_repaint();
+                    decode.ctx.request_repaint();
                 }
                 Err(e) => return Err(format!("cannot inspect streams: {e}; {error}")),
             },
@@ -721,17 +707,20 @@ fn decode_thread(
     }
 
     let store = IndexStore::default_location();
-    let mut opts = BestSourceOptions::default();
+    let mut opts = BestSourceOptions {
+        track,
+        threads: 2,
+        ..BestSourceOptions::default()
+    };
     if let Some(store) = &store {
         opts.cache = store
             .cache_for(path)
             .map_err(|e| format!("index cache: {e}"))?;
     }
-    opts.threads = 2;
 
     match track_types(path) {
         Ok(types) if !types.contains(&bestsource_audio_type()) => {
-            let _ = tx.send(Msg::NoAudio);
+            let _ = decode.tx.send(Msg::NoAudio);
             return Ok(());
         }
         Ok(_) => {}
@@ -741,12 +730,14 @@ fn decode_thread(
     let mut audio = if let Some(gate) = gate {
         // Wait for the exact audio index shared with the video worker.
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if decode.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
             match gate.state() {
                 GateState::Pending => {
-                    let _ = tx.send(Msg::Progress("Waiting for the audio index ...".to_owned()));
+                    let _ = decode
+                        .tx
+                        .send(Msg::Progress("Waiting for the audio index ...".to_owned()));
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 GateState::Failed(m) => return Err(format!("audio index unavailable: {m}")),
@@ -756,9 +747,9 @@ fn decode_thread(
         BestSourceAudio::open_cached_only(path, &opts).map_err(|e| e.to_string())?
     } else {
         let mut last = -10i64;
-        let txp = tx.clone();
-        let c2 = ctx.clone();
-        BestSourceAudio::open_with_progress(path, &opts, cancel, move |cur, tot| {
+        let txp = decode.tx.clone();
+        let c2 = decode.ctx.clone();
+        BestSourceAudio::open_with_progress(path, &opts, decode.cancel, move |cur, tot| {
             if tot > 0 && cur != i64::MAX {
                 let pct = cur * 100 / tot;
                 if pct - last >= 5 {
@@ -773,24 +764,12 @@ fn decode_thread(
 
     let info = audio.audio_info().clone();
     let blocks = prepare_cache(&info)?;
-    fill(
-        &info,
-        &blocks,
-        None,
-        &DecodeProgress {
-            cancel,
-            tx,
-            ctx,
-            spatial_audio,
-            notifier: DataNotifier::new(),
-        },
-        |frame, count, bytes| {
-            audio
-                .samples_into(frame, count, bytes)
-                .map_err(|e| format!("audio decode at {frame}: {e}"))?;
-            Ok(count)
-        },
-    )
+    fill(&info, &blocks, None, decode, |frame, count, bytes| {
+        audio
+            .samples_into(frame, count, bytes)
+            .map_err(|e| format!("audio decode at {frame}: {e}"))?;
+        Ok(count)
+    })
 }
 
 fn decode_stream(
@@ -799,12 +778,15 @@ fn decode_stream(
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     let info = audio.info().clone();
+    let resolved_track = info.track;
     let blocks = prepare_cache(&info)?;
     let priority = Arc::new(PriorityDecode::default());
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("hlouis-audio-scrub".into())
-            .spawn_scoped(scope, || fill_priority(path, &blocks, &priority, decode))
+            .spawn_scoped(scope, || {
+                fill_priority(path, resolved_track, &blocks, &priority, decode);
+            })
             .map_err(|e| format!("cannot start the audio seek worker: {e}"))?;
         let result = fill(
             &info,
@@ -921,6 +903,7 @@ impl DecodeProgress<'_> {
 #[allow(clippy::too_many_arguments)]
 fn decode_priority_block(
     path: &Path,
+    resolved_track: i32,
     blocks: &AudioBlocks,
     priority: &PriorityDecode,
     audio: &mut Option<StreamingAudio>,
@@ -937,7 +920,7 @@ fn decode_priority_block(
         return Ok(false);
     }
     if audio.is_none() {
-        *audio = Some(StreamingAudio::open(path).map_err(|e| e.to_string())?);
+        *audio = Some(StreamingAudio::open_track(path, resolved_track).map_err(|e| e.to_string())?);
     }
     let stream = audio.as_mut().ok_or("audio seek decoder unavailable")?;
     if *next != Some(block) {
@@ -962,6 +945,7 @@ fn decode_priority_block(
 
 fn fill_priority(
     path: &Path,
+    resolved_track: i32,
     blocks: &AudioBlocks,
     priority: &PriorityDecode,
     decode: &DecodeProgress<'_>,
@@ -1001,7 +985,7 @@ fn fill_priority(
             (do_preopen, w)
         };
         if preopen && audio.is_none() {
-            audio = StreamingAudio::open(path).ok();
+            audio = StreamingAudio::open_track(path, resolved_track).ok();
         }
         let Some((generation, window, center)) = window else {
             continue;
@@ -1023,6 +1007,7 @@ fn fill_priority(
             drop(state);
             let result = decode_priority_block(
                 path,
+                resolved_track,
                 blocks,
                 priority,
                 &mut audio,
@@ -1243,7 +1228,7 @@ impl NativeAudio {
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
     ) -> Result<Self, String> {
-        Self::spawn(path, ctx, gate, false, NativeAudioControl::new())
+        Self::spawn(path, -1, ctx, gate, false, NativeAudioControl::new())
     }
 
     pub(crate) fn stream_with_control(
@@ -1251,11 +1236,21 @@ impl NativeAudio {
         ctx: &egui::Context,
         control: NativeAudioControl,
     ) -> Result<Self, String> {
-        Self::spawn(path, ctx, None, true, control)
+        Self::stream_track_with_control(path, -1, ctx, control)
+    }
+
+    pub(crate) fn stream_track_with_control(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        control: NativeAudioControl,
+    ) -> Result<Self, String> {
+        Self::spawn(path, track, ctx, None, true, control)
     }
 
     fn spawn(
         path: &Path,
+        track: i32,
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
         stream: bool,
@@ -1270,9 +1265,14 @@ impl NativeAudio {
         let thread = std::thread::Builder::new()
             .name("hlouis-audio-decode".to_owned())
             .spawn(move || {
-                if let Err(e) =
-                    decode_thread(&p, gate.as_deref(), stream, &c, &tx, &ctx2, spatial_audio)
-                {
+                let progress = DecodeProgress {
+                    cancel: &c,
+                    tx: &tx,
+                    ctx: &ctx2,
+                    spatial_audio,
+                    notifier: DataNotifier::new(),
+                };
+                if let Err(e) = decode_thread(&p, track, gate.as_deref(), stream, &progress) {
                     let _ = tx.send(Msg::Error(e));
                     ctx2.request_repaint();
                 }
