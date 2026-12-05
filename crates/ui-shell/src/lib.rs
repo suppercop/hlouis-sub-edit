@@ -24,7 +24,7 @@ use ass_core::{EventKind, ScriptFile};
 use audio_view::TimelineMarkerIndex;
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
 use document::DocumentController;
-use egui::{Align2, CursorIcon, Key, Order, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{CursorIcon, Key, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use hlouis_tools::{build_style_counts, preview_clean, quick_select_by_style};
 use i18n_catalog::{Catalog, Locale};
 use keyframes::Timecodes;
@@ -196,6 +196,8 @@ pub struct AppShell {
     /// Last action emitted by the audio panel this frame (cleared by the host after handling).
     pub last_audio_action: Option<ui_audio::AudioPanelAction>,
     fonts_installed: bool,
+    async_startup_fonts: bool,
+    pending_font_defs: Option<std::sync::mpsc::Receiver<egui::FontDefinitions>>,
     last_theme_rev: u64,
     cached_palette: Arc<Palette>,
     cached_is_light: bool,
@@ -215,18 +217,24 @@ pub struct AppShell {
 }
 
 impl AppShell {
-    /// Creates a new shell initialized with `script` and no media attached.
-    #[must_use]
-    pub fn new(script: ScriptFile) -> Self {
+    /// Initializes the grid and dialog state from `script` during shell construction.
+    fn init_grid_and_dialogs(script: &ScriptFile) -> (SubtitleGridState, DialogHostState) {
         let mut grid = SubtitleGridState::default();
-        grid.sync_from_script(&script);
-        grid.model.set_folds(ass_core::extract_folds(&script));
+        grid.sync_from_script(script);
+        grid.model.set_folds(ass_core::extract_folds(script));
         let mut dialogs = DialogHostState::new();
         let script_style_names: Vec<String> =
             script.styles().map(|st| st.name().to_owned()).collect();
         if !script_style_names.is_empty() {
             dialogs.script_styles = script_style_names;
         }
+        (grid, dialogs)
+    }
+
+    /// Creates a new shell initialized with `script` and no media attached.
+    #[must_use]
+    pub fn new(script: ScriptFile) -> Self {
+        let (grid, dialogs) = Self::init_grid_and_dialogs(&script);
         let doc = DocumentController::new(script);
         let theme = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
         let cached_palette = Arc::new(theme.palette().clone());
@@ -291,7 +299,9 @@ impl AppShell {
             audio_indexing_progress: None,
             dropped_files: Vec::new(),
             last_autosave_ns: 0,
-            autosave_interval_ns: 60_000_000_000,
+            autosave_interval_ns: settings::AutosavePrefs::default()
+                .interval_seconds
+                .saturating_mul(1_000_000_000),
             system_is_dark: true,
             last_pane_rects: LastPaneRects::default(),
             pending_commands: Vec::new(),
@@ -300,6 +310,8 @@ impl AppShell {
             last_video_action: None,
             last_audio_action: None,
             fonts_installed: false,
+            async_startup_fonts: false,
+            pending_font_defs: None,
             last_theme_rev: 0,
             cached_palette,
             cached_is_light,
@@ -347,6 +359,12 @@ impl AppShell {
         }
     }
 
+    /// Enables non-blocking background system/CJK font loading on Frame 1 (for interactive GUI
+    /// startup; tests and headless benchmarks keep synchronous deterministic font installation).
+    pub fn enable_fast_startup_fonts(&mut self) {
+        self.async_startup_fonts = true;
+    }
+
     /// Synchronizes live audio panel and timing controller options from `self.settings.audio`.
     pub fn sync_audio_from_prefs(&mut self) {
         let aud = &self.settings.audio;
@@ -386,7 +404,11 @@ impl AppShell {
     /// modified, and followed by audio/video indexing progress when active).
     #[must_use]
     pub fn window_title(&self) -> String {
-        let dirty = if self.doc.is_dirty() { "*" } else { "" };
+        let dirty = if self.doc.is_dirty() || self.file_menu.second_sub_dirty {
+            "*"
+        } else {
+            ""
+        };
         let mut parts: Vec<&str> = Vec::with_capacity(3);
         if let Some(ref v) = self.video_indexing_progress
             && !v.is_empty()
@@ -727,12 +749,30 @@ impl AppShell {
         let _ = self.theme.set_spec(spec);
     }
 
-    /// Switches UI locale (`En` / `Vi`) live at runtime.
+    /// Switches UI locale (`En` / `Vi`) live at runtime and updates `settings.general.language`.
     pub fn set_locale(&mut self, locale: Locale) {
+        self.settings.general.language = match locale {
+            Locale::Vi => "vi_VN".to_owned(),
+            Locale::En => "en_US".to_owned(),
+        };
         if self.catalog.locale() != locale {
             self.catalog = Catalog::for_locale(locale);
             self.cached_menu_labels.sync(&self.catalog);
+            self.toolbar_strip.set_locale(locale);
+            self.editbox.set_locale(locale);
         }
+    }
+
+    /// Synchronizes `autosave_interval_ns` from `settings.autosave`.
+    pub fn sync_autosave_interval_from_settings(&mut self) {
+        self.autosave_interval_ns = if self.settings.autosave.enabled {
+            self.settings
+                .autosave
+                .interval_seconds
+                .saturating_mul(1_000_000_000)
+        } else {
+            0
+        };
     }
 
     /// Returns `true` when the autosave timer interval has elapsed and the document has unsaved
@@ -740,7 +780,9 @@ impl AppShell {
     #[inline]
     #[must_use]
     pub fn should_autosave(&self, now_ns: u64) -> bool {
-        self.doc.is_autosave_dirty()
+        self.settings.autosave.enabled
+            && self.autosave_interval_ns > 0
+            && self.doc.is_autosave_dirty()
             && now_ns.saturating_sub(self.last_autosave_ns) >= self.autosave_interval_ns
     }
 
@@ -1003,7 +1045,13 @@ impl AppShell {
                 }
             }
             "video/timecodes/close" => self.close_timecodes(),
-            "subtitle/open/video" => self.dialogs.open = Some(ActiveDialog::MkvImport),
+            "subtitle/open/video" => {
+                if self.doc.is_dirty() || self.file_menu.second_sub_dirty {
+                    let _ = self.try_handle_file_menu_command(cmd_id);
+                } else {
+                    self.dialogs.open = Some(ActiveDialog::MkvImport);
+                }
+            }
             "app/about" => self.dialogs.open = Some(ActiveDialog::About),
             "app/log" => self.dialogs.open = Some(ActiveDialog::LogWindow),
             "automation/kara_templater" => {
@@ -1169,8 +1217,25 @@ impl AppShell {
         clock: &dyn Clock,
     ) {
         if !self.fonts_installed {
-            self.theme.install_fonts(ui.ctx());
+            if self.async_startup_fonts {
+                self.pending_font_defs = Some(self.theme.install_fast_startup_fonts(ui.ctx()));
+            } else {
+                self.theme.install_fonts(ui.ctx());
+            }
             self.fonts_installed = true;
+        } else if let Some(ref rx) = self.pending_font_defs {
+            match rx.try_recv() {
+                Ok(defs) => {
+                    if defs.font_data.keys().any(|k| k.starts_with("hlouis_")) {
+                        ui.ctx().set_fonts(defs);
+                    }
+                    self.pending_font_defs = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_font_defs = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         self.second_sub_ui.open = second_sub.is_some();
         self.second_sub_ui.editable = second_sub
@@ -1920,10 +1985,13 @@ impl AppShell {
             let popup_was_open = egui::Popup::is_any_open(ui.ctx());
             let was_capturing_hotkey = active_dlg == ActiveDialog::Preferences
                 && self.prefs_dialog.hotkey_editor.capturing;
-            let title = active_dlg.title(&self.catalog);
+            let title = active_dlg.title(&self.catalog).clone();
+            let close_label = self
+                .catalog
+                .get("dlg-close-window")
+                .unwrap_or("Close window")
+                .to_owned();
             let def_size = active_dlg.default_size();
-            let screen_center = ui.ctx().content_rect().center();
-            let mut still_open = true;
             let mut dialog_action: Option<DialogAction> = None;
             let mut prefs_action = PrefsDialogAction::None;
             let mut mkv_action = MkvImportAction::None;
@@ -1939,21 +2007,15 @@ impl AppShell {
             let mut export_action = ExportDialogAction::None;
             let mut open_autosave_action = recovery::OpenAutosaveAction::None;
 
-            let frame = egui::Frame::window(ui.style())
-                .fill(rgba(pal.dialog_bg))
-                .stroke(Stroke::new(1.0, rgba(pal.border)));
-
-            egui::Window::new(title)
-                .id(ui.make_persistent_id(("hlouis_dialog_win", active_dlg)))
-                .open(&mut still_open)
-                .order(Order::Foreground)
-                .frame(frame)
-                .pivot(Align2::CENTER_CENTER)
-                .default_pos(screen_center)
-                .default_size(def_size)
-                .collapsible(false)
-                .resizable(true)
-                .show(ui.ctx(), |ui| match active_dlg {
+            let (_, closed_x) = ui_theme::show_modal_dialog_window(
+                ui.ctx(),
+                ui.make_persistent_id(("hlouis_dialog_win", active_dlg)),
+                &title,
+                &close_label,
+                def_size,
+                active_dlg.is_resizable(),
+                &pal,
+                |ui| match active_dlg {
                     ActiveDialog::Preferences => {
                         prefs_action = show_preferences_dialog(
                             ui,
@@ -2050,6 +2112,9 @@ impl AppShell {
                             &self.catalog,
                         );
                     }
+                    ActiveDialog::UnsavedChangesPrompt => {
+                        dialog_action = self.show_unsaved_prompt_in_shell(ui);
+                    }
                     ActiveDialog::OpenAutosave => {
                         open_autosave_action = self.show_open_autosave_in_shell(ui);
                     }
@@ -2064,9 +2129,13 @@ impl AppShell {
                             &self.catalog,
                         );
                     }
-                });
+                },
+            );
 
-            if !still_open {
+            if closed_x {
+                if active_dlg == ActiveDialog::UnsavedChangesPrompt {
+                    self.file_menu.pending_unsaved_action = None;
+                }
                 self.dialogs.open = None;
             }
             match prefs_action {
@@ -2166,32 +2235,53 @@ impl AppShell {
             }
         }
 
+        self.show_file_modal_in_shell(ui, &pal);
+
         // 5. Command Palette (Ctrl+Shift+P) incl. HLouis & Template Doctor commands.
         if self.command_palette_open {
             let popup_was_open = egui::Popup::is_any_open(ui.ctx());
             let mut palette_open = true;
             let mut chosen: Option<&'static str> = None;
-            egui::Window::new("Command Palette")
-                .open(&mut palette_open)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .order(Order::Foreground)
-                .collapsible(false)
-                .show(ui.ctx(), |ui| {
+            let pal_title = self
+                .catalog
+                .get("dlg-cmd-palette-title")
+                .unwrap_or("Command Palette")
+                .to_owned();
+            let close_win_lbl = self
+                .catalog
+                .get("dlg-close-window")
+                .unwrap_or("Close window")
+                .to_owned();
+            let close_btn_lbl = self.catalog.get("btn-close").unwrap_or("Close").to_owned();
+            let search_hint = self
+                .catalog
+                .get("dlg-cmd-palette-search")
+                .unwrap_or("Search commands")
+                .to_owned();
+            let (_, closed_x) = ui_theme::show_modal_dialog_window(
+                ui.ctx(),
+                ui.make_persistent_id("hlouis_command_palette_win"),
+                &pal_title,
+                &close_win_lbl,
+                Vec2::new(460.0, 420.0),
+                false,
+                &pal,
+                |ui| {
                     let search_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.command_palette_query)
-                            .hint_text("Search commands"),
+                            .hint_text(&search_hint),
                     );
                     search_resp.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::Role::TextInput,
                             ui.is_enabled(),
-                            "Search commands",
+                            &search_hint,
                         )
                     });
                     let q = self.command_palette_query.to_ascii_lowercase();
                     egui::ScrollArea::vertical()
                         .id_salt("hlouis_cmd_palette_scroll")
-                        .max_height(320.0)
+                        .max_height(300.0)
                         .show(ui, |ui| {
                             for cmd in commands::COMMANDS
                                 .iter()
@@ -2210,8 +2300,12 @@ impl AppShell {
                                 chosen = Some("automation/template_doctor");
                             }
                         });
-                });
-            if !palette_open {
+                    if ui_theme::dialog_footer_buttons(ui, [(&close_btn_lbl, true, true)])[0] {
+                        palette_open = false;
+                    }
+                },
+            );
+            if closed_x || !palette_open {
                 self.command_palette_open = false;
             }
             if let Some(id) = chosen {

@@ -8,6 +8,7 @@ use document::CommitType;
 use edit_ops::PasteOverMask;
 use playback::Clock;
 use second_sub::{SecondSubFormat, SecondSubMode};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::TempDir;
 use ui_audio::AudioPanelAction;
@@ -263,6 +264,58 @@ fn audio_timing_revert_uses_shell_dialogue_timing_controller() {
     app.shell.last_audio_action = Some(AudioPanelAction::AddLeadOut);
     app.media_post_show(&ctx, &clock);
     assert_eq!(app.shell.audio.active_selection.end_ms, 2_450);
+}
+
+#[test]
+fn has_any_modal_open_tracks_all_modal_sources_and_apply_preloaded_settings_syncs_state() {
+    use tempfile::tempdir;
+
+    let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+    assert!(!app.has_any_modal_open());
+
+    app.notice = Some("err".to_owned());
+    assert!(app.has_any_modal_open());
+    app.notice = None;
+
+    app.first_run_import.prompt_open = true;
+    assert!(app.has_any_modal_open());
+    app.first_run_import.prompt_open = false;
+
+    app.pending_remembered_video = Some(PathBuf::from("video.mp4"));
+    assert!(app.has_any_modal_open());
+    app.pending_remembered_video = None;
+
+    app.second_sub_close_prompt_open = true;
+    assert!(app.has_any_modal_open());
+    app.second_sub_close_prompt_open = false;
+
+    app.close_prompt_open = true;
+    assert!(app.has_any_modal_open());
+    app.close_prompt_open = false;
+
+    app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::Properties);
+    assert!(app.has_any_modal_open());
+    app.shell.dialogs.open = None;
+
+    app.shell.file_menu.modal = Some(ui_shell::file_menu_state::FileModal::ErrorLoading {
+        title: "Err".to_owned(),
+        message: "msg".to_owned(),
+    });
+    assert!(app.has_any_modal_open());
+    app.shell.file_menu.modal = None;
+
+    app.shell.command_palette_open = true;
+    assert!(app.has_any_modal_open());
+    app.shell.command_palette_open = false;
+    assert!(!app.has_any_modal_open());
+
+    let dir = tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("settings.json");
+    let mut loaded = settings::AppSettings::default();
+    loaded.general.language = "vi_VN".to_owned();
+    app.apply_preloaded_settings(&cfg_path, loaded);
+    assert_eq!(app.settings_path.as_deref(), Some(cfg_path.as_path()));
+    assert_eq!(app.shell.catalog.locale(), i18n_catalog::Locale::Vi);
 }
 
 #[test]

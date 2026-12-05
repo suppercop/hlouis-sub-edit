@@ -289,6 +289,7 @@ pub fn open_ttxt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormat
     let sec = script.ensure_events_section_mut();
     let mut unescaped = String::with_capacity(128);
     let mut formatted = String::with_capacity(128);
+    let mut prev_closed = false;
 
     while pos < bytes.len() {
         let Some(rel_lt) = body[pos..].find('<') else {
@@ -339,9 +340,11 @@ pub fn open_ttxt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormat
             AssTime::ZERO
         };
 
-        // Close previous event's end time (Aegisub TTXT chaining).
+        // Close previous open event's end time (Aegisub TTXT chaining).
+        // Do not overwrite an event already closed by an empty clearing sample.
         let prev_count = sec.event_count();
-        if prev_count > 0
+        if !prev_closed
+            && prev_count > 0
             && let Some(prev) = sec.get_event_mut(prev_count - 1)
         {
             prev.set_end(sample_time.max(prev.start()));
@@ -353,7 +356,7 @@ pub fn open_ttxt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormat
             }
             extract_xml_attr(attrs, "text").unwrap_or("")
         } else if self_closing {
-            ""
+            extract_xml_attr(attrs, "text").unwrap_or("")
         } else if let Some(rel_close) = body[pos..].find("</TextSample>") {
             let content = &body[pos..pos + rel_close];
             pos += rel_close + "</TextSample>".len();
@@ -366,6 +369,7 @@ pub fn open_ttxt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormat
 
         xml_unescape_into(raw_text, &mut unescaped);
         if unescaped.is_empty() {
+            prev_closed = true;
             continue;
         }
 
@@ -400,6 +404,7 @@ pub fn open_ttxt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormat
             TTXT_DEFAULT_END.max(sample_time),
             formatted.as_str(),
         ));
+        prev_closed = false;
     }
 
     if sec.event_count() == 0 {

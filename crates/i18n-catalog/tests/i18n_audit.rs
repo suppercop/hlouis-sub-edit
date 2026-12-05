@@ -29,6 +29,31 @@ fn parse_ftl_keys(raw: &str) -> (BTreeSet<String>, Vec<String>, Vec<String>) {
     (keys, duplicates, empties)
 }
 
+fn extract_method_keys(text: &str, method: &str, out: &mut BTreeSet<String>) {
+    let mut rest = text;
+    while let Some(pos) = rest.find(method) {
+        let mut after = rest[pos + method.len()..].trim_start_matches(char::is_whitespace);
+        if let Some(in_parens) = after.strip_prefix('(') {
+            after = in_parens.trim_start_matches(char::is_whitespace);
+            if let Some(after_quote) = after.strip_prefix('"')
+                && let Some(end) = after_quote.find('"')
+            {
+                let key = &after_quote[..end];
+                if !key.is_empty()
+                    && key.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                    })
+                {
+                    out.insert(key.to_owned());
+                }
+                rest = &after_quote[end + 1..];
+                continue;
+            }
+        }
+        rest = &rest[pos + method.len()..];
+    }
+}
+
 fn collect_code_keys(dir: &Path, out: &mut BTreeSet<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -43,24 +68,8 @@ fn collect_code_keys(dir: &Path, out: &mut BTreeSet<String>) {
         } else if path.extension().is_some_and(|e| e == "rs")
             && let Ok(text) = fs::read_to_string(&path)
         {
-            let needle = "catalog.get(\"";
-            let mut rest = text.as_str();
-            while let Some(pos) = rest.find(needle) {
-                let after = &rest[pos + needle.len()..];
-                if let Some(end) = after.find('"') {
-                    let key = &after[..end];
-                    if !key.is_empty()
-                        && key.bytes().all(|b| {
-                            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
-                        })
-                    {
-                        out.insert(key.to_owned());
-                    }
-                    rest = &after[end + 1..];
-                } else {
-                    break;
-                }
-            }
+            extract_method_keys(&text, "catalog.get", out);
+            extract_method_keys(&text, "catalog.format_into", out);
         }
     }
 }

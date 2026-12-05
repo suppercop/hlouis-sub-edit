@@ -73,10 +73,15 @@ fn ssa_color_to_ass(raw: &str, alpha_level: Option<u8>) -> String {
 
     if let Some(val) = parsed_val {
         let bgr = val & 0x00FF_FFFF;
-        let alpha = if let Some(a) = alpha_level {
+        let raw_alpha = (val >> 24) & 0xFF;
+        let alpha = if raw_alpha != 0 {
+            raw_alpha
+        } else if let Some(a) = alpha_level
+            && a != 0
+        {
             u32::from(a)
         } else {
-            (val >> 24) & 0xFF
+            0
         };
         format!("&H{alpha:02X}{bgr:06X}")
     } else {
@@ -353,6 +358,12 @@ fn parse_ssa_style(
         }
     };
 
+    let has_outline_col = if format.is_empty() {
+        false
+    } else {
+        format.iter().any(|c| c == "outlinecolour")
+    };
+
     let mut alpha_level: Option<u8> = None;
     for (i, &val) in fields.iter().enumerate() {
         if get_col(i) == Some("alphalevel")
@@ -381,10 +392,21 @@ fn parse_ssa_style(
             }
             "primarycolour" => style.set_primary_colour(ssa_color_to_ass(val, alpha_level)),
             "secondarycolour" => style.set_secondary_colour(ssa_color_to_ass(val, alpha_level)),
-            "tertiarycolour" | "outlinecolour" => {
+            "outlinecolour" => {
                 style.set_outline_colour(ssa_color_to_ass(val, alpha_level));
             }
-            "backcolour" => style.set_back_colour(ssa_color_to_ass(val, alpha_level)),
+            "tertiarycolour" => {
+                if has_outline_col {
+                    style.set_outline_colour(ssa_color_to_ass(val, alpha_level));
+                }
+            }
+            "backcolour" => {
+                let converted = ssa_color_to_ass(val, alpha_level);
+                if !has_outline_col {
+                    style.set_outline_colour(converted.clone());
+                }
+                style.set_back_colour(converted);
+            }
             "bold" => {
                 if let Ok(v) = val.parse::<i32>() {
                     style.set_bold(if v == 0 { 0 } else { -1 });

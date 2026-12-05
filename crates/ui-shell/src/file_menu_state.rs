@@ -1,13 +1,27 @@
 //! File menu state: 10-entry MRU Recent list, lazy modern icon atlas cache, video-subtitle
-//! availability flag, Open Autosaved Subtitles dialog state, and New/Exit unsaved-changes prompt
-//! routing.
+//! availability flag, Open Autosaved Subtitles dialog state, Unsaved-Changes prompt routing,
+//! and File modal dialogs (Error loading file, `MicroDVD` FPS, Text Import Options, non-ASS Save As notice).
 
 use crate::AppShell;
-use egui::{Rect, TextureHandle, TextureId, TextureOptions, Ui};
+use egui::{Rect, TextureHandle, TextureId, TextureOptions, Ui, Vec2};
 use recovery::{OpenAutosaveAction, OpenAutosaveDialogState, show_open_autosave_dialog};
 use std::path::{Path, PathBuf};
+const AEGISUB_FPS_CHOICES: [(&str, Option<f64>); 12] = [
+    ("From video (VFR)", None),
+    ("15", Some(15.0)),
+    ("23.976", Some(24_000.0 / 1_001.0)),
+    ("24", Some(24.0)),
+    ("25", Some(25.0)),
+    ("29.97", Some(30_000.0 / 1_001.0)),
+    ("30", Some(30.0)),
+    ("50", Some(50.0)),
+    ("59.94", Some(60_000.0 / 1_001.0)),
+    ("60", Some(60.0)),
+    ("119.88", Some(120_000.0 / 1_001.0)),
+    ("120", Some(120.0)),
+];
 use theme::Palette;
-use ui_dialogs::{ActiveDialog, HelpTopic};
+use ui_dialogs::{ActiveDialog, DialogAction, HelpTopic};
 use ui_dialogs_extra::ExportDialogAction;
 use ui_theme::icon_atlas::slot_uv;
 use ui_theme::{FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas};
@@ -16,10 +30,40 @@ use ui_theme::{FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas};
 pub const MAX_RECENT_FILES: usize = 10;
 
 /// Deferred File menu action waiting for the user's Save / Don't save / Cancel choice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnsavedPendingAction {
     NewSubtitles,
+    OpenSubtitles,
+    OpenCharset,
+    OpenAutosaved,
+    OpenFromVideo,
+    OpenRecent(PathBuf),
     Exit,
+}
+
+/// File-menu-specific modal dialogs rendered by `ui-shell`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FileModal {
+    ErrorLoading {
+        title: String,
+        message: String,
+    },
+    MicroDvdFps {
+        path: PathBuf,
+        encoding: Option<String>,
+        is_save: bool,
+        is_second: bool,
+    },
+    TxtImportOptions {
+        path: PathBuf,
+        encoding: Option<String>,
+    },
+    NonAssSaveNotice {
+        dest: PathBuf,
+        encoding: String,
+        is_second: bool,
+        microdvd_fps: Option<f64>,
+    },
 }
 
 /// One pre-formatted row for the `File -> Recent >` submenu.
@@ -57,12 +101,16 @@ impl FileMenuIconAtlasCache {
 }
 
 /// Shell-side state for the Aegisub 3.5.1 + owner File menu rework.
-#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct FileMenuState {
     /// Most recently opened subtitle files, newest first, capped at [`MAX_RECENT_FILES`] (10).
     pub recent_files: Vec<PathBuf>,
     /// Whether the currently loaded video container exposes at least one subtitle stream.
     pub video_has_subtitles: bool,
+    /// Whether the editable second subtitle has unsaved changes (synced by `app-core`).
+    pub second_sub_dirty: bool,
+    /// Whether the non-ASS Save As loss notice is suppressed ("Do not show again").
+    pub suppress_non_ass_save_notice: bool,
     /// Configured autosave directory for lazy `Open Autosaved Subtitles...` listing.
     pub autosave_dir: Option<PathBuf>,
     /// State for the Aegisub-style `Open autosave file` dialog.
@@ -73,8 +121,51 @@ pub struct FileMenuState {
     pub pending_recent_open: Option<PathBuf>,
     /// Autosave snapshot chosen from `Open Autosaved Subtitles...`, drained by the host.
     pub pending_autosave_open: Option<PathBuf>,
+    /// Active file modal dialog (Error loading file, `MicroDVD` FPS, Text Import Options, non-ASS Save notice).
+    pub modal: Option<FileModal>,
+    /// Selected index into [`AEGISUB_FPS_CHOICES`] for the `MicroDVD` FPS prompt (defaults to `23.976`).
+    pub microdvd_fps_index: usize,
+    /// Confirmed `MicroDVD` open/save parameters drained by `app-core`.
+    #[allow(clippy::type_complexity)]
+    pub confirmed_microdvd: Option<(PathBuf, Option<String>, Option<f64>, bool, bool)>,
+    /// Text import options state (`Actor separator`, `Comment starter`, `Include blank lines`).
+    pub txt_actor_separator: String,
+    pub txt_comment_starter: String,
+    pub txt_include_blank_lines: bool,
+    /// Confirmed Text import open parameters drained by `app-core`.
+    pub confirmed_txt_import: Option<(PathBuf, Option<String>, String, String, bool)>,
+    /// Checkbox state for "Do not show this notice again" in `NonAssSaveNotice`.
+    pub non_ass_dont_show_again: bool,
+    /// Confirmed non-ASS Save As parameters drained by `app-core`.
+    pub confirmed_non_ass_save: Option<(PathBuf, String, bool, Option<f64>)>,
     /// Lazily built modern vector icon atlas (never built unless File menu is opened).
     icon_atlas: FileMenuIconAtlasCache,
+}
+
+impl Default for FileMenuState {
+    fn default() -> Self {
+        Self {
+            recent_files: Vec::new(),
+            video_has_subtitles: false,
+            second_sub_dirty: false,
+            suppress_non_ass_save_notice: false,
+            autosave_dir: None,
+            open_autosave: OpenAutosaveDialogState::default(),
+            pending_unsaved_action: None,
+            pending_recent_open: None,
+            pending_autosave_open: None,
+            modal: None,
+            microdvd_fps_index: 2, // 23.976
+            confirmed_microdvd: None,
+            txt_actor_separator: ":".to_owned(),
+            txt_comment_starter: "#".to_owned(),
+            txt_include_blank_lines: false,
+            confirmed_txt_import: None,
+            non_ass_dont_show_again: false,
+            confirmed_non_ass_save: None,
+            icon_atlas: FileMenuIconAtlasCache::default(),
+        }
+    }
 }
 
 impl FileMenuState {
@@ -139,10 +230,10 @@ impl AppShell {
     /// Returns `true` when `File -> Save Subtitles` should be enabled.
     ///
     /// Greyed out for an Untitled document with no edits and for a saved document with no changes;
-    /// enabled as soon as anything changes.
+    /// enabled as soon as either the main document or the editable second subtitle has changes.
     #[must_use]
     pub fn can_save_subtitles(&self) -> bool {
-        self.doc.is_dirty()
+        self.doc.is_dirty() || self.file_menu.second_sub_dirty
     }
 
     /// Returns `true` when `File -> Open Subtitles from Video` should be enabled.
@@ -211,9 +302,10 @@ impl AppShell {
     /// Handles File menu commands that manage shell-side prompts or dialogs, returning `true` if
     /// handled.
     pub(crate) fn try_handle_file_menu_command(&mut self, cmd_id: &str) -> bool {
+        let any_dirty = self.doc.is_dirty() || self.file_menu.second_sub_dirty;
         match cmd_id {
             "subtitle/new" => {
-                if self.doc.is_dirty() && !self.settings.autosave.enabled {
+                if any_dirty {
                     self.file_menu.pending_unsaved_action =
                         Some(UnsavedPendingAction::NewSubtitles);
                     self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
@@ -222,8 +314,72 @@ impl AppShell {
                 }
                 true
             }
+            "subtitle/open" => {
+                if any_dirty {
+                    self.file_menu.pending_unsaved_action =
+                        Some(UnsavedPendingAction::OpenSubtitles);
+                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
+                } else {
+                    self.pending_commands.push("subtitle/open".to_owned());
+                }
+                true
+            }
+            "subtitle/open/charset" => {
+                if any_dirty {
+                    self.file_menu.pending_unsaved_action = Some(UnsavedPendingAction::OpenCharset);
+                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
+                } else {
+                    self.pending_commands
+                        .push("subtitle/open/charset".to_owned());
+                }
+                true
+            }
+            "subtitle/open/autosave" => {
+                if any_dirty {
+                    self.file_menu.pending_unsaved_action =
+                        Some(UnsavedPendingAction::OpenAutosaved);
+                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
+                } else {
+                    if let Some(dir) = self.file_menu.autosave_dir.clone() {
+                        self.file_menu.open_autosave.open_for_dir(dir);
+                    }
+                    self.dialogs.open = Some(ActiveDialog::OpenAutosave);
+                }
+                true
+            }
+            "subtitle/open/video" => {
+                if any_dirty {
+                    self.file_menu.pending_unsaved_action =
+                        Some(UnsavedPendingAction::OpenFromVideo);
+                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
+                } else {
+                    self.pending_commands.push("subtitle/open/video".to_owned());
+                }
+                true
+            }
+            "subtitle/open/recent" => {
+                if any_dirty {
+                    let path = self
+                        .file_menu
+                        .pending_recent_open
+                        .take()
+                        .unwrap_or_default();
+                    self.file_menu.pending_unsaved_action =
+                        Some(UnsavedPendingAction::OpenRecent(path));
+                    self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
+                } else {
+                    self.pending_commands
+                        .push("subtitle/open/recent".to_owned());
+                }
+                true
+            }
             "app/exit" => {
-                if self.doc.is_dirty() && !self.settings.autosave.enabled {
+                let must_prompt = any_dirty
+                    && (!self.settings.autosave.enabled
+                        || !self.settings.general.save_on_close
+                        || self.doc.path().is_none()
+                        || self.file_menu.second_sub_dirty);
+                if must_prompt {
                     self.file_menu.pending_unsaved_action = Some(UnsavedPendingAction::Exit);
                     self.dialogs.open = Some(ActiveDialog::UnsavedChangesPrompt);
                 } else {
@@ -231,18 +387,50 @@ impl AppShell {
                 }
                 true
             }
-            "subtitle/open/autosave" => {
-                if let Some(dir) = self.file_menu.autosave_dir.clone() {
-                    self.file_menu.open_autosave.open_for_dir(dir);
-                }
-                self.dialogs.open = Some(ActiveDialog::OpenAutosave);
-                true
-            }
-            "subtitle/open/charset" | "app/new_window" => {
+            "app/new_window" => {
                 self.pending_commands.push(cmd_id.to_owned());
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Renders `ActiveDialog::UnsavedChangesPrompt` with the active document's path/name.
+    pub(crate) fn show_unsaved_prompt_in_shell(&mut self, ui: &mut Ui) -> Option<DialogAction> {
+        let file_label = self
+            .doc
+            .path()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.script_name);
+        let msg = self
+            .catalog
+            .get("dlg-unsaved-body")
+            .unwrap_or("Do you want to save changes to \"{ $file }\" before continuing?")
+            .replace("{ $file }", file_label);
+        ui.label(msg);
+        ui.add_space(8.0);
+        let save_lbl = self.catalog.get("btn-save").unwrap_or("Save");
+        let dont_save_lbl = self.catalog.get("btn-dont-save").unwrap_or("Don't Save");
+        let cancel_lbl = self.catalog.get("btn-cancel").unwrap_or("Cancel");
+        let enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let esc = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let [save_c, dont_save_c, cancel_c] = ui_theme::dialog_footer_buttons(
+            ui,
+            [
+                (save_lbl, true, true),
+                (dont_save_lbl, true, false),
+                (cancel_lbl, true, false),
+            ],
+        );
+        if save_c || enter {
+            Some(DialogAction::UnsavedSave)
+        } else if dont_save_c {
+            Some(DialogAction::UnsavedDontSave)
+        } else if cancel_c || esc {
+            Some(DialogAction::UnsavedCancel)
+        } else {
+            None
         }
     }
 
@@ -275,13 +463,298 @@ impl AppShell {
                 path_display,
                 lines,
             } => {
-                self.status_message = format!("Exported {lines} line(s) to {path_display}");
+                let lines_str = lines.to_string();
+                let mut msg = String::new();
+                if !self.catalog.format_into(
+                    "status-exported-lines",
+                    &[("lines", &lines_str), ("path", &path_display)],
+                    &mut msg,
+                ) {
+                    msg = format!("Exported {lines} line(s) to {path_display}");
+                }
+                self.status_message = msg;
                 self.dialogs.open = None;
             }
             ExportDialogAction::Help => {
-                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::Properties));
+                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::Export));
             }
             ExportDialogAction::Close => self.dialogs.open = None,
+        }
+    }
+
+    /// Renders any active [`FileModal`] (Error loading file, `MicroDVD` FPS, Text Import Options,
+    /// or non-ASS Save As notice) as a centered modal window.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn show_file_modal_in_shell(&mut self, ui: &mut Ui, pal: &Palette) {
+        let Some(modal) = self.file_menu.modal.clone() else {
+            return;
+        };
+        let title = match &modal {
+            FileModal::ErrorLoading { title, .. } => title.clone(),
+            FileModal::MicroDvdFps { .. } => self
+                .catalog
+                .get("dlg-microdvd-fps-title")
+                .unwrap_or("Choose MicroDVD Framerate")
+                .to_owned(),
+            FileModal::TxtImportOptions { .. } => self
+                .catalog
+                .get("dlg-txt-import-title")
+                .unwrap_or("Text Import Options")
+                .to_owned(),
+            FileModal::NonAssSaveNotice { .. } => self
+                .catalog
+                .get("dlg-non-ass-save-title")
+                .unwrap_or("Save as non-ASS format")
+                .to_owned(),
+        };
+        let close_label = self
+            .catalog
+            .get("dlg-close-window")
+            .unwrap_or("Close window")
+            .to_owned();
+        let ok_lbl = self.catalog.get("btn-ok").unwrap_or("OK").to_owned();
+        let cancel_lbl = self
+            .catalog
+            .get("btn-cancel")
+            .unwrap_or("Cancel")
+            .to_owned();
+        let save_lbl = self.catalog.get("btn-save").unwrap_or("Save").to_owned();
+        let fps_prompt = self
+            .catalog
+            .get("dlg-microdvd-fps-prompt")
+            .unwrap_or("Please choose the appropriate FPS for the subtitles:")
+            .to_owned();
+        let fps_from_video = self
+            .catalog
+            .get("dlg-microdvd-fps-from-video")
+            .unwrap_or("From video (VFR)")
+            .to_owned();
+        let txt_actor_lbl = self
+            .catalog
+            .get("dlg-txt-import-actor-sep")
+            .unwrap_or("Actor separator:")
+            .to_owned();
+        let txt_comment_lbl = self
+            .catalog
+            .get("dlg-txt-import-comment-starter")
+            .unwrap_or("Comment starter:")
+            .to_owned();
+        let txt_blank_lbl = self
+            .catalog
+            .get("dlg-txt-import-include-blank")
+            .unwrap_or("Include blank lines")
+            .to_owned();
+        let non_ass_msg = self
+            .catalog
+            .get("dlg-non-ass-save-message")
+            .unwrap_or("Saving to this format may lose ASS styling, formatting, and script metadata. Your active document will stay as ASS in memory.")
+            .to_owned();
+        let non_ass_dont_show = self
+            .catalog
+            .get("dlg-non-ass-save-dont-show")
+            .unwrap_or("Do not show this notice again")
+            .to_owned();
+
+        let def_size = match &modal {
+            FileModal::ErrorLoading { .. } => Vec2::new(420.0, 155.0),
+            FileModal::MicroDvdFps { .. } => Vec2::new(340.0, 320.0),
+            FileModal::TxtImportOptions { .. } => Vec2::new(370.0, 210.0),
+            FileModal::NonAssSaveNotice { .. } => Vec2::new(450.0, 195.0),
+        };
+        let mut close_modal = false;
+        let cur_pass = ui.ctx().cumulative_pass_nr();
+        let focus_id = ui.make_persistent_id("hlouis_file_modal_last_pass");
+        let prev_pass = ui.ctx().data(|d| d.get_temp::<u64>(focus_id)).unwrap_or(0);
+        let just_opened = cur_pass.saturating_sub(prev_pass) > 1;
+        ui.ctx().data_mut(|d| d.insert_temp(focus_id, cur_pass));
+
+        let (_, closed_x) = ui_theme::show_modal_dialog_window(
+            ui.ctx(),
+            ui.make_persistent_id("hlouis_file_modal_win"),
+            &title,
+            &close_label,
+            def_size,
+            false,
+            pal,
+            |ui| match &modal {
+                FileModal::ErrorLoading { message, .. } => {
+                    ui.label(message);
+                    let esc = ui.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            || i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    });
+                    if ui_theme::dialog_footer_buttons(ui, [(&ok_lbl, true, true)])[0] || esc {
+                        close_modal = true;
+                    }
+                }
+                FileModal::MicroDvdFps {
+                    path,
+                    encoding,
+                    is_save,
+                    is_second,
+                } => {
+                    ui.label(&fps_prompt);
+                    ui.add_space(4.0);
+                    let count = AEGISUB_FPS_CHOICES.len();
+                    let cur = self
+                        .file_menu
+                        .microdvd_fps_index
+                        .min(count.saturating_sub(1));
+                    let mut next = cur;
+                    let mut moved_by_key = false;
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                    {
+                        next = (cur + 1).min(count - 1);
+                        moved_by_key = true;
+                    } else if ui
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                    {
+                        next = cur.saturating_sub(1);
+                        moved_by_key = true;
+                    } else if ui
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home))
+                    {
+                        next = 0;
+                        moved_by_key = true;
+                    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End))
+                    {
+                        next = count - 1;
+                        moved_by_key = true;
+                    }
+                    self.file_menu.microdvd_fps_index = next;
+
+                    let mut confirm = false;
+                    ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("microdvd_fps_list")
+                            .min_scrolled_height(175.0)
+                            .max_height(190.0)
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                for (idx, choice) in AEGISUB_FPS_CHOICES.iter().enumerate() {
+                                    let lbl = if idx == 0 {
+                                        fps_from_video.as_str()
+                                    } else {
+                                        choice.0
+                                    };
+                                    let selected = self.file_menu.microdvd_fps_index == idx;
+                                    let resp = ui.selectable_label(selected, lbl);
+                                    if just_opened && selected {
+                                        resp.request_focus();
+                                    }
+                                    if moved_by_key && selected {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    if resp.clicked() {
+                                        self.file_menu.microdvd_fps_index = idx;
+                                    }
+                                    if resp.double_clicked() {
+                                        self.file_menu.microdvd_fps_index = idx;
+                                        confirm = true;
+                                    }
+                                }
+                            });
+                    });
+                    let enter =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let esc =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let [ok_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [(&ok_lbl, true, true), (&cancel_lbl, true, false)],
+                    );
+                    if ok_clicked || confirm || enter {
+                        let fps = AEGISUB_FPS_CHOICES
+                            .get(self.file_menu.microdvd_fps_index)
+                            .and_then(|c| c.1);
+                        self.file_menu.confirmed_microdvd =
+                            Some((path.clone(), encoding.clone(), fps, *is_save, *is_second));
+                        self.pending_commands
+                            .push("file/microdvd_fps_confirmed".to_owned());
+                        close_modal = true;
+                    } else if cancel_clicked || esc {
+                        close_modal = true;
+                    }
+                }
+                FileModal::TxtImportOptions { path, encoding } => {
+                    egui::Grid::new("txt_import_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label(&txt_actor_lbl);
+                            let r =
+                                ui.text_edit_singleline(&mut self.file_menu.txt_actor_separator);
+                            if just_opened {
+                                r.request_focus();
+                            }
+                            ui.end_row();
+                            ui.label(&txt_comment_lbl);
+                            ui.text_edit_singleline(&mut self.file_menu.txt_comment_starter);
+                            ui.end_row();
+                        });
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.file_menu.txt_include_blank_lines, &txt_blank_lbl);
+                    let enter =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let esc =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let [ok_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [(&ok_lbl, true, true), (&cancel_lbl, true, false)],
+                    );
+                    if ok_clicked || enter {
+                        self.file_menu.confirmed_txt_import = Some((
+                            path.clone(),
+                            encoding.clone(),
+                            self.file_menu.txt_actor_separator.clone(),
+                            self.file_menu.txt_comment_starter.clone(),
+                            self.file_menu.txt_include_blank_lines,
+                        ));
+                        self.pending_commands
+                            .push("file/txt_import_confirmed".to_owned());
+                        close_modal = true;
+                    } else if cancel_clicked || esc {
+                        close_modal = true;
+                    }
+                }
+                FileModal::NonAssSaveNotice {
+                    dest,
+                    encoding,
+                    is_second,
+                    microdvd_fps,
+                } => {
+                    ui.label(&non_ass_msg);
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut self.file_menu.non_ass_dont_show_again,
+                        &non_ass_dont_show,
+                    );
+                    let enter =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let esc =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                    let [save_clicked, cancel_clicked] = ui_theme::dialog_footer_buttons(
+                        ui,
+                        [(&save_lbl, true, true), (&cancel_lbl, true, false)],
+                    );
+                    if save_clicked || enter {
+                        if self.file_menu.non_ass_dont_show_again {
+                            self.file_menu.suppress_non_ass_save_notice = true;
+                        }
+                        self.file_menu.confirmed_non_ass_save =
+                            Some((dest.clone(), encoding.clone(), *is_second, *microdvd_fps));
+                        self.pending_commands
+                            .push("file/non_ass_save_confirmed".to_owned());
+                        close_modal = true;
+                    } else if cancel_clicked || esc {
+                        close_modal = true;
+                    }
+                }
+            },
+        );
+
+        if closed_x || close_modal {
+            self.file_menu.modal = None;
         }
     }
 }

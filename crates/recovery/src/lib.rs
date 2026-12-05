@@ -1036,33 +1036,33 @@ pub fn show_recovery_dialog_with_warnings(
         render_diff_preview_pane(ui, &state.diff_preview, catalog, removed_color, added_color);
     });
 
-    ui.separator();
-    ui.horizontal(|ui| {
-        if !state.entries.is_empty() {
-            if ui
-                .button(
-                    catalog
-                        .get("recovery-restore")
-                        .unwrap_or("Restore Selected"),
-                )
-                .clicked()
-            {
-                action = RecoveryDialogAction::Restore(state.selected);
-            }
-            if ui
-                .button(catalog.get("recovery-discard").unwrap_or("Discard"))
-                .clicked()
-            {
-                action = RecoveryDialogAction::Discard(state.selected);
-            }
-        }
-        if ui
-            .button(catalog.get("btn-close").unwrap_or("Close"))
-            .clicked()
-        {
+    if state.entries.is_empty() {
+        let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+        if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
             action = RecoveryDialogAction::Close;
         }
-    });
+    } else {
+        let restore_lbl = catalog
+            .get("recovery-restore")
+            .unwrap_or("Restore Selected");
+        let discard_lbl = catalog.get("recovery-discard").unwrap_or("Discard");
+        let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+        let [res_c, disc_c, close_c] = ui_theme::dialog_footer_buttons(
+            ui,
+            [
+                (restore_lbl, true, true),
+                (discard_lbl, true, false),
+                (close_lbl, true, false),
+            ],
+        );
+        if res_c {
+            action = RecoveryDialogAction::Restore(state.selected);
+        } else if disc_c {
+            action = RecoveryDialogAction::Discard(state.selected);
+        } else if close_c {
+            action = RecoveryDialogAction::Close;
+        }
+    }
 
     action
 }

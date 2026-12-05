@@ -701,3 +701,189 @@ fn space_plays_active_line_outside_text_field_and_types_space_in_edit_box() {
         app.shell.editbox.text_buf
     );
 }
+
+#[test]
+fn request_close_blocked_while_any_modal_dialog_is_open() {
+    use ui_dialogs::ActiveDialog;
+    use ui_shell::file_menu_state::FileModal;
+
+    let mut app = EditorApp::new(ScriptFile::new_default());
+    app.new_script();
+    assert!(!app.shell.doc.is_dirty());
+    assert!(!app.has_open_modal_dialog());
+    assert!(app.request_close());
+
+    app.shell.dialogs.open = Some(ActiveDialog::JumpTo);
+    assert!(app.has_open_modal_dialog());
+    assert!(
+        !app.request_close(),
+        "OS close must be blocked while ActiveDialog is open"
+    );
+    app.shell.dialogs.open = None;
+    assert!(app.request_close());
+
+    app.shell.file_menu.modal = Some(FileModal::ErrorLoading {
+        title: "Err".to_owned(),
+        message: "Msg".to_owned(),
+    });
+    assert!(app.has_open_modal_dialog());
+    assert!(
+        !app.request_close(),
+        "OS close must be blocked while FileModal is open"
+    );
+    app.shell.file_menu.modal = None;
+
+    app.notice = Some("Blocking notice".to_owned());
+    assert!(app.has_open_modal_dialog());
+    assert!(
+        !app.request_close(),
+        "OS close must be blocked while notice modal is open"
+    );
+    app.notice = None;
+    assert!(app.request_close());
+}
+
+fn ebml_elem_cp(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(id.len() + 4 + payload.len());
+    out.extend_from_slice(id);
+    let len = payload.len();
+    assert!(len < (1 << 14), "payload fits in 2-byte VINT");
+    let bytes = u16::try_from(len).expect("len < 16384").to_be_bytes();
+    out.push(0x40 | bytes[0]);
+    out.push(bytes[1]);
+    out.extend_from_slice(payload);
+    out
+}
+
+struct HdVideoProvider {
+    inner: DummyVideoProvider,
+    pending_ready: bool,
+}
+
+impl HdVideoProvider {
+    fn new() -> Self {
+        Self {
+            inner: DummyVideoProvider::new(1920, 1080, 24_000, 120),
+            pending_ready: true,
+        }
+    }
+}
+
+impl VideoProvider for HdVideoProvider {
+    fn width(&self) -> u32 {
+        self.inner.width()
+    }
+    fn height(&self) -> u32 {
+        self.inner.height()
+    }
+    fn frame_count(&self) -> u32 {
+        self.inner.frame_count()
+    }
+    fn timecodes(&self) -> &Timecodes {
+        self.inner.timecodes()
+    }
+    fn keyframes(&self) -> &[u32] {
+        self.inner.keyframes()
+    }
+    fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        self.inner.frame_rgba(frame)
+    }
+    fn poll(&mut self, out: &mut Vec<MediaEvent>) {
+        if self.pending_ready {
+            self.pending_ready = false;
+            out.push(MediaEvent::VideoReady(VideoMeta {
+                width: self.inner.width(),
+                height: self.inner.height(),
+                frame_count: self.inner.frame_count(),
+                timecodes: self.inner.timecodes().clone(),
+                keyframes: self.inner.keyframes().to_vec(),
+                sar: (1, 1),
+            }));
+        }
+    }
+}
+
+struct HdMkvFactory;
+impl MediaFactory for HdMkvFactory {
+    fn open_video(
+        &mut self,
+        _path: &Path,
+        _ctx: &egui::Context,
+        _ass_text: String,
+    ) -> Result<Box<dyn VideoProvider>, String> {
+        Ok(Box::new(HdVideoProvider::new()))
+    }
+    fn open_audio(
+        &mut self,
+        _path: &Path,
+        _ctx: &egui::Context,
+    ) -> Result<Box<dyn AudioProvider>, String> {
+        Ok(Box::new(ReadyAudioProvider::new()))
+    }
+}
+
+#[test]
+fn video_ready_meta_applies_ycbcr_and_sets_video_has_subtitles() {
+    let dir = tempdir().expect("tempdir");
+    let ass_path = dir.path().join("clean_ycbcr.ass");
+    fs::write(
+        &ass_path,
+        "[Script Info]\nScriptType: v4.00+\nTitle: Clean YCbCr\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Line 1\n",
+    )
+    .expect("write clean ass");
+
+    let mut sub_te = Vec::new();
+    sub_te.extend_from_slice(&ebml_elem_cp(&[0xD7], &[1]));
+    sub_te.extend_from_slice(&ebml_elem_cp(&[0x83], &[0x11]));
+    sub_te.extend_from_slice(&ebml_elem_cp(&[0x86], b"S_TEXT/UTF8"));
+    let tracks_elem = ebml_elem_cp(&[0x16, 0x54, 0xAE, 0x6B], &ebml_elem_cp(&[0xAE], &sub_te));
+    let ebml_hdr = ebml_elem_cp(
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        &ebml_elem_cp(&[0x42, 0x86], &[1]),
+    );
+    let seg = ebml_elem_cp(&[0x18, 0x53, 0x80, 0x67], &tracks_elem);
+    let mut mkv = Vec::new();
+    mkv.extend_from_slice(&ebml_hdr);
+    mkv.extend_from_slice(&seg);
+    let vid_path = dir.path().join("hd_with_sub.mkv");
+    fs::write(&vid_path, &mkv).expect("write mkv");
+
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.open_file(&ass_path).expect("open clean ass");
+    assert!(!app.shell.doc.is_dirty());
+    assert!(!app.shell.file_menu.video_has_subtitles);
+
+    app.factory = Some(Box::new(HdMkvFactory));
+    let ctx = egui::Context::default();
+    app.open_video(&vid_path, &ctx).expect("open hd mkv");
+
+    // Drive frames so MediaEvent::VideoReady -> apply_meta -> on_video_attached & probe complete.
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+    for _ in 0..40 {
+        let _ = run_frame(
+            &ctx,
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut app,
+        );
+        if app.shell.file_menu.video_has_subtitles {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let props = script_props::ScriptProperties::from_script(app.shell.doc.script());
+    assert_eq!(props.ycbcr_matrix, Some(script_props::YCbCrMatrix::Tv709));
+    assert!(
+        app.shell.doc.is_dirty(),
+        "auto-applying YCbCr Matrix to clean script must mark it dirty"
+    );
+    assert!(
+        app.shell.file_menu.video_has_subtitles,
+        "video_has_subtitles must become true for MKV with subtitle track"
+    );
+}

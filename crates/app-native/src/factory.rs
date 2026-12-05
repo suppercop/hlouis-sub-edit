@@ -82,31 +82,73 @@ impl MediaFactory for NativeFactory {
 #[derive(Debug, Default)]
 pub struct NativeFileDialogs;
 
-impl FileDialogs for NativeFileDialogs {
-    fn pick_file(&mut self, kind: PickKind) -> Option<PathBuf> {
-        let d = rfd::FileDialog::new();
-        let d = match kind {
+impl NativeFileDialogs {
+    fn apply_open_filters(d: rfd::FileDialog, kind: PickKind) -> rfd::FileDialog {
+        match kind {
             PickKind::Subtitles => d
-                .set_title("Open subtitles")
-                .add_filter("Subtitles", &["ass", "ssa", "srt"]),
-            PickKind::Video => d.set_title("Open video").add_filter(
+                .add_filter(
+                    "All Supported Types",
+                    &[
+                        "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
+                    ],
+                )
+                .add_filter("Advanced Substation Alpha", &["ass"])
+                .add_filter("SubStation Alpha", &["ssa"])
+                .add_filter("SubRip", &["srt"])
+                .add_filter("MicroDVD", &["sub"])
+                .add_filter("Plaintext", &["txt"])
+                .add_filter("MPEG-4 Timed Text", &["ttxt"])
+                .add_filter("WebVTT", &["vtt"])
+                .add_filter("Matroska", &["mkv", "mks", "mka"]),
+            PickKind::Video => d.add_filter(
                 "Video",
                 &[
                     "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "vob", "wmv", "flv",
                     "mpg", "mpeg", "ogv",
                 ],
             ),
-            PickKind::Audio => d.set_title("Open audio").add_filter(
+            PickKind::Audio => d.add_filter(
                 "Audio / video",
                 &[
                     "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "mka", "ac3", "eac3", "dts",
                     "aiff", "mkv", "mp4",
                 ],
             ),
-            PickKind::Mkv => d
-                .set_title("Open subtitles from video")
-                .add_filter("Matroska", &["mkv", "mks"]),
-        };
+            PickKind::Mkv => d.add_filter("Matroska", &["mkv", "mks", "mka"]),
+        }
+    }
+
+    fn default_open_title(kind: PickKind) -> &'static str {
+        match kind {
+            PickKind::Subtitles => "Open subtitles",
+            PickKind::Video => "Open video",
+            PickKind::Audio => "Open audio",
+            PickKind::Mkv => "Open subtitles from video",
+        }
+    }
+}
+
+impl FileDialogs for NativeFileDialogs {
+    fn pick_file(&mut self, kind: PickKind) -> Option<PathBuf> {
+        let title = Self::default_open_title(kind);
+        self.pick_file_localized(kind, title)
+    }
+
+    fn pick_file_localized(&mut self, kind: PickKind, title: &str) -> Option<PathBuf> {
+        let d = rfd::FileDialog::new().set_title(title);
+        Self::apply_open_filters(d, kind).pick_file()
+    }
+
+    fn pick_file_with_filters(
+        &mut self,
+        _kind: PickKind,
+        title: &str,
+        filters: &[(&str, &[&str])],
+    ) -> Option<PathBuf> {
+        let mut d = rfd::FileDialog::new().set_title(title);
+        for &(label, exts) in filters {
+            d = d.add_filter(label, exts);
+        }
         d.pick_file()
     }
 
@@ -114,7 +156,41 @@ impl FileDialogs for NativeFileDialogs {
         rfd::FileDialog::new()
             .set_title("Save subtitles")
             .set_file_name(suggested_name)
-            .add_filter("Advanced SubStation Alpha", &["ass"])
+            .add_filter("Advanced Substation Alpha (*.ass)", &["ass"])
+            .add_filter("SubStation Alpha (*.ssa)", &["ssa"])
+            .add_filter("SubRip (*.srt)", &["srt"])
+            .add_filter("MicroDVD (*.sub)", &["sub"])
+            .add_filter("Plaintext (*.txt)", &["txt"])
+            .add_filter("MPEG-4 Timed Text (*.ttxt)", &["ttxt"])
+            .add_filter("WebVTT (*.vtt)", &["vtt"])
+            .add_filter("EBU STL (*.stl)", &["stl"])
+            .add_filter("Adobe Encore (*.encore.txt)", &["encore.txt"])
+            .add_filter("TranStation (*.transtation.txt)", &["transtation.txt"])
             .save_file()
+    }
+
+    fn pick_save_filtered(
+        &mut self,
+        title: &str,
+        suggested_name: &str,
+        filters: &[(&str, &[&str])],
+    ) -> Option<PathBuf> {
+        let mut d = rfd::FileDialog::new()
+            .set_title(title)
+            .set_file_name(suggested_name);
+        for &(label, exts) in filters {
+            d = d.add_filter(label, exts);
+        }
+        d.save_file()
+    }
+
+    fn pick_folder(&mut self) -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title("Select folder")
+            .pick_folder()
+    }
+
+    fn pick_folder_localized(&mut self, title: &str) -> Option<PathBuf> {
+        rfd::FileDialog::new().set_title(title).pick_folder()
     }
 }

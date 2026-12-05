@@ -36,20 +36,114 @@ use dialogs_model::{
     SelectMatchKind, ShiftAffectKind, ShiftDirectionKind, ShiftModeKind, ShiftTargetKind,
     StyleManagerAction,
 };
-use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2, WidgetInfo};
+use egui::{
+    Color32, Galley, RichText, Role, ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
+};
 use hlouis_tools::{CleanOptions, CleanPreview, StyleCountEntry};
-use i18n_catalog::Catalog;
+use i18n_catalog::{Catalog, Locale};
 use mkv_import::{MultiTrackMode, TrackPickerModel};
 use settings::{AppSettings, ThemeMode};
+use std::cell::RefCell;
+use std::sync::Arc;
 use template_doctor::{Diagnostic, Severity};
 use theme::Palette;
-use ui_theme::{exact_color_edit_button_srgb, rgba};
+use ui_theme::{GalleyEpoch, exact_color_edit_button_srgb, rgba};
 
 #[inline]
 pub(crate) fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
     let mut info = WidgetInfo::drag_value(enabled, value);
     info.label = Some(label.to_owned());
     info
+}
+
+/// Reserves a fixed-height inline slot for warnings, hints, or validation errors so dialogs
+/// never resize or shift buttons under the cursor.
+#[inline]
+pub(crate) fn reserved_status_slot(ui: &mut Ui, height: f32, add_contents: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui(Vec2::new(ui.available_width(), height), |ui| {
+        ui.set_min_height(height);
+        add_contents(ui);
+    });
+}
+
+/// Focuses `resp` on the first frame `active` is opened (or re-opened after closing).
+pub(crate) fn focus_first_on_open(ui: &mut Ui, active: ActiveDialog, resp: &egui::Response) {
+    let id = ui.make_persistent_id("hlouis_dialog_last_open");
+    let cur_pass = ui.ctx().cumulative_pass_nr();
+    let prev = ui.data(|d| d.get_temp::<(ActiveDialog, u64)>(id));
+    let should_focus = match prev {
+        Some((prev_dlg, prev_pass)) => prev_dlg != active || cur_pass.saturating_sub(prev_pass) > 1,
+        None => true,
+    };
+    if should_focus {
+        resp.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(id, (active, cur_pass)));
+}
+
+fn format_ass_time_ms(ms: i64) -> String {
+    let cs_total = ((ms.max(0) + 5) / 10).cast_unsigned();
+    let cs = cs_total % 100;
+    let total_secs = cs_total / 100;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = total_secs / 3600;
+    format!("{hours}:{mins:02}:{secs:02}.{cs:02}")
+}
+
+fn parse_ass_time_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (hms, cs_str) = match s.split_once('.') {
+        Some((left, right)) => (left, Some(right)),
+        None => (s, None),
+    };
+    let cs: i64 = match cs_str {
+        Some(c) if c.len() == 1 => c.parse::<i64>().ok()? * 10,
+        Some(c) if c.len() == 2 => c.parse::<i64>().ok()?,
+        Some(c) if c.len() >= 3 => c[..2].parse::<i64>().ok()?,
+        Some(_) | None => 0,
+    };
+    let parts: Vec<&str> = hms.split(':').collect();
+    let (h, m, sec) = match parts.as_slice() {
+        [sec] => (0i64, 0i64, sec.parse::<i64>().ok()?),
+        [m, sec] => (0i64, m.parse::<i64>().ok()?, sec.parse::<i64>().ok()?),
+        [h, m, sec] => (
+            h.parse::<i64>().ok()?,
+            m.parse::<i64>().ok()?,
+            sec.parse::<i64>().ok()?,
+        ),
+        _ => return None,
+    };
+    if h < 0 || !(0..60).contains(&m) || !(0..60).contains(&sec) || !(0..100).contains(&cs) {
+        return None;
+    }
+    Some(((h * 3600 + m * 60 + sec) * 100 + cs) * 10)
+}
+
+fn frame_to_ms_fps(frame: u32, fps: f64) -> i64 {
+    let rate = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        24_000.0 / 1_001.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let ms = ((f64::from(frame) * 1000.0) / rate).round() as i64;
+    ms
+}
+
+fn ms_to_frame_fps(ms: i64, fps: f64) -> u32 {
+    let rate = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        24_000.0 / 1_001.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        ((ms.max(0) as f64 * rate) / 1000.0).round().max(0.0) as u32
+    }
 }
 
 /// Trait for rendering a live style preview in the Style Editor (implemented by `libass` in the
@@ -121,14 +215,14 @@ impl ActiveDialog {
             Self::HlouisCleanWhitespace => ("dlg-hlouis-clean-title", "HLouis · Clean Whitespace"),
             Self::KaraokeTemplater => ("dlg-kara-title", "Apply Karaoke Template"),
             Self::TemplateDoctor => ("dlg-doctor-title", "Automation · Template Doctor"),
-            Self::Attachments => ("dlg-attachments-title", "Attachment List"),
+            Self::Attachments => ("dlg-attach-title", "Attachment List"),
             Self::ChooseEncoding => ("dlg-encoding-title", "Choose Encoding"),
             Self::PasteOver => ("dlg-paste-over-title", "Paste Lines Over"),
             Self::SortLines => ("dlg-sort-title", "Sort Lines"),
             Self::VideoDetails => ("dlg-video-details-title", "Video Details"),
             Self::Export => ("dlg-export-title", "Export"),
             Self::AudioEqualizer => ("dlg-eq-title", "Audio Equalizer"),
-            Self::OpenAutosave => ("dlg-open-autosave-title", "Open autosave file"),
+            Self::OpenAutosave => ("dlg-autosave-title", "Open autosave file"),
             Self::Help(HelpTopic::Properties) => {
                 ("dlg-help-properties-title", "Help · Script Properties")
             }
@@ -138,9 +232,48 @@ impl ActiveDialog {
             Self::Help(HelpTopic::FontsCollector) => {
                 ("dlg-help-fonts-title", "Help · Fonts Collector")
             }
+            Self::Help(HelpTopic::Export) => ("dlg-help-export-title", "Help · Export"),
             Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
         };
         catalog.get(key).unwrap_or(fallback).to_owned()
+    }
+
+    /// Whether this modal window displays a user-draggable resize handle.
+    #[must_use]
+    pub const fn is_resizable(self) -> bool {
+        match self {
+            Self::StyleManager
+            | Self::StyleEditor
+            | Self::Preferences
+            | Self::Hotkeys
+            | Self::MkvImport
+            | Self::Attachments
+            | Self::FontsCheck
+            | Self::Export
+            | Self::OpenAutosave
+            | Self::LogWindow
+            | Self::TemplateDoctor
+            | Self::FindReplace
+            | Self::Properties
+            | Self::VideoDetails
+            | Self::AudioEqualizer
+            | Self::Help(_) => true,
+            Self::UnsavedChangesPrompt
+            | Self::MismatchPrompt
+            | Self::CrashRecovery
+            | Self::About
+            | Self::JumpTo
+            | Self::SortLines
+            | Self::ChooseEncoding
+            | Self::PasteOver
+            | Self::Resample
+            | Self::KaraokeTemplater
+            | Self::HlouisCleanWhitespace
+            | Self::HlouisSelectByStyle
+            | Self::ShiftTimes
+            | Self::TimingPostProcessor
+            | Self::SelectLines => false,
+        }
     }
 
     /// Suggested default logical window size for this dialog.
@@ -154,13 +287,15 @@ impl ActiveDialog {
             Self::Properties => Vec2::new(500.0, 520.0),
             Self::Help(_) => Vec2::new(520.0, 380.0),
             Self::UnsavedChangesPrompt => Vec2::new(420.0, 160.0),
+            Self::Export => Vec2::new(400.0, 390.0),
+            Self::FontsCheck => Vec2::new(480.0, 420.0),
+            Self::ChooseEncoding => Vec2::new(420.0, 440.0),
+            Self::JumpTo => Vec2::new(340.0, 175.0),
             Self::TemplateDoctor
             | Self::Hotkeys
             | Self::LogWindow
             | Self::KaraokeTemplater
-            | Self::Attachments
-            | Self::ChooseEncoding
-            | Self::Export => Vec2::new(640.0, 360.0),
+            | Self::Attachments => Vec2::new(640.0, 360.0),
             _ => Vec2::new(480.0, 270.0),
         }
     }
@@ -322,6 +457,12 @@ pub struct DialogHostState {
     pub template_diags: Vec<Diagnostic>,
     // Audio Equalizer UI state & reusable scratch buffers
     pub audio_eq_ui: AudioEqUiState,
+    // Jump To live Frame <-> h:mm:ss.cc state
+    pub jump_to_fps: f64,
+    jump_to_frame_text: String,
+    jump_to_time_text: String,
+    jump_to_synced_frame: u32,
+    jump_to_synced_ms: i64,
 }
 
 impl Default for DialogHostState {
@@ -383,6 +524,11 @@ impl DialogHostState {
             kara_last_log: "Ready to execute karaoke templates.".to_owned(),
             template_diags: Vec::new(),
             audio_eq_ui: AudioEqUiState::default(),
+            jump_to_fps: 24_000.0 / 1_001.0,
+            jump_to_frame_text: "0".to_owned(),
+            jump_to_time_text: "0:00:00.00".to_owned(),
+            jump_to_synced_frame: 0,
+            jump_to_synced_ms: 0,
         }
     }
 }
@@ -416,14 +562,251 @@ fn color_swatch_row(ui: &mut Ui, label: &str, rgba_arr: &mut [u8; 4], border: Co
     });
 }
 
-fn field_kind_radios(ui: &mut Ui, field: &mut DialogFieldKind) {
+fn field_kind_radios(ui: &mut Ui, field: &mut DialogFieldKind, catalog: &Catalog) {
     ui.horizontal(|ui| {
-        ui.label("Field:");
-        ui.radio_value(field, DialogFieldKind::Text, "Text");
-        ui.radio_value(field, DialogFieldKind::Style, "Style");
-        ui.radio_value(field, DialogFieldKind::Actor, "Actor");
-        ui.radio_value(field, DialogFieldKind::Effect, "Effect");
+        ui.label(catalog.get("dlg-field-label").unwrap_or("Field:"));
+        ui.radio_value(
+            field,
+            DialogFieldKind::Text,
+            catalog.get("dlg-field-text").unwrap_or("Text"),
+        );
+        ui.radio_value(
+            field,
+            DialogFieldKind::Style,
+            catalog.get("dlg-field-style").unwrap_or("Style"),
+        );
+        ui.radio_value(
+            field,
+            DialogFieldKind::Actor,
+            catalog.get("dlg-field-actor").unwrap_or("Actor"),
+        );
+        ui.radio_value(
+            field,
+            DialogFieldKind::Effect,
+            catalog.get("dlg-field-effect").unwrap_or("Effect"),
+        );
     });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticTppKey {
+    epoch: u64,
+    locale: Locale,
+    body_size_bits: u32,
+    btn_size_bits: u32,
+}
+
+struct StaticTppData {
+    lead_in_a11y: &'static str,
+    lead_out_a11y: &'static str,
+    adj_thr_lbl: &'static str,
+    adj_bias_lbl: &'static str,
+    kf_start_prev_prefix: &'static str,
+    kf_start_next_prefix: &'static str,
+    kf_end_prev_prefix: &'static str,
+    kf_end_next_prefix: &'static str,
+    kf_start_prev_a11y: &'static str,
+    kf_start_next_a11y: &'static str,
+    kf_end_prev_a11y: &'static str,
+    kf_end_next_a11y: &'static str,
+    chk_lead_in: Arc<Galley>,
+    chk_lead_out: Arc<Galley>,
+    chk_adjacent: Arc<Galley>,
+    chk_keyframes: Arc<Galley>,
+    chk_skip_comments: Arc<Galley>,
+    options_lbl: Arc<Galley>,
+    chk_prevent_overlap: Arc<Galley>,
+    btn_ok: Arc<Galley>,
+    btn_cancel: Arc<Galley>,
+}
+
+#[derive(Default)]
+struct TppUiCache {
+    epoch: GalleyEpoch,
+    key: Option<StaticTppKey>,
+    data: Option<StaticTppData>,
+}
+
+thread_local! {
+    static TPP_UI_CACHE: RefCell<TppUiCache> = RefCell::new(TppUiCache::default());
+}
+
+fn build_static_tpp_data(
+    mut layout: impl FnMut(&str, &egui::FontId) -> Arc<Galley>,
+    catalog: &Catalog,
+    body_font: &egui::FontId,
+    btn_font: &egui::FontId,
+) -> StaticTppData {
+    let mut build =
+        |key: &str, fb: &str, font: &egui::FontId| layout(catalog.get(key).unwrap_or(fb), font);
+    StaticTppData {
+        lead_in_a11y: catalog
+            .get("dlg-tpp-lead-in-a11y")
+            .unwrap_or("Lead-in (ms)"),
+        lead_out_a11y: catalog
+            .get("dlg-tpp-lead-out-a11y")
+            .unwrap_or("Lead-out (ms)"),
+        adj_thr_lbl: catalog
+            .get("dlg-tpp-adj-threshold-a11y")
+            .unwrap_or("Adjacent threshold (ms)"),
+        adj_bias_lbl: catalog
+            .get("dlg-tpp-adj-bias-a11y")
+            .unwrap_or("Adjacent bias"),
+        kf_start_prev_prefix: catalog
+            .get("dlg-tpp-kf-start-before")
+            .unwrap_or("Start before: "),
+        kf_start_next_prefix: catalog
+            .get("dlg-tpp-kf-start-after")
+            .unwrap_or("Start after: "),
+        kf_end_prev_prefix: catalog
+            .get("dlg-tpp-kf-end-before")
+            .unwrap_or("End before: "),
+        kf_end_next_prefix: catalog.get("dlg-tpp-kf-end-after").unwrap_or("End after: "),
+        kf_start_prev_a11y: catalog
+            .get("dlg-tpp-kf-start-before-a11y")
+            .unwrap_or("Keyframe start before (ms)"),
+        kf_start_next_a11y: catalog
+            .get("dlg-tpp-kf-start-after-a11y")
+            .unwrap_or("Keyframe start after (ms)"),
+        kf_end_prev_a11y: catalog
+            .get("dlg-tpp-kf-end-before-a11y")
+            .unwrap_or("Keyframe end before (ms)"),
+        kf_end_next_a11y: catalog
+            .get("dlg-tpp-kf-end-after-a11y")
+            .unwrap_or("Keyframe end after (ms)"),
+        chk_lead_in: build("dlg-tpp-add-lead-in", "Add lead-in (ms)", body_font),
+        chk_lead_out: build("dlg-tpp-add-lead-out", "Add lead-out (ms)", body_font),
+        chk_adjacent: build(
+            "dlg-tpp-make-adjacent",
+            "Make adjacent continuous (ms)",
+            body_font,
+        ),
+        chk_keyframes: build("dlg-tpp-kf-snapping", "Keyframe snapping", body_font),
+        chk_skip_comments: build("dlg-tpp-skip-comments", "Skip comment lines", body_font),
+        options_lbl: build("dlg-tpp-options", "Options…", body_font),
+        chk_prevent_overlap: build(
+            "dlg-tpp-prevent-overlap",
+            "Prevent adjacent line overlap",
+            body_font,
+        ),
+        btn_ok: build("btn-ok", "OK", btn_font),
+        btn_cancel: build("btn-cancel", "Cancel", btn_font),
+    }
+}
+
+impl TppUiCache {
+    fn sync(&mut self, ui: &Ui, catalog: &Catalog) {
+        let epoch_gen = self.epoch.sync(ui.ctx());
+        let style = ui.style();
+        let body_font = TextStyle::Body.resolve(style);
+        let btn_font = TextStyle::Button.resolve(style);
+        let sk = StaticTppKey {
+            epoch: epoch_gen,
+            locale: catalog.locale(),
+            body_size_bits: body_font.size.to_bits(),
+            btn_size_bits: btn_font.size.to_bits(),
+        };
+        if self.key == Some(sk) && self.data.is_some() {
+            return;
+        }
+        ui.ctx().fonts_mut(|f| {
+            self.data = Some(build_static_tpp_data(
+                |text, font| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER),
+                catalog,
+                &body_font,
+                &btn_font,
+            ));
+            self.key = Some(sk);
+        });
+    }
+}
+
+fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
+    let icon_w = ui.spacing().icon_width;
+    let icon_gap = ui.spacing().icon_spacing;
+    let size = Vec2::new(
+        icon_w + icon_gap + galley.size().x,
+        galley
+            .size()
+            .y
+            .max(icon_w)
+            .max(ui.spacing().interact_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+    }
+    resp.widget_info(|| {
+        WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *checked, galley.text())
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        let painter = ui.painter();
+        let box_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + icon_w * 0.5, rect.center().y),
+            Vec2::splat(icon_w),
+        );
+        painter.rect(
+            box_rect,
+            visuals.corner_radius,
+            visuals.bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let s = box_rect.shrink(3.0);
+            painter.line_segment(
+                [
+                    egui::pos2(s.min.x, s.center().y),
+                    egui::pos2(s.center().x - 1.0, s.max.y),
+                ],
+                visuals.fg_stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(s.center().x - 1.0, s.max.y),
+                    egui::pos2(s.max.x, s.min.y),
+                ],
+                visuals.fg_stroke,
+            );
+        }
+        let pos = egui::pos2(
+            rect.min.x + icon_w + icon_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+}
+
+fn fast_selectable_chip(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> bool {
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        galley.size().x + pad.x * 2.0,
+        (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, galley.text())
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&resp, selected);
+        let painter = ui.painter();
+        if selected || resp.hovered() || resp.has_focus() {
+            painter.rect(
+                rect,
+                visuals.corner_radius,
+                visuals.bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+    resp.clicked()
 }
 
 /// Renders whichever dialog is currently open in `host.open`, returning any confirmed [`DialogAction`].
@@ -438,43 +821,105 @@ pub fn show_active_dialog(
     catalog: &Catalog,
 ) -> Option<DialogAction> {
     let active = host.open?;
+    let (esc_or_enter, esc_pressed, enter_pressed) = ui.input(|i| {
+        let esc = i.key_pressed(egui::Key::Escape);
+        let ent = i.key_pressed(egui::Key::Enter);
+        (esc || ent, esc, ent)
+    });
+    let popup_was_open = esc_or_enter && egui::Popup::is_any_open(ui.ctx());
     let mut out: Option<DialogAction> = None;
 
     match active {
         ActiveDialog::ShiftTimes => {
             let d = &mut host.models.shift_times;
             ui.horizontal(|ui| {
-                ui.radio_value(&mut d.mode, ShiftModeKind::Time, "Time (cs)");
-                let t_resp = ui.add(egui::DragValue::new(&mut d.time_cs));
-                t_resp.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.time_cs), "Shift time (cs)")
-                });
-                ui.radio_value(&mut d.mode, ShiftModeKind::Frames, "Frames");
-                let f_resp = ui.add(egui::DragValue::new(&mut d.frames));
-                f_resp.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.frames), "Shift frames")
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut d.direction, ShiftDirectionKind::Forward, "Forward");
-                ui.radio_value(&mut d.direction, ShiftDirectionKind::Backward, "Backward");
-            });
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut d.affect, ShiftAffectKind::All, "All rows");
-                ui.radio_value(&mut d.affect, ShiftAffectKind::Selected, "Selected rows");
                 ui.radio_value(
-                    &mut d.affect,
-                    ShiftAffectKind::SelectionOnward,
-                    "Selection onward",
+                    &mut d.mode,
+                    ShiftModeKind::Time,
+                    catalog.get("dlg-shift-time-cs").unwrap_or("Time (cs)"),
+                );
+                let t_resp = ui.add(egui::DragValue::new(&mut d.time_cs));
+                focus_first_on_open(ui, ActiveDialog::ShiftTimes, &t_resp);
+                let time_a11y = catalog
+                    .get("dlg-shift-time-a11y")
+                    .unwrap_or("Shift time (cs)");
+                t_resp.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.time_cs), time_a11y)
+                });
+                ui.radio_value(
+                    &mut d.mode,
+                    ShiftModeKind::Frames,
+                    catalog.get("dlg-shift-frames").unwrap_or("Frames"),
+                );
+                let f_resp = ui.add(egui::DragValue::new(&mut d.frames));
+                let frames_a11y = catalog
+                    .get("dlg-shift-frames-a11y")
+                    .unwrap_or("Shift frames");
+                f_resp.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.frames), frames_a11y)
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.radio_value(
+                    &mut d.direction,
+                    ShiftDirectionKind::Forward,
+                    catalog.get("dlg-shift-forward").unwrap_or("Forward"),
+                );
+                ui.radio_value(
+                    &mut d.direction,
+                    ShiftDirectionKind::Backward,
+                    catalog.get("dlg-shift-backward").unwrap_or("Backward"),
                 );
             });
             ui.horizontal(|ui| {
-                ui.radio_value(&mut d.target, ShiftTargetKind::Both, "Start & End");
-                ui.radio_value(&mut d.target, ShiftTargetKind::Start, "Start only");
-                ui.radio_value(&mut d.target, ShiftTargetKind::End, "End only");
+                ui.radio_value(
+                    &mut d.affect,
+                    ShiftAffectKind::All,
+                    catalog.get("dlg-shift-affect-all").unwrap_or("All rows"),
+                );
+                ui.radio_value(
+                    &mut d.affect,
+                    ShiftAffectKind::Selected,
+                    catalog
+                        .get("dlg-shift-affect-selected")
+                        .unwrap_or("Selected rows"),
+                );
+                ui.radio_value(
+                    &mut d.affect,
+                    ShiftAffectKind::SelectionOnward,
+                    catalog
+                        .get("dlg-shift-affect-onward")
+                        .unwrap_or("Selection onward"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.radio_value(
+                    &mut d.target,
+                    ShiftTargetKind::Both,
+                    catalog.get("dlg-shift-both").unwrap_or("Start & End"),
+                );
+                ui.radio_value(
+                    &mut d.target,
+                    ShiftTargetKind::Start,
+                    catalog.get("dlg-shift-start-only").unwrap_or("Start only"),
+                );
+                ui.radio_value(
+                    &mut d.target,
+                    ShiftTargetKind::End,
+                    catalog.get("dlg-shift-end-only").unwrap_or("End only"),
+                );
             });
             ui.separator();
-            ui.label(format!("History ({} entries)", d.history.len()));
+            let count_str = d.history.len().to_string();
+            let mut hist_hdr = String::new();
+            if !catalog.format_into(
+                "dlg-shift-history-entries",
+                &[("count", &count_str)],
+                &mut hist_hdr,
+            ) {
+                hist_hdr = format!("History ({} entries)", d.history.len());
+            }
+            ui.label(hist_hdr);
             if !d.history.is_empty() {
                 let mut restore_idx: Option<usize> = None;
                 ScrollArea::vertical()
@@ -512,186 +957,210 @@ pub fn show_active_dialog(
                     d.affect = entry.affect;
                 }
             }
-            ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-                    out = Some(DialogAction::ApplyShiftTimes);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplyShiftTimes);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::TimingPostProcessor => {
-            let d = &mut host.models.tpp;
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enable_lead_in, "Add lead-in (ms)");
-                let li = ui.add(egui::DragValue::new(&mut d.lead_in_ms));
-                li.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_in_ms), "Lead-in (ms)")
-                });
-                ui.checkbox(&mut d.enable_lead_out, "Add lead-out (ms)");
-                let lo = ui.add(egui::DragValue::new(&mut d.lead_out_ms));
-                lo.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_out_ms), "Lead-out (ms)")
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enable_adjacent, "Make adjacent continuous (ms)");
-                let thr = ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms));
-                thr.widget_info(|| {
-                    labeled_drag_info(
-                        ui.is_enabled(),
-                        f64::from(d.adjacent_threshold_ms),
-                        "Adjacent threshold (ms)",
-                    )
-                });
-                let bias =
-                    ui.add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).show_value(false));
-                bias.widget_info(|| {
-                    WidgetInfo::slider(ui.is_enabled(), d.adjacent_bias, "Adjacent bias")
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enable_keyframes, "Keyframe snapping");
-                ui.checkbox(&mut d.skip_comments, "Skip comment lines");
-                if ui
-                    .selectable_label(host.tpp_show_advanced, "Options…")
-                    .clicked()
-                {
-                    host.tpp_show_advanced = !host.tpp_show_advanced;
-                }
-            });
-            if host.tpp_show_advanced {
-                ui.checkbox(&mut d.prevent_overlap, "Prevent adjacent line overlap");
+            TPP_UI_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                cache.sync(ui, catalog);
+                let Some(ref st) = cache.data else {
+                    return;
+                };
+                let d = &mut host.models.tpp;
                 ui.horizontal(|ui| {
-                    let sb = ui.add(
-                        egui::DragValue::new(&mut d.kf_start_before_ms)
-                            .prefix("Start before: ")
-                            .suffix(" ms"),
-                    );
-                    sb.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(d.kf_start_before_ms),
-                            "Keyframe start before (ms)",
-                        )
+                    fast_checkbox(ui, &mut d.enable_lead_in, &st.chk_lead_in);
+                    let li = ui.add(egui::DragValue::new(&mut d.lead_in_ms));
+                    li.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.lead_in_ms), st.lead_in_a11y)
                     });
-                    let sa = ui.add(
-                        egui::DragValue::new(&mut d.kf_start_after_ms)
-                            .prefix("Start after: ")
-                            .suffix(" ms"),
-                    );
-                    sa.widget_info(|| {
+                    fast_checkbox(ui, &mut d.enable_lead_out, &st.chk_lead_out);
+                    let lo = ui.add(egui::DragValue::new(&mut d.lead_out_ms));
+                    lo.widget_info(|| {
                         labeled_drag_info(
                             ui.is_enabled(),
-                            f64::from(d.kf_start_after_ms),
-                            "Keyframe start after (ms)",
+                            f64::from(d.lead_out_ms),
+                            st.lead_out_a11y,
                         )
                     });
                 });
                 ui.horizontal(|ui| {
-                    let eb = ui.add(
-                        egui::DragValue::new(&mut d.kf_end_before_ms)
-                            .prefix("End before: ")
-                            .suffix(" ms"),
-                    );
-                    eb.widget_info(|| {
+                    fast_checkbox(ui, &mut d.enable_adjacent, &st.chk_adjacent);
+                    let thr = ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms));
+                    thr.widget_info(|| {
                         labeled_drag_info(
                             ui.is_enabled(),
-                            f64::from(d.kf_end_before_ms),
-                            "Keyframe end before (ms)",
+                            f64::from(d.adjacent_threshold_ms),
+                            st.adj_thr_lbl,
                         )
                     });
-                    let ea = ui.add(
-                        egui::DragValue::new(&mut d.kf_end_after_ms)
-                            .prefix("End after: ")
-                            .suffix(" ms"),
-                    );
-                    ea.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(d.kf_end_after_ms),
-                            "Keyframe end after (ms)",
-                        )
+                    let bias = ui
+                        .add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).show_value(false));
+                    bias.widget_info(|| {
+                        WidgetInfo::slider(ui.is_enabled(), d.adjacent_bias, st.adj_bias_lbl)
                     });
                 });
-            }
-            ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-                    out = Some(DialogAction::ApplyTpp);
+                ui.horizontal(|ui| {
+                    fast_checkbox(ui, &mut d.enable_keyframes, &st.chk_keyframes);
+                    fast_checkbox(ui, &mut d.skip_comments, &st.chk_skip_comments);
+                    if fast_selectable_chip(ui, host.tpp_show_advanced, &st.options_lbl) {
+                        host.tpp_show_advanced = !host.tpp_show_advanced;
+                    }
+                });
+                if host.tpp_show_advanced {
+                    fast_checkbox(ui, &mut d.prevent_overlap, &st.chk_prevent_overlap);
+                    ui.horizontal(|ui| {
+                        let sb = ui.add(
+                            egui::DragValue::new(&mut d.kf_start_before_ms)
+                                .prefix(st.kf_start_prev_prefix)
+                                .suffix(" ms"),
+                        );
+                        sb.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.kf_start_before_ms),
+                                st.kf_start_prev_a11y,
+                            )
+                        });
+                        let sa = ui.add(
+                            egui::DragValue::new(&mut d.kf_start_after_ms)
+                                .prefix(st.kf_start_next_prefix)
+                                .suffix(" ms"),
+                        );
+                        sa.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.kf_start_after_ms),
+                                st.kf_start_next_a11y,
+                            )
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        let eb = ui.add(
+                            egui::DragValue::new(&mut d.kf_end_before_ms)
+                                .prefix(st.kf_end_prev_prefix)
+                                .suffix(" ms"),
+                        );
+                        eb.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.kf_end_before_ms),
+                                st.kf_end_prev_a11y,
+                            )
+                        });
+                        let ea = ui.add(
+                            egui::DragValue::new(&mut d.kf_end_after_ms)
+                                .prefix(st.kf_end_next_prefix)
+                                .suffix(" ms"),
+                        );
+                        ea.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(d.kf_end_after_ms),
+                                st.kf_end_next_a11y,
+                            )
+                        });
+                    });
                 }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
+                ui_theme::fast_dialog_footer_right(ui, &[&st.btn_ok, &st.btn_cancel], |ui| {
+                    if ui_theme::fast_dialog_button(ui, true, &st.btn_ok, true).clicked() {
+                        out = Some(DialogAction::ApplyTpp);
+                    }
+                    if ui_theme::fast_dialog_button(ui, true, &st.btn_cancel, false).clicked() {
+                        out = Some(DialogAction::Close);
+                    }
+                });
             });
         }
         ActiveDialog::FindReplace => {
             let d = &mut host.models.find_replace;
             ui.horizontal(|ui| {
-                let lbl = ui.label("Find:");
-                ui.text_edit_singleline(&mut d.query).labelled_by(lbl.id);
+                let lbl = ui.label(catalog.get("dlg-find-label").unwrap_or("Find:"));
+                let resp = ui.text_edit_singleline(&mut d.query).labelled_by(lbl.id);
+                focus_first_on_open(ui, ActiveDialog::FindReplace, &resp);
             });
             ui.horizontal(|ui| {
-                let lbl = ui.label("Replace:");
+                let lbl = ui.label(catalog.get("dlg-find-replace-label").unwrap_or("Replace:"));
                 ui.text_edit_singleline(&mut d.replacement)
                     .labelled_by(lbl.id);
             });
-            field_kind_radios(ui, &mut d.field);
+            field_kind_radios(ui, &mut d.field, catalog);
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.case_sensitive, "Match case");
-                ui.checkbox(&mut d.use_regex, "Regular expression");
-                ui.checkbox(&mut d.skip_tags, "Skip override tags");
-                ui.checkbox(&mut d.selected_only, "Selected lines only");
+                ui.checkbox(
+                    &mut d.case_sensitive,
+                    catalog.get("dlg-find-match-case").unwrap_or("Match case"),
+                );
+                ui.checkbox(
+                    &mut d.use_regex,
+                    catalog
+                        .get("dlg-find-regex-label")
+                        .unwrap_or("Regular expression"),
+                );
+                ui.checkbox(
+                    &mut d.skip_tags,
+                    catalog
+                        .get("dlg-find-skip-tags")
+                        .unwrap_or("Skip override tags"),
+                );
+                ui.checkbox(
+                    &mut d.selected_only,
+                    catalog
+                        .get("dlg-find-selected-only")
+                        .unwrap_or("Selected lines only"),
+                );
             });
             let valid = d.validate().is_ok();
-            if !valid {
-                ui.colored_label(
-                    rgba(palette.text_secondary),
-                    "Enter search text to find or replace.",
-                );
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(valid, egui::Button::new("Find Next"))
-                    .clicked()
-                {
-                    d.push_history();
-                    out = Some(DialogAction::FindNext);
-                }
-                if ui
-                    .add_enabled(valid, egui::Button::new("Replace"))
-                    .clicked()
-                {
-                    d.push_history();
-                    out = Some(DialogAction::ReplaceOne);
-                }
-                if ui
-                    .add_enabled(valid, egui::Button::new("Replace All"))
-                    .clicked()
-                {
-                    d.push_history();
-                    out = Some(DialogAction::ReplaceAll);
-                }
-                if ui
-                    .button(catalog.get("btn-close").unwrap_or("Close"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
+            reserved_status_slot(ui, 18.0, |ui| {
+                if !valid {
+                    ui.colored_label(
+                        rgba(palette.text_secondary),
+                        catalog
+                            .get("dlg-find-enter-hint")
+                            .unwrap_or("Enter search text to find or replace."),
+                    );
                 }
             });
+            let find_next_lbl = catalog.get("dlg-find-next").unwrap_or("Find Next");
+            let replace_lbl = catalog.get("dlg-find-replace").unwrap_or("Replace");
+            let replace_all_lbl = catalog.get("dlg-find-replace-all").unwrap_or("Replace All");
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            let [next_c, repl_c, repl_all_c, close_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (find_next_lbl, valid, true),
+                    (replace_lbl, valid, false),
+                    (replace_all_lbl, valid, false),
+                    (close_lbl, true, false),
+                ],
+            );
+            if next_c {
+                d.push_history();
+                out = Some(DialogAction::FindNext);
+            } else if repl_c {
+                d.push_history();
+                out = Some(DialogAction::ReplaceOne);
+            } else if repl_all_c {
+                d.push_history();
+                out = Some(DialogAction::ReplaceAll);
+            } else if close_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::SelectLines => {
             let d = &mut host.models.select_lines;
             ui.horizontal(|ui| {
                 let lbl = ui.label("Match text:");
-                ui.text_edit_singleline(&mut d.pattern).labelled_by(lbl.id);
+                let resp = ui.text_edit_singleline(&mut d.pattern).labelled_by(lbl.id);
+                focus_first_on_open(ui, ActiveDialog::SelectLines, &resp);
             });
             ui.horizontal(|ui| {
                 ui.label("Mode:");
@@ -699,7 +1168,7 @@ pub fn show_active_dialog(
                 ui.radio_value(&mut d.mode, SelectMatchKind::Exact, "Exact");
                 ui.radio_value(&mut d.mode, SelectMatchKind::Regex, "Regex");
             });
-            field_kind_radios(ui, &mut d.field);
+            field_kind_radios(ui, &mut d.field, catalog);
             ui.horizontal(|ui| {
                 ui.label("Action:");
                 ui.radio_value(&mut d.action, SelectActionKind::Set, "Set");
@@ -714,33 +1183,30 @@ pub fn show_active_dialog(
                 ui.checkbox(&mut d.invert, "Invert selection");
             });
             let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplySelectLines);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
+            let err_msg = d.validate().err().map(|e| e.to_string());
+            reserved_status_slot(ui, 18.0, |ui| {
+                if let Some(msg) = err_msg {
+                    ui.colored_label(rgba(palette.error), msg);
                 }
             });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, valid, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplySelectLines);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Resample => {
             let d = &mut host.models.resample;
             ui.horizontal(|ui| {
                 ui.label("Destination resolution:");
                 let dx = ui.add(egui::DragValue::new(&mut d.dest_x).range(1..=16384));
+                focus_first_on_open(ui, ActiveDialog::Resample, &dx);
                 dx.widget_info(|| {
                     labeled_drag_info(ui.is_enabled(), f64::from(d.dest_x), "Destination width")
                 });
@@ -775,32 +1241,32 @@ pub fn show_active_dialog(
                 });
             });
             let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyResample);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
+            let err_msg = d.validate().err().map(|e| e.to_string());
+            reserved_status_slot(ui, 18.0, |ui| {
+                if let Some(msg) = err_msg {
+                    ui.colored_label(rgba(palette.error), msg);
                 }
             });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, valid, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplyResample);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::StyleManager => {
             // Catalog selector row
             ui.horizontal(|ui| {
-                let cat_lbl = ui.label("Catalog:");
+                let cat_lbl = ui.label(
+                    catalog
+                        .get("dlg-styles-catalog-label")
+                        .unwrap_or("Catalog:"),
+                );
                 egui::ComboBox::from_id_salt("style_mgr_catalog")
                     .selected_text(&host.models.style_manager.active_storage)
                     .show_ui(ui, |ui| {
@@ -814,12 +1280,26 @@ pub fn show_active_dialog(
                     })
                     .response
                     .labelled_by(cat_lbl.id);
-                if ui.button("New Catalog").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("dlg-styles-new-catalog-btn")
+                            .unwrap_or("New Catalog"),
+                    )
+                    .clicked()
+                {
                     let n = format!("Catalog {}", host.style_catalogs.len() + 1);
                     host.style_catalogs.push(n.clone());
                     host.models.style_manager.active_storage = n;
                 }
-                if ui.button("Import from Script...").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("dlg-styles-import-script")
+                            .unwrap_or("Import from Script..."),
+                    )
+                    .clicked()
+                {
                     out = Some(DialogAction::StyleManager(
                         StyleManagerAction::ImportFromScript,
                     ));
@@ -830,7 +1310,10 @@ pub fn show_active_dialog(
             // Two side-by-side panels: Storage (Catalog) vs Current Script
             ui.columns(2, |cols| {
                 cols[0].group(|ui| {
-                    ui.label(RichText::new("Storage").strong());
+                    ui.label(
+                        RichText::new(catalog.get("dlg-styles-storage-plain").unwrap_or("Storage"))
+                            .strong(),
+                    );
                     ScrollArea::vertical()
                         .id_salt("style_mgr_storage_scroll")
                         .max_height(220.0)
@@ -849,7 +1332,14 @@ pub fn show_active_dialog(
                         .is_some_and(|i| i < host.storage_styles.len());
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(has_storage_sel, egui::Button::new("Copy to Script →"))
+                            .add_enabled(
+                                has_storage_sel,
+                                egui::Button::new(
+                                    catalog
+                                        .get("dlg-styles-copy-script-btn")
+                                        .unwrap_or("Copy to Script >>"),
+                                ),
+                            )
                             .clicked()
                             && let Some(i) = host.selected_storage_style
                             && let Some(name) = host.storage_styles.get(i).cloned()
@@ -860,14 +1350,17 @@ pub fn show_active_dialog(
                             out =
                                 Some(DialogAction::StyleManager(StyleManagerAction::CopyToScript));
                         }
-                        if ui.button("New").clicked() {
+                        if ui.button(catalog.get("btn-new").unwrap_or("New")).clicked() {
                             let n = format!("Style {}", host.storage_styles.len() + 1);
                             host.storage_styles.push(n.clone());
                             host.selected_storage_style = Some(host.storage_styles.len() - 1);
                             host.models.style_manager.selected_storage_style = Some(n);
                         }
                         if ui
-                            .add_enabled(has_storage_sel, egui::Button::new("Edit"))
+                            .add_enabled(
+                                has_storage_sel,
+                                egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
+                            )
                             .clicked()
                             && let Some(i) = host.selected_storage_style
                             && let Some(name) = host.storage_styles.get(i)
@@ -876,7 +1369,10 @@ pub fn show_active_dialog(
                             host.open = Some(ActiveDialog::StyleEditor);
                         }
                         if ui
-                            .add_enabled(has_storage_sel, egui::Button::new("Copy"))
+                            .add_enabled(
+                                has_storage_sel,
+                                egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")),
+                            )
                             .clicked()
                             && let Some(i) = host.selected_storage_style
                             && let Some(name) = host.storage_styles.get(i).cloned()
@@ -884,7 +1380,10 @@ pub fn show_active_dialog(
                             host.storage_styles.push(format!("{name} (copy)"));
                         }
                         if ui
-                            .add_enabled(has_storage_sel, egui::Button::new("Delete"))
+                            .add_enabled(
+                                has_storage_sel,
+                                egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
+                            )
                             .clicked()
                             && let Some(i) = host.selected_storage_style
                             && i < host.storage_styles.len()
@@ -900,14 +1399,24 @@ pub fn show_active_dialog(
                                     host.storage_styles.get(next).cloned();
                             }
                         }
-                        if ui.button("Sort").clicked() {
+                        if ui
+                            .button(catalog.get("dlg-styles-sort").unwrap_or("Sort"))
+                            .clicked()
+                        {
                             host.storage_styles.sort();
                         }
                     });
                 });
 
                 cols[1].group(|ui| {
-                    ui.label(RichText::new("Current Script").strong());
+                    ui.label(
+                        RichText::new(
+                            catalog
+                                .get("dlg-styles-current-script")
+                                .unwrap_or("Current Script"),
+                        )
+                        .strong(),
+                    );
                     ScrollArea::vertical()
                         .id_salt("style_mgr_script_scroll")
                         .max_height(220.0)
@@ -926,7 +1435,14 @@ pub fn show_active_dialog(
                         .is_some_and(|i| i < host.script_styles.len());
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(has_script_sel, egui::Button::new("← Copy to Storage"))
+                            .add_enabled(
+                                has_script_sel,
+                                egui::Button::new(
+                                    catalog
+                                        .get("dlg-styles-copy-storage-btn")
+                                        .unwrap_or("<< Copy to Storage"),
+                                ),
+                            )
                             .clicked()
                             && let Some(i) = host.selected_script_style
                             && let Some(name) = host.script_styles.get(i).cloned()
@@ -938,7 +1454,7 @@ pub fn show_active_dialog(
                                 StyleManagerAction::CopyToStorage,
                             ));
                         }
-                        if ui.button("New").clicked() {
+                        if ui.button(catalog.get("btn-new").unwrap_or("New")).clicked() {
                             let n = format!("ScriptStyle {}", host.script_styles.len() + 1);
                             host.script_styles.push(n.clone());
                             host.selected_script_style = Some(host.script_styles.len() - 1);
@@ -946,7 +1462,10 @@ pub fn show_active_dialog(
                             out = Some(DialogAction::StyleManager(StyleManagerAction::New));
                         }
                         if ui
-                            .add_enabled(has_script_sel, egui::Button::new("Edit"))
+                            .add_enabled(
+                                has_script_sel,
+                                egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
+                            )
                             .clicked()
                             && let Some(i) = host.selected_script_style
                             && let Some(name) = host.script_styles.get(i)
@@ -955,39 +1474,44 @@ pub fn show_active_dialog(
                             host.open = Some(ActiveDialog::StyleEditor);
                         }
                         if ui
-                            .add_enabled(has_script_sel, egui::Button::new("Copy"))
+                            .add_enabled(
+                                has_script_sel,
+                                egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")),
+                            )
                             .clicked()
                         {
                             out = Some(DialogAction::StyleManager(StyleManagerAction::Duplicate));
                         }
                         if ui
-                            .add_enabled(has_script_sel, egui::Button::new("Delete"))
+                            .add_enabled(
+                                has_script_sel,
+                                egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
+                            )
                             .clicked()
                         {
                             out = Some(DialogAction::StyleManager(StyleManagerAction::Delete));
                         }
-                        if ui.button("Sort").clicked() {
+                        if ui
+                            .button(catalog.get("dlg-styles-sort").unwrap_or("Sort"))
+                            .clicked()
+                        {
                             host.script_styles.sort();
                         }
                     });
                 });
             });
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button(catalog.get("btn-close").unwrap_or("Close"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::StyleEditor => {
             let st = &mut host.style_editor;
             ui.horizontal(|ui| {
                 let lbl = ui.label("Style name:");
-                ui.text_edit_singleline(&mut st.name).labelled_by(lbl.id);
+                let resp = ui.text_edit_singleline(&mut st.name).labelled_by(lbl.id);
+                focus_first_on_open(ui, ActiveDialog::StyleEditor, &resp);
             });
             ui.group(|ui| {
                 ui.label(RichText::new("Font").strong());
@@ -1150,32 +1674,26 @@ pub fn show_active_dialog(
             });
 
             let name_valid = !st.name.trim().is_empty();
-            if !name_valid {
-                ui.colored_label(rgba(palette.error), "Style name cannot be empty.");
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        name_valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyStyleEditor);
-                }
-                if ui
-                    .add_enabled(name_valid, egui::Button::new("Apply"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyStyleEditor);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
+            reserved_status_slot(ui, 18.0, |ui| {
+                if !name_valid {
+                    ui.colored_label(rgba(palette.error), "Style name cannot be empty.");
                 }
             });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, apply_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (ok_lbl, name_valid, true),
+                    ("Apply", name_valid, false),
+                    (cancel_lbl, true, false),
+                ],
+            );
+            if ok_c || apply_c {
+                out = Some(DialogAction::ApplyStyleEditor);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Properties => {
             out = show_properties_dialog(
@@ -1209,58 +1727,115 @@ pub fn show_active_dialog(
                     .labelled_by(lbl.id);
             });
             let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.add_enabled(valid, egui::Button::new("Start")).clicked() {
-                    out = Some(DialogAction::RunFontsCheck);
-                }
-                if ui
-                    .button(catalog.get("btn-close").unwrap_or("Close"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
+            let err_msg = d.validate().err().map(|e| e.to_string());
+            reserved_status_slot(ui, 18.0, |ui| {
+                if let Some(msg) = err_msg {
+                    ui.colored_label(rgba(palette.error), msg);
                 }
             });
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            let [start_c, close_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [("Start", valid, true), (close_lbl, true, false)],
+            );
+            if start_c {
+                out = Some(DialogAction::RunFontsCheck);
+            } else if close_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::JumpTo => {
+            ui.set_min_width(310.0);
             let d = &mut host.models.jump_to;
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut d.mode, JumpToMode::Frame, "Frame");
-                let fr = ui.add(egui::DragValue::new(&mut d.frame));
-                fr.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.frame), "Target frame")
-                });
-                ui.radio_value(&mut d.mode, JumpToMode::Time, "Time (ms)");
-                let tm = ui.add(egui::DragValue::new(&mut d.time_ms));
-                tm.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), d.time_ms as f64, "Target time (ms)")
-                });
-            });
-            let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
+            if d.frame != host.jump_to_synced_frame || d.time_ms != host.jump_to_synced_ms {
+                host.jump_to_frame_text = d.frame.to_string();
+                let sync_ms = if d.mode == JumpToMode::Time || d.time_ms > 0 {
+                    d.time_ms
+                } else {
+                    frame_to_ms_fps(d.frame, host.jump_to_fps)
+                };
+                host.jump_to_time_text = format_ass_time_ms(sync_ms);
+                host.jump_to_synced_frame = d.frame;
+                host.jump_to_synced_ms = d.time_ms;
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyJumpTo);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
+
+            let mut parse_invalid = false;
+            egui::Grid::new("jump_to_grid")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    let fr_lbl = ui.label(catalog.get("dlg-jump-frame").unwrap_or("Frame:"));
+                    let fr_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut host.jump_to_frame_text)
+                                .desired_width(140.0),
+                        )
+                        .labelled_by(fr_lbl.id);
+                    focus_first_on_open(ui, ActiveDialog::JumpTo, &fr_resp);
+                    let fr_trimmed = host.jump_to_frame_text.trim();
+                    if let Ok(parsed_frame) = fr_trimmed.parse::<u32>() {
+                        if fr_resp.changed() {
+                            d.mode = JumpToMode::Frame;
+                            d.frame = parsed_frame;
+                            d.time_ms = frame_to_ms_fps(parsed_frame, host.jump_to_fps);
+                            host.jump_to_time_text = format_ass_time_ms(d.time_ms);
+                            host.jump_to_synced_frame = d.frame;
+                            host.jump_to_synced_ms = d.time_ms;
+                        }
+                    } else if !fr_trimmed.is_empty() {
+                        parse_invalid = true;
+                    }
+                    ui.end_row();
+
+                    let tm_lbl = ui.label(catalog.get("dlg-jump-time").unwrap_or("Time:"));
+                    let tm_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut host.jump_to_time_text)
+                                .desired_width(140.0),
+                        )
+                        .labelled_by(tm_lbl.id);
+                    if let Some(parsed_ms) = parse_ass_time_ms(&host.jump_to_time_text) {
+                        if tm_resp.changed() {
+                            d.mode = JumpToMode::Time;
+                            d.time_ms = parsed_ms;
+                            d.frame = ms_to_frame_fps(parsed_ms, host.jump_to_fps);
+                            host.jump_to_frame_text = d.frame.to_string();
+                            host.jump_to_synced_frame = d.frame;
+                            host.jump_to_synced_ms = d.time_ms;
+                        }
+                    } else if !host.jump_to_time_text.trim().is_empty() {
+                        parse_invalid = true;
+                    }
+                    ui.end_row();
+                });
+
+            let valid = !parse_invalid && d.validate().is_ok();
+            let err_msg = if parse_invalid {
+                Some(
+                    catalog
+                        .get("dlg-jump-invalid")
+                        .unwrap_or("Enter a valid frame number or h:mm:ss.cc time.")
+                        .to_owned(),
+                )
+            } else {
+                d.validate().err().map(|e| e.to_string())
+            };
+            reserved_status_slot(ui, 40.0, |ui| {
+                if let Some(msg) = err_msg {
+                    ui.colored_label(rgba(palette.error), msg);
                 }
             });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, valid, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplyJumpTo);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Preferences => {
             ui.horizontal(|ui| {
@@ -1316,17 +1891,17 @@ pub fn show_active_dialog(
                     ui.label(format!("Page: {:?}", host.prefs_page));
                 }
             }
-            ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-                    out = Some(DialogAction::SavePreferences);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::SavePreferences);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Hotkeys => {
             let conflicts = commands.conflicts();
@@ -1345,10 +1920,8 @@ pub fn show_active_dialog(
                     });
                 }
             });
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
                 out = Some(DialogAction::Close);
             }
         }
@@ -1395,77 +1968,106 @@ pub fn show_active_dialog(
                 );
             });
             let has_selection = host.mkv_picker.rows().iter().any(|r| r.selected);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(has_selection, egui::Button::new("Import"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::ImportMkvTracks {
-                        tracks: host.mkv_picker.selected_track_numbers(),
-                        mode: host.mkv_mode,
-                    });
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [imp_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [("Import", has_selection, true), (cancel_lbl, true, false)],
+            );
+            if imp_c {
+                out = Some(DialogAction::ImportMkvTracks {
+                    tracks: host.mkv_picker.selected_track_numbers(),
+                    mode: host.mkv_mode,
+                });
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::CrashRecovery => {
-            ui.label("Unsaved recovery snapshots were found:");
+            ui.label(
+                catalog
+                    .get("dlg-recovery-found")
+                    .unwrap_or("Unsaved recovery snapshots were found:"),
+            );
             for f in &host.recovery_files {
                 ui.monospace(f);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Recover").clicked() {
-                    out = Some(DialogAction::RecoverCrashFiles);
-                }
-                if ui.button("Discard").clicked() {
-                    out = Some(DialogAction::DiscardCrashFiles);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let rec_lbl = catalog.get("dlg-recovery-btn-recover").unwrap_or("Recover");
+            let disc_lbl = catalog.get("prompt-recovery-discard").unwrap_or("Discard");
+            let canc_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [rec_c, disc_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (rec_lbl, true, true),
+                    (disc_lbl, true, false),
+                    (canc_lbl, true, false),
+                ],
+            );
+            if rec_c {
+                out = Some(DialogAction::RecoverCrashFiles);
+            } else if disc_c {
+                out = Some(DialogAction::DiscardCrashFiles);
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::MismatchPrompt => {
-            ui.label(format!(
-                "Script: {} ({})  vs  Video: {} ({})",
-                host.mismatch_script_res,
-                host.mismatch_script_ycbcr,
-                host.mismatch_video_res,
-                host.mismatch_video_ycbcr
-            ));
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Resample Script").clicked() {
-                    out = Some(DialogAction::ResolveMismatchResample);
-                }
-                if ui.button("Update Header Only").clicked() {
-                    out = Some(DialogAction::ResolveMismatchHeaderOnly);
-                }
-                if ui.button("Keep As Is").clicked() {
-                    out = Some(DialogAction::ResolveMismatchIgnore);
-                }
-            });
+            let mut summary = String::new();
+            if !catalog.format_into(
+                "dlg-mismatch-summary",
+                &[
+                    ("script_res", host.mismatch_script_res.as_str()),
+                    ("script_ycbcr", host.mismatch_script_ycbcr.as_str()),
+                    ("video_res", host.mismatch_video_res.as_str()),
+                    ("video_ycbcr", host.mismatch_video_ycbcr.as_str()),
+                ],
+                &mut summary,
+            ) {
+                summary = format!(
+                    "Script: {} ({})  vs  Video: {} ({})",
+                    host.mismatch_script_res,
+                    host.mismatch_script_ycbcr,
+                    host.mismatch_video_res,
+                    host.mismatch_video_ycbcr
+                );
+            }
+            ui.label(summary);
+            let res_lbl = catalog
+                .get("prompt-res-mismatch-resample")
+                .unwrap_or("Resample Script");
+            let hdr_lbl = catalog
+                .get("prompt-res-mismatch-set-header")
+                .unwrap_or("Update Header Only");
+            let ign_lbl = catalog
+                .get("prompt-res-mismatch-ignore")
+                .unwrap_or("Keep As Is");
+            let [res_c, hdr_c, ign_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (res_lbl, true, true),
+                    (hdr_lbl, true, false),
+                    (ign_lbl, true, false),
+                ],
+            );
+            if res_c {
+                out = Some(DialogAction::ResolveMismatchResample);
+            } else if hdr_c {
+                out = Some(DialogAction::ResolveMismatchHeaderOnly);
+            } else if ign_c {
+                out = Some(DialogAction::ResolveMismatchIgnore);
+            }
         }
         ActiveDialog::About => {
             ui.label(RichText::new("HLouis Sub Edit").strong());
-            ui.label(
+            ui.label(catalog.get("dlg-about-desc-1").unwrap_or(
                 "High-performance Rust rewrite of Aegisub 3.5.1 (egui/eframe + libass + FFMS2).",
+            ));
+            ui.label(
+                catalog
+                    .get("dlg-about-desc-2")
+                    .unwrap_or("Supports 64+ MKV tracks, Karaoke Templater, Template Doctor, and Eye Comfort themes."),
             );
-            ui.label("Supports 64+ MKV tracks, Karaoke Templater, Template Doctor, and Eye Comfort themes.");
-            ui.separator();
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
                 out = Some(DialogAction::Close);
             }
         }
@@ -1475,21 +2077,26 @@ pub fn show_active_dialog(
                     ui.monospace(line);
                 }
             });
-            ui.separator();
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
                 out = Some(DialogAction::Close);
             }
         }
         ActiveDialog::HlouisSelectByStyle => {
-            ui.checkbox(&mut host.hlouis_include_comments, "Include comment lines");
+            ui.checkbox(
+                &mut host.hlouis_include_comments,
+                catalog
+                    .get("dlg-hlouis-select-include-comments")
+                    .unwrap_or("Include comment lines"),
+            );
+            let missing_tag = catalog
+                .get("dlg-hlouis-select-missing")
+                .unwrap_or(" [MISSING]");
             ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
                 for st in &host.hlouis_styles {
                     let mut checked = host.hlouis_selected_styles.contains(&st.name);
                     let suffix = if st.is_missing_from_styles {
-                        " [MISSING]"
+                        missing_tag
                     } else {
                         ""
                     };
@@ -1508,81 +2115,117 @@ pub fn show_active_dialog(
                     }
                 }
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
-                    out = Some(DialogAction::ApplyHlouisSelectByStyle {
-                        styles: host.hlouis_selected_styles.clone(),
-                        include_comments: host.hlouis_include_comments,
-                    });
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if ok_c {
+                out = Some(DialogAction::ApplyHlouisSelectByStyle {
+                    styles: host.hlouis_selected_styles.clone(),
+                    include_comments: host.hlouis_include_comments,
+                });
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::HlouisCleanWhitespace => {
             ui.checkbox(
                 &mut host.hlouis_clean_opts.selected_only,
-                "Selected lines only",
+                catalog
+                    .get("dlg-hlouis-clean-selected")
+                    .unwrap_or("Selected lines only"),
             );
             ui.checkbox(
                 &mut host.hlouis_clean_opts.include_comments,
-                "Include comments",
+                catalog
+                    .get("dlg-hlouis-clean-comments")
+                    .unwrap_or("Include comments"),
             );
             ui.checkbox(
                 &mut host.hlouis_clean_opts.collapse_repeated_newlines,
-                "Collapse repeated \\N into one",
+                catalog
+                    .get("dlg-hlouis-clean-newlines")
+                    .unwrap_or("Collapse repeated \\N into one"),
             );
             ui.checkbox(
                 &mut host.hlouis_clean_opts.collapse_internal_spaces,
-                "Collapse internal 2+ spaces",
+                catalog
+                    .get("dlg-hlouis-clean-spaces")
+                    .unwrap_or("Collapse internal 2+ spaces"),
             );
             if let Some(ref prev) = host.hlouis_clean_preview {
-                ui.label(format!("Would clean {} line(s).", prev.changed_count));
+                let cnt_str = prev.changed_count.to_string();
+                let mut msg = String::new();
+                if !catalog.format_into(
+                    "dlg-hlouis-clean-preview",
+                    &[("count", &cnt_str)],
+                    &mut msg,
+                ) {
+                    msg = format!("Would clean {} line(s).", prev.changed_count);
+                }
+                ui.label(msg);
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Clean").clicked() {
-                    out = Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts));
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let clean_lbl = catalog.get("dlg-hlouis-clean-btn").unwrap_or("Clean");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [clean_c, canc_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(clean_lbl, true, true), (cancel_lbl, true, false)],
+            );
+            if clean_c {
+                out = Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts));
+            } else if canc_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::KaraokeTemplater => {
-            ui.label(format!(
-                "Detected {} template line(s) and {} code line(s).",
-                host.kara_template_count, host.kara_code_count
-            ));
-            ui.checkbox(&mut host.kara_keep_templates, "Keep template comment lines");
+            let tmpl_str = host.kara_template_count.to_string();
+            let code_str = host.kara_code_count.to_string();
+            let mut msg = String::new();
+            if !catalog.format_into(
+                "dlg-kara-detected",
+                &[("templates", &tmpl_str), ("code", &code_str)],
+                &mut msg,
+            ) {
+                msg = format!(
+                    "Detected {} template line(s) and {} code line(s).",
+                    host.kara_template_count, host.kara_code_count
+                );
+            }
+            ui.label(msg);
+            ui.checkbox(
+                &mut host.kara_keep_templates,
+                catalog
+                    .get("dlg-kara-keep")
+                    .unwrap_or("Keep template comment lines"),
+            );
             ui.checkbox(
                 &mut host.kara_run_doctor_first,
-                "Run Template Doctor check before execution",
+                catalog
+                    .get("dlg-kara-run-doctor")
+                    .unwrap_or("Run Template Doctor check before execution"),
             );
             ui.group(|ui| {
-                ui.label(RichText::new("Execution Log").strong());
+                ui.label(
+                    RichText::new(catalog.get("dlg-kara-exec-log").unwrap_or("Execution Log"))
+                        .strong(),
+                );
                 ui.monospace(&host.kara_last_log);
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Apply Karaoke Template").clicked() {
-                    out = Some(DialogAction::RunKaraokeTemplater);
-                }
-                if ui
-                    .button(catalog.get("btn-close").unwrap_or("Close"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            let run_lbl = catalog
+                .get("kara-templater-run")
+                .unwrap_or("Apply Karaoke Template");
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            let [run_c, close_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(run_lbl, true, true), (close_lbl, true, false)],
+            );
+            if run_c {
+                out = Some(DialogAction::RunKaraokeTemplater);
+            } else if close_c {
+                out = Some(DialogAction::Close);
+            }
         }
         ActiveDialog::Attachments
         | ActiveDialog::ChooseEncoding
@@ -1604,19 +2247,35 @@ pub fn show_active_dialog(
                 .filter(|d| d.fix.as_ref().is_some_and(|f| f.is_safe))
                 .count();
             ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{} diagnostic(s), {} safe auto-fix(es)",
-                    host.template_diags.len(),
-                    safe_count
-                ));
+                let diags_str = host.template_diags.len().to_string();
+                let safe_str = safe_count.to_string();
+                let mut sum = String::new();
+                if !catalog.format_into(
+                    "dlg-doctor-summary",
+                    &[("diags", &diags_str), ("safe", &safe_str)],
+                    &mut sum,
+                ) {
+                    sum = format!(
+                        "{} diagnostic(s), {} safe auto-fix(es)",
+                        host.template_diags.len(),
+                        safe_count
+                    );
+                }
+                ui.label(sum);
                 if ui
-                    .add_enabled(safe_count > 0, egui::Button::new("Fix all safe"))
+                    .add_enabled(
+                        safe_count > 0,
+                        egui::Button::new(
+                            catalog.get("dlg-doctor-fix-all").unwrap_or("Fix all safe"),
+                        ),
+                    )
                     .clicked()
                 {
                     out = Some(DialogAction::TemplateDoctorFixAllSafe);
                 }
             });
             ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                let fix_lbl = catalog.get("dlg-doctor-fix-one").unwrap_or("Fix");
                 for (i, d) in host.template_diags.iter().enumerate() {
                     ui.horizontal(|ui| {
                         let col = match d.severity {
@@ -1629,17 +2288,14 @@ pub fn show_active_dialog(
                             format!("L{}:C{} [{}]", d.line_index + 1, d.column, d.code),
                         );
                         ui.label(&d.message_en);
-                        if d.fix.is_some() && ui.button("Fix").clicked() {
+                        if d.fix.is_some() && ui.button(fix_lbl).clicked() {
                             out = Some(DialogAction::TemplateDoctorFixOne(i));
                         }
                     });
                 }
             });
-            ui.separator();
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
                 out = Some(DialogAction::Close);
             }
         }
@@ -1655,8 +2311,111 @@ pub fn show_active_dialog(
         }
     }
 
+    if esc_or_enter {
+        let popup_open_now = egui::Popup::is_any_open(ui.ctx());
+        if popup_was_open {
+            // Esc with a ComboBox popup open closes only the popup; consume Esc so the dialog
+            // and outer shell do not also cancel in the same keypress.
+            if esc_pressed {
+                let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            }
+        } else if out.is_none() && !popup_open_now {
+            if enter_pressed
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                out = match active {
+                    ActiveDialog::ShiftTimes => Some(DialogAction::ApplyShiftTimes),
+                    ActiveDialog::TimingPostProcessor => Some(DialogAction::ApplyTpp),
+                    ActiveDialog::FindReplace => {
+                        host.models.find_replace.validate().ok().map(|()| {
+                            host.models.find_replace.push_history();
+                            DialogAction::FindNext
+                        })
+                    }
+                    ActiveDialog::SelectLines => host
+                        .models
+                        .select_lines
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::ApplySelectLines),
+                    ActiveDialog::Resample => host
+                        .models
+                        .resample
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::ApplyResample),
+                    ActiveDialog::StyleEditor => (!host.style_editor.name.trim().is_empty())
+                        .then_some(DialogAction::ApplyStyleEditor),
+                    ActiveDialog::Properties => host
+                        .models
+                        .properties
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::ApplyProperties),
+                    ActiveDialog::FontsCheck => host
+                        .models
+                        .fonts_check
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::RunFontsCheck),
+                    ActiveDialog::JumpTo => host
+                        .models
+                        .jump_to
+                        .validate()
+                        .ok()
+                        .map(|()| DialogAction::ApplyJumpTo),
+                    ActiveDialog::Preferences => Some(DialogAction::SavePreferences),
+                    ActiveDialog::MkvImport => {
+                        let tracks = host.mkv_picker.selected_track_numbers();
+                        (!tracks.is_empty()).then_some(DialogAction::ImportMkvTracks {
+                            tracks,
+                            mode: host.mkv_mode,
+                        })
+                    }
+                    ActiveDialog::CrashRecovery => Some(DialogAction::RecoverCrashFiles),
+                    ActiveDialog::HlouisSelectByStyle => {
+                        Some(DialogAction::ApplyHlouisSelectByStyle {
+                            styles: host.hlouis_selected_styles.clone(),
+                            include_comments: host.hlouis_include_comments,
+                        })
+                    }
+                    ActiveDialog::HlouisCleanWhitespace => {
+                        Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts))
+                    }
+                    ActiveDialog::KaraokeTemplater => Some(DialogAction::RunKaraokeTemplater),
+                    ActiveDialog::UnsavedChangesPrompt => Some(DialogAction::UnsavedSave),
+                    ActiveDialog::About
+                    | ActiveDialog::LogWindow
+                    | ActiveDialog::Hotkeys
+                    | ActiveDialog::StyleManager
+                    | ActiveDialog::TemplateDoctor
+                    | ActiveDialog::Help(_) => Some(DialogAction::Close),
+                    ActiveDialog::MismatchPrompt
+                    | ActiveDialog::Attachments
+                    | ActiveDialog::ChooseEncoding
+                    | ActiveDialog::PasteOver
+                    | ActiveDialog::SortLines
+                    | ActiveDialog::VideoDetails
+                    | ActiveDialog::Export
+                    | ActiveDialog::AudioEqualizer
+                    | ActiveDialog::OpenAutosave => None,
+                };
+            } else if esc_pressed
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                out = Some(if active == ActiveDialog::UnsavedChangesPrompt {
+                    DialogAction::UnsavedCancel
+                } else {
+                    DialogAction::Close
+                });
+            }
+        }
+    }
+
     if matches!(out, Some(DialogAction::Close | DialogAction::UnsavedCancel)) {
         host.open = None;
+        let id = ui.make_persistent_id("hlouis_dialog_last_open");
+        ui.data_mut(|d| d.remove::<(ActiveDialog, u64)>(id));
     }
     out
 }
@@ -1750,6 +2509,7 @@ mod tests {
             ActiveDialog::Help(HelpTopic::Properties),
             ActiveDialog::Help(HelpTopic::Attachments),
             ActiveDialog::Help(HelpTopic::FontsCollector),
+            ActiveDialog::Help(HelpTopic::Export),
             ActiveDialog::UnsavedChangesPrompt,
         ];
         let themes = [
@@ -1861,6 +2621,227 @@ mod tests {
             ActiveDialog::AudioEqualizer
                 .title(&vi)
                 .contains("Audio Equalizer")
+        );
+    }
+
+    #[test]
+    fn jump_to_dialog_keeps_zero_height_shift_on_validation_error() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            0.0_f32,
+        )));
+        state.borrow_mut().0.open = Some(ActiveDialog::JumpTo);
+
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(360.0, 260.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last_h) = *g;
+                let resp = ui.scope(|ui| {
+                    let _ = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat);
+                });
+                *last_h = resp.response.rect.height();
+            });
+        harness.run_steps(2);
+        let h_valid = state.borrow().2;
+
+        // Enter invalid frame text -> error message wraps inside reserved 40px slot with 0px shift.
+        state.borrow_mut().0.jump_to_frame_text = "abc_invalid".to_owned();
+        harness.run_steps(2);
+        let h_invalid = state.borrow().2;
+        assert!(
+            (h_invalid - h_valid).abs() < 0.5,
+            "JumpTo height shifted on error: valid={h_valid}, invalid={h_invalid}"
+        );
+    }
+
+    #[test]
+    fn tpp_cache_invalidates_across_locales_and_emits_actions() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let locale = Rc::new(Cell::new(Locale::En));
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        state.borrow_mut().0.open = Some(ActiveDialog::TimingPostProcessor);
+
+        let loc_ui = Rc::clone(&locale);
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(560.0, 340.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let cat = match loc_ui.get() {
+                    Locale::Vi => &cat_vi,
+                    Locale::En => &cat_en,
+                };
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, h, s, &cmds, None, &pal, cat) {
+                    *last = Some(act);
+                }
+            });
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Add lead-in (ms)").is_some());
+
+        // Clicking Options... opens advanced section cleanly.
+        harness.get_by_label("Options…").click();
+        harness.run();
+        assert!(state.borrow().0.tpp_show_advanced);
+        assert!(harness.query_by_label("Prevent overlaps").is_some());
+
+        // Switching locale invalidates cached galleys with zero stale English strings.
+        locale.set(Locale::Vi);
+        harness.run();
+        assert!(harness.query_by_label("Options…").is_none());
+        assert!(harness.query_by_label("Tùy chọn…").is_some());
+        assert!(harness.query_by_label("Thêm khoảng dẫn đầu (ms)").is_some());
+
+        harness.get_by_label("Đồng ý").click();
+        harness.run();
+        assert_eq!(state.borrow().2, Some(DialogAction::ApplyTpp));
+    }
+
+    #[test]
+    fn active_dialog_resizable_classification_matches_content() {
+        assert!(!ActiveDialog::UnsavedChangesPrompt.is_resizable());
+        assert!(!ActiveDialog::JumpTo.is_resizable());
+        assert!(!ActiveDialog::ShiftTimes.is_resizable());
+        assert!(!ActiveDialog::TimingPostProcessor.is_resizable());
+        assert!(ActiveDialog::StyleManager.is_resizable());
+        assert!(ActiveDialog::Preferences.is_resizable());
+        assert!(ActiveDialog::Export.is_resizable());
+        assert!(ActiveDialog::FindReplace.is_resizable());
+        assert!(ActiveDialog::Help(HelpTopic::Export).is_resizable());
+    }
+
+    fn assert_vi_dialog_labels(dlg: ActiveDialog, expected: &[&str], leaked: &[&str]) {
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+
+        let mut host = DialogHostState::new();
+        host.open = Some(dlg);
+        let mut settings = AppSettings::default();
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(560.0, 320.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let _ =
+                    show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat_vi);
+            });
+        harness.run();
+        for lbl in expected {
+            assert!(
+                harness.query_by_label(lbl).is_some(),
+                "missing Vietnamese label {lbl:?} in {dlg:?}"
+            );
+        }
+        for lbl in leaked {
+            assert!(
+                harness.query_by_label(lbl).is_none(),
+                "English leak {lbl:?} still present in Vietnamese {dlg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shift_times_localizes_in_vi() {
+        assert_vi_dialog_labels(
+            ActiveDialog::ShiftTimes,
+            &[
+                "Thời gian (cs)",
+                "Khung hình",
+                "Tiến tới",
+                "Lùi lại",
+                "Tất cả các dòng",
+                "Đầu & Cuối",
+                "Lịch sử (0 mục)",
+            ],
+            &[
+                "Time (cs)",
+                "Frames",
+                "Forward",
+                "Backward",
+                "All rows",
+                "Start & End",
+                "History (0 entries)",
+            ],
+        );
+    }
+
+    #[test]
+    fn find_replace_localizes_in_vi() {
+        assert_vi_dialog_labels(
+            ActiveDialog::FindReplace,
+            &[
+                "Tìm:",
+                "Thay bằng:",
+                "Trường:",
+                "Nội dung",
+                "Kiểu (Style)",
+                "Nhân vật",
+                "Hiệu ứng",
+                "Phân biệt hoa/thường",
+                "Biểu thức chính quy",
+                "Bỏ qua thẻ override",
+                "Chỉ trong các dòng đang chọn",
+                "Nhập nội dung cần tìm hoặc thay thế.",
+                "Tìm tiếp",
+                "Thay thế",
+                "Thay thế tất cả",
+            ],
+            &[
+                "Find:",
+                "Replace:",
+                "Field:",
+                "Style",
+                "Actor",
+                "Effect",
+                "Match case",
+                "Regular expression",
+                "Skip override tags",
+                "Selected lines only",
+                "Enter search text to find or replace.",
+                "Find Next",
+                "Replace",
+                "Replace All",
+            ],
         );
     }
 }

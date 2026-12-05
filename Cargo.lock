@@ -4128,6 +4128,7 @@ dependencies = [
  "tempfile",
  "theme",
  "thiserror 2.0.21",
+ "ui-theme",
 ]
 
 [[package]]
@@ -4738,6 +4739,7 @@ name = "subtitle-formats"
 version = "0.1.0"
 dependencies = [
  "ass-core",
+ "autosave",
  "criterion",
  "encoding_rs",
  "mkv-import",
@@ -5163,6 +5165,7 @@ dependencies = [
  "rfd",
  "script-props",
  "styles-catalog",
+ "subtitle-formats",
  "theme",
  "ui-theme",
 ]

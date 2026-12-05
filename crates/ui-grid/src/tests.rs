@@ -1147,6 +1147,52 @@ fn column_header_edge_drag_resizes_start_column_and_persists_in_settings() {
 }
 
 #[test]
+fn vi_locale_emits_localized_grid_a11y_label() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Xin chào".to_owned(),
+        ),
+    );
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat_vi = Catalog::for_locale(Locale::Vi);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    ctx.enable_accesskit();
+
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 320.0));
+    let (out, _) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat_vi,
+    );
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit tree update must be emitted");
+    let table_node = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Table)
+        .map(|(_, n)| n)
+        .expect("expected Role::Table node");
+    assert_eq!(table_node.label(), Some("Bảng phụ đề"));
+}
+
+#[test]
 fn text_column_width_is_respected_and_not_overridden_by_avail_w() {
     let mut state = SubtitleGridState::default();
     let text_idx = SubtitleGridState::column_index(GridColumn::Text);
@@ -1158,6 +1204,156 @@ fn text_column_width_is_respected_and_not_overridden_by_avail_w() {
         .find(|(c, _, _, _)| *c == GridColumn::Text)
         .expect("Text column visible");
     assert!((text_col.3 - 463.0).abs() < 1e-3, "got {}", text_col.3);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn top_visible_row_always_snapped_to_whole_row_for_non_multiple_viewport_heights() {
+    let script = sample_script(40);
+    let mut state = SubtitleGridState {
+        row_height: 22.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+
+    // Exact non-multiple grid body height: header = 22.0, body = 193.0 (8 full rows = 176.0, remainder = 17.0).
+    let row_h = 22.0_f32;
+    let body_h = 193.0_f32;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, row_h + body_h));
+
+    let run_exact_body = |ctx: &egui::Context,
+                          events: Vec<egui::Event>,
+                          state: &mut SubtitleGridState|
+     -> egui::FullOutput {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let _ = show_subtitle_grid(ui, &script, state, None, &pal, &cat);
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+
+    let assert_snapped = |state: &SubtitleGridState, label: &str| {
+        let rem = state.model.scroll_y % row_h;
+        let dist = rem.min(row_h - rem);
+        assert!(
+            dist < 0.01,
+            "{label}: scroll_y={} is not a whole-row multiple of {row_h}",
+            state.model.scroll_y
+        );
+    };
+
+    // 1. Initial row 0.
+    let _ = run_exact_body(&ctx, vec![], &mut state);
+    assert_eq!(state.model.scroll_y, 0.0);
+    assert_snapped(&state, "row 0");
+
+    // 2. Small wheel notch downward (< row_height = -5.0) must advance by 1 full row without sticking.
+    let _ = run_exact_body(
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(Pos2::new(200.0, 100.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -5.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut state,
+    );
+    assert_snapped(&state, "after small wheel notch down");
+    assert!(
+        (state.model.scroll_y - row_h).abs() < 0.01,
+        "expected 1 full row step ({row_h}), got {}",
+        state.model.scroll_y
+    );
+
+    // Paint settled frame and confirm the top row's painted text starts cleanly below header (`y >= 22.0`).
+    let out_row1 = run_exact_body(&ctx, vec![], &mut state);
+    assert_eq!(state.spell.last_visible_range.start, 1);
+    let top_cell = ui_theme::galley_check::text_galleys(&out_row1.shapes);
+    assert!(
+        top_cell.iter().any(|g| g.job.text == "2"),
+        "expected row #2 to be top visible row"
+    );
+
+    // 3. Small wheel notch upward (< row_height = +5.0) returns cleanly to row 0.
+    let _ = run_exact_body(
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(Pos2::new(200.0, 100.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, 5.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut state,
+    );
+    assert_snapped(&state, "after small wheel notch up");
+    assert!(state.model.scroll_y.abs() < 0.01);
+    let _ = run_exact_body(&ctx, vec![], &mut state);
+
+    // 4. Jump to a middle row (row 20 -> active_y below viewport -> exact multiple of row_h).
+    state.model.click(20);
+    state.scroll_to_active();
+    let _ = run_exact_body(&ctx, vec![], &mut state);
+    assert_snapped(&state, "middle row 20");
+    assert!(state.spell.last_visible_range.contains(&20));
+
+    // 5. Jump to the very last row (row 39) -> max_top_row = 40 - 8 = 32 -> scroll_y = 32 * 22 = 704.0 (NOT fractional 687.0!).
+    state.model.click(39);
+    state.scroll_to_active();
+    let _ = run_exact_body(&ctx, vec![], &mut state);
+    assert_snapped(&state, "last row 39");
+    let expected_bottom_y = 32.0 * row_h;
+    assert!(
+        (state.model.scroll_y - expected_bottom_y).abs() < 0.01,
+        "expected bottom scroll_y={expected_bottom_y}, got {}",
+        state.model.scroll_y
+    );
+    assert_eq!(state.spell.last_visible_range.start, 32);
+    assert!(state.spell.last_visible_range.contains(&39));
+
+    // 6. Wheel down past bottom stays pinned to exact max_scroll_y (no fractional clamp!).
+    let _ = run_exact_body(
+        &ctx,
+        vec![
+            egui::Event::PointerMoved(Pos2::new(200.0, 100.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -50.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut state,
+    );
+    assert_snapped(&state, "wheel down at bottom");
+    assert!((state.model.scroll_y - expected_bottom_y).abs() < 0.01);
 }
 
 #[test]

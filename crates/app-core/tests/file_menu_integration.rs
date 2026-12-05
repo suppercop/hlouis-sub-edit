@@ -4,6 +4,12 @@
 #![forbid(unsafe_code)]
 
 use app_core::EditorApp;
+struct TestZeroClock;
+impl playback::Clock for TestZeroClock {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
 use app_core::dialogs_extra_bridge::process_pending_extra_actions;
 use app_core::file_menu::{
     apply_extended_properties, open_subtitle_any_format, save_subtitle_any_format,
@@ -259,4 +265,634 @@ fn properties_ok_is_one_undo_step_and_cancel_changes_nothing() {
         script_props::ScriptProperties::from_script(app.shell.doc.script()),
         initial_props
     );
+}
+
+#[test]
+fn w7_unsaved_prompt_guards_all_replacing_paths_and_second_sub_dirty() {
+    let mut s = ScriptFile::new_default();
+    s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+        AssTime::ZERO,
+        AssTime::from_cs(100),
+        "Init".to_owned(),
+    ));
+    let mut app = EditorApp::new_without_demo_media(s);
+    app.shell
+        .doc
+        .amend_text(0, "edit", "Unsaved line")
+        .expect("amend");
+    assert!(app.shell.doc.is_dirty());
+
+    for cmd in [
+        "subtitle/new",
+        "subtitle/open",
+        "subtitle/open/charset",
+        "subtitle/open/autosave",
+        "subtitle/open/video",
+        "subtitle/open/recent",
+    ] {
+        app.shell.dialogs.open = None;
+        app.shell.pending_commands.clear();
+        app.shell.execute_command(cmd);
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ActiveDialog::UnsavedChangesPrompt),
+            "command `{cmd}` must open UnsavedChangesPrompt when dirty"
+        );
+    }
+
+    // Clean main doc, dirty second sub -> title shows `*` and guard triggers.
+    let mut app2 = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app2.shell.file_menu.second_sub_dirty = true;
+    assert!(app2.shell.window_title().starts_with('*'));
+    assert!(app2.shell.can_save_subtitles());
+    app2.shell.execute_command("subtitle/open");
+    assert_eq!(
+        app2.shell.dialogs.open,
+        Some(ActiveDialog::UnsavedChangesPrompt)
+    );
+}
+
+#[test]
+fn w7_bad_ass_and_text_srt_open_error_modal_and_empty_srt_opens_blank() {
+    let dir = tempdir().expect("tempdir");
+    let bad_ass = dir.path().join("F-bad.ass");
+    let text_srt = dir.path().join("F-text.srt");
+    let empty_srt = dir.path().join("empty.srt");
+    std::fs::write(&bad_ass, b"this is not an ass file at all\n").expect("write bad ass");
+    std::fs::write(&text_srt, b"just plain text without timestamps\n").expect("write text srt");
+    std::fs::write(&empty_srt, b"").expect("write empty srt");
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "Keep me intact".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+
+    // Opening F-bad.ass via pending command -> modal Error loading file, old doc untouched.
+    app.shell.file_menu.pending_recent_open = Some(bad_ass);
+    app.shell
+        .pending_commands
+        .push("subtitle/open/recent".to_owned());
+    let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        app.show(ui, &TestZeroClock);
+    });
+    out.textures_delta.clear();
+    assert!(matches!(
+        app.shell.file_menu.modal,
+        Some(ui_shell::file_menu_state::FileModal::ErrorLoading { .. })
+    ));
+    assert_eq!(
+        app.shell.doc.script().events().next().expect("ev").text(),
+        "Keep me intact"
+    );
+
+    // Opening F-text.srt -> modal Error loading file, old doc untouched.
+    app.shell.file_menu.modal = None;
+    app.shell.file_menu.pending_recent_open = Some(text_srt);
+    app.shell
+        .pending_commands
+        .push("subtitle/open/recent".to_owned());
+    let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        app.show(ui, &TestZeroClock);
+    });
+    out.textures_delta.clear();
+    assert!(matches!(
+        app.shell.file_menu.modal,
+        Some(ui_shell::file_menu_state::FileModal::ErrorLoading { .. })
+    ));
+    assert_eq!(
+        app.shell.doc.script().events().next().expect("ev").text(),
+        "Keep me intact"
+    );
+
+    // Opening empty.srt -> blank editable doc.
+    app.shell.file_menu.modal = None;
+    open_subtitle_any_format(&mut app, &empty_srt, None).expect("open empty srt");
+    assert_eq!(app.current_path, None);
+    assert_eq!(app.shell.script_name, "empty.ass");
+}
+
+#[test]
+fn w7_autosave_keep_count_seed_12_prunes_to_10_and_discard_deletes_stale_files() {
+    let dir = tempdir().expect("tempdir");
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.autosave_cfg = autosave::AutosaveConfig::from_base_dir(dir.path());
+    app.shell.settings.autosave.keep_count = 10;
+    app.apply_settings_to_shell();
+    assert_eq!(app.autosave_cfg.max_keep, 10);
+
+    for i in 0..12u32 {
+        let payload = format!("[Script Info]\n; v{i}\n");
+        let _ = autosave::write_autosave_now(
+            &app.autosave_cfg.autosave_dir,
+            "seed12",
+            payload.as_bytes(),
+            app.autosave_cfg.max_keep,
+            None,
+        )
+        .expect("write autosave");
+    }
+    let groups = autosave::list_autosave_groups(&app.autosave_cfg.autosave_dir).expect("list");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].versions.len(), 10);
+
+    // Simulate crash recovery candidates and Discard -> files deleted from disk.
+    let stale_path = groups[0].versions[0].path.clone();
+    assert!(stale_path.exists());
+    app.recovery_candidates = vec![autosave::RecoveryCandidate {
+        path: stale_path.clone(),
+        modified: std::time::SystemTime::now(),
+    }];
+    app.execute_command("dialog/recovery/discard")
+        .expect("discard");
+    assert!(!stale_path.exists());
+    assert_eq!(app.recovery_candidates.len(), 0);
+}
+
+#[test]
+fn w7_ycbcr_auto_applies_on_video_load_and_save_as_non_ass_keeps_ass_dirty() {
+    let dir = tempdir().expect("tempdir");
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "{\\i1}Styled{\\i0} line".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+    let dummy_vid = dir.path().join("video.mkv");
+    std::fs::write(&dummy_vid, b"not-mkv").expect("write dummy");
+    app.attach_video_provider(
+        Box::new(app_core::media::DummyVideoProvider::new(1920, 1080, 24, 1)),
+        Some(dummy_vid),
+    );
+    let props = script_props::ScriptProperties::from_script(app.shell.doc.script());
+    assert_eq!(props.ycbcr_matrix, Some(script_props::YCbCrMatrix::Tv709));
+
+    // Save As .srt via shared writer -> keeps ASS in memory, stays dirty, records Recent, matches Export.
+    let ass_path = dir.path().join("orig.ass");
+    app.save_as(&ass_path).expect("save ass");
+    app.shell
+        .doc
+        .amend_text(0, "edit", "{\\i1}Edited{\\i0} line")
+        .expect("amend");
+    assert!(app.shell.doc.is_dirty());
+
+    let srt_dest = dir.path().join("exported_copy.srt");
+    save_subtitle_any_format(&mut app, &srt_dest, "UTF-8").expect("save srt");
+    assert_eq!(app.current_path.as_deref(), Some(ass_path.as_path()));
+    assert!(app.shell.doc.is_dirty(), "doc must stay dirty against .ass");
+    assert_eq!(app.shell.file_menu.recent_files.first(), Some(&srt_dest));
+    let written_srt = std::fs::read(&srt_dest).expect("read srt");
+    let direct_export = subtitle_formats::write_subtitle_bytes(
+        app.shell.doc.script(),
+        subtitle_formats::SubtitleFormat::Srt,
+        &subtitle_formats::WriteOptions::default(),
+    )
+    .expect("export srt");
+    assert_eq!(written_srt, direct_export);
+}
+
+#[test]
+fn w7_ctrl_s_saves_second_sub_when_edit_target_and_single_track_mka_auto_imports() {
+    let dir = tempdir().expect("tempdir");
+    let mut sec_script = ScriptFile::new_default();
+    sec_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Second sub line".to_owned(),
+        ));
+    let sec_path = dir.path().join("second.ass");
+    std::fs::write(&sec_path, ass_core::serialize_ass(&sec_script)).expect("write sec");
+
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.open_second_subtitle(&sec_path).expect("open sec");
+    app.set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+    app.set_second_subtitle_edit_target(second_sub::EditTarget::Second);
+    {
+        let sec = app.second_sub.as_mut().expect("sec");
+        let cmd = ass_core::EditCommand::ModifyEventText {
+            index: 0,
+            before: "Second sub line".to_owned(),
+            after: "Updated second sub".to_owned(),
+        };
+        sec.commit_edit(cmd, document::CommitType::TEXT, "edit 2nd")
+            .expect("commit 2nd");
+    }
+    app.shell.execute_command("subtitle/save");
+    let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        app.show(ui, &TestZeroClock);
+    });
+    out.textures_delta.clear();
+    let saved_sec = std::fs::read_to_string(&sec_path).expect("read saved sec");
+    assert!(saved_sec.contains("Updated second sub"));
+}
+
+#[test]
+fn save_filters_have_encore_transtation_no_backticks_and_vi_modals_work() {
+    use app_core::file_menu::{
+        SUBTITLE_SAVE_FILTERS, open_mkv_subtitles_or_auto_import, open_subtitle_interactive,
+        show_error_loading_modal, subtitle_save_filters_localized,
+    };
+
+    // 1. All 10 formats present without backticks in UI labels.
+    assert!(SUBTITLE_SAVE_FILTERS.len() >= 10);
+    assert!(
+        SUBTITLE_SAVE_FILTERS
+            .iter()
+            .any(|(_, exts)| exts.contains(&"encore.txt"))
+    );
+    assert!(
+        SUBTITLE_SAVE_FILTERS
+            .iter()
+            .any(|(_, exts)| exts.contains(&"transtation.txt"))
+    );
+    for (lbl, _) in SUBTITLE_SAVE_FILTERS {
+        assert!(!lbl.contains('`'), "stray backtick in save filter: {lbl}");
+    }
+
+    // 2. Encore / TranStation round-trip writing via SubtitleFormat::from_path.
+    let dir = tempdir().expect("tempdir");
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Xin chào".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+    let encore_path = dir.path().join("movie.encore.txt");
+    let ts_path = dir.path().join("movie.transtation.txt");
+    save_subtitle_any_format(&mut app, &encore_path, "UTF-8").expect("save encore");
+    save_subtitle_any_format(&mut app, &ts_path, "UTF-8").expect("save transtation");
+    assert!(
+        std::fs::read_to_string(&encore_path)
+            .expect("read encore")
+            .contains("00:00:01:00")
+    );
+    assert!(
+        std::fs::read_to_string(&ts_path)
+            .expect("read ts")
+            .contains("SUB[0 N 00:00:01:00>00:00:03:00]")
+    );
+
+    // 3. Vietnamese locale: localized filters, localized error modal, and MicroDVD missing-FPS modal.
+    app.shell.set_locale(i18n_catalog::Locale::Vi);
+    let vi_filters = subtitle_save_filters_localized(&app.shell.catalog);
+    assert!(vi_filters.iter().any(|(l, _)| l.contains("Văn bản thuần")));
+
+    show_error_loading_modal(&mut app, "");
+    match &app.shell.file_menu.modal {
+        Some(ui_shell::file_menu_state::FileModal::ErrorLoading { title, message }) => {
+            assert_eq!(title, "Lỗi mở tệp");
+            assert_eq!(message, "Không thể tải tệp phụ đề.");
+        }
+        other => panic!("expected localized ErrorLoading modal, got {other:?}"),
+    }
+
+    let sub_path = dir.path().join("no_fps_header.sub");
+    std::fs::write(&sub_path, b"{10}{50}Hello\n").expect("write sub");
+    open_subtitle_interactive(&mut app, &sub_path, None).expect("prompt microdvd fps");
+    assert!(matches!(
+        app.shell.file_menu.modal,
+        Some(ui_shell::file_menu_state::FileModal::MicroDvdFps { .. })
+    ));
+
+    // 4. Invalid MKV returns error cleanly from single-open helper.
+    let bad_mkv = dir.path().join("broken.mkv");
+    std::fs::write(&bad_mkv, b"not-an-mkv").expect("write bad mkv");
+    assert!(open_mkv_subtitles_or_auto_import(&mut app, &bad_mkv).is_err());
+}
+
+fn ebml_elem_test(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(id.len() + 4 + payload.len());
+    out.extend_from_slice(id);
+    let len = payload.len();
+    assert!(len < (1 << 14), "test element payload fits in 2-byte VINT");
+    let bytes = u16::try_from(len).expect("len < 16384").to_be_bytes();
+    out.push(0x40 | bytes[0]);
+    out.push(bytes[1]);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn w7_binary_garbage_ass_shows_error_modal_directly_without_choose_encoding() {
+    use app_core::file_menu::open_subtitle_interactive;
+
+    let dir = tempdir().expect("tempdir");
+    let bad_bin = dir.path().join("F-bad-bin.ass");
+    // Contains NUL and non-UTF-8 bytes with no ASS section headers or dialogue lines.
+    std::fs::write(&bad_bin, [0x00u8, 0xFF, 0xFE, 0x01, 0x82, 0xA0, 0x00, b'x']).expect("write");
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(150),
+            "Preserve me".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+
+    let err = open_subtitle_interactive(&mut app, &bad_bin, None).unwrap_err();
+    assert!(
+        !err.to_string().contains("ChooseEncoding"),
+        "expected invalid ASS error, got {err}"
+    );
+    assert_eq!(app.shell.dialogs.open, None, "must NOT open ChooseEncoding");
+
+    // Through host command dispatch ("subtitle/open/recent"), opens localized ErrorLoading modal directly.
+    app.shell.file_menu.pending_recent_open = Some(bad_bin);
+    app.execute_command("subtitle/open/recent")
+        .expect("queue recent open command");
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.show(ui, &TestZeroClock);
+        });
+    });
+    out.textures_delta.clear();
+    assert_eq!(app.shell.dialogs.open, None, "must NOT open ChooseEncoding");
+    match &app.shell.file_menu.modal {
+        Some(ui_shell::file_menu_state::FileModal::ErrorLoading { title, message }) => {
+            assert_eq!(title, "Error loading file");
+            assert!(
+                !message.contains("subtitle/open") && !message.contains("document error:"),
+                "internal error prefix leaked into modal: {message}"
+            );
+        }
+        other => panic!("expected ErrorLoading modal directly, got {other:?}"),
+    }
+    assert_eq!(
+        app.shell.doc.script().events().next().expect("ev").text(),
+        "Preserve me"
+    );
+
+    // Valid legacy Shift-JIS ASS still triggers ChooseEncoding instead of ErrorLoading.
+    app.shell.file_menu.modal = None;
+    let sjis_ass = dir.path().join("shift_jis_valid.ass");
+    let mut sjis_bytes = b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,".to_vec();
+    sjis_bytes.extend_from_slice(b"\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\x90\xa2\x8a\x45\n");
+    std::fs::write(&sjis_ass, &sjis_bytes).expect("write sjis ass");
+    open_subtitle_interactive(&mut app, &sjis_ass, None).expect("sjis prompts or opens");
+    assert!(
+        app.shell.dialogs.open == Some(ActiveDialog::ChooseEncoding)
+            || app.current_path.as_deref() == Some(sjis_ass.as_path()),
+        "valid Shift-JIS ASS must prompt ChooseEncoding or open cleanly, modal={:?}",
+        app.shell.file_menu.modal
+    );
+}
+
+#[test]
+fn w7_single_sub_track_mka_with_audio_track_auto_imports_without_picker() {
+    use app_core::file_menu::open_mkv_subtitles_or_auto_import;
+
+    let mut tracks_payload = Vec::new();
+    // Track 1: Audio (TrackType = 2)
+    let mut audio_te = Vec::new();
+    audio_te.extend_from_slice(&ebml_elem_test(&[0xD7], &[1]));
+    audio_te.extend_from_slice(&ebml_elem_test(&[0x83], &[0x02]));
+    audio_te.extend_from_slice(&ebml_elem_test(&[0x86], b"A_AAC"));
+    tracks_payload.extend_from_slice(&ebml_elem_test(&[0xAE], &audio_te));
+
+    // Track 2: Subtitle (TrackType = 17, UTF-8)
+    let mut sub_te = Vec::new();
+    sub_te.extend_from_slice(&ebml_elem_test(&[0xD7], &[2]));
+    sub_te.extend_from_slice(&ebml_elem_test(&[0x83], &[0x11]));
+    sub_te.extend_from_slice(&ebml_elem_test(&[0x86], b"S_TEXT/UTF8"));
+    sub_te.extend_from_slice(&ebml_elem_test(&[0x53, 0x6E], b"English"));
+    tracks_payload.extend_from_slice(&ebml_elem_test(&[0xAE], &sub_te));
+
+    let tracks_elem = ebml_elem_test(&[0x16, 0x54, 0xAE, 0x6B], &tracks_payload);
+    let mut simple_block = vec![0x82, 0x00, 0x00, 0x00]; // track 2, tc 0, flags 0
+    simple_block.extend_from_slice(b"MKA auto imported line");
+    let mut cluster_payload = Vec::new();
+    cluster_payload.extend_from_slice(&ebml_elem_test(&[0xE7], &[0x00]));
+    cluster_payload.extend_from_slice(&ebml_elem_test(&[0xA3], &simple_block));
+    let cluster_elem = ebml_elem_test(&[0x1F, 0x43, 0xB6, 0x75], &cluster_payload);
+
+    let mut seg_payload = Vec::new();
+    seg_payload.extend_from_slice(&tracks_elem);
+    seg_payload.extend_from_slice(&cluster_elem);
+    let ebml_hdr = ebml_elem_test(
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        &ebml_elem_test(&[0x42, 0x86], &[1]),
+    );
+    let seg = ebml_elem_test(&[0x18, 0x53, 0x80, 0x67], &seg_payload);
+    let mut mka = Vec::new();
+    mka.extend_from_slice(&ebml_hdr);
+    mka.extend_from_slice(&seg);
+
+    let dir = tempdir().expect("tempdir");
+    let mka_path = dir.path().join("audio_plus_1_sub.mka");
+    std::fs::write(&mka_path, &mka).expect("write mka");
+
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    open_mkv_subtitles_or_auto_import(&mut app, &mka_path).expect("auto-import 1-sub mka");
+    assert_eq!(app.shell.dialogs.open, None, "must not open MKV picker");
+    assert!(
+        app.shell
+            .doc
+            .script()
+            .events()
+            .any(|e| e.text().contains("MKA auto imported line")),
+        "expected MKA subtitle line to be imported"
+    );
+}
+
+#[test]
+fn w7_open_with_charset_default_local_loads_windows1258_srt_and_utf8_bom_without_error() {
+    use app_core::dialogs_extra_bridge::process_pending_extra_actions;
+    use app_core::file_menu::open_subtitle_interactive;
+    use ui_dialogs_extra::{ChooseEncodingAction, ChooseEncodingState};
+
+    let dir = tempdir().expect("tempdir");
+    let srt_path = dir.path().join("windows-1258.srt");
+    // Raw Windows-1258 bytes for "Xin chào Việt Nam" (0xE0 = à, 0xEA = ê, 0xF2 = combining dot below).
+    let cp1258_bytes =
+        b"1\r\n00:00:01,000 --> 00:00:03,000\r\nXin ch\xE0o Vi\xEA\xF2t Nam\r\n".to_vec();
+    std::fs::write(&srt_path, &cp1258_bytes).expect("write win1258 srt");
+
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.shell.choose_encoding =
+        ChooseEncodingState::from_bytes(srt_path.clone(), cp1258_bytes, "windows-1258");
+    assert_eq!(app.shell.choose_encoding.selected_encoding, "Local");
+
+    // Simulate clicking OK / pressing Enter with default "Local" still selected.
+    let ChooseEncodingAction::Confirm {
+        path, decoded_text, ..
+    } = app.shell.choose_encoding.confirm()
+    else {
+        panic!("expected ChooseEncodingAction::Confirm");
+    };
+    app.shell.pending_encoding_open = Some((path, decoded_text));
+    process_pending_extra_actions(&mut app);
+
+    assert!(
+        app.shell.file_menu.modal.is_none(),
+        "default Local encoding must not open ErrorLoading modal: {:?}",
+        app.shell.file_menu.modal
+    );
+    assert_eq!(app.shell.doc.script().events().count(), 1);
+
+    // Also verify open_subtitle_interactive(..., Some("Local")) on UTF-8 BOM SRT.
+    let bom_srt = dir.path().join("utf8_bom.srt");
+    let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+    bom_bytes.extend_from_slice("1\n00:00:02,000 --> 00:00:04,000\nXin chào!\n".as_bytes());
+    std::fs::write(&bom_srt, &bom_bytes).expect("write bom srt");
+    open_subtitle_interactive(&mut app, &bom_srt, Some("Local")).expect("open Local UTF-8 BOM");
+    assert_eq!(
+        app.shell.doc.script().events().next().expect("ev").text(),
+        "Xin chào!"
+    );
+}
+
+struct VideoFirstProvider {
+    inner: app_core::media::DummyVideoProvider,
+    pending_ready: bool,
+}
+
+impl VideoFirstProvider {
+    fn new() -> Self {
+        Self {
+            inner: app_core::media::DummyVideoProvider::new(1920, 1080, 24_000, 120),
+            pending_ready: true,
+        }
+    }
+}
+
+impl app_core::media::VideoProvider for VideoFirstProvider {
+    fn width(&self) -> u32 {
+        self.inner.width()
+    }
+    fn height(&self) -> u32 {
+        self.inner.height()
+    }
+    fn frame_count(&self) -> u32 {
+        self.inner.frame_count()
+    }
+    fn timecodes(&self) -> &keyframes::Timecodes {
+        self.inner.timecodes()
+    }
+    fn keyframes(&self) -> &[u32] {
+        self.inner.keyframes()
+    }
+    fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        self.inner.frame_rgba(frame)
+    }
+    fn poll(&mut self, out: &mut Vec<app_core::media::MediaEvent>) {
+        if self.pending_ready {
+            self.pending_ready = false;
+            out.push(app_core::media::MediaEvent::VideoReady(
+                app_core::media::VideoMeta {
+                    width: self.inner.width(),
+                    height: self.inner.height(),
+                    frame_count: self.inner.frame_count(),
+                    timecodes: self.inner.timecodes().clone(),
+                    keyframes: self.inner.keyframes().to_vec(),
+                    sar: (1, 1),
+                },
+            ));
+        }
+    }
+}
+
+struct VideoFirstFactory;
+impl app_core::media::MediaFactory for VideoFirstFactory {
+    fn open_video(
+        &mut self,
+        _path: &Path,
+        _ctx: &egui::Context,
+        _ass_text: String,
+    ) -> Result<Box<dyn app_core::media::VideoProvider>, String> {
+        Ok(Box::new(VideoFirstProvider::new()))
+    }
+
+    fn open_audio(
+        &mut self,
+        _path: &Path,
+        _ctx: &egui::Context,
+    ) -> Result<Box<dyn app_core::media::AudioProvider>, String> {
+        Ok(Box::new(app_core::media::WavAudioProvider::synthetic(
+            1_000, 16_000,
+        )))
+    }
+}
+
+#[test]
+fn w7_opening_video_before_subtitle_shows_one_line_clean_untitled_ass() {
+    let dir = tempdir().expect("tempdir");
+    let video_path = dir.path().join("video_first.mp4");
+    std::fs::write(&video_path, b"dummy").expect("write dummy video");
+
+    // 1. Fresh app created with `ScriptFile::new_default()` (0 rows), then opening a video first.
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.factory = Some(Box::new(VideoFirstFactory));
+    let ctx = egui::Context::default();
+    app.open_video(&video_path, &ctx).expect("open video first");
+
+    // Immediately after open_video, Untitled.ass has 1 clean default row and active_row == Some(0).
+    assert_eq!(app.shell.script_name, "Untitled.ass");
+    assert!(app.current_path.is_none());
+    assert_eq!(app.shell.doc.script().events().count(), 1);
+    let ev = app.shell.doc.script().events().next().expect("row 1");
+    assert_eq!(ev.start(), AssTime::ZERO);
+    assert_eq!(ev.end(), AssTime::from_cs(500));
+    assert_eq!(ev.style(), "Default");
+    assert_eq!(ev.text(), "");
+    assert_eq!(app.shell.doc.active_line(), Some(0));
+    assert_eq!(app.shell.grid.model.active_row(), Some(0));
+    assert!(!app.shell.doc.is_dirty());
+    assert_eq!(app.shell.doc.undo_len(), 0);
+    assert!(!app.shell.can_save_subtitles());
+
+    // Driving frames through VideoReady -> on_video_attached (including YCbCr auto-apply) keeps it clean.
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            app.show(ui, &TestZeroClock);
+        });
+    });
+    out.textures_delta.clear();
+
+    assert_eq!(app.shell.script_name, "Untitled.ass");
+    assert_eq!(app.shell.doc.script().events().count(), 1);
+    assert_eq!(app.shell.grid.model.active_row(), Some(0));
+    assert_eq!(app.shell.editbox.active_line, Some(0));
+    assert!(!app.shell.doc.is_dirty());
+    assert_eq!(app.shell.doc.undo_len(), 0);
+    assert!(!app.shell.can_save_subtitles());
+    assert!(app.request_close());
+    assert!(!app.close_prompt_open);
+
+    // 2. EditorApp::default_untitled_script() matches new_script() directly at startup / New Window.
+    let startup_app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+    assert_eq!(startup_app.shell.script_name, "Untitled.ass");
+    assert_eq!(startup_app.shell.doc.script().events().count(), 1);
+    assert_eq!(startup_app.shell.grid.model.active_row(), Some(0));
+    assert!(!startup_app.shell.doc.is_dirty());
+    assert_eq!(startup_app.shell.doc.undo_len(), 0);
+    assert!(!startup_app.shell.can_save_subtitles());
 }

@@ -83,7 +83,14 @@ const fn gcd(mut a: u32, mut b: u32) -> u32 {
 
 /// Renders the Video Details dialog into `ui`. Returns `true` when Close is clicked.
 pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalog) -> bool {
-    ui.label(RichText::new("Loaded Video Properties").strong());
+    ui.label(
+        RichText::new(
+            catalog
+                .get("dlg-vdetails-heading")
+                .unwrap_or("Loaded Video Properties"),
+        )
+        .strong(),
+    );
     ui.separator();
 
     Grid::new("hlouis_video_details_grid")
@@ -91,44 +98,96 @@ pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalo
         .spacing([14.0, 6.0])
         .striped(true)
         .show(ui, |ui| {
-            ui.label(RichText::new("Source:").strong());
+            ui.label(
+                RichText::new(catalog.get("dlg-vdetails-source").unwrap_or("Source:")).strong(),
+            );
             ui.label(&info.source_name);
             ui.end_row();
 
-            ui.label(RichText::new("Resolution:").strong());
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-vdetails-resolution")
+                        .unwrap_or("Resolution:"),
+                )
+                .strong(),
+            );
             ui.label(format!("{} x {}", info.width, info.height));
             ui.end_row();
 
-            ui.label(RichText::new("Aspect Ratio:").strong());
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-vdetails-aspect-ratio")
+                        .unwrap_or("Aspect Ratio:"),
+                )
+                .strong(),
+            );
             ui.label(info.aspect_ratio_label());
             ui.end_row();
 
-            ui.label(RichText::new("Frame Rate:").strong());
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-vdetails-framerate")
+                        .unwrap_or("Frame Rate:"),
+                )
+                .strong(),
+            );
             ui.label(&info.fps_label);
             ui.end_row();
 
-            ui.label(RichText::new("Frames / Duration:").strong());
-            ui.label(format!(
-                "{} frames ({})",
-                info.frame_count,
-                info.duration_label()
-            ));
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-vdetails-frames-duration")
+                        .unwrap_or("Frames / Duration:"),
+                )
+                .strong(),
+            );
+            let frames_str = info.frame_count.to_string();
+            let dur_str = info.duration_label();
+            let mut frames_line = String::new();
+            if !catalog.format_into(
+                "dlg-vdetails-frames-value",
+                &[("frames", &frames_str), ("duration", &dur_str)],
+                &mut frames_line,
+            ) {
+                frames_line = format!("{frames_str} frames ({dur_str})");
+            }
+            ui.label(frames_line);
             ui.end_row();
 
-            ui.label(RichText::new("Keyframes:").strong());
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-vdetails-keyframes")
+                        .unwrap_or("Keyframes:"),
+                )
+                .strong(),
+            );
             ui.label(format!("{}", info.keyframe_count));
             ui.end_row();
 
-            ui.label(RichText::new("Colour Space:").strong());
+            ui.label(
+                RichText::new(
+                    catalog
+                        .get("dlg-vdetails-color-space")
+                        .unwrap_or("Colour Space:"),
+                )
+                .strong(),
+            );
             ui.label(&info.color_space);
             ui.end_row();
 
-            ui.label(RichText::new("YCbCr Matrix:").strong());
+            ui.label(
+                RichText::new(catalog.get("dlg-vdetails-ycbcr").unwrap_or("YCbCr Matrix:"))
+                    .strong(),
+            );
             ui.label(info.ycbcr_matrix.as_str());
             ui.end_row();
         });
 
-    ui.separator();
-    ui.button(catalog.get("btn-close").unwrap_or("Close"))
-        .clicked()
+    let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+    ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0]
 }

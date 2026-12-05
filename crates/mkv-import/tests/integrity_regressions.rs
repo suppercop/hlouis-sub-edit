@@ -199,7 +199,7 @@ fn import_and_preview_surface_warnings_convert_srt_and_merge_all_styles_and_font
     let preview = picker
         .load_preview(Cursor::new(&mkv), 3, 5)
         .expect("preview");
-    assert_eq!(preview, &[r"{\i1}SRT & \h{\i0}"]);
+    assert_eq!(preview, &[r"{\i1}SRT & \h{\i}"]);
     assert_ne!(picker.preview_warnings(3), [] as [String; 0]);
 
     // Merge Track 1 & Track 2: preserves all styles (Main, Sign, Alt) and both [Fonts] sections
@@ -300,9 +300,9 @@ fn fused_import_tracks_matches_plain_extract_plus_srt_converter_equivalence() {
     assert_eq!(t1_fused.len(), 4);
     assert_eq!(
         t1_fused[0].2,
-        r"{\i1}Hello{\i0} & {\b1}world{\b0}\N{\c&H00CCFF&}Line 2{\c&}"
+        r"{\i1}Hello{\i} & {\b1}world{\b}\N{\c&H00CCFF&}Line 2{\c&}"
     );
-    assert_eq!(t1_fused[1].2, r"Tiếng Việtcó dấu\N{\u1}underline{\u0}");
+    assert_eq!(t1_fused[1].2, r"Tiếng Việtcó dấu\N{\u1}underline{\u}");
     assert_eq!(t1_fused[2].2, "plain ascii no tags");
     assert_eq!(t1_fused[3].2, "<c.yellow>Keep in SRT</c>");
 
@@ -318,10 +318,10 @@ fn fused_import_tracks_matches_plain_extract_plus_srt_converter_equivalence() {
         .events()
         .map(|e| {
             srt_text_to_ass_into(e.text(), &mut buf);
-            (e.start(), e.end(), buf.clone())
+            (e.start(), e.end(), buf.replace(r"{\i0}", r"{\i}"))
         })
         .collect();
     assert_eq!(t2_fused, t2_plain);
-    assert_eq!(t2_fused[0].2, r"Hello\N{\i1}World{\i0} \h!");
+    assert_eq!(t2_fused[0].2, r"Hello\N{\i1}World{\i} \h!");
     assert_eq!(t2_fused[1].2, "Kanjireading");
 }

@@ -11,11 +11,11 @@ workspace = true
 egui = { workspace = true, features = ["default_fonts"] }
 i18n-catalog = { path = "../i18n-catalog" }
 mkv-import = { path = "../mkv-import" }
+ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
 mkv-subs = { path = "../mkv-subs" }
 theme = { path = "../theme" }
-ui-theme = { path = "../ui-theme" }
 criterion.workspace = true
 egui_kittest = "0.37.0"
 

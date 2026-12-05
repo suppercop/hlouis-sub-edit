@@ -402,6 +402,16 @@ impl PartialEq for Timecodes {
 impl Eq for Timecodes {}
 
 impl Timecodes {
+    /// Returns the exact `(num, den)` framerate ratio when this timecode table is CFR.
+    #[inline]
+    #[must_use]
+    pub const fn cfr_rational(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Cfr { num, den, .. } => Some((*num, *den)),
+            Self::Vfr { .. } => None,
+        }
+    }
+
     /// Creates a CFR timecode table (`num / den`, e.g. `24000, 1001`).
     ///
     /// # Errors

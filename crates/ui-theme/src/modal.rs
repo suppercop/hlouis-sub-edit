@@ -1,0 +1,599 @@
+//! Reusable Windows 11 / Aegisub-style modal dialog window frame, sunken list container,
+//! and right-aligned footer action buttons (`[OK] [Cancel] [Help]`).
+
+use crate::rgba;
+use egui::{
+    Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, Rect, Response, Role,
+    Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
+};
+use std::sync::Arc;
+use theme::Palette;
+
+#[derive(Clone, Copy)]
+struct ModalPosState {
+    last_pass: u64,
+    pos: Pos2,
+}
+
+#[inline]
+fn clamp_window_pos(screen: Rect, pos: Pos2, size: Vec2) -> Pos2 {
+    if !screen.is_finite() || screen.width() <= 0.0 || screen.height() <= 0.0 {
+        return Pos2::new(60.0, 60.0);
+    }
+    let max_x = (screen.max.x - size.x.min(screen.width())).max(screen.min.x);
+    let max_y = (screen.max.y - 60.0).max(screen.min.y);
+    Pos2::new(
+        pos.x.clamp(screen.min.x, max_x),
+        pos.y.clamp(screen.min.y, max_y),
+    )
+}
+
+/// Renders a reusable centered modal dialog window with:
+/// - Full-viewport backdrop shield (`Order::Middle`) blocking clicks behind the modal
+/// - `egui` modal layer registration (`set_modal_layer`) keeping `Tab` focus inside the modal
+/// - Custom `30 px` Windows-style caption bar with localized title and flush `46 x 30 px` `[X]`
+///   close button that turns Windows Close Red (`#C42B1C` / `#B12316`) with white `✕` on hover/press
+/// - Scoped dialog control padding inside the body without disturbing main-window compact geometry
+///
+/// Returns `(inner_result, close_x_clicked)`.
+#[allow(clippy::too_many_arguments)]
+pub fn show_modal_dialog_window<R>(
+    ctx: &egui::Context,
+    id: Id,
+    title: &str,
+    close_label: &str,
+    def_size: Vec2,
+    resizable: bool,
+    pal: &Palette,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (Option<R>, bool) {
+    show_modal_with_colors(
+        ctx,
+        id,
+        title,
+        close_label,
+        def_size,
+        resizable,
+        pal.dialog_bg.r > 128,
+        rgba(pal.dialog_bg),
+        rgba(pal.panel_bg),
+        rgba(pal.border),
+        rgba(pal.text_primary),
+        add_contents,
+    )
+}
+
+/// Variant of [`show_modal_dialog_window`] for child modals that infer theme colours from `ui.visuals()`.
+#[allow(clippy::too_many_arguments)]
+pub fn show_submodal_dialog_window<R>(
+    ui: &Ui,
+    id: Id,
+    title: &str,
+    close_label: &str,
+    def_size: Vec2,
+    resizable: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (Option<R>, bool) {
+    let visuals = ui.visuals();
+    let is_light = visuals.window_fill.r() > 128;
+    show_modal_with_colors(
+        ui.ctx(),
+        id,
+        title,
+        close_label,
+        def_size,
+        resizable,
+        is_light,
+        visuals.window_fill,
+        visuals.faint_bg_color,
+        visuals.widgets.noninteractive.bg_stroke.color,
+        visuals.strong_text_color(),
+        add_contents,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_modal_title_bar(
+    ui: &mut Ui,
+    id: Id,
+    title: &str,
+    close_label: &str,
+    def_width: f32,
+    panel_bg: Color32,
+    border_col: Color32,
+    text_primary: Color32,
+) -> (bool, Vec2) {
+    let bar_w = ui.available_width().max(def_width);
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 30.0), Sense::hover());
+
+    let close_rect = Rect::from_min_size(
+        Pos2::new(bar_rect.max.x - 46.0, bar_rect.min.y),
+        Vec2::new(46.0, 30.0),
+    );
+    let close_resp = ui.interact(close_rect, id.with("close_x"), Sense::click());
+    close_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, close_label));
+    let closed_x = close_resp.clicked();
+    let x_pressed = close_resp.is_pointer_button_down_on();
+    let x_hovered = close_resp.hovered();
+
+    let title_font = TextStyle::Body.resolve(ui.style());
+    let title_galley =
+        ui.fonts_mut(|f| f.layout_no_wrap(title.to_owned(), title_font, text_primary));
+
+    {
+        let painter = ui.painter();
+        painter.rect_filled(
+            bar_rect,
+            CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            },
+            panel_bg,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(bar_rect.min.x, bar_rect.max.y),
+                Pos2::new(bar_rect.max.x, bar_rect.max.y),
+            ],
+            Stroke::new(1.0, border_col),
+        );
+
+        let x_color = if x_pressed || x_hovered {
+            let fill = if x_pressed {
+                Color32::from_rgb(177, 35, 22)
+            } else {
+                Color32::from_rgb(196, 43, 28)
+            };
+            painter.rect_filled(
+                close_rect,
+                CornerRadius {
+                    nw: 0,
+                    ne: 6,
+                    sw: 0,
+                    se: 0,
+                },
+                fill,
+            );
+            Color32::WHITE
+        } else {
+            text_primary
+        };
+        let cx = close_rect.center();
+        let half = 5.0;
+        let x_stroke = Stroke::new(if x_hovered || x_pressed { 1.5 } else { 1.3 }, x_color);
+        painter.line_segment(
+            [
+                Pos2::new(cx.x - half, cx.y - half),
+                Pos2::new(cx.x + half, cx.y + half),
+            ],
+            x_stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(cx.x + half, cx.y - half),
+                Pos2::new(cx.x - half, cx.y + half),
+            ],
+            x_stroke,
+        );
+
+        let title_clip = Rect::from_min_max(
+            Pos2::new(bar_rect.min.x + 12.0, bar_rect.min.y),
+            Pos2::new(
+                (close_rect.min.x - 8.0).max(bar_rect.min.x + 12.0),
+                bar_rect.max.y,
+            ),
+        );
+        let text_y = bar_rect.center().y - title_galley.size().y * 0.5;
+        painter.with_clip_rect(title_clip).galley(
+            Pos2::new(title_clip.min.x, text_y),
+            title_galley,
+            text_primary,
+        );
+    }
+
+    let drag_rect = Rect::from_min_max(
+        bar_rect.min,
+        Pos2::new(close_rect.min.x.max(bar_rect.min.x), bar_rect.max.y),
+    );
+    let drag_resp = ui.interact(drag_rect, id.with("title_drag"), Sense::drag());
+    let drag_delta = if drag_resp.dragged() {
+        drag_resp.drag_delta()
+    } else {
+        Vec2::ZERO
+    };
+    (closed_x, drag_delta)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_modal_with_colors<R>(
+    ctx: &egui::Context,
+    id: Id,
+    title: &str,
+    close_label: &str,
+    def_size: Vec2,
+    resizable: bool,
+    is_light: bool,
+    dialog_bg: Color32,
+    panel_bg: Color32,
+    border_col: Color32,
+    text_primary: Color32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (Option<R>, bool) {
+    let screen = ctx.content_rect();
+    let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
+
+    if has_screen {
+        egui::Area::new(id.with("backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let _ = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                let dim = if is_light {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 22)
+                } else {
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 48)
+                };
+                ui.painter().rect_filled(screen, 0.0, dim);
+            });
+    }
+
+    let cur_pass = ctx.cumulative_pass_nr();
+    let pos_id = id.with("modal_pos");
+    let default_raw = if has_screen {
+        screen.center() - def_size * 0.5
+    } else {
+        Pos2::new(60.0, 60.0)
+    };
+    let clamped_default = clamp_window_pos(screen, default_raw, def_size);
+    let mut pos_state =
+        ctx.data(|d| d.get_temp::<ModalPosState>(pos_id))
+            .unwrap_or(ModalPosState {
+                last_pass: 0,
+                pos: clamped_default,
+            });
+    if cur_pass.saturating_sub(pos_state.last_pass) > 1 {
+        pos_state.pos = clamped_default;
+    }
+    let win_pos = clamp_window_pos(screen, pos_state.pos, def_size);
+
+    let frame = Frame::window(ctx.global_style().as_ref())
+        .fill(dialog_bg)
+        .stroke(Stroke::new(1.0, border_col))
+        .corner_radius(CornerRadius::same(6))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(32),
+        })
+        .inner_margin(Margin::ZERO);
+
+    let mut closed_x = false;
+    let mut drag_delta = Vec2::ZERO;
+    let max_win = if has_screen {
+        Vec2::new(
+            (screen.width() - 8.0).max(200.0),
+            (screen.height() - 8.0).max(120.0),
+        )
+    } else {
+        Vec2::new(1280.0, 720.0)
+    };
+
+    let win_resp = egui::Window::new(title)
+        .id(id)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(resizable)
+        .movable(false)
+        .order(Order::Foreground)
+        .current_pos(win_pos)
+        .default_size(def_size)
+        .max_size(max_win)
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+
+            let (x_hit, bar_drag) = paint_modal_title_bar(
+                ui,
+                id,
+                title,
+                close_label,
+                def_size.x,
+                panel_bg,
+                border_col,
+                text_primary,
+            );
+            closed_x = x_hit;
+            drag_delta = bar_drag;
+
+            Frame::NONE
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    let spacing = ui.spacing_mut();
+                    spacing.button_padding = Vec2::new(10.0, 4.0);
+                    spacing.item_spacing = Vec2::new(6.0, 5.0);
+                    spacing.interact_size = Vec2::new(26.0, 22.0);
+                    add_contents(ui)
+                })
+                .inner
+        });
+
+    if closed_x {
+        ctx.data_mut(|d| d.remove::<ModalPosState>(pos_id));
+    } else {
+        pos_state.last_pass = cur_pass;
+        pos_state.pos = clamp_window_pos(screen, win_pos + drag_delta, def_size);
+        ctx.data_mut(|d| d.insert_temp(pos_id, pos_state));
+    }
+
+    (win_resp.and_then(|inner| inner.inner), closed_x)
+}
+
+#[inline]
+fn paint_primary_default_border(ui: &Ui, resp: &Response, is_primary: bool) {
+    if is_primary
+        && resp.enabled()
+        && !resp.hovered()
+        && !resp.is_pointer_button_down_on()
+        && ui.is_rect_visible(resp.rect)
+    {
+        let is_light = ui.visuals().window_fill.r() > 128;
+        let col = if is_light {
+            Color32::from_rgb(0, 103, 192)
+        } else {
+            ui.visuals().hyperlink_color
+        };
+        ui.painter().rect_stroke(
+            resp.rect,
+            CornerRadius::same(3),
+            Stroke::new(1.15, col),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Renders a Windows/Aegisub-style dialog button (`>= 78 x 25` logical px).
+pub fn dialog_button(ui: &mut Ui, label: &str, is_primary: bool) -> Response {
+    let resp = ui.add(egui::Button::new(label).min_size(Vec2::new(78.0, 25.0)));
+    paint_primary_default_border(ui, &resp, is_primary);
+    resp
+}
+
+/// Enabled/disabled variant of [`dialog_button`] preserving disabled visuals.
+pub fn dialog_button_enabled(
+    ui: &mut Ui,
+    enabled: bool,
+    label: &str,
+    is_primary: bool,
+) -> Response {
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new(label).min_size(Vec2::new(78.0, 25.0)),
+    );
+    paint_primary_default_border(ui, &resp, is_primary);
+    resp
+}
+
+/// Zero-shaping cached-`Galley` variant of [`dialog_button_enabled`] for Criterion-guarded dialogs.
+#[inline]
+pub fn fast_dialog_button(
+    ui: &mut Ui,
+    enabled: bool,
+    galley: &Arc<egui::Galley>,
+    is_primary: bool,
+) -> Response {
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        (galley.size().x + pad.x * 2.0).max(78.0),
+        (galley.size().y + pad.y * 2.0).max(25.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, galley.text()));
+    if ui.is_rect_visible(rect) {
+        let visuals = if enabled {
+            ui.style().interact(&resp)
+        } else {
+            &ui.visuals().widgets.noninteractive
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, Arc::clone(galley), visuals.text_color());
+    }
+    paint_primary_default_border(ui, &resp, is_primary);
+    resp
+}
+
+/// Renders a horizontal separator followed by a bottom-right aligned horizontal button strip
+/// (`[OK] [Cancel] [Help]` left-to-right anchored at the dialog's right edge).
+pub fn dialog_footer_right<R>(ui: &mut Ui, add_buttons: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let avail = ui.available_width().max(180.0);
+    let cache_id = ui.scope_id().with("dlg_footer_strip_w");
+    let cached_w = ui.ctx().data(|d| d.get_temp::<f32>(cache_id));
+    let strip_w = cached_w
+        .unwrap_or_else(|| (avail * 0.4).clamp(78.0, 220.0))
+        .min(avail);
+    let outer =
+        ui.allocate_ui_with_layout(Vec2::new(avail, 27.0), Layout::top_down(Align::Max), |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(strip_w, 27.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let ret = add_buttons(ui);
+                    (ret, ui.min_rect().width().max(78.0))
+                },
+            )
+            .inner
+        });
+    let (ret, actual_w) = outer.inner;
+    if cached_w.is_none_or(|prev| (prev - actual_w).abs() > 0.5) {
+        ui.ctx().data_mut(|d| d.insert_temp(cache_id, actual_w));
+        ui.ctx().request_repaint();
+    }
+    ret
+}
+
+#[derive(Clone, Copy)]
+struct CachedFooterStrip {
+    sig: u64,
+    strip_w: f32,
+}
+
+#[inline]
+fn footer_buttons_sig<const N: usize>(
+    buttons: &[(&str, bool, bool); N],
+    ppp: f32,
+    font: &egui::FontId,
+    pad_x: f32,
+    gap: f32,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, &ppp.to_bits().to_le_bytes());
+    mix(&mut h, &font.size.to_bits().to_le_bytes());
+    mix(&mut h, &pad_x.to_bits().to_le_bytes());
+    mix(&mut h, &gap.to_bits().to_le_bytes());
+    match &font.family {
+        egui::FontFamily::Proportional => mix(&mut h, b"P"),
+        egui::FontFamily::Monospace => mix(&mut h, b"M"),
+        egui::FontFamily::Name(name) => {
+            mix(&mut h, b"N");
+            mix(&mut h, name.as_bytes());
+        }
+    }
+    for (label, _, _) in buttons {
+        mix(&mut h, label.as_bytes());
+    }
+    h
+}
+
+/// Renders a right-aligned `[label...]` footer row with Frame-1 exact width (`[clicked...]`),
+/// preserving left-to-right button order (`[OK] [Cancel] [Help]`).
+pub fn dialog_footer_buttons<const N: usize>(
+    ui: &mut Ui,
+    buttons: [(&str, bool, bool); N],
+) -> [bool; N] {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let avail = ui.available_width().max(78.0);
+    let font = TextStyle::Button.resolve(ui.style());
+    let pad_x = ui.spacing().button_padding.x * 2.0;
+    let gap = ui.spacing().item_spacing.x;
+    let sig = footer_buttons_sig(&buttons, ui.ctx().pixels_per_point(), &font, pad_x, gap);
+    let cache_id = ui.scope_id().with("dlg_footer_btn_w");
+    let strip_w =
+        if let Some(cached) = ui.ctx().data(|d| d.get_temp::<CachedFooterStrip>(cache_id))
+            && cached.sig == sig
+        {
+            cached.strip_w
+        } else {
+            let mut measured = 0.0_f32;
+            ui.fonts_mut(|f| {
+                for (idx, (label, _, _)) in buttons.iter().enumerate() {
+                    if idx > 0 {
+                        measured += gap;
+                    }
+                    let text_w = f
+                        .layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    measured += (text_w + pad_x).max(78.0);
+                }
+            });
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    cache_id,
+                    CachedFooterStrip {
+                        sig,
+                        strip_w: measured,
+                    },
+                );
+            });
+            measured
+        }
+        .min(avail);
+    let mut clicked = [false; N];
+    ui.allocate_ui_with_layout(Vec2::new(avail, 27.0), Layout::top_down(Align::Max), |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(strip_w, 27.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                for (idx, (label, enabled, is_primary)) in buttons.iter().enumerate() {
+                    clicked[idx] =
+                        dialog_button_enabled(ui, *enabled, label, *is_primary).clicked();
+                }
+            },
+        );
+    });
+    clicked
+}
+
+/// Zero-allocation right-aligned footer for Criterion-guarded dialogs whose button labels are
+/// already laid out as cached `Arc<Galley>`s (`[Start!] [Cancel] [Help]`).
+#[inline]
+pub fn fast_dialog_footer_right<R>(
+    ui: &mut Ui,
+    galleys: &[&Arc<egui::Galley>],
+    add_buttons: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let pad_x = ui.spacing().button_padding.x * 2.0;
+    let gap = ui.spacing().item_spacing.x;
+    let mut strip_w = 0.0_f32;
+    for (idx, galley) in galleys.iter().enumerate() {
+        if idx > 0 {
+            strip_w += gap;
+        }
+        strip_w += (galley.size().x + pad_x).max(78.0);
+    }
+    let avail = ui.available_width();
+    ui.horizontal(|ui| {
+        let lead = (avail - strip_w).max(0.0);
+        if lead > 0.0 {
+            ui.add_space(lead);
+        }
+        add_buttons(ui)
+    })
+    .inner
+}
+
+/// Sunken bordered list/description/log box matching Aegisub 3.5.1 / Windows 11 inset panels.
+#[inline]
+pub fn sunken_list_frame(ui: &Ui) -> Frame {
+    let v = ui.visuals();
+    Frame::NONE
+        .fill(v.extreme_bg_color)
+        .stroke(v.widgets.noninteractive.bg_stroke)
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::same(4))
+}

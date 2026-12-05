@@ -226,6 +226,7 @@ fn properties_and_help_close_with_window_x_close_button_and_esc() {
         ActiveDialog::Help(HelpTopic::Properties),
         ActiveDialog::Help(HelpTopic::Attachments),
         ActiveDialog::Help(HelpTopic::FontsCollector),
+        ActiveDialog::Help(HelpTopic::Export),
     ] {
         // Test closing via Window X button
         let state = Rc::new(RefCell::new((
@@ -347,4 +348,204 @@ fn unsaved_changes_prompt_emits_save_dont_save_and_cancel() {
     harness.run();
     assert_eq!(state.borrow().2, Some(DialogAction::UnsavedCancel));
     assert_eq!(state.borrow().0.open, None);
+}
+
+#[test]
+fn properties_ycbcr_order_matches_aegisub_and_warning_slot_reserves_height() {
+    let cat = Catalog::for_locale(Locale::En);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cmds = CommandRegistry::new_default();
+
+    let state = Rc::new(RefCell::new((
+        DialogHostState::new(),
+        AppSettings::default(),
+        None::<egui::Rect>,
+    )));
+    {
+        let mut g = state.borrow_mut();
+        g.0.open = Some(ActiveDialog::Properties);
+        g.0.models.properties.play_res_x = 1280;
+        g.0.models.properties.play_res_y = 720;
+        g.0.properties_extra.video_loaded = true;
+        g.0.properties_extra.video_width = 1280;
+        g.0.properties_extra.video_height = 720;
+        g.0.properties_extra.video_ycbcr_matrix = "TV.709".to_owned();
+        g.0.models.properties.ycbcr_matrix = "TV.709".to_owned();
+    }
+    let state_ui = Rc::clone(&state);
+    let cat_c = cat.clone();
+    let pal_c = pal.clone();
+    let cmds_c = cmds.clone();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(620.0, 620.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = state_ui.borrow_mut();
+            let (ref mut h, ref mut s, ref mut rect_out) = *g;
+            let resp = ui.scope(|ui| {
+                let _ = show_active_dialog(ui, h, s, &cmds_c, None, &pal_c, &cat_c);
+            });
+            *rect_out = Some(resp.response.rect);
+        });
+    harness.run();
+    let rect_no_warn = state.borrow().2.expect("rect_no_warn");
+
+    // Trigger mismatch warning -> height must remain identical
+    {
+        let mut g = state.borrow_mut();
+        g.0.properties_extra.video_width = 1920;
+        g.0.properties_extra.video_height = 1080;
+        g.0.models.properties.ycbcr_matrix = "TV.601".to_owned();
+    }
+    harness.run();
+    let rect_with_warn = state.borrow().2.expect("rect_with_warn");
+    assert!(
+        (rect_with_warn.height() - rect_no_warn.height()).abs() < 1.0,
+        "Properties height must not shift when inline warning appears: {rect_no_warn:?} vs {rect_with_warn:?}"
+    );
+
+    // Open YCbCr Matrix combo and verify Aegisub order (...TV.709, PC.709, TV.FCC, PC.FCC, TV.240M, PC.240M)
+    harness.get_by_label("YCbCr Matrix:").click();
+    harness.run();
+    let expected = [
+        "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.FCC", "PC.FCC", "TV.240M", "PC.240M",
+    ];
+    let mut last_y = f32::NEG_INFINITY;
+    for item in expected {
+        let node = harness.get_by_label(item);
+        let y = node.rect().min.y;
+        assert!(
+            y > last_y,
+            "{item} should appear below previous matrix item"
+        );
+        last_y = y;
+    }
+
+    // Esc with combo open closes only the popup, not the dialog
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert_eq!(state.borrow().0.open, Some(ActiveDialog::Properties));
+}
+
+#[test]
+fn jump_to_links_frame_and_hms_time_live_focuses_frame_and_enter_jumps() {
+    let cat = Catalog::for_locale(Locale::En);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cmds = CommandRegistry::new_default();
+
+    let state = Rc::new(RefCell::new((
+        DialogHostState::new(),
+        AppSettings::default(),
+        None::<DialogAction>,
+    )));
+    {
+        let mut g = state.borrow_mut();
+        g.0.open = Some(ActiveDialog::JumpTo);
+        g.0.models.jump_to.frame = 0;
+        g.0.models.jump_to.time_ms = 0;
+    }
+    let state_ui = Rc::clone(&state);
+    let cat_c = cat.clone();
+    let pal_c = pal.clone();
+    let cmds_c = cmds.clone();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(480.0, 240.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = state_ui.borrow_mut();
+            let (ref mut h, ref mut s, ref mut last) = *g;
+            let act = show_active_dialog(ui, h, s, &cmds_c, None, &pal_c, &cat_c);
+            if act.is_some() {
+                *last = act;
+            }
+        });
+    harness.run();
+
+    // Frame field is focused on open
+    assert!(harness.get_by_label("Frame:").is_focused());
+
+    // Type 1389 into Frame -> Time updates live to h:mm:ss.cc (0:00:57.93 at 23.976 fps)
+    harness.get_by_label("Frame:").type_text("1389");
+    harness.run();
+    {
+        let g = state.borrow();
+        assert_eq!(g.0.models.jump_to.frame, 1389);
+        assert!(
+            harness.query_all_by_value("0:00:57.93").next().is_some(),
+            "Time must update live to 0:00:57.93"
+        );
+    }
+
+    // Tab moves focus to Time field
+    harness.key_press(Key::Tab);
+    harness.run();
+    assert!(harness.get_by_label("Time:").is_focused());
+
+    // Enter jumps immediately
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert_eq!(state.borrow().2, Some(DialogAction::ApplyJumpTo));
+}
+
+#[test]
+fn vietnamese_locale_localizes_properties_warning_jump_to_and_export_help() {
+    let cat = Catalog::for_locale(Locale::Vi);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cmds = CommandRegistry::new_default();
+
+    // 1. Properties mismatch warning in Vietnamese
+    let state = Rc::new(RefCell::new((
+        DialogHostState::new(),
+        AppSettings::default(),
+    )));
+    {
+        let mut g = state.borrow_mut();
+        g.0.open = Some(ActiveDialog::Properties);
+        g.0.models.properties.play_res_x = 1280;
+        g.0.models.properties.play_res_y = 720;
+        g.0.properties_extra.video_loaded = true;
+        g.0.properties_extra.video_width = 1920;
+        g.0.properties_extra.video_height = 1080;
+        g.0.properties_extra.video_ycbcr_matrix = "TV.709".to_owned();
+        g.0.models.properties.ycbcr_matrix = "TV.601".to_owned();
+    }
+    let state_ui = Rc::clone(&state);
+    let cat_c = cat.clone();
+    let pal_c = pal.clone();
+    let cmds_c = cmds.clone();
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(620.0, 620.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let mut g = state_ui.borrow_mut();
+            let (ref mut h, ref mut s) = *g;
+            let _ = show_active_dialog(ui, h, s, &cmds_c, None, &pal_c, &cat_c);
+        });
+    harness.run();
+    assert!(harness.query_by_label("Tiêu đề:").is_some());
+    assert!(harness.query_by_label_contains("Cảnh báo:").is_some());
+    assert!(harness.query_by_label_contains("Warning:").is_none());
+
+    // 2. JumpTo invalid frame message in Vietnamese
+    state.borrow_mut().0.open = Some(ActiveDialog::JumpTo);
+    harness.run();
+    assert!(harness.query_by_label("Khung hình:").is_some());
+    harness.get_by_label("Khung hình:").type_text("abc");
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Nhập số khung hình")
+            .is_some()
+    );
+
+    // 3. HelpTopic::Export in Vietnamese
+    state.borrow_mut().0.open = Some(ActiveDialog::Help(HelpTopic::Export));
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("Trợ giúp Xuất phụ đề")
+            .is_some()
+    );
 }

@@ -11,6 +11,7 @@
 pub mod color_picker;
 pub mod file_icons;
 pub mod icon_atlas;
+pub mod modal;
 
 pub use color_picker::{
     exact_color_edit_button_srgb, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
@@ -18,8 +19,13 @@ pub use color_picker::{
 pub use file_icons::{
     FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas, draw_modern_toolbar_file_icon,
 };
+pub use modal::{
+    dialog_button, dialog_button_enabled, dialog_footer_buttons, dialog_footer_right,
+    fast_dialog_button, fast_dialog_footer_right, show_modal_dialog_window,
+    show_submodal_dialog_window, sunken_list_frame,
+};
 
-use egui::style::{Selection, TextCursorStyle, WidgetVisuals, Widgets};
+use egui::style::{Selection, WidgetVisuals, Widgets};
 use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, Style,
     TextStyle, Vec2, Visuals,
@@ -161,11 +167,10 @@ fn insert_first_available_font(
     }
 }
 
-/// Builds [`FontDefinitions`] with the bundled Noto Sans UI font (full precomposed and combining
-/// Vietnamese coverage), optional proportional/monospace system fonts, and a shared CJK fallback
-/// chain (read once from disk and shared between proportional and monospace families).
+/// Builds startup-only [`FontDefinitions`] using exclusively the statically bundled Noto Sans
+/// font (zero disk I/O), so Frame 1 renders immediately with full ASCII and Vietnamese coverage.
 #[must_use]
-pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
+pub fn build_fast_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
 
     // Always install bundled Noto Sans as the primary proportional UI font and as Vietnamese
@@ -177,6 +182,32 @@ pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
     if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
         list.insert(0, BUNDLED_UI_FONT_NAME.to_owned());
     }
+    if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
+        list.push(BUNDLED_UI_FONT_NAME.to_owned());
+    }
+    defs
+}
+
+/// Spawns a low-overhead background thread to read optional system/CJK fallback fonts into
+/// [`FontDefinitions`] without stalling Frame-1 startup.
+#[must_use]
+pub fn spawn_background_font_loader(cfg: FontConfig) -> std::sync::mpsc::Receiver<FontDefinitions> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("hlouis-fonts".to_owned())
+        .spawn(move || {
+            let defs = build_font_definitions(&cfg);
+            let _ = tx.send(defs);
+        });
+    rx
+}
+
+/// Builds [`FontDefinitions`] with the bundled Noto Sans UI font (full precomposed and combining
+/// Vietnamese coverage), optional proportional/monospace system fonts, and a shared CJK fallback
+/// chain (read once from disk and shared between proportional and monospace families).
+#[must_use]
+pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
+    let mut defs = build_fast_font_definitions();
 
     insert_first_available_font(
         &mut defs,
@@ -192,9 +223,6 @@ pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
         &[FontFamily::Monospace],
         true,
     );
-    if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
-        list.push(BUNDLED_UI_FONT_NAME.to_owned());
-    }
     insert_first_available_font(
         &mut defs,
         "hlouis_cjk_vi",
@@ -264,6 +292,87 @@ pub const fn is_dark_spec(spec: ThemeSpec) -> bool {
     spec.is_dark()
 }
 
+const DEFAULT_UI_SIZE: f32 = 12.0;
+const DEFAULT_SMALL_SIZE: f32 = 10.5;
+const DEFAULT_HEADING_SIZE: f32 = 14.0;
+const DEFAULT_EDIT_BOX_SIZE: f32 = 13.0;
+const CTRL_ROUNDING: CornerRadius = CornerRadius::same(3);
+
+const LIGHT_CTRL_INACTIVE: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(252, 252, 252),
+    weak_bg_fill: Color32::from_rgb(252, 252, 252),
+    bg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgb(196, 198, 204),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke::NONE,
+    expansion: 0.0,
+};
+
+const LIGHT_CTRL_HOVERED: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(224, 238, 252),
+    weak_bg_fill: Color32::from_rgb(224, 238, 252),
+    bg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgb(0, 120, 212),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke::NONE,
+    expansion: 0.0,
+};
+
+const LIGHT_CTRL_ACTIVE: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(196, 224, 249),
+    weak_bg_fill: Color32::from_rgb(196, 224, 249),
+    bg_stroke: Stroke {
+        width: 1.2,
+        color: Color32::from_rgb(0, 90, 158),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke::NONE,
+    expansion: 0.0,
+};
+
+const DARK_CTRL_INACTIVE: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(50, 54, 62),
+    weak_bg_fill: Color32::from_rgb(50, 54, 62),
+    bg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgb(84, 90, 102),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke::NONE,
+    expansion: 0.0,
+};
+
+const DARK_CTRL_HOVERED: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(56, 82, 114),
+    weak_bg_fill: Color32::from_rgb(56, 82, 114),
+    bg_stroke: Stroke::NONE,
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::from_rgb(242, 245, 250),
+    },
+    expansion: 0.0,
+};
+
+const DARK_CTRL_ACTIVE: WidgetVisuals = WidgetVisuals {
+    bg_fill: Color32::from_rgb(38, 102, 166),
+    weak_bg_fill: Color32::from_rgb(38, 102, 166),
+    bg_stroke: Stroke {
+        width: 1.2,
+        color: Color32::from_rgb(138, 196, 250),
+    },
+    corner_radius: CTRL_ROUNDING,
+    fg_stroke: Stroke {
+        width: 1.0,
+        color: Color32::WHITE,
+    },
+    expansion: 0.0,
+};
+
 #[inline]
 fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     let border_stroke = Stroke::new(1.0, rgba(pal.border));
@@ -274,7 +383,6 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
 
     let panel_bg = rgba(pal.panel_bg);
     let toolbar_bg = rgba(pal.toolbar_bg);
-    let hover = rgba(pal.hover);
     let selection_bg = rgba(pal.selection_bg);
     let menu_bg = rgba(pal.menu_bg);
 
@@ -285,7 +393,7 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     v.code_bg_color = panel_bg;
     v.hyperlink_color = rgba(pal.focus_ring);
     v.window_stroke = border_stroke;
-    v.window_corner_radius = CornerRadius::same(3);
+    v.window_corner_radius = CTRL_ROUNDING;
     v.menu_corner_radius = rounding;
     v.warn_fg_color = rgba(pal.warning);
     v.error_fg_color = rgba(pal.error);
@@ -296,12 +404,22 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
         stroke: selection_text_stroke,
     };
 
-    v.text_cursor = TextCursorStyle {
-        stroke: Stroke::new(1.5, rgba(pal.focus_ring)),
-        preview: false,
-        blink: false, // Caret blink OFF by default per UI spec
-        ..v.text_cursor
+    v.text_cursor.stroke = Stroke::new(1.5, rgba(pal.focus_ring));
+    v.text_cursor.preview = false;
+    v.text_cursor.blink = false; // Caret blink OFF by default per UI spec
+
+    let (mut inactive_ctrl, mut hovered_ctrl, mut active_ctrl) = if pal.dialog_bg.r > 128 {
+        (LIGHT_CTRL_INACTIVE, LIGHT_CTRL_HOVERED, LIGHT_CTRL_ACTIVE)
+    } else {
+        (DARK_CTRL_INACTIVE, DARK_CTRL_HOVERED, DARK_CTRL_ACTIVE)
     };
+    inactive_ctrl.fg_stroke = text_primary_stroke;
+    if pal.dialog_bg.r > 128 {
+        hovered_ctrl.fg_stroke = text_primary_stroke;
+        active_ctrl.fg_stroke = text_primary_stroke;
+    } else {
+        hovered_ctrl.bg_stroke = focus_stroke;
+    }
 
     v.widgets = Widgets {
         noninteractive: WidgetVisuals {
@@ -312,35 +430,14 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
             fg_stroke: text_primary_stroke,
             expansion: 0.0,
         },
-        inactive: WidgetVisuals {
-            bg_fill: toolbar_bg,
-            weak_bg_fill: toolbar_bg,
-            bg_stroke: border_stroke,
-            corner_radius: rounding,
-            fg_stroke: text_primary_stroke,
-            expansion: 0.0,
-        },
-        hovered: WidgetVisuals {
-            bg_fill: hover,
-            weak_bg_fill: hover,
-            bg_stroke: focus_stroke,
-            corner_radius: rounding,
-            fg_stroke: text_primary_stroke,
-            expansion: 0.0,
-        },
-        active: WidgetVisuals {
-            bg_fill: selection_bg,
-            weak_bg_fill: selection_bg,
-            bg_stroke: focus_stroke,
-            corner_radius: rounding,
-            fg_stroke: selection_text_stroke,
-            expansion: 0.0,
-        },
+        inactive: inactive_ctrl,
+        hovered: hovered_ctrl,
+        active: active_ctrl,
         open: WidgetVisuals {
             bg_fill: menu_bg,
             weak_bg_fill: menu_bg,
             bg_stroke: focus_stroke,
-            corner_radius: rounding,
+            corner_radius: CTRL_ROUNDING,
             fg_stroke: text_primary_stroke,
             expansion: 0.0,
         },
@@ -380,6 +477,24 @@ fn init_base_style(dark: bool) -> Style {
     style.spacing.interact_size = Vec2::new(24.0, 17.0);
     style.spacing.scroll.bar_width = 10.0;
 
+    for (text_style, font_id) in &mut style.text_styles {
+        match text_style {
+            TextStyle::Body | TextStyle::Button => {
+                *font_id = FontId::proportional(DEFAULT_UI_SIZE);
+            }
+            TextStyle::Small => {
+                *font_id = FontId::proportional(DEFAULT_SMALL_SIZE);
+            }
+            TextStyle::Heading => {
+                *font_id = FontId::proportional(DEFAULT_HEADING_SIZE);
+            }
+            TextStyle::Monospace => {
+                *font_id = FontId::monospace(DEFAULT_EDIT_BOX_SIZE);
+            }
+            TextStyle::Name(_) => {}
+        }
+    }
+
     style
 }
 
@@ -399,21 +514,27 @@ pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
     let mut style = base_style_template(dark).clone();
     apply_palette_to_visuals(&mut style.visuals, pal);
 
-    for (text_style, font_id) in &mut style.text_styles {
-        match text_style {
-            TextStyle::Body | TextStyle::Button => {
-                *font_id = FontId::proportional(fonts.ui_size);
+    if fonts.ui_size.to_bits() != DEFAULT_UI_SIZE.to_bits()
+        || fonts.small_size.to_bits() != DEFAULT_SMALL_SIZE.to_bits()
+        || fonts.heading_size.to_bits() != DEFAULT_HEADING_SIZE.to_bits()
+        || fonts.edit_box_size.to_bits() != DEFAULT_EDIT_BOX_SIZE.to_bits()
+    {
+        for (text_style, font_id) in &mut style.text_styles {
+            match text_style {
+                TextStyle::Body | TextStyle::Button => {
+                    *font_id = FontId::proportional(fonts.ui_size);
+                }
+                TextStyle::Small => {
+                    *font_id = FontId::proportional(fonts.small_size);
+                }
+                TextStyle::Heading => {
+                    *font_id = FontId::proportional(fonts.heading_size);
+                }
+                TextStyle::Monospace => {
+                    *font_id = FontId::monospace(fonts.edit_box_size);
+                }
+                TextStyle::Name(_) => {}
             }
-            TextStyle::Small => {
-                *font_id = FontId::proportional(fonts.small_size);
-            }
-            TextStyle::Heading => {
-                *font_id = FontId::proportional(fonts.heading_size);
-            }
-            TextStyle::Monospace => {
-                *font_id = FontId::monospace(fonts.edit_box_size);
-            }
-            TextStyle::Name(_) => {}
         }
     }
 
@@ -515,6 +636,17 @@ impl ThemeController {
     /// Installs fonts into `ctx` (call once at startup or when font config changes).
     pub fn install_fonts(&self, ctx: &egui::Context) {
         ctx.set_fonts(build_font_definitions(&self.fonts));
+    }
+
+    /// Installs bundled Noto Sans synchronously for instant Frame-1 rendering and loads optional
+    /// disk fallback fonts on a background thread.
+    #[must_use]
+    pub fn install_fast_startup_fonts(
+        &self,
+        ctx: &egui::Context,
+    ) -> std::sync::mpsc::Receiver<FontDefinitions> {
+        ctx.set_fonts(build_fast_font_definitions());
+        spawn_background_font_loader(self.fonts.clone())
     }
 }
 
@@ -645,6 +777,164 @@ mod tests {
         assert_eq!(snap_px(f32::NAN, 1.5), 0.0);
         assert_eq!(snap_px(f32::INFINITY, 1.5), 0.0);
         assert_eq!(snap_px(f32::NEG_INFINITY, 1.5), 0.0);
+    }
+
+    #[test]
+    fn visuals_have_distinct_hover_and_active_feedback_in_all_themes() {
+        for spec in [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 50,
+            },
+        ] {
+            let pal = theme::palette(spec);
+            let mut visuals = egui::Visuals::default();
+            apply_palette_to_visuals(&mut visuals, &pal);
+            assert_ne!(
+                visuals.widgets.hovered.weak_bg_fill, visuals.widgets.inactive.weak_bg_fill,
+                "hovered fill must differ from idle for {spec:?}"
+            );
+            assert_ne!(
+                visuals.widgets.active.weak_bg_fill, visuals.widgets.hovered.weak_bg_fill,
+                "active press fill must differ from hovered for {spec:?}"
+            );
+            assert_ne!(
+                visuals.widgets.hovered.bg_stroke, visuals.widgets.inactive.bg_stroke,
+                "hovered border must differ from idle for {spec:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modal_window_closes_on_first_x_click_blocks_backdrop_and_aligns_footer() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        for ppp in [1.0_f32, 2.0_f32] {
+            let pal = theme::palette(ThemeSpec::Light);
+            let open = Rc::new(Cell::new(true));
+            let bg_clicked = Rc::new(Cell::new(false));
+            let ok_clicked = Rc::new(Cell::new(false));
+
+            let open_ui = Rc::clone(&open);
+            let bg_ui = Rc::clone(&bg_clicked);
+            let ok_ui = Rc::clone(&ok_clicked);
+            let pal_c = pal.clone();
+
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(640.0, 480.0))
+                .with_pixels_per_point(ppp)
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if ui.button("Background Button").clicked() {
+                        bg_ui.set(true);
+                    }
+                    if open_ui.get() {
+                        let (_, closed_x) = show_modal_dialog_window(
+                            ui.ctx(),
+                            egui::Id::unique("test_modal_win"),
+                            "Test Modal",
+                            "Đóng cửa sổ",
+                            Vec2::new(360.0, 180.0),
+                            false,
+                            &pal_c,
+                            |ui| {
+                                ui.label("Modal body");
+                                let [ok_c, _, _] = dialog_footer_buttons(
+                                    ui,
+                                    [
+                                        ("OK", true, true),
+                                        ("Cancel", true, false),
+                                        ("Help", true, false),
+                                    ],
+                                );
+                                if ok_c {
+                                    ok_ui.set(true);
+                                }
+                            },
+                        );
+                        if closed_x {
+                            open_ui.set(false);
+                        }
+                    }
+                });
+            harness.run_steps(2);
+
+            let ok_r = harness.get_by_label("OK").rect();
+            let cancel_r = harness.get_by_label("Cancel").rect();
+            let help_r = harness.get_by_label("Help").rect();
+            assert!(
+                ok_r.width() >= 77.5 && ok_r.height() >= 24.5,
+                "ok_r={ok_r:?}"
+            );
+            assert!(
+                ok_r.min.x < cancel_r.min.x && cancel_r.min.x < help_r.min.x,
+                "left-to-right footer order broken: ok={ok_r:?}, cancel={cancel_r:?}, help={help_r:?}"
+            );
+            assert!(
+                help_r.max.x >= 480.0 && ok_r.min.x >= 230.0,
+                "footer must be right-aligned inside centered 360px modal on 640px screen: ok={ok_r:?}, help={help_r:?}"
+            );
+
+            // Clicking OK inside modal registers on first click without passing to backdrop.
+            harness.get_by_label("OK").click();
+            harness.run();
+            assert!(ok_clicked.get());
+            assert!(!bg_clicked.get());
+
+            // Clicking custom [X] closes modal on first click.
+            harness.get_by_label("Đóng cửa sổ").click();
+            harness.run();
+            assert!(!open.get());
+        }
+    }
+
+    #[test]
+    fn fast_startup_fonts_load_bundled_noto_sans_without_disk_paths() {
+        let fast = build_fast_font_definitions();
+        assert!(fast.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(!fast.font_data.contains_key("hlouis_ui_fallback"));
+        assert!(!fast.font_data.contains_key("hlouis_mono"));
+        assert!(!fast.font_data.contains_key("hlouis_cjk_vi"));
+        assert_eq!(
+            fast.families
+                .get(&FontFamily::Proportional)
+                .and_then(|v| v.first())
+                .map(String::as_str),
+            Some(BUNDLED_UI_FONT_NAME)
+        );
+        assert!(
+            fast.families
+                .get(&FontFamily::Monospace)
+                .is_some_and(|v| v.iter().any(|name| name == BUNDLED_UI_FONT_NAME))
+        );
+
+        let controller = ThemeController::new(
+            ThemeSpec::Dark,
+            FontConfig {
+                proportional_paths: Vec::new(),
+                monospace_paths: Vec::new(),
+                fallback_paths: Vec::new(),
+                ..FontConfig::default()
+            },
+        );
+        let ctx = egui::Context::default();
+        let rx = controller.install_fast_startup_fonts(&ctx);
+        let full = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("background font loader must deliver FontDefinitions");
+        assert!(full.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert_eq!(
+            build_font_definitions(&controller.fonts).families,
+            full.families
+        );
     }
 }
 

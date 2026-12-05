@@ -1317,5 +1317,5 @@ mod collector;
 pub use collector::{
     CheckOnlyFontFileProvider, CollectorAction, CollectorLogEntry, CollectorLogSeverity,
     CollectorResult, FontFileProvider, FontsCollectorError, MockFontFileProvider,
-    run_fonts_collector,
+    run_fonts_collector, run_fonts_collector_localized,
 };

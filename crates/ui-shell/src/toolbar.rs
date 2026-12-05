@@ -3,6 +3,7 @@
 use egui::{
     Color32, Mesh, Pos2, Rect, Role, Sense, Shape, Stroke, TextureId, Ui, Vec2, WidgetInfo,
 };
+use i18n_catalog::Locale;
 use std::sync::Arc;
 use theme::Palette;
 use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
@@ -232,6 +233,38 @@ const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
     },
 ];
 
+const TOOLBAR_TOOLTIPS_VI: [&str; TOOLBAR_ICON_COUNT] = [
+    "Mới (Ctrl+N)",
+    "Mở phụ đề (Ctrl+O)",
+    "Lưu phụ đề (Ctrl+S)",
+    "Lưu phụ đề thành... (Ctrl+Shift+S)",
+    "Mở phụ đề từ video (MKV)",
+    "Mở video",
+    "Mở âm thanh",
+    "Hoàn tác (Ctrl+Z)",
+    "Làm lại (Ctrl+Y)",
+    "Cắt dòng",
+    "Chép dòng",
+    "Dán dòng",
+    "Tìm và thay thế (Ctrl+H)",
+    "Quản lý Style",
+    "Chỉnh sửa style đang chọn",
+    "Thuộc tính kịch bản",
+    "Trình thu thập phông chữ",
+    "Đổi độ phân giải",
+    "Dịch chuyển thời gian (Ctrl+I)",
+    "Hậu xử lý thời gian",
+    "Chọn dòng",
+    "Làm liên tục thời gian (Đầu)",
+    "Làm liên tục thời gian (Cuối)",
+    "Bắt vào khung hình chính",
+    "Nhảy tới khung hình / thời điểm (Ctrl+G)",
+    "Áp dụng mẫu Karaoke",
+    "Kiểm tra mẫu Karaoke",
+    "Trình sửa phím tắt",
+    "Tùy chọn",
+];
+
 const fn compute_toolbar_layout() -> ([f32; TOOLBAR_ICON_COUNT], [f32; 7], f32) {
     let mut btn_x = [0.0f32; TOOLBAR_ICON_COUNT];
     let mut sep_x = [0.0f32; 7];
@@ -260,6 +293,7 @@ const fn pack_rgba(c: theme::Rgba8) -> u32 {
 
 #[derive(Default)]
 pub(crate) struct ToolbarStripCache {
+    locale: Locale,
     atlas: Option<egui::TextureHandle>,
     atlas_key: Option<(u32, u32, u32)>,
     mesh: Option<Arc<Mesh>>,
@@ -267,7 +301,20 @@ pub(crate) struct ToolbarStripCache {
 }
 
 impl ToolbarStripCache {
+    pub(crate) const fn set_locale(&mut self, locale: Locale) {
+        self.locale = locale;
+    }
+
+    #[inline]
+    const fn tooltip(&self, idx: usize) -> &'static str {
+        match self.locale {
+            Locale::Vi => TOOLBAR_TOOLTIPS_VI[idx],
+            Locale::En => TOOLBAR_BUTTONS[idx].tooltip,
+        }
+    }
+
     fn expose_toolbar_accesskit(
+        &self,
         ui: &mut Ui,
         strip_id: egui::Id,
         strip_rect: Rect,
@@ -280,7 +327,7 @@ impl ToolbarStripCache {
                 Vec2::splat(BTN_SIZE),
             );
             let btn_resp = ui.interact(btn_rect, strip_id.with(("tb_btn", i)), Sense::click());
-            let label = TOOLBAR_BUTTONS[i].tooltip;
+            let label = self.tooltip(i);
             btn_resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
             if btn_resp.clicked() {
                 clicked = Some(i);
@@ -381,7 +428,7 @@ impl ToolbarStripCache {
 
         // Zero-cost AccessKit exposure: only creates per-button nodes when AccessKit is enabled.
         let a11y_clicked_idx = if ui.ctx().has_accesskit_node(resp.id) {
-            Self::expose_toolbar_accesskit(ui, resp.id, strip_rect, btn_xs)
+            self.expose_toolbar_accesskit(ui, resp.id, strip_rect, btn_xs)
         } else {
             None
         };
@@ -404,7 +451,7 @@ impl ToolbarStripCache {
         });
 
         if let Some(idx) = hovered_idx {
-            let _ = resp.on_hover_text(TOOLBAR_BUTTONS[idx].tooltip);
+            let _ = resp.on_hover_text(self.tooltip(idx));
         }
         clicked_idx.map(|idx| TOOLBAR_BUTTONS[idx].cmd_id)
     }

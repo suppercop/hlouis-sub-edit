@@ -413,7 +413,7 @@ impl EditorApp {
         h = hash_u64(h, u64::from(s.selected_only));
 
         let ex = &self.shell.export_dialog.options;
-        h = hash_u64(h, u64::from(ex.format == ExportFormat::Srt));
+        h = hash_u64(h, ex.format as u64);
         h = hash_u64(h, u64::from(ex.framerate.enabled));
         h = hash_u64(
             h,
@@ -427,8 +427,36 @@ impl EditorApp {
         h = hash_u64(h, u64::from(ex.clean_info.strip_extra_info_keys));
         h = hash_u64(h, u64::from(ex.clean_info.strip_unused_styles));
         h = hash_u64(h, u64::from(ex.clean_info.strip_comments));
+        h = hash_u64(
+            h,
+            u64::from(self.shell.file_menu.suppress_non_ass_save_notice),
+        );
+        for p in &self.shell.file_menu.recent_files {
+            h = hash_str(h, &p.to_string_lossy());
+        }
+        h = hash_str(h, &self.shell.settings.general.language);
+        let auto = &self.shell.settings.autosave;
+        h = hash_u64(h, u64::from(auto.enabled));
+        h = hash_u64(h, auto.interval_seconds);
+        h = hash_u64(h, auto.keep_count as u64);
+        h = hash_u64(h, u64::from(auto.max_age_days));
 
         h
+    }
+
+    fn export_format_from_str(s: &str) -> ExportFormat {
+        match s {
+            s if s.eq_ignore_ascii_case("Srt") => ExportFormat::Srt,
+            s if s.eq_ignore_ascii_case("Ssa") => ExportFormat::Ssa,
+            s if s.eq_ignore_ascii_case("MicroDvd") => ExportFormat::MicroDvd,
+            s if s.eq_ignore_ascii_case("PlainText") => ExportFormat::PlainText,
+            s if s.eq_ignore_ascii_case("Ttxt") => ExportFormat::Ttxt,
+            s if s.eq_ignore_ascii_case("WebVtt") => ExportFormat::WebVtt,
+            s if s.eq_ignore_ascii_case("EbuStl") => ExportFormat::EbuStl,
+            s if s.eq_ignore_ascii_case("Encore") => ExportFormat::Encore,
+            s if s.eq_ignore_ascii_case("TranStation") => ExportFormat::TranStation,
+            _ => ExportFormat::Ass,
+        }
     }
 
     /// Restores all persisted UI state from `self.shell.settings.ui_state` onto the live shell.
@@ -483,14 +511,12 @@ impl EditorApp {
         self.shell.sort_dialog.selected_only = u.sort_selected_only;
 
         let ex = &mut self.shell.export_dialog.options;
-        ex.format = if u.export_format.eq_ignore_ascii_case("Srt") {
-            ExportFormat::Srt
-        } else {
-            ExportFormat::Ass
-        };
+        ex.format = Self::export_format_from_str(&u.export_format);
         ex.framerate.enabled = u.export_fps_enabled;
         ex.framerate.mode = if u.export_fps_mode.eq_ignore_ascii_case("VfrToCfr") {
             FramerateTransformMode::VfrToCfr
+        } else if u.export_fps_mode.eq_ignore_ascii_case("CfrToVfr") {
+            FramerateTransformMode::CfrToVfr
         } else {
             FramerateTransformMode::CfrToCfr
         };
@@ -506,6 +532,28 @@ impl EditorApp {
         ex.clean_info.strip_extra_info_keys = u.export_strip_extra_info;
         ex.clean_info.strip_unused_styles = u.export_strip_unused_styles;
         ex.clean_info.strip_comments = u.export_strip_comments;
+        if let Some(arr) = self
+            .shell
+            .settings
+            .unknown
+            .get("file_menu_recent_files")
+            .and_then(|v| v.as_array())
+        {
+            self.shell.file_menu.recent_files = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(PathBuf::from))
+                .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+                .collect();
+        }
+        if let Some(sup) = self
+            .shell
+            .settings
+            .unknown
+            .get("suppress_non_ass_save_notice")
+            .and_then(serde_json::Value::as_bool)
+        {
+            self.shell.file_menu.suppress_non_ass_save_notice = sup;
+        }
 
         self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
         self.ui_state_persist.dirty_since = None;
@@ -558,11 +606,15 @@ impl EditorApp {
             ExportFormat::PlainText => "PlainText".to_owned(),
             ExportFormat::Ttxt => "Ttxt".to_owned(),
             ExportFormat::WebVtt => "WebVtt".to_owned(),
+            ExportFormat::EbuStl => "EbuStl".to_owned(),
+            ExportFormat::Encore => "Encore".to_owned(),
+            ExportFormat::TranStation => "TranStation".to_owned(),
         };
         u.export_fps_enabled = ex.framerate.enabled;
         u.export_fps_mode = match ex.framerate.mode {
             FramerateTransformMode::CfrToCfr => "CfrToCfr".to_owned(),
             FramerateTransformMode::VfrToCfr => "VfrToCfr".to_owned(),
+            FramerateTransformMode::CfrToVfr => "CfrToVfr".to_owned(),
         };
         u.export_input_fps = ex.framerate.input_fps;
         u.export_output_fps = ex.framerate.output_fps;
@@ -572,6 +624,33 @@ impl EditorApp {
         u.export_strip_extra_info = ex.clean_info.strip_extra_info_keys;
         u.export_strip_unused_styles = ex.clean_info.strip_unused_styles;
         u.export_strip_comments = ex.clean_info.strip_comments;
+        if self.shell.file_menu.recent_files.is_empty() {
+            self.shell.settings.unknown.remove("file_menu_recent_files");
+        } else {
+            let arr = self
+                .shell
+                .file_menu
+                .recent_files
+                .iter()
+                .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+                .map(|p| serde_json::Value::String(p.to_string_lossy().into_owned()))
+                .collect();
+            self.shell.settings.unknown.insert(
+                "file_menu_recent_files".to_owned(),
+                serde_json::Value::Array(arr),
+            );
+        }
+        if self.shell.file_menu.suppress_non_ass_save_notice {
+            self.shell.settings.unknown.insert(
+                "suppress_non_ass_save_notice".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+        } else {
+            self.shell
+                .settings
+                .unknown
+                .remove("suppress_non_ass_save_notice");
+        }
     }
 
     /// Records the OS window geometry into `settings.ui_state` (for host apps / `eframe`).
@@ -667,5 +746,39 @@ impl EditorApp {
             self.notify_error(e.to_string());
             eprintln!("could not save settings: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::ScriptFile;
+
+    #[test]
+    fn ui_state_fingerprint_tracks_language_and_autosave_settings() {
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        let fp0 = app.compute_ui_state_fingerprint();
+
+        app.shell.set_locale(i18n_catalog::Locale::Vi);
+        let fp_vi = app.compute_ui_state_fingerprint();
+        assert_ne!(
+            fp0, fp_vi,
+            "changing language must dirty ui_state fingerprint"
+        );
+
+        app.shell.settings.autosave.interval_seconds = 10;
+        let fp_int = app.compute_ui_state_fingerprint();
+        assert_ne!(
+            fp_vi, fp_int,
+            "changing autosave interval must dirty ui_state fingerprint"
+        );
+
+        app.shell.settings.autosave.keep_count = 15;
+        let fp_keep = app.compute_ui_state_fingerprint();
+        assert_ne!(fp_int, fp_keep);
+
+        app.shell.settings.autosave.enabled = !app.shell.settings.autosave.enabled;
+        let fp_en = app.compute_ui_state_fingerprint();
+        assert_ne!(fp_keep, fp_en);
     }
 }

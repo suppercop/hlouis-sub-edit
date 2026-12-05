@@ -3,10 +3,12 @@
 //! modifier + key controls, and pre-save conflict detection.
 
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
-use egui::{Event, Key, Modifiers, RichText, ScrollArea, Ui};
+use egui::{Color32, Event, Galley, Key, Modifiers, ScrollArea, Sense, TextStyle, Ui, Vec2};
 use i18n_catalog::{Catalog, Locale};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
+use ui_theme::GalleyEpoch;
 
 /// Contexts exposed in the Preferences Hotkey Editor dropdown.
 pub const EDITABLE_CONTEXTS: &[(HotkeyContext, &str)] = &[
@@ -101,6 +103,152 @@ struct CachedCommandRow {
     id: &'static str,
     label: String,
     first_chord: Option<KeyChord>,
+    galley: Option<Arc<Galley>>,
+}
+
+#[derive(Clone)]
+struct ConflictMsgCache {
+    context: HotkeyContext,
+    mod_ctrl: bool,
+    mod_alt: bool,
+    mod_shift: bool,
+    key_name: String,
+    conflict_cmd: String,
+    galley: Arc<Galley>,
+}
+
+#[derive(Clone, Default)]
+struct HotkeyGalleyCache {
+    epoch: GalleyEpoch,
+    generation: u64,
+    locale: Option<Locale>,
+    font_sizes: (u32, u32, u32),
+    body_font: Option<egui::FontId>,
+    heading: Option<Arc<Galley>>,
+    context_lbl: Option<Arc<Galley>>,
+    filter_lbl: Option<Arc<Galley>>,
+    search_hint: &'static str,
+    reset_btn: Option<Arc<Galley>>,
+    unbind_btn: Option<Arc<Galley>>,
+    bind_btn: Option<Arc<Galley>>,
+    mod_ctrl: Option<Arc<Galley>>,
+    mod_alt: Option<Arc<Galley>>,
+    mod_shift: Option<Arc<Galley>>,
+    ctx_labels: [&'static str; 10],
+    edit_header_galley: Option<Arc<Galley>>,
+    capture_btn_galley: Option<(bool, Arc<Galley>)>,
+    conflict_count_galley: Option<(usize, Arc<Galley>)>,
+    conflict_msg_cache: Option<ConflictMsgCache>,
+}
+
+impl std::fmt::Debug for HotkeyGalleyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HotkeyGalleyCache")
+            .field("generation", &self.generation)
+            .field("locale", &self.locale)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HotkeyGalleyCache {
+    #[allow(clippy::too_many_lines)]
+    fn sync(&mut self, ui: &Ui, catalog: &Catalog) {
+        let epoch_gen = self.epoch.sync(ui.ctx());
+        let loc = catalog.locale();
+        let style = ui.style();
+        let body_font = TextStyle::Body.resolve(style);
+        let button_font = TextStyle::Button.resolve(style);
+        let heading_font = TextStyle::Heading.resolve(style);
+        let sizes = (
+            body_font.size.to_bits(),
+            button_font.size.to_bits(),
+            heading_font.size.to_bits(),
+        );
+        if self.generation == epoch_gen
+            && self.locale == Some(loc)
+            && self.font_sizes == sizes
+            && self.heading.is_some()
+        {
+            return;
+        }
+
+        ui.ctx().fonts_mut(|f| {
+            let mut layout = |text: &str, font: &egui::FontId| {
+                f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            };
+            self.heading = Some(layout(
+                catalog.get("prefs-page-hotkeys").unwrap_or("Hotkeys"),
+                &heading_font,
+            ));
+            self.context_lbl = Some(layout(
+                catalog.get("prefs-hotkeys-context").unwrap_or("Context:"),
+                &body_font,
+            ));
+            self.filter_lbl = Some(layout(
+                catalog.get("prefs-hotkeys-filter").unwrap_or("Filter:"),
+                &body_font,
+            ));
+            self.reset_btn = Some(layout(
+                catalog
+                    .get("prefs-hotkeys-reset")
+                    .unwrap_or("Reset Defaults"),
+                &button_font,
+            ));
+            self.unbind_btn = Some(layout(
+                catalog.get("prefs-hotkeys-unbind").unwrap_or("Unbind"),
+                &button_font,
+            ));
+            self.bind_btn = Some(layout(
+                catalog
+                    .get("prefs-hotkeys-bind-update")
+                    .unwrap_or("Bind / Update"),
+                &button_font,
+            ));
+            self.mod_ctrl = Some(layout("Ctrl", &body_font));
+            self.mod_alt = Some(layout("Alt", &body_font));
+            self.mod_shift = Some(layout("Shift", &body_font));
+        });
+        self.search_hint = catalog
+            .get("prefs-hotkeys-search-hint")
+            .unwrap_or("Search command...");
+        self.ctx_labels = [
+            context_label(HotkeyContext::Always, catalog),
+            context_label(HotkeyContext::Default, catalog),
+            context_label(HotkeyContext::MainFrame, catalog),
+            context_label(HotkeyContext::SubtitleGrid, catalog),
+            context_label(HotkeyContext::SubtitleEditBox, catalog),
+            context_label(HotkeyContext::Audio, catalog),
+            context_label(HotkeyContext::Video, catalog),
+            context_label(HotkeyContext::Timing, catalog),
+            context_label(HotkeyContext::Karaoke, catalog),
+            context_label(HotkeyContext::StylingAssistant, catalog),
+        ];
+        self.body_font = Some(body_font);
+        self.edit_header_galley = None;
+        self.capture_btn_galley = None;
+        self.conflict_count_galley = None;
+        self.conflict_msg_cache = None;
+        self.generation = epoch_gen;
+        self.locale = Some(loc);
+        self.font_sizes = sizes;
+    }
+
+    #[inline]
+    const fn context_str(&self, ctx: HotkeyContext) -> &'static str {
+        let idx = match ctx {
+            HotkeyContext::Always => 0,
+            HotkeyContext::Default => 1,
+            HotkeyContext::MainFrame => 2,
+            HotkeyContext::SubtitleGrid => 3,
+            HotkeyContext::SubtitleEditBox => 4,
+            HotkeyContext::Audio => 5,
+            HotkeyContext::Video => 6,
+            HotkeyContext::Timing => 7,
+            HotkeyContext::Karaoke => 8,
+            HotkeyContext::StylingAssistant => 9,
+        };
+        self.ctx_labels[idx]
+    }
 }
 
 /// Interactive UI state for the Preferences Context Hotkey Editor.
@@ -123,11 +271,13 @@ pub struct HotkeyEditorState {
     cache_filter: String,
     cached_rows: Vec<CachedCommandRow>,
     cached_conflict_count: usize,
+    rows_galley_key: (u64, u32),
+    chrome_cache: HotkeyGalleyCache,
     // Scratch buffers avoiding per-frame format! allocations on steady-state Hotkeys frames.
     edit_header_buf: String,
-    edit_header_key: Option<String>,
+    edit_header_key: Option<(Option<String>, Locale)>,
     capture_btn_buf: String,
-    capture_btn_key: Option<(bool, bool, bool, String)>,
+    capture_btn_key: Option<(bool, bool, bool, String, Locale)>,
 }
 
 impl Default for HotkeyEditorState {
@@ -147,6 +297,8 @@ impl Default for HotkeyEditorState {
             cache_filter: String::new(),
             cached_rows: Vec::new(),
             cached_conflict_count: 0,
+            rows_galley_key: (0, 0),
+            chrome_cache: HotkeyGalleyCache::default(),
             edit_header_buf: String::with_capacity(48),
             edit_header_key: None,
             capture_btn_buf: String::with_capacity(48),
@@ -290,53 +442,86 @@ impl HotkeyEditorState {
                 id: cmd.id,
                 label,
                 first_chord,
+                galley: None,
             });
         }
+        self.chrome_cache.conflict_count_galley = None;
+        self.chrome_cache.conflict_msg_cache = None;
         self.cache_valid = true;
     }
 
-    fn edit_header_text(&mut self) -> &str {
-        if self.edit_header_key.as_deref() != self.selected_command.as_deref()
-            || self.edit_header_buf.is_empty()
-        {
-            self.edit_header_buf.clear();
-            let sel_label = self
-                .selected_command
-                .as_deref()
-                .unwrap_or("(click a command above)");
-            let _ = write!(self.edit_header_buf, "Edit binding for: {sel_label}");
-            self.edit_header_key = self.selected_command.clone();
+    fn edit_header_text(&mut self, catalog: &Catalog) -> bool {
+        let loc = catalog.locale();
+        let needs_rebuild = match &self.edit_header_key {
+            Some((prev_cmd, prev_loc)) => {
+                *prev_loc != loc || prev_cmd.as_deref() != self.selected_command.as_deref()
+            }
+            None => true,
+        };
+        if needs_rebuild || self.edit_header_buf.is_empty() {
+            let sel_label = self.selected_command.as_deref().unwrap_or_else(|| {
+                catalog
+                    .get("prefs-hotkeys-click-above")
+                    .unwrap_or("(click a command above)")
+            });
+            if !catalog.format_into(
+                "prefs-hotkeys-edit-for",
+                &[("cmd", sel_label)],
+                &mut self.edit_header_buf,
+            ) {
+                self.edit_header_buf.clear();
+                let _ = write!(self.edit_header_buf, "Edit binding for: {sel_label}");
+            }
+            self.edit_header_key = Some((self.selected_command.clone(), loc));
         }
-        &self.edit_header_buf
+        needs_rebuild
     }
 
-    fn capture_button_text(&mut self) -> &str {
+    fn sync_capture_button_buf(&mut self, catalog: &Catalog) -> bool {
         if self.capturing {
-            return "Press a key combination (Esc to cancel)...";
+            return false;
         }
-        let matches = self.capture_btn_key.as_ref().is_some_and(|(c, a, s, k)| {
-            *c == self.mod_ctrl && *a == self.mod_alt && *s == self.mod_shift && k == &self.key_name
-        });
-        if !matches || self.capture_btn_buf.is_empty() {
-            self.capture_btn_buf.clear();
-            if let Some(chord) = self.build_chord() {
+        let loc = catalog.locale();
+        let matches = self
+            .capture_btn_key
+            .as_ref()
+            .is_some_and(|(c, a, s, k, l)| {
+                *c == self.mod_ctrl
+                    && *a == self.mod_alt
+                    && *s == self.mod_shift
+                    && k == &self.key_name
+                    && *l == loc
+            });
+        let rebuilt = !matches || self.capture_btn_buf.is_empty();
+        if rebuilt {
+            let current_none = catalog.get("prefs-hotkeys-none").unwrap_or("None");
+            let current_disp;
+            let current_ref = if let Some(chord) = self.build_chord() {
+                current_disp = chord.display_en();
+                current_disp.as_str()
+            } else {
+                current_none
+            };
+            if !catalog.format_into(
+                "prefs-hotkeys-press-new",
+                &[("chord", current_ref)],
+                &mut self.capture_btn_buf,
+            ) {
+                self.capture_btn_buf.clear();
                 let _ = write!(
                     self.capture_btn_buf,
-                    "Press new key...  [Current: {}]",
-                    chord.display_en()
+                    "Press new key...  [Current: {current_ref}]"
                 );
-            } else {
-                self.capture_btn_buf
-                    .push_str("Press new key...  [Current: None]");
             }
             self.capture_btn_key = Some((
                 self.mod_ctrl,
                 self.mod_alt,
                 self.mod_shift,
                 self.key_name.clone(),
+                loc,
             ));
         }
-        &self.capture_btn_buf
+        rebuilt
     }
 }
 
@@ -454,13 +639,28 @@ pub const fn egui_key_to_name(key: Key) -> Option<&'static str> {
     }
 }
 
-fn context_label(ctx: HotkeyContext) -> &'static str {
-    for &(c, label) in EDITABLE_CONTEXTS {
-        if c == ctx {
-            return label;
-        }
+fn context_label(ctx: HotkeyContext, catalog: &Catalog) -> &'static str {
+    let (key, fallback) = match ctx {
+        HotkeyContext::Default => ("prefs-hotkeys-ctx-default", "Default (Global)"),
+        HotkeyContext::Always => ("prefs-hotkeys-ctx-always", "Always"),
+        HotkeyContext::MainFrame => ("prefs-hotkeys-ctx-main", "Main Frame"),
+        HotkeyContext::Audio => ("prefs-hotkeys-ctx-audio", "Audio"),
+        HotkeyContext::Video => ("prefs-hotkeys-ctx-video", "Video"),
+        HotkeyContext::SubtitleGrid => ("prefs-hotkeys-ctx-grid", "Subtitle Grid"),
+        HotkeyContext::SubtitleEditBox => ("prefs-hotkeys-ctx-editbox", "Edit Box"),
+        HotkeyContext::Timing => ("prefs-hotkeys-ctx-timing", "Timing"),
+        HotkeyContext::Karaoke => ("prefs-hotkeys-ctx-karaoke", "Karaoke"),
+        HotkeyContext::StylingAssistant => ("prefs-hotkeys-ctx-styling", "Styling Assistant"),
+    };
+    catalog.get(key).unwrap_or(fallback)
+}
+
+#[inline]
+fn paint_colored_galley(ui: &mut Ui, galley: &Arc<Galley>, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().galley(rect.min, Arc::clone(galley), color);
     }
-    "Default"
 }
 
 /// Renders the interactive Context Hotkey Editor inside the Preferences `Hotkeys` page.
@@ -493,31 +693,75 @@ pub fn show_hotkeys_editor_page(
         }
     }
 
-    ui.heading(catalog.get("prefs-page-hotkeys").unwrap_or("Hotkeys"));
+    editor.chrome_cache.sync(ui, catalog);
+    let cur_row_key = (
+        editor.chrome_cache.generation,
+        editor.chrome_cache.font_sizes.0,
+    );
+    if editor.rows_galley_key != cur_row_key {
+        for row in &mut editor.cached_rows {
+            row.galley = None;
+        }
+        editor.rows_galley_key = cur_row_key;
+    }
+
+    if let Some(ref heading) = editor.chrome_cache.heading {
+        crate::paint_galley(ui, heading);
+    }
 
     // 1. Context selector + Filter + Reset
     ui.horizontal_wrapped(|ui| {
-        ui.label("Context:");
+        if let Some(ref ctx_lbl) = editor.chrome_cache.context_lbl {
+            crate::paint_galley(ui, ctx_lbl);
+        }
+        let sel_ctx_label = editor.chrome_cache.context_str(editor.context);
+        let ctx_labels = editor.chrome_cache.ctx_labels;
+        let idx_for = |c: HotkeyContext| -> usize {
+            match c {
+                HotkeyContext::Always => 0,
+                HotkeyContext::Default => 1,
+                HotkeyContext::MainFrame => 2,
+                HotkeyContext::SubtitleGrid => 3,
+                HotkeyContext::SubtitleEditBox => 4,
+                HotkeyContext::Audio => 5,
+                HotkeyContext::Video => 6,
+                HotkeyContext::Timing => 7,
+                HotkeyContext::Karaoke => 8,
+                HotkeyContext::StylingAssistant => 9,
+            }
+        };
         egui::ComboBox::from_id_salt("prefs_hotkeys_context")
-            .selected_text(context_label(editor.context))
+            .selected_text(sel_ctx_label)
             .width(150.0)
             .show_ui(ui, |ui| {
-                for &(ctx, label) in EDITABLE_CONTEXTS {
-                    ui.selectable_value(&mut editor.context, ctx, label);
+                for &(ctx, _) in EDITABLE_CONTEXTS {
+                    ui.selectable_value(&mut editor.context, ctx, ctx_labels[idx_for(ctx)]);
                 }
             });
 
-        ui.label("Filter:");
+        if let Some(ref filter_lbl) = editor.chrome_cache.filter_lbl {
+            crate::paint_galley(ui, filter_lbl);
+        }
         ui.add(
             egui::TextEdit::singleline(filter)
-                .hint_text("Search command...")
+                .hint_text(editor.chrome_cache.search_hint)
                 .desired_width(140.0),
         );
 
-        if ui.button("Reset Defaults").clicked() {
+        let reset_clicked = editor
+            .chrome_cache
+            .reset_btn
+            .as_ref()
+            .is_some_and(|g| crate::fast_button(ui, g));
+        if reset_clicked {
             commands.reset_to_defaults();
             editor.invalidate_cache();
-            editor.status_message = Some("Restored default hotkeys.".to_owned());
+            editor.status_message = Some(
+                catalog
+                    .get("prefs-hotkeys-reset-done")
+                    .unwrap_or("Restored default hotkeys.")
+                    .to_owned(),
+            );
         }
     });
 
@@ -525,10 +769,31 @@ pub fn show_hotkeys_editor_page(
 
     let err_color = ui.visuals().error_fg_color;
     if editor.cached_conflict_count > 0 {
-        ui.colored_label(
-            err_color,
-            format!("Registered conflicts: {}", editor.cached_conflict_count),
-        );
+        let count = editor.cached_conflict_count;
+        let rebuild = editor
+            .chrome_cache
+            .conflict_count_galley
+            .as_ref()
+            .is_none_or(|(c, _)| *c != count);
+        if rebuild {
+            let cnt = count.to_string();
+            let mut msg = String::new();
+            if !catalog.format_into("prefs-hotkeys-conflicts", &[("count", &cnt)], &mut msg) {
+                msg = format!("Registered conflicts: {count}");
+            }
+            let font = editor
+                .chrome_cache
+                .body_font
+                .clone()
+                .unwrap_or_else(|| TextStyle::Body.resolve(ui.style()));
+            let g = ui
+                .ctx()
+                .fonts_mut(|f| f.layout_no_wrap(msg, font, Color32::PLACEHOLDER));
+            editor.chrome_cache.conflict_count_galley = Some((count, g));
+        }
+        if let Some((_, ref g)) = editor.chrome_cache.conflict_count_galley {
+            paint_colored_galley(ui, g, err_color);
+        }
     }
 
     ui.separator();
@@ -541,23 +806,112 @@ pub fn show_hotkeys_editor_page(
         .interact_size
         .y
         .max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+    let body_font = editor
+        .chrome_cache
+        .body_font
+        .clone()
+        .unwrap_or_else(|| TextStyle::Body.resolve(ui.style()));
+    let unbind_galley = editor.chrome_cache.unbind_btn.clone();
+    let selected_cmd = editor.selected_command.clone();
+    let ctx_ui = ui.ctx().clone();
 
     ScrollArea::vertical()
         .id_salt("prefs_hotkeys_list")
         .max_height(155.0)
         .show_rows(ui, row_height, editor.cached_rows.len(), |ui, range| {
-            for row in &editor.cached_rows[range] {
-                let selected = editor.selected_command.as_deref() == Some(row.id);
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(selected, &row.label).clicked() {
-                        clicked_cmd = Some(row.id);
+            let pad = ui.spacing().button_padding;
+            let gap = ui.spacing().item_spacing.x;
+            let avail_w = ui.available_width().max(240.0);
+            let unbind_w = unbind_galley
+                .as_ref()
+                .map_or(0.0, |g| g.size().x + pad.x * 2.0);
+            let enabled = ui.is_enabled();
+            for row in &mut editor.cached_rows[range] {
+                let selected = selected_cmd.as_deref() == Some(row.id);
+                let label_g = row.galley.get_or_insert_with(|| {
+                    ctx_ui.fonts_mut(|f| {
+                        f.layout_no_wrap(row.label.clone(), body_font.clone(), Color32::PLACEHOLDER)
+                    })
+                });
+                let (_, row_rect) = ui.allocate_space(Vec2::new(avail_w, row_height));
+                let has_unbind = row.first_chord.is_some() && unbind_galley.is_some();
+                let max_lbl_w = (avail_w - if has_unbind { unbind_w + gap } else { 0.0 }).max(40.0);
+                let lbl_w = (label_g.size().x + pad.x * 2.0).min(max_lbl_w);
+                let lbl_rect =
+                    egui::Rect::from_min_size(row_rect.min, Vec2::new(lbl_w, row_height));
+                let lbl_resp = ui.interact(
+                    lbl_rect,
+                    ui.scope_id().with(("hk_row", row.id)),
+                    Sense::click(),
+                );
+                lbl_resp.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::Button,
+                        enabled,
+                        selected,
+                        label_g.text(),
+                    )
+                });
+                if ui.is_rect_visible(lbl_rect) {
+                    let visuals = ui.style().interact_selectable(&lbl_resp, selected);
+                    let painter = ui.painter();
+                    if selected || lbl_resp.hovered() || lbl_resp.has_focus() {
+                        painter.rect(
+                            lbl_rect,
+                            visuals.corner_radius,
+                            visuals.bg_fill,
+                            visuals.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
                     }
-                    if let Some(first_chord) = row.first_chord
-                        && ui.small_button("Unbind").clicked()
-                    {
+                    let text_pos = egui::pos2(
+                        lbl_rect.min.x + pad.x,
+                        lbl_rect.center().y - label_g.size().y * 0.5,
+                    );
+                    painter.with_clip_rect(lbl_rect).galley(
+                        text_pos,
+                        Arc::clone(label_g),
+                        visuals.text_color(),
+                    );
+                }
+                if lbl_resp.clicked() {
+                    clicked_cmd = Some(row.id);
+                }
+
+                if let (Some(first_chord), Some(ub_g)) = (row.first_chord, unbind_galley.as_ref()) {
+                    let ub_h = (ub_g.size().y + 4.0).min(row_height);
+                    let ub_rect = egui::Rect::from_min_size(
+                        egui::pos2(lbl_rect.max.x + gap, row_rect.center().y - ub_h * 0.5),
+                        Vec2::new(unbind_w, ub_h),
+                    );
+                    let ub_resp = ui.interact(
+                        ub_rect,
+                        ui.scope_id().with(("hk_unbind", row.id)),
+                        Sense::click(),
+                    );
+                    ub_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, enabled, ub_g.text())
+                    });
+                    if ui.is_rect_visible(ub_rect) {
+                        let visuals = ui.style().interact(&ub_resp);
+                        let painter = ui.painter();
+                        painter.rect(
+                            ub_rect,
+                            visuals.corner_radius,
+                            visuals.weak_bg_fill,
+                            visuals.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let pos = egui::pos2(
+                            ub_rect.center().x - ub_g.size().x * 0.5,
+                            ub_rect.center().y - ub_g.size().y * 0.5,
+                        );
+                        painter.galley(pos, Arc::clone(ub_g), visuals.text_color());
+                    }
+                    if ub_resp.clicked() {
                         unbind_chord = Some(first_chord);
                     }
-                });
+                }
             }
         });
 
@@ -568,37 +922,109 @@ pub fn show_hotkeys_editor_page(
     if let Some(chord) = unbind_chord {
         commands.unbind(editor.context, chord);
         editor.invalidate_cache();
-        editor.status_message = Some(format!(
-            "Unbound {} in {:?}",
-            chord.display_en(),
-            editor.context
-        ));
+        let chord_str = chord.display_en();
+        let ctx_str = editor.chrome_cache.context_str(editor.context);
+        let mut msg = String::new();
+        if !catalog.format_into(
+            "prefs-hotkeys-unbound",
+            &[("chord", &chord_str), ("context", ctx_str)],
+            &mut msg,
+        ) {
+            msg = format!("Unbound {chord_str} in {ctx_str}");
+        }
+        editor.status_message = Some(msg);
     }
 
     ui.separator();
 
     // 3. Inline Aegisub-style "Press the new key" capture field + manual chord builder
     ui.group(|ui| {
-        ui.label(RichText::new(editor.edit_header_text()).strong());
+        let hdr_rebuilt = editor.edit_header_text(catalog);
+        if hdr_rebuilt || editor.chrome_cache.edit_header_galley.is_none() {
+            let font = editor
+                .chrome_cache
+                .body_font
+                .clone()
+                .unwrap_or_else(|| TextStyle::Body.resolve(ui.style()));
+            let g = ui.ctx().fonts_mut(|f| {
+                f.layout_no_wrap(editor.edit_header_buf.clone(), font, Color32::PLACEHOLDER)
+            });
+            editor.chrome_cache.edit_header_galley = Some(g);
+        }
+        if let Some(ref hdr_g) = editor.chrome_cache.edit_header_galley {
+            paint_colored_galley(ui, hdr_g, ui.visuals().strong_text_color());
+        }
 
         ui.horizontal(|ui| {
             let capturing = editor.capturing;
-            let cap_label = editor.capture_button_text();
-            let btn = if capturing {
-                egui::Button::new(RichText::new(cap_label).strong())
-                    .fill(ui.visuals().selection.bg_fill)
-            } else {
-                egui::Button::new(cap_label)
-            };
-            if ui.add(btn).clicked() {
-                editor.capturing = !editor.capturing;
+            let cap_rebuilt = editor.sync_capture_button_buf(catalog);
+            let need_cap_galley = cap_rebuilt
+                || editor
+                    .chrome_cache
+                    .capture_btn_galley
+                    .as_ref()
+                    .is_none_or(|(prev_cap, _)| *prev_cap != capturing);
+            if need_cap_galley {
+                let button_font = TextStyle::Button.resolve(ui.style());
+                let text = if capturing {
+                    catalog
+                        .get("prefs-hotkeys-press-combo")
+                        .unwrap_or("Press a key combination (Esc to cancel)...")
+                        .to_owned()
+                } else {
+                    editor.capture_btn_buf.clone()
+                };
+                let g = ui
+                    .ctx()
+                    .fonts_mut(|f| f.layout_no_wrap(text, button_font, Color32::PLACEHOLDER));
+                editor.chrome_cache.capture_btn_galley = Some((capturing, g));
+            }
+            if let Some((_, ref cap_g)) = editor.chrome_cache.capture_btn_galley {
+                if capturing {
+                    let pad = ui.spacing().button_padding;
+                    let size = Vec2::new(
+                        cap_g.size().x + pad.x * 2.0,
+                        (cap_g.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
+                    );
+                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), cap_g.text())
+                    });
+                    if ui.is_rect_visible(rect) {
+                        let visuals = ui.style().interact(&resp);
+                        let painter = ui.painter();
+                        painter.rect(
+                            rect,
+                            visuals.corner_radius,
+                            ui.visuals().selection.bg_fill,
+                            visuals.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        let pos = egui::pos2(
+                            rect.center().x - cap_g.size().x * 0.5,
+                            rect.center().y - cap_g.size().y * 0.5,
+                        );
+                        painter.galley(pos, Arc::clone(cap_g), visuals.text_color());
+                    }
+                    if resp.clicked() {
+                        editor.capturing = false;
+                    }
+                } else if crate::fast_button(ui, cap_g) {
+                    editor.capturing = true;
+                }
             }
         });
 
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut editor.mod_ctrl, "Ctrl");
-            ui.checkbox(&mut editor.mod_alt, "Alt");
-            ui.checkbox(&mut editor.mod_shift, "Shift");
+            if let Some(ref ctrl_g) = editor.chrome_cache.mod_ctrl {
+                crate::fast_checkbox(ui, &mut editor.mod_ctrl, ctrl_g);
+            }
+            if let Some(ref alt_g) = editor.chrome_cache.mod_alt {
+                crate::fast_checkbox(ui, &mut editor.mod_alt, alt_g);
+            }
+            if let Some(ref shift_g) = editor.chrome_cache.mod_shift {
+                crate::fast_checkbox(ui, &mut editor.mod_shift, shift_g);
+            }
             egui::ComboBox::from_id_salt("prefs_hotkeys_key")
                 .selected_text(&editor.key_name)
                 .width(84.0)
@@ -609,23 +1035,70 @@ pub fn show_hotkeys_editor_page(
                         }
                     }
                 });
-            if ui.button("Bind / Update").clicked() {
+            let bind_clicked = editor
+                .chrome_cache
+                .bind_btn
+                .as_ref()
+                .is_some_and(|g| crate::fast_button(ui, g));
+            if bind_clicked {
                 let _ = editor.apply_binding(commands);
             }
         });
 
         // Pre-save conflict warning banner
         if let Some(conflict_cmd) = editor.preview_conflict(commands) {
-            let chord_disp = editor
-                .build_chord()
-                .map_or_else(String::new, KeyChord::display_en);
-            ui.colored_label(
-                err_color,
-                format!(
-                    "Conflict: {chord_disp} is already bound to '{conflict_cmd}' in {}.",
-                    context_label(editor.context)
-                ),
-            );
+            let need_rebuild = editor
+                .chrome_cache
+                .conflict_msg_cache
+                .as_ref()
+                .is_none_or(|c| {
+                    c.context != editor.context
+                        || c.mod_ctrl != editor.mod_ctrl
+                        || c.mod_alt != editor.mod_alt
+                        || c.mod_shift != editor.mod_shift
+                        || c.key_name != editor.key_name
+                        || c.conflict_cmd != conflict_cmd
+                });
+            if need_rebuild {
+                let chord_disp = editor
+                    .build_chord()
+                    .map_or_else(String::new, KeyChord::display_en);
+                let ctx_str = editor.chrome_cache.context_str(editor.context);
+                let mut msg = String::new();
+                if !catalog.format_into(
+                    "prefs-hotkeys-conflict-msg",
+                    &[
+                        ("chord", &chord_disp),
+                        ("cmd", &conflict_cmd),
+                        ("context", ctx_str),
+                    ],
+                    &mut msg,
+                ) {
+                    msg = format!(
+                        "Conflict: {chord_disp} is already bound to '{conflict_cmd}' in {ctx_str}."
+                    );
+                }
+                let font = editor
+                    .chrome_cache
+                    .body_font
+                    .clone()
+                    .unwrap_or_else(|| TextStyle::Body.resolve(ui.style()));
+                let g = ui
+                    .ctx()
+                    .fonts_mut(|f| f.layout_no_wrap(msg, font, Color32::PLACEHOLDER));
+                editor.chrome_cache.conflict_msg_cache = Some(ConflictMsgCache {
+                    context: editor.context,
+                    mod_ctrl: editor.mod_ctrl,
+                    mod_alt: editor.mod_alt,
+                    mod_shift: editor.mod_shift,
+                    key_name: editor.key_name.clone(),
+                    conflict_cmd,
+                    galley: g,
+                });
+            }
+            if let Some(ref c) = editor.chrome_cache.conflict_msg_cache {
+                paint_colored_galley(ui, &c.galley, err_color);
+            }
         }
 
         if let Some(ref msg) = editor.status_message {
@@ -707,5 +1180,54 @@ mod tests {
             "Vietnamese query '{}' must match {} after locale switch (en_matched={en_matched})",
             sample.1, sample.0
         );
+    }
+
+    #[test]
+    fn hotkeys_editor_reuses_row_galleys_on_steady_frame_and_invalidates_on_ppp_change() {
+        let mut reg = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let mut filter = String::new();
+        let mut st = HotkeyEditorState::default();
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(620.0, 480.0),
+            )),
+            ..Default::default()
+        };
+
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(raw(), |ui| {
+                show_hotkeys_editor_page(ui, &mut filter, &mut st, &mut reg, &cat);
+            });
+            out.textures_delta.clear();
+        }
+        let g1 = st
+            .cached_rows
+            .iter()
+            .find_map(|r| r.galley.as_ref().map(Arc::clone))
+            .expect("visible hotkey row galley must be cached");
+
+        let mut out2 = ctx.run_ui(raw(), |ui| {
+            show_hotkeys_editor_page(ui, &mut filter, &mut st, &mut reg, &cat);
+        });
+        out2.textures_delta.clear();
+        let g2 = st
+            .cached_rows
+            .iter()
+            .find_map(|r| r.galley.as_ref().map(Arc::clone))
+            .expect("visible hotkey row galley still cached");
+        assert!(Arc::ptr_eq(&g1, &g2), "steady frame must reuse row galley");
+
+        ctx.set_pixels_per_point(2.0);
+        let mut out3 = ctx.run_ui(raw(), |ui| {
+            show_hotkeys_editor_page(ui, &mut filter, &mut st, &mut reg, &cat);
+        });
+        assert_eq!(ui_theme::galley_check::count_stale(&ctx, &out3.shapes), 0);
+        out3.textures_delta.clear();
     }
 }

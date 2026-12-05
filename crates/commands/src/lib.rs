@@ -422,6 +422,15 @@ const KEY_UP: u16 = 269;
 const KEY_DOWN: u16 = 270;
 const KEY_F2: u16 = 282;
 const KEY_F3: u16 = 283;
+const KEY_KP_0: u16 = 300;
+const KEY_KP_1: u16 = 301;
+const KEY_KP_2: u16 = 302;
+const KEY_KP_3: u16 = 303;
+const KEY_KP_5: u16 = 305;
+const KEY_KP_7: u16 = 307;
+const KEY_KP_8: u16 = 308;
+const KEY_KP_9: u16 = 309;
+const KEY_KP_ENTER: u16 = 310;
 
 const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     (
@@ -542,6 +551,11 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     (
         HotkeyContext::Audio,
         KeyChord::from_code(0, KEY_SPACE),
+        "audio/play/selection",
+    ),
+    (
+        HotkeyContext::Audio,
+        KeyChord::from_code(0, b'5' as u16),
         "audio/play/selection",
     ),
     (
@@ -779,6 +793,52 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
         HotkeyContext::Default,
         KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'K' as u16),
         "view/filter/cycle",
+    ),
+    // Aegisub 3.5.1 default_hotkey.json Always numpad (Medusa) bindings
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_5),
+        "audio/play/selection",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_ENTER),
+        "audio/commit",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_1),
+        "audio/play/selection/before",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_3),
+        "audio/play/selection/after",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_8),
+        "audio/stop",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_7),
+        "time/length/decrease",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_9),
+        "time/length/increase",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_2),
+        "time/next",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_KP_0),
+        "time/prev",
     ),
 ];
 
@@ -1586,5 +1646,59 @@ mod tests {
             ),
             Some("edit/undo")
         );
+    }
+
+    #[test]
+    fn fresh_profile_default_audio_and_numpad_hotkeys() {
+        let reg = CommandRegistry::new_default();
+
+        let kp5 = KeyChord::from_parts(0, "KP_5").expect("KP_5");
+        for ctx in [
+            HotkeyContext::Always,
+            HotkeyContext::Audio,
+            HotkeyContext::SubtitleGrid,
+            HotkeyContext::Video,
+        ] {
+            assert_eq!(reg.lookup(ctx, kp5), Some("audio/play/selection"));
+        }
+
+        let always_numpad = [
+            ("KP_Enter", "audio/commit"),
+            ("KP_1", "audio/play/selection/before"),
+            ("KP_3", "audio/play/selection/after"),
+            ("KP_8", "audio/stop"),
+            ("KP_7", "time/length/decrease"),
+            ("KP_9", "time/length/increase"),
+            ("KP_2", "time/next"),
+            ("KP_0", "time/prev"),
+        ];
+        for (key, expected_cmd) in always_numpad {
+            let chord = KeyChord::from_parts(0, key).unwrap_or_else(|| panic!("bad key {key}"));
+            assert_eq!(reg.lookup(HotkeyContext::Always, chord), Some(expected_cmd));
+            assert_eq!(reg.lookup(HotkeyContext::Audio, chord), Some(expected_cmd));
+        }
+
+        let audio_keys = [
+            ("S", "audio/play/selection"),
+            ("Space", "audio/play/selection"),
+            ("5", "audio/play/selection"),
+            ("R", "audio/play/line"),
+            ("Q", "audio/play/selection/before"),
+            ("W", "audio/play/selection/after"),
+            ("E", "audio/play/selection/begin"),
+            ("D", "audio/play/selection/end"),
+            ("T", "audio/play/to_end"),
+            ("H", "audio/stop"),
+            ("G", "audio/commit"),
+            ("Return", "audio/commit"),
+            ("A", "audio/go_to"),
+        ];
+        for (key, expected_cmd) in audio_keys {
+            let chord = KeyChord::from_parts(0, key).unwrap_or_else(|| panic!("bad key {key}"));
+            assert_eq!(
+                reg.lookup_in_context(HotkeyContext::Audio, chord),
+                Some(expected_cmd)
+            );
+        }
     }
 }

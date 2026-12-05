@@ -16,6 +16,7 @@ pub enum HelpTopic {
     Properties,
     Attachments,
     FontsCollector,
+    Export,
 }
 
 /// Extra Aegisub 3.5.1 Script Properties fields and loaded-video metadata held alongside
@@ -106,7 +107,7 @@ impl PropertiesExtraState {
 }
 
 const YCBCR_MATRICES: [&str; 9] = [
-    "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.240M", "PC.240M", "TV.FCC", "PC.FCC",
+    "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.FCC", "PC.FCC", "TV.240M", "PC.240M",
 ];
 
 const WRAP_STYLES: [(u8, &str, &str); 4] = [
@@ -153,39 +154,39 @@ pub fn show_properties_dialog(
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
                 let rows: [(&str, &str, &mut String); 8] = [
-                    ("dlg-props-field-title", "Title:", &mut d.title),
+                    ("dlg-props-script-title", "Title:", &mut d.title),
                     (
-                        "dlg-props-field-original-script",
+                        "dlg-props-original-script",
                         "Original script:",
                         &mut extra.original_script,
                     ),
                     (
-                        "dlg-props-field-translation",
+                        "dlg-props-translation",
                         "Translation:",
                         &mut extra.translation,
                     ),
-                    ("dlg-props-field-editing", "Editing:", &mut extra.editing),
-                    ("dlg-props-field-timing", "Timing:", &mut extra.timing),
+                    ("dlg-props-editing", "Editing:", &mut extra.editing),
+                    ("dlg-props-timing", "Timing:", &mut extra.timing),
                     (
-                        "dlg-props-field-synch-point",
+                        "dlg-props-synch-point",
                         "Synch point:",
                         &mut extra.synch_point,
                     ),
+                    ("dlg-props-updated-by", "Updated by:", &mut extra.updated_by),
                     (
-                        "dlg-props-field-updated-by",
-                        "Updated by:",
-                        &mut extra.updated_by,
-                    ),
-                    (
-                        "dlg-props-field-update-details",
+                        "dlg-props-update-details",
                         "Update details:",
                         &mut extra.update_details,
                     ),
                 ];
-                for (key, fallback, value) in rows {
+                for (idx, (key, fallback, value)) in rows.into_iter().enumerate() {
                     let lbl = ui.label(catalog.get(key).unwrap_or(fallback));
-                    ui.add(egui::TextEdit::singleline(value).desired_width(300.0))
+                    let resp = ui
+                        .add(egui::TextEdit::singleline(value).desired_width(300.0))
                         .labelled_by(lbl.id);
+                    if idx == 0 {
+                        crate::focus_first_on_open(ui, crate::ActiveDialog::Properties, &resp);
+                    }
                     ui.end_row();
                 }
             });
@@ -196,7 +197,7 @@ pub fn show_properties_dialog(
         ui.label(
             RichText::new(
                 catalog
-                    .get("dlg-props-section-resolution")
+                    .get("dlg-props-resolution-group")
                     .unwrap_or("Resolution"),
             )
             .strong(),
@@ -258,11 +259,7 @@ pub fn show_properties_dialog(
                 });
                 ui.end_row();
 
-                let ycbcr_lbl = ui.label(
-                    catalog
-                        .get("dlg-props-ycbcr-matrix")
-                        .unwrap_or("YCbCr Matrix:"),
-                );
+                let ycbcr_lbl = ui.label(catalog.get("dlg-props-ycbcr").unwrap_or("YCbCr Matrix:"));
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("props_ycbcr_matrix")
                         .selected_text(if d.ycbcr_matrix.is_empty() {
@@ -293,25 +290,57 @@ pub fn show_properties_dialog(
 
         let res_mismatch = extra.has_resolution_mismatch(d);
         let ycbcr_mismatch = extra.has_ycbcr_mismatch(d);
-        if res_mismatch || ycbcr_mismatch {
-            let mut parts = Vec::new();
-            if res_mismatch {
-                parts.push(format!(
-                    "Script resolution ({}x{}) does not match loaded video ({}x{})",
-                    d.play_res_x, d.play_res_y, extra.video_width, extra.video_height
-                ));
-            }
-            if ycbcr_mismatch {
-                parts.push(format!(
-                    "YCbCr Matrix ({}) does not match loaded video ({})",
-                    d.ycbcr_matrix, extra.video_ycbcr_matrix
-                ));
-            }
-            ui.colored_label(
-                rgba(palette.warning),
-                format!("Warning: {}", parts.join("; ")),
-            );
-        }
+        ScrollArea::vertical()
+            .id_salt("props_mismatch_warning_slot")
+            .min_scrolled_height(40.0)
+            .max_height(40.0)
+            .show(ui, |ui| {
+                ui.set_min_height(40.0);
+                if res_mismatch || ycbcr_mismatch {
+                    let mut parts = Vec::new();
+                    if res_mismatch {
+                        let script_res = format!("{}x{}", d.play_res_x, d.play_res_y);
+                        let video_res = format!("{}x{}", extra.video_width, extra.video_height);
+                        let mut part = String::new();
+                        if !catalog.format_into(
+                            "dlg-props-warn-res",
+                            &[("script", &script_res), ("video", &video_res)],
+                            &mut part,
+                        ) {
+                            part = format!(
+                                "Script resolution ({script_res}) does not match loaded video ({video_res})"
+                            );
+                        }
+                        parts.push(part);
+                    }
+                    if ycbcr_mismatch {
+                        let mut part = String::new();
+                        if !catalog.format_into(
+                            "dlg-props-warn-ycbcr",
+                            &[
+                                ("script", d.ycbcr_matrix.as_str()),
+                                ("video", extra.video_ycbcr_matrix.as_str()),
+                            ],
+                            &mut part,
+                        ) {
+                            part = format!(
+                                "YCbCr Matrix ({}) does not match loaded video ({})",
+                                d.ycbcr_matrix, extra.video_ycbcr_matrix
+                            );
+                        }
+                        parts.push(part);
+                    }
+                    let prefix = catalog.get("dlg-props-warn-prefix").unwrap_or("Warning: ");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{prefix}{}", parts.join("; ")))
+                                .color(rgba(palette.warning))
+                                .small(),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
     });
 
     // 3. Options section (Wrap Style + Scale Border and Shadow)
@@ -344,52 +373,47 @@ pub fn show_properties_dialog(
         ui.checkbox(
             &mut d.scaled_border_and_shadow,
             catalog
-                .get("dlg-props-scale-border-shadow")
+                .get("dlg-props-scaled-border")
                 .unwrap_or("Scale Border and Shadow"),
         );
     });
 
     let valid = d.validate().is_ok();
-    if let Err(err) = d.validate() {
-        ui.colored_label(rgba(palette.error), err.to_string());
-    }
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                valid,
-                egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-            )
-            .clicked()
-        {
-            out = Some(DialogAction::ApplyProperties);
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            out = Some(DialogAction::Close);
-        }
-        if ui
-            .button(catalog.get("btn-help").unwrap_or("Help"))
-            .clicked()
-        {
-            out = Some(DialogAction::OpenHelp(HelpTopic::Properties));
+    crate::reserved_status_slot(ui, 18.0, |ui| {
+        if let Err(err) = d.validate() {
+            ui.colored_label(rgba(palette.error), err.to_string());
         }
     });
-
-    if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let help_lbl = catalog.get("btn-help").unwrap_or("Help");
+    let [ok_c, canc_c, help_c] = ui_theme::dialog_footer_buttons(
+        ui,
+        [
+            (ok_lbl, valid, true),
+            (cancel_lbl, true, false),
+            (help_lbl, true, false),
+        ],
+    );
+    if ok_c {
+        out = Some(DialogAction::ApplyProperties);
+    } else if canc_c {
         out = Some(DialogAction::Close);
+    } else if help_c {
+        out = Some(DialogAction::OpenHelp(HelpTopic::Properties));
     }
 
     out
 }
 
-/// Renders the contextual Help dialog for a given [`HelpTopic`].
-pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Option<DialogAction> {
-    let mut out = None;
-
-    let (heading_key, heading_fallback, sections): (&str, &str, &[(&str, &str)]) = match topic {
+const fn help_topic_content(
+    topic: HelpTopic,
+) -> (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+) {
+    match topic {
         HelpTopic::Properties => (
             "dlg-help-properties-heading",
             "Script Properties Help",
@@ -454,7 +478,32 @@ pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Opt
                 ),
             ],
         ),
-    };
+        HelpTopic::Export => (
+            "dlg-help-export-heading",
+            "Export Subtitles Help",
+            &[
+                (
+                    "dlg-help-export-filters",
+                    "Filters: Toggle filters with the checkboxes and reorder them with Move Up / \
+                     Move Down. Karaoke template generates timed karaoke lines; Transform Framerate \
+                     scales timestamps and time tags between framerates (CFR or VFR); Clean Tags \
+                     simplifies override tag blocks; Fix Styles maps undefined styles to Default.",
+                ),
+                (
+                    "dlg-help-export-output",
+                    "Encoding & Formats: Choose the output character encoding, then click Export... \
+                     and pick any supported subtitle format (.ass, .ssa, .srt, .sub, .txt, .ttxt, \
+                     .vtt, .stl, .encore.txt, .transtation.txt).",
+                ),
+            ],
+        ),
+    }
+}
+
+/// Renders the contextual Help dialog for a given [`HelpTopic`].
+pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Option<DialogAction> {
+    let mut out = None;
+    let (heading_key, heading_fallback, sections) = help_topic_content(topic);
 
     ui.label(RichText::new(catalog.get(heading_key).unwrap_or(heading_fallback)).strong());
     ui.separator();
@@ -467,11 +516,8 @@ pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Opt
                 ui.add_space(6.0);
             }
         });
-    ui.separator();
-    if ui
-        .button(catalog.get("btn-close").unwrap_or("Close"))
-        .clicked()
-    {
+    let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+    if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
         out = Some(DialogAction::Close);
     }
 
@@ -490,27 +536,24 @@ pub fn show_unsaved_changes_prompt(ui: &mut Ui, catalog: &Catalog) -> Option<Dia
         "The current subtitle file has unsaved changes. Save changes before continuing?",
     ));
     ui.add_space(8.0);
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui
-            .button(catalog.get("btn-save").unwrap_or("Save"))
-            .clicked()
-        {
-            out = Some(DialogAction::UnsavedSave);
-        }
-        if ui
-            .button(catalog.get("btn-dont-save").unwrap_or("Don't save"))
-            .clicked()
-        {
-            out = Some(DialogAction::UnsavedDontSave);
-        }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
-        {
-            out = Some(DialogAction::UnsavedCancel);
-        }
-    });
+    let save_lbl = catalog.get("btn-save").unwrap_or("Save");
+    let dont_save_lbl = catalog.get("btn-dont-save").unwrap_or("Don't save");
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let [save_c, dont_c, canc_c] = ui_theme::dialog_footer_buttons(
+        ui,
+        [
+            (save_lbl, true, true),
+            (dont_save_lbl, true, false),
+            (cancel_lbl, true, false),
+        ],
+    );
+    if save_c {
+        out = Some(DialogAction::UnsavedSave);
+    } else if dont_c {
+        out = Some(DialogAction::UnsavedDontSave);
+    } else if canc_c {
+        out = Some(DialogAction::UnsavedCancel);
+    }
 
     if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         out = Some(DialogAction::UnsavedCancel);

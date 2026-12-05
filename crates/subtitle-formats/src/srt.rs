@@ -10,8 +10,8 @@
 //!    write (Aegisub's writer stripped all positioning tags).
 //! 4. **Rich HTML tag & entity support**: converts `<i>`, `<b>`, `<u>`, `<s>`, `<strike>`,
 //!    `<font color="..." face="..." size="...">`, `<br>`, legacy `{i}`/`{b}`/`{u}`/`{s}`, and HTML
-//!    entities on read, and emits properly closed `<b>`/`<i>`/`<u>`/`<s>`/`<font>` tags on write
-//!    (preventing tag bleed across cues, Aegisub bug #809).
+//!    entities on read, and emits properly nested & closed `<b>`/`<i>`/`<u>`/`<s>`/`<font>` tags
+//!    on write (preventing tag bleed across cues, Aegisub bug #809).
 
 use crate::SubtitleFormatError;
 use ass_core::tags::{EscapeKind, OverrideItem, TextBlock, parse_text_blocks};
@@ -84,7 +84,8 @@ fn is_numeric_index(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Converts `<br>`, `<br/>`, `<br />` (case-insensitive) to `\n` before feeding `srt_text_to_ass_into`.
+/// Converts `<br>`, `<br/>`, `<br />` (case-insensitive) to `\n` and trims trailing horizontal
+/// whitespace before line breaks before feeding `srt_text_to_ass_into`.
 fn preprocess_srt_br(input: &str, out: &mut String) {
     out.clear();
     if !input.as_bytes().contains(&b'<') {
@@ -102,6 +103,9 @@ fn preprocess_srt_br(input: &str, out: &mut String) {
         {
             let between = input[i + 3..i + 3 + rel_gt].trim();
             if between.is_empty() || between == "/" {
+                while out.ends_with([' ', '\t']) {
+                    out.pop();
+                }
                 out.push('\n');
                 i += 3 + rel_gt + 1;
                 continue;
@@ -132,10 +136,7 @@ pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         LineEnding::Lf
     };
 
-    let lines: Vec<&str> = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
+    let lines: Vec<&str> = body.split('\n').map(|l| l.trim_end_matches('\r')).collect();
 
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
@@ -212,7 +213,7 @@ pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
             if !raw_buf.is_empty() {
                 raw_buf.push('\n');
             }
-            raw_buf.push_str(cur);
+            raw_buf.push_str(cur.trim_end_matches([' ', '\t', '\r']));
             i += 1;
         }
 
@@ -255,44 +256,92 @@ fn ass_bgr_to_html_hex(arg: &str) -> Option<String> {
     Some(format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum HtmlTagKind {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Font,
+}
+
+#[derive(Clone)]
+struct OpenHtmlTag {
+    kind: HtmlTagKind,
+    open_tag: String,
+}
+
+impl OpenHtmlTag {
+    fn close_str(&self) -> &'static str {
+        match self.kind {
+            HtmlTagKind::Bold => "</b>",
+            HtmlTagKind::Italic => "</i>",
+            HtmlTagKind::Underline => "</u>",
+            HtmlTagKind::Strike => "</s>",
+            HtmlTagKind::Font => "</font>",
+        }
+    }
+}
+
 #[derive(Default)]
-#[allow(clippy::struct_excessive_bools)]
 struct SrtWriteState {
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-    font_open: bool,
+    stack: Vec<OpenHtmlTag>,
 }
 
 impl SrtWriteState {
+    fn is_open(&self, kind: &HtmlTagKind) -> bool {
+        self.stack.iter().any(|t| &t.kind == kind)
+    }
+
+    fn open_simple(&mut self, kind: HtmlTagKind, open_tag: &str, out: &mut String) {
+        if self.is_open(&kind) {
+            return;
+        }
+        out.push_str(open_tag);
+        self.stack.push(OpenHtmlTag {
+            kind,
+            open_tag: open_tag.to_owned(),
+        });
+    }
+
+    fn close_kind(&mut self, kind: &HtmlTagKind, out: &mut String) {
+        let Some(pos) = self.stack.iter().rposition(|t| &t.kind == kind) else {
+            return;
+        };
+        let mut reopen = Vec::with_capacity(self.stack.len().saturating_sub(pos + 1));
+        while self.stack.len() > pos {
+            if let Some(top) = self.stack.pop() {
+                out.push_str(top.close_str());
+                if &top.kind != kind {
+                    reopen.push(top);
+                }
+            }
+        }
+        for tag in reopen.into_iter().rev() {
+            out.push_str(&tag.open_tag);
+            self.stack.push(tag);
+        }
+    }
+
+    fn open_font(&mut self, open_tag: String, out: &mut String) {
+        self.close_kind(&HtmlTagKind::Font, out);
+        out.push_str(&open_tag);
+        self.stack.push(OpenHtmlTag {
+            kind: HtmlTagKind::Font,
+            open_tag,
+        });
+    }
+
     fn close_all(&mut self, out: &mut String) {
-        if self.font_open {
-            out.push_str("</font>");
-            self.font_open = false;
-        }
-        if self.strike {
-            out.push_str("</s>");
-            self.strike = false;
-        }
-        if self.underline {
-            out.push_str("</u>");
-            self.underline = false;
-        }
-        if self.italic {
-            out.push_str("</i>");
-            self.italic = false;
-        }
-        if self.bold {
-            out.push_str("</b>");
-            self.bold = false;
+        while let Some(top) = self.stack.pop() {
+            out.push_str(top.close_str());
         }
     }
 }
 
 /// Converts ASS dialogue text into SRT cue text, preserving `{\an1}`..`{\an9}`, converting
-/// `\b`/`\i`/`\u`/`\s`/`\c`/`\1c`/`\fn`/`\fs`/`\r`, converting `\N`/`\n` to `nl`, and closing
-/// all opened HTML tags before end of cue.
+/// `\b`/`\i`/`\u`/`\s`/`\c`/`\1c`/`\fn`/`\fs`/`\r`, converting `\N`/`\n` to `nl`, and emitting
+/// properly nested, closed HTML tags before end of cue.
 #[allow(clippy::too_many_lines)]
 fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
     out.clear();
@@ -328,73 +377,52 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
                             }
                         }
                         "b" => {
-                            let on = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
-                            if on && !state.bold {
-                                out.push_str("<b>");
-                                state.bold = true;
-                            } else if !on && state.bold {
-                                out.push_str("</b>");
-                                state.bold = false;
+                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
+                                state.open_simple(HtmlTagKind::Bold, "<b>", out);
+                            } else {
+                                state.close_kind(&HtmlTagKind::Bold, out);
                             }
                         }
                         "i" => {
-                            let on = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
-                            if on && !state.italic {
-                                out.push_str("<i>");
-                                state.italic = true;
-                            } else if !on && state.italic {
-                                out.push_str("</i>");
-                                state.italic = false;
+                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
+                                state.open_simple(HtmlTagKind::Italic, "<i>", out);
+                            } else {
+                                state.close_kind(&HtmlTagKind::Italic, out);
                             }
                         }
                         "u" => {
-                            let on = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
-                            if on && !state.underline {
-                                out.push_str("<u>");
-                                state.underline = true;
-                            } else if !on && state.underline {
-                                out.push_str("</u>");
-                                state.underline = false;
+                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
+                                state.open_simple(HtmlTagKind::Underline, "<u>", out);
+                            } else {
+                                state.close_kind(&HtmlTagKind::Underline, out);
                             }
                         }
                         "s" => {
-                            let on = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
-                            if on && !state.strike {
-                                out.push_str("<s>");
-                                state.strike = true;
-                            } else if !on && state.strike {
-                                out.push_str("</s>");
-                                state.strike = false;
+                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
+                                state.open_simple(HtmlTagKind::Strike, "<s>", out);
+                            } else {
+                                state.close_kind(&HtmlTagKind::Strike, out);
                             }
                         }
                         "c" | "1c" => {
-                            if state.font_open {
-                                out.push_str("</font>");
-                                state.font_open = false;
-                            }
                             if let Some(hex) = ass_bgr_to_html_hex(raw_arg) {
-                                let _ = write!(out, "<font color=\"{hex}\">");
-                                state.font_open = true;
+                                state.open_font(format!("<font color=\"{hex}\">"), out);
+                            } else {
+                                state.close_kind(&HtmlTagKind::Font, out);
                             }
                         }
                         "fn" => {
-                            if state.font_open {
-                                out.push_str("</font>");
-                                state.font_open = false;
-                            }
-                            if !raw_arg.is_empty() {
-                                let _ = write!(out, "<font face=\"{raw_arg}\">");
-                                state.font_open = true;
+                            if raw_arg.is_empty() {
+                                state.close_kind(&HtmlTagKind::Font, out);
+                            } else {
+                                state.open_font(format!("<font face=\"{raw_arg}\">"), out);
                             }
                         }
                         "fs" => {
-                            if state.font_open {
-                                out.push_str("</font>");
-                                state.font_open = false;
-                            }
                             if !raw_arg.is_empty() && raw_arg.bytes().all(|b| b.is_ascii_digit()) {
-                                let _ = write!(out, "<font size=\"{raw_arg}\">");
-                                state.font_open = true;
+                                state.open_font(format!("<font size=\"{raw_arg}\">"), out);
+                            } else {
+                                state.close_kind(&HtmlTagKind::Font, out);
                             }
                         }
                         "r" => state.close_all(out),

@@ -14,6 +14,7 @@ egui = { workspace = true, features = ["default_fonts"] }
 i18n-catalog = { path = "../i18n-catalog" }
 theme = { path = "../theme" }
 thiserror = "2.0"
+ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
 criterion.workspace = true

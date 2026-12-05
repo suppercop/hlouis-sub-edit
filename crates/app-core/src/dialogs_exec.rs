@@ -150,7 +150,9 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             Ok(true)
         }
         "dialog/recovery/discard" => {
-            app.recovery_candidates.clear();
+            for cand in app.recovery_candidates.drain(..) {
+                let _ = std::fs::remove_file(&cand.path);
+            }
             app.shell.dialogs.recovery_files.clear();
             "Discarded crash recovery snapshots.".clone_into(&mut app.shell.status_message);
             Ok(true)

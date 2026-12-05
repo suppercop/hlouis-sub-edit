@@ -16,10 +16,11 @@ fn to_ak_rect(r: Rect) -> accesskit::Rect {
     }
 }
 
-/// Emits the grid container node (`Role::Table`) with row count, scroll range, and viewport bounds.
+/// Emits the grid container node (`Role::Table`) with localized label, row count, scroll range, and viewport bounds.
 pub(crate) fn emit_grid_container(
     ctx: &Context,
     grid_id: Id,
+    label: &str,
     total_rows: usize,
     scroll_y: f32,
     max_scroll_y: f32,
@@ -27,7 +28,7 @@ pub(crate) fn emit_grid_container(
 ) {
     ctx.accesskit_node_builder(grid_id, |node| {
         node.set_role(accesskit::Role::Table);
-        node.set_label("Subtitle Grid");
+        node.set_label(label);
         node.set_row_count(total_rows);
         node.set_scroll_y(f64::from(scroll_y));
         node.set_scroll_y_min(0.0);

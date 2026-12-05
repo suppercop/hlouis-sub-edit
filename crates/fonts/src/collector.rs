@@ -141,7 +141,7 @@ impl FontFileProvider for MockFontFileProvider {
     }
 }
 
-fn format_line_sample(lines: &BTreeSet<usize>) -> String {
+fn format_line_sample(lines: &BTreeSet<usize>, vi: bool) -> String {
     const MAX_SHOWN: usize = 8;
     let mut parts: Vec<String> = lines
         .iter()
@@ -149,16 +149,38 @@ fn format_line_sample(lines: &BTreeSet<usize>) -> String {
         .map(|idx| (idx + 1).to_string())
         .collect();
     if lines.len() > MAX_SHOWN {
-        parts.push(format!("... (+{} more)", lines.len() - MAX_SHOWN));
+        if vi {
+            parts.push(format!("... (+{} dòng nữa)", lines.len() - MAX_SHOWN));
+        } else {
+            parts.push(format!("... (+{} more)", lines.len() - MAX_SHOWN));
+        }
     }
     parts.join(", ")
 }
 
-fn format_font_label(spec: &FontSpec) -> String {
+fn format_font_label(spec: &FontSpec, vi: bool) -> String {
     match (spec.weight != crate::WEIGHT_NORMAL, spec.italic) {
-        (true, true) => format!("{} (weight {}, italic)", spec.family, spec.weight),
-        (true, false) => format!("{} (weight {})", spec.family, spec.weight),
-        (false, true) => format!("{} (italic)", spec.family),
+        (true, true) => {
+            if vi {
+                format!("{} (đậm {}, nghiêng)", spec.family, spec.weight)
+            } else {
+                format!("{} (weight {}, italic)", spec.family, spec.weight)
+            }
+        }
+        (true, false) => {
+            if vi {
+                format!("{} (đậm {})", spec.family, spec.weight)
+            } else {
+                format!("{} (weight {})", spec.family, spec.weight)
+            }
+        }
+        (false, true) => {
+            if vi {
+                format!("{} (nghiêng)", spec.family)
+            } else {
+                format!("{} (italic)", spec.family)
+            }
+        }
         (false, false) => spec.family.clone(),
     }
 }
@@ -167,7 +189,7 @@ fn push_log(log: &mut Vec<CollectorLogEntry>, severity: CollectorLogSeverity, me
     log.push(CollectorLogEntry { severity, message });
 }
 
-fn build_collector_diagnostics(report: &FontCheckReport) -> Vec<CollectorLogEntry> {
+fn build_collector_diagnostics(report: &FontCheckReport, vi: bool) -> Vec<CollectorLogEntry> {
     let mut log = Vec::new();
 
     for warning in &report.warnings {
@@ -183,33 +205,37 @@ fn build_collector_diagnostics(report: &FontCheckReport) -> Vec<CollectorLogEntr
         .collect();
 
     for usage in &report.used_fonts {
-        let label = format_font_label(&usage.spec);
+        let label = format_font_label(&usage.spec, vi);
         if missing_font_set.contains(&usage.spec) {
-            push_log(
-                &mut log,
-                CollectorLogSeverity::Error,
-                format!(
-                    "Could not find font '{label}' (used on lines: {}).",
-                    format_line_sample(&usage.lines)
-                ),
-            );
+            let lines_s = format_line_sample(&usage.lines, vi);
+            let msg = if vi {
+                format!("Không tìm thấy phông '{label}' (dùng ở dòng: {lines_s}).")
+            } else {
+                format!("Could not find font '{label}' (used on lines: {lines_s}).")
+            };
+            push_log(&mut log, CollectorLogSeverity::Error, msg);
         } else if let Some(&missing_chars) = missing_glyph_map.get(&usage.spec) {
             let chars_str: String = missing_chars.iter().collect();
-            push_log(
-                &mut log,
-                CollectorLogSeverity::Error,
+            let lines_s = format_line_sample(&usage.lines, vi);
+            let msg = if vi {
                 format!(
-                    "Font '{label}' is missing {} glyph(s): {chars_str} (lines: {}).",
-                    missing_chars.len(),
-                    format_line_sample(&usage.lines)
-                ),
-            );
+                    "Phông '{label}' thiếu {} ký tự: {chars_str} (dòng: {lines_s}).",
+                    missing_chars.len()
+                )
+            } else {
+                format!(
+                    "Font '{label}' is missing {} glyph(s): {chars_str} (lines: {lines_s}).",
+                    missing_chars.len()
+                )
+            };
+            push_log(&mut log, CollectorLogSeverity::Error, msg);
         } else {
-            push_log(
-                &mut log,
-                CollectorLogSeverity::Info,
-                format!("Found font '{label}'."),
-            );
+            let msg = if vi {
+                format!("Đã tìm thấy phông '{label}'.")
+            } else {
+                format!("Found font '{label}'.")
+            };
+            push_log(&mut log, CollectorLogSeverity::Info, msg);
         }
     }
 
@@ -221,6 +247,7 @@ fn resolve_source_font_files(
     provider: &dyn FontFileProvider,
     action: CollectorAction,
     log: &mut Vec<CollectorLogEntry>,
+    vi: bool,
 ) -> Vec<PathBuf> {
     let missing_specs: HashSet<&FontSpec> = report.missing_fonts.iter().map(|u| &u.spec).collect();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -232,14 +259,13 @@ fn resolve_source_font_files(
         }
         let found = provider.font_files(&usage.spec);
         if found.is_empty() && action != CollectorAction::CheckOnly {
-            push_log(
-                log,
-                CollectorLogSeverity::Warning,
-                format!(
-                    "No font file path was returned for installed font '{}'.",
-                    format_font_label(&usage.spec)
-                ),
-            );
+            let label = format_font_label(&usage.spec, vi);
+            let msg = if vi {
+                format!("Không tìm thấy đường dẫn tệp cho phông '{label}'.")
+            } else {
+                format!("No font file path was returned for installed font '{label}'.")
+            };
+            push_log(log, CollectorLogSeverity::Warning, msg);
         }
         for path in found {
             if seen.insert(path.clone()) {
@@ -254,6 +280,7 @@ fn copy_font_files_to_dir(
     source_files: &[PathBuf],
     dest_dir: &Path,
     log: &mut Vec<CollectorLogEntry>,
+    vi: bool,
 ) -> Result<Vec<PathBuf>, FontsCollectorError> {
     fs::create_dir_all(dest_dir).map_err(|source| FontsCollectorError::Io {
         path: dest_dir.to_path_buf(),
@@ -269,15 +296,13 @@ fn copy_font_files_to_dir(
             path: target.clone(),
             source,
         })?;
-        push_log(
-            log,
-            CollectorLogSeverity::Info,
-            format!(
-                "Copied '{}' to '{}'.",
-                file_name.to_string_lossy(),
-                target.display()
-            ),
-        );
+        let fname = file_name.to_string_lossy();
+        let msg = if vi {
+            format!("Đã chép '{fname}' tới '{}'.", target.display())
+        } else {
+            format!("Copied '{fname}' to '{}'.", target.display())
+        };
+        push_log(log, CollectorLogSeverity::Info, msg);
         copied.push(target);
     }
     Ok(copied)
@@ -445,6 +470,23 @@ pub fn run_fonts_collector(
     destination: Option<&Path>,
     script_path: Option<&Path>,
 ) -> Result<CollectorResult, FontsCollectorError> {
+    run_fonts_collector_localized(script, provider, action, destination, script_path, false)
+}
+
+/// Runs Fonts Collector with English (`vi == false`) or Vietnamese (`vi == true`) diagnostic log
+/// lines.
+///
+/// # Errors
+/// Returns [`FontsCollectorError`] when required paths are missing, the script is unsaved for
+/// [`CollectorAction::CopyToScriptFolder`], or filesystem I/O fails.
+pub fn run_fonts_collector_localized(
+    script: &ScriptFile,
+    provider: &dyn FontFileProvider,
+    action: CollectorAction,
+    destination: Option<&Path>,
+    script_path: Option<&Path>,
+    vi: bool,
+) -> Result<CollectorResult, FontsCollectorError> {
     match action {
         CollectorAction::CheckOnly | CollectorAction::AttachToSubtitles => {}
         CollectorAction::CopyToFolder | CollectorAction::CopyToZip => {
@@ -460,8 +502,8 @@ pub fn run_fonts_collector(
     }
 
     let report = check_fonts(script, provider);
-    let mut log = build_collector_diagnostics(&report);
-    let source_files = resolve_source_font_files(&report, provider, action, &mut log);
+    let mut log = build_collector_diagnostics(&report, vi);
+    let source_files = resolve_source_font_files(&report, provider, action, &mut log, vi);
     let mut collected_files = Vec::new();
     let mut attached_fonts = Vec::new();
     let mut zip_path = None;
@@ -470,7 +512,7 @@ pub fn run_fonts_collector(
         CollectorAction::CheckOnly => {}
         CollectorAction::CopyToFolder => {
             let dest_dir = destination.ok_or(FontsCollectorError::MissingDestination)?;
-            collected_files = copy_font_files_to_dir(&source_files, dest_dir, &mut log)?;
+            collected_files = copy_font_files_to_dir(&source_files, dest_dir, &mut log, vi)?;
         }
         CollectorAction::CopyToScriptFolder => {
             let sp = script_path.ok_or(FontsCollectorError::ScriptNotSaved)?;
@@ -478,7 +520,7 @@ pub fn run_fonts_collector(
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            collected_files = copy_font_files_to_dir(&source_files, dest_dir, &mut log)?;
+            collected_files = copy_font_files_to_dir(&source_files, dest_dir, &mut log, vi)?;
         }
         CollectorAction::CopyToZip => {
             let dest = destination.ok_or(FontsCollectorError::MissingDestination)?;
@@ -490,11 +532,12 @@ pub fn run_fonts_collector(
             let entries = read_font_entries(&source_files)?;
             write_store_zip(&archive_path, &entries)?;
             for (name, _) in &entries {
-                push_log(
-                    &mut log,
-                    CollectorLogSeverity::Info,
-                    format!("Added '{name}' to '{}'.", archive_path.display()),
-                );
+                let msg = if vi {
+                    format!("Đã thêm '{name}' vào '{}'.", archive_path.display())
+                } else {
+                    format!("Added '{name}' to '{}'.", archive_path.display())
+                };
+                push_log(&mut log, CollectorLogSeverity::Info, msg);
             }
             collected_files = source_files;
             zip_path = Some(archive_path);
@@ -502,14 +545,18 @@ pub fn run_fonts_collector(
         CollectorAction::AttachToSubtitles => {
             let entries = read_font_entries(&source_files)?;
             for (name, bytes) in &entries {
-                push_log(
-                    &mut log,
-                    CollectorLogSeverity::Info,
+                let msg = if vi {
+                    format!(
+                        "Đã chuẩn bị phông '{name}' ({} byte) để đính kèm.",
+                        bytes.len()
+                    )
+                } else {
                     format!(
                         "Prepared font '{name}' ({} bytes) for attachment.",
                         bytes.len()
-                    ),
-                );
+                    )
+                };
+                push_log(&mut log, CollectorLogSeverity::Info, msg);
             }
             collected_files = source_files;
             attached_fonts = entries;
