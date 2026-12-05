@@ -481,6 +481,34 @@ impl EditorApp {
         );
     }
 
+    /// Scrolls the audio viewport to center `[s, e]` (or align its start with a small
+    /// margin when wider than the view), preserving the current horizontal zoom level.
+    pub(crate) fn center_audio_viewport_on_range(&mut self, s: i64, e: i64) {
+        let vp = &mut self.shell.audio.viewport;
+        let width_ms = f64::from(vp.width_px) * vp.ms_per_px;
+        let line_ms = (e - s).max(0) as f64;
+        let target_scroll = if line_ms <= width_ms {
+            let centre = (s + e) as f64 / 2.0;
+            (centre - width_ms / 2.0).max(0.0)
+        } else {
+            let margin_ms = (width_ms * 0.05).min(500.0);
+            (s as f64 - margin_ms).max(0.0)
+        };
+        vp.scroll_ms = target_scroll;
+        vp.target_scroll_ms = target_scroll;
+    }
+
+    /// Re-syncs audio selection, pre-warm decode request, and viewport scroll to the active
+    /// subtitle line after attaching audio.
+    pub(crate) fn sync_audio_selection_after_attach(&mut self) {
+        self.transport.last_active_line = None;
+        self.sync_audio_selection_from_active_line();
+        if self.shell.audio.auto_scroll {
+            let sel = self.shell.audio.active_selection;
+            self.center_audio_viewport_on_range(sel.start_ms, sel.end_ms);
+        }
+    }
+
     fn handle_audio_ready(&mut self, duration_ms: i64) {
         self.shell.audio_indexing_progress = None;
         let markers = std::mem::take(&mut self.shell.audio_markers);
@@ -488,6 +516,9 @@ impl EditorApp {
         self.shell.attach_audio(duration_ms, markers);
         self.shell.audio.link_zoom_volume = prev_link;
         self.rebuild_markers();
+        if self.transport.pending_audio.is_none() {
+            self.sync_audio_selection_after_attach();
+        }
         if let Some(range) = self.transport.pending_audio.take() {
             let start = self
                 .shell
@@ -1509,21 +1540,10 @@ impl EditorApp {
                     start_ms: s,
                     end_ms: e,
                 };
-                // Preserve the user's horizontal zoom level when moving between lines; scroll
-                // to centre the line when it fits in the view, or show its start with a small
-                // margin when the line is longer than the view.
-                let vp = &mut self.shell.audio.viewport;
-                let width_ms = f64::from(vp.width_px) * vp.ms_per_px;
-                let line_ms = (e - s).max(0) as f64;
-                let target_scroll = if line_ms <= width_ms {
-                    let centre = (s + e) as f64 / 2.0;
-                    (centre - width_ms / 2.0).max(0.0)
-                } else {
-                    let margin_ms = (width_ms * 0.05).min(500.0);
-                    (s as f64 - margin_ms).max(0.0)
-                };
-                vp.scroll_ms = target_scroll;
-                vp.target_scroll_ms = target_scroll;
+                self.center_audio_viewport_on_range(s, e);
+                if let Some(audio) = self.audio.as_ref() {
+                    audio.request_spectrum_audio(s);
+                }
                 if self.shell.video.auto_scroll_video
                     && !playing
                     && let Some(pb) = self.shell.playback.as_mut()
@@ -2051,6 +2071,94 @@ mod debounce_tests {
                 start_ms: 250,
                 end_ms: 1_000
             }]
+        );
+    }
+
+    struct PrewarmSpyAudio {
+        duration_ms: i64,
+        prewarm_requests: Arc<Mutex<Vec<i64>>>,
+    }
+
+    impl crate::media::AudioProvider for PrewarmSpyAudio {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn channels(&self) -> u16 {
+            2
+        }
+        fn duration_ms(&self) -> i64 {
+            self.duration_ms
+        }
+        fn read_mono_i16(&self, _: usize, _: usize, _: &mut Vec<i16>) {}
+        fn query_peaks_into(&self, _: i64, _: i64, _: usize, _: &mut Vec<audio_peaks::PeakBucket>) {
+        }
+        fn play(&mut self, _: i64, _: i64) {}
+        fn request_spectrum_audio(&self, center_ms: i64) {
+            self.prewarm_requests
+                .lock()
+                .expect("prewarm lock")
+                .push(center_ms);
+        }
+    }
+
+    #[test]
+    fn audio_ready_syncs_row1_selection_scroll_and_prewarms_decode() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\n\
+                   Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:58.52,0:00:58.87,Default,,0,0,0,,Line one\n\
+                   Dialogue: 0,0:01:05.00,0:01:07.00,Default,,0,0,0,,Line two\n";
+        let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(raw).value);
+        let prewarm_requests = Arc::new(Mutex::new(Vec::new()));
+        app.audio = Some(Box::new(PrewarmSpyAudio {
+            duration_ms: 120_000,
+            prewarm_requests: Arc::clone(&prewarm_requests),
+        }));
+        // Simulate a prior frame having synced Row 1 before Audio -> Open Audio finished.
+        app.transport.last_active_line = Some(0);
+        prewarm_requests.lock().expect("prewarm lock").clear();
+
+        app.handle_media_event(MediaEvent::AudioReady {
+            duration_ms: 120_000,
+        });
+
+        assert_eq!(
+            app.shell.audio.active_selection,
+            TimeRangeMs {
+                start_ms: 58_520,
+                end_ms: 58_870,
+            },
+            "AudioReady must re-sync active_selection to Row 1 instead of staying at 0..2000"
+        );
+        let vis = app.shell.audio.viewport.visible_range_ms();
+        assert!(
+            vis.start_ms <= 58_520 && vis.end_ms >= 58_870,
+            "AudioReady with auto_scroll must scroll Row 1 into view: {vis:?}"
+        );
+        assert_eq!(
+            *prewarm_requests.lock().expect("prewarm lock"),
+            vec![58_520],
+            "AudioReady must immediately pre-warm PriorityDecode at Row 1 start"
+        );
+
+        // Stepping to Row 2 via grid/frame tick also pre-warms Row 2 start.
+        app.select_line(1);
+        let ctx = egui::Context::default();
+        let clock = ManualClock(AtomicU64::new(0));
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(
+            app.shell.audio.active_selection,
+            TimeRangeMs {
+                start_ms: 65_000,
+                end_ms: 67_000,
+            }
+        );
+        assert_eq!(
+            prewarm_requests
+                .lock()
+                .expect("prewarm lock")
+                .last()
+                .copied(),
+            Some(65_000)
         );
     }
 

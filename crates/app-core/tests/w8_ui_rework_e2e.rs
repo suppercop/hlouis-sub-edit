@@ -325,3 +325,41 @@ fn e2e_video_playback_speed_up_to_4x_and_down_to_025x_syncs_playback() {
     assert!((app.shell.settings.playback_speed - 0.25).abs() < f64::EPSILON);
     assert!((app.shell.playback.as_ref().expect("playback").speed() - 0.25).abs() < f64::EPSILON);
 }
+
+#[test]
+fn e2e_karaoke_templater_runs_without_doctor_abort_by_default_and_respects_opt_in_doctor() {
+    let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+               [V4+ Styles]\n\
+               Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+               Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+               [Events]\n\
+               Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+               Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{\\\\pos($center,$middle)}!syl.text!\n\
+               Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}A{\\k50}B\n";
+    let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+    assert!(
+        !app.shell.dialogs.kara_run_doctor_first,
+        "Apply Karaoke Template must default kara_run_doctor_first to false"
+    );
+
+    // Default 1st-click execution proceeds cleanly despite harmless `\\` lint error.
+    app.execute_command("automation/kara_templater/apply")
+        .expect("karaoke templater must not abort by default");
+    let fx_count = app
+        .shell
+        .doc
+        .script()
+        .events()
+        .filter(|e| e.kind() == EventKind::Dialogue && e.effect() == "fx")
+        .count();
+    assert!(fx_count > 0, "expected generated fx lines, got {fx_count}");
+
+    // Opt-in Template Doctor pre-check still aborts cleanly when explicitly checked.
+    app.execute_command("edit/undo").expect("undo fx");
+    app.shell.dialogs.kara_run_doctor_first = true;
+    let err = app.execute_command("automation/kara_templater/apply");
+    assert!(
+        err.is_err(),
+        "opt-in kara_run_doctor_first = true must still abort on Template Doctor lint errors"
+    );
+}

@@ -1036,6 +1036,8 @@ impl EditorApp {
         self.shell.audio.link_zoom_volume = prev_link;
         self.audio = Some(Box::new(wav));
         self.audio_path = Some(wav_path.to_path_buf());
+        self.rebuild_markers();
+        self.sync_audio_selection_after_attach();
         self.vad_cache.clear();
         self.maybe_kickoff_vad_for_audio();
         Ok(())
@@ -1288,6 +1290,9 @@ impl EditorApp {
                 self.shell.audio.start_snapped_keyframe_ms = None;
                 self.shell.audio.end_snapped_keyframe_ms = None;
                 self.shell.dialogue_timing.select_line(active, ev);
+                if let Some(audio) = self.audio.as_ref() {
+                    audio.request_spectrum_audio(s);
+                }
             }
         }
     }

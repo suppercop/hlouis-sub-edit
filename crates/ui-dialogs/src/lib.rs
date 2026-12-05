@@ -568,7 +568,7 @@ impl DialogHostState {
             kara_template_count: 0,
             kara_code_count: 0,
             kara_keep_templates: true,
-            kara_run_doctor_first: true,
+            kara_run_doctor_first: false,
             kara_last_log: "Ready to execute karaoke templates.".to_owned(),
             template_diags: Vec::new(),
             audio_eq_ui: AudioEqUiState::default(),
@@ -2971,5 +2971,13 @@ mod tests {
             (r"{\pos(100,200)}{\fad(10,10)}", r"Hello {\i1}world")
         );
         assert_eq!(split_leading_override_tags("{unclosed"), ("", "{unclosed"));
+    }
+
+    #[test]
+    fn dialog_host_state_defaults_kara_run_doctor_first_to_false() {
+        assert!(
+            !DialogHostState::default().kara_run_doctor_first,
+            "Karaoke Templater must run without Template Doctor aborting by default"
+        );
     }
 }
