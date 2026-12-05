@@ -1801,3 +1801,151 @@ fn cached_reopen_mp4_header_fast_path_preserves_video_and_audio_parity() {
     let cached_a = BestSourceAudio::open_cached_only(&clip, &bs_opts).expect("cached mp4 audio");
     assert_eq!(cached_a.audio_info().num_samples, expected_samples);
 }
+
+#[test]
+fn quick_video_d3d11_strictly_increasing_seeks_and_non_monotonic_fallback() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("quick-d3d11-strict-pts");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let path = dir.join("gop48.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25",
+        "-frames:v",
+        "160",
+        "-c:v",
+        "libopenh264",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "48",
+        path.to_str().expect("fixture path"),
+    ]);
+
+    let bs = open_bs(&path);
+    let map = bs.time_map().expect("bs time_map").clone();
+    let raw_pts = bs.info().frame_pts_ms.clone();
+
+    let mut quick = QuickVideo::open(&path, -1, 0).expect("quick open");
+    assert!(
+        quick
+            .apply_packet_map(map.clone(), &raw_pts, (1, 1000))
+            .expect("apply strictly increasing packet map")
+    );
+
+    if let Ok(Some(f0)) = quick.decode_d3d11(0) {
+        assert_eq!((f0.width, f0.height, f0.pts_ms), (160, 120, raw_pts[0]));
+        // Cold GOP seeks + short-forward catchups (>=10 frames SkipNonRefD3D11 & <10 frames SkipFrames).
+        for &target in &[150, 43, 55, 60, 61, 136, 0, 96, 110] {
+            let disp = quick
+                .decode_d3d11(target)
+                .expect("D3D11VA strict-PTS seek")
+                .expect("exact D3D11VA display frame");
+            assert_eq!(
+                (disp.width, disp.height, disp.pts_ms),
+                (160, 120, raw_pts[target]),
+                "d3d11 strict seek frame {target}"
+            );
+        }
+
+        // Flip StrictlyIncreasing off via duplicate PTS on an unvisited trailing frame, then seek safely.
+        let mut non_mono_pts = raw_pts.clone();
+        non_mono_pts[159] = non_mono_pts[158];
+        assert!(
+            quick
+                .apply_packet_map(map, &non_mono_pts, (1, 1000))
+                .expect("apply non-monotonic packet map")
+        );
+        for &target in &[136, 43, 55, 96] {
+            let disp = quick
+                .decode_d3d11(target)
+                .expect("D3D11VA fallback seek")
+                .expect("exact D3D11VA display frame on non-monotonic fallback");
+            assert_eq!(
+                (disp.width, disp.height, disp.pts_ms),
+                (160, 120, raw_pts[target]),
+                "d3d11 fallback seek frame {target}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mpeg2_open_gop_d3d11_and_sw_seeks_match_sequential() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("mpeg2-open-gop");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let path = dir.join("interlaced.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=30",
+        "-frames:v",
+        "90",
+        "-c:v",
+        "mpeg2video",
+        "-flags",
+        "+ilme+ildct",
+        "-g",
+        "15",
+        "-bf",
+        "2",
+        "-pix_fmt",
+        "yuv420p",
+        path.to_str().expect("fixture path"),
+    ]);
+
+    let cache_dir = dir.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let opts = BestSourceOptions {
+        cache: IndexCache::Dir(cache_dir),
+        ..BestSourceOptions::default()
+    };
+    let mut seq =
+        BestSourceProvider::open_with_progress(&path, &opts, &AtomicBool::new(false), |_, _| {})
+            .expect("initial mpeg2 open");
+    let total = seq.info().num_frames;
+    assert_eq!(total, 90);
+    let mut rgba = Vec::new();
+    let mut ref_frames = Vec::with_capacity(total);
+    for frame in 0..total {
+        let pts = seq
+            .decode_frame_into(frame, &mut rgba)
+            .expect("sequential mpeg2 frame");
+        ref_frames.push((pts, checksum(&rgba)));
+    }
+    drop(seq);
+
+    let mut seek = BestSourceProvider::open_cached_only(&path, &opts).expect("open cached mpeg2");
+    for &target in &[0, 14, 15, 30, 43, 60, 75, 29, 44] {
+        let pts = seek
+            .decode_frame_into(target, &mut rgba)
+            .expect("software mpeg2 seek");
+        assert_eq!(
+            (pts, checksum(&rgba)),
+            ref_frames[target],
+            "sw mpeg2 frame {target}"
+        );
+    }
+
+    if let Ok(d0) = seek.decode_d3d11(0) {
+        assert_eq!(d0.pts_ms, ref_frames[0].0);
+        for &target in &[14, 15, 30, 43, 60, 75, 43, 14] {
+            let disp = seek.decode_d3d11(target).expect("D3D11VA mpeg2 seek");
+            assert_eq!(
+                (disp.width, disp.height, disp.pts_ms),
+                (160, 120, ref_frames[target].0),
+                "d3d11 mpeg2 frame {target}"
+            );
+        }
+    }
+}

@@ -234,12 +234,17 @@ const SURROUND_SIDE_CROSSFEED: f32 = 0.15;
 const SURROUND_WASAPI_TRIM: f32 = 0.87;
 /// Gain applied to calibrated surround downmix feeding Windows Spatial Audio static beds (`+1.90 dB`).
 const SURROUND_SPATIAL_BED_GAIN: f32 = 1.245;
-/// Pre-compensation scaling on stereo `Side = 0.5 * (L - R)` before Windows Spatial Audio
-/// crosstalk canceller (`75%` reduction in crosstalk leakage and speaker widener skew).
+/// Pre-compensation scaling on stereo `Side = 0.5 * (L - R)` for spatial stereo bed test.
+#[cfg(test)]
 const SPATIAL_STEREO_SIDE_GAIN: f32 = 0.25;
-/// Gain applied to native 2-ch stereo static beds under Windows Spatial Audio (`+1.73 dB`)
-/// to compensate `ISpatialAudioClient` bed level vs `IAudioClient3`.
+/// Spatial audio static bed gain for native 2-ch stereo test coverage.
+#[cfg(test)]
 const SPATIAL_STEREO_BED_GAIN: f32 = 1.22;
+
+#[inline]
+const fn should_use_spatial_audio(options: OutputOptions, channels: u16) -> bool {
+    options.spatial_audio && channels > 2
+}
 
 #[inline]
 fn apply_mid_side_shaping(interleaved_stereo: &mut [f32], side_scale: f32, trim: f32) {
@@ -425,13 +430,12 @@ impl PcmSource for CalibratedSurroundDownmixSource {
     }
 }
 
-/// Pre-compensates native `2`-ch stereo sources feeding Windows Spatial Audio (`ISpatialAudioClient`)
-/// in-place (`0` allocations): preserves `Mid` at `1.0` and scales `Side` by
-/// [`SPATIAL_STEREO_SIDE_GAIN`] so speaker crosstalk cancellation keeps balanced `L/R` & `Mid`.
+#[cfg(test)]
 struct SpatialStereoSource {
     inner: Arc<dyn PcmSource>,
 }
 
+#[cfg(test)]
 impl SpatialStereoSource {
     fn wrap(source: Arc<dyn PcmSource>) -> Arc<dyn PcmSource> {
         if source.channels() == 2 {
@@ -442,6 +446,7 @@ impl SpatialStereoSource {
     }
 }
 
+#[cfg(test)]
 impl PcmSource for SpatialStereoSource {
     fn sample_rate(&self) -> u32 {
         self.inner.sample_rate()
@@ -484,11 +489,11 @@ impl AudioOutput {
 
     /// Opens the default output device with explicit [`OutputOptions`].
     ///
-    /// When `options.spatial_audio` is `true` and `source.channels() >= 2`, attempts Windows Spatial
-    /// Audio (`ISpatialAudioClient`) first (with calibrated surround downmix for `> 2` ch or
-    /// loudness-matched stereo bed compensation for native `2` ch) and falls back transparently
-    /// to standard WASAPI (`WasapiLowLatencyStream` / `cpal`) when spatial audio is disabled or
-    /// unavailable (keeps `Mono` directly on standard WASAPI).
+    /// When `options.spatial_audio` is `true` and `source.channels() > 2`, attempts Windows Spatial
+    /// Audio (`ISpatialAudioClient`) first with calibrated surround downmix and falls back
+    /// transparently to standard WASAPI (`WasapiLowLatencyStream` / `cpal`) when spatial audio is
+    /// disabled or unavailable. `Mono` (`1` ch) and `Stereo` (`2` ch) always route directly to
+    /// `WasapiLowLatencyStream` (`IAudioClient3`) / `cpal` for minimum seek latency.
     ///
     /// # Errors
     /// See [`AudioOutput::open_default`].
@@ -505,20 +510,13 @@ impl AudioOutput {
             Arc::clone(&source)
         };
 
-        if options.spatial_audio && source.channels() >= 2 {
-            let (spatial_source, bed_gain) = if is_surround {
-                (
-                    CalibratedSurroundDownmixSource::wrap(source, 1.0),
-                    SURROUND_SPATIAL_BED_GAIN,
-                )
-            } else {
-                (SpatialStereoSource::wrap(source), SPATIAL_STEREO_BED_GAIN)
-            };
+        if should_use_spatial_audio(options, source.channels()) {
+            let spatial_source = CalibratedSurroundDownmixSource::wrap(source, 1.0);
             if let Some((spatial, sinfo)) = ffi::SpatialAudioStream::try_open(
                 spatial_source,
                 Arc::clone(&wasapi_source),
                 Arc::clone(&shared),
-                bed_gain,
+                SURROUND_SPATIAL_BED_GAIN,
             ) {
                 let info = OutputInfo {
                     device_name: "Windows Spatial Audio".to_owned(),
@@ -1352,5 +1350,23 @@ mod tests {
         assert!((lr[0] + SPATIAL_STEREO_SIDE_GAIN).abs() < 1e-6);
         assert!((lr[1] - SPATIAL_STEREO_SIDE_GAIN).abs() < 1e-6);
         assert!(lr.iter().all(|v| v.abs() <= 1.0));
+    }
+
+    #[test]
+    fn spatial_audio_routing_applies_only_to_surround_channels() {
+        let on = OutputOptions {
+            spatial_audio: true,
+        };
+        let off = OutputOptions {
+            spatial_audio: false,
+        };
+        assert!(!should_use_spatial_audio(on, 0));
+        assert!(!should_use_spatial_audio(on, 1));
+        assert!(!should_use_spatial_audio(on, 2));
+        assert!(should_use_spatial_audio(on, 6));
+        assert!(should_use_spatial_audio(on, 8));
+        assert!(!should_use_spatial_audio(off, 1));
+        assert!(!should_use_spatial_audio(off, 2));
+        assert!(!should_use_spatial_audio(off, 6));
     }
 }

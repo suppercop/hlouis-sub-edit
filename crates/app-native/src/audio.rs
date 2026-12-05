@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 const BLOCK_FRAMES: usize = audio_peaks::QUARTER_BLOCK_FRAMES;
 /// Number of contiguous `BLOCK_FRAMES` blocks decoded before emitting the very first `Msg::Loaded`
-/// UI snapshot (`3 * 65_536 = 196,608` frames ~ `4.10 s` at 48 kHz), avoiding tiny provisional passes.
-const STREAM_FIRST_PAINT_BLOCKS: usize = 3;
+/// UI snapshot (`2 * 65_536 = 131,072` frames ~ `2.73 s` at 48 kHz) for fast cold waveform open.
+const STREAM_FIRST_PAINT_BLOCKS: usize = 2;
 /// Number of sequential `BLOCK_FRAMES` blocks covering the initial default waveform viewport
 /// (~10.9 s at 48 kHz). Urgent UI refreshes stay active, preview priority opens are suppressed,
 /// and background `PriorityDecode::preopen` / audio output init defer until this window finishes.
@@ -2679,6 +2679,7 @@ mod tests {
 
     #[test]
     fn streaming_fill_emits_loaded_after_first_paint_blocks_and_defers_output_init() {
+        assert_eq!(STREAM_FIRST_PAINT_BLOCKS, 2);
         let total_blocks = INITIAL_WAVEFORM_BLOCKS + 1;
         let total_samples = (total_blocks * BLOCK_FRAMES) as u64;
         let info = test_audio_info(1, total_samples);

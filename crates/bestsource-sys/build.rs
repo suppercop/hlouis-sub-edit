@@ -225,7 +225,7 @@ fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
         "    return GetHash(Frame);",
-        "    if (bs_shim_hooks::D3D11Device()) {\n        std::array<uint8_t, HashSize> Result{};\n        if (Frame && !Frame->data[0] && Frame->pts != AV_NOPTS_VALUE &&\n            bs_d3d11_anchor::g_lookup_fn &&\n            bs_d3d11_anchor::g_lookup_fn(bs_d3d11_anchor::g_lookup_ctx, Frame->pts, Result.data(), Result.size())) {\n            return Result;\n        }\n        const auto Hash = bs_shim_hooks::HashD3D11Readback(Frame);\n        static_assert(sizeof(Result) == sizeof(Hash));\n        memcpy(Result.data(), &Hash, sizeof(Hash));\n        return Result;\n    }\n    return GetHash(Frame);",
+        "    if (bs_shim_hooks::D3D11Device()) {\n        std::array<uint8_t, HashSize> Result{};\n        if (Frame && Frame->pts != AV_NOPTS_VALUE &&\n            bs_d3d11_anchor::g_lookup_fn &&\n            bs_d3d11_anchor::g_lookup_fn(bs_d3d11_anchor::g_lookup_ctx, Frame->pts, Result.data(), Result.size())) {\n            return Result;\n        }\n        const auto Hash = bs_shim_hooks::HashD3D11Readback(Frame);\n        static_assert(sizeof(Result) == sizeof(Hash));\n        memcpy(Result.data(), &Hash, sizeof(Hash));\n        return Result;\n    }\n    return GetHash(Frame);",
         "D3D11VA software-index hash",
     );
     patch_once(
@@ -237,7 +237,7 @@ fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
         "        if (RecordBadLocation)\n",
-        "        if (bs_shim_hooks::D3D11Device())\n            throw BestSourceHWDecoderException(\"D3D11VA could not identify the indexed seek position\");\n        if (RecordBadLocation)\n",
+        "        if (bs_shim_hooks::D3D11Device() && (!RecordBadLocation || Depth >= 2))\n            throw BestSourceHWDecoderException(\"D3D11VA could not identify the indexed seek position\");\n        if (RecordBadLocation)\n",
         "D3D11VA seek mismatch",
     );
     patch_once(

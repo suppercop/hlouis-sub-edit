@@ -176,7 +176,18 @@ struct PartialIndexData {
     std::mutex Mu;
     std::vector<int64_t> Pts;
     std::vector<int64_t> Keyframes;
+    bool StrictlyIncreasing = true;
 };
+
+static bool IsPtsStrictlyIncreasing(const std::vector<int64_t> &pts) noexcept {
+    if (pts.empty() || pts[0] == AV_NOPTS_VALUE)
+        return false;
+    for (size_t i = 1; i < pts.size(); ++i) {
+        if (pts[i] == AV_NOPTS_VALUE || pts[i] <= pts[i - 1])
+            return false;
+    }
+    return true;
+}
 
 // Double-buffered persistent D3D11 staging textures for low-stall NV12/P010 readbacks.
 class D3D11StagingReadback {
@@ -831,6 +842,8 @@ void OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept {
         try {
             std::lock_guard<std::mutex> Lock(Sink->Mu);
             const int64_t Idx = static_cast<int64_t>(Sink->Pts.size());
+            Sink->StrictlyIncreasing = Sink->StrictlyIncreasing && pts != AV_NOPTS_VALUE &&
+                                       (Sink->Pts.empty() || pts > Sink->Pts.back());
             Sink->Pts.push_back(pts);
             if (keyframe)
                 Sink->Keyframes.push_back(Idx);
@@ -1159,6 +1172,7 @@ extern "C" int bs_video_open_with_partial_and_scene(const char *path_utf8, int t
         std::lock_guard<std::mutex> Lock(Sink->Mu);
         Sink->Pts.clear();
         Sink->Keyframes.clear();
+        Sink->StrictlyIncreasing = true;
     }
     ProgressCtx Ctx{progress, progress_user};
     int R = Guard(err, err_len, [&]() -> int {
@@ -1655,6 +1669,16 @@ extern "C" int bs_partial_index_append(bs_partial_index *index, size_t start, co
         std::lock_guard<std::mutex> lock(data->Mu);
         if (data->Pts.size() != start)
             return BS_ERR;
+        bool inc = data->StrictlyIncreasing;
+        int64_t prev = data->Pts.empty() ? 0 : data->Pts.back();
+        bool has_prev = !data->Pts.empty();
+        for (size_t i = 0; i < count && inc; ++i) {
+            const int64_t p = pts[i];
+            inc = p != AV_NOPTS_VALUE && (!has_prev || p > prev);
+            prev = p;
+            has_prev = true;
+        }
+        data->StrictlyIncreasing = inc;
         data->Pts.insert(data->Pts.end(), pts, pts + count);
         data->Keyframes.insert(data->Keyframes.end(), keys, keys + key_count);
         return BS_OK;
@@ -1668,11 +1692,20 @@ extern "C" int bs_partial_index_replace(bs_partial_index *index, const int64_t *
     return Guard(nullptr, 0, [&]() -> int {
         std::vector<int64_t> timestamps(pts, pts + count);
         std::vector<int64_t> keyframes(keys, keys + key_count);
+        const bool inc = IsPtsStrictlyIncreasing(timestamps);
         std::lock_guard<std::mutex> lock(index->Data->Mu);
         index->Data->Pts.swap(timestamps);
         index->Data->Keyframes.swap(keyframes);
+        index->Data->StrictlyIncreasing = inc;
         return BS_OK;
     });
+}
+
+extern "C" int bs_partial_index_strictly_increasing(const bs_partial_index *index) {
+    if (!index || !index->Data)
+        return 0;
+    std::lock_guard<std::mutex> lock(index->Data->Mu);
+    return (!index->Data->Pts.empty() && index->Data->StrictlyIncreasing) ? 1 : 0;
 }
 
 struct bs_stream_audio {
@@ -2116,14 +2149,19 @@ struct bs_quick {
 
     struct PartialSnapshot {
         bool IsExact = false;
+        bool StrictlyIncreasing = false;
+        bool HasSkipMargin = false;
         int64_t TargetPts = AV_NOPTS_VALUE;
+        int64_t MarginPts = AV_NOPTS_VALUE;
+        int64_t PrevTargetPts = AV_NOPTS_VALUE;
         int64_t LastIndexedIdx = -1;
         int64_t LastIndexedPts = AV_NOPTS_VALUE;
         int64_t CandidateKfPts[8] = {};
         size_t NumCandidates = 0;
     };
 
-    static PartialSnapshot Snapshot(int64_t N, const std::vector<int64_t> &pts, const std::vector<int64_t> &keys) {
+    static PartialSnapshot Snapshot(int64_t N, const std::vector<int64_t> &pts, const std::vector<int64_t> &keys,
+                                    bool strictly_increasing) {
         PartialSnapshot S;
         const size_t Count = pts.size();
         for (size_t Back = 0; Back < Count && Back < 16; Back++) {
@@ -2137,6 +2175,12 @@ struct bs_quick {
         if (N >= 0 && static_cast<size_t>(N) < Count && pts[static_cast<size_t>(N)] != AV_NOPTS_VALUE) {
             S.IsExact = true;
             S.TargetPts = pts[static_cast<size_t>(N)];
+            S.StrictlyIncreasing = strictly_increasing;
+            if (strictly_increasing && N >= 10) {
+                S.HasSkipMargin = true;
+                S.MarginPts = pts[static_cast<size_t>(N - 8)];
+                S.PrevTargetPts = pts[static_cast<size_t>(N - 1)];
+            }
             auto It = std::upper_bound(keys.begin(), keys.end(), N);
             while (It != keys.begin() && S.NumCandidates < 7) {
                 --It;
@@ -2167,9 +2211,10 @@ struct bs_quick {
         if (Partial) {
             std::lock_guard<std::mutex> Lock(Partial->Mu);
             if (!Partial->Pts.empty())
-                return Snapshot(N, Partial->Pts, Partial->Keyframes);
+                return Snapshot(N, Partial->Pts, Partial->Keyframes, Partial->StrictlyIncreasing);
         }
-        return LinearPtsOrdered ? Snapshot(N, LinearPts, LinearKeys) : PartialSnapshot{};
+        return LinearPtsOrdered ? Snapshot(N, LinearPts, LinearKeys, LinearPtsOrdered && !LinearPts.empty())
+                                : PartialSnapshot{};
     }
 
     void ReopenDecoder() {
@@ -2185,8 +2230,12 @@ struct bs_quick {
                 return false;
             const int64_t P = PtsOf(F);
             if (P == TargetPts) {
-                Keep(F, N, true);
-                return true;
+                if (F->data[0] != nullptr) {
+                    Keep(F, N, true);
+                    return true;
+                }
+                av_frame_free(&F);
+                return false;
             }
             if (P != AV_NOPTS_VALUE && P > TargetPts) {
                 av_frame_free(&F);
@@ -2198,12 +2247,20 @@ struct bs_quick {
 
     bool GetExact(int64_t N, const PartialSnapshot &S) {
         /* Sequential or short forward step from an already-exact decoder position needs no seek. */
-        if (Last && LastExact && N > LastN && N - LastN <= 48) {
+        if (Last && Last->data[0] && LastExact && N > LastN && N - LastN <= 48) {
             // During hardware catch-up, decode skipped frames without transferring them to the CPU.
             // A packet-count mismatch is handled by the exact PTS check and the seek below.
-            if ((!bs_shim_hooks::D3D11Device() || Dec->SkipFrames(N - LastN - 1)) &&
-                DecodeForwardExact(N, S.TargetPts))
+            if (bs_shim_hooks::D3D11Device() && S.StrictlyIncreasing && S.HasSkipMargin && N - LastN >= 10) {
+                if (Dec->SkipNonRefD3D11(S.MarginPts, S.PrevTargetPts, N)) {
+                    if (DecodeForwardExact(N, S.TargetPts))
+                        return true;
+                } else {
+                    ReopenDecoder();
+                }
+            } else if ((!bs_shim_hooks::D3D11Device() || Dec->SkipFrames(N - LastN - 1)) &&
+                       DecodeForwardExact(N, S.TargetPts)) {
                 return true;
+            }
         }
         for (size_t i = 0; i < S.NumCandidates; i++) {
             if (!Dec->Seek(S.CandidateKfPts[i]))
@@ -2216,14 +2273,41 @@ struct bs_quick {
                 av_frame_free(&F);
                 continue;
             }
+            if (bs_shim_hooks::D3D11Device() && S.StrictlyIncreasing && S.HasSkipMargin &&
+                P != AV_NOPTS_VALUE && P < S.MarginPts) {
+                av_frame_free(&F);
+                if (Dec->SkipNonRefD3D11(S.MarginPts, S.PrevTargetPts, N)) {
+                    AVFrame *Target = Dec->GetNextFrame();
+                    if (Target && PtsOf(Target) == S.TargetPts && Target->data[0] != nullptr) {
+                        Keep(Target, N, true);
+                        return true;
+                    }
+                    av_frame_free(&Target);
+                }
+                ReopenDecoder();
+                if (!Dec->Seek(S.CandidateKfPts[i]))
+                    continue;
+                F = Dec->GetNextFrame();
+                if (!F)
+                    continue;
+                P = PtsOf(F);
+                if (P != AV_NOPTS_VALUE && P > S.TargetPts) {
+                    av_frame_free(&F);
+                    continue;
+                }
+            }
             while (true) {
                 P = PtsOf(F);
                 if (P == S.TargetPts) {
-                    Keep(F, N, true);
-                    return true;
+                    if (F->data[0] != nullptr) {
+                        Keep(F, N, true);
+                        return true;
+                    }
+                    av_frame_free(&F);
+                    break;
                 }
                 if (P != AV_NOPTS_VALUE && P > S.TargetPts) {
-                    if (i + 1 == S.NumCandidates) {
+                    if (i + 1 == S.NumCandidates && F->data[0] != nullptr) {
                         Keep(F, N, false);
                         return true;
                     }
@@ -2232,7 +2316,7 @@ struct bs_quick {
                 }
                 AVFrame *Next = Dec->GetNextFrame();
                 if (!Next) {
-                    if (i + 1 == S.NumCandidates) {
+                    if (i + 1 == S.NumCandidates && F->data[0] != nullptr) {
                         Keep(F, N, false);
                         return true;
                     }
@@ -2271,7 +2355,7 @@ struct bs_quick {
 
     void Get(int64_t N) {
         const PartialSnapshot S = SnapshotPartial(N);
-        if (Last && LastN == N && (!S.IsExact || (LastExact && PtsOf(Last) == S.TargetPts)))
+        if (Last && Last->data[0] && LastN == N && (!S.IsExact || (LastExact && PtsOf(Last) == S.TargetPts)))
             return;
         if (S.IsExact) {
             Linear = false;
@@ -2488,7 +2572,7 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         if (!q || !out)
             throw BestSourceException("null D3D11VA argument");
         *out = {};
-        if (n == 0 && !q->Display && q->Last && q->LastN == 0 &&
+        if (n == 0 && !q->Display && q->Last && q->Last->data[0] && q->LastN == 0 &&
             q->Last->width == q->Width && q->Last->height == q->Height) {
             const auto Timing = q->SnapshotPartial(0);
             if ((!Timing.IsExact || bs_quick::PtsOf(q->Last) == Timing.TargetPts) &&
@@ -2503,8 +2587,8 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
                 throw BestSourceHWDecoderException("could not create a D3D11VA preview device");
         }
         bool Reset = false;
-        ScopedDisplayDecoder Scope(q->D3D11, Reset);
         if (!q->Display) {
+            ScopedDisplayDecoder InitScope(q->D3D11, Reset);
             ScopedVideoCacheProbe VideoProbe;
             auto Display = std::make_unique<bs_quick>();
             Display->SourcePath = q->SourcePath;
@@ -2515,8 +2599,10 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
             Display->Partial = q->Partial;
             Display->ReopenDecoder();
             AVFrame *First = Display->Dec->GetNextFrame();
-            if (!First)
+            if (!First || !First->data[0]) {
+                av_frame_free(&First);
                 throw BestSourceHWDecoderException("could not decode the first D3D11VA preview frame");
+            }
             Display->Keep(First, 0, bs_quick::PtsOf(First) == q->FirstPTS);
             q->DisplayBudget.Open(q->D3D11);
             q->Display = std::move(Display);
@@ -2525,11 +2611,15 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         const auto Timing = Display.SnapshotPartial(n);
         if (!Timing.IsExact)
             return BS_OK;
-        if (!(Display.Last && Display.LastN == n && bs_quick::PtsOf(Display.Last) == Timing.TargetPts) &&
-            !Display.GetExact(n, Timing))
-            return BS_OK;
+        if (!(Display.Last && Display.LastN == n && Display.Last->data[0] &&
+              bs_quick::PtsOf(Display.Last) == Timing.TargetPts)) {
+            ScopedDisplayDecoder SeekScope(q->D3D11, Reset, -1, nullptr, Timing.TargetPts,
+                                           Timing.StrictlyIncreasing);
+            if (!Display.GetExact(n, Timing))
+                return BS_OK;
+        }
         const AVFrame *Frame = Display.Last;
-        if (!Frame || bs_quick::PtsOf(Frame) != Timing.TargetPts)
+        if (!Frame || !Frame->data[0] || bs_quick::PtsOf(Frame) != Timing.TargetPts)
             return BS_OK; // The packet target has no matching decoded frame.
         if ((Frame->format != AV_PIX_FMT_NV12 && Frame->format != AV_PIX_FMT_P010LE) ||
             Frame->width != q->Width || Frame->height != q->Height)

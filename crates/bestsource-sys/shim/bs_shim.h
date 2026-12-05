@@ -190,6 +190,7 @@ int bs_partial_index_append(bs_partial_index *index, size_t start, const int64_t
                             size_t count, const int64_t *keys, size_t key_count);
 int bs_partial_index_replace(bs_partial_index *index, const int64_t *pts, size_t count,
                              const int64_t *keys, size_t key_count);
+int bs_partial_index_strictly_increasing(const bs_partial_index *index);
 int bs_quick_last_exact(const bs_quick *q, int64_t frame);
 
 int bs_quick_enable_keyframe_preview(bs_quick *q);

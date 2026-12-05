@@ -337,6 +337,7 @@ unsafe extern "C" {
         keys: *const i64,
         key_count: usize,
     ) -> c_int;
+    pub fn bs_partial_index_strictly_increasing(index: *const bs_partial_index) -> c_int;
     pub fn bs_quick_enable_keyframe_preview(q: *mut bs_quick) -> c_int;
     pub fn bs_quick_last_exact(q: *const bs_quick, frame: i64) -> c_int;
     pub fn bs_stream_audio_open(
@@ -823,5 +824,98 @@ mod tests {
         // SAFETY: `bs_version` has no preconditions.
         let v = unsafe { super::bs_version() };
         assert_eq!(v, 2300);
+    }
+
+    #[test]
+    fn partial_index_tracks_strictly_increasing_pts_across_append_and_replace() {
+        // SAFETY: `bs_partial_index_*` operates on an isolated handle owned by this test.
+        unsafe {
+            use std::ptr::null;
+
+            let idx = super::bs_partial_index_create();
+            assert!(!idx.is_null());
+            assert_eq!(super::bs_partial_index_strictly_increasing(idx), 0);
+
+            // Ascending append stays strictly increasing.
+            let pts_ok = [0i64, 42, 83, 125];
+            let keys = [0i64];
+            assert_eq!(
+                super::bs_partial_index_append(
+                    idx,
+                    0,
+                    pts_ok.as_ptr(),
+                    pts_ok.len(),
+                    keys.as_ptr(),
+                    keys.len()
+                ),
+                0
+            );
+            assert_eq!(super::bs_partial_index_strictly_increasing(idx), 1);
+
+            // Appending a duplicate timestamp flips StrictlyIncreasing off permanently until replace/clear.
+            let pts_dup = [125i64, 167];
+            assert_eq!(
+                super::bs_partial_index_append(idx, 4, pts_dup.as_ptr(), pts_dup.len(), null(), 0),
+                0
+            );
+            assert_eq!(super::bs_partial_index_strictly_increasing(idx), 0);
+
+            // Empty replace stays false; strictly increasing replace restores true.
+            assert_eq!(
+                super::bs_partial_index_replace(idx, null(), 0, null(), 0),
+                0
+            );
+            assert_eq!(super::bs_partial_index_strictly_increasing(idx), 0);
+
+            let rep_ok = [10i64, 20, 30];
+            assert_eq!(
+                super::bs_partial_index_replace(
+                    idx,
+                    rep_ok.as_ptr(),
+                    rep_ok.len(),
+                    keys.as_ptr(),
+                    1
+                ),
+                0
+            );
+            assert_eq!(super::bs_partial_index_strictly_increasing(idx), 1);
+
+            // Append AV_NOPTS_VALUE resets flag to 0.
+            let nopts = [i64::MIN];
+            assert_eq!(
+                super::bs_partial_index_append(idx, 3, nopts.as_ptr(), 1, null(), 0),
+                0
+            );
+            assert_eq!(super::bs_partial_index_strictly_increasing(idx), 0);
+
+            // Replace containing AV_NOPTS_VALUE or non-increasing step is 0.
+            let rep_nopts = [10i64, i64::MIN, 30];
+            assert_eq!(
+                super::bs_partial_index_replace(
+                    idx,
+                    rep_nopts.as_ptr(),
+                    rep_nopts.len(),
+                    keys.as_ptr(),
+                    1
+                ),
+                0
+            );
+            assert_eq!(super::bs_partial_index_strictly_increasing(idx), 0);
+
+            let rep_desc = [10i64, 30, 20];
+            assert_eq!(
+                super::bs_partial_index_replace(
+                    idx,
+                    rep_desc.as_ptr(),
+                    rep_desc.len(),
+                    keys.as_ptr(),
+                    1
+                ),
+                0
+            );
+            assert_eq!(super::bs_partial_index_strictly_increasing(idx), 0);
+
+            super::bs_partial_index_free(idx);
+        }
     }
 }
