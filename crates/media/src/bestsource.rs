@@ -2,7 +2,7 @@
 
 use crate::ffi::bestsource::{self as raw, OpenArgs, PartialIndex, RawBsAudio, RawBsVideo};
 use crate::provider::{AudioInfo, AudioProvider, ProviderKind, VideoProvider};
-use crate::{MediaError, VideoInfo, pts_to_ms_rounded};
+use crate::{MediaError, VideoFrameProps, VideoInfo, VideoStreamMetadata, pts_to_ms_rounded};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -71,6 +71,8 @@ pub struct PlanarFrame {
     pub planes: [Vec<u8>; 3],
     /// Byte stride of each plane (tightly packed).
     pub strides: [usize; 3],
+    /// Frame-level colorimetry, HDR, interlacing, and rotation metadata.
+    pub props: VideoFrameProps,
 }
 
 /// Frame-accurate `BestSource` video provider producing RGBA8 or native planar frames.
@@ -80,6 +82,7 @@ pub struct BestSourceProvider {
     time_map: keyframes::FrameTimeMap,
     planar: PlanarFormat,
     track: i32,
+    stream_meta: VideoStreamMetadata,
     cancel: Arc<AtomicBool>,
     last_d3d11_frame: Option<usize>,
 }
@@ -128,6 +131,33 @@ pub struct DisplayFrame<'a> {
     pub pts_ms: i64,
     /// Fraction of decoder-adapter memory headroom available to size the readback queue.
     pub lookahead_budget: u64,
+    pub interlaced_frame: bool,
+    pub top_field_first: bool,
+    /// Raw `FFmpeg` `AVColorSpace` enum (`15` = Dolby Vision Profile 5 `IPT_C2`).
+    pub colorspace: i32,
+    pub max_cll: u32,
+    pub max_fall: u32,
+    pub mastering_max_nits: f32,
+    /// Clockwise display rotation normalized to `{0, 90, 180, 270}` degrees.
+    pub rotation_deg: i32,
+}
+
+impl DisplayFrame<'_> {
+    /// Extracts normalized per-frame properties for GPU shader / UI inspection.
+    #[must_use]
+    pub const fn frame_props(&self) -> VideoFrameProps {
+        VideoFrameProps {
+            interlaced_frame: self.interlaced_frame,
+            top_field_first: self.top_field_first,
+            colorspace: self.colorspace,
+            primaries: self.primaries,
+            transfer: self.transfer,
+            max_cll: self.max_cll,
+            max_fall: self.max_fall,
+            mastering_max_nits: self.mastering_max_nits,
+            rotation_deg: self.rotation_deg,
+        }
+    }
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -200,6 +230,22 @@ impl BestSourceProvider {
     /// Sets the `FFmpeg` log level used by `BestSource` (`AV_LOG_*`, e.g. 16 = error).
     pub fn set_ffmpeg_log_level(level: i32) {
         raw::set_ffmpeg_log_level(level);
+    }
+
+    /// Opens the configured video track in `path` using default no-op progress/cancellation.
+    pub fn open(path: &Path, opts: &BestSourceOptions) -> Result<Self, MediaError> {
+        Self::open_with_progress(path, opts, &AtomicBool::new(false), |_, _| {})
+    }
+
+    /// Opens a specific `track` stream index (or negative relative track) with `opts`.
+    pub fn open_track(
+        path: &Path,
+        track: i32,
+        opts: &BestSourceOptions,
+    ) -> Result<Self, MediaError> {
+        let mut track_opts = opts.clone();
+        track_opts.track = track;
+        Self::open(path, &track_opts)
     }
 
     /// Indexes (or loads the cached index of) the selected video track, reporting
@@ -319,6 +365,7 @@ impl BestSourceProvider {
             compute_bestsource_duration_ms(first, last, p.duration, tb_num, tb_den, fps);
         let pts_first = pts[0];
         let planar = planar_format(&p, width, height);
+        let stream_meta = VideoStreamMetadata::from_video_props(&p);
         let time_map_keyframes = keyframes.clone();
         Ok(Self {
             raw,
@@ -354,6 +401,7 @@ impl BestSourceProvider {
             },
             planar,
             track: p.track,
+            stream_meta,
             cancel: flag,
             last_d3d11_frame: None,
         })
@@ -363,6 +411,18 @@ impl BestSourceProvider {
     #[must_use]
     pub fn track(&self) -> i32 {
         self.track
+    }
+
+    /// Stream-level colorimetry, HDR, interlacing, and rotation metadata.
+    #[must_use]
+    pub const fn stream_metadata(&self) -> VideoStreamMetadata {
+        self.stream_meta
+    }
+
+    /// Metadata extracted from the most recently decoded frame (falls back to stream metadata).
+    #[must_use]
+    pub fn last_frame_props(&self) -> VideoFrameProps {
+        VideoFrameProps::from_raw(&self.raw.last_frame_props())
     }
 
     /// Flag that abandons an in-flight seek/decode when set from another thread
@@ -397,7 +457,29 @@ impl BestSourceProvider {
             [a.as_mut_slice(), b.as_mut_slice(), c.as_mut_slice()],
             out.strides,
             min_lens,
-        )
+        )?;
+        out.props = self.last_frame_props();
+        Ok(())
+    }
+
+    /// Decodes frame `frame_index` to RGBA8 (`width * height * 4`), optionally applying
+    /// software CPU HDR LUT tone-mapping (`BT.2408` + `BT.2390`) for PQ/HLG/Dolby Vision Profile 5.
+    pub fn decode_frame_rgba_with_options(
+        &mut self,
+        frame_index: usize,
+        out_rgba: &mut Vec<u8>,
+        tone_map_hdr: bool,
+    ) -> Result<i64, MediaError> {
+        self.check_range(frame_index)?;
+        let total = (self.info.width as usize)
+            .checked_mul(self.info.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(MediaError::InvalidMetadata)?;
+        out_rgba.resize(total, 0);
+        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
+        self.raw
+            .frame_rgba_opt(n, out_rgba, self.info.width, self.info.height, tone_map_hdr)?;
+        Ok(self.info.frame_pts_ms[frame_index])
     }
 
     /// Decodes an indexed frame using D3D11VA. The returned planes borrow this source
@@ -477,21 +559,29 @@ impl VideoProvider for BestSourceProvider {
         &self.info
     }
 
+    fn stream_metadata(&self) -> VideoStreamMetadata {
+        self.stream_meta
+    }
+
+    fn last_frame_props(&self) -> VideoFrameProps {
+        BestSourceProvider::last_frame_props(self)
+    }
+
     fn decode_frame_into(
         &mut self,
         frame_index: usize,
         out_rgba: &mut Vec<u8>,
     ) -> Result<i64, MediaError> {
-        self.check_range(frame_index)?;
-        let total = (self.info.width as usize)
-            .checked_mul(self.info.height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(MediaError::InvalidMetadata)?;
-        out_rgba.resize(total, 0);
-        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
-        self.raw
-            .frame_rgba(n, out_rgba, self.info.width, self.info.height)?;
-        Ok(self.info.frame_pts_ms[frame_index])
+        self.decode_frame_rgba_with_options(frame_index, out_rgba, false)
+    }
+
+    fn decode_frame_with_options_into(
+        &mut self,
+        frame_index: usize,
+        out_rgba: &mut Vec<u8>,
+        tone_map_hdr: bool,
+    ) -> Result<i64, MediaError> {
+        self.decode_frame_rgba_with_options(frame_index, out_rgba, tone_map_hdr)
     }
 }
 

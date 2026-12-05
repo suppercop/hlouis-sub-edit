@@ -5,7 +5,7 @@ use media::{
     AudioProvider, AudioUpgradeStatus, BestSourceAudio, BestSourceOptions, BestSourceProvider,
     FastOpen, FfmsVideo, HybridOptions, HybridVideo, IndexCache, IndexPhase, IndexStore,
     MediaError, PartialIndex, PlanarFrame, PreindexHandle, ProviderKind, QuickVideo,
-    ThreadPriority, UpgradeStatus, VideoProvider,
+    ThreadPriority, UpgradeStatus, VideoProvider, list_video_tracks,
 };
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -2200,5 +2200,298 @@ fn streaming_audio_skips_mismatched_and_corrupt_mp3_frames_through_eof_and_seek(
         let _ = stream
             .read(4_096, &mut buf)
             .expect("read after seek across mismatched MP3 frame must not error");
+    }
+}
+
+#[test]
+fn list_video_tracks_discovers_multi_track_and_skips_attached_pic() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("multi-video-tracks");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let mkv = dir.join("multi.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=64x48:r=24:d=0.25",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=96x64:r=24:d=0.25",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:v:0",
+        "-c:v:0",
+        "libopenh264",
+        "-c:v:1",
+        "libopenh264",
+        "-disposition:v:0",
+        "default",
+        "-disposition:v:1",
+        "forced",
+        "-metadata:s:v:0",
+        "language=jpn",
+        "-metadata:s:v:0",
+        "title=Main",
+        "-metadata:s:v:1",
+        "language=eng",
+        "-metadata:s:v:1",
+        "title=Angle2",
+        mkv.to_str().expect("mkv path"),
+    ]);
+
+    let tracks = list_video_tracks(&mkv).expect("list_video_tracks mkv");
+    assert_eq!(tracks.len(), 2, "expected 2 video tracks: {tracks:?}");
+    assert_eq!((tracks[0].width, tracks[0].height), (64, 48));
+    assert_eq!((tracks[1].width, tracks[1].height), (96, 64));
+    assert!(tracks[0].is_default);
+    assert!(!tracks[1].is_default);
+    assert!(tracks[1].is_forced);
+    assert_eq!(tracks[0].language, "jpn");
+    assert_eq!(tracks[1].language, "eng");
+    assert_eq!(tracks[0].title, "Main");
+    assert_eq!(tracks[1].title, "Angle2");
+    assert!(tracks[0].display_label(1).contains("Main [jpn]"));
+
+    let opts = BestSourceOptions {
+        cache: IndexCache::Disabled,
+        threads: 1,
+        ..BestSourceOptions::default()
+    };
+    let bs0 = BestSourceProvider::open_track(&mkv, tracks[0].stream_index, &opts)
+        .expect("open video track 0");
+    let bs1 = BestSourceProvider::open_track(&mkv, tracks[1].stream_index, &opts)
+        .expect("open video track 1");
+    assert_eq!((bs0.info().width, bs0.info().height), (64, 48));
+    assert_eq!((bs1.info().width, bs1.info().height), (96, 64));
+
+    let q1 = QuickVideo::open_track(&mkv, tracks[1].stream_index, 1).expect("quick track 1");
+    assert_eq!((q1.info().width, q1.info().height), (96, 64));
+
+    // Embedded MJPEG cover art marked attached_pic must be filtered out of track list.
+    let mp4_pic = dir.join("with_cover.mp4");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=64x48:r=24:d=0.25",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=green:s=32x32:r=1:d=1",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:v:0",
+        "-frames:v:1",
+        "1",
+        "-c:v:0",
+        "libopenh264",
+        "-c:v:1",
+        "mjpeg",
+        "-disposition:v:0",
+        "default",
+        "-disposition:v:1",
+        "attached_pic",
+        mp4_pic.to_str().expect("mp4 pic path"),
+    ]);
+    let pic_tracks = list_video_tracks(&mp4_pic).expect("list_video_tracks with attached_pic");
+    assert_eq!(
+        pic_tracks.len(),
+        1,
+        "attached_pic stream must be skipped: {pic_tracks:?}"
+    );
+    assert_eq!((pic_tracks[0].width, pic_tracks[0].height), (64, 48));
+}
+
+#[test]
+fn display_matrix_rotation_normalized_across_track_list_and_providers() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("rotation-matrix");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let base = dir.join("base.mp4");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=48x32:r=24:d=0.2",
+        "-c:v",
+        "libopenh264",
+        base.to_str().expect("base mp4 path"),
+    ]);
+    let opts = BestSourceOptions {
+        cache: IndexCache::Disabled,
+        threads: 1,
+        ..BestSourceOptions::default()
+    };
+
+    for (cli_rot, expected_cw) in [("-90", 90), ("180", 180), ("90", 270)] {
+        let path = dir.join(format!("rot-{expected_cw}.mp4"));
+        run_ffmpeg(&[
+            "-display_rotation:v:0",
+            cli_rot,
+            "-i",
+            base.to_str().expect("base path"),
+            "-c",
+            "copy",
+            path.to_str().expect("rotated mp4 path"),
+        ]);
+        let tracks = list_video_tracks(&path).expect("list rotated tracks");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            tracks[0].rotation_deg, expected_cw,
+            "track rotation for display_rotation={cli_rot}"
+        );
+
+        let mut bs = BestSourceProvider::open(&path, &opts).expect("open rotated bs");
+        assert_eq!(bs.stream_metadata().rotation_deg, expected_cw);
+        let mut planar = PlanarFrame::default();
+        bs.decode_planar_into(0, &mut planar).expect("planar 0");
+        assert_eq!(planar.props.rotation_deg, expected_cw);
+        assert_eq!(bs.last_frame_props().rotation_deg, expected_cw);
+
+        let quick = QuickVideo::open(&path, -1, 1).expect("open rotated quick");
+        assert_eq!(quick.stream_metadata().rotation_deg, expected_cw);
+        assert_eq!(quick.last_frame_props().rotation_deg, expected_cw);
+    }
+}
+
+#[test]
+fn hdr_pq_and_hlg_metadata_and_software_lut_tonemap_fallback() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("hdr-lut-fallback");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let opts = BestSourceOptions {
+        cache: IndexCache::Disabled,
+        threads: 1,
+        ..BestSourceOptions::default()
+    };
+
+    for (name, trc, expected_trc) in [
+        ("pq", "smpte2084", bestsource_sys::AVCOL_TRC_SMPTE2084),
+        (
+            "hlg",
+            "arib-std-b67",
+            bestsource_sys::AVCOL_TRC_ARIB_STD_B67,
+        ),
+    ] {
+        let path = dir.join(format!("{name}.mkv"));
+        let vf = format!(
+            "format=yuv420p10le,setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc={trc}:range=tv"
+        );
+        run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x32:r=24:d=0.2",
+            "-vf",
+            &vf,
+            "-c:v",
+            "ffv1",
+            "-colorspace",
+            "bt2020nc",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            trc,
+            "-color_range",
+            "tv",
+            path.to_str().expect("hdr path"),
+        ]);
+
+        let mut bs = BestSourceProvider::open(&path, &opts).expect("open hdr bs");
+        let meta = bs.stream_metadata();
+        assert_eq!(meta.colorspace, bestsource_sys::AVCOL_SPC_BT2020_NCL);
+        assert_eq!(meta.primaries, bestsource_sys::AVCOL_PRI_BT2020);
+        assert_eq!(meta.transfer, expected_trc);
+        assert!(meta.is_hdr());
+
+        let mut raw_rgba = Vec::new();
+        let mut tm_rgba = Vec::new();
+        bs.decode_frame_into(0, &mut raw_rgba)
+            .expect("raw decode frame");
+        bs.decode_frame_rgba_with_options(0, &mut tm_rgba, true)
+            .expect("tone-mapped decode frame");
+        assert_eq!(raw_rgba.len(), 64 * 32 * 4);
+        assert_eq!(tm_rgba.len(), 64 * 32 * 4);
+        assert_ne!(
+            raw_rgba, tm_rgba,
+            "{name} CPU HDR LUT tone-mapping must alter HDR signal into SDR sRGB"
+        );
+        assert!(bs.last_frame_props().is_hdr());
+
+        let mut quick = QuickVideo::open(&path, -1, 1).expect("open hdr quick");
+        assert_eq!(quick.stream_metadata().transfer, expected_trc);
+        let mut q_tm = Vec::new();
+        quick
+            .decode_frame_rgba_with_options(0, &mut q_tm, true)
+            .expect("quick tone-mapped");
+        assert_eq!(q_tm.len(), 64 * 32 * 4);
+    }
+}
+
+#[test]
+fn interlaced_tff_and_bff_flags_detected_by_providers() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("interlace-detect");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let opts = BestSourceOptions {
+        cache: IndexCache::Disabled,
+        threads: 1,
+        ..BestSourceOptions::default()
+    };
+
+    for (field_mode, expect_tff) in [("tff", true), ("bff", false)] {
+        let path = dir.join(format!("interlaced-{field_mode}.mkv"));
+        let vf = format!("setfield={field_mode},format=yuv420p");
+        run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x48:r=25:d=0.25",
+            "-vf",
+            &vf,
+            "-c:v",
+            "mpeg2video",
+            "-flags",
+            "+ildct+ilme",
+            "-alternate_scan",
+            "1",
+            "-b:v",
+            "800k",
+            path.to_str().expect("interlaced path"),
+        ]);
+
+        let mut bs = BestSourceProvider::open(&path, &opts).expect("open interlaced bs");
+        let mut rgba = Vec::new();
+        bs.decode_frame_into(0, &mut rgba)
+            .expect("decode interlaced");
+        let fprops = bs.last_frame_props();
+        assert!(
+            fprops.interlaced_frame,
+            "mpeg2video +ildct must report interlaced_frame=true ({field_mode})"
+        );
+        assert_eq!(
+            fprops.top_field_first, expect_tff,
+            "top_field_first mismatch for setfield={field_mode}"
+        );
+
+        let quick = QuickVideo::open(&path, -1, 1).expect("open interlaced quick");
+        let qprops = quick.last_frame_props();
+        assert!(qprops.interlaced_frame);
+        assert_eq!(qprops.top_field_first, expect_tff);
     }
 }
