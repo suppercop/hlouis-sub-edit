@@ -702,7 +702,9 @@ impl SpikeApp {
                 self.video_info = Some(info);
             }
             PlayerEvent::PacketReady { info, .. } => self.video_info = Some(info),
-            PlayerEvent::VerifiedFrameNumbersChanged => {}
+            PlayerEvent::VerifiedFrameNumbersChanged
+            | PlayerEvent::VideoTracks { .. }
+            | PlayerEvent::VideoDisplayRotation(_) => {}
             PlayerEvent::ExactAudioReady => {
                 self.clear_exact_phase_ui(IndexPhase::Audio);
             }

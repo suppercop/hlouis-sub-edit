@@ -353,9 +353,12 @@ dependencies = [
  "pollster",
  "render",
  "rfd",
+ "settings",
  "spectrum",
  "tempfile",
  "theme",
+ "ui-dialogs-extra",
+ "windows",
 ]
 
 [[package]]
@@ -2335,6 +2338,8 @@ dependencies = [
  "render",
  "rfd",
  "settings",
+ "ui-video",
+ "video-geometry",
  "wgpu",
  "windows-sys 0.61.2",
 ]

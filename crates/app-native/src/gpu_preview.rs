@@ -274,16 +274,20 @@ impl UploadTextures {
                 }
             });
         }
-        if !self
-            .texture
-            .as_ref()
-            .is_some_and(|texture| texture.matches(frame.width, frame.height, yuv.depth))
-        {
-            self.texture = Some(VideoTexture::new(
+        if !self.texture.as_ref().is_some_and(|texture| {
+            texture.matches_with_format(
+                frame.width,
+                frame.height,
+                yuv.depth,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            )
+        }) {
+            self.texture = Some(VideoTexture::new_with_format(
                 &state.device,
                 frame.width,
                 frame.height,
                 yuv.depth,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
             ));
             let ids = std::mem::take(&mut self.ids).into_iter().flatten();
             if shared {
@@ -305,13 +309,26 @@ impl UploadTextures {
         let texture = self.texture.as_mut()?;
         let len_y = (yuv.strides[0] as usize).checked_mul(frame.height as usize)?;
         let (luma, chroma) = frame.rgba.split_at_checked(len_y)?;
-        texture.upload(
+        let prev = yuv
+            .prev_planes
+            .as_deref()
+            .and_then(|buf| buf.split_at_checked(len_y))
+            .map(|(y, uv)| [y, uv]);
+        let next = yuv
+            .next_planes
+            .as_deref()
+            .and_then(|buf| buf.split_at_checked(len_y))
+            .map(|(y, uv)| [y, uv]);
+        let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
+        texture.upload_with_temporal(
             &state.device,
             &state.queue,
+            prev,
             [luma, chroma],
+            next,
             yuv.strides,
             yuv.overlay.as_ref(),
-            yuv.color,
+            config,
         );
         let id = *self.ids[self.current].get_or_insert_with(|| {
             let view = texture

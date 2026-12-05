@@ -193,6 +193,18 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "    for (const auto &FI : Index.Frames)\n        if (!av_pix_fmt_desc_get(static_cast<AVPixelFormat>(FI.Format)) || FI.Width <= 0 || FI.Height <= 0 || FI.RepeatPict < 0)\n            return false;",
         "videosource repeat_pict check",
     );
+    patch_once(
+        &mut text,
+        "BestVideoFrame::BestVideoFrame(AVFrame *F) {\n    assert(F);\n    Frame = av_frame_clone(F);\n    /* Resolved through the frames context for hardware frames, whose own format is a placeholder\n       with no components and would otherwise be reported as 0 bit gray. */\n    auto Desc = av_pix_fmt_desc_get(GetEffectivePixelFormat(Frame));\n    VF.Set(Desc);",
+        "BestVideoFrame::BestVideoFrame(AVFrame *F) {\n    if (!F)\n        throw BestSourceException(\"Attempted to construct video frame from null AVFrame\");\n    if (!F->data[0] && !F->hw_frames_ctx)\n        throw BestSourceException(\"Attempted to construct video frame without pixel buffers\");\n    Frame = av_frame_clone(F);\n    if (!Frame)\n        throw BestSourceException(\"Failed to clone video frame\");\n    /* Resolved through the frames context for hardware frames, whose own format is a placeholder\n       with no components and would otherwise be reported as 0 bit gray. */\n    auto Desc = av_pix_fmt_desc_get(GetEffectivePixelFormat(Frame));\n    if (!Desc) {\n        av_frame_free(&Frame);\n        throw BestSourceException(\"Video frame has an unknown pixel format\");\n    }\n    VF.Set(Desc);",
+        "videosource null/hollow frame guard in BestVideoFrame",
+    );
+    patch_once(
+        &mut text,
+        "void BestVideoSource::Cache::CacheFrame(int64_t FrameNumber, AVFrame *Frame) {\n    assert(Frame);\n    assert(FrameNumber >= 0);",
+        "void BestVideoSource::Cache::CacheFrame(int64_t FrameNumber, AVFrame *Frame) {\n    if (!Frame)\n        return;\n    if ((!Frame->data[0] || !Frame->buf[0]) && !Frame->hw_frames_ctx) {\n        av_frame_free(&Frame);\n        return;\n    }\n    assert(FrameNumber >= 0);",
+        "videosource reject null/hollow frames from FrameCache",
+    );
     patch_d3d11(&mut text);
     patch_stream_probe(&mut text, "#include \"version.h\"");
 
@@ -221,6 +233,12 @@ fn patch_d3d11(text: &mut String) {
         "                    if (LastGpuHashValid) {",
         "                    if (bs_shim_hooks::D3D11Device()) {\n                        if (HWFrame->format != AV_PIX_FMT_D3D11)\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");\n                        if (bs_shim_hooks::ShouldSkipD3D11Readback(HWFrame->pts)) {\n                            av_frame_unref(DecodeFrame);\n                            DecodeFrame->format = AV_PIX_FMT_NV12;\n                            DecodeFrame->width = HWFrame->width;\n                            DecodeFrame->height = HWFrame->height;\n                            if (av_frame_copy_props(DecodeFrame, HWFrame) < 0)\n                                throw BestSourceHWDecoderException(\"D3D11VA anchor metadata copy failed\");\n                        } else if (bs_shim_hooks::TransferD3D11Frame(DecodeFrame, HWFrame) < 0 ||\n                            av_frame_copy_props(DecodeFrame, HWFrame) < 0 ||\n                            av_frame_apply_cropping(DecodeFrame, AV_FRAME_CROP_UNALIGNED) < 0 ||\n                            (DecodeFrame->format != AV_PIX_FMT_NV12 && DecodeFrame->format != AV_PIX_FMT_P010LE) ||\n                            (DecodeFrame->width & 1) || (DecodeFrame->height & 1)) {\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");\n                        }\n                    } else if (LastGpuHashValid) {",
         "D3D11VA semiplanar readback",
+    );
+    patch_once(
+        text,
+        "if (HWFrame->format != AV_PIX_FMT_D3D11)\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");",
+        "if (HWFrame->format != AV_PIX_FMT_D3D11) {\n                            const AVPixFmtDescriptor *Desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(HWFrame->format));\n                            if (Desc && !(Desc->flags & AV_PIX_FMT_FLAG_HWACCEL))\n                                throw BestSourceHWDecoderException(\"Decoder does not support device type d3d11va\");\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");\n                        }",
+        "D3D11VA unsupported format silent fallback",
     );
     patch_once(
         text,
@@ -347,6 +365,12 @@ fn patch_d3d11(text: &mut String) {
             if (!Frame || MissingTargetPixels || (!((SequentialDisplay && Frame->pts == TrackIndex.Frames[FrameNumber].PTS) || UniqueIndexedPts) &&
                            TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame))) {",
         "D3D11VA skip the hash on timestamp-matched sequential playback",
+    );
+    patch_once(
+        text,
+        "            for (size_t FramesIdx = 0; FramesIdx < MatchFrames.size(); FramesIdx++) {\n                int64_t FrameNumber = MatchedN + FramesIdx;\n\n                if (FrameNumber >= N - PreRoll) {\n                    if (!MatchFrames.Materialize(FramesIdx)) {\n                        MaterializeFailed = true;\n                        break;\n                    }\n                    if (FrameNumber == N)\n                        RetFrame = new BestVideoFrame(MatchFrames.GetFrame(FramesIdx));\n\n                    FrameCache.CacheFrame(FrameNumber, MatchFrames.GetFrame(FramesIdx, true));\n                }\n            }",
+        "            const int64_t FirstSeekOutput = N - (bs_shim_hooks::D3D11Device() ? 0 : PreRoll);\n            for (size_t FramesIdx = 0; FramesIdx < MatchFrames.size(); FramesIdx++) {\n                int64_t FrameNumber = MatchedN + FramesIdx;\n\n                if (FrameNumber >= FirstSeekOutput) {\n                    if (!MatchFrames.Materialize(FramesIdx)) {\n                        MaterializeFailed = true;\n                        break;\n                    }\n                    AVFrame *MatchedFrame = MatchFrames.GetFrame(FramesIdx);\n                    if (FrameNumber == N) {\n                        if (bs_shim_hooks::D3D11Device() && (!MatchedFrame || !MatchedFrame->data[0]))\n                            throw BestSourceHWDecoderException(\"D3D11VA target seek frame has no pixel data\");\n                        if (MatchedFrame && (MatchedFrame->data[0] || MatchedFrame->hw_frames_ctx))\n                            RetFrame = new BestVideoFrame(MatchedFrame);\n                    }\n\n                    AVFrame *Extracted = MatchFrames.GetFrame(FramesIdx, true);\n                    if (Extracted && (Extracted->data[0] || Extracted->hw_frames_ctx)) {\n                        FrameCache.CacheFrame(FrameNumber, Extracted);\n                    } else if (Extracted) {\n                        av_frame_free(&Extracted);\n                    }\n                }\n            }",
+        "D3D11VA seek cache and null target guard",
     );
 }
 

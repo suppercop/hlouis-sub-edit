@@ -1,0 +1,709 @@
+//! Adaptive Windows HDR (`Rgba16Float` `scRGB`) child `HWND` presenter.
+//!
+//! Renders true linear scRGB HDR video + SDR-white-calibrated ASS subtitles into a
+//! click-through child `HWND` positioned strictly over the active video rectangle when
+//! Windows HDR is active on the current monitor, and hides (`SW_HIDE`) whenever
+//! menus, modals, popups, visual tool overlays, or `ToneMapSdr` are active while
+//! keeping the SDR tone-mapped `egui` texture warm underneath for zero black flashes.
+
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use crate::ffi::HdrChildHwnd;
+use crate::monitor_hdr::{
+    MonitorHdrCache, MonitorHdrInfo, resolve_hdr_output_mode, scrgb_output_mode,
+};
+use crate::video_player::ReadyFrame;
+use egui_wgpu::RenderState;
+use egui_wgpu::wgpu;
+use render::yuv::{VideoColorConfig, VideoTexture};
+use render::{ColorSpaceMatrix, HdrOutputMode};
+use settings::HdrDisplayMode;
+use std::num::NonZeroU64;
+
+/// Inputs deciding whether the child `Rgba16Float` HDR overlay may display right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct HdrVisibilityInput {
+    pub parent_hwnd: isize,
+    pub rect_px: Option<[i32; 4]>,
+    pub overlay_blocked: bool,
+    pub hdr_mode: HdrDisplayMode,
+    pub content_is_hdr: bool,
+    pub monitor_is_hdr: bool,
+    pub has_gpu_yuv_frame: bool,
+}
+
+/// Pure policy deciding whether the HDR child `HWND` should be visible (`true`) or hidden (`false`).
+#[must_use]
+pub const fn should_show_hdr_overlay(input: &HdrVisibilityInput) -> bool {
+    if input.parent_hwnd == 0 || input.overlay_blocked || !input.has_gpu_yuv_frame {
+        return false;
+    }
+    let Some(r) = input.rect_px else {
+        return false;
+    };
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return false;
+    }
+    let (_canvas, allow_overlay) =
+        resolve_hdr_output_mode(input.hdr_mode, input.content_is_hdr, input.monitor_is_hdr);
+    allow_overlay
+}
+
+const BLIT_SHADER: &str = r"
+struct BlitUniforms {
+    uv_rect: vec4<f32>,
+    rot_flags: vec4<u32>,
+};
+
+@group(0) @binding(0) var video_tex: texture_2d<f32>;
+@group(0) @binding(1) var video_samp: sampler;
+@group(0) @binding(2) var<uniform> params: BlitUniforms;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var out: VsOut;
+    let x = select(-1.0, 3.0, idx == 1u);
+    let y = select(-1.0, 3.0, idx == 2u);
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    // Clip Y=+1 is top in NDC, while texture V=0 is top.
+    let screen_u = 0.5 * (x + 1.0);
+    let screen_v = 1.0 - 0.5 * (y + 1.0);
+    var u = mix(params.uv_rect.x, params.uv_rect.z, screen_u);
+    var v = mix(params.uv_rect.y, params.uv_rect.w, screen_v);
+    let flags = params.rot_flags.x;
+    if (flags & 4u) != 0u {
+        u = 1.0 - u;
+    }
+    if (flags & 8u) != 0u {
+        v = 1.0 - v;
+    }
+    let rot = flags & 3u;
+    if rot == 1u {
+        out.uv = vec2<f32>(v, 1.0 - u);
+    } else if rot == 2u {
+        out.uv = vec2<f32>(1.0 - u, 1.0 - v);
+    } else if rot == 3u {
+        out.uv = vec2<f32>(1.0 - v, u);
+    } else {
+        out.uv = vec2<f32>(u, v);
+    }
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let c = textureSample(video_tex, video_samp, in.uv);
+    return vec4<f32>(c.rgb, 1.0);
+}
+";
+
+fn encode_blit_uniforms(uv_rect: [f32; 4], rotation_flags: u8) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, val) in uv_rect.into_iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&val.to_le_bytes());
+    }
+    out[16..20].copy_from_slice(&u32::from(rotation_flags).to_le_bytes());
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PresentKey {
+    frame_seq: u64,
+    uv_bits: [u32; 4],
+    rotation_flags: u8,
+    surface_size: (u32, u32),
+    mon_bits: MonitorBits,
+}
+
+/// Manages an optional click-through `Rgba16Float` `scRGB` child `HWND` overlay.
+///
+/// Field drop order invariant: `surface` MUST be declared before `hwnd` so DXGI releases the
+/// swapchain before `DestroyWindow` tears down the `HWND`.
+pub struct HdrSurface {
+    render: RenderState,
+    video_texture: Option<VideoTexture>,
+    pipeline: Option<wgpu::RenderPipeline>,
+    bind_group_layout: Option<wgpu::BindGroupLayout>,
+    sampler: Option<wgpu::Sampler>,
+    uniform_buf: Option<wgpu::Buffer>,
+    surface: Option<wgpu::Surface<'static>>,
+    hwnd: Option<HdrChildHwnd>,
+    parent_hwnd: isize,
+    configured_size: (u32, u32),
+    last_rect_px: Option<[i32; 4]>,
+    visible: bool,
+    last_uploaded_key: Option<(u64, u64, u32, u32, u32)>,
+    last_presented_key: Option<PresentKey>,
+    unsupported_or_failed: bool,
+    monitor_cache: MonitorHdrCache,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MonitorBits {
+    sdr_white_bits: u32,
+    max_nits_bits: u32,
+}
+
+impl MonitorBits {
+    const fn from_info(info: MonitorHdrInfo) -> Self {
+        Self {
+            sdr_white_bits: info.sdr_white_nits.to_bits(),
+            max_nits_bits: info.max_luminance_nits.to_bits(),
+        }
+    }
+}
+
+impl HdrSurface {
+    #[must_use]
+    pub fn new(render: RenderState) -> Self {
+        Self {
+            render,
+            video_texture: None,
+            pipeline: None,
+            bind_group_layout: None,
+            sampler: None,
+            uniform_buf: None,
+            surface: None,
+            hwnd: None,
+            parent_hwnd: 0,
+            configured_size: (0, 0),
+            last_rect_px: None,
+            visible: false,
+            last_uploaded_key: None,
+            last_presented_key: None,
+            unsupported_or_failed: false,
+            monitor_cache: MonitorHdrCache::default(),
+        }
+    }
+
+    pub fn hide(&mut self) {
+        if self.visible
+            && let Some(hwnd) = &self.hwnd
+        {
+            hwnd.hide();
+        }
+        self.visible = false;
+        self.last_presented_key = None;
+    }
+
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Queries the current window's monitor HDR status using the per-`HMONITOR` TTL cache.
+    pub fn monitor_hdr_info(&mut self, parent_hwnd: isize) -> MonitorHdrInfo {
+        self.monitor_cache.get_for_window(parent_hwnd)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync(
+        &mut self,
+        parent_hwnd: isize,
+        rect_px: Option<[i32; 4]>,
+        uv_subrect: [f32; 4],
+        rotation_flags: u8,
+        overlay_blocked: bool,
+        hdr_mode: HdrDisplayMode,
+        frame_seq: u64,
+        latest_frame: Option<&ReadyFrame>,
+    ) {
+        if self.unsupported_or_failed {
+            self.hide();
+            return;
+        }
+        if parent_hwnd != self.parent_hwnd {
+            self.teardown_surface();
+            self.parent_hwnd = parent_hwnd;
+            self.monitor_cache.invalidate();
+        }
+        let monitor = self.monitor_cache.get_for_window(parent_hwnd);
+        let content_is_hdr = latest_frame
+            .and_then(|f| f.yuv.as_ref())
+            .is_some_and(|yuv| yuv.props.is_hdr());
+        let vis_input = HdrVisibilityInput {
+            parent_hwnd,
+            rect_px,
+            overlay_blocked,
+            hdr_mode,
+            content_is_hdr,
+            monitor_is_hdr: monitor.is_hdr_enabled,
+            has_gpu_yuv_frame: latest_frame.is_some_and(|f| f.yuv.is_some()),
+        };
+        if !should_show_hdr_overlay(&vis_input) {
+            self.hide();
+            return;
+        }
+        let Some(rect_px) = rect_px else {
+            self.hide();
+            return;
+        };
+        let Some(frame) = latest_frame else {
+            self.hide();
+            return;
+        };
+        if !self.ensure_surface_ready(parent_hwnd, rect_px) {
+            self.hide();
+            return;
+        }
+        let w = u32::try_from(rect_px[2].saturating_sub(rect_px[0]))
+            .unwrap_or(1)
+            .max(1);
+        let h = u32::try_from(rect_px[3].saturating_sub(rect_px[1]))
+            .unwrap_or(1)
+            .max(1);
+
+        let mon_bits = MonitorBits::from_info(monitor);
+        let present_key = PresentKey {
+            frame_seq,
+            uv_bits: uv_subrect.map(f32::to_bits),
+            rotation_flags,
+            surface_size: (w, h),
+            mon_bits,
+        };
+        let bounds_or_vis_changed = !self.visible || self.last_rect_px != Some(rect_px);
+
+        if self.last_presented_key != Some(present_key) {
+            if !self.upload_and_present(frame_seq, frame, uv_subrect, rotation_flags, monitor) {
+                self.hide();
+                return;
+            }
+            self.last_presented_key = Some(present_key);
+        }
+
+        if bounds_or_vis_changed {
+            if let Some(hwnd) = &self.hwnd {
+                hwnd.set_bounds_and_visibility(rect_px, true);
+            }
+            self.last_rect_px = Some(rect_px);
+            self.visible = true;
+        }
+    }
+
+    fn teardown_surface(&mut self) {
+        self.hide();
+        // Drop `surface` strictly before `hwnd`.
+        self.surface = None;
+        self.hwnd = None;
+        self.configured_size = (0, 0);
+        self.last_rect_px = None;
+        self.last_presented_key = None;
+    }
+
+    fn ensure_surface_ready(&mut self, parent_hwnd: isize, rect_px: [i32; 4]) -> bool {
+        if self.render.adapter.get_info().backend != wgpu::Backend::Dx12 {
+            self.unsupported_or_failed = true;
+            return false;
+        }
+        let w = u32::try_from(rect_px[2].saturating_sub(rect_px[0]))
+            .unwrap_or(1)
+            .max(1);
+        let h = u32::try_from(rect_px[3].saturating_sub(rect_px[1]))
+            .unwrap_or(1)
+            .max(1);
+        if self.surface.is_none() || self.hwnd.is_none() {
+            let Some(hwnd) = HdrChildHwnd::create(parent_hwnd, rect_px) else {
+                return false;
+            };
+            let Ok(surface) = hwnd.create_wgpu_surface(&self.render.instance) else {
+                return false;
+            };
+            let caps = surface.get_capabilities(&self.render.adapter);
+            let supports_scrgb = caps
+                .color_spaces(wgpu::TextureFormat::Rgba16Float)
+                .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR);
+            if !supports_scrgb {
+                self.unsupported_or_failed = true;
+                drop(surface);
+                return false;
+            }
+            self.surface = Some(surface);
+            self.hwnd = Some(hwnd);
+            self.configured_size = (0, 0);
+        }
+        if self.configured_size != (w, h) {
+            let Some(surface) = &self.surface else {
+                return false;
+            };
+            let caps = surface.get_capabilities(&self.render.adapter);
+            let present_mode = [
+                wgpu::PresentMode::AutoNoVsync,
+                wgpu::PresentMode::Mailbox,
+                wgpu::PresentMode::Immediate,
+                wgpu::PresentMode::Fifo,
+            ]
+            .into_iter()
+            .find(|m| caps.present_modes.contains(m))
+            .unwrap_or(wgpu::PresentMode::Fifo);
+            let alpha_mode = caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+            let cfg = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: wgpu::TextureFormat::Rgba16Float,
+                width: w,
+                height: h,
+                present_mode,
+                desired_maximum_frame_latency: 1,
+                alpha_mode,
+                view_formats: vec![],
+                color_space: wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+            };
+            surface.configure(&self.render.device, &cfg);
+            self.configured_size = (w, h);
+        }
+        true
+    }
+
+    fn ensure_pipeline(&mut self) {
+        if self.pipeline.is_some() {
+            return;
+        }
+        let device = &self.render.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hdr_child_blit"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_SHADER.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hdr_child_blit_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(32),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hdr_child_blit_layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hdr_child_blit_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hdr_child_blit_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr_child_blit_uniforms"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.bind_group_layout = Some(bgl);
+        self.pipeline = Some(pipeline);
+        self.sampler = Some(sampler);
+        self.uniform_buf = Some(uniform_buf);
+    }
+
+    fn ensure_video_texture_uploaded(
+        &mut self,
+        frame_seq: u64,
+        frame: &ReadyFrame,
+        monitor: MonitorHdrInfo,
+    ) -> bool {
+        let Some(yuv) = frame.yuv.as_ref() else {
+            return false;
+        };
+        let len_y = (yuv.strides[0] as usize).checked_mul(frame.height as usize);
+        let Some((luma, chroma)) = len_y.and_then(|n| frame.rgba.split_at_checked(n)) else {
+            return false;
+        };
+        let mon_bits = MonitorBits::from_info(monitor);
+        let deint_u32 = match yuv.deinterlace {
+            render::DeinterlaceField::Off => 0,
+            render::DeinterlaceField::TopFieldFirst => 1,
+            render::DeinterlaceField::BottomFieldFirst => 2,
+        };
+        let upload_key = (
+            frame_seq,
+            frame.request,
+            mon_bits.sdr_white_bits,
+            mon_bits.max_nits_bits,
+            deint_u32,
+        );
+        if !self.video_texture.as_ref().is_some_and(|tex| {
+            tex.matches_with_format(
+                frame.width,
+                frame.height,
+                yuv.depth,
+                wgpu::TextureFormat::Rgba16Float,
+            )
+        }) {
+            self.video_texture = Some(VideoTexture::new_with_format(
+                &self.render.device,
+                frame.width,
+                frame.height,
+                yuv.depth,
+                wgpu::TextureFormat::Rgba16Float,
+            ));
+            self.last_uploaded_key = None;
+        }
+        if self.last_uploaded_key != Some(upload_key)
+            && let Some(tex) = self.video_texture.as_mut()
+        {
+            let prev = yuv
+                .prev_planes
+                .as_deref()
+                .and_then(|buf| len_y.and_then(|n| buf.split_at_checked(n)))
+                .map(|(y, uv)| [y, uv]);
+            let next = yuv
+                .next_planes
+                .as_deref()
+                .and_then(|buf| len_y.and_then(|n| buf.split_at_checked(n)))
+                .map(|(y, uv)| [y, uv]);
+            let config = build_color_config(yuv, scrgb_output_mode(monitor));
+            tex.upload_with_temporal(
+                &self.render.device,
+                &self.render.queue,
+                prev,
+                [luma, chroma],
+                next,
+                yuv.strides,
+                yuv.overlay.as_ref(),
+                config,
+            );
+            self.last_uploaded_key = Some(upload_key);
+        }
+        true
+    }
+
+    fn upload_and_present(
+        &mut self,
+        frame_seq: u64,
+        frame: &ReadyFrame,
+        uv_subrect: [f32; 4],
+        rotation_flags: u8,
+        monitor: MonitorHdrInfo,
+    ) -> bool {
+        if !self.ensure_video_texture_uploaded(frame_seq, frame, monitor) {
+            return false;
+        }
+        self.ensure_pipeline();
+        let (Some(surface), Some(tex), Some(bgl), Some(pipeline), Some(sampler), Some(uniform_buf)) = (
+            self.surface.as_ref(),
+            self.video_texture.as_ref(),
+            self.bind_group_layout.as_ref(),
+            self.pipeline.as_ref(),
+            self.sampler.as_ref(),
+            self.uniform_buf.as_ref(),
+        ) else {
+            return false;
+        };
+
+        let frame_tex = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                self.configured_size = (0, 0);
+                return false;
+            }
+            _ => return false,
+        };
+        let target_view = frame_tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let src_view = tex
+            .output()
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.render.queue.write_buffer(
+            uniform_buf,
+            0,
+            &encode_blit_uniforms(uv_subrect, rotation_flags),
+        );
+        let bg = self
+            .render
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hdr_child_blit_bg"),
+                layout: bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                ],
+            });
+        let mut encoder =
+            self.render
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("hdr_child_blit_enc"),
+                });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr_child_blit_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.render.queue.submit([encoder.finish()]);
+        self.render.queue.present(frame_tex);
+        true
+    }
+}
+
+impl Drop for HdrSurface {
+    fn drop(&mut self) {
+        self.teardown_surface();
+    }
+}
+
+/// Builds a [`VideoColorConfig`] from decoded [`crate::video_player::ReadyYuv`] properties and a
+/// target [`HdrOutputMode`].
+#[must_use]
+pub fn build_color_config(
+    yuv: &crate::video_player::ReadyYuv,
+    hdr_output: HdrOutputMode,
+) -> VideoColorConfig {
+    VideoColorConfig {
+        coefficients: yuv.color.coefficients,
+        full_range: yuv.color.full_range,
+        primaries: yuv.color.primaries,
+        transfer: yuv.color.transfer,
+        matrix: ColorSpaceMatrix::from_av_colorspace(yuv.props.colorspace),
+        hdr_output,
+        deinterlace: yuv.deinterlace,
+        max_cll: yuv.props.max_cll,
+        max_fall: yuv.props.max_fall,
+        mastering_max_nits: yuv.props.mastering_max_nits,
+        dither: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_input() -> HdrVisibilityInput {
+        HdrVisibilityInput {
+            parent_hwnd: 0x1234,
+            rect_px: Some([10, 20, 650, 380]),
+            overlay_blocked: false,
+            hdr_mode: HdrDisplayMode::Auto,
+            content_is_hdr: true,
+            monitor_is_hdr: true,
+            has_gpu_yuv_frame: true,
+        }
+    }
+
+    #[test]
+    fn hdr_overlay_hides_for_menus_modals_tone_map_sdr_and_zero_rect() {
+        let ok = base_input();
+        assert!(should_show_hdr_overlay(&ok));
+
+        assert!(!should_show_hdr_overlay(&HdrVisibilityInput {
+            overlay_blocked: true,
+            ..ok
+        }));
+        assert!(!should_show_hdr_overlay(&HdrVisibilityInput {
+            hdr_mode: HdrDisplayMode::ToneMapSdr,
+            ..ok
+        }));
+        assert!(!should_show_hdr_overlay(&HdrVisibilityInput {
+            monitor_is_hdr: false,
+            ..ok
+        }));
+        assert!(!should_show_hdr_overlay(&HdrVisibilityInput {
+            content_is_hdr: false,
+            hdr_mode: HdrDisplayMode::Auto,
+            ..ok
+        }));
+        assert!(should_show_hdr_overlay(&HdrVisibilityInput {
+            content_is_hdr: false,
+            hdr_mode: HdrDisplayMode::HdrPassthrough,
+            ..ok
+        }));
+        assert!(!should_show_hdr_overlay(&HdrVisibilityInput {
+            rect_px: Some([100, 100, 100, 200]),
+            ..ok
+        }));
+        assert!(!should_show_hdr_overlay(&HdrVisibilityInput {
+            parent_hwnd: 0,
+            ..ok
+        }));
+        assert!(!should_show_hdr_overlay(&HdrVisibilityInput {
+            has_gpu_yuv_frame: false,
+            ..ok
+        }));
+    }
+}

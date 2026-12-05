@@ -5,6 +5,7 @@ use crate::audio_control::NativeAudioControl;
 use crate::video::{AudioGate, NativeVideo};
 use app_core::media::{
     AudioProvider, AudioTrackEntry, FileDialogs, MediaFactory, PickKind, VideoProvider,
+    VideoTrackInfo,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,9 +61,45 @@ pub(crate) fn to_audio_track_entries(tracks: Vec<media::AudioTrackDesc>) -> Vec<
         .collect()
 }
 
+pub(crate) fn to_video_track_entries(tracks: Vec<media::VideoTrackEntry>) -> Vec<VideoTrackInfo> {
+    tracks
+        .into_iter()
+        .enumerate()
+        .map(|(idx, track)| VideoTrackInfo {
+            stream_index: track.stream_index,
+            label: track.display_label(idx + 1),
+            codec: track.codec,
+            width: track.width,
+            height: track.height,
+            is_default: track.is_default,
+        })
+        .collect()
+}
+
+const VIDEO_FILTER_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "m2t", "wmv", "flv", "ogv",
+    "mpg", "mpeg", "vob", "rmvb", "rm", "mxf", "3gp", "3g2", "f4v", "asf", "divx", "ivf", "y4m",
+    "nut", "dv", "264", "h264", "265", "hevc", "av1", "obu",
+];
+
+const AUDIO_FILTER_EXTENSIONS: &[&str] = &[
+    "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "wma", "mka", "ac3", "dts", "eac3", "aif",
+    "aiff", "ape", "wv", "tta", "amr", "caf", "mp2", "mpa", "thd", "truehd", "mlp", "dtshd", "oga",
+    "w64", "mkv", "mp4", "m4v", "mov", "webm", "avi", "ts", "m2ts", "mts", "wmv", "flv", "ogv",
+];
+
 impl MediaFactory for NativeFactory {
     fn set_video_index_preferences(&mut self, preindex: bool, max_mb: u64) {
         self.index_preferences = Some((preindex, max_mb));
+    }
+
+    fn list_video_tracks(&self, path: &Path) -> Result<Vec<VideoTrackInfo>, String> {
+        let tracks = media::list_video_tracks(path).map_err(|e| e.to_string())?;
+        Ok(to_video_track_entries(tracks))
+    }
+
+    fn populates_video_tracks_async(&self) -> bool {
+        true
     }
 
     fn open_video(
@@ -71,9 +108,20 @@ impl MediaFactory for NativeFactory {
         ctx: &egui::Context,
         ass_text: String,
     ) -> Result<Box<dyn VideoProvider>, String> {
+        self.open_video_track(path, -1, ctx, ass_text)
+    }
+
+    fn open_video_track(
+        &mut self,
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        ass_text: String,
+    ) -> Result<Box<dyn VideoProvider>, String> {
         let gate = Arc::new(AudioGate::default());
-        let video = NativeVideo::open_with_gpu(
+        let video = NativeVideo::open_track_with_gpu(
             path,
+            track,
             ctx,
             ass_text,
             Arc::clone(&gate),
@@ -125,6 +173,18 @@ impl MediaFactory for NativeFactory {
 pub struct NativeFileDialogs;
 
 impl NativeFileDialogs {
+    /// Returns all supported file extensions exposed for `PickKind::Video`.
+    #[must_use]
+    pub const fn video_filter_extensions() -> &'static [&'static str] {
+        VIDEO_FILTER_EXTENSIONS
+    }
+
+    /// Returns all supported file extensions exposed for `PickKind::Audio`.
+    #[must_use]
+    pub const fn audio_filter_extensions() -> &'static [&'static str] {
+        AUDIO_FILTER_EXTENSIONS
+    }
+
     fn apply_open_filters(d: rfd::FileDialog, kind: PickKind) -> rfd::FileDialog {
         match kind {
             PickKind::Subtitles => d
@@ -142,20 +202,44 @@ impl NativeFileDialogs {
                 .add_filter("MPEG-4 Timed Text", &["ttxt"])
                 .add_filter("WebVTT", &["vtt"])
                 .add_filter("Matroska", &["mkv", "mks", "mka"]),
-            PickKind::Video => d.add_filter(
-                "Video",
-                &[
-                    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "vob", "wmv", "flv",
-                    "mpg", "mpeg", "ogv",
-                ],
-            ),
-            PickKind::Audio => d.add_filter(
-                "Audio / video",
-                &[
-                    "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "mka", "ac3", "eac3", "dts",
-                    "aiff", "mkv", "mp4",
-                ],
-            ),
+            PickKind::Video => d
+                .add_filter("All Supported Video", VIDEO_FILTER_EXTENSIONS)
+                .add_filter("Matroska / WebM", &["mkv", "webm"])
+                .add_filter(
+                    "MPEG-4 / QuickTime",
+                    &["mp4", "m4v", "mov", "3gp", "3g2", "f4v"],
+                )
+                .add_filter(
+                    "MPEG Transport / Program",
+                    &["ts", "m2ts", "mts", "m2t", "mpg", "mpeg", "vob"],
+                )
+                .add_filter(
+                    "AVI / DivX / WMV / FLV",
+                    &[
+                        "avi", "divx", "wmv", "asf", "flv", "rmvb", "rm", "ogv", "mxf", "ivf",
+                        "y4m", "nut", "dv",
+                    ],
+                )
+                .add_filter(
+                    "Elementary Video Bitstreams",
+                    &["264", "h264", "265", "hevc", "av1", "obu"],
+                ),
+            PickKind::Audio => d
+                .add_filter("All Supported Audio / Video", AUDIO_FILTER_EXTENSIONS)
+                .add_filter(
+                    "Lossless & Multichannel Audio",
+                    &[
+                        "wav", "w64", "flac", "aif", "aiff", "ape", "wv", "tta", "mka", "ac3",
+                        "eac3", "dts", "dtshd", "thd", "truehd", "mlp",
+                    ],
+                )
+                .add_filter(
+                    "Lossy Audio",
+                    &[
+                        "mp3", "mp2", "mpa", "aac", "m4a", "ogg", "oga", "opus", "wma", "amr",
+                        "caf",
+                    ],
+                ),
             PickKind::Mkv => d.add_filter("Matroska", &["mkv", "mks", "mka"]),
         }
     }
