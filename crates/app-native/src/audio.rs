@@ -1,7 +1,7 @@
 //! [`NativeAudio`]: background `BestSource` audio decode into an [`AudioCache`], waveform peaks
 //! ([`WaveformPyramid`]), off-UI-thread STFT spectrum, and WASAPI playback through [`AudioOutput`].
 
-use crate::audio_control::NativeAudioControl;
+use crate::audio_control::{FastPlayTarget, FastTrigger, NativeAudioControl, frames_for_ms_u64};
 use crate::video::{AudioGate, GateState};
 use app_core::media::{AudioProvider, MediaEvent};
 use audio_cache::{
@@ -27,9 +27,17 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BLOCK_FRAMES: usize = audio_peaks::QUARTER_BLOCK_FRAMES;
-/// Initial streaming decode slice emitted as `BlockState::Provisional` so the first waveform
-/// paints ASAP (~85 ms at 48 kHz), before completing the remainder of block 0 as `Exact`.
-const STREAM_FIRST_PROVISIONAL_FRAMES: usize = 4_096;
+/// Number of contiguous `BLOCK_FRAMES` blocks decoded before emitting the very first `Msg::Loaded`
+/// UI snapshot (`1 * 65_536 = 65_536` frames ~ `1.365 s` at 48 kHz) for fast cold waveform open.
+const STREAM_FIRST_PAINT_BLOCKS: usize = 1;
+/// Number of sequential `BLOCK_FRAMES` blocks covering the initial default waveform viewport
+/// (~10.9 s at 48 kHz). Urgent UI refreshes stay active, preview priority opens are suppressed,
+/// and background `PriorityDecode::preopen` / audio output init defer until this window finishes.
+const INITIAL_WAVEFORM_BLOCKS: usize = 8;
+
+/// Maximum age of a Win32 `WM_LBUTTONDOWN` fast-play trigger that `NativeAudio::play` treats
+/// as already started when the forwarded click reaches egui.
+const FAST_PLAY_DEDUP_WINDOW: Duration = Duration::from_millis(60);
 
 /// Seek-to-play policy: decode target block first without lookbehind and wait long enough for
 /// cold seek decode so `poll_pending_play` never starts on empty zero-filled audio.
@@ -116,6 +124,10 @@ enum Msg {
         priority: Option<Arc<PriorityDecode>>,
     },
     OutputReady(Box<Result<AudioOutput, String>>),
+    AudioTracks {
+        entries: Vec<app_core::media::AudioTrackEntry>,
+        active_stream_index: Option<i32>,
+    },
     Progress(String),
     DataChanged(std::ops::Range<u64>),
     Done(u64),
@@ -404,6 +416,7 @@ pub struct NativeAudio {
     applied_eq_version: u64,
     ctx: egui::Context,
     pending_play: Option<PendingPlay>,
+    fast_play_owner: u64,
 }
 
 struct PendingPlay {
@@ -672,39 +685,25 @@ fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
 
 fn decode_thread(
     path: &Path,
+    track: i32,
     gate: Option<&AudioGate>,
     stream: bool,
-    cancel: &AtomicBool,
-    tx: &Sender<Msg>,
-    ctx: &egui::Context,
-    spatial_audio: bool,
+    decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     if stream {
-        match StreamingAudio::open(path) {
-            Ok(audio) => {
-                return decode_stream(
-                    path,
-                    audio,
-                    &DecodeProgress {
-                        cancel,
-                        tx,
-                        ctx,
-                        spatial_audio,
-                        notifier: DataNotifier::new(),
-                    },
-                );
-            }
+        match StreamingAudio::open_track(path, track) {
+            Ok(audio) => return decode_stream(path, track, audio, decode),
             Err(error) => match track_types(path) {
                 Ok(types) if !types.contains(&bestsource_audio_type()) => {
-                    let _ = tx.send(Msg::NoAudio);
-                    ctx.request_repaint();
+                    let _ = decode.tx.send(Msg::NoAudio);
+                    decode.ctx.request_repaint();
                     return Ok(());
                 }
                 Ok(_) => {
-                    let _ = tx.send(Msg::Progress(format!(
+                    let _ = decode.tx.send(Msg::Progress(format!(
                         "Streaming audio unavailable ({error}); indexing audio"
                     )));
-                    ctx.request_repaint();
+                    decode.ctx.request_repaint();
                 }
                 Err(e) => return Err(format!("cannot inspect streams: {e}; {error}")),
             },
@@ -712,17 +711,20 @@ fn decode_thread(
     }
 
     let store = IndexStore::default_location();
-    let mut opts = BestSourceOptions::default();
+    let mut opts = BestSourceOptions {
+        track,
+        threads: 2,
+        ..BestSourceOptions::default()
+    };
     if let Some(store) = &store {
         opts.cache = store
             .cache_for(path)
             .map_err(|e| format!("index cache: {e}"))?;
     }
-    opts.threads = 2;
 
     match track_types(path) {
         Ok(types) if !types.contains(&bestsource_audio_type()) => {
-            let _ = tx.send(Msg::NoAudio);
+            let _ = decode.tx.send(Msg::NoAudio);
             return Ok(());
         }
         Ok(_) => {}
@@ -732,12 +734,14 @@ fn decode_thread(
     let mut audio = if let Some(gate) = gate {
         // Wait for the exact audio index shared with the video worker.
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if decode.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
             match gate.state() {
                 GateState::Pending => {
-                    let _ = tx.send(Msg::Progress("Waiting for the audio index ...".to_owned()));
+                    let _ = decode
+                        .tx
+                        .send(Msg::Progress("Waiting for the audio index ...".to_owned()));
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 GateState::Failed(m) => return Err(format!("audio index unavailable: {m}")),
@@ -747,9 +751,9 @@ fn decode_thread(
         BestSourceAudio::open_cached_only(path, &opts).map_err(|e| e.to_string())?
     } else {
         let mut last = -10i64;
-        let txp = tx.clone();
-        let c2 = ctx.clone();
-        BestSourceAudio::open_with_progress(path, &opts, cancel, move |cur, tot| {
+        let txp = decode.tx.clone();
+        let c2 = decode.ctx.clone();
+        BestSourceAudio::open_with_progress(path, &opts, decode.cancel, move |cur, tot| {
             if tot > 0 && cur != i64::MAX {
                 let pct = cur * 100 / tot;
                 if pct - last >= 5 {
@@ -764,17 +768,12 @@ fn decode_thread(
 
     let info = audio.audio_info().clone();
     let blocks = prepare_cache(&info)?;
-    fill(
+    fill_with_track_probe(
         &info,
         &blocks,
         None,
-        &DecodeProgress {
-            cancel,
-            tx,
-            ctx,
-            spatial_audio,
-            notifier: DataNotifier::new(),
-        },
+        (track < 0).then_some(path),
+        decode,
         |frame, count, bytes| {
             audio
                 .samples_into(frame, count, bytes)
@@ -786,21 +785,26 @@ fn decode_thread(
 
 fn decode_stream(
     path: &Path,
+    track: i32,
     mut audio: StreamingAudio,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     let info = audio.info().clone();
+    let resolved_track = info.track;
     let blocks = prepare_cache(&info)?;
     let priority = Arc::new(PriorityDecode::default());
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("hlouis-audio-scrub".into())
-            .spawn_scoped(scope, || fill_priority(path, &blocks, &priority, decode))
+            .spawn_scoped(scope, || {
+                fill_priority(path, resolved_track, &blocks, &priority, decode);
+            })
             .map_err(|e| format!("cannot start the audio seek worker: {e}"))?;
-        let result = fill(
+        let result = fill_with_track_probe(
             &info,
             &blocks,
             Some(&priority),
+            (track < 0).then_some(path),
             decode,
             |frame, count, bytes| {
                 audio
@@ -818,7 +822,9 @@ fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
     let total = info.num_samples;
     let mut pyr =
         WaveformPyramid::new(info.sample_rate, channels).map_err(|e| format!("waveform: {e}"))?;
-    pyr.reserve_frames(total);
+    // Pre-reserve only the initial viewport window to avoid an upfront ~20 MB zero-fill stall
+    // before the first waveform paint; subsequent blocks grow the pyramid levels incrementally.
+    pyr.reserve_frames(total.min((INITIAL_WAVEFORM_BLOCKS * BLOCK_FRAMES) as u64));
     let mut cfg = AudioCacheConfig::new(info.sample_rate, channels, total, CACHE_RAM_BYTES);
     cfg.block_frames = BLOCK_FRAMES;
     cfg.spill_dir = Some(std::env::temp_dir().join("hlouis-sub-edit-audio"));
@@ -912,6 +918,7 @@ impl DecodeProgress<'_> {
 #[allow(clippy::too_many_arguments)]
 fn decode_priority_block(
     path: &Path,
+    resolved_track: i32,
     blocks: &AudioBlocks,
     priority: &PriorityDecode,
     audio: &mut Option<StreamingAudio>,
@@ -928,7 +935,7 @@ fn decode_priority_block(
         return Ok(false);
     }
     if audio.is_none() {
-        *audio = Some(StreamingAudio::open(path).map_err(|e| e.to_string())?);
+        *audio = Some(StreamingAudio::open_track(path, resolved_track).map_err(|e| e.to_string())?);
     }
     let stream = audio.as_mut().ok_or("audio seek decoder unavailable")?;
     if *next != Some(block) {
@@ -953,6 +960,7 @@ fn decode_priority_block(
 
 fn fill_priority(
     path: &Path,
+    resolved_track: i32,
     blocks: &AudioBlocks,
     priority: &PriorityDecode,
     decode: &DecodeProgress<'_>,
@@ -992,7 +1000,7 @@ fn fill_priority(
             (do_preopen, w)
         };
         if preopen && audio.is_none() {
-            audio = StreamingAudio::open(path).ok();
+            audio = StreamingAudio::open_track(path, resolved_track).ok();
         }
         let Some((generation, window, center)) = window else {
             continue;
@@ -1014,6 +1022,7 @@ fn fill_priority(
             drop(state);
             let result = decode_priority_block(
                 path,
+                resolved_track,
                 blocks,
                 priority,
                 &mut audio,
@@ -1050,7 +1059,7 @@ fn fill_priority(
     }
 }
 
-fn emit_loaded_and_open_output(
+fn emit_loaded(
     info: &media::AudioInfo,
     blocks: &AudioBlocks,
     priority: Option<&Arc<PriorityDecode>>,
@@ -1074,8 +1083,23 @@ fn emit_loaded_and_open_output(
         return Ok(false);
     }
     decode.ctx.request_repaint();
-    // Open WASAPI output asynchronously so the first waveform paints immediately and
-    // sequential PCM decoding continues without stalling on device initialization.
+    Ok(true)
+}
+
+fn spawn_audio_output_init(
+    info: &media::AudioInfo,
+    blocks: &AudioBlocks,
+    decode: &DecodeProgress<'_>,
+) {
+    let Ok(channels) = u16::try_from(info.channels) else {
+        let _ = decode.tx.send(Msg::OutputReady(Box::new(Err(
+            "too many audio channels".to_owned()
+        ))));
+        decode.ctx.request_repaint();
+        return;
+    };
+    // Open WASAPI output asynchronously after initial waveform blocks finish so the first
+    // waveform paint proceeds without COM/device initialization contention.
     let src_layout = ChannelLayout::from_ffmpeg_mask(info.channel_layout, channels);
     let downmix = downmix_levels_from_info(info);
     let out_source: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::with_downmix(
@@ -1107,17 +1131,38 @@ fn emit_loaded_and_open_output(
         let _ = decode.tx.send(Msg::OutputReady(Box::new(output)));
         decode.ctx.request_repaint();
     }
-    if let Some(p) = priority {
-        p.preopen();
+}
+
+fn emit_audio_tracks(path: &Path, active_stream_index: i32, decode: &DecodeProgress<'_>) {
+    if decode.cancel.load(Ordering::Relaxed) {
+        return;
     }
-    Ok(true)
+    if let Ok(tracks) = media::list_audio_tracks(path) {
+        decode.send(Msg::AudioTracks {
+            entries: crate::factory::to_audio_track_entries(tracks),
+            active_stream_index: Some(active_stream_index),
+        });
+        decode.ctx.request_repaint();
+    }
 }
 
 /// Decodes the whole track block by block into the PCM cache and the waveform pyramid.
+#[cfg(test)]
 fn fill(
     info: &media::AudioInfo,
     blocks: &AudioBlocks,
     priority: Option<&Arc<PriorityDecode>>,
+    decode: &DecodeProgress<'_>,
+    read: impl FnMut(u64, usize, &mut Vec<u8>) -> Result<usize, String>,
+) -> Result<(), String> {
+    fill_with_track_probe(info, blocks, priority, None, decode, read)
+}
+
+fn fill_with_track_probe(
+    info: &media::AudioInfo,
+    blocks: &AudioBlocks,
+    priority: Option<&Arc<PriorityDecode>>,
+    mut track_probe_path: Option<&Path>,
     decode: &DecodeProgress<'_>,
     mut read: impl FnMut(u64, usize, &mut Vec<u8>) -> Result<usize, String>,
 ) -> Result<(), String> {
@@ -1126,45 +1171,14 @@ fn fill(
     let mut pcm = Vec::new();
     let mut frame = 0u64;
     let mut ready = false;
+    let mut output_opened = false;
     let mut block = 0usize;
-    if let Some(p) = priority {
-        if decode.cancel.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let first_req = BLOCK_FRAMES.min(STREAM_FIRST_PROVISIONAL_FRAMES);
-        let first_got = read(0, first_req, &mut bytes)?;
-        if first_got > 0 {
-            convert_to_i16(&bytes, info, &mut pcm);
-            blocks.write(0, &pcm, BlockState::Provisional)?;
-            if !emit_loaded_and_open_output(info, blocks, Some(p), decode)? {
-                return Ok(());
-            }
-            ready = true;
-            if decode.cancel.load(Ordering::Relaxed) {
-                return Ok(());
-            }
-            let mut rem_got = 0usize;
-            if first_got == first_req && first_req < BLOCK_FRAMES {
-                let rem_req = BLOCK_FRAMES - first_got;
-                rem_got = read(first_got as u64, rem_req, &mut bytes)?;
-                if rem_got > 0 {
-                    let mut rem_pcm = Vec::new();
-                    convert_to_i16(&bytes, info, &mut rem_pcm);
-                    pcm.extend_from_slice(&rem_pcm);
-                }
-            }
-            blocks.write(0, &pcm, BlockState::Exact)?;
-            let total_block0 = first_got + rem_got;
-            frame = total_block0 as u64;
-            block = 1;
-            decode.notify_data_changed(blocks, 0..frame, true);
-            if total_block0 < BLOCK_FRAMES {
-                decode.flush_data_changed(blocks);
-                decode.send(Msg::Done(frame));
-                return Ok(());
-            }
-        }
-    }
+    let mut preopened = false;
+    let loaded_after_blocks = if priority.is_some() {
+        STREAM_FIRST_PAINT_BLOCKS
+    } else {
+        1
+    };
     loop {
         if decode.cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -1186,20 +1200,49 @@ fn fill(
         frame += got as u64;
         block += 1;
 
-        if ready {
-            decode.notify_data_changed(blocks, block_start..frame, block <= 4);
-        } else {
-            if !emit_loaded_and_open_output(info, blocks, priority, decode)? {
+        let eof = got < count;
+        if !ready && (block >= loaded_after_blocks || eof) {
+            if !emit_loaded(info, blocks, priority, decode)? {
                 return Ok(());
             }
             ready = true;
+        } else if ready {
+            decode.notify_data_changed(
+                blocks,
+                block_start..frame,
+                block <= INITIAL_WAVEFORM_BLOCKS,
+            );
         }
-        if got < count {
+
+        if ready && !output_opened && (block >= INITIAL_WAVEFORM_BLOCKS || eof) {
+            output_opened = true;
+            spawn_audio_output_init(info, blocks, decode);
+        }
+        if !preopened
+            && block >= INITIAL_WAVEFORM_BLOCKS
+            && let Some(p) = priority
+        {
+            preopened = true;
+            p.preopen();
+        }
+        if output_opened && let Some(track_path) = track_probe_path.take() {
+            emit_audio_tracks(track_path, info.track, decode);
+        }
+        if eof {
             break;
         }
     }
-    if !ready {
+    if frame == 0 {
         return Err("audio decoder returned no PCM samples".to_owned());
+    }
+    if !ready && !emit_loaded(info, blocks, priority, decode)? {
+        return Ok(());
+    }
+    if !output_opened {
+        spawn_audio_output_init(info, blocks, decode);
+    }
+    if let Some(track_path) = track_probe_path.take() {
+        emit_audio_tracks(track_path, info.track, decode);
     }
     decode.flush_data_changed(blocks);
     decode.send(Msg::Done(frame));
@@ -1231,7 +1274,7 @@ impl NativeAudio {
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
     ) -> Result<Self, String> {
-        Self::spawn(path, ctx, gate, false, NativeAudioControl::new())
+        Self::spawn(path, -1, ctx, gate, false, NativeAudioControl::new())
     }
 
     pub(crate) fn stream_with_control(
@@ -1239,11 +1282,21 @@ impl NativeAudio {
         ctx: &egui::Context,
         control: NativeAudioControl,
     ) -> Result<Self, String> {
-        Self::spawn(path, ctx, None, true, control)
+        Self::stream_track_with_control(path, -1, ctx, control)
+    }
+
+    pub(crate) fn stream_track_with_control(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        control: NativeAudioControl,
+    ) -> Result<Self, String> {
+        Self::spawn(path, track, ctx, None, true, control)
     }
 
     fn spawn(
         path: &Path,
+        track: i32,
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
         stream: bool,
@@ -1258,15 +1311,21 @@ impl NativeAudio {
         let thread = std::thread::Builder::new()
             .name("hlouis-audio-decode".to_owned())
             .spawn(move || {
-                if let Err(e) =
-                    decode_thread(&p, gate.as_deref(), stream, &c, &tx, &ctx2, spatial_audio)
-                {
+                let progress = DecodeProgress {
+                    cancel: &c,
+                    tx: &tx,
+                    ctx: &ctx2,
+                    spatial_audio,
+                    notifier: DataNotifier::new(),
+                };
+                if let Err(e) = decode_thread(&p, track, gate.as_deref(), stream, &progress) {
                     let _ = tx.send(Msg::Error(e));
                     ctx2.request_repaint();
                 }
             })
             .map_err(|e| format!("cannot start the audio decoder: {e}"))?;
         let volume = control.volume();
+        let fast_play_owner = control.alloc_fast_play_owner();
         Ok(Self {
             rx,
             cancel,
@@ -1290,7 +1349,23 @@ impl NativeAudio {
             applied_eq_version: u64::MAX,
             ctx: ctx.clone(),
             pending_play: None,
+            fast_play_owner,
         })
+    }
+
+    fn sync_fast_play_target(&self) {
+        if let (Some(loaded), Some(output)) = (&self.loaded, &self.out) {
+            self.control.set_fast_play_target(FastPlayTarget {
+                owner_id: self.fast_play_owner,
+                trigger: FastTrigger::Output(output.trigger()),
+                cache: Arc::clone(&loaded.cache),
+                sample_rate: loaded.sample_rate,
+                total_frames: loaded.total_frames,
+                fully_decoded: loaded.priority.is_none(),
+            });
+        } else {
+            self.control.clear_fast_play_target(self.fast_play_owner);
+        }
     }
 
     fn sync_control_to_output(&mut self, force: bool) {
@@ -1319,11 +1394,17 @@ impl NativeAudio {
     }
 
     fn request_preview(&self, frame: u64) {
+        let initial_span = (INITIAL_WAVEFORM_BLOCKS as u64) * (BLOCK_FRAMES as u64);
         if self.pending_play.is_none()
             && self.out.as_ref().is_none_or(|out| !out.is_playing())
             && self.loaded.as_ref().is_none_or(|l| {
                 let frontier = l.cache.sequential_frontier();
-                frontier == 0 || frame >= frontier.saturating_add((BLOCK_FRAMES as u64) * 4)
+                if l.priority.is_some() && frame < initial_span && frontier < initial_span {
+                    return false;
+                }
+                frontier == 0
+                    || frame >= initial_span
+                    || frame >= frontier.saturating_add((BLOCK_FRAMES as u64) * 4)
             })
         {
             self.request_audio(frame);
@@ -1373,11 +1454,7 @@ impl NativeAudio {
 
     fn frames_for_ms(&self, ms: i64) -> u64 {
         let Some(l) = &self.loaded else { return 0 };
-        let ms_u64 = u64::try_from(ms.max(0)).unwrap_or(0);
-        (ms_u64
-            .saturating_mul(u64::from(l.sample_rate))
-            .saturating_add(500))
-            / 1_000
+        frames_for_ms_u64(u64::try_from(ms.max(0)).unwrap_or(0), l.sample_rate)
     }
 
     /// Handles `Msg::Loaded` from the decoder thread (split out of `poll`).
@@ -1428,11 +1505,13 @@ impl NativeAudio {
         out.push(MediaEvent::AudioReady {
             duration_ms: self.duration_ms(),
         });
+        self.sync_fast_play_target();
     }
 }
 
 impl Drop for NativeAudio {
     fn drop(&mut self) {
+        self.control.clear_fast_play_target(self.fast_play_owner);
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -1545,19 +1624,34 @@ impl AudioProvider for NativeAudio {
                     Ok(o) => {
                         self.out = Some(o);
                         self.sync_control_to_output(true);
+                        self.sync_fast_play_target();
                     }
                     Err(e) => {
+                        self.out = None;
                         self.pending_play = None;
+                        self.control.clear_fast_play_target(self.fast_play_owner);
                         out.push(MediaEvent::Error(format!(
                             "Audio output unavailable ({e}); waveform works but nothing will play"
                         )));
                     }
                 },
+                Msg::AudioTracks {
+                    entries,
+                    active_stream_index,
+                } => out.push(MediaEvent::AudioTracks {
+                    entries,
+                    active_stream_index,
+                }),
                 Msg::Progress(s) => out.push(MediaEvent::Status(s)),
                 Msg::DataChanged(frames) => {
+                    let mut frames_changed = false;
                     if let Some(loaded) = &mut self.loaded {
                         if loaded.priority.is_some() {
-                            loaded.total_frames = loaded.cache.total_frames();
+                            let new_total = loaded.cache.total_frames();
+                            if new_total != loaded.total_frames {
+                                loaded.total_frames = new_total;
+                                frames_changed = true;
+                            }
                         }
                         let sr = u64::from(loaded.sample_rate.max(1));
                         // Include PCM around each column's center used by the viewport's FFT.
@@ -1568,12 +1662,16 @@ impl AudioProvider for NativeAudio {
                             end_ms: i64::try_from(end).unwrap_or(i64::MAX),
                         });
                     }
+                    if frames_changed && self.out.is_some() {
+                        self.sync_fast_play_target();
+                    }
                 }
                 Msg::Done(frames) => {
                     if let Some(loaded) = &mut self.loaded {
                         loaded.total_frames = frames;
                         loaded.priority = None;
                     }
+                    self.sync_fast_play_target();
                     out.push(MediaEvent::Status("Audio decoded".to_owned()));
                 }
                 Msg::NoAudio => out.push(MediaEvent::Status(
@@ -1606,6 +1704,14 @@ impl AudioProvider for NativeAudio {
         self.pending_play = None;
         if let Some(priority) = &loaded.priority {
             priority.disarm_play();
+        }
+        if self.out.is_some()
+            && self
+                .control
+                .take_recent_fast_play(s, e, FAST_PLAY_DEDUP_WINDOW)
+        {
+            self.request_audio(s);
+            return;
         }
         let Some(output) = &self.out else {
             // Audio output stream is still opening asynchronously; start as soon as it arrives.
@@ -1654,6 +1760,7 @@ impl AudioProvider for NativeAudio {
     }
     fn stop(&mut self) {
         self.pending_play = None;
+        self.control.clear_recent_fast_play();
         if let Some(loaded) = &self.loaded
             && let Some(priority) = &loaded.priority
         {
@@ -2100,6 +2207,7 @@ mod tests {
             applied_eq_version: 0,
             ctx,
             pending_play: None,
+            fast_play_owner: 0,
         };
 
         // `NativeAudio::frames_for_ms` + `PLAY_START_POLICY` wait guarantee.
@@ -2360,6 +2468,7 @@ mod tests {
             applied_eq_version: 0,
             ctx,
             pending_play: None,
+            fast_play_owner: 0,
         };
         let blocks = TOTAL.div_ceil(65_536);
         // Only the first block is decoded; the view (4.0 - 5.0 s) is still undecoded.
@@ -2489,6 +2598,7 @@ mod tests {
             applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            fast_play_owner: 0,
         };
 
         assert_eq!(audio.frames_for_ms(-10), 0);
@@ -2540,6 +2650,7 @@ mod tests {
             applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            fast_play_owner: 0,
         };
 
         audio.play(100, 400);
@@ -2562,6 +2673,7 @@ mod tests {
         info: media::AudioInfo,
         tx: Sender<Msg>,
         gate_rx: Receiver<()>,
+        gate_block: usize,
         cancel: Arc<AtomicBool>,
     ) -> JoinHandle<Result<(), String>> {
         let blocks = prepare_cache(&info).expect("prepare cache");
@@ -2583,12 +2695,13 @@ mod tests {
                 &progress,
                 |start, req, out| {
                     out.clear();
-                    if call_idx == 1 {
+                    if call_idx == gate_block {
                         let _ = gate_rx.recv();
                     }
                     call_idx += 1;
-                    let start_u = usize::try_from(start).unwrap_or(BLOCK_FRAMES);
-                    let avail = BLOCK_FRAMES.saturating_sub(start_u);
+                    let start_u = usize::try_from(start).unwrap_or(0);
+                    let avail =
+                        usize::try_from(info.num_samples.saturating_sub(start)).unwrap_or(0);
                     let n = req.min(avail);
                     out.reserve(n * 2);
                     for i in 0..n {
@@ -2602,66 +2715,94 @@ mod tests {
         })
     }
 
-    #[test]
-    fn streaming_fill_emits_provisional_loaded_before_completing_block0() {
-        let info = media::AudioInfo {
+    fn test_audio_info(channels: u32, num_samples: u64) -> media::AudioInfo {
+        media::AudioInfo {
             track: 0,
             sample_rate: 48_000,
-            channels: 1,
+            channels,
             bits_per_sample: 16,
             bytes_per_sample: 2,
             is_float: false,
-            num_samples: BLOCK_FRAMES as u64,
+            num_samples,
             start_time_s: 0.0,
             channel_layout: 0,
             downmix_info: None,
-        };
+        }
+    }
+
+    #[test]
+    fn streaming_fill_emits_loaded_after_first_paint_blocks_and_defers_output_init() {
+        assert_eq!(STREAM_FIRST_PAINT_BLOCKS, 1);
+        let total_blocks = INITIAL_WAVEFORM_BLOCKS + 1;
+        let total_samples = (total_blocks * BLOCK_FRAMES) as u64;
+        let info = test_audio_info(1, total_samples);
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let worker = spawn_gated_streaming_fill(info, tx, gate_rx, Arc::clone(&cancel));
+        // Pause just before `INITIAL_WAVEFORM_BLOCKS` to assert `Loaded` arrives after
+        // `STREAM_FIRST_PAINT_BLOCKS` while `OutputReady` waits for `INITIAL_WAVEFORM_BLOCKS`.
+        let worker = spawn_gated_streaming_fill(
+            info,
+            tx,
+            gate_rx,
+            STREAM_FIRST_PAINT_BLOCKS + 1,
+            Arc::clone(&cancel),
+        );
 
-        let loaded_cache = loop {
+        let (loaded_cache, loaded_pyramid) = loop {
             match rx
                 .recv_timeout(Duration::from_secs(3))
-                .expect("Msg::Loaded before block0 tail")
+                .expect("Msg::Loaded after STREAM_FIRST_PAINT_BLOCKS")
             {
-                Msg::Loaded { cache, .. } => break cache,
-                Msg::OutputReady(_) | Msg::Progress(_) | Msg::DataChanged(_) => {}
+                Msg::Loaded { cache, pyramid, .. } => break (cache, pyramid),
+                Msg::OutputReady(_) => {
+                    panic!("audio output init must defer until INITIAL_WAVEFORM_BLOCKS complete")
+                }
+                Msg::AudioTracks { .. } | Msg::Progress(_) | Msg::DataChanged(_) => {}
                 Msg::Done(_) | Msg::NoAudio | Msg::Error(_) => {
                     panic!("unexpected terminal message before Loaded")
                 }
             }
         };
 
-        // `Loaded` arrives while block 0 is Provisional (remainder of block 0 hasn't finished yet).
-        assert_eq!(
-            loaded_cache.block_state(0).expect("block state"),
-            BlockState::Provisional
+        for blk in 0..STREAM_FIRST_PAINT_BLOCKS {
+            assert_eq!(
+                loaded_cache.block_state(blk).expect("block state"),
+                BlockState::Exact
+            );
+        }
+        assert!(
+            loaded_cache.sequential_frontier() >= (STREAM_FIRST_PAINT_BLOCKS * BLOCK_FRAMES) as u64
         );
-        assert_eq!(loaded_cache.sequential_frontier(), 0);
-        let mut head = vec![0i16; STREAM_FIRST_PROVISIONAL_FRAMES];
-        assert_eq!(
-            loaded_cache
-                .read_frames(0, &mut head)
-                .expect("read provisional head"),
-            STREAM_FIRST_PROVISIONAL_FRAMES
+        let mut peaks = Vec::new();
+        loaded_pyramid.query_columns(
+            0,
+            (STREAM_FIRST_PAINT_BLOCKS * BLOCK_FRAMES) as u64,
+            16,
+            &mut peaks,
         );
-        assert_eq!(head[0], 100);
-        assert_eq!(
-            head[STREAM_FIRST_PROVISIONAL_FRAMES - 1],
-            i16::try_from(((STREAM_FIRST_PROVISIONAL_FRAMES - 1) % 2000) + 100).unwrap()
-        );
+        assert!(peaks.iter().all(|b| b.max >= 100));
 
-        gate_tx.send(()).expect("release remainder of block 0");
+        // Still gated before `INITIAL_WAVEFORM_BLOCKS` -> output must not be emitted yet.
+        std::thread::sleep(Duration::from_millis(20));
+        while let Ok(msg) = rx.try_recv() {
+            assert!(
+                !matches!(msg, Msg::OutputReady(_)),
+                "OutputReady emitted before INITIAL_WAVEFORM_BLOCKS"
+            );
+        }
 
+        gate_tx.send(()).expect("release remaining blocks");
+
+        let mut output_count = 0usize;
         let done_frames = loop {
             match rx
-                .recv_timeout(Duration::from_secs(3))
-                .expect("Msg::Done after block0 exact")
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Msg::Done after full stream")
             {
+                Msg::OutputReady(_) => output_count += 1,
                 Msg::Done(frames) => break frames,
-                Msg::OutputReady(_)
+                Msg::AudioTracks { .. }
                 | Msg::Progress(_)
                 | Msg::DataChanged(_)
                 | Msg::Loaded { .. } => {}
@@ -2670,22 +2811,465 @@ mod tests {
             }
         };
         worker.join().expect("worker join").expect("fill ok");
-        assert_eq!(done_frames, BLOCK_FRAMES as u64);
-        assert_eq!(
-            loaded_cache.block_state(0).expect("promoted Exact"),
-            BlockState::Exact
+        assert_eq!(done_frames, total_samples);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while output_count == 0 && Instant::now() < deadline {
+            if matches!(
+                rx.recv_timeout(Duration::from_millis(50)),
+                Ok(Msg::OutputReady(_))
+            ) {
+                output_count += 1;
+            }
+        }
+        assert_eq!(output_count, 1, "audio output must initialize exactly once");
+    }
+
+    #[test]
+    fn streaming_fill_opens_output_once_on_short_exact_multiple_and_partial_tracks() {
+        for total_samples in [BLOCK_FRAMES as u64, (2 * BLOCK_FRAMES + 100) as u64] {
+            let info = test_audio_info(1, total_samples);
+            let blocks = prepare_cache(&info).expect("prepare cache");
+            let priority = Arc::new(PriorityDecode::default());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let ctx = egui::Context::default();
+            let decode = DecodeProgress {
+                cancel: &cancel,
+                tx: &tx,
+                ctx: &ctx,
+                spatial_audio: false,
+                notifier: DataNotifier::new(),
+            };
+            fill(
+                &info,
+                &blocks,
+                Some(&priority),
+                &decode,
+                |start, req, out| {
+                    out.clear();
+                    let avail = usize::try_from(total_samples.saturating_sub(start)).unwrap_or(0);
+                    let n = req.min(avail);
+                    out.resize(n * 2, 1);
+                    Ok(n)
+                },
+            )
+            .expect("short fill ok");
+
+            let mut loaded_count = 0usize;
+            let mut output_count = 0usize;
+            let mut done_frames = 0u64;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while (output_count == 0 || done_frames == 0) && Instant::now() < deadline {
+                if let Ok(msg) = rx.recv_timeout(Duration::from_millis(50)) {
+                    match msg {
+                        Msg::Loaded { .. } => loaded_count += 1,
+                        Msg::OutputReady(_) => output_count += 1,
+                        Msg::Done(f) => done_frames = f,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(loaded_count, 1);
+            assert_eq!(output_count, 1);
+            assert_eq!(done_frames, total_samples);
+        }
+    }
+
+    #[test]
+    fn request_preview_suppresses_priority_decode_during_initial_blocks_and_allows_far_scrubs() {
+        const SR: u32 = 48_000;
+        let total = ((INITIAL_WAVEFORM_BLOCKS + 8) * BLOCK_FRAMES) as u64;
+        let mut cfg = AudioCacheConfig::new(SR, 1, total, 1 << 20);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let priority = Arc::new(PriorityDecode::default());
+        let (_tx, rx) = mpsc::channel();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let audio = NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            loaded: Some(Loaded {
+                cache: Arc::clone(&cache),
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 1).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                total_frames: total,
+                priority: Some(Arc::clone(&priority)),
+            }),
+            out: None,
+            channels: 1,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx: egui::Context::default(),
+            pending_play: None,
+            fast_play_owner: 0,
+        };
+
+        // At frontier == 0 and frontier < INITIAL_WAVEFORM_BLOCKS, initial waveform preview does
+        // NOT wake the second priority decoder.
+        audio.request_preview(u64::from(SR) * 2);
+        assert!(
+            !priority
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .requests
+                .has_pending()
         );
-        assert_eq!(loaded_cache.sequential_frontier(), BLOCK_FRAMES as u64);
-        let mut tail = vec![0i16; 4];
-        assert_eq!(
-            loaded_cache
-                .read_frames(STREAM_FIRST_PROVISIONAL_FRAMES as u64, &mut tail)
-                .expect("read block 0 tail"),
-            4
+        cache
+            .put_block(0, vec![0i16; BLOCK_FRAMES].into_boxed_slice())
+            .expect("put block 0");
+        audio.request_preview((BLOCK_FRAMES * 2) as u64);
+        assert!(
+            !priority
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .requests
+                .has_pending()
         );
-        assert_eq!(
-            tail[0],
-            i16::try_from((STREAM_FIRST_PROVISIONAL_FRAMES % 2000) + 100).unwrap()
+
+        // Scrubbing beyond INITIAL_WAVEFORM_BLOCKS immediately submits a priority request.
+        audio.request_preview(((INITIAL_WAVEFORM_BLOCKS + 2) * BLOCK_FRAMES) as u64);
+        assert!(
+            priority
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .requests
+                .has_pending()
+        );
+    }
+
+    #[test]
+    fn streaming_fill_defers_priority_preopen_until_after_initial_viewport_and_marks_10s_urgent() {
+        const BLOCKS: usize = INITIAL_WAVEFORM_BLOCKS + 2;
+        let total = (BLOCKS * BLOCK_FRAMES) as u64;
+        let info = media::AudioInfo {
+            track: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: 16,
+            bytes_per_sample: 2,
+            is_float: false,
+            num_samples: total,
+            start_time_s: 0.0,
+            channel_layout: 0,
+            downmix_info: None,
+        };
+        let blocks = prepare_cache(&info).expect("prepare cache");
+        let priority = Arc::new(PriorityDecode::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let decode = DecodeProgress {
+            cancel: &cancel,
+            tx: &tx,
+            ctx: &ctx,
+            spatial_audio: false,
+            notifier: DataNotifier::new(),
+        };
+
+        let mut preopen_observed_before_viewport = false;
+        let mut preopen_observed_at_end = false;
+        let mut read_count = 0usize;
+        fill(
+            &info,
+            &blocks,
+            Some(&priority),
+            &decode,
+            |start, req, out| {
+                read_count += 1;
+                let preopen = priority
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .preopen;
+                if start < (INITIAL_WAVEFORM_BLOCKS * BLOCK_FRAMES) as u64 && preopen {
+                    preopen_observed_before_viewport = true;
+                }
+                preopen_observed_at_end = preopen;
+
+                out.clear();
+                let avail = usize::try_from(total.saturating_sub(start)).unwrap_or(0);
+                let n = req.min(avail);
+                out.resize(n * 2, 0);
+                Ok(n)
+            },
+        )
+        .expect("fill succeeds");
+
+        assert!(read_count > INITIAL_WAVEFORM_BLOCKS);
+        assert!(
+            !preopen_observed_before_viewport,
+            "PriorityDecode::preopen must wait until the initial ~10.9 s waveform viewport finishes"
+        );
+        assert!(
+            preopen_observed_at_end,
+            "PriorityDecode::preopen must arm immediately once INITIAL_WAVEFORM_BLOCKS finish"
+        );
+
+        let data_changes: Vec<std::ops::Range<u64>> = rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                Msg::DataChanged(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        // Every post-Loaded block inside INITIAL_WAVEFORM_BLOCKS sends an urgent un-throttled update.
+        assert!(
+            data_changes.len() >= INITIAL_WAVEFORM_BLOCKS - STREAM_FIRST_PAINT_BLOCKS,
+            "expected urgent DataChanged per initial post-Loaded block, got {}",
+            data_changes.len()
+        );
+    }
+
+    #[test]
+    fn native_audio_fast_play_dedup_and_drop_cleanup() {
+        const SR: u32 = 48_000;
+        let total = u64::from(SR) * 2;
+        let mut cfg = AudioCacheConfig::new(SR, 2, total, 4 * 1024 * 1024);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        cache
+            .put_block(0, vec![0i16; BLOCK_FRAMES * 2].into_boxed_slice())
+            .expect("block 0");
+        let source: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(
+            Arc::clone(&cache),
+            ChannelLayout::Stereo,
+        ));
+        let ctrl = NativeAudioControl::new();
+        let owner_id = ctrl.alloc_fast_play_owner();
+        let (_tx, rx) = mpsc::channel();
+        let (spec_tx, spec_rx) = mpsc::channel();
+
+        if let Ok(output) = AudioOutput::open_default(source) {
+            let mut audio = NativeAudio {
+                rx,
+                cancel: Arc::new(AtomicBool::new(false)),
+                thread: None,
+                loaded: Some(Loaded {
+                    cache,
+                    spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                    spectrum_tx: Mutex::new(Some(spec_tx)),
+                    spectrum_worker: std::sync::OnceLock::new(),
+                    ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
+                    pyramid_pub: Arc::new(PyramidPublisher::new()),
+                    pyramid_generation: 0,
+                    sample_rate: SR,
+                    total_frames: total,
+                    priority: None,
+                }),
+                out: Some(output),
+                channels: 2,
+                scratch: RefCell::new(Scratch {
+                    chunk: None,
+                    spectrum_rx: Some(spec_rx),
+                    last_spectrum_req: None,
+                    cached_lut: None,
+                    rgba: Vec::new(),
+                    pcm: Vec::new(),
+                    peaks: Vec::new(),
+                }),
+                volume: 1.0,
+                control: ctrl.clone(),
+                applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+                applied_volume_bits: 1.0f32.to_bits(),
+                applied_eq_version: 0,
+                ctx: egui::Context::default(),
+                pending_play: None,
+                fast_play_owner: owner_id,
+            };
+            audio.sync_fast_play_target();
+
+            assert!(ctrl.try_fast_play_ms(100, 600));
+            // `NativeAudio::play` consumes the recent fast-play entry so it does not double-start.
+            audio.play(100, 600);
+            let s = audio.frames_for_ms(100);
+            let e = audio.frames_for_ms(600);
+            assert!(!ctrl.take_recent_fast_play(s, e, FAST_PLAY_DEDUP_WINDOW));
+
+            // Dropping NativeAudio clears its armed fast-play target cleanly.
+            drop(audio);
+            assert!(!ctrl.try_fast_play_ms(100, 600));
+        }
+    }
+
+    fn make_two_track_test_mkv() -> Option<(tempfile::TempDir, PathBuf)> {
+        let exe = std::env::var_os("HLOUIS_FFMPEG").map_or_else(
+            || {
+                let root = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
+                    || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    PathBuf::from,
+                );
+                root.join("tools/ffmpeg.exe")
+            },
+            PathBuf::from,
+        );
+        if !exe.is_file() {
+            return None;
+        }
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let clip = dir.path().join("two_tracks.mkv");
+        assert!(
+            std::process::Command::new(exe)
+                .args([
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=220:sample_rate=48000:duration=0.4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=0.4",
+                    "-map",
+                    "0:a",
+                    "-map",
+                    "1:a",
+                    "-c:a:0",
+                    "aac",
+                    "-c:a:1",
+                    "aac",
+                    "-metadata:s:a:0",
+                    "language=jpn",
+                    "-metadata:s:a:1",
+                    "language=eng",
+                ])
+                .arg(&clip)
+                .status()
+                .expect("generate multi-audio fixture")
+                .success()
+        );
+        Some((dir, clip))
+    }
+
+    fn run_synthetic_track_probe_fill(
+        info: &media::AudioInfo,
+        track_probe_path: Option<&Path>,
+    ) -> Vec<Msg> {
+        let blocks = prepare_cache(info).expect("prepare cache");
+        let cancel = AtomicBool::new(false);
+        let ctx = egui::Context::default();
+        let priority = Arc::new(PriorityDecode::default());
+        let (tx, rx) = mpsc::channel();
+        let progress = DecodeProgress {
+            cancel: &cancel,
+            tx: &tx,
+            ctx: &ctx,
+            spatial_audio: false,
+            notifier: DataNotifier::new(),
+        };
+        let total = info.num_samples;
+        fill_with_track_probe(
+            info,
+            &blocks,
+            Some(&priority),
+            track_probe_path,
+            &progress,
+            |start, req, out| {
+                out.clear();
+                let avail = usize::try_from(total.saturating_sub(start)).unwrap_or(0);
+                let n = req.min(avail);
+                out.resize(n * 4, 0);
+                Ok(n)
+            },
+        )
+        .expect("fill with track probe");
+
+        let mut msgs: Vec<Msg> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_output = false;
+        while (!saw_output || !msgs.iter().any(|m| matches!(m, Msg::Done(_))))
+            && Instant::now() < deadline
+        {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(50)) {
+                if matches!(msg, Msg::OutputReady(_)) {
+                    saw_output = true;
+                }
+                msgs.push(msg);
+            }
+        }
+        assert!(saw_output, "expected Msg::OutputReady");
+        msgs
+    }
+
+    #[test]
+    fn fill_with_track_probe_defers_audio_track_listing_until_after_initial_viewport() {
+        let Some((_dir, clip)) = make_two_track_test_mkv() else {
+            return;
+        };
+
+        let total_samples = ((INITIAL_WAVEFORM_BLOCKS + 1) * BLOCK_FRAMES) as u64;
+        let mut info = test_audio_info(2, total_samples);
+        info.track = 1;
+
+        // Auto-track initial open (`Some(&clip)`) emits Loaded first, then OutputReady, then AudioTracks.
+        let msgs = run_synthetic_track_probe_fill(&info, Some(&clip));
+        let pos_loaded = msgs
+            .iter()
+            .position(|m| matches!(m, Msg::Loaded { .. }))
+            .expect("Msg::Loaded");
+        let last_initial_change = msgs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| match m {
+                Msg::DataChanged(r)
+                    if r.end <= ((INITIAL_WAVEFORM_BLOCKS * BLOCK_FRAMES) as u64) =>
+                {
+                    Some(idx)
+                }
+                _ => None,
+            })
+            .max()
+            .expect("initial viewport Msg::DataChanged");
+        let pos_tracks = msgs
+            .iter()
+            .position(|m| matches!(m, Msg::AudioTracks { .. }))
+            .expect("Msg::AudioTracks");
+        let pos_done = msgs
+            .iter()
+            .position(|m| matches!(m, Msg::Done(_)))
+            .expect("Msg::Done");
+        assert!(pos_loaded < last_initial_change);
+        assert!(last_initial_change < pos_tracks);
+        assert!(pos_tracks < pos_done);
+
+        match &msgs[pos_tracks] {
+            Msg::AudioTracks {
+                entries,
+                active_stream_index,
+            } => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(*active_stream_index, Some(1));
+            }
+            _ => unreachable!(),
+        }
+
+        // Explicit track selection (`None`) skips emitting Msg::AudioTracks.
+        let explicit_msgs = run_synthetic_track_probe_fill(&info, None);
+        assert!(
+            !explicit_msgs
+                .iter()
+                .any(|m| matches!(m, Msg::AudioTracks { .. }))
         );
     }
 }

@@ -508,7 +508,6 @@ pub struct HybridVideo {
     cancel: Arc<AtomicBool>,
     progress: Arc<Shared>,
     first_frame_gate: Arc<FirstFrameGate>,
-    store: Option<IndexStore>,
     path: PathBuf,
     video_track: i32,
     partial: Option<PartialIndex>,
@@ -638,7 +637,6 @@ impl HybridVideo {
             cancel: bg_cancel,
             progress,
             first_frame_gate,
-            store: opts.store.clone(),
             path: path.to_path_buf(),
             video_track: opts.bestsource.track,
             partial: Some(partial),
@@ -667,7 +665,17 @@ impl HybridVideo {
         // Open only the cached video index on the critical path; audio opens asynchronously
         // via `finish_with_cached_video` so cached audio loading never stalls the first frame.
         if let Ok(bs) = BestSourceProvider::open_cached_only(path, bs_opts) {
-            let _ = IndexStore::touch_paths(existing_entries);
+            // Audio cache attach runs on the worker thread and calls `store.touch(&args.path)`.
+            // Only spawn a lightweight mtime touch when audio indexing is disabled so cached open
+            // avoids synchronous disk metadata writes on the critical path.
+            if !opts.index_audio {
+                let entries = existing_entries.to_vec();
+                let _ = std::thread::Builder::new()
+                    .name("index-touch".into())
+                    .spawn(move || {
+                        let _ = IndexStore::touch_paths(&entries);
+                    });
+            }
             scene_tap.mark_verifier_unavailable();
             let hybrid = Self::finish_with_cached_video(
                 path,
@@ -762,7 +770,6 @@ impl HybridVideo {
             cancel: bg_cancel,
             progress,
             first_frame_gate,
-            store: opts.store.clone(),
             path: path.to_path_buf(),
             video_track: opts.bestsource.track,
             partial: None,
@@ -946,9 +953,6 @@ impl HybridVideo {
                 }
                 self.active = Box::new(bs);
                 self.partial = None;
-                if let Some(store) = &self.store {
-                    let _ = store.touch(&self.path);
-                }
                 UpgradeStatus::Switched
             }
             Ok(Err(e)) => {
@@ -980,9 +984,6 @@ impl HybridVideo {
                 Ok(AudioResult::Ready(aud)) => {
                     self.audio = Some(aud);
                     self.audio_status = AudioState::Ready;
-                    if let Some(store) = &self.store {
-                        let _ = store.touch(&self.path);
-                    }
                     self.audio_pending = None;
                     self.audio_indexing.store(false, Ordering::Release);
                     self.join_worker_if_idle();

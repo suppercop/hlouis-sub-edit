@@ -175,17 +175,6 @@ pub const SPATIAL_OBJ_TOP_BACK_RIGHT: u32 = 1 << 12;
 /// `AudioObjectType_BackCenter` (`SpatialAudioClient.h`).
 pub const SPATIAL_OBJ_BACK_CENTER: u32 = 1 << 17;
 
-/// Bitmask of all surround / height static spatial audio object types.
-pub const SPATIAL_SURROUND_OBJ_MASK: u32 = SPATIAL_OBJ_SIDE_LEFT
-    | SPATIAL_OBJ_SIDE_RIGHT
-    | SPATIAL_OBJ_BACK_LEFT
-    | SPATIAL_OBJ_BACK_RIGHT
-    | SPATIAL_OBJ_BACK_CENTER
-    | SPATIAL_OBJ_TOP_FRONT_LEFT
-    | SPATIAL_OBJ_TOP_FRONT_RIGHT
-    | SPATIAL_OBJ_TOP_BACK_LEFT
-    | SPATIAL_OBJ_TOP_BACK_RIGHT;
-
 /// Static channel order for `5.0` spatial bed.
 pub const SPATIAL_BED_5POINT0: &[u32] = &[
     SPATIAL_OBJ_FRONT_LEFT,
@@ -810,6 +799,49 @@ impl ChannelMixer {
             matrix,
             is_identity,
             needs_limiter,
+        }
+    }
+
+    /// Builds a stereo-downmix matrix that targets `dst_layout`, placing the calibrated stereo
+    /// mix (`FL`, `FR`) on the destination endpoint's front left/right channels and zeroing any
+    /// remaining multichannel bed channels (`2..dst_ch`, e.g., virtual 7.1 Atmos beds).
+    ///
+    /// - For `Mono` or `Stereo` destinations (or `<= 2` ch sources), matches
+    ///   [`Self::new_with_downmix`] identically.
+    /// - For `> 2` ch sources onto `> 2` ch virtualized endpoints, avoids feeding raw discrete
+    ///   surround/height/LFE channels into an endpoint virtualizer so loudness and L/R balance stay
+    ///   identical to stereo WASAPI and `libswresample`.
+    #[must_use]
+    pub fn new_stereo_downmix_to_layout(
+        src_layout: ChannelLayout,
+        dst_layout: ChannelLayout,
+        levels: DownmixLevels,
+    ) -> Self {
+        let levels = levels.sanitized();
+        let src_ch = usize::from(src_layout.channels());
+        let dst_ch = usize::from(dst_layout.channels());
+        if dst_ch <= 2 || src_ch <= 2 || src_ch > MAX_MIX_CHANNELS || dst_ch > MAX_MIX_CHANNELS {
+            return Self::new_with_downmix(src_layout, dst_layout, levels);
+        }
+
+        let mut stereo = [[0.0f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS];
+        build_to_stereo(src_layout, levels, &mut stereo);
+
+        let (dst_arr, dst_len) = layout_speaker_list(dst_layout);
+        let dst_speakers = &dst_arr[..dst_len];
+        let left_slot = find_speaker(dst_speakers, Speaker::Fl).unwrap_or(0);
+        let right_slot = find_speaker(dst_speakers, Speaker::Fr).unwrap_or(1);
+
+        let mut matrix = [[0.0f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS];
+        matrix[left_slot][..src_ch].copy_from_slice(&stereo[0][..src_ch]);
+        matrix[right_slot][..src_ch].copy_from_slice(&stereo[1][..src_ch]);
+
+        Self {
+            src_ch,
+            dst_ch,
+            matrix,
+            is_identity: false,
+            needs_limiter: false,
         }
     }
 
@@ -2217,6 +2249,86 @@ mod tests {
                 assert!(
                     (spatial_bed_gain_for_client(stereo_or_mono, eac3, max_dyn) - 1.0).abs() < 1e-6
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn endpoint_stereo_downmix_to_8ch_bed_matches_stereo_and_zeroes_surrounds() {
+        const FRAMES: usize = 4_096;
+        let eac3 = DownmixLevels {
+            center_mix_level: 10.0f32.powf(-4.5 / 20.0),
+            surround_mix_level: 0.5,
+            lfe_mix_level: 0.0,
+        };
+        for levels in [DownmixLevels::default(), eac3] {
+            for src in [
+                ChannelLayout::Layout5Point1Side,
+                ChannelLayout::Layout5Point1,
+                ChannelLayout::Layout7Point1,
+            ] {
+                let stereo = ChannelMixer::new_with_downmix(src, ChannelLayout::Stereo, levels);
+                let bed_8ch = ChannelMixer::new_stereo_downmix_to_layout(
+                    src,
+                    ChannelLayout::Layout7Point1,
+                    levels,
+                );
+                let bed_6ch = ChannelMixer::new_stereo_downmix_to_layout(
+                    src,
+                    ChannelLayout::Layout5Point1,
+                    levels,
+                );
+                assert!(!bed_8ch.is_identity());
+                assert!(!bed_8ch.needs_limiter());
+
+                let ch = usize::from(src.channels());
+                for si in 0..ch {
+                    assert!((bed_8ch.coeff(0, si) - stereo.coeff(0, si)).abs() < 1e-6);
+                    assert!((bed_8ch.coeff(1, si) - stereo.coeff(1, si)).abs() < 1e-6);
+                    assert!((bed_6ch.coeff(0, si) - stereo.coeff(0, si)).abs() < 1e-6);
+                    assert!((bed_6ch.coeff(1, si) - stereo.coeff(1, si)).abs() < 1e-6);
+                    for di in 2..8 {
+                        assert_eq!(bed_8ch.coeff(di, si), 0.0);
+                    }
+                    for di in 2..6 {
+                        assert_eq!(bed_6ch.coeff(di, si), 0.0);
+                    }
+                }
+
+                // Exact L/R coefficient symmetry for FL/FR, FC, SL/SR, BL/BR.
+                assert!((bed_8ch.coeff(0, 0) - bed_8ch.coeff(1, 1)).abs() < 1e-6);
+                assert!((bed_8ch.coeff(0, 2) - bed_8ch.coeff(1, 2)).abs() < 1e-6);
+                assert!((bed_8ch.coeff(0, 4) - bed_8ch.coeff(1, 5)).abs() < 1e-6);
+                if ch == 8 {
+                    assert!((bed_8ch.coeff(0, 6) - bed_8ch.coeff(1, 7)).abs() < 1e-6);
+                }
+
+                // Balanced symmetric stimulus yields identical RMS on FL/FR and 0 on 2..8.
+                let mut pcm = vec![0.0f32; FRAMES * ch];
+                for f in 0..FRAMES {
+                    let s = (2.0 * std::f32::consts::PI * 440.0 * f as f32 / 48_000.0).sin() * 0.4;
+                    pcm[f * ch] = s;
+                    pcm[f * ch + 1] = s;
+                    pcm[f * ch + 2] = s * 0.8;
+                    pcm[f * ch + 3] = s * 0.5;
+                    pcm[f * ch + 4] = s * 0.6;
+                    pcm[f * ch + 5] = s * 0.6;
+                    if ch == 8 {
+                        pcm[f * ch + 6] = s * 0.5;
+                        pcm[f * ch + 7] = s * 0.5;
+                    }
+                }
+                let mut out2 = vec![0.0f32; FRAMES * 2];
+                let mut out8 = vec![0.0f32; FRAMES * 8];
+                let (mut g2, mut g8) = (1.0f32, 1.0f32);
+                stereo.mix_frames(&pcm, &mut out2, &mut g2, 0.0);
+                bed_8ch.mix_frames(&pcm, &mut out8, &mut g8, 0.0);
+                for f in 0..FRAMES {
+                    assert!((out8[f * 8] - out2[f * 2]).abs() < 1e-6);
+                    assert!((out8[f * 8 + 1] - out2[f * 2 + 1]).abs() < 1e-6);
+                    assert!((out8[f * 8] - out8[f * 8 + 1]).abs() < 1e-6);
+                    assert_eq!(&out8[f * 8 + 2..f * 8 + 8], &[0.0; 6]);
+                }
             }
         }
     }

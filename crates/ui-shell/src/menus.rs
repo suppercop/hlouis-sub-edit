@@ -1266,6 +1266,26 @@ impl AppShell {
                     cmd_to_run = Some("audio/close");
                     ui.close();
                 }
+                let track_menu_lbl = self.catalog.get("menu-aud-track").unwrap_or("Audio Track");
+                styled_submenu_button(
+                    ui,
+                    None,
+                    None,
+                    track_menu_lbl,
+                    self.audio_tracks.len() > 1,
+                    |ui| {
+                        ui.set_min_width(280.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (idx, (stream_idx, label)) in self.audio_tracks.iter().enumerate() {
+                            let mut checked = self.active_audio_track == Some(*stream_idx)
+                                || (self.active_audio_track.is_none() && idx == 0);
+                            if styled_menu_checkbox(ui, None, None, &mut checked, label, true).0 {
+                                self.pending_audio_track_select = Some(*stream_idx);
+                                ui.close();
+                            }
+                        }
+                    },
+                );
                 ui.separator();
                 let wf_lbl = self
                     .catalog

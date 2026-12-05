@@ -222,6 +222,329 @@ fn build_stream_for_format(
     }
 }
 
+/// Stack buffer capacity (in `f32` samples) for lock-free, allocation-free `>2ch -> Stereo`
+/// downmixing inside standard WASAPI `read_f32` (`160 * 24 = 3840` floats = 15 KiB).
+const DOWNMIX_STACK_SAMPLES: usize = 160 * layout::MAX_MIX_CHANNELS;
+
+/// Speaker-endpoint side-channel crossfeed coefficient (`mid + 0.15 * side`) for live
+/// multichannel (`> 2` ch) calibration against Windows speaker wideners & HRTFs.
+const SURROUND_SIDE_CROSSFEED: f32 = 0.15;
+/// Trim applied to live surround downmix when routing through standard WASAPI (`Spatial Off`)
+/// to match Aegisub/Spatial-renderer loudness (`-1.21 dB`, targeting `-28.2 LUFS`).
+const SURROUND_WASAPI_TRIM: f32 = 0.87;
+/// Gain applied to calibrated surround downmix feeding Windows Spatial Audio static beds (`+1.90 dB`).
+const SURROUND_SPATIAL_BED_GAIN: f32 = 1.245;
+/// Mid/Side width scaling applied to 2-ch stereo routed via WASAPI while Windows Spatial Sound
+/// (Dolby Atmos for Speakers / Windows Sonic) is active (`Side * 0.60`), taming stereo widener
+/// edge boost without altering centered mono content.
+const WASAPI_SPATIAL_STEREO_SIDE_SCALE: f32 = 0.60;
+/// Linear loudness trim (`-1.60 dB`) applied to 2-ch stereo routed via WASAPI while Windows Spatial
+/// Sound is active so perceived loudness stays within `+/- 1.0 LU` of Spatial Off / Aegisub.
+const WASAPI_SPATIAL_STEREO_TRIM: f32 = 0.832;
+/// Pre-compensation scaling on stereo `Side = 0.5 * (L - R)` for Windows Spatial Audio static
+/// beds (`ISpatialAudioClient` Atmos/Sonic speaker virtualizer).
+const SPATIAL_STEREO_SIDE_GAIN: f32 = 0.25;
+/// Spatial audio static bed gain for native `2`-ch stereo (`+1.73 dB` parity under Spatial Audio).
+const SPATIAL_STEREO_BED_GAIN: f32 = 1.22;
+
+#[inline]
+const fn should_use_spatial_audio(options: OutputOptions, channels: u16) -> bool {
+    options.spatial_audio && channels >= 2
+}
+
+#[inline]
+fn apply_mid_side_shaping(interleaved_stereo: &mut [f32], side_scale: f32, trim: f32) {
+    for frame in interleaved_stereo.as_chunks_mut::<2>().0 {
+        let left = frame[0];
+        let right = frame[1];
+        let mid = f32::midpoint(left, right);
+        let side = side_scale * 0.5 * (left - right);
+        frame[0] = (mid + side) * trim;
+        frame[1] = (mid - side) * trim;
+    }
+}
+
+fn build_stereo_downmix_mixer(source: &dyn PcmSource) -> (ChannelMixer, usize) {
+    let ch = usize::from(source.channels());
+    let src_layout = source.channel_layout();
+    let layout_ch = usize::from(src_layout.channels());
+    let effective_layout = if layout_ch == ch {
+        src_layout
+    } else {
+        // Preserve exact frame stride when a custom source reports non-matching layout metadata.
+        ChannelLayout::from_channel_count(source.channels())
+    };
+    let mixer = ChannelMixer::new_with_downmix(
+        effective_layout,
+        ChannelLayout::Stereo,
+        source.downmix_levels(),
+    );
+    (mixer, ch)
+}
+
+fn read_chunked_stereo_downmix(
+    inner: &dyn PcmSource,
+    mixer: &ChannelMixer,
+    src_ch: usize,
+    start_frame: u64,
+    out: &mut [f32],
+) -> usize {
+    let out_frames = out.len() / 2;
+    if out_frames == 0 || src_ch == 0 || src_ch > DOWNMIX_STACK_SAMPLES {
+        return 0;
+    }
+    let mut scratch = [0.0f32; DOWNMIX_STACK_SAMPLES];
+    let chunk_frames = DOWNMIX_STACK_SAMPLES / src_ch;
+    let mut done = 0usize;
+    while done < out_frames {
+        let want = (out_frames - done).min(chunk_frames);
+        let got = inner
+            .read_f32(start_frame + done as u64, &mut scratch[..want * src_ch])
+            .min(want);
+        if got == 0 {
+            break;
+        }
+        let mut gain = 1.0f32;
+        mixer.mix_frames(
+            &scratch[..got * src_ch],
+            &mut out[done * 2..(done + got) * 2],
+            &mut gain,
+            0.0,
+        );
+        done += got;
+        if got < want {
+            break;
+        }
+    }
+    done
+}
+
+/// Adapts a multichannel (`> 2` ch) [`PcmSource`] to balanced `FFmpeg` `libswresample`-normalized
+/// [`ChannelLayout::Stereo`] using a stack scratch buffer (zero heap allocations on the audio
+/// thread). When routed to a `> 2` ch WASAPI virtual bed (e.g. Dolby Atmos for Speakers 7.1 bed),
+/// `Engine` places `[L, R]` directly on `FL/FR` and zeros channels `2..dev_ch` identically to stereo
+/// playback.
+struct StereoDownmixSource {
+    inner: Arc<dyn PcmSource>,
+    mixer: ChannelMixer,
+    src_ch: usize,
+}
+
+impl StereoDownmixSource {
+    fn wrap_if_multichannel(source: Arc<dyn PcmSource>) -> Arc<dyn PcmSource> {
+        let ch = usize::from(source.channels());
+        if ch <= 2 || ch > DOWNMIX_STACK_SAMPLES {
+            return source;
+        }
+        let (mixer, src_ch) = build_stereo_downmix_mixer(source.as_ref());
+        Arc::new(Self {
+            inner: source,
+            mixer,
+            src_ch,
+        })
+    }
+}
+
+impl PcmSource for StereoDownmixSource {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn total_frames(&self) -> u64 {
+        self.inner.total_frames()
+    }
+
+    fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+        read_chunked_stereo_downmix(
+            self.inner.as_ref(),
+            &self.mixer,
+            self.src_ch,
+            start_frame,
+            out,
+        )
+    }
+
+    fn channel_layout(&self) -> ChannelLayout {
+        ChannelLayout::Stereo
+    }
+
+    fn downmix_levels(&self) -> DownmixLevels {
+        DownmixLevels::default()
+    }
+}
+
+/// Live-device multichannel (`> 2` ch) stereo downmix adapter applying Mid/Side speaker-monitoring
+/// crossfeed and calibrated gain `trim` with stack scratch storage (zero heap allocations).
+struct CalibratedSurroundDownmixSource {
+    inner: Arc<dyn PcmSource>,
+    mixer: ChannelMixer,
+    src_ch: usize,
+    trim: f32,
+}
+
+impl CalibratedSurroundDownmixSource {
+    fn wrap(source: Arc<dyn PcmSource>, trim: f32) -> Arc<dyn PcmSource> {
+        let ch = usize::from(source.channels());
+        if ch <= 2 || ch > DOWNMIX_STACK_SAMPLES {
+            return source;
+        }
+        let (mixer, src_ch) = build_stereo_downmix_mixer(source.as_ref());
+        Arc::new(Self {
+            inner: source,
+            mixer,
+            src_ch,
+            trim,
+        })
+    }
+}
+
+impl PcmSource for CalibratedSurroundDownmixSource {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn total_frames(&self) -> u64 {
+        self.inner.total_frames()
+    }
+
+    fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+        let done = read_chunked_stereo_downmix(
+            self.inner.as_ref(),
+            &self.mixer,
+            self.src_ch,
+            start_frame,
+            out,
+        );
+        apply_mid_side_shaping(&mut out[..done * 2], SURROUND_SIDE_CROSSFEED, self.trim);
+        done
+    }
+
+    fn channel_layout(&self) -> ChannelLayout {
+        ChannelLayout::Stereo
+    }
+
+    fn downmix_levels(&self) -> DownmixLevels {
+        DownmixLevels::default()
+    }
+}
+
+/// Wraps a `2`-ch stereo [`PcmSource`] for standard WASAPI when Windows Spatial Sound is enabled
+/// on the default endpoint, applying calibrated Mid/Side shaping and gain trim with zero
+/// allocations on the audio callback thread.
+struct WasapiSpatialStereoSource {
+    inner: Arc<dyn PcmSource>,
+}
+
+impl WasapiSpatialStereoSource {
+    fn wrap(source: Arc<dyn PcmSource>) -> Arc<dyn PcmSource> {
+        if source.channels() == 2 {
+            Arc::new(Self { inner: source })
+        } else {
+            source
+        }
+    }
+}
+
+impl PcmSource for WasapiSpatialStereoSource {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn total_frames(&self) -> u64 {
+        self.inner.total_frames()
+    }
+
+    fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+        let max_frames = out.len() / 2;
+        let got = self.inner.read_f32(start_frame, out).min(max_frames);
+        apply_mid_side_shaping(
+            &mut out[..got * 2],
+            WASAPI_SPATIAL_STEREO_SIDE_SCALE,
+            WASAPI_SPATIAL_STEREO_TRIM,
+        );
+        got
+    }
+
+    fn channel_layout(&self) -> ChannelLayout {
+        self.inner.channel_layout()
+    }
+
+    fn downmix_levels(&self) -> DownmixLevels {
+        self.inner.downmix_levels()
+    }
+}
+
+/// Adapts a `2`-ch stereo [`PcmSource`] for Windows Spatial Audio (`ISpatialAudioClient`) static
+/// beds, pre-compensating stereo `Side = 0.5 * (L - R)` width with zero heap allocations.
+struct SpatialStereoSource {
+    inner: Arc<dyn PcmSource>,
+}
+
+impl SpatialStereoSource {
+    fn wrap(source: Arc<dyn PcmSource>) -> Arc<dyn PcmSource> {
+        if source.channels() == 2 {
+            Arc::new(Self { inner: source })
+        } else {
+            source
+        }
+    }
+}
+
+impl PcmSource for SpatialStereoSource {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn total_frames(&self) -> u64 {
+        self.inner.total_frames()
+    }
+
+    fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+        let max_frames = out.len() / 2;
+        let got = self.inner.read_f32(start_frame, out).min(max_frames);
+        apply_mid_side_shaping(&mut out[..got * 2], SPATIAL_STEREO_SIDE_GAIN, 1.0);
+        got
+    }
+
+    fn channel_layout(&self) -> ChannelLayout {
+        self.inner.channel_layout()
+    }
+
+    fn downmix_levels(&self) -> DownmixLevels {
+        self.inner.downmix_levels()
+    }
+}
+
+fn select_wasapi_fallback_source(
+    source: Arc<dyn PcmSource>,
+    options: OutputOptions,
+    spatial_enabled: impl FnOnce() -> bool,
+) -> Arc<dyn PcmSource> {
+    if source.channels() > 2 {
+        CalibratedSurroundDownmixSource::wrap(source, SURROUND_WASAPI_TRIM)
+    } else if options.spatial_audio && source.channels() == 2 && spatial_enabled() {
+        WasapiSpatialStereoSource::wrap(source)
+    } else {
+        source
+    }
+}
+
 impl AudioOutput {
     /// Opens the default output device of the default host (WASAPI on Windows) in shared mode
     /// with its mix format and the smallest shared-mode buffer (with default [`OutputOptions`]).
@@ -235,10 +558,12 @@ impl AudioOutput {
 
     /// Opens the default output device with explicit [`OutputOptions`].
     ///
-    /// When `options.spatial_audio` is `true` and `source` has a surround layout (`5.0`..`7.1`),
-    /// attempts Windows Spatial Audio (`ISpatialAudioClient`) first and falls back transparently
-    /// to standard WASAPI (multichannel pass-through or layout-aware stereo/mono downmix) if
-    /// spatial audio is unavailable or disabled in Windows.
+    /// When `options.spatial_audio` is `true` and `source.channels() >= 2`, attempts Windows Spatial
+    /// Audio (`ISpatialAudioClient`) first (`SpatialStereoSource` for `2`-ch stereo or
+    /// `CalibratedSurroundDownmixSource` for `> 2`-ch surround) and falls back transparently to
+    /// `WasapiLowLatencyStream` / `cpal` when spatial audio is disabled or unavailable (`1.0` unity
+    /// when Spatial Sound is Off or mono; `WasapiSpatialStereoSource` for `2`-ch fallback when
+    /// Spatial Sound is active).
     ///
     /// # Errors
     /// See [`AudioOutput::open_default`].
@@ -248,32 +573,50 @@ impl AudioOutput {
     ) -> Result<Self, AudioOutError> {
         let shared = Arc::new(Shared::new());
         let src_rate = source.sample_rate().max(1);
-        if options.spatial_audio
-            && source.channel_layout().is_surround()
-            && let Some((spatial, sinfo)) =
-                ffi::SpatialAudioStream::try_open(Arc::clone(&source), Arc::clone(&shared))
-        {
-            let info = OutputInfo {
-                device_name: "Windows Spatial Audio".to_owned(),
-                device_rate: sinfo.device_rate,
-                device_channels: sinfo.device_channels,
-                sample_format: "f32".to_owned(),
-                source_rate: src_rate,
-                resampling: src_rate != sinfo.device_rate,
-                spatial_audio: true,
+        let is_surround = source.channels() > 2;
+        let wasapi_source = select_wasapi_fallback_source(
+            Arc::clone(&source),
+            options,
+            ffi::is_spatial_audio_enabled,
+        );
+
+        if should_use_spatial_audio(options, source.channels()) {
+            let (spatial_source, bed_gain) = if is_surround {
+                (
+                    CalibratedSurroundDownmixSource::wrap(source, 1.0),
+                    SURROUND_SPATIAL_BED_GAIN,
+                )
+            } else {
+                (SpatialStereoSource::wrap(source), SPATIAL_STEREO_BED_GAIN)
             };
-            return Ok(Self {
-                backend: OutputBackend::Spatial(spatial),
-                shared,
-                info,
-                src_rate,
-                dev_rate: sinfo.device_rate,
-                stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            });
+            if let Some((spatial, sinfo)) = ffi::SpatialAudioStream::try_open(
+                spatial_source,
+                Arc::clone(&wasapi_source),
+                Arc::clone(&shared),
+                bed_gain,
+            ) {
+                let info = OutputInfo {
+                    device_name: "Windows Spatial Audio".to_owned(),
+                    device_rate: sinfo.device_rate,
+                    device_channels: sinfo.device_channels,
+                    sample_format: "f32".to_owned(),
+                    source_rate: src_rate,
+                    resampling: src_rate != sinfo.device_rate,
+                    spatial_audio: true,
+                };
+                return Ok(Self {
+                    backend: OutputBackend::Spatial(spatial),
+                    shared,
+                    info,
+                    src_rate,
+                    dev_rate: sinfo.device_rate,
+                    stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                });
+            }
         }
 
         if let Some((low_lat, linfo)) =
-            ffi::WasapiLowLatencyStream::try_open(Arc::clone(&source), Arc::clone(&shared))
+            ffi::WasapiLowLatencyStream::try_open(Arc::clone(&wasapi_source), Arc::clone(&shared))
         {
             let info = OutputInfo {
                 device_name: "Windows WASAPI Low-Latency".to_owned(),
@@ -300,7 +643,7 @@ impl AudioOutput {
             .ok_or(AudioOutError::NoDevice)?;
         let dev_mask = ffi::default_device_channel_mask();
         let (stream, info) =
-            open_cpal_stream_with_shared(&device, source, dev_mask, Arc::clone(&shared))?;
+            open_cpal_stream_with_shared(&device, wasapi_source, dev_mask, Arc::clone(&shared))?;
         let dev_rate = info.device_rate;
         Ok(Self {
             backend: OutputBackend::Cpal(stream),
@@ -330,6 +673,7 @@ impl AudioOutput {
     ) -> Result<Self, AudioOutError> {
         let shared = Arc::new(Shared::new());
         let src_rate = source.sample_rate().max(1);
+        let source = StereoDownmixSource::wrap_if_multichannel(source);
         let (stream, info) =
             open_cpal_stream_with_shared(device, source, dev_channel_mask, Arc::clone(&shared))?;
         let dev_rate = info.device_rate;
@@ -677,6 +1021,7 @@ pub(crate) fn open_default_cpal_with_shared(
         .default_output_device()
         .ok_or(AudioOutError::NoDevice)?;
     let dev_mask = ffi::default_device_channel_mask();
+    let source = StereoDownmixSource::wrap_if_multichannel(source);
     let (stream, _) = open_cpal_stream_with_shared(&device, source, dev_mask, shared)?;
     Ok(stream)
 }
@@ -748,4 +1093,479 @@ where
             None,
         )
         .map_err(|e| AudioOutError::Stream(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio_cache::{AudioCache, AudioCacheConfig};
+
+    fn make_surround_source(
+        sr: u32,
+        frames: usize,
+        layout: ChannelLayout,
+        levels: DownmixLevels,
+    ) -> Arc<dyn PcmSource> {
+        let ch = layout.channels();
+        let ch_usize = usize::from(ch);
+        let cache =
+            AudioCache::<i16>::new(AudioCacheConfig::new(sr, ch, frames as u64, 16 << 20)).unwrap();
+        let mut block = Vec::with_capacity(frames * ch_usize);
+        for f in 0..frames {
+            let t = f as f64 / f64::from(sr);
+            let tau = 2.0 * std::f64::consts::PI;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                // Identical harmonic beds on paired L/R channels so L/R balance must be 0.000 dB,
+                // strong center dialogue on FC (ch 2), and hot LFE (ch 3) that must stay excluded.
+                let fl = (0.30 * (tau * 220.0 * t).sin() * 32_767.0) as i16;
+                let fr = (0.30 * (tau * 220.0 * t).sin() * 32_767.0) as i16;
+                let fc = (0.45 * (tau * 440.0 * t).sin() * 32_767.0) as i16;
+                let lfe = (0.80 * (tau * 50.0 * t).sin() * 32_767.0) as i16;
+                let sl = (0.20 * (tau * 660.0 * t).sin() * 32_767.0) as i16;
+                let sr_s = (0.20 * (tau * 660.0 * t).sin() * 32_767.0) as i16;
+                block.extend_from_slice(&[fl, fr, fc, lfe, sl, sr_s]);
+                if ch_usize == 8 {
+                    let bl = (0.15 * (tau * 550.0 * t).sin() * 32_767.0) as i16;
+                    let br = (0.15 * (tau * 550.0 * t).sin() * 32_767.0) as i16;
+                    block.extend_from_slice(&[bl, br]);
+                }
+            }
+        }
+        cache.put_block(0, block.into_boxed_slice()).unwrap();
+        Arc::new(LayoutPcmSource::with_downmix(
+            Arc::new(cache),
+            layout,
+            levels,
+        ))
+    }
+
+    #[test]
+    fn stereo_downmix_source_renders_identical_balanced_fl_fr_across_2ch_and_8ch_endpoints() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 4_800;
+        let eac3 = DownmixLevels {
+            center_mix_level: 10.0f32.powf(-4.5 / 20.0),
+            surround_mix_level: 0.5,
+            lfe_mix_level: 0.0,
+        };
+
+        for layout in [
+            ChannelLayout::Layout5Point1Side,
+            ChannelLayout::Layout5Point1,
+            ChannelLayout::Layout7Point1,
+        ] {
+            for levels in [DownmixLevels::default(), eac3] {
+                let raw_src = make_surround_source(SR, FRAMES, layout, levels);
+                let wrapped = StereoDownmixSource::wrap_if_multichannel(Arc::clone(&raw_src));
+                assert_eq!(wrapped.channels(), 2);
+                assert_eq!(wrapped.channel_layout(), ChannelLayout::Stereo);
+
+                // Direct 2ch endpoint (Spatial Off on 2ch speaker) vs 8ch 7.1 virtual bed
+                // (Dolby Atmos for Speakers exposing 8ch shared-mode WASAPI format).
+                let mut dev2 = OfflineRenderer::new_with_layouts(
+                    Arc::clone(&raw_src),
+                    SR,
+                    2,
+                    layout,
+                    ChannelLayout::Stereo,
+                )
+                .unwrap();
+                let mut dev8 = OfflineRenderer::new_with_layouts(
+                    Arc::clone(&wrapped),
+                    SR,
+                    8,
+                    wrapped.channel_layout(),
+                    ChannelLayout::Layout7Point1,
+                )
+                .unwrap();
+                dev2.play(0, FRAMES as u64);
+                dev8.play(0, FRAMES as u64);
+
+                let mut out2 = vec![0.0f32; FRAMES * 2];
+                let mut out8 = vec![0.0f32; FRAMES * 8];
+                dev2.render(&mut out2);
+                dev8.render(&mut out8);
+
+                let (mut l2_sq, mut r2_sq, mut l8_sq, mut r8_sq) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for f in 0..FRAMES {
+                    let l2 = out2[f * 2];
+                    let r2 = out2[f * 2 + 1];
+                    let l8 = out8[f * 8];
+                    let r8 = out8[f * 8 + 1];
+                    assert!(
+                        (l8 - l2).abs() < 1e-6 && (r8 - r2).abs() < 1e-6,
+                        "{layout:?} frame {f} diverged: 2ch=({l2},{r2}) vs 8ch=({l8},{r8})"
+                    );
+                    assert_eq!(&out8[f * 8 + 2..f * 8 + 8], &[0.0; 6]);
+                    l2_sq += f64::from(l2) * f64::from(l2);
+                    r2_sq += f64::from(r2) * f64::from(r2);
+                    l8_sq += f64::from(l8) * f64::from(l8);
+                    r8_sq += f64::from(r8) * f64::from(r8);
+                }
+
+                let rms2 = (f64::midpoint(l2_sq, r2_sq) / FRAMES as f64).sqrt();
+                let rms8 = (f64::midpoint(l8_sq, r8_sq) / FRAMES as f64).sqrt();
+                let diff_db = 20.0 * (rms8 / rms2).log10().abs();
+                let lr8_db = 20.0 * (l8_sq.sqrt() / r8_sq.sqrt()).log10().abs();
+                assert!(
+                    diff_db < 1e-4,
+                    "{layout:?} 2ch vs 8ch loudness diff {diff_db} dB"
+                );
+                assert!(lr8_db < 1e-4, "{layout:?} L/R imbalance {lr8_db} dB");
+            }
+        }
+
+        // Stereo and Mono sources must pass through unwrapped with 0 overhead.
+        let mono_src = Arc::new(
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 1, FRAMES as u64, 1 << 20)).unwrap(),
+        ) as Arc<dyn PcmSource>;
+        assert_eq!(
+            StereoDownmixSource::wrap_if_multichannel(Arc::clone(&mono_src)).channels(),
+            1
+        );
+        let stereo_src = Arc::new(
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 2, FRAMES as u64, 1 << 20)).unwrap(),
+        ) as Arc<dyn PcmSource>;
+        assert_eq!(
+            StereoDownmixSource::wrap_if_multichannel(Arc::clone(&stereo_src)).channels(),
+            2
+        );
+    }
+
+    #[test]
+    fn stereo_downmix_source_chunks_exceeding_stack_window_and_handles_short_reads() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 1_500;
+        let src = make_surround_source(
+            SR,
+            FRAMES,
+            ChannelLayout::Layout5Point1Side,
+            DownmixLevels::default(),
+        );
+        let wrapped = StereoDownmixSource::wrap_if_multichannel(Arc::clone(&src));
+        let mut out = vec![0.0f32; 2_000 * 2];
+        let got = wrapped.read_f32(0, &mut out);
+        assert_eq!(got, 1_500);
+        assert!(out[..1_500 * 2].iter().any(|&v| v.abs() > 0.01));
+    }
+
+    fn build_symmetric_51_source(sr: u32, frames: usize) -> Arc<dyn PcmSource> {
+        let cache =
+            AudioCache::<i16>::new(AudioCacheConfig::new(sr, 6, frames as u64, 1 << 20)).unwrap();
+        let mut block = vec![0i16; 65_536 * 6];
+        for f in 0..frames {
+            let phase = (2.0 * std::f32::consts::PI * 440.0 * f as f32 / sr as f32).sin();
+            #[allow(clippy::cast_possible_truncation)]
+            let center = (phase * 12_000.0).round() as i16;
+            block[f * 6] = center / 2;
+            block[f * 6 + 1] = center / 2;
+            block[f * 6 + 2] = center;
+        }
+        cache.put_block(0, block.into_boxed_slice()).unwrap();
+        Arc::new(LayoutPcmSource::new(
+            cache,
+            ChannelLayout::Layout5Point1Side,
+        ))
+    }
+
+    fn build_asymmetric_51_source(sr: u32, frames: usize) -> Arc<dyn PcmSource> {
+        let cache =
+            AudioCache::<i16>::new(AudioCacheConfig::new(sr, 6, frames as u64, 1 << 20)).unwrap();
+        let mut block = vec![0i16; 65_536 * 6];
+        let max_s = f32::from(i16::MAX);
+        for f in 0..frames {
+            let phase = (2.0 * std::f32::consts::PI * 330.0 * f as f32 / sr as f32).sin();
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                block[f * 6] = (phase * max_s) as i16;
+                block[f * 6 + 1] = (phase * 0.2 * max_s) as i16;
+                block[f * 6 + 2] = (phase * max_s) as i16;
+                block[f * 6 + 4] = (phase * max_s) as i16;
+                block[f * 6 + 5] = (phase * 0.2 * max_s) as i16;
+            }
+        }
+        cache.put_block(0, block.into_boxed_slice()).unwrap();
+        Arc::new(LayoutPcmSource::new(
+            cache,
+            ChannelLayout::Layout5Point1Side,
+        ))
+    }
+
+    #[test]
+    fn calibrated_surround_downmix_preserves_mid_compresses_asymmetry_and_never_clips() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 2_048;
+
+        let sym_src = build_symmetric_51_source(SR, FRAMES);
+        let raw_stereo = StereoDownmixSource::wrap_if_multichannel(Arc::clone(&sym_src));
+        let cal_unity = CalibratedSurroundDownmixSource::wrap(Arc::clone(&sym_src), 1.0);
+        let cal_trim = CalibratedSurroundDownmixSource::wrap(sym_src, SURROUND_WASAPI_TRIM);
+
+        let mut buf_raw = vec![0.0f32; FRAMES * 2];
+        let mut buf_unity = vec![0.0f32; FRAMES * 2];
+        let mut buf_trim = vec![0.0f32; FRAMES * 2];
+        assert_eq!(raw_stereo.read_f32(0, &mut buf_raw), FRAMES);
+        assert_eq!(cal_unity.read_f32(0, &mut buf_unity), FRAMES);
+        assert_eq!(cal_trim.read_f32(0, &mut buf_trim), FRAMES);
+
+        for f in 0..FRAMES {
+            assert!((buf_unity[f * 2] - buf_raw[f * 2]).abs() < 1e-6);
+            assert!((buf_unity[f * 2 + 1] - buf_raw[f * 2 + 1]).abs() < 1e-6);
+            assert!((buf_trim[f * 2] - buf_raw[f * 2] * SURROUND_WASAPI_TRIM).abs() < 1e-6);
+            assert!((buf_trim[f * 2] - buf_trim[f * 2 + 1]).abs() < 1e-6);
+        }
+
+        let asym_src = build_asymmetric_51_source(SR, FRAMES);
+        let cal_asym =
+            CalibratedSurroundDownmixSource::wrap(Arc::clone(&asym_src), SURROUND_WASAPI_TRIM);
+        let raw_asym = StereoDownmixSource::wrap_if_multichannel(asym_src);
+        assert_eq!(raw_asym.read_f32(0, &mut buf_raw), FRAMES);
+        assert_eq!(cal_asym.read_f32(0, &mut buf_trim), FRAMES);
+
+        let raw_diff: f32 = buf_raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0] - c[1]).abs())
+            .sum();
+        let cal_diff: f32 = buf_trim
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0] - c[1]).abs())
+            .sum();
+        assert!(cal_diff < raw_diff * 0.20, "expected compressed L/R delta");
+        assert!(
+            buf_trim
+                .iter()
+                .all(|v| v.abs() <= SURROUND_WASAPI_TRIM + 1e-6)
+        );
+
+        let mono = Arc::new(
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 1, FRAMES as u64, 1 << 20)).unwrap(),
+        ) as Arc<dyn PcmSource>;
+        assert_eq!(
+            CalibratedSurroundDownmixSource::wrap(mono, SURROUND_WASAPI_TRIM).channels(),
+            1
+        );
+        let stereo = Arc::new(
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 2, FRAMES as u64, 1 << 20)).unwrap(),
+        ) as Arc<dyn PcmSource>;
+        assert_eq!(
+            CalibratedSurroundDownmixSource::wrap(stereo, SURROUND_WASAPI_TRIM).channels(),
+            2
+        );
+    }
+
+    #[test]
+    fn spatial_stereo_source_preserves_mid_scales_side_and_never_clips() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 1_024;
+
+        let cache =
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 2, FRAMES as u64, 1 << 20)).unwrap();
+        let mut block = vec![0i16; 65_536 * 2];
+        let max_s = f32::from(i16::MAX);
+        for f in 0..FRAMES {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * f as f32 / SR as f32).sin();
+            #[allow(clippy::cast_possible_truncation)]
+            if f < FRAMES / 2 {
+                // First half: pure centered mono (`L == R`), mid must stay 1.000x exact.
+                let v = (s * 12_000.0).round() as i16;
+                block[f * 2] = v;
+                block[f * 2 + 1] = v;
+            } else {
+                // Second half: extreme asymmetric full-scale `L != R`.
+                block[f * 2] = (s * max_s) as i16;
+                block[f * 2 + 1] = -(s * max_s * 0.5) as i16;
+            }
+        }
+        cache.put_block(0, block.into_boxed_slice()).unwrap();
+        let raw: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo));
+        let shaped = SpatialStereoSource::wrap(Arc::clone(&raw));
+
+        let mut buf_raw = vec![0.0f32; FRAMES * 2];
+        let mut buf_shaped = vec![0.0f32; FRAMES * 2];
+        assert_eq!(raw.read_f32(0, &mut buf_raw), FRAMES);
+        assert_eq!(shaped.read_f32(0, &mut buf_shaped), FRAMES);
+
+        // Mono/Mid exact preservation.
+        for f in 0..(FRAMES / 2) {
+            assert!((buf_shaped[f * 2] - buf_raw[f * 2]).abs() < 1e-6);
+            assert!((buf_shaped[f * 2 + 1] - buf_raw[f * 2 + 1]).abs() < 1e-6);
+        }
+        // Asymmetric region: Mid preserved cleanly, Side scaled by `SPATIAL_STEREO_SIDE_GAIN` (0.25), zero clipping.
+        for f in (FRAMES / 2)..FRAMES {
+            let mid_raw = f32::midpoint(buf_raw[f * 2], buf_raw[f * 2 + 1]);
+            let mid_shaped = f32::midpoint(buf_shaped[f * 2], buf_shaped[f * 2 + 1]);
+            let side_raw = 0.5 * (buf_raw[f * 2] - buf_raw[f * 2 + 1]);
+            let side_shaped = 0.5 * (buf_shaped[f * 2] - buf_shaped[f * 2 + 1]);
+            assert!((mid_shaped - mid_raw).abs() < 1e-6);
+            assert!((side_shaped - side_raw * SPATIAL_STEREO_SIDE_GAIN).abs() < 1e-6);
+            assert!(buf_shaped[f * 2].abs() <= 1.0 && buf_shaped[f * 2 + 1].abs() <= 1.0);
+        }
+
+        // Mono is left unwrapped.
+        let mono = Arc::new(
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 1, FRAMES as u64, 1 << 20)).unwrap(),
+        ) as Arc<dyn PcmSource>;
+        assert_eq!(SpatialStereoSource::wrap(mono).channels(), 1);
+    }
+
+    #[test]
+    fn audio_out_fix3_calibration_constants_keep_headroom_and_side_attenuation() {
+        assert!((SURROUND_WASAPI_TRIM - 0.87).abs() < 1e-6);
+        assert!((SURROUND_SPATIAL_BED_GAIN - 1.245).abs() < 1e-6);
+        assert!((SURROUND_SIDE_CROSSFEED - 0.15).abs() < 1e-6);
+        assert!((SPATIAL_STEREO_SIDE_GAIN - 0.25).abs() < 1e-6);
+        assert!((SPATIAL_STEREO_BED_GAIN - 1.22).abs() < 1e-6);
+
+        // Full-scale opposite polarity input stays strictly unclipped under spatial side gain.
+        let mut lr = [-1.0f32, 1.0, 1.0, -1.0];
+        apply_mid_side_shaping(&mut lr, SPATIAL_STEREO_SIDE_GAIN, 1.0);
+        assert!((lr[0] + SPATIAL_STEREO_SIDE_GAIN).abs() < 1e-6);
+        assert!((lr[1] - SPATIAL_STEREO_SIDE_GAIN).abs() < 1e-6);
+        assert!(lr.iter().all(|v| v.abs() <= 1.0));
+    }
+
+    #[test]
+    fn spatial_audio_routing_applies_to_stereo_and_surround_and_skips_mono() {
+        let on = OutputOptions {
+            spatial_audio: true,
+        };
+        let off = OutputOptions {
+            spatial_audio: false,
+        };
+        assert!(!should_use_spatial_audio(on, 0));
+        assert!(!should_use_spatial_audio(on, 1));
+        assert!(should_use_spatial_audio(on, 2));
+        assert!(should_use_spatial_audio(on, 6));
+        assert!(should_use_spatial_audio(on, 8));
+        assert!(!should_use_spatial_audio(off, 1));
+        assert!(!should_use_spatial_audio(off, 2));
+        assert!(!should_use_spatial_audio(off, 6));
+    }
+
+    #[test]
+    fn wasapi_fallback_source_calibrates_stereo_only_when_spatial_enabled() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 64;
+
+        let make_stereo = || -> Arc<dyn PcmSource> {
+            let cache =
+                AudioCache::<i16>::new(AudioCacheConfig::new(SR, 2, FRAMES as u64, 1 << 20))
+                    .unwrap();
+            let mut block = vec![0i16; 65_536 * 2];
+            block[0] = 10_000;
+            block[1] = 10_000;
+            cache.put_block(0, block.into_boxed_slice()).unwrap();
+            Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo))
+        };
+
+        let on = OutputOptions {
+            spatial_audio: true,
+        };
+        let off = OutputOptions {
+            spatial_audio: false,
+        };
+
+        // Spatial Sound ON -> 2-ch WASAPI fallback uses WasapiSpatialStereoSource (0.832 trim).
+        let fb_on = select_wasapi_fallback_source(make_stereo(), on, || true);
+        let mut out_on = [0.0f32; 2];
+        assert_eq!(fb_on.read_f32(0, &mut out_on), 1);
+        assert!((out_on[0] - (10_000.0 / 32_768.0) * WASAPI_SPATIAL_STEREO_TRIM).abs() < 1e-6);
+
+        // Spatial Sound OFF -> 2-ch WASAPI passes through at 1.0 unity.
+        let fb_off = select_wasapi_fallback_source(make_stereo(), on, || false);
+        let mut out_off = [0.0f32; 2];
+        assert_eq!(fb_off.read_f32(0, &mut out_off), 1);
+        assert!((out_off[0] - (10_000.0 / 32_768.0)).abs() < 1e-6);
+
+        // Option spatial_audio=false -> never invokes spatial probe, stays at 1.0 unity.
+        let fb_opt_off = select_wasapi_fallback_source(make_stereo(), off, || {
+            panic!("spatial probe must not run when options.spatial_audio is false")
+        });
+        let mut out_opt_off = [0.0f32; 2];
+        assert_eq!(fb_opt_off.read_f32(0, &mut out_opt_off), 1);
+        assert!((out_opt_off[0] - (10_000.0 / 32_768.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn wasapi_spatial_stereo_source_applies_mid_side_shaping_and_trim_without_wrapping_mono() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 1_024;
+
+        assert!((WASAPI_SPATIAL_STEREO_SIDE_SCALE - 0.60).abs() < 1e-6);
+        assert!((WASAPI_SPATIAL_STEREO_TRIM - 0.832).abs() < 1e-6);
+
+        let cache =
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 2, FRAMES as u64, 1 << 20)).unwrap();
+        let mut block = vec![0i16; 65_536 * 2];
+        let max_s = f32::from(i16::MAX);
+        for f in 0..FRAMES {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * f as f32 / SR as f32).sin();
+            #[allow(clippy::cast_possible_truncation)]
+            if f < FRAMES / 2 {
+                let v = (s * 12_000.0).round() as i16;
+                block[f * 2] = v;
+                block[f * 2 + 1] = v;
+            } else {
+                block[f * 2] = (s * max_s) as i16;
+                block[f * 2 + 1] = -(s * max_s * 0.5) as i16;
+            }
+        }
+        cache.put_block(0, block.into_boxed_slice()).unwrap();
+        let raw: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo));
+        let shaped = WasapiSpatialStereoSource::wrap(Arc::clone(&raw));
+
+        let mut buf_raw = vec![0.0f32; FRAMES * 2];
+        let mut buf_shaped = vec![0.0f32; FRAMES * 2];
+        assert_eq!(raw.read_f32(0, &mut buf_raw), FRAMES);
+        assert_eq!(shaped.read_f32(0, &mut buf_shaped), FRAMES);
+
+        // Centered mono content (`L == R`) keeps exact `WASAPI_SPATIAL_STEREO_TRIM` ratio.
+        for f in 0..(FRAMES / 2) {
+            let want = buf_raw[f * 2] * WASAPI_SPATIAL_STEREO_TRIM;
+            assert!((buf_shaped[f * 2] - want).abs() < 1e-6);
+            assert!((buf_shaped[f * 2 + 1] - want).abs() < 1e-6);
+        }
+        // Asymmetric stereo compresses Side by `0.60` while trimming overall loudness by `0.832`.
+        for f in (FRAMES / 2)..FRAMES {
+            let mid_raw = f32::midpoint(buf_raw[f * 2], buf_raw[f * 2 + 1]);
+            let mid_shaped = f32::midpoint(buf_shaped[f * 2], buf_shaped[f * 2 + 1]);
+            let side_raw = 0.5 * (buf_raw[f * 2] - buf_raw[f * 2 + 1]);
+            let side_shaped = 0.5 * (buf_shaped[f * 2] - buf_shaped[f * 2 + 1]);
+            assert!((mid_shaped - mid_raw * WASAPI_SPATIAL_STEREO_TRIM).abs() < 1e-6);
+            assert!(
+                (side_shaped
+                    - side_raw * WASAPI_SPATIAL_STEREO_SIDE_SCALE * WASAPI_SPATIAL_STEREO_TRIM)
+                    .abs()
+                    < 1e-6
+            );
+            assert!(buf_shaped[f * 2].abs() <= WASAPI_SPATIAL_STEREO_TRIM + 1e-6);
+            assert!(buf_shaped[f * 2 + 1].abs() <= WASAPI_SPATIAL_STEREO_TRIM + 1e-6);
+        }
+
+        // Mono source passes through completely unwrapped (`channels() == 1`, unity gain).
+        let mono_cache =
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 1, FRAMES as u64, 1 << 20)).unwrap();
+        let mut mono_blk = vec![0i16; 65_536];
+        mono_blk[0] = 10_000;
+        mono_blk[1] = -20_000;
+        mono_cache
+            .put_block(0, mono_blk.into_boxed_slice())
+            .unwrap();
+        let mono: Arc<dyn PcmSource> =
+            Arc::new(LayoutPcmSource::new(mono_cache, ChannelLayout::Mono));
+        let wrapped_mono = WasapiSpatialStereoSource::wrap(Arc::clone(&mono));
+        assert_eq!(wrapped_mono.channels(), 1);
+        let mut mono_out = [0.0f32; 4];
+        assert_eq!(wrapped_mono.read_f32(0, &mut mono_out), 4);
+        assert!((mono_out[0] - 10_000.0 / 32_768.0).abs() < 1e-6);
+        assert!((mono_out[1] + 20_000.0 / 32_768.0).abs() < 1e-6);
+
+        // Endpoint probe never panics on headless or live hosts.
+        let _ = ffi::is_spatial_audio_enabled();
+    }
 }

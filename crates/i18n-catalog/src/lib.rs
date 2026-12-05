@@ -260,6 +260,15 @@ mod tests {
             &mut buf
         ));
         assert!(buf.contains("1280x720") && buf.contains("1920x1080"));
+
+        assert_eq!(en.get("menu-aud-track"), Some("Audio Track"));
+        assert_eq!(vi.get("menu-aud-track"), Some("Luồng âm thanh"));
+        buf.clear();
+        assert!(en.format_into("status-audio-track-switched", &[("track", "#2")], &mut buf));
+        assert_eq!(buf, "Audio track: #2");
+        buf.clear();
+        assert!(vi.format_into("status-audio-track-switched", &[("track", "#2")], &mut buf));
+        assert_eq!(buf, "Luồng âm thanh: #2");
     }
 
     #[test]

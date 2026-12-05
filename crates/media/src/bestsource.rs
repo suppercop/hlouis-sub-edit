@@ -266,7 +266,6 @@ impl BestSourceProvider {
     /// Opens the selected video track strictly from an existing valid on-disk index cache.
     /// Fails immediately without indexing if the cache is missing, stale, or corrupted.
     pub fn open_cached_only(path: &Path, opts: &BestSourceOptions) -> Result<Self, MediaError> {
-        raw::prewarm_d3d11();
         let (cache_mode, cache_path) = opts.cache.mode_and_path();
         let args = OpenArgs {
             path,

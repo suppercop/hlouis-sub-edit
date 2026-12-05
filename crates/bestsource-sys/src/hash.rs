@@ -10,14 +10,14 @@ use std::cell::RefCell;
 use std::os::raw::c_int;
 
 struct SemiplanarScratch {
-    row: Vec<u8>,
+    u_plane: Vec<u8>,
     v_plane: Vec<u8>,
 }
 
 impl SemiplanarScratch {
     const fn new() -> Self {
         Self {
-            row: Vec::new(),
+            u_plane: Vec::new(),
             v_plane: Vec::new(),
         }
     }
@@ -209,7 +209,7 @@ pub(crate) unsafe fn hash_nv12_scalar(
     if y_plane.is_null() || !valid_strided_plane(y_stride, width, height) {
         return Xxh3State::with_avx2(false).digest();
     }
-    with_scratch(|SemiplanarScratch { row, v_plane }| {
+    with_scratch(|SemiplanarScratch { u_plane, v_plane }| {
         let mut state = Xxh3State::with_avx2(false);
         let chroma_w = width / 2;
         let chroma_h = height / 2;
@@ -241,7 +241,7 @@ pub(crate) unsafe fn hash_nv12_scalar(
             return state.digest();
         }
 
-        row.resize(chroma_w, 0);
+        u_plane.resize(chroma_w, 0);
         v_plane.resize(v_len, 0);
 
         for y in 0..chroma_h {
@@ -254,10 +254,10 @@ pub(crate) unsafe fn hash_nv12_scalar(
             };
             let v_row = &mut v_plane[y * chroma_w..(y + 1) * chroma_w];
             for x in 0..chroma_w {
-                row[x] = uv[2 * x];
+                u_plane[x] = uv[2 * x];
                 v_row[x] = uv[2 * x + 1];
             }
-            state.update(&row[..chroma_w]);
+            state.update(&u_plane[..chroma_w]);
         }
         state.update(&v_plane[..v_len]);
         state.digest()
@@ -283,12 +283,12 @@ pub(crate) unsafe fn hash_p010_scalar(
     if y_plane.is_null() || !valid_strided_plane(y_stride, y_row_bytes, height) {
         return Xxh3State::with_avx2(false).digest();
     }
-    with_scratch(|SemiplanarScratch { row, v_plane }| {
+    with_scratch(|SemiplanarScratch { u_plane, v_plane }| {
         let mut state = Xxh3State::with_avx2(false);
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
-        row.resize(y_row_bytes, 0);
+        u_plane.resize(y_row_bytes, 0);
         for y in 0..height {
             // SAFETY: Row `y` of Y plane has `y_row_bytes` readable bytes.
             let y_bytes = unsafe {
@@ -297,10 +297,10 @@ pub(crate) unsafe fn hash_p010_scalar(
             for x in 0..width {
                 let val = u16::from_le_bytes([y_bytes[2 * x], y_bytes[2 * x + 1]]) >> 6;
                 let le = val.to_le_bytes();
-                row[2 * x] = le[0];
-                row[2 * x + 1] = le[1];
+                u_plane[2 * x] = le[0];
+                u_plane[2 * x + 1] = le[1];
             }
-            state.update(&row[..y_row_bytes]);
+            state.update(&u_plane[..y_row_bytes]);
         }
 
         let Some(uv_row_bytes) = chroma_w.checked_mul(4) else {
@@ -334,16 +334,84 @@ pub(crate) unsafe fn hash_p010_scalar(
                 let v = u16::from_le_bytes([chroma_src[4 * x + 2], chroma_src[4 * x + 3]]) >> 6;
                 let u_le = u.to_le_bytes();
                 let v_le = v.to_le_bytes();
-                row[2 * x] = u_le[0];
-                row[2 * x + 1] = u_le[1];
+                u_plane[2 * x] = u_le[0];
+                u_plane[2 * x + 1] = u_le[1];
                 v_row[2 * x] = v_le[0];
                 v_row[2 * x + 1] = v_le[1];
             }
-            state.update(&row[..v_plane_row_len]);
+            state.update(&u_plane[..v_plane_row_len]);
         }
         state.update(&v_plane[..v_len]);
         state.digest()
     })
+}
+
+/// Deinterleaves `count` NV12 chroma byte pairs `[U0, V0, U1, V1, ...]` into planar `dst_u` and `dst_v`.
+///
+/// # Safety
+/// - Caller must verify `is_x86_feature_detected!("avx2")`.
+/// - `src_uv` must hold `count * 2` readable bytes; `dst_u` and `dst_v` must hold `count` writable bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn deinterleave_nv12_uv_avx2(
+    src_uv: *const u8,
+    dst_u: *mut u8,
+    dst_v: *mut u8,
+    count: usize,
+) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_setr_epi8, _mm_storeu_si128, _mm256_add_epi8,
+        _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_loadu_si256,
+        _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_shuffle_epi8,
+        _mm256_storeu_si256,
+    };
+
+    let u_mask = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1,
+    ));
+    let v_mask = _mm256_add_epi8(u_mask, _mm256_set1_epi8(1));
+
+    let mut x = 0usize;
+    while x + 32 <= count {
+        // SAFETY: `2 * (x + 32) <= 2 * count`; unaligned ops handle arbitrary pointer alignment.
+        unsafe {
+            let p0 = _mm256_loadu_si256(src_uv.add(2 * x).cast::<__m256i>());
+            let p1 = _mm256_loadu_si256(src_uv.add(2 * x + 32).cast::<__m256i>());
+            let u0 = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(p0, u_mask));
+            let u1 = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(p1, u_mask));
+            let v0 = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(p0, v_mask));
+            let v1 = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(p1, v_mask));
+            _mm256_storeu_si256(
+                dst_u.add(x).cast::<__m256i>(),
+                _mm256_permute2x128_si256::<0x20>(u0, u1),
+            );
+            _mm256_storeu_si256(
+                dst_v.add(x).cast::<__m256i>(),
+                _mm256_permute2x128_si256::<0x20>(v0, v1),
+            );
+        }
+        x += 32;
+    }
+    while x + 16 <= count {
+        // SAFETY: `2 * (x + 16) <= 2 * count`.
+        unsafe {
+            let pixels = _mm256_loadu_si256(src_uv.add(2 * x).cast::<__m256i>());
+            let u = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(pixels, u_mask));
+            let v = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(pixels, v_mask));
+            _mm_storeu_si128(dst_u.add(x).cast::<__m128i>(), _mm256_castsi256_si128(u));
+            _mm_storeu_si128(dst_v.add(x).cast::<__m128i>(), _mm256_castsi256_si128(v));
+        }
+        x += 16;
+    }
+    while x < count {
+        // SAFETY: `2 * x + 1 < 2 * count` and `x < count`.
+        unsafe {
+            *dst_u.add(x) = *src_uv.add(2 * x);
+            *dst_v.add(x) = *src_uv.add(2 * x + 1);
+        }
+        x += 1;
+    }
 }
 
 /// AVX2 NV12 semiplanar hash in canonical planar Y, U, V order.
@@ -362,17 +430,11 @@ unsafe fn hash_nv12_avx2(
     width: usize,
     height: usize,
 ) -> u64 {
-    use std::arch::x86_64::{
-        __m128i, __m256i, _mm_setr_epi8, _mm_storeu_si128, _mm256_add_epi8,
-        _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_loadu_si256,
-        _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_shuffle_epi8,
-    };
-
     if y_plane.is_null() || !valid_strided_plane(y_stride, width, height) {
         return Xxh3State::with_avx2(true).digest();
     }
 
-    with_scratch(|SemiplanarScratch { row, v_plane }| {
+    with_scratch(|SemiplanarScratch { u_plane, v_plane }| {
         let mut state = Xxh3State::with_avx2(true);
         let chroma_w = width / 2;
         let chroma_h = height / 2;
@@ -395,48 +457,124 @@ unsafe fn hash_nv12_avx2(
             return state.digest();
         }
 
-        row.resize(chroma_w, 0);
+        u_plane.resize(v_len, 0);
         v_plane.resize(v_len, 0);
 
-        let u_mask = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-            0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1,
-        ));
-        let v_mask = _mm256_add_epi8(u_mask, _mm256_set1_epi8(1));
-
-        for y in 0..chroma_h {
-            // SAFETY: Row `y` of UV plane has `chroma_w * 2` readable bytes.
-            let src_uv = unsafe { uv_plane.offset(y.cast_signed() * uv_stride) };
-            let dst_u = row.as_mut_ptr();
-            let dst_v = unsafe { v_plane.as_mut_ptr().add(y * chroma_w) };
-
-            let mut x = 0usize;
-            while x + 16 <= chroma_w {
-                // SAFETY: `2 * (x + 16) <= 2 * chroma_w`, so 32 bytes are readable from `src_uv + 2*x`
-                // and 16 bytes are writable to `dst_u + x` and `dst_v + x`; unaligned ops allow any alignment.
-                unsafe {
-                    let pixels = _mm256_loadu_si256(src_uv.add(2 * x).cast::<__m256i>());
-                    let u = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(pixels, u_mask));
-                    let v = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(pixels, v_mask));
-                    _mm_storeu_si128(dst_u.add(x).cast::<__m128i>(), _mm256_castsi256_si128(u));
-                    _mm_storeu_si128(dst_v.add(x).cast::<__m128i>(), _mm256_castsi256_si128(v));
-                }
-                x += 16;
+        if uv_stride > 0 && uv_stride.cast_unsigned() == uv_row_bytes {
+            // SAFETY: Tightly packed UV plane holds `v_len` UV pairs contiguously; AVX2 is active.
+            unsafe {
+                deinterleave_nv12_uv_avx2(
+                    uv_plane,
+                    u_plane.as_mut_ptr(),
+                    v_plane.as_mut_ptr(),
+                    v_len,
+                );
             }
-            while x < chroma_w {
-                // SAFETY: `2 * x + 1 < 2 * chroma_w` and `x < chroma_w`.
+        } else {
+            for y in 0..chroma_h {
+                // SAFETY: Row `y` has `uv_row_bytes` readable bytes and plane slices hold `chroma_w`.
                 unsafe {
-                    *dst_u.add(x) = *src_uv.add(2 * x);
-                    *dst_v.add(x) = *src_uv.add(2 * x + 1);
+                    let src_uv = uv_plane.offset(y.cast_signed() * uv_stride);
+                    deinterleave_nv12_uv_avx2(
+                        src_uv,
+                        u_plane.as_mut_ptr().add(y * chroma_w),
+                        v_plane.as_mut_ptr().add(y * chroma_w),
+                        chroma_w,
+                    );
                 }
-                x += 1;
             }
-            // SAFETY: AVX2 is active in this function.
-            unsafe { state.update_avx2(&row[..chroma_w]) };
         }
-        // SAFETY: AVX2 is active in this function.
-        unsafe { state.update_avx2(&v_plane[..v_len]) };
+        // SAFETY: AVX2 is active; hashing full contiguous U and V planes eliminates per-row flushes.
+        unsafe {
+            state.update_avx2(&u_plane[..v_len]);
+            state.update_avx2(&v_plane[..v_len]);
+        }
         state.digest()
     })
+}
+
+/// Deinterleaves and right-shifts `count` P010LE `(u16, u16)` chroma pairs by 6 into planar U and V.
+///
+/// # Safety
+/// - Caller must verify `is_x86_feature_detected!("avx2")`.
+/// - `src_uv` must hold `count * 4` readable bytes; `dst_u` and `dst_v` must hold `count * 2` writable bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn deinterleave_p010_uv_avx2(
+    src_uv: *const u8,
+    dst_u: *mut u8,
+    dst_v: *mut u8,
+    count: usize,
+) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_setr_epi8, _mm_storeu_si128, _mm256_add_epi8,
+        _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_loadu_si256,
+        _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_shuffle_epi8,
+        _mm256_srli_epi16, _mm256_storeu_si256,
+    };
+
+    let u_mask = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1,
+    ));
+    let v_mask = _mm256_add_epi8(u_mask, _mm256_set1_epi8(2));
+
+    let mut x = 0usize;
+    while x + 16 <= count {
+        // SAFETY: `4 * (x + 16) <= 4 * count` and `2 * (x + 16) <= 2 * count`.
+        unsafe {
+            let p0 =
+                _mm256_srli_epi16::<6>(_mm256_loadu_si256(src_uv.add(4 * x).cast::<__m256i>()));
+            let p1 = _mm256_srli_epi16::<6>(_mm256_loadu_si256(
+                src_uv.add(4 * x + 32).cast::<__m256i>(),
+            ));
+            let u0 = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(p0, u_mask));
+            let u1 = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(p1, u_mask));
+            let v0 = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(p0, v_mask));
+            let v1 = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(p1, v_mask));
+            _mm256_storeu_si256(
+                dst_u.add(2 * x).cast::<__m256i>(),
+                _mm256_permute2x128_si256::<0x20>(u0, u1),
+            );
+            _mm256_storeu_si256(
+                dst_v.add(2 * x).cast::<__m256i>(),
+                _mm256_permute2x128_si256::<0x20>(v0, v1),
+            );
+        }
+        x += 16;
+    }
+    while x + 8 <= count {
+        // SAFETY: `4 * (x + 8) <= 4 * count` and `2 * (x + 8) <= 2 * count`.
+        unsafe {
+            let pixels =
+                _mm256_srli_epi16::<6>(_mm256_loadu_si256(src_uv.add(4 * x).cast::<__m256i>()));
+            let u = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(pixels, u_mask));
+            let v = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(pixels, v_mask));
+            _mm_storeu_si128(
+                dst_u.add(2 * x).cast::<__m128i>(),
+                _mm256_castsi256_si128(u),
+            );
+            _mm_storeu_si128(
+                dst_v.add(2 * x).cast::<__m128i>(),
+                _mm256_castsi256_si128(v),
+            );
+        }
+        x += 8;
+    }
+    while x < count {
+        // SAFETY: `4 * x + 3 < 4 * count` and `2 * x + 1 < 2 * count`.
+        unsafe {
+            let u = u16::from_le_bytes([*src_uv.add(4 * x), *src_uv.add(4 * x + 1)]) >> 6;
+            let v = u16::from_le_bytes([*src_uv.add(4 * x + 2), *src_uv.add(4 * x + 3)]) >> 6;
+            let u_le = u.to_le_bytes();
+            let v_le = v.to_le_bytes();
+            *dst_u.add(2 * x) = u_le[0];
+            *dst_u.add(2 * x + 1) = u_le[1];
+            *dst_v.add(2 * x) = v_le[0];
+            *dst_v.add(2 * x + 1) = v_le[1];
+        }
+        x += 1;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -446,11 +584,13 @@ unsafe fn shift_p010_y_row_avx2(y_ptr: *const u8, out_ptr: *mut u8, width: usize
     use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_srli_epi16, _mm256_storeu_si256};
 
     let mut x = 0usize;
-    while x + 32 <= width {
-        // SAFETY: `2 * (x + 32) <= width * 2`; unaligned loads/stores handle any alignment.
+    while x + 64 <= width {
+        // SAFETY: `2 * (x + 64) <= width * 2`; unaligned loads/stores handle any alignment.
         unsafe {
             let p0 = _mm256_loadu_si256(y_ptr.add(2 * x).cast::<__m256i>());
             let p1 = _mm256_loadu_si256(y_ptr.add(2 * (x + 16)).cast::<__m256i>());
+            let p2 = _mm256_loadu_si256(y_ptr.add(2 * (x + 32)).cast::<__m256i>());
+            let p3 = _mm256_loadu_si256(y_ptr.add(2 * (x + 48)).cast::<__m256i>());
             _mm256_storeu_si256(
                 out_ptr.add(2 * x).cast::<__m256i>(),
                 _mm256_srli_epi16::<6>(p0),
@@ -459,8 +599,16 @@ unsafe fn shift_p010_y_row_avx2(y_ptr: *const u8, out_ptr: *mut u8, width: usize
                 out_ptr.add(2 * (x + 16)).cast::<__m256i>(),
                 _mm256_srli_epi16::<6>(p1),
             );
+            _mm256_storeu_si256(
+                out_ptr.add(2 * (x + 32)).cast::<__m256i>(),
+                _mm256_srli_epi16::<6>(p2),
+            );
+            _mm256_storeu_si256(
+                out_ptr.add(2 * (x + 48)).cast::<__m256i>(),
+                _mm256_srli_epi16::<6>(p3),
+            );
         }
-        x += 32;
+        x += 64;
     }
     while x + 16 <= width {
         // SAFETY: `2 * (x + 16) <= width * 2`; unaligned load/store.
@@ -501,12 +649,6 @@ unsafe fn hash_p010_avx2(
     width: usize,
     height: usize,
 ) -> u64 {
-    use std::arch::x86_64::{
-        __m128i, __m256i, _mm_setr_epi8, _mm_storeu_si128, _mm256_add_epi8,
-        _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_loadu_si256,
-        _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16,
-    };
-
     let Some(y_row_bytes) = width.checked_mul(2) else {
         return Xxh3State::with_avx2(true).digest();
     };
@@ -514,19 +656,42 @@ unsafe fn hash_p010_avx2(
         return Xxh3State::with_avx2(true).digest();
     }
 
-    with_scratch(|SemiplanarScratch { row, v_plane }| {
+    with_scratch(|SemiplanarScratch { u_plane, v_plane }| {
         let mut state = Xxh3State::with_avx2(true);
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
-        row.resize(y_row_bytes, 0);
-        for y in 0..height {
-            // SAFETY: Row `y` of Y plane has `y_row_bytes` readable bytes; AVX2 is active.
-            unsafe {
-                let y_ptr = y_plane.offset(y.cast_signed() * y_stride);
-                shift_p010_y_row_avx2(y_ptr, row.as_mut_ptr(), width);
-                state.update_avx2(&row[..y_row_bytes]);
+        // Batch Y-plane shifts into L2-sized chunks so XXH3 runs on full stripes rather than
+        // flushing its internal accumulator between every scanline.
+        let batch_rows = (256 * 1024 / y_row_bytes).clamp(1, height);
+        u_plane.resize(batch_rows * y_row_bytes, 0);
+        let y_contiguous = y_stride > 0 && y_stride.cast_unsigned() == y_row_bytes;
+        let mut y = 0usize;
+        while y < height {
+            let rows_in_chunk = (height - y).min(batch_rows);
+            let chunk_bytes = rows_in_chunk * y_row_bytes;
+            if y_contiguous {
+                // SAFETY: Tightly packed Y chunk holds `rows_in_chunk * width` P010 pixels.
+                unsafe {
+                    let y_ptr = y_plane.add(y * y_row_bytes);
+                    shift_p010_y_row_avx2(y_ptr, u_plane.as_mut_ptr(), rows_in_chunk * width);
+                }
+            } else {
+                for dy in 0..rows_in_chunk {
+                    // SAFETY: Row `y + dy` has `y_row_bytes` readable bytes.
+                    unsafe {
+                        let y_ptr = y_plane.offset((y + dy).cast_signed() * y_stride);
+                        shift_p010_y_row_avx2(
+                            y_ptr,
+                            u_plane.as_mut_ptr().add(dy * y_row_bytes),
+                            width,
+                        );
+                    }
+                }
             }
+            // SAFETY: AVX2 is active.
+            unsafe { state.update_avx2(&u_plane[..chunk_bytes]) };
+            y += rows_in_chunk;
         }
 
         let Some(uv_row_bytes) = chroma_w.checked_mul(4) else {
@@ -545,58 +710,37 @@ unsafe fn hash_p010_avx2(
             return state.digest();
         }
 
+        u_plane.resize(v_len, 0);
         v_plane.resize(v_len, 0);
-        let u_mask = _mm256_broadcastsi128_si256(_mm_setr_epi8(
-            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1,
-        ));
-        let v_mask = _mm256_add_epi8(u_mask, _mm256_set1_epi8(2));
-
-        for y in 0..chroma_h {
-            // SAFETY: Row `y` of UV plane has `uv_row_bytes` readable bytes.
-            let src_uv = unsafe { uv_plane.offset(y.cast_signed() * uv_stride) };
-            let dst_u = row.as_mut_ptr();
-            let dst_v = unsafe { v_plane.as_mut_ptr().add(y * v_plane_row_len) };
-
-            let mut x = 0usize;
-            while x + 8 <= chroma_w {
-                // SAFETY: `4 * (x + 8) <= 4 * chroma_w` and `2 * (x + 8) <= 2 * chroma_w`.
+        if uv_stride > 0 && uv_stride.cast_unsigned() == uv_row_bytes {
+            // SAFETY: Tightly packed UV plane holds `chroma_w * chroma_h` P010 pairs contiguously.
+            unsafe {
+                deinterleave_p010_uv_avx2(
+                    uv_plane,
+                    u_plane.as_mut_ptr(),
+                    v_plane.as_mut_ptr(),
+                    chroma_w * chroma_h,
+                );
+            }
+        } else {
+            for row_idx in 0..chroma_h {
+                // SAFETY: Row `row_idx` has `uv_row_bytes` readable bytes.
                 unsafe {
-                    let pixels = _mm256_srli_epi16::<6>(_mm256_loadu_si256(
-                        src_uv.add(4 * x).cast::<__m256i>(),
-                    ));
-                    let u = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(pixels, u_mask));
-                    let v = _mm256_permute4x64_epi64::<0xD8>(_mm256_shuffle_epi8(pixels, v_mask));
-                    _mm_storeu_si128(
-                        dst_u.add(2 * x).cast::<__m128i>(),
-                        _mm256_castsi256_si128(u),
-                    );
-                    _mm_storeu_si128(
-                        dst_v.add(2 * x).cast::<__m128i>(),
-                        _mm256_castsi256_si128(v),
+                    let src_uv = uv_plane.offset(row_idx.cast_signed() * uv_stride);
+                    deinterleave_p010_uv_avx2(
+                        src_uv,
+                        u_plane.as_mut_ptr().add(row_idx * v_plane_row_len),
+                        v_plane.as_mut_ptr().add(row_idx * v_plane_row_len),
+                        chroma_w,
                     );
                 }
-                x += 8;
             }
-            while x < chroma_w {
-                // SAFETY: `4 * x + 3 < 4 * chroma_w` and `2 * x + 1 < 2 * chroma_w`.
-                unsafe {
-                    let u = u16::from_le_bytes([*src_uv.add(4 * x), *src_uv.add(4 * x + 1)]) >> 6;
-                    let v =
-                        u16::from_le_bytes([*src_uv.add(4 * x + 2), *src_uv.add(4 * x + 3)]) >> 6;
-                    let u_le = u.to_le_bytes();
-                    let v_le = v.to_le_bytes();
-                    *dst_u.add(2 * x) = u_le[0];
-                    *dst_u.add(2 * x + 1) = u_le[1];
-                    *dst_v.add(2 * x) = v_le[0];
-                    *dst_v.add(2 * x + 1) = v_le[1];
-                }
-                x += 1;
-            }
-            // SAFETY: AVX2 is active in this function.
-            unsafe { state.update_avx2(&row[..v_plane_row_len]) };
         }
-        // SAFETY: AVX2 is active in this function.
-        unsafe { state.update_avx2(&v_plane[..v_len]) };
+        // SAFETY: AVX2 is active; hashing full contiguous U and V planes eliminates per-row flushes.
+        unsafe {
+            state.update_avx2(&u_plane[..v_len]);
+            state.update_avx2(&v_plane[..v_len]);
+        }
         state.digest()
     })
 }

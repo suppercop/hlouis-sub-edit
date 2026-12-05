@@ -53,6 +53,11 @@ pub enum MediaEvent {
     VideoFrameNumbersChanged,
     /// Decoded audio is available with this total duration.
     AudioReady { duration_ms: i64 },
+    /// Container audio tracks discovered asynchronously off the UI thread.
+    AudioTracks {
+        entries: Vec<AudioTrackEntry>,
+        active_stream_index: Option<i32>,
+    },
     /// More decoded audio became available: redraw waveform/spectrum.
     AudioDataChanged { start_ms: i64, end_ms: i64 },
     /// Informational progress (indexing %, ETA, provider fallback notices, ...).
@@ -224,6 +229,19 @@ pub trait AudioProvider {
     }
 }
 
+/// Track metadata entry surfaced to UI track-selection menus without exposing native types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrackEntry {
+    pub stream_index: i32,
+    pub label: String,
+    pub channels: u32,
+    pub sample_rate: u32,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+    pub is_default: bool,
+}
+
 /// Creates native (or any other) media providers on demand; implemented by the platform layer.
 pub trait MediaFactory {
     /// Applies the video cache preferences before opening a source.
@@ -241,6 +259,24 @@ pub trait MediaFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String>;
+    /// Lists audio tracks available in `path` from container headers.
+    fn list_audio_tracks(&self, _path: &Path) -> Result<Vec<AudioTrackEntry>, String> {
+        Ok(Vec::new())
+    }
+    /// Starts decoding audio track `track` (`-1` = first/default track) of `path`.
+    fn open_audio_track(
+        &mut self,
+        path: &Path,
+        _track: i32,
+        ctx: &egui::Context,
+    ) -> Result<Box<dyn AudioProvider>, String> {
+        self.open_audio(path, ctx)
+    }
+    /// Returns `true` when `open_audio` emits [`MediaEvent::AudioTracks`] asynchronously from its
+    /// background worker instead of requiring synchronous [`Self::list_audio_tracks`] during open.
+    fn populates_audio_tracks_async(&self) -> bool {
+        false
+    }
 }
 
 /// What a native file dialog should pick.

@@ -133,6 +133,12 @@ pub struct AppShell {
     pub editbox: EditBoxState,
     pub audio: AudioPanelState,
     pub audio_markers: TimelineMarkerIndex,
+    /// Available audio tracks `(stream_index, display_label)` in the open container.
+    pub audio_tracks: Vec<(i32, String)>,
+    /// Active audio `stream_index` currently playing/displayed (`None` when single/untracked).
+    pub active_audio_track: Option<i32>,
+    /// Deferred audio track switch selected from the `Audio -> Audio Track` menu.
+    pub pending_audio_track_select: Option<i32>,
     pub dialogue_timing: DialogueTimingController,
     dialogue_timing_sync_key: Option<(usize, u64)>,
     last_video_marker_key: Option<(u32, u64)>,
@@ -255,6 +261,9 @@ impl AppShell {
             editbox: EditBoxState::default(),
             audio: AudioPanelState::new(0),
             audio_markers: TimelineMarkerIndex::new(Vec::new(), Vec::new()),
+            audio_tracks: Vec::new(),
+            active_audio_track: None,
+            pending_audio_track_select: None,
             dialogue_timing: DialogueTimingController::new(TimingControllerConfig::default(), 0),
             dialogue_timing_sync_key: None,
             last_video_marker_key: None,
@@ -741,6 +750,9 @@ impl AppShell {
     pub fn detach_audio(&mut self) {
         self.audio = AudioPanelState::new(0);
         self.audio_markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
+        self.audio_tracks.clear();
+        self.active_audio_track = None;
+        self.pending_audio_track_select = None;
         self.dialogue_timing.set_audio_duration_ms(0);
     }
 

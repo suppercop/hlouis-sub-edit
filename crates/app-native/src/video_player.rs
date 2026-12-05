@@ -707,10 +707,23 @@ impl WorkerState {
         playback: bool,
         evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
     ) -> Result<Option<ReadyFrame>, String> {
+        let mut video = self.video.take();
+        let res = self.decode_hardware_from(video.as_mut(), frame_index, playback, evt_tx);
+        self.video = video;
+        res
+    }
+
+    fn decode_hardware_from<V: media::VideoProvider>(
+        &mut self,
+        video: Option<&mut V>,
+        frame_index: usize,
+        playback: bool,
+        evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
+    ) -> Result<Option<ReadyFrame>, String> {
         if !self.hardware || self.hardware_failed {
             return Ok(None);
         }
-        let Some(video) = &mut self.video else {
+        let Some(video) = video else {
             return Ok(None);
         };
         let _trace = perf_metrics::frame_trace::span("worker.yuv_decode");
@@ -730,11 +743,13 @@ impl WorkerState {
                 return Err(media::MediaError::Cancelled.to_string());
             }
             Err(err) => {
-                if let Some(evt_tx) = evt_tx {
-                    if err.is_permanent_hardware_error() {
-                        self.hardware_failed = true;
-                    }
-                    self.discard_lookahead();
+                if err.is_permanent_hardware_error() {
+                    self.hardware_failed = true;
+                }
+                self.discard_lookahead();
+                if let Some(evt_tx) = evt_tx
+                    && !err.is_unsupported_hardware_codec()
+                {
                     let _ = evt_tx.send(PlayerEvent::HardwareFallback(err.to_string()));
                 }
                 return Ok(None);
@@ -1693,6 +1708,7 @@ fn handle_open_video(
     state.current_video_path = None;
     // Closing the previous file cancels its background index (HybridVideo::drop).
     state.video = None;
+    state.hardware_failed = false;
     state.audio_reported = false;
     state.buffer_pool.clear();
     state.buffer_pool.shrink_to_fit();
@@ -1902,6 +1918,8 @@ fn poll_exact_index(
             let frame_numbers_changed = had_packets && !video.verified_frame_numbers_match();
 
             let timeline_unchanged = state.displayed_exact && video.verified_timeline_matches();
+            let preserve_cached_frames =
+                video.verified_timeline_matches() && !frame_numbers_changed;
             let still_indexing = video.is_indexing();
             let pts_ms = state.displayed_pts.unwrap_or(0);
             let mapped = remap_position(
@@ -1911,8 +1929,7 @@ fn poll_exact_index(
                 pts_ms,
                 state.displayed_pts_ns,
             );
-            state.clear_clean_paused();
-            state.discard_lookahead();
+            reconcile_caches_after_upgrade(state, preserve_cached_frames);
             if state.instant_open && frame_numbers_changed {
                 let _ = evt_tx.send(PlayerEvent::VerifiedFrameNumbersChanged);
             }
@@ -2007,6 +2024,13 @@ fn remap_position(
         fallback
     };
     u32::try_from(frame).unwrap_or(u32::MAX)
+}
+
+fn reconcile_caches_after_upgrade(state: &mut WorkerState, preserve_cached_frames: bool) {
+    if !preserve_cached_frames {
+        state.clear_clean_paused();
+        state.discard_lookahead();
+    }
 }
 
 fn manage_preindexer(
@@ -2836,5 +2860,234 @@ mod tests {
         assert!(!file_content.has_events_at(0));
         assert!(file_content.has_events_at(10_500));
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn upgrade_switch_preserves_lookahead_and_clean_cache_only_when_timeline_matches() {
+        let mut state = test_state();
+        let mk_ready = |frame_index: usize| ReadyFrame {
+            generation: state.generation,
+            request: state.frame_request,
+            frame_index,
+            pts_ms: i64::try_from(frame_index * 40).unwrap_or(0),
+            source_pts: Some(i64::try_from(frame_index * 40_000_000).unwrap_or(0)),
+            exact: true,
+            width: 32,
+            height: 32,
+            rgba: vec![0x5A; 32 * 32 * 4],
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.5,
+            render_ms: 0.0,
+        };
+        state.lookahead.push_back(mk_ready(5));
+        state.clean_paused_cache.push_back(CleanPausedFrame {
+            frame_index: 4,
+            source_pts: Some(160_000_000),
+            pts_ms: 160,
+            width: 32,
+            height: 32,
+            rgba: vec![0x3C; 32 * 32 * 4],
+            yuv: None,
+        });
+
+        // Matching timeline preserves active playback lookahead & paused cache (zero stall/drop).
+        reconcile_caches_after_upgrade(&mut state, true);
+        assert_eq!(state.lookahead.len(), 1);
+        assert_eq!(state.clean_paused_cache.len(), 1);
+        assert_eq!(state.buffer_pool.len(), 0);
+
+        // Mismatched timeline invalidates caches and recycles lookahead buffers into the pool.
+        reconcile_caches_after_upgrade(&mut state, false);
+        assert!(state.lookahead.is_empty());
+        assert!(state.clean_paused_cache.is_empty());
+        assert_eq!(state.buffer_pool.len(), 1);
+    }
+
+    fn make_ffv1_test_avi() -> Option<(tempfile::TempDir, PathBuf)> {
+        let exe = std::env::var_os("HLOUIS_FFMPEG").map_or_else(
+            || {
+                let root = std::env::var_os("HLOUIS_NATIVE_DIR").map_or_else(
+                    || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+                    PathBuf::from,
+                );
+                root.join("tools/ffmpeg.exe")
+            },
+            PathBuf::from,
+        );
+        if !exe.is_file() {
+            return None;
+        }
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let path = dir.path().join("sw_only_ffv1.avi");
+        assert!(
+            std::process::Command::new(exe)
+                .args([
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=64x64:rate=25:duration=0.4",
+                    "-c:v",
+                    "ffv1",
+                ])
+                .arg(&path)
+                .status()
+                .expect("generate ffv1 fixture")
+                .success()
+        );
+        Some((dir, path))
+    }
+
+    fn assert_mock_hardware_codec_behavior(
+        state: &mut WorkerState,
+        tx: &mpsc::Sender<PlayerEvent>,
+        rx: &mpsc::Receiver<PlayerEvent>,
+    ) {
+        struct MockHwSource {
+            info: media::VideoInfo,
+            err_msg: &'static str,
+        }
+
+        impl media::VideoProvider for MockHwSource {
+            fn kind(&self) -> media::ProviderKind {
+                media::ProviderKind::BestSource
+            }
+
+            fn info(&self) -> &media::VideoInfo {
+                &self.info
+            }
+
+            fn decode_frame_into(
+                &mut self,
+                _frame_index: usize,
+                _out_rgba: &mut Vec<u8>,
+            ) -> Result<i64, media::MediaError> {
+                Ok(0)
+            }
+
+            fn decode_d3d11(
+                &mut self,
+                _frame_index: usize,
+            ) -> Result<Option<media::DisplayFrame<'_>>, media::MediaError> {
+                Err(media::MediaError::BestSource(self.err_msg.to_owned()))
+            }
+        }
+
+        let dummy_info = media::VideoInfo {
+            width: 64,
+            height: 64,
+            num_frames: 10,
+            fps_num: 25,
+            fps_den: 1,
+            fps: 25.0,
+            duration_ms: 400.0,
+            keyframes: vec![0],
+            frame_pts_ms: vec![0; 10],
+            sar_num: 1,
+            sar_den: 1,
+        };
+
+        // Unsupported SW-only codecs disable HW quietly without banner.
+        state.hardware = true;
+        state.hardware_failed = false;
+        let mut unsupported_mock = MockHwSource {
+            info: dummy_info.clone(),
+            err_msg: "Decoder msmpeg4v3 does not support device type d3d11va",
+        };
+        assert!(
+            state
+                .decode_hardware_from(Some(&mut unsupported_mock), 0, false, Some(tx))
+                .expect("unsupported codec falls back cleanly")
+                .is_none()
+        );
+        assert!(state.hardware_failed);
+        assert!(
+            rx.try_recv().is_err(),
+            "unsupported hardware codec must not emit PlayerEvent::HardwareFallback"
+        );
+
+        // Genuine hardware device creation failure disables HW AND notifies HardwareFallback.
+        state.hardware_failed = false;
+        let mut device_fail_mock = MockHwSource {
+            info: dummy_info,
+            err_msg: "Failed to create a D3D11VA device",
+        };
+        assert!(
+            state
+                .decode_hardware_from(Some(&mut device_fail_mock), 0, false, Some(tx))
+                .expect("device failure falls back cleanly")
+                .is_none()
+        );
+        assert!(state.hardware_failed);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(PlayerEvent::HardwareFallback(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_hardware_codec_disables_hardware_quietly_without_fallback_notice() {
+        let mut state = test_state();
+        let (tx, rx) = mpsc::channel();
+        assert_mock_hardware_codec_behavior(&mut state, &tx, &rx);
+
+        // Live FFV1 integration check (skips cleanly on GPU-less runners where D3D11 device init fails).
+        let Some((_dir, path)) = make_ffv1_test_avi() else {
+            return;
+        };
+        let options = HybridOptions {
+            bestsource: media::BestSourceOptions {
+                cache: media::IndexCache::Disabled,
+                ..Default::default()
+            },
+            index_audio: false,
+            store: None,
+            ..HybridOptions::default()
+        };
+        let mut video = HybridVideo::open(&path, &options, &AtomicBool::new(false), |_, _| {})
+            .expect("open ffv1");
+        assert!(matches!(video.wait_upgrade(), UpgradeStatus::Switched));
+
+        // Probe whether host actually has a D3D11VA adapter before running live codec fallback check.
+        let has_d3d11_device = !matches!(
+            video.decode_d3d11(0),
+            Err(e) if !e.is_unsupported_hardware_codec() && e.is_permanent_hardware_error()
+        );
+
+        state.video = Some(video);
+        state.hardware = true;
+        state.hardware_failed = false;
+        while rx.try_recv().is_ok() {}
+        if has_d3d11_device {
+            let res = state.decode_hardware(0, false, Some(&tx));
+            assert!(
+                res.expect("decode_hardware should fall back cleanly")
+                    .is_none()
+            );
+            assert!(state.hardware_failed);
+            assert!(
+                !matches!(rx.try_recv(), Ok(PlayerEvent::HardwareFallback(_))),
+                "unsupported hardware codec must stay silently on software without HardwareFallback event"
+            );
+        }
+
+        // Opening a new video resets `hardware_failed` before D3D11 prewarm.
+        state.hardware_failed = true;
+        let latest = AtomicU64::new(2);
+        let queued = AtomicUsize::new(0);
+        let cancel = Arc::new(AtomicBool::new(true));
+        handle_open_video(
+            &path,
+            1,
+            &cancel,
+            &mut state,
+            &tx,
+            &latest,
+            &queued,
+            &egui::Context::default(),
+        );
+        assert!(!state.hardware_failed);
     }
 }

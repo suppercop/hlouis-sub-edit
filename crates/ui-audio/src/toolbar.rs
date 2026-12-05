@@ -183,7 +183,6 @@ fn push_triangle_icon(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn audio_tool_button(
     ui: &mut Ui,
     shapes: &mut Vec<Shape>,
@@ -192,6 +191,18 @@ pub(super) fn audio_tool_button(
     cols: &ToolbarColors,
     tooltip: &str,
 ) -> bool {
+    audio_tool_button_with_rect(ui, shapes, icon, active, cols, tooltip).0
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn audio_tool_button_with_rect(
+    ui: &mut Ui,
+    shapes: &mut Vec<Shape>,
+    icon: AudioToolIcon,
+    active: bool,
+    cols: &ToolbarColors,
+    tooltip: &str,
+) -> (bool, Rect) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
     let hovered = resp.hovered();
@@ -499,5 +510,5 @@ pub(super) fn audio_tool_button(
     if hovered {
         let _ = resp.on_hover_text(tooltip);
     }
-    clicked
+    (clicked, rect)
 }
