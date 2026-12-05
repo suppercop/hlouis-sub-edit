@@ -1752,6 +1752,35 @@ mod tests {
     }
 
     #[test]
+    fn overscan_mask_emits_two_single_rect_strokes() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.show_overscan = true;
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        let vr = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vr),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let painter = ui.painter_at(vr);
+                    paint_visual_overlay(&painter, vr, 1280.0, 720.0, &mut state, &pal, 1.0);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        // CentralPanel bg + 2 single rect_stroke calls for 5% Action Safe and 10% Title Safe
+        // (regression guard against ~800 dashed line_segment primitives).
+        assert!(
+            out.shapes.len() <= 6,
+            "expected single rect_stroke per safe zone, got {} shapes",
+            out.shapes.len()
+        );
+    }
+
+    #[test]
     fn second_sub_video_switch_hidden_when_disabled_and_toggles_when_visible() {
         use egui_kittest::kittest::Queryable as _;
         use std::cell::{Cell, RefCell};
