@@ -11,8 +11,15 @@ use std::fmt::Write as _;
 /// Serializes `script` to a UTF-8 `String` (including leading `\u{FEFF}` if `script.has_bom`).
 #[must_use]
 pub fn serialize_ass(script: &ScriptFile) -> String {
-    let estimated = estimate_capacity(script);
-    let mut out = String::with_capacity(estimated);
+    let mut out = String::with_capacity(estimate_capacity(script));
+    serialize_ass_into(script, &mut out);
+    out
+}
+
+/// Serializes `script` into a caller-provided reusable buffer (cleared first).
+pub fn serialize_ass_into(script: &ScriptFile, out: &mut String) {
+    out.clear();
+    out.reserve(estimate_capacity(script));
     if script.has_bom {
         out.push('\u{FEFF}');
     }
@@ -27,30 +34,28 @@ pub fn serialize_ass(script: &ScriptFile) -> String {
         match section {
             Section::Preamble(lines) => {
                 for line in lines {
-                    nl.start_line(&mut out);
+                    nl.start_line(out);
                     out.push_str(line);
                 }
             }
             Section::ScriptInfo(kv) | Section::AegisubGarbage(kv) => {
-                write_kv_section(&mut out, kv, &mut nl);
+                write_kv_section(out, kv, &mut nl);
             }
             Section::Styles(sec) => {
-                write_styles_section(&mut out, sec, &mut nl);
+                write_styles_section(out, sec, &mut nl);
             }
             Section::Events(sec) => {
-                write_events_section(&mut out, sec, &mut nl);
+                write_events_section(out, sec, &mut nl);
             }
             Section::Fonts(raw) | Section::Graphics(raw) | Section::Unknown(raw) => {
-                write_raw_section(&mut out, raw, &mut nl);
+                write_raw_section(out, raw, &mut nl);
             }
         }
     }
 
     if script.trailing_newline && nl.line_idx > 0 {
-        nl.finish(&mut out);
+        nl.finish(out);
     }
-
-    out
 }
 
 /// Serializes `script` to UTF-8 bytes (including UTF-8 BOM `EF BB BF` if `script.has_bom`).

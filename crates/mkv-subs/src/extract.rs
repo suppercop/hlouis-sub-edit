@@ -49,8 +49,12 @@ struct TrackPacketTable {
     truncated_blocks: Vec<usize>,
     negative_ts_blocks: Vec<usize>,
     overflow_ts_blocks: Vec<usize>,
+    total_payload_bytes: Vec<usize>,
     global_truncated_blocks: usize,
 }
+
+const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TRACK_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 impl TrackPacketTable {
     fn new(selected: Vec<TrackInfo>, default_durations: &HashMap<u64, u64>) -> Self {
@@ -89,8 +93,28 @@ impl TrackPacketTable {
             truncated_blocks: vec![0; count],
             negative_ts_blocks: vec![0; count],
             overflow_ts_blocks: vec![0; count],
+            total_payload_bytes: vec![0; count],
             global_truncated_blocks: 0,
         }
+    }
+
+    #[inline]
+    fn record_payload_bytes(
+        &mut self,
+        slot: usize,
+        track_num: u64,
+        bytes: usize,
+    ) -> Result<(), MkvError> {
+        let total = self.total_payload_bytes[slot]
+            .checked_add(bytes)
+            .filter(|&n| n <= MAX_TRACK_PAYLOAD_BYTES)
+            .ok_or_else(|| {
+                MkvError::InvalidFormat(format!(
+                    "track {track_num} cumulative subtitle payload exceeds safety limit ({MAX_TRACK_PAYLOAD_BYTES} bytes)"
+                ))
+            })?;
+        self.total_payload_bytes[slot] = total;
+        Ok(())
     }
 
     #[inline]
@@ -659,11 +683,11 @@ fn push_block_payload(
         };
     let default_dur_ns = table.default_durations_ns[slot].map(u128::from);
     let has_frame_enc = table.has_frame_encodings[slot];
-    let list = &mut table.packets[slot];
-
     // Common unlaced, unencoded subtitle block: move `raw_payload` directly with zero extra allocs.
     if lacing == 0 && !has_frame_enc {
-        list.push(RawSubPacket {
+        let len = raw_payload.len();
+        table.record_payload_bytes(slot, track_num, len)?;
+        table.packets[slot].push(RawSubPacket {
             start_ns,
             duration_ns: duration_ns.or(default_dur_ns),
             payload: raw_payload,
@@ -671,7 +695,6 @@ fn push_block_payload(
         return Ok(());
     }
 
-    let encodings = &table.tracks[slot].encodings;
     let frames = unlace_frames(&raw_payload, lacing)?;
     let frame_count = frames.len() as u128;
     let per_frame_dur = duration_ns
@@ -679,13 +702,23 @@ fn push_block_payload(
         .or(default_dur_ns);
     let frame_step = per_frame_dur;
 
+    let mut block_decoded_bytes = 0u64;
     for (idx, frame) in frames.into_iter().enumerate() {
-        let decoded = apply_content_encodings(track_num, frame, encodings)?;
+        let decoded = apply_content_encodings(track_num, frame, &table.tracks[slot].encodings)?;
+        block_decoded_bytes = block_decoded_bytes
+            .checked_add(decoded.len() as u64)
+            .filter(|&n| n <= MAX_DECOMPRESSED_BYTES)
+            .ok_or_else(|| {
+                MkvError::InvalidFormat(format!(
+                    "track {track_num} laced block decoded payload exceeds safety limit ({MAX_DECOMPRESSED_BYTES} bytes)"
+                ))
+            })?;
+        table.record_payload_bytes(slot, track_num, decoded.len())?;
         let frame_start = match frame_step {
             Some(step) if idx > 0 => start_ns.saturating_add(step.saturating_mul(idx as u128)),
             _ => start_ns,
         };
-        list.push(RawSubPacket {
+        table.packets[slot].push(RawSubPacket {
             start_ns: frame_start,
             duration_ns: per_frame_dur,
             payload: decoded,
@@ -836,8 +869,12 @@ fn apply_content_encodings_with_scope(
     encodings: &[ContentEncodingInfo],
     scope_bit: u64,
 ) -> Result<Vec<u8>, MkvError> {
-    const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
     if encodings.is_empty() {
+        if (frame.len() as u64) > MAX_DECOMPRESSED_BYTES {
+            return Err(MkvError::InvalidFormat(format!(
+                "track {track} frame payload exceeds safety limit"
+            )));
+        }
         return Ok(frame.to_vec());
     }
     let mut cur = frame.to_vec();
@@ -863,7 +900,16 @@ fn apply_content_encodings_with_scope(
                 cur = decompressed;
             }
             CompressionAlgo::HeaderStripping(prefix) => {
-                let mut restored = Vec::with_capacity(prefix.len() + cur.len());
+                let total = prefix
+                    .len()
+                    .checked_add(cur.len())
+                    .filter(|&n| (n as u64) <= MAX_DECOMPRESSED_BYTES)
+                    .ok_or_else(|| {
+                        MkvError::InvalidFormat(format!(
+                            "track {track} header-stripped payload exceeds safety limit"
+                        ))
+                    })?;
+                let mut restored = Vec::with_capacity(total);
                 restored.extend_from_slice(prefix);
                 restored.extend_from_slice(&cur);
                 cur = restored;

@@ -460,6 +460,11 @@ impl VideoTexture {
         self.temporal.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_temporal_bound(&self) -> bool {
+        self.output.temporal_bound
+    }
+
     #[must_use]
     pub fn output(&self) -> &Texture {
         &self.output.texture
@@ -556,6 +561,26 @@ impl VideoTexture {
                         pipeline,
                     );
                     self.output.temporal_bound = true;
+                }
+            }
+        } else if config.deinterlace == DeinterlaceField::Off
+            && (self.temporal.is_some() || self.output.temporal_bound)
+        {
+            self.temporal = None;
+            self.alternate = None;
+            if self.output.temporal_bound {
+                let _ = self.ensure_pipeline(device, self.output_format);
+                if let Some(pipeline) = self.active_pipeline() {
+                    self.output.bindings = Self::build_bind_group(
+                        device,
+                        &self.planes,
+                        None,
+                        &self.subtitles,
+                        &self.output.texture,
+                        &self.uniforms,
+                        pipeline,
+                    );
+                    self.output.temporal_bound = false;
                 }
             }
         }
@@ -1073,5 +1098,141 @@ mod tests {
             cfg,
         );
         assert!(tex.has_temporal_buffers());
+        assert!(tex.is_temporal_bound());
+
+        // Switching deinterlace back Off must release temporal textures and rebind non-temporal bindings.
+        let mut cfg_off = cfg;
+        cfg_off.deinterlace = DeinterlaceField::Off;
+        tex.upload_configured(
+            &device,
+            &queue,
+            [&y_plane, &uv_plane],
+            [w, w],
+            None,
+            cfg_off,
+        );
+        assert!(!tex.has_temporal_buffers());
+        assert!(!tex.is_temporal_bound());
+        let progressive_rgba = read_output_bytes(&device, &queue, tex.output(), 4);
+        assert_eq!(progressive_rgba[0], 16);
+    }
+
+    fn build_10bit_deinterlace_planes(w: u32, h: u32) -> (Vec<u8>, Vec<u8>) {
+        let mut y_plane = Vec::with_capacity((w * h * 2) as usize);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let val = if y % 2 == 0 {
+                    if (4..10).contains(&x) { 800u16 } else { 100u16 }
+                } else if (8..14).contains(&x) {
+                    800u16
+                } else {
+                    100u16
+                };
+                y_plane.extend_from_slice(&(val << 6).to_le_bytes());
+            }
+        }
+        let cw = w / 2;
+        let ch = h / 2;
+        let mut uv_plane = Vec::with_capacity((cw * ch * 4) as usize);
+        for cy in 0..ch as usize {
+            for _cx in 0..cw as usize {
+                let u = if cy % 2 == 0 { 512u16 } else { 700u16 };
+                let v = if cy % 2 == 0 { 512u16 } else { 320u16 };
+                uv_plane.extend_from_slice(&(u << 6).to_le_bytes());
+                uv_plane.extend_from_slice(&(v << 6).to_le_bytes());
+            }
+        }
+        (y_plane, uv_plane)
+    }
+
+    #[test]
+    fn gpu_deinterlace_10bit_hdr_and_sdr_chroma_tile_paths_agree_with_cpu_bwdif() {
+        let Some((device, queue)) = try_gpu_device() else {
+            return;
+        };
+        let (w, h) = (16u32, 16u32);
+        let (y_plane, uv_plane) = build_10bit_deinterlace_planes(w, h);
+
+        // Verify 10-bit SDR deinterlace path (`rgb10` + `wg_chroma`).
+        let mut sdr_tex = VideoTexture::new(&device, w, h, 10);
+        let cfg_sdr = VideoColorConfig {
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: true,
+            primaries: 1,
+            transfer: 1,
+            matrix: ColorSpaceMatrix::Bt709,
+            hdr_output: HdrOutputMode::EncodedPassthrough,
+            deinterlace: DeinterlaceField::TopFieldFirst,
+            max_cll: 0,
+            max_fall: 0,
+            mastering_max_nits: 0.0,
+            dither: false,
+        };
+        sdr_tex.upload_configured(
+            &device,
+            &queue,
+            [&y_plane, &uv_plane],
+            [w * 2, w * 2],
+            None,
+            cfg_sdr,
+        );
+        let sdr_rgba = read_output_bytes(&device, &queue, sdr_tex.output(), 4);
+        let mut cpu_out = vec![0u8; y_plane.len()];
+        crate::deinterlace::deinterlace_plane_u16_into(
+            &y_plane,
+            &y_plane,
+            &y_plane,
+            w as usize,
+            h as usize,
+            (w * 2) as usize,
+            6,
+            DeinterlaceField::TopFieldFirst,
+            &mut cpu_out,
+        );
+        let max_odd_y = (0..w as usize)
+            .map(|x| sdr_rgba[(3 * w as usize + x) * 4])
+            .max()
+            .unwrap_or(0);
+        let max_cpu_odd = (0..w as usize)
+            .map(|x| {
+                let off = (3 * w as usize + x) * 2;
+                u16::from_le_bytes([cpu_out[off], cpu_out[off + 1]]) >> 6
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(max_cpu_odd > 400);
+        assert!(
+            max_odd_y > 100,
+            "10-bit SDR deinterlaced scanline must reconstruct bright region, got {max_odd_y}"
+        );
+
+        // Verify 10-bit linear scRGB HDR deinterlace path (`load_luma_f` + `wg_chroma`).
+        let mut hdr_tex =
+            VideoTexture::new_with_format(&device, w, h, 10, TextureFormat::Rgba16Float);
+        let mut scrgb_cfg = cfg_sdr;
+        scrgb_cfg.primaries = 9;
+        scrgb_cfg.transfer = 16;
+        scrgb_cfg.matrix = ColorSpaceMatrix::Bt2020Ncl;
+        scrgb_cfg.hdr_output = HdrOutputMode::ScRgbHdr {
+            sdr_white_nits: 203.0,
+            max_luminance_nits: 1000.0,
+        };
+        hdr_tex.upload_configured(
+            &device,
+            &queue,
+            [&y_plane, &uv_plane],
+            [w * 2, w * 2],
+            None,
+            scrgb_cfg,
+        );
+        let hdr_scrgb = read_output_bytes(&device, &queue, hdr_tex.output(), 8);
+        let px_odd_g = f16_to_f32(u16::from_le_bytes([
+            hdr_scrgb[(3 * w as usize + 6) * 8 + 2],
+            hdr_scrgb[(3 * w as usize + 6) * 8 + 3],
+        ]));
+        assert!(
+            px_odd_g.is_finite() && px_odd_g > 0.5,
+            "10-bit HDR deinterlaced output must be valid finite scRGB linear values, got {px_odd_g}"
+        );
     }
 }

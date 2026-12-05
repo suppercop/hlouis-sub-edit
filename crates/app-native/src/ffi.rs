@@ -43,11 +43,14 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, HCURSOR, HICON, HTTRANSPARENT, HWND_TOP,
-        RegisterClassExW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-        SWP_SHOWWINDOW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_NCHITTEST, WNDCLASSEXW,
-        WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT,
+        PostMessageW, RegisterClassExW, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+        SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_APP, WM_ERASEBKGND,
+        WM_NCHITTEST, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT,
     };
     use windows::core::{Interface as _, PCWSTR};
+
+    const WM_HDR_CHILD_DESTROY: u32 = WM_APP + 1;
 
     // NUL-terminated UTF-16 class name: "HlouisHdrVideoOverlay\0".
     const HDR_CHILD_CLASS_W: &[u16] = &[
@@ -92,6 +95,14 @@ mod imp {
         match msg {
             WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_ERASEBKGND => LRESULT(1),
+            WM_HDR_CHILD_DESTROY => {
+                // SAFETY: Posted exclusively by `HdrChildHwnd::drop` on another thread to destroy
+                // the child window on its creating UI thread where `DestroyWindow` succeeds.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
             _ => {
                 // SAFETY: `hwnd`, `msg`, `wparam`, `lparam` come directly from Windows message dispatch.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -257,6 +268,7 @@ mod imp {
 
     pub(crate) struct HdrChildHwnd {
         hwnd: isize,
+        creator_thread: std::thread::ThreadId,
     }
 
     impl HdrChildHwnd {
@@ -287,6 +299,7 @@ mod imp {
             .ok()?;
             (!child.is_invalid()).then_some(Self {
                 hwnd: child.0 as isize,
+                creator_thread: std::thread::current().id(),
             })
         }
 
@@ -351,13 +364,77 @@ mod imp {
     impl Drop for HdrChildHwnd {
         fn drop(&mut self) {
             if let Some(hwnd) = hwnd_from_isize(self.hwnd) {
-                // SAFETY: `self.hwnd` is exclusively owned and any attached `wgpu::Surface`
-                // has already been dropped before this field is dropped.
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+                if std::thread::current().id() == self.creator_thread {
+                    // SAFETY: Same thread that called `CreateWindowExW`; `wgpu::Surface` is already dropped.
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                } else {
+                    // Win32 forbids `DestroyWindow` from another thread: hide asynchronously and
+                    // marshal destruction back to the creator thread's message queue.
+                    // SAFETY: `hwnd` is exclusively owned and valid until `WM_HDR_CHILD_DESTROY` runs.
+                    unsafe {
+                        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+                        let _ =
+                            PostMessageW(Some(hwnd), WM_HDR_CHILD_DESTROY, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
             self.hwnd = 0;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, HWND_MESSAGE, IsWindow, MSG, PM_REMOVE, PeekMessageW,
+            TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        #[test]
+        fn hdr_child_hwnd_drop_on_worker_thread_destroys_window_via_message_marshal() {
+            // SAFETY: Creating a local message-only parent window for isolated lifecycle test.
+            let hinst = ensure_child_class_registered().expect("class registered");
+            let parent = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    PCWSTR(HDR_CHILD_CLASS_W.as_ptr()),
+                    PCWSTR::null(),
+                    WINDOW_STYLE::default(),
+                    0,
+                    0,
+                    16,
+                    16,
+                    Some(HWND_MESSAGE),
+                    None,
+                    Some(hinst),
+                    None,
+                )
+            }
+            .expect("create message-only parent");
+
+            let child =
+                HdrChildHwnd::create(parent.0 as isize, [0, 0, 32, 32]).expect("create child");
+            let raw_child = child.hwnd;
+            // Dropping on a worker thread must NOT leak the HWND once creator thread pumps messages.
+            std::thread::spawn(move || drop(child))
+                .join()
+                .expect("join");
+
+            let mut msg = MSG::default();
+            // SAFETY: Standard thread message pump on owning thread.
+            unsafe {
+                while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+                assert!(
+                    !IsWindow(hwnd_from_isize(raw_child)).as_bool(),
+                    "cross-thread HdrChildHwnd drop must destroy the child HWND cleanly"
+                );
+                let _ = DestroyWindow(parent);
+            }
         }
     }
 }

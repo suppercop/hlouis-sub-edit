@@ -611,3 +611,110 @@ fn preview_fallback_after_late_cues_preserves_chronological_order() {
         .collect();
     assert_eq!(texts, vec!["Earlier uncued", "Later cued"]);
 }
+
+#[test]
+fn rejects_laced_zlib_amplification_beyond_block_limit() {
+    let mut comp = elem_uint(ebml_id::CONTENT_COMP_ALGO, 0);
+    let mut enc = elem_uint(ebml_id::CONTENT_ENCODING_ORDER, 0);
+    enc.extend(elem_uint(ebml_id::CONTENT_ENCODING_SCOPE, 1));
+    enc.extend(elem_uint(ebml_id::CONTENT_ENCODING_TYPE, 0));
+    enc.extend(elem(ebml_id::CONTENT_COMPRESSION, &comp));
+    comp.clear();
+
+    let mut te = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+    te.extend(elem(
+        ebml_id::CONTENT_ENCODINGS,
+        &elem(ebml_id::CONTENT_ENCODING, &enc),
+    ));
+    let tracks_el = elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te));
+
+    // Compress 8 MiB of zeros per laced frame; 9 frames x 8 MiB = 72 MiB > 64 MiB per-block cap.
+    let zeros = vec![b'A'; 8 * 1024 * 1024];
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+    z.write_all(&zeros).expect("write zlib bomb frame");
+    let compressed = z.finish().expect("finish zlib bomb frame");
+
+    let frame_count = 9u8;
+    let mut block_data = Vec::with_capacity(1 + compressed.len() * usize::from(frame_count));
+    block_data.push(frame_count - 1);
+    for _ in 0..frame_count {
+        block_data.extend_from_slice(&compressed);
+    }
+    // Fixed-size lacing: flags bit 1..=2 = 2 -> (2 << 1) = 0x04.
+    let mut cl_body = elem_uint(ebml_id::CLUSTER_TIMESTAMP, 0);
+    cl_body.extend(elem(
+        ebml_id::SIMPLE_BLOCK,
+        &block_payload(1, 0, 0x04, &block_data),
+    ));
+    let mut seg = Vec::new();
+    seg.extend(&tracks_el);
+    seg.extend(elem(ebml_id::CLUSTER, &cl_body));
+    let mkv = wrap_mkv(&seg);
+
+    let err = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {})
+        .expect_err("laced zlib amplification bomb must be rejected");
+    assert!(matches!(err, MkvError::InvalidFormat(_)), "got {err:?}");
+}
+
+#[test]
+fn rejects_chained_header_stripping_amplification() {
+    // 10 chained HeaderStripping entries of 600 KiB each with zlib frame -> > 64 MiB total, OR > 1 MiB prefix.
+    let prefix = vec![b'X'; 600 * 1024];
+    let mut encodings_body = Vec::new();
+    for order in 0..11u64 {
+        let mut comp = elem_uint(ebml_id::CONTENT_COMP_ALGO, 3);
+        comp.extend(elem(ebml_id::CONTENT_COMP_SETTINGS, &prefix));
+        let mut enc = elem_uint(ebml_id::CONTENT_ENCODING_ORDER, order);
+        enc.extend(elem_uint(ebml_id::CONTENT_ENCODING_SCOPE, 1));
+        enc.extend(elem_uint(ebml_id::CONTENT_ENCODING_TYPE, 0));
+        enc.extend(elem(ebml_id::CONTENT_COMPRESSION, &comp));
+        encodings_body.extend(elem(ebml_id::CONTENT_ENCODING, &enc));
+    }
+
+    // Wait: 11 * 600 KiB = 6.6 MiB < 64 MiB! Lace 11 frames in one block -> 11 * 6.6 MiB > 64 MiB,
+    // AND let's test an oversized ContentCompSettings > 1 MiB as well!
+    let mut te = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+    te.extend(elem(ebml_id::CONTENT_ENCODINGS, &encodings_body));
+    let tracks_el = elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te));
+
+    // Fixed-size lace of 11 x 1-byte frames: 11 * ~6.6 MiB = ~72.6 MiB > 64 MiB block limit.
+    let mut laced = vec![10u8];
+    laced.extend_from_slice(&[b'!'; 11]);
+    let mut cl_body = elem_uint(ebml_id::CLUSTER_TIMESTAMP, 0);
+    cl_body.extend(elem(
+        ebml_id::SIMPLE_BLOCK,
+        &block_payload(1, 0, 0x04, &laced),
+    ));
+    let mut seg = Vec::new();
+    seg.extend(&tracks_el);
+    seg.extend(elem(ebml_id::CLUSTER, &cl_body));
+    let mkv = wrap_mkv(&seg);
+
+    let err = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {})
+        .expect_err("chained HeaderStripping amplification in laced block must be rejected");
+    assert!(matches!(err, MkvError::InvalidFormat(_)), "got {err:?}");
+
+    // Also test oversized > 1 MiB ContentCompSettings in track metadata.
+    let huge_prefix = vec![0u8; 1024 * 1024 + 64];
+    let mut comp2 = elem_uint(ebml_id::CONTENT_COMP_ALGO, 3);
+    comp2.extend(elem(ebml_id::CONTENT_COMP_SETTINGS, &huge_prefix));
+    let mut enc2 = elem_uint(ebml_id::CONTENT_ENCODING_ORDER, 0);
+    enc2.extend(elem_uint(ebml_id::CONTENT_ENCODING_SCOPE, 1));
+    enc2.extend(elem_uint(ebml_id::CONTENT_ENCODING_TYPE, 0));
+    enc2.extend(elem(ebml_id::CONTENT_COMPRESSION, &comp2));
+    let mut te2 = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te2.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te2.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+    te2.extend(elem(
+        ebml_id::CONTENT_ENCODINGS,
+        &elem(ebml_id::CONTENT_ENCODING, &enc2),
+    ));
+    let mkv2 = wrap_mkv(&elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te2)));
+    let err2 = list_tracks(Cursor::new(&mkv2))
+        .expect_err("oversized HeaderStripping ContentCompSettings must be rejected");
+    assert!(matches!(err2, MkvError::InvalidFormat(_)), "got {err2:?}");
+}

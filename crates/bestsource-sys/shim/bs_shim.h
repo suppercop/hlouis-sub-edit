@@ -183,8 +183,9 @@ int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptrdiff_t stri
                             int height, int64_t *pts_out, char *err, size_t err_len);
 int bs_video_get_frame_rgba_opt(bs_video *v, int64_t n, uint8_t *dst, ptrdiff_t stride, int width,
                                 int height, int tone_map_hdr, int64_t *pts_out, char *err, size_t err_len);
-/* Decodes frame n as planar data in its native format (1 byte per sample for <= 8 bits, else 2).
-   Plane 0 is luma/G, 1 and 2 chroma/B,R. For gray, planes 1 and 2 are ignored. */
+/* Decodes frame n as planar data in its native format (1 byte per sample for <= 8 bits,
+   2 for <= 16, 4 for <= 32, 8 for <= 64). Plane 0 is luma/G, 1 and 2 chroma/B,R.
+   For gray, planes 1 and 2 are ignored. */
 int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const dst[3],
                               const ptrdiff_t stride[3], char *err, size_t err_len);
 
@@ -240,8 +241,6 @@ void bs_quick_get_props(const bs_quick *q, bs_quick_props *out);
 void bs_quick_get_frame_props(const bs_quick *q, bs_frame_props *out);
 /* Decodes the frame displayed at frame slot n (CFR estimate) into RGBA8. Sequential n is cheap;
    anything else seeks to the previous keyframe and decodes forward. */
-int bs_quick_get_frame_rgba(bs_quick *q, int64_t n, uint8_t *dst, ptrdiff_t stride, int width, int height,
-                            int64_t *pts_out, char *err, size_t err_len);
 int bs_quick_get_frame_rgba_opt(bs_quick *q, int64_t n, uint8_t *dst, ptrdiff_t stride, int width, int height,
                                 int tone_map_hdr, int64_t *pts_out, char *err, size_t err_len);
 
@@ -262,7 +261,6 @@ int bs_quick_last_exact(const bs_quick *q, int64_t frame);
 
 int bs_quick_enable_keyframe_preview(bs_quick *q);
 typedef struct bs_stream_audio bs_stream_audio;
-int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props, char *err, size_t err_len);
 int bs_stream_audio_open_track(const char *path, int track, bs_stream_audio **out, bs_audio_props *props,
                                char *err, size_t err_len);
 void bs_stream_audio_close(bs_stream_audio *audio);

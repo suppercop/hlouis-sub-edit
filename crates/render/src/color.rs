@@ -110,51 +110,14 @@ impl Default for VideoColorConfig {
     }
 }
 
-impl VideoColorConfig {
-    #[must_use]
-    pub const fn with_hdr_output(mut self, hdr_output: HdrOutputMode) -> Self {
-        self.hdr_output = hdr_output;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_matrix(mut self, matrix: ColorSpaceMatrix) -> Self {
-        self.matrix = matrix;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_deinterlace(mut self, deinterlace: DeinterlaceField) -> Self {
-        self.deinterlace = deinterlace;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_hdr_metadata(
-        mut self,
-        max_cll: u32,
-        max_fall: u32,
-        mastering_max_nits: f32,
-    ) -> Self {
-        self.max_cll = max_cll;
-        self.max_fall = max_fall;
-        self.mastering_max_nits = mastering_max_nits;
-        self
-    }
-
-    #[must_use]
-    pub const fn with_dither(mut self, dither: bool) -> Self {
-        self.dither = dither;
-        self
-    }
-}
-
 /// ITU-R BT.2408 diffuse SDR reference white in nits.
-pub const BT2408_SDR_WHITE_NITS: f32 = 203.0;
+#[cfg(test)]
+pub(crate) const BT2408_SDR_WHITE_NITS: f32 = 203.0;
 
 /// SMPTE ST.2084 PQ EOTF: signal `[0, 1]` -> linear display luminance in nits `[0, 10000]`.
+#[cfg(test)]
 #[must_use]
-pub fn pq_eotf_nits(n: f32) -> f32 {
+pub(crate) fn pq_eotf_nits(n: f32) -> f32 {
     const M1: f32 = 0.159_301_76;
     const M2: f32 = 78.843_75;
     const C1: f32 = 0.835_937_5;
@@ -171,8 +134,9 @@ pub fn pq_eotf_nits(n: f32) -> f32 {
 }
 
 /// SMPTE ST.2084 PQ OETF: linear nits `[0, 10000]` -> signal `[0, 1]`.
+#[cfg(test)]
 #[must_use]
-pub fn pq_oetf_from_nits(nits: f32) -> f32 {
+pub(crate) fn pq_oetf_from_nits(nits: f32) -> f32 {
     const M1: f32 = 0.159_301_76;
     const M2: f32 = 78.843_75;
     const C1: f32 = 0.835_937_5;
@@ -183,8 +147,9 @@ pub fn pq_oetf_from_nits(nits: f32) -> f32 {
 }
 
 /// ARIB STD-B67 / ITU-R BT.2100 HLG inverse OETF: `[0, 1]` -> scene light `[0, 1]`.
+#[cfg(test)]
 #[must_use]
-pub fn hlg_inv_oetf(e: f32) -> f32 {
+pub(crate) fn hlg_inv_oetf(e: f32) -> f32 {
     const A: f32 = 0.178_832_77;
     const B: f32 = 0.284_668_92;
     const C: f32 = 0.559_910_7;
@@ -196,35 +161,11 @@ pub fn hlg_inv_oetf(e: f32) -> f32 {
     }
 }
 
-/// ITU-R BT.2390 Hermite EETF in PQ domain, returning mapped target nits.
-#[must_use]
-pub fn bt2390_map_nits(nits: f32, max_src_nits: f32, target_white_nits: f32) -> f32 {
-    let peak = max_src_nits.max(target_white_nits);
-    if peak <= target_white_nits + 1.0 {
-        return nits.clamp(0.0, target_white_nits);
-    }
-    let max_lum = pq_oetf_from_nits(peak).max(1e-6);
-    let max_tgt = pq_oetf_from_nits(target_white_nits);
-    let e1 = (pq_oetf_from_nits(nits) / max_lum).clamp(0.0, 1.0);
-    let max_t = (max_tgt / max_lum).clamp(0.0, 1.0);
-    let ks = (1.5 * max_t - 0.5).max(0.0);
-    let e2 = if e1 >= ks && (1.0 - ks) > 1e-6 {
-        let t = ((e1 - ks) / (1.0 - ks)).clamp(0.0, 1.0);
-        let t2 = t * t;
-        let t3 = t2 * t;
-        (2.0 * t3 - 3.0 * t2 + 1.0) * ks
-            + (t3 - 2.0 * t2 + t) * (1.0 - ks)
-            + (-2.0 * t3 + 3.0 * t2) * max_t
-    } else {
-        e1
-    };
-    pq_eotf_nits(e2 * max_lum)
-}
-
 /// Converts Dolby Vision Profile 5 `[I, P, T]` (`I in [0,1]`, `P,T in [-0.5, 0.5]`)
 /// directly to BT.2020 linear RGB in nits `[0, 10000]`.
+#[cfg(test)]
 #[must_use]
-pub fn dovi_iptpqc2_to_bt2020_nits(ipt: [f32; 3]) -> [f32; 3] {
+pub(crate) fn dovi_iptpqc2_to_bt2020_nits(ipt: [f32; 3]) -> [f32; 3] {
     let [i_val, p_val, t_val] = ipt;
     let lp = (i_val + 0.097_569 * p_val + 0.205_226 * t_val).clamp(0.0, 1.0);
     let mp = (i_val - 0.113_876 * p_val + 0.133_217 * t_val).clamp(0.0, 1.0);
@@ -240,36 +181,15 @@ pub fn dovi_iptpqc2_to_bt2020_nits(ipt: [f32; 3]) -> [f32; 3] {
 }
 
 /// Converts linear BT.2020 RGB to linear BT.709 / sRGB RGB (can contain negative values).
+#[cfg(test)]
 #[must_use]
-pub fn bt2020_to_bt709(rgb: [f32; 3]) -> [f32; 3] {
+pub(crate) fn bt2020_to_bt709(rgb: [f32; 3]) -> [f32; 3] {
     let [r, g, b] = rgb;
     [
         1.660_491 * r - 0.587_641_1 * g - 0.072_849_9 * b,
         -0.124_550_5 * r + 1.132_899_9 * g - 0.008_349_4 * b,
         -0.018_150_8 * r - 0.100_578_9 * g + 1.118_729_7 * b,
     ]
-}
-
-/// IEC 61966-2-1 sRGB OETF (`linear -> encoded [0, 1]`).
-#[must_use]
-pub fn linear_to_srgb(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.003_130_8 {
-        12.92 * x
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
-}
-
-/// IEC 61966-2-1 sRGB EOTF (`encoded -> linear [0, 1]`).
-#[must_use]
-pub fn srgb_to_linear(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.040_45 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
 }
 
 #[cfg(test)]

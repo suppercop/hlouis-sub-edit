@@ -1,7 +1,7 @@
 //! DirectWrite font availability and a synchronous libass [`SubtitleRenderer`].
 
 use app_core::media::{FontProvider, SubtitleBBox, SubtitleRenderer};
-use ass_core::{ScriptFile, serialize_ass};
+use ass_core::{ScriptFile, serialize_ass_into};
 use fonts::FontSpec;
 use fonts_dwrite::DWriteFontProvider;
 use render::AssSubRenderer;
@@ -66,14 +66,18 @@ impl FontProvider for NativeFontProvider {
 }
 
 struct CachedRenderer {
+    script: ScriptFile,
     text: String,
+    scratch: String,
     width: u32,
     height: u32,
     renderer: AssSubRenderer,
+    #[cfg(test)]
+    serialize_count: usize,
 }
 
 /// Synchronous libass compositor (same engine the video worker uses), caching the parsed track
-/// until the script text or target frame dimensions change.
+/// until the script model or target frame dimensions change (zero serialization/allocations on steady frames).
 #[derive(Default)]
 pub struct LibassRenderer {
     inner: RefCell<Option<CachedRenderer>>,
@@ -88,7 +92,6 @@ impl SubtitleRenderer for LibassRenderer {
         height: u32,
         frame_rgba: &mut [u8],
     ) -> Vec<SubtitleBBox> {
-        let text = serialize_ass(script);
         let mut slot = self.inner.borrow_mut();
         if let Some(cached) = slot.as_mut() {
             if cached.width != width || cached.height != height {
@@ -96,24 +99,38 @@ impl SubtitleRenderer for LibassRenderer {
                 cached.width = width;
                 cached.height = height;
             }
-            if cached.text != text {
-                if cached.renderer.load_ass_memory(&text).is_err() {
-                    return Vec::new();
+            if cached.script != *script {
+                serialize_ass_into(script, &mut cached.scratch);
+                #[cfg(test)]
+                {
+                    cached.serialize_count += 1;
                 }
-                cached.text = text;
+                if cached.text != cached.scratch {
+                    if cached.renderer.load_ass_memory(&cached.scratch).is_err() {
+                        return Vec::new();
+                    }
+                    std::mem::swap(&mut cached.text, &mut cached.scratch);
+                }
+                cached.script.clone_from(script);
             }
         } else {
             let Ok(mut renderer) = AssSubRenderer::new(width, height) else {
                 return Vec::new();
             };
+            let mut text = String::new();
+            serialize_ass_into(script, &mut text);
             if renderer.load_ass_memory(&text).is_err() {
                 return Vec::new();
             }
             *slot = Some(CachedRenderer {
+                script: script.clone(),
                 text,
+                scratch: String::new(),
                 width,
                 height,
                 renderer,
+                #[cfg(test)]
+                serialize_count: 1,
             });
         }
         if let Some(cached) = slot.as_mut() {
@@ -142,5 +159,48 @@ mod tests {
             provider.inner.borrow().is_some(),
             "first query must initialize DirectWrite provider on Windows"
         );
+    }
+
+    #[test]
+    fn libass_renderer_skips_reserializing_unchanged_scripts() {
+        let mut script = ScriptFile::new_default();
+        script
+            .events_section_mut()
+            .expect("default script has Events section")
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::ZERO,
+                ass_core::AssTime::from_cs(500),
+                "Steady line",
+            ));
+        let renderer = LibassRenderer::default();
+        let mut frame = vec![0u8; 64 * 64 * 4];
+        let _ = renderer.render_over_frame(&script, 100, 64, 64, &mut frame);
+        let _ = renderer.render_over_frame(&script, 200, 64, 64, &mut frame);
+        let _ = renderer.render_over_frame(&script, 300, 64, 64, &mut frame);
+        let count_after_steady = renderer
+            .inner
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| c.serialize_count);
+        assert_eq!(
+            count_after_steady, 1,
+            "unchanged script frames must not re-run serialize_ass"
+        );
+
+        script
+            .events_section_mut()
+            .expect("default script has Events section")
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(600),
+                ass_core::AssTime::from_cs(900),
+                "Edited line",
+            ));
+        let _ = renderer.render_over_frame(&script, 700, 64, 64, &mut frame);
+        let count_after_edit = renderer
+            .inner
+            .borrow()
+            .as_ref()
+            .map_or(0, |c| c.serialize_count);
+        assert_eq!(count_after_edit, 2, "edited script must reserialize once");
     }
 }

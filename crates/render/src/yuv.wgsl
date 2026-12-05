@@ -26,6 +26,8 @@ struct Color {
 @group(0) @binding(7) var next_luma: texture_2d<u32>;
 @group(0) @binding(8) var next_chroma: texture_2d<u32>;
 
+var<workgroup> wg_chroma: array<vec2<f32>, 36>;
+
 fn luma_norm_from(tex: texture_2d<u32>, p: vec2<i32>, dim: vec2<i32>) -> f32 {
     let cp = clamp(p, vec2<i32>(0), dim - vec2<i32>(1));
     let raw = textureLoad(tex, cp, 0).r;
@@ -180,16 +182,26 @@ fn load_luma_u32(p: vec2<i32>) -> u32 {
     return u32(round(v * 255.0));
 }
 
-fn load_chroma_u32(p: vec2<i32>) -> vec2<u32> {
+fn load_chroma_wg_f(p: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec2<f32> {
     if color.deinterlace_mode == 0u {
-        return textureLoad(chroma, p, 0).rg;
+        return chroma_norm_from(chroma, p, chroma_dim);
+    }
+    let rel = p - tile_base;
+    if rel.x >= 0 && rel.x < 6 && rel.y >= 0 && rel.y < 6 {
+        return wg_chroma[rel.y * 6 + rel.x];
     }
     let keep_parity = select(1, 0, color.deinterlace_mode == 1u);
     if (p.y & 1) == keep_parity {
+        return chroma_norm_from(chroma, p, chroma_dim);
+    }
+    return eval_bwdif_chroma(p, chroma_dim);
+}
+
+fn load_chroma_u32_wg(p: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec2<u32> {
+    if color.deinterlace_mode == 0u {
         return textureLoad(chroma, p, 0).rg;
     }
-    let dim = vec2<i32>(textureDimensions(chroma));
-    let v = eval_bwdif_chroma(p, dim);
+    let v = load_chroma_wg_f(p, tile_base, chroma_dim);
     if color.bits == 10u {
         return vec2<u32>(round(v * 1023.0)) << vec2<u32>(6u);
     }
@@ -197,32 +209,31 @@ fn load_chroma_u32(p: vec2<i32>) -> vec2<u32> {
 }
 
 fn load_luma_f(p: vec2<i32>) -> f32 {
-    let raw = load_luma_u32(p);
+    if color.deinterlace_mode != 0u {
+        let keep_parity = select(1, 0, color.deinterlace_mode == 1u);
+        if (p.y & 1) != keep_parity {
+            let dim = vec2<i32>(textureDimensions(luma));
+            return eval_bwdif_scalar(prev_luma, luma, next_luma, p, dim);
+        }
+    }
+    let raw = textureLoad(luma, p, 0).r;
     if color.bits == 10u {
         return f32(raw >> 6u) / 1023.0;
     }
     return f32(raw) / 255.0;
 }
 
-fn load_chroma_f(p: vec2<i32>) -> vec2<f32> {
-    let raw = load_chroma_u32(p);
-    if color.bits == 10u {
-        return vec2<f32>(raw >> vec2<u32>(6u)) / 1023.0;
-    }
-    return vec2<f32>(raw) / 255.0;
-}
-
-fn sample_chroma_bilinear_f(pixel: vec2<i32>) -> vec2<f32> {
-    let dim = vec2<i32>(textureDimensions(chroma));
+fn sample_chroma_bilinear_f(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec2<f32> {
     let pos = max(vec2<f32>(pixel) * 0.5 - vec2<f32>(0.25), vec2<f32>(0.0));
     let base = vec2<i32>(floor(pos));
     let f = pos - vec2<f32>(base);
-    let p00 = clamp(base, vec2<i32>(0), dim - vec2<i32>(1));
-    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), dim - vec2<i32>(1));
-    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), dim - vec2<i32>(1));
-    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), dim - vec2<i32>(1));
-    let top = mix(load_chroma_f(p00), load_chroma_f(p10), f.x);
-    let bot = mix(load_chroma_f(p01), load_chroma_f(p11), f.x);
+    let max_c = chroma_dim - vec2<i32>(1);
+    let p00 = clamp(base, vec2<i32>(0), max_c);
+    let p10 = clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_c);
+    let p01 = clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_c);
+    let p11 = clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_c);
+    let top = mix(load_chroma_wg_f(p00, tile_base, chroma_dim), load_chroma_wg_f(p10, tile_base, chroma_dim), f.x);
+    let bot = mix(load_chroma_wg_f(p01, tile_base, chroma_dim), load_chroma_wg_f(p11, tile_base, chroma_dim), f.x);
     return mix(top, bot, f.y);
 }
 
@@ -234,24 +245,41 @@ fn horizontal_position(x: i32) -> vec2<i32> {
 }
 
 fn luma10(pixel: vec2<i32>) -> i32 {
+    if color.deinterlace_mode != 0u {
+        return (i32(load_luma_u32(pixel) >> 6u) + 2) >> 2u;
+    }
     let pos = horizontal_position(pixel.x);
-    let a = i32(load_luma_u32(vec2(pos.x, pixel.y)) >> 6u);
-    let b = i32(load_luma_u32(vec2(min(pos.x + 1, i32(textureDimensions(luma).x) - 1), pixel.y)) >> 6u);
+    if pos.y == 0 {
+        return (i32(textureLoad(luma, vec2(pos.x, pixel.y), 0).r >> 6u) + 2) >> 2u;
+    }
+    if pos.y == 16384 {
+        let rx = min(pos.x + 1, i32(textureDimensions(luma).x) - 1);
+        return (i32(textureLoad(luma, vec2(rx, pixel.y), 0).r >> 6u) + 2) >> 2u;
+    }
+    let a = i32(textureLoad(luma, vec2(pos.x, pixel.y), 0).r >> 6u);
+    let b = i32(textureLoad(luma, vec2(min(pos.x + 1, i32(textureDimensions(luma).x) - 1), pixel.y), 0).r >> 6u);
     return (a * (16384 - pos.y) + b * pos.y + 32768) >> 16u;
 }
 
-fn chroma10_row(pos: vec2<i32>, row: i32) -> vec2<i32> {
-    let a = vec2<i32>(load_chroma_u32(vec2(pos.x, row)) >> vec2(6u));
-    let b = vec2<i32>(load_chroma_u32(vec2(min(pos.x + 1, i32(textureDimensions(chroma).x) - 1), row)) >> vec2(6u));
+fn chroma10_row(pos: vec2<i32>, row: i32, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec2<i32> {
+    if color.deinterlace_mode == 0u {
+        let a = vec2<i32>(textureLoad(chroma, vec2(pos.x, row), 0).rg >> vec2(6u));
+        let b = vec2<i32>(textureLoad(chroma, vec2(min(pos.x + 1, chroma_dim.x - 1), row), 0).rg >> vec2(6u));
+        return (a * (16384 - pos.y) + b * pos.y) >> vec2(9u);
+    }
+    let a_f = load_chroma_wg_f(vec2(pos.x, row), tile_base, chroma_dim);
+    let b_f = load_chroma_wg_f(vec2(min(pos.x + 1, chroma_dim.x - 1), row), tile_base, chroma_dim);
+    let a = vec2<i32>(round(a_f * 1023.0));
+    let b = vec2<i32>(round(b_f * 1023.0));
     return (a * (16384 - pos.y) + b * pos.y) >> vec2(9u);
 }
 
-fn rgb10(pixel: vec2<i32>) -> vec3<i32> {
+fn rgb10(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec3<i32> {
     let pos = horizontal_position(pixel.x / 2);
     let y = (pixel.y * 2 - 1) >> 2u;
-    let last_row = i32(textureDimensions(chroma).y) - 1;
-    let a = chroma10_row(pos, max(0, y));
-    let b = chroma10_row(pos, min(last_row, y + 1));
+    let last_row = chroma_dim.y - 1;
+    let a = chroma10_row(pos, max(0, y), tile_base, chroma_dim);
+    let b = chroma10_row(pos, min(last_row, y + 1), tile_base, chroma_dim);
     let weight = select(3, 1, (pixel.y & 1) != 0);
     let uv = clamp((a * (4 - weight) + b * weight + 256) >> vec2(9u), vec2(0), vec2(255));
     let offsets = (uv.yxxy * color.coefficients >> vec4(16u)) - (color.coefficients >> vec4(9u));
@@ -259,9 +287,9 @@ fn rgb10(pixel: vec2<i32>) -> vec3<i32> {
     return (yuv * color.y_scale + vec3(color.y_offset + 32768)) >> vec3(16u);
 }
 
-fn rgb8(pixel: vec2<i32>) -> vec3<i32> {
+fn rgb8(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec3<i32> {
     let y = i32(load_luma_u32(pixel));
-    let uv = vec2<i32>(load_chroma_u32(pixel / 2)) - 128;
+    let uv = vec2<i32>(load_chroma_u32_wg(pixel / 2, tile_base, chroma_dim)) - 128;
     let channels = (uv.yxxy * color.coefficients) >> vec4(13u);
     let value = ((y - color.y_offset) * color.y_scale) >> 13u;
     return vec3(value) + vec3(channels.x, channels.z + channels.w, channels.y);
@@ -358,7 +386,27 @@ fn ign_dither(pixel: vec2<f32>) -> f32 {
 }
 
 @compute @workgroup_size(8, 8)
-fn convert(@builtin(global_invocation_id) position: vec3<u32>) {
+fn convert(
+    @builtin(global_invocation_id) position: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_index) local_index: u32,
+) {
+    let tile_base = vec2<i32>(wg_id.xy) * 4 - vec2<i32>(1, 1);
+    let chroma_dim = vec2<i32>(textureDimensions(chroma));
+    if color.deinterlace_mode != 0u {
+        if local_index < 36u {
+            let tx = i32(local_index % 6u);
+            let ty = i32(local_index / 6u);
+            let cp = clamp(tile_base + vec2<i32>(tx, ty), vec2<i32>(0), chroma_dim - vec2<i32>(1));
+            let keep_parity = select(1, 0, color.deinterlace_mode == 1u);
+            if (cp.y & 1) == keep_parity {
+                wg_chroma[local_index] = chroma_norm_from(chroma, cp, chroma_dim);
+            } else {
+                wg_chroma[local_index] = eval_bwdif_chroma(cp, chroma_dim);
+            }
+        }
+        workgroupBarrier();
+    }
     if any(position.xy >= textureDimensions(output_image)) {
         return;
     }
@@ -368,9 +416,9 @@ fn convert(@builtin(global_invocation_id) position: vec3<u32>) {
     if color.hdr_mode == 0u {
         var code: vec3<i32>;
         if color.bits == 10u {
-            code = rgb10(pixel);
+            code = rgb10(pixel, tile_base, chroma_dim);
         } else {
-            code = rgb8(pixel);
+            code = rgb8(pixel, tile_base, chroma_dim);
         }
         var rgb = vec3<f32>(clamp(code, vec3(0), vec3(255))) / 255.0;
         if has_overlay {
@@ -382,7 +430,7 @@ fn convert(@builtin(global_invocation_id) position: vec3<u32>) {
     }
 
     let y_raw = load_luma_f(pixel);
-    let uv_raw = sample_chroma_bilinear_f(pixel);
+    let uv_raw = sample_chroma_bilinear_f(pixel, tile_base, chroma_dim);
     let is_dovi5 = color.matrix == 15u;
     let full_range = is_dovi5 || (color.flags & 1u) != 0u;
 
