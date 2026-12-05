@@ -241,16 +241,15 @@ const WASAPI_SPATIAL_STEREO_SIDE_SCALE: f32 = 0.60;
 /// Linear loudness trim (`-1.60 dB`) applied to 2-ch stereo routed via WASAPI while Windows Spatial
 /// Sound is active so perceived loudness stays within `+/- 1.0 LU` of Spatial Off / Aegisub.
 const WASAPI_SPATIAL_STEREO_TRIM: f32 = 0.832;
-/// Pre-compensation scaling on stereo `Side = 0.5 * (L - R)` for spatial stereo bed test.
-#[cfg(test)]
+/// Pre-compensation scaling on stereo `Side = 0.5 * (L - R)` for Windows Spatial Audio static
+/// beds (`ISpatialAudioClient` Atmos/Sonic speaker virtualizer).
 const SPATIAL_STEREO_SIDE_GAIN: f32 = 0.25;
-/// Spatial audio static bed gain for native 2-ch stereo test coverage.
-#[cfg(test)]
+/// Spatial audio static bed gain for native `2`-ch stereo (`+1.73 dB` parity under Spatial Audio).
 const SPATIAL_STEREO_BED_GAIN: f32 = 1.22;
 
 #[inline]
 const fn should_use_spatial_audio(options: OutputOptions, channels: u16) -> bool {
-    options.spatial_audio && channels > 2
+    options.spatial_audio && channels >= 2
 }
 
 #[inline]
@@ -487,12 +486,12 @@ impl PcmSource for WasapiSpatialStereoSource {
     }
 }
 
-#[cfg(test)]
+/// Adapts a `2`-ch stereo [`PcmSource`] for Windows Spatial Audio (`ISpatialAudioClient`) static
+/// beds, pre-compensating stereo `Side = 0.5 * (L - R)` width with zero heap allocations.
 struct SpatialStereoSource {
     inner: Arc<dyn PcmSource>,
 }
 
-#[cfg(test)]
 impl SpatialStereoSource {
     fn wrap(source: Arc<dyn PcmSource>) -> Arc<dyn PcmSource> {
         if source.channels() == 2 {
@@ -503,7 +502,6 @@ impl SpatialStereoSource {
     }
 }
 
-#[cfg(test)]
 impl PcmSource for SpatialStereoSource {
     fn sample_rate(&self) -> u32 {
         self.inner.sample_rate()
@@ -533,6 +531,20 @@ impl PcmSource for SpatialStereoSource {
     }
 }
 
+fn select_wasapi_fallback_source(
+    source: Arc<dyn PcmSource>,
+    options: OutputOptions,
+    spatial_enabled: impl FnOnce() -> bool,
+) -> Arc<dyn PcmSource> {
+    if source.channels() > 2 {
+        CalibratedSurroundDownmixSource::wrap(source, SURROUND_WASAPI_TRIM)
+    } else if options.spatial_audio && source.channels() == 2 && spatial_enabled() {
+        WasapiSpatialStereoSource::wrap(source)
+    } else {
+        source
+    }
+}
+
 impl AudioOutput {
     /// Opens the default output device of the default host (WASAPI on Windows) in shared mode
     /// with its mix format and the smallest shared-mode buffer (with default [`OutputOptions`]).
@@ -546,12 +558,12 @@ impl AudioOutput {
 
     /// Opens the default output device with explicit [`OutputOptions`].
     ///
-    /// When `options.spatial_audio` is `true` and `source.channels() > 2`, attempts Windows Spatial
-    /// Audio (`ISpatialAudioClient`) first with calibrated surround downmix and falls back
-    /// transparently to standard WASAPI (`WasapiLowLatencyStream` / `cpal`) when spatial audio is
-    /// disabled or unavailable. `Mono` (`1` ch) and `Stereo` (`2` ch) always route directly to
-    /// `WasapiLowLatencyStream` (`IAudioClient3`) / `cpal` for minimum seek latency, applying
-    /// calibrated 2-ch Mid/Side & gain trim when Windows Spatial Sound is active.
+    /// When `options.spatial_audio` is `true` and `source.channels() >= 2`, attempts Windows Spatial
+    /// Audio (`ISpatialAudioClient`) first (`SpatialStereoSource` for `2`-ch stereo or
+    /// `CalibratedSurroundDownmixSource` for `> 2`-ch surround) and falls back transparently to
+    /// `WasapiLowLatencyStream` / `cpal` when spatial audio is disabled or unavailable (`1.0` unity
+    /// when Spatial Sound is Off or mono; `WasapiSpatialStereoSource` for `2`-ch fallback when
+    /// Spatial Sound is active).
     ///
     /// # Errors
     /// See [`AudioOutput::open_default`].
@@ -562,22 +574,26 @@ impl AudioOutput {
         let shared = Arc::new(Shared::new());
         let src_rate = source.sample_rate().max(1);
         let is_surround = source.channels() > 2;
-        let wasapi_source = if is_surround {
-            CalibratedSurroundDownmixSource::wrap(Arc::clone(&source), SURROUND_WASAPI_TRIM)
-        } else if options.spatial_audio && source.channels() == 2 && ffi::is_spatial_audio_enabled()
-        {
-            WasapiSpatialStereoSource::wrap(Arc::clone(&source))
-        } else {
-            Arc::clone(&source)
-        };
+        let wasapi_source = select_wasapi_fallback_source(
+            Arc::clone(&source),
+            options,
+            ffi::is_spatial_audio_enabled,
+        );
 
         if should_use_spatial_audio(options, source.channels()) {
-            let spatial_source = CalibratedSurroundDownmixSource::wrap(source, 1.0);
+            let (spatial_source, bed_gain) = if is_surround {
+                (
+                    CalibratedSurroundDownmixSource::wrap(source, 1.0),
+                    SURROUND_SPATIAL_BED_GAIN,
+                )
+            } else {
+                (SpatialStereoSource::wrap(source), SPATIAL_STEREO_BED_GAIN)
+            };
             if let Some((spatial, sinfo)) = ffi::SpatialAudioStream::try_open(
                 spatial_source,
                 Arc::clone(&wasapi_source),
                 Arc::clone(&shared),
-                SURROUND_SPATIAL_BED_GAIN,
+                bed_gain,
             ) {
                 let info = OutputInfo {
                     device_name: "Windows Spatial Audio".to_owned(),
@@ -1414,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn spatial_audio_routing_applies_only_to_surround_channels() {
+    fn spatial_audio_routing_applies_to_stereo_and_surround_and_skips_mono() {
         let on = OutputOptions {
             spatial_audio: true,
         };
@@ -1423,12 +1439,56 @@ mod tests {
         };
         assert!(!should_use_spatial_audio(on, 0));
         assert!(!should_use_spatial_audio(on, 1));
-        assert!(!should_use_spatial_audio(on, 2));
+        assert!(should_use_spatial_audio(on, 2));
         assert!(should_use_spatial_audio(on, 6));
         assert!(should_use_spatial_audio(on, 8));
         assert!(!should_use_spatial_audio(off, 1));
         assert!(!should_use_spatial_audio(off, 2));
         assert!(!should_use_spatial_audio(off, 6));
+    }
+
+    #[test]
+    fn wasapi_fallback_source_calibrates_stereo_only_when_spatial_enabled() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 64;
+
+        let make_stereo = || -> Arc<dyn PcmSource> {
+            let cache =
+                AudioCache::<i16>::new(AudioCacheConfig::new(SR, 2, FRAMES as u64, 1 << 20))
+                    .unwrap();
+            let mut block = vec![0i16; 65_536 * 2];
+            block[0] = 10_000;
+            block[1] = 10_000;
+            cache.put_block(0, block.into_boxed_slice()).unwrap();
+            Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo))
+        };
+
+        let on = OutputOptions {
+            spatial_audio: true,
+        };
+        let off = OutputOptions {
+            spatial_audio: false,
+        };
+
+        // Spatial Sound ON -> 2-ch WASAPI fallback uses WasapiSpatialStereoSource (0.832 trim).
+        let fb_on = select_wasapi_fallback_source(make_stereo(), on, || true);
+        let mut out_on = [0.0f32; 2];
+        assert_eq!(fb_on.read_f32(0, &mut out_on), 1);
+        assert!((out_on[0] - (10_000.0 / 32_768.0) * WASAPI_SPATIAL_STEREO_TRIM).abs() < 1e-6);
+
+        // Spatial Sound OFF -> 2-ch WASAPI passes through at 1.0 unity.
+        let fb_off = select_wasapi_fallback_source(make_stereo(), on, || false);
+        let mut out_off = [0.0f32; 2];
+        assert_eq!(fb_off.read_f32(0, &mut out_off), 1);
+        assert!((out_off[0] - (10_000.0 / 32_768.0)).abs() < 1e-6);
+
+        // Option spatial_audio=false -> never invokes spatial probe, stays at 1.0 unity.
+        let fb_opt_off = select_wasapi_fallback_source(make_stereo(), off, || {
+            panic!("spatial probe must not run when options.spatial_audio is false")
+        });
+        let mut out_opt_off = [0.0f32; 2];
+        assert_eq!(fb_opt_off.read_f32(0, &mut out_opt_off), 1);
+        assert!((out_opt_off[0] - (10_000.0 / 32_768.0)).abs() < 1e-6);
     }
 
     #[test]
