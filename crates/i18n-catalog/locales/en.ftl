@@ -729,6 +729,17 @@ editbox-frame = Frame
 editbox-show-original = Show Original
 editbox-auto-save = Auto Save
 editbox-subtitle-text = Subtitle Text
+editbox-commit-tip = Commit changes (Ctrl+Enter)
+editbox-commit-a11y = Commit changes
+editbox-layer = Layer
+editbox-layer-inc-a11y = Increment Layer
+editbox-layer-dec-a11y = Decrement Layer
+editbox-edit-style-tip = Edit active style
+editbox-max-len-a11y = Maximum line length
+editbox-duration = Duration
+editbox-margin-left = Left margin
+editbox-margin-right = Right margin
+editbox-margin-vertical = Vertical margin
 
 # Menus (Edit, Subtitle, Timing, Video, Audio, Automation, View)
 menu-edit-undo = Undo

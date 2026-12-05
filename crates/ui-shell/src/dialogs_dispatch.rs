@@ -3,7 +3,6 @@
 use crate::AppShell;
 use crate::file_menu_state::UnsavedPendingAction;
 use ass_core::{EventKind, ScriptFile};
-use dialogs_model::StyleManagerAction;
 use hlouis_tools::clean_whitespace;
 use i18n_catalog::Locale;
 use karaskel::{TemplateKind, classify_template_effect};
@@ -489,46 +488,8 @@ impl AppShell {
                 self.pending_commands
                     .push("dialog/check_updates/run".to_owned());
             }
-            DialogAction::StyleManager(sm_act) => match sm_act {
-                StyleManagerAction::Edit => {
-                    if let Some(name) = self
-                        .dialogs
-                        .models
-                        .style_manager
-                        .selected_script_style
-                        .clone()
-                    {
-                        self.style_editor.load_from_script(
-                            self.doc.script(),
-                            Some(name.as_str()),
-                            true,
-                        );
-                        self.dialogs.open = Some(ActiveDialog::StyleEditor);
-                    }
-                }
-                StyleManagerAction::ImportFromScript => {
-                    self.pending_commands
-                        .push("tool/styles_manager/import".to_owned());
-                    "Requested style import from script.".clone_into(&mut self.status_message);
-                }
-                other => {
-                    self.sync_script_style_names();
-                    self.status_message = format!("Styles Manager: {other:?}");
-                }
-            },
-            DialogAction::ApplyStyleEditor => {
-                self.forward_dialog_command("dialog/style_editor/apply", true);
-            }
             DialogAction::ApplyProperties => {
                 self.forward_dialog_command("dialog/properties/apply", true);
-            }
-            DialogAction::RunFontsCheck => {
-                self.fonts_check.report = None;
-                self.status_message = self
-                    .catalog
-                    .get("status-checking-fonts")
-                    .unwrap_or("Checking fonts...")
-                    .to_owned();
             }
             DialogAction::ApplyJumpTo => self.forward_dialog_command("dialog/jump_to/apply", true),
             DialogAction::SavePreferences => {
@@ -539,20 +500,6 @@ impl AppShell {
                 self.show_main_toolbar = self.settings.interface.show_toolbar;
                 self.sync_audio_from_prefs();
                 self.pending_error = None;
-                self.dialogs.open = None;
-            }
-            DialogAction::ImportMkvTracks { tracks, .. } => {
-                let count_str = tracks.len().to_string();
-                let mut msg = String::new();
-                if !self.catalog.format_into(
-                    "status-mkv-import-requested",
-                    &[("count", &count_str)],
-                    &mut msg,
-                ) {
-                    msg = format!("Requested import of {} MKV track(s).", tracks.len());
-                }
-                self.status_message = msg;
-                self.pending_commands.push("mkv/import".to_owned());
                 self.dialogs.open = None;
             }
             DialogAction::RecoverCrashFiles => {
@@ -576,20 +523,15 @@ impl AppShell {
                     .to_owned();
                 self.dialogs.open = None;
             }
-            DialogAction::ResolveMismatchResample => {
-                self.forward_dialog_command("dialog/mismatch/resample", true);
-            }
-            DialogAction::ResolveMismatchHeaderOnly => {
-                self.forward_dialog_command("dialog/mismatch/header_only", true);
-            }
-            DialogAction::ResolveMismatchIgnore => {
-                self.pending_error = None;
-                self.status_message = self
-                    .catalog
-                    .get("status-mismatch-kept")
-                    .unwrap_or("Kept current script resolution and matrix.")
-                    .to_owned();
-                self.dialogs.open = None;
+            DialogAction::StyleManager(_)
+            | DialogAction::ApplyStyleEditor
+            | DialogAction::RunFontsCheck
+            | DialogAction::ImportMkvTracks { .. }
+            | DialogAction::ResolveMismatchResample
+            | DialogAction::ResolveMismatchHeaderOnly
+            | DialogAction::ResolveMismatchIgnore
+            | DialogAction::AudioEqChanged => {
+                // Handled by dedicated modals / app-core bridges or live-applied in place.
             }
             DialogAction::ApplyHlouisSelectByStyle { .. } => {
                 self.forward_dialog_command("dialog/hlouis_select_by_style/apply", true);
@@ -602,9 +544,6 @@ impl AppShell {
                 .pending_commands
                 .push(format!("dialog/template_doctor/fix_one/{idx}")),
             DialogAction::TemplateDoctorFixAllSafe => self.handle_template_doctor_fix_all_safe(),
-            DialogAction::AudioEqChanged => {
-                // Live EQ updates apply immediately while keeping the window open.
-            }
             DialogAction::OpenHelp(topic) => {
                 self.dialogs.open = Some(ActiveDialog::Help(*topic));
             }

@@ -113,6 +113,17 @@ struct EditorShell {
     last_modal_caption_state: Option<(bool, bool)>,
     last_fast_play_control_hwnd: isize,
     last_fast_play_target: Option<win32_window::FastPlayTargetConfig>,
+    title_scratch: String,
+    #[cfg(windows)]
+    caption_galley_epoch: ui_theme::GalleyEpoch,
+    #[cfg(windows)]
+    caption_title_cache: Option<(
+        String,
+        egui::Color32,
+        u32,
+        u64,
+        std::sync::Arc<egui::Galley>,
+    )>,
 }
 
 impl EditorShell {
@@ -167,6 +178,11 @@ impl EditorShell {
             last_modal_caption_state: None,
             last_fast_play_control_hwnd: 0,
             last_fast_play_target: None,
+            title_scratch: String::with_capacity(64),
+            #[cfg(windows)]
+            caption_galley_epoch: ui_theme::GalleyEpoch::default(),
+            #[cfg(windows)]
+            caption_title_cache: None,
         }
     }
 
@@ -221,10 +237,18 @@ impl EditorShell {
     }
 
     fn capture_viewport_geometry(&mut self, ctx: &egui::Context) {
-        let (inner, outer, maximized) = ctx.input(|i| {
+        let (inner, outer, maximized, minimized) = ctx.input(|i| {
             let vp = i.viewport();
-            (vp.inner_rect, vp.outer_rect, vp.maximized.unwrap_or(false))
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized.unwrap_or(false),
+                vp.minimized.unwrap_or(false),
+            )
         });
+        if minimized {
+            return;
+        }
         if maximized {
             // Preserve the last non-maximized normal window bounds so Restore Down never
             // reverts to maximized dimensions stored mid-session.
@@ -232,6 +256,21 @@ impl EditorShell {
             return;
         }
         if let Some(rect) = inner {
+            if !rect.width().is_finite()
+                || !rect.height().is_finite()
+                || rect.width() < 200.0
+                || rect.height() < 150.0
+            {
+                return;
+            }
+            if let Some(r) = outer
+                && (!r.min.x.is_finite()
+                    || !r.min.y.is_finite()
+                    || r.min.x <= -30_000.0
+                    || r.min.y <= -30_000.0)
+            {
+                return;
+            }
             let pos = outer.map(|r| (r.min.x, r.min.y));
             self.app.capture_window_geometry(
                 rect.width(),
@@ -342,15 +381,21 @@ impl eframe::App for EditorShell {
             );
         }
         #[cfg(windows)]
-        render_windows_caption_bar(
-            ui,
-            &self.app,
-            self.win32_hwnd,
-            self.normal_rect,
-            self.initial_maximized,
-            initial_modal_open,
-            initial_is_dark,
-        );
+        {
+            self.app.shell.window_title_into(&mut self.title_scratch);
+            render_windows_caption_bar(
+                ui,
+                &self.app,
+                self.title_scratch.as_str(),
+                &mut self.caption_galley_epoch,
+                &mut self.caption_title_cache,
+                self.win32_hwnd,
+                self.normal_rect,
+                self.initial_maximized,
+                initial_modal_open,
+                initial_is_dark,
+            );
+        }
         self.app.shell.audio.play_selection_rect = None;
         self.sync_audio_and_playback_speed();
         self.app.show(ui, &self.clock);
@@ -385,10 +430,10 @@ impl eframe::App for EditorShell {
                 egui::SystemTheme::Light
             }));
         }
-        let title = self.app.shell.window_title();
-        if title != self.last_title {
-            self.last_title.clone_from(&title);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        self.app.shell.window_title_into(&mut self.title_scratch);
+        if self.title_scratch != self.last_title {
+            self.last_title.clone_from(&self.title_scratch);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.last_title.clone()));
         }
         self.ensure_win32_hwnd(&ctx);
         let modal_open = self.app.has_any_modal_open();
@@ -490,10 +535,19 @@ fn compute_fast_play_target(
 }
 
 #[cfg(windows)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn render_windows_caption_bar(
     ui: &mut egui::Ui,
     app: &EditorApp,
+    title_text: &str,
+    caption_galley_epoch: &mut ui_theme::GalleyEpoch,
+    caption_title_cache: &mut Option<(
+        String,
+        egui::Color32,
+        u32,
+        u64,
+        std::sync::Arc<egui::Galley>,
+    )>,
     win32_hwnd: isize,
     normal_rect: win32_window::NormalWindowRect,
     initial_maximized: bool,
@@ -532,7 +586,6 @@ fn render_windows_caption_bar(
         pal.focus_ring.b,
         pal.focus_ring.a,
     );
-    let title_text = app.shell.window_title();
     let is_maximized = if win32_hwnd != 0 {
         win32_window::is_window_maximized(win32_hwnd)
     } else {
@@ -620,7 +673,47 @@ fn render_windows_caption_bar(
                 text_primary
             };
             let title_font = egui::TextStyle::Body.resolve(ui.style());
-            let title_galley = ui.fonts_mut(|f| f.layout_no_wrap(title_text, title_font, title_fg));
+            let title_font_bits = title_font.size.to_bits();
+            let epoch = caption_galley_epoch.sync(ui.ctx());
+            let title_galley = match caption_title_cache {
+                Some((cached_text, cached_fg, cached_fsize, cached_epoch, cached_galley))
+                    if cached_text == title_text
+                        && *cached_fg == title_fg
+                        && *cached_fsize == title_font_bits
+                        && *cached_epoch == epoch =>
+                {
+                    std::sync::Arc::clone(cached_galley)
+                }
+                slot => {
+                    let g = ui.fonts_mut(|f| {
+                        f.layout_no_wrap(title_text.to_owned(), title_font, title_fg)
+                    });
+                    if let Some((
+                        cached_text,
+                        cached_fg,
+                        cached_fsize,
+                        cached_epoch,
+                        cached_galley,
+                    )) = slot
+                    {
+                        cached_text.clear();
+                        cached_text.push_str(title_text);
+                        *cached_fg = title_fg;
+                        *cached_fsize = title_font_bits;
+                        *cached_epoch = epoch;
+                        *cached_galley = std::sync::Arc::clone(&g);
+                    } else {
+                        *slot = Some((
+                            title_text.to_owned(),
+                            title_fg,
+                            title_font_bits,
+                            epoch,
+                            std::sync::Arc::clone(&g),
+                        ));
+                    }
+                    g
+                }
+            };
             let title_left = emblem_rect.right() + 8.0;
             let title_right = (buttons_left - 8.0).max(title_left);
             let title_clip = egui::Rect::from_min_max(
@@ -1013,7 +1106,9 @@ mod tests {
             height: 700.0,
         };
 
-        let run_bar = |events: Vec<egui::Event>, modal_open: bool| -> egui::FullOutput {
+        let mut caption_epoch = ui_theme::GalleyEpoch::default();
+        let mut caption_cache = None;
+        let mut run_bar = |events: Vec<egui::Event>, modal_open: bool| -> egui::FullOutput {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -1021,7 +1116,18 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    render_windows_caption_bar(ui, &app, 0, normal, false, modal_open, false);
+                    render_windows_caption_bar(
+                        ui,
+                        &app,
+                        "hlouis-sub-edit",
+                        &mut caption_epoch,
+                        &mut caption_cache,
+                        0,
+                        normal,
+                        false,
+                        modal_open,
+                        false,
+                    );
                 },
             );
             out.textures_delta.clear();
@@ -1127,6 +1233,79 @@ mod tests {
         assert!(
             sent_close_normal,
             "expected Close command when modal is closed"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_caption_bar_caches_title_galley_across_steady_frames() {
+        let app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 400.0));
+        let normal = win32_window::NormalWindowRect {
+            x: 100.0,
+            y: 100.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        let mut caption_epoch = ui_theme::GalleyEpoch::default();
+        let mut caption_cache: Option<(
+            String,
+            egui::Color32,
+            u32,
+            u64,
+            std::sync::Arc<egui::Galley>,
+        )> = None;
+
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_windows_caption_bar(
+                        ui,
+                        &app,
+                        "Untitled - hlouis-sub-edit",
+                        &mut caption_epoch,
+                        &mut caption_cache,
+                        0,
+                        normal,
+                        false,
+                        false,
+                        false,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let g1 = std::sync::Arc::clone(&caption_cache.as_ref().expect("populated cache").4);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                render_windows_caption_bar(
+                    ui,
+                    &app,
+                    "Untitled - hlouis-sub-edit",
+                    &mut caption_epoch,
+                    &mut caption_cache,
+                    0,
+                    normal,
+                    false,
+                    false,
+                    false,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let g2 = &caption_cache.as_ref().expect("populated cache").4;
+        assert!(
+            std::sync::Arc::ptr_eq(&g1, g2),
+            "steady caption frame must reuse cached title Galley Arc"
         );
     }
 

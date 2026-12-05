@@ -729,6 +729,17 @@ editbox-frame = Khung hình
 editbox-show-original = Hiện bản gốc
 editbox-auto-save = Tự động lưu
 editbox-subtitle-text = Nội dung phụ đề
+editbox-commit-tip = Xác nhận thay đổi (Ctrl+Enter)
+editbox-commit-a11y = Xác nhận thay đổi
+editbox-layer = Lớp
+editbox-layer-inc-a11y = Tăng lớp
+editbox-layer-dec-a11y = Giảm lớp
+editbox-edit-style-tip = Sửa Style đang dùng
+editbox-max-len-a11y = Độ dài dòng tối đa
+editbox-duration = Thời lượng
+editbox-margin-left = Lề trái
+editbox-margin-right = Lề phải
+editbox-margin-vertical = Lề dọc
 
 # Trình đơn (Sửa, Phụ đề, Thời gian, Video, Âm thanh, Tự động, Hiển thị)
 menu-edit-undo = Hoàn tác

@@ -194,6 +194,10 @@ pub struct VideoPanelState {
     speed_buf: String,
     speed_tip_buf: String,
     last_readout_key: Option<(i64, u32, i64, i64, bool)>,
+    pub(crate) crosshair_buf: String,
+    pub(crate) crosshair_epoch: ui_theme::GalleyEpoch,
+    pub(crate) crosshair_galley:
+        Option<(i64, i64, Color32, u32, u64, std::sync::Arc<egui::Galley>)>,
     /// Playback speed multiplier synced from settings (`1.0` = normal speed, badge hidden).
     pub playback_speed: f64,
     /// Whether the Mode B quick-switch (`Main` / `2nd`) is shown in the playback toolbar.
@@ -352,6 +356,9 @@ impl VideoPanelState {
             speed_buf: String::with_capacity(12),
             speed_tip_buf: String::with_capacity(32),
             last_readout_key: None,
+            crosshair_buf: String::with_capacity(24),
+            crosshair_epoch: ui_theme::GalleyEpoch::default(),
+            crosshair_galley: None,
             playback_speed: 1.0,
             second_sub_switch_visible: false,
             show_second_sub_on_video: false,
@@ -2157,6 +2164,55 @@ mod tests {
             ),
             "expected SetPlaybackSpeed(4.0), got {:?}",
             *actions.borrow()
+        );
+    }
+
+    #[test]
+    fn p1_2_crosshair_galley_reused_when_cursor_fixed() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::Cross;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+        let hover = Pos2::new(360.0, 210.0);
+
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(hover)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let g1 = std::sync::Arc::clone(&state.crosshair_galley.as_ref().expect("galley 1").5);
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(hover)],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        let g2 = &state.crosshair_galley.as_ref().expect("galley 2").5;
+        assert!(
+            std::sync::Arc::ptr_eq(&g1, g2),
+            "crosshair label Galley Arc must be reused when cursor coordinate is unchanged"
         );
     }
 }

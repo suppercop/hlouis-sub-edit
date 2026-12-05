@@ -917,3 +917,64 @@ fn edit_box_no_longer_renders_auto_save_checkbox() {
     );
     assert!(harness.query_by_label("Show Original").is_some());
 }
+
+#[test]
+fn edit_box_localizes_all_control_labels_and_tooltips_in_vi() {
+    let script_ev = AssEvent::dialogue(
+        AssTime::from_cs(0),
+        AssTime::from_cs(200),
+        "Xin chào".to_owned(),
+    );
+    let mut doc_script = ScriptFile::new_default();
+    doc_script.ensure_events_section_mut().push_event(script_ev);
+    let mut doc = DocumentController::new(doc_script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    state.set_locale(Locale::Vi);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::Vi);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    ctx.enable_accesskit();
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1024.0, 260.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+            });
+        },
+    );
+    out.textures_delta.clear();
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit tree update expected");
+    let labels: Vec<&str> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    for expected in [
+        "Bắt đầu",
+        "Kết thúc",
+        "Thời lượng",
+        "Lớp",
+        "Tăng lớp",
+        "Giảm lớp",
+        "Lề trái",
+        "Lề phải",
+        "Lề dọc",
+        "Xác nhận thay đổi",
+        "Độ dài dòng tối đa",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "missing Vietnamese AccessKit label {expected:?} in {labels:?}"
+        );
+    }
+}

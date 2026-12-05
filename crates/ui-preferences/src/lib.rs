@@ -313,6 +313,7 @@ pub struct PreferencesDialogState {
     active_drag_slot: Option<usize>,
     pending_drag_focus_slot: Option<usize>,
     chrome_cache: ChromeGalleyCache,
+    session_snapshot: Option<(AppSettings, CommandRegistry)>,
 }
 
 impl Default for PreferencesDialogState {
@@ -326,6 +327,42 @@ impl Default for PreferencesDialogState {
             active_drag_slot: None,
             pending_drag_focus_slot: None,
             chrome_cache: ChromeGalleyCache::default(),
+            session_snapshot: None,
+        }
+    }
+}
+
+impl PreferencesDialogState {
+    /// Captures the initial `(AppSettings, CommandRegistry)` before an editing session if not
+    /// already active so Cancel / X / Esc can revert every live preference and hotkey edit.
+    pub fn begin_session(&mut self, settings: &AppSettings, commands: &CommandRegistry) {
+        if self.session_snapshot.is_none() {
+            self.session_snapshot = Some((settings.clone(), commands.clone()));
+        }
+    }
+
+    /// Commits the active Preferences session and discards its rollback snapshot.
+    pub fn commit_session(&mut self) {
+        self.session_snapshot = None;
+        self.hotkey_editor.capturing = false;
+    }
+
+    /// Reverts `settings` and `commands` back to the session snapshot captured on open (if any),
+    /// clearing hotkey capture state and invalidating cached hotkey rows.
+    pub fn cancel_session(
+        &mut self,
+        settings: &mut AppSettings,
+        commands: &mut CommandRegistry,
+    ) -> bool {
+        self.hotkey_editor.invalidate_cache();
+        self.hotkey_editor.capturing = false;
+        self.hotkey_editor.status_message = None;
+        if let Some((saved_settings, saved_commands)) = self.session_snapshot.take() {
+            *settings = saved_settings;
+            *commands = saved_commands;
+            true
+        } else {
+            false
         }
     }
 }
@@ -534,6 +571,7 @@ pub fn show_preferences_dialog(
     catalog: &Catalog,
 ) -> PrefsDialogAction {
     let mut action = PrefsDialogAction::None;
+    state.begin_session(settings, commands);
     let cur_pass = ui.ctx().cumulative_pass_nr();
     let just_opened = cur_pass.saturating_sub(state.chrome_cache.last_pass) > 1;
     state.chrome_cache.last_pass = cur_pass;
@@ -613,6 +651,13 @@ pub fn show_preferences_dialog(
                 action = PrefsDialogAction::Cancel;
             }
         });
+    }
+    match action {
+        PrefsDialogAction::ApplyAndClose => state.commit_session(),
+        PrefsDialogAction::Cancel => {
+            state.cancel_session(settings, commands);
+        }
+        PrefsDialogAction::None => {}
     }
 
     action
@@ -1809,6 +1854,86 @@ mod tests {
             normalize_shapes(&out_cached.shapes),
             normalize_shapes(&out_native.shapes),
             "cached drag path shapes/pixels diverged from native DragValue"
+        );
+    }
+
+    #[test]
+    fn preferences_cancel_restores_settings_and_hotkeys_snapshot() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let initial_settings = AppSettings::default();
+        let expected_undo = initial_settings.general.undo_levels;
+        let expected_toolbar = initial_settings.interface.show_toolbar;
+        let settings = Rc::new(RefCell::new(initial_settings));
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let chord = commands::KeyChord::from_parts(commands::KeyChord::CTRL, "S")
+            .expect("valid Ctrl+S chord");
+        assert_eq!(
+            cmds.borrow().lookup(commands::HotkeyContext::Always, chord),
+            Some("subtitle/save")
+        );
+        let state = Rc::new(RefCell::new(PreferencesDialogState::default()));
+        let theme = Rc::new(RefCell::new(ThemeController::new(
+            ThemeSpec::Dark,
+            FontConfig::default(),
+        )));
+        let last_action = Rc::new(RefCell::new(PrefsDialogAction::None));
+        let open = Rc::new(RefCell::new(true));
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+
+        let s_ui = Rc::clone(&settings);
+        let c_ui = Rc::clone(&cmds);
+        let dlg_ui = Rc::clone(&state);
+        let t_ui = Rc::clone(&theme);
+        let act_ui = Rc::clone(&last_action);
+        let open_ui = Rc::clone(&open);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(740.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                if *open_ui.borrow() {
+                    let mut st = dlg_ui.borrow_mut();
+                    let mut s = s_ui.borrow_mut();
+                    let mut t = t_ui.borrow_mut();
+                    let mut c = c_ui.borrow_mut();
+                    let act = show_preferences_dialog(ui, &mut st, &mut s, &mut t, &mut c, &cat);
+                    if act != PrefsDialogAction::None {
+                        *act_ui.borrow_mut() = act;
+                        *open_ui.borrow_mut() = false;
+                    }
+                }
+            });
+        harness.run();
+
+        // Simulate user edits to both AppSettings and CommandRegistry before clicking Cancel.
+        {
+            let mut s = settings.borrow_mut();
+            s.general.undo_levels = expected_undo + 123;
+            s.interface.show_toolbar = !expected_toolbar;
+            cmds.borrow_mut()
+                .bind(commands::HotkeyContext::Always, chord, "app/exit");
+        }
+        assert_eq!(
+            cmds.borrow().lookup(commands::HotkeyContext::Always, chord),
+            Some("app/exit")
+        );
+
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert_eq!(*last_action.borrow(), PrefsDialogAction::Cancel);
+        assert_eq!(settings.borrow().general.undo_levels, expected_undo);
+        assert_eq!(settings.borrow().interface.show_toolbar, expected_toolbar);
+        assert_eq!(
+            cmds.borrow().lookup(commands::HotkeyContext::Always, chord),
+            Some("subtitle/save")
         );
     }
 }

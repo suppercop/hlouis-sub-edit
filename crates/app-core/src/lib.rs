@@ -1295,6 +1295,21 @@ impl EditorApp {
                     audio.request_spectrum_audio(s);
                 }
             }
+        } else {
+            self.shell.audio.active_selection = timing_controller::TimeRangeMs {
+                start_ms: 0,
+                end_ms: 0,
+            };
+            self.shell.audio.start_snapped_keyframe_ms = None;
+            self.shell.audio.end_snapped_keyframe_ms = None;
+            self.shell.editbox.active_line = None;
+            self.shell.editbox.text_buf.clear();
+            self.shell.editbox.start_buf.clear();
+            self.shell.editbox.end_buf.clear();
+            self.shell.editbox.dur_buf.clear();
+            self.shell.editbox.style_buf.clear();
+            self.shell.editbox.actor_buf.clear();
+            self.shell.editbox.effect_buf.clear();
         }
     }
 
@@ -1319,7 +1334,11 @@ impl EditorApp {
     /// Executes a canonical command ID end-to-end against `document` and logic crates.
     #[allow(clippy::too_many_lines)]
     pub fn execute_command(&mut self, cmd_id: &str) -> Result<(), AppError> {
-        if self.shell.video.is_approximate() && cmd_id.starts_with("time/snap/") {
+        if self.shell.video.is_approximate()
+            && (cmd_id.starts_with("time/snap/")
+                || cmd_id.starts_with("video/frame/")
+                || cmd_id == "edit/line/split/video")
+        {
             self.notify_status(
                 self.shell
                     .catalog
@@ -1521,6 +1540,7 @@ impl EditorApp {
                     self.shell.doc.set_selection(None, &[]);
                     self.shell.grid.model.set_selection(None, &[]);
                 }
+                self.sync_audio_selection_from_active_line();
             }
             "edit/line/copy" => {
                 self.clipboard = copy_lines(self.shell.doc.script(), &sel)
@@ -1550,6 +1570,7 @@ impl EditorApp {
                     self.shell.doc.set_selection(None, &[]);
                     self.shell.grid.model.set_selection(None, &[]);
                 }
+                self.sync_audio_selection_from_active_line();
             }
             "edit/line/paste" => {
                 if let Some(ext) = self.shell.pending_paste_text.take()
@@ -1689,6 +1710,7 @@ impl EditorApp {
                     self.shell.doc.set_selection(Some(f), &[f]);
                     self.shell.grid.model.set_selection(Some(f), &[f]);
                 }
+                self.sync_audio_selection_from_active_line();
             }
             "edit/line/join/keep_first" => {
                 let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
@@ -1700,6 +1722,7 @@ impl EditorApp {
                     self.shell.doc.set_selection(Some(f), &[f]);
                     self.shell.grid.model.set_selection(Some(f), &[f]);
                 }
+                self.sync_audio_selection_from_active_line();
             }
             "edit/line/join/as_karaoke" => {
                 let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
@@ -1711,6 +1734,7 @@ impl EditorApp {
                     self.shell.doc.set_selection(Some(f), &[f]);
                     self.shell.grid.model.set_selection(Some(f), &[f]);
                 }
+                self.sync_audio_selection_from_active_line();
             }
             "time/snap/start_video" | "time/snap/end_video" => {
                 self.snap_selection_to_current_video_frame(
@@ -2404,6 +2428,13 @@ impl EditorApp {
         sel: &[usize],
         active: usize,
     ) -> Result<(), AppError> {
+        let Some(ev_sec) = self.shell.doc.script().events_section() else {
+            return Ok(());
+        };
+        let count = ev_sec.event_count();
+        if count == 0 {
+            return Ok(());
+        }
         let Some(frame) = self
             .shell
             .playback
@@ -2414,17 +2445,16 @@ impl EditorApp {
         };
         let tc = self.active_video_timecodes();
         let target_cs = tc.frame_to_time_cs(frame, keyframes::TimeType::Start);
-        let active_start_cs = self
-            .shell
-            .doc
-            .script()
-            .events_section()
-            .and_then(|s| s.get_event(active))
-            .map_or(0, |ev| ev.start().as_cs());
+        let Some(active_start_cs) = ev_sec.get_event(active).map(|ev| ev.start().as_cs()) else {
+            return Ok(());
+        };
         let delta_cs = i64::from(target_cs) - i64::from(active_start_cs);
-        let mut sel_set: BTreeSet<usize> = sel.iter().copied().collect();
-        if sel_set.is_empty() {
+        let mut sel_set: BTreeSet<usize> = sel.iter().copied().filter(|&i| i < count).collect();
+        if sel_set.is_empty() && active < count {
             sel_set.insert(active);
+        }
+        if sel_set.is_empty() {
+            return Ok(());
         }
         let target_time_str = AssTime::from_cs(target_cs).to_ass_string();
         if delta_cs == 0 {
@@ -2751,6 +2781,11 @@ impl EditorApp {
 
         let style_preview = style_manager_bridge::SubtitleRendererPreview(self.renderer.as_ref());
         let font_bridge = dialogs_extra_bridge::FontProviderBridge(self.fonts.as_ref());
+        self.shell.external_modal_open = self.notice.is_some()
+            || self.first_run_import.prompt_open
+            || self.pending_remembered_video.is_some()
+            || self.second_sub_close_prompt_open
+            || self.close_prompt_open;
         self.shell.show_with_providers_and_second_sub(
             ui,
             Some(&vid_adapter),
@@ -2760,15 +2795,10 @@ impl EditorApp {
             self.second_sub.as_mut(),
             clock,
         );
+        self.shell.external_modal_open = false;
         second_sub_bridge::process_post_show(self);
         visual_tools_bridge::process_pending_visual_events(self);
         dialogs_extra_bridge::process_pending_extra_actions(self);
-        if self.shell.dialogs.open.is_some()
-            && !egui::Popup::is_any_open(ui.ctx())
-            && ui.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            self.shell.dialogs.open = None;
-        }
         self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
         self.poll_persist_ui_state(frame_now_ns);
 
@@ -4108,6 +4138,91 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         app.execute_command("edit/line/split/video")
             .expect("split video");
         assert_eq!(app.shell.doc.script().events().count(), before_len + 1);
+    }
+
+    #[test]
+    fn p0_regressions_delete_cut_join_sync_audio_empty_shift_and_esc_style_editor() {
+        struct ZeroClock;
+        impl playback::Clock for ZeroClock {
+            fn now_ns(&self) -> u64 {
+                0
+            }
+        }
+
+        let mut script = build_demo_script(3);
+        {
+            let ev_sec = script.ensure_events_section_mut();
+            for (idx, (s, e)) in [(100, 200), (300, 450), (500, 700)].into_iter().enumerate() {
+                if let Some(ev) = ev_sec.get_event_mut(idx) {
+                    ev.set_start(AssTime::from_cs(s));
+                    ev.set_end(AssTime::from_cs(e));
+                }
+            }
+        }
+        let mut app = EditorApp::new_without_demo_media(script);
+        let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        app.shell.attach_video(tc, 240, vec![0, 24, 48], 640, 360);
+        app.sync_ui_from_doc();
+        app.select_line(0);
+        assert_eq!(app.shell.audio.active_selection.start_ms, 1000);
+        assert_eq!(app.shell.audio.active_selection.end_ms, 2000);
+
+        // Joining rows 0 & 1 re-syncs active_selection to joined range 1000..4500ms.
+        app.shell.doc.set_selection(Some(0), &[0, 1]);
+        app.shell.grid.model.set_selection(Some(0), &[0, 1]);
+        app.execute_command("edit/line/join/concatenate")
+            .expect("join");
+        assert_eq!(app.shell.audio.active_selection.start_ms, 1000);
+        assert_eq!(app.shell.audio.active_selection.end_ms, 4500);
+
+        // Deleting row 0 re-syncs active_selection to remaining row (formerly row 2 -> 5000..7000ms).
+        app.execute_command("edit/line/delete").expect("delete 0");
+        assert_eq!(app.shell.audio.active_selection.start_ms, 5000);
+        assert_eq!(app.shell.audio.active_selection.end_ms, 7000);
+
+        // Cutting last remaining line clears active_selection to 0..0 & editbox.active_line to None.
+        app.execute_command("edit/line/cut").expect("cut last");
+        assert_eq!(app.shell.doc.active_line(), None);
+        assert_eq!(app.shell.audio.active_selection.start_ms, 0);
+        assert_eq!(app.shell.audio.active_selection.end_ms, 0);
+        assert_eq!(app.shell.editbox.active_line, None);
+
+        // P0-9: time/frame/current on empty events is a clean no-op (no fake status message).
+        app.shell.status_message.clear();
+        app.execute_command("time/frame/current")
+            .expect("shift empty");
+        assert_eq!(app.shell.status_message, "");
+
+        // P0-6: Escape in EditorApp::show returns StyleEditor -> StyleManager when return_to_manager=true.
+        app.shell.style_editor.return_to_manager = true;
+        app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::StyleEditor);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let clock = ZeroClock;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1120.0, 640.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.show(ui, &clock),
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            app.shell.dialogs.open,
+            Some(ui_dialogs::ActiveDialog::StyleManager)
+        );
     }
 }
 

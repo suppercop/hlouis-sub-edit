@@ -10,6 +10,7 @@ use egui::{
     Ui, Vec2, WidgetInfo, WidgetText,
 };
 use i18n_catalog::{Catalog, Locale};
+use second_sub::{EditTarget, SecondSubController, SecondSubMode};
 use settings::{DeinterlaceMode, HdrDisplayMode, ThemeMode};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -479,7 +480,12 @@ fn flush_submenu_inner_w(ui: &Ui, target_right_x: f32, min_outer_w: f32) -> f32 
 
 impl AppShell {
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn show_menu_bar(&mut self, ui: &mut Ui, theme_rev: u64) {
+    pub(crate) fn show_menu_bar(
+        &mut self,
+        ui: &mut Ui,
+        theme_rev: u64,
+        second_sub: Option<&SecondSubController>,
+    ) {
         self.cached_menu_labels.sync(&self.catalog);
         self.cached_menu_labels.ensure_galleys(ui, theme_rev);
 
@@ -816,9 +822,28 @@ impl AppShell {
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
 
                     // Group 1: Undo / Redo with dynamic description
-                    let can_undo = self.doc.can_undo();
+                    let target_second = second_sub.is_some_and(|sec| {
+                        sec.mode == SecondSubMode::Editable && sec.edit_target == EditTarget::Second
+                    });
+                    let (can_undo, undo_desc, can_redo, redo_desc) = if target_second
+                        && let Some(sec) = second_sub
+                    {
+                        (
+                            sec.doc.can_undo(),
+                            sec.doc.undo_description(),
+                            sec.doc.can_redo(),
+                            sec.doc.redo_description(),
+                        )
+                    } else {
+                        (
+                            self.doc.can_undo(),
+                            self.doc.undo_description(),
+                            self.doc.can_redo(),
+                            self.doc.redo_description(),
+                        )
+                    };
                     let mut undo_buf = String::new();
-                    if let Some(desc) = self.doc.undo_description() {
+                    if let Some(desc) = undo_desc {
                         if !self.catalog.format_into(
                             "menu-edit-undo-named",
                             &[("action", desc)],
@@ -847,9 +872,8 @@ impl AppShell {
                         ui.close();
                     }
 
-                    let can_redo = self.doc.can_redo();
                     let mut redo_buf = String::new();
-                    if let Some(desc) = self.doc.redo_description() {
+                    if let Some(desc) = redo_desc {
                         if !self.catalog.format_into(
                             "menu-edit-redo-named",
                             &[("action", desc)],

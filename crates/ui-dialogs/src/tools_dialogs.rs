@@ -25,7 +25,7 @@ const FPS_PRESETS: [(&str, f64); 8] = [
 ];
 
 /// State for `Timing -> Transform Framerate...`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TransformFramerateDialogState {
     pub input_fps: f64,
@@ -34,6 +34,21 @@ pub struct TransformFramerateDialogState {
     pub has_video_vfr: bool,
     pub use_video_vfr_input: bool,
     pub use_video_vfr_output: bool,
+    input_fps_bits: Option<u64>,
+    input_fps_lbl: String,
+    output_fps_bits: Option<u64>,
+    output_fps_lbl: String,
+}
+
+impl PartialEq for TransformFramerateDialogState {
+    fn eq(&self, other: &Self) -> bool {
+        self.input_fps == other.input_fps
+            && self.output_fps == other.output_fps
+            && self.video_fps == other.video_fps
+            && self.has_video_vfr == other.has_video_vfr
+            && self.use_video_vfr_input == other.use_video_vfr_input
+            && self.use_video_vfr_output == other.use_video_vfr_output
+    }
 }
 
 impl Default for TransformFramerateDialogState {
@@ -45,6 +60,10 @@ impl Default for TransformFramerateDialogState {
             has_video_vfr: false,
             use_video_vfr_input: false,
             use_video_vfr_output: false,
+            input_fps_bits: None,
+            input_fps_lbl: String::with_capacity(12),
+            output_fps_bits: None,
+            output_fps_lbl: String::with_capacity(12),
         }
     }
 }
@@ -59,7 +78,7 @@ pub struct FrameCheckRow {
 }
 
 /// UI state for `Video -> Check Frame Accuracy...` (`frame-check`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct FrameCheckDialogState {
     pub video_loaded: bool,
     pub checking: bool,
@@ -68,6 +87,22 @@ pub struct FrameCheckDialogState {
     pub checked_boundaries: usize,
     pub mismatches: Vec<FrameCheckRow>,
     pub error: Option<String>,
+    summary_cache_key: Option<(usize, usize, i18n_catalog::Locale)>,
+    summary_buf: String,
+    row_line_bufs: Vec<String>,
+    row_frame_bufs: Vec<String>,
+}
+
+impl PartialEq for FrameCheckDialogState {
+    fn eq(&self, other: &Self) -> bool {
+        self.video_loaded == other.video_loaded
+            && self.checking == other.checking
+            && self.has_run == other.has_run
+            && self.checked_events == other.checked_events
+            && self.checked_boundaries == other.checked_boundaries
+            && self.mismatches == other.mismatches
+            && self.error == other.error
+    }
 }
 
 /// UI state for `Help -> Check for Updates...` (`version-check`), keeping network checks
@@ -77,18 +112,24 @@ pub struct UpdateCheckerUiState {
     pub current: SemVer,
     pub dialog: UpdateDialogState,
     pub checking: bool,
+    current_str: String,
+    status_buf: String,
 }
 
 impl Default for UpdateCheckerUiState {
     fn default() -> Self {
+        let current = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer {
+            major: 0,
+            minor: 1,
+            patch: 0,
+        });
+        let current_str = current.to_string();
         Self {
-            current: SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer {
-                major: 0,
-                minor: 1,
-                patch: 0,
-            }),
+            current,
             dialog: UpdateDialogState::default(),
             checking: false,
+            current_str,
+            status_buf: String::with_capacity(96),
         }
     }
 }
@@ -281,11 +322,28 @@ fn fps_row(ui: &mut Ui, tf: &mut TransformFramerateDialogState, is_input: bool, 
     };
     let video_fps = tf.video_fps;
     let has_video_vfr = tf.has_video_vfr;
-    let (fps, use_vfr) = if is_input {
-        (&mut tf.input_fps, &mut tf.use_video_vfr_input)
+    let (fps, use_vfr, fps_bits_cache, fps_lbl_cache) = if is_input {
+        (
+            &mut tf.input_fps,
+            &mut tf.use_video_vfr_input,
+            &mut tf.input_fps_bits,
+            &mut tf.input_fps_lbl,
+        )
     } else {
-        (&mut tf.output_fps, &mut tf.use_video_vfr_output)
+        (
+            &mut tf.output_fps,
+            &mut tf.use_video_vfr_output,
+            &mut tf.output_fps_bits,
+            &mut tf.output_fps_lbl,
+        )
     };
+    let bits = fps.to_bits();
+    if *fps_bits_cache != Some(bits) {
+        use std::fmt::Write as _;
+        fps_lbl_cache.clear();
+        let _ = write!(fps_lbl_cache, "{fps:.3}");
+        *fps_bits_cache = Some(bits);
+    }
     ui.horizontal(|ui| {
         ui.add_sized(Vec2::new(148.0, 22.0), egui::Label::new(label));
         let dv = ui
@@ -296,12 +354,14 @@ fn fps_row(ui: &mut Ui, tf: &mut TransformFramerateDialogState, is_input: bool, 
                     .range(0.001..=1_000.0)
                     .fixed_decimals(3),
             )
-            .on_hover_text(format!("{fps:.6} fps"));
+            .on_hover_ui(|ui| {
+                ui.label(format!("{fps:.6} fps"));
+            });
         dv.widget_info(|| labeled_drag_info(!*use_vfr, *fps, label));
 
         ComboBox::from_id_salt(id_salt)
             .width(120.0)
-            .selected_text(format!("{fps:.3}"))
+            .selected_text(fps_lbl_cache.as_str())
             .show_ui(ui, |ui| {
                 for &(preset_lbl, preset_val) in &FPS_PRESETS {
                     if ui
@@ -387,15 +447,70 @@ pub(crate) fn show_transform_framerate_dialog(
     out
 }
 
+fn sync_frame_check_cache(fc: &mut FrameCheckDialogState, catalog: &Catalog) {
+    use std::fmt::Write as _;
+
+    let sum_key = (fc.checked_boundaries, fc.mismatches.len(), catalog.locale());
+    if fc.summary_cache_key != Some(sum_key) {
+        let mut cnt_buf = [0u8; 24];
+        let cnt_str = {
+            fc.summary_buf.clear();
+            let _ = write!(fc.summary_buf, "{}", fc.checked_boundaries);
+            let n = fc.summary_buf.len().min(cnt_buf.len());
+            cnt_buf[..n].copy_from_slice(&fc.summary_buf.as_bytes()[..n]);
+            std::str::from_utf8(&cnt_buf[..n]).unwrap_or("")
+        };
+        fc.summary_buf.clear();
+        if fc.mismatches.is_empty() {
+            if !catalog.format_into(
+                "dlg-frame-check-clean",
+                &[("count", cnt_str)],
+                &mut fc.summary_buf,
+            ) {
+                let _ = write!(
+                    fc.summary_buf,
+                    "Clean: verified {} event boundary frames with 0 mismatches.",
+                    fc.checked_boundaries
+                );
+            }
+        } else {
+            let mut mm_stack = String::with_capacity(16);
+            let _ = write!(mm_stack, "{}", fc.mismatches.len());
+            if !catalog.format_into(
+                "dlg-frame-check-mismatches",
+                &[("count", cnt_str), ("mismatches", mm_stack.as_str())],
+                &mut fc.summary_buf,
+            ) {
+                fc.summary_buf.clear();
+                let _ = write!(
+                    fc.summary_buf,
+                    "Checked {} boundary frames: {} mismatch(es) found.",
+                    fc.checked_boundaries,
+                    fc.mismatches.len()
+                );
+            }
+        }
+        fc.summary_cache_key = Some(sum_key);
+    }
+    if fc.row_line_bufs.len() != fc.mismatches.len() {
+        fc.row_line_bufs.clear();
+        fc.row_frame_bufs.clear();
+        for row in &fc.mismatches {
+            fc.row_line_bufs.push(row.line_num.to_string());
+            fc.row_frame_bufs.push(row.frame.to_string());
+        }
+    }
+}
+
 /// Renders `Video -> Check Frame Accuracy...` (`frame-check`).
 pub(crate) fn show_frame_check_dialog(
     ui: &mut Ui,
-    host: &DialogHostState,
+    host: &mut DialogHostState,
     palette: &Palette,
     catalog: &Catalog,
 ) -> Option<DialogAction> {
     let mut out = None;
-    let fc = &host.frame_check;
+    let fc = &mut host.frame_check;
 
     if !fc.video_loaded {
         ui.label(catalog.get("dlg-frame-check-no-video").unwrap_or(
@@ -416,35 +531,18 @@ pub(crate) fn show_frame_check_dialog(
                 .unwrap_or("Click 'Run Check' to verify subtitle boundary frames against the active video timecodes."),
         );
     } else {
-        let mut msg = String::new();
-        let cnt_str = fc.checked_boundaries.to_string();
-        if fc.mismatches.is_empty() {
-            if !catalog.format_into("dlg-frame-check-clean", &[("count", &cnt_str)], &mut msg) {
-                msg = format!(
-                    "Clean: verified {} event boundary frames with 0 mismatches.",
-                    fc.checked_boundaries
-                );
-            }
-            ui.colored_label(rgba(palette.grid_cps_ok), msg);
+        sync_frame_check_cache(fc, catalog);
+        let col = if fc.mismatches.is_empty() {
+            rgba(palette.grid_cps_ok)
         } else {
-            let mm_str = fc.mismatches.len().to_string();
-            if !catalog.format_into(
-                "dlg-frame-check-mismatches",
-                &[("count", &cnt_str), ("mismatches", &mm_str)],
-                &mut msg,
-            ) {
-                msg = format!(
-                    "Checked {} boundary frames: {} mismatch(es) found.",
-                    fc.checked_boundaries,
-                    fc.mismatches.len()
-                );
-            }
-            ui.colored_label(rgba(palette.warning), msg);
-        }
+            rgba(palette.warning)
+        };
+        ui.colored_label(col, fc.summary_buf.as_str());
     }
 
     ui.add_space(6.0);
     if !fc.mismatches.is_empty() {
+        sync_frame_check_cache(fc, catalog);
         let col_line = catalog.get("dlg-frame-check-col-line").unwrap_or("Line");
         let col_bound = catalog
             .get("dlg-frame-check-col-bound")
@@ -467,10 +565,10 @@ pub(crate) fn show_frame_check_dialog(
                         ui.label(RichText::new(col_frame).strong());
                         ui.label(RichText::new(col_verdict).strong());
                         ui.end_row();
-                        for row in &fc.mismatches {
-                            ui.label(row.line_num.to_string());
+                        for (idx, row) in fc.mismatches.iter().enumerate() {
+                            ui.label(fc.row_line_bufs.get(idx).map_or("", String::as_str));
                             ui.label(&row.boundary);
-                            ui.label(row.frame.to_string());
+                            ui.label(fc.row_frame_bufs.get(idx).map_or("", String::as_str));
                             ui.label(&row.verdict);
                             ui.end_row();
                         }
@@ -496,6 +594,83 @@ pub(crate) fn show_frame_check_dialog(
     out
 }
 
+fn show_update_status_body(
+    ui: &mut Ui,
+    uc: &mut UpdateCheckerUiState,
+    palette: &Palette,
+    catalog: &Catalog,
+) {
+    use std::fmt::Write as _;
+
+    let buf = &mut uc.status_buf;
+    if uc.checking {
+        ui.label(
+            catalog
+                .get("dlg-update-checking")
+                .unwrap_or("Checking GitHub Releases..."),
+        );
+        return;
+    }
+    match &uc.dialog.status {
+        None => {
+            ui.label(
+                catalog
+                    .get("update-not-checked")
+                    .unwrap_or("No update check performed yet."),
+            );
+        }
+        Some(Err(err)) => {
+            buf.clear();
+            if catalog.format_into("update-error", &[("error", err)], buf) {
+                ui.colored_label(rgba(palette.error), buf.as_str());
+            } else {
+                buf.clear();
+                let _ = write!(buf, "Unable to check updates: {err}");
+                ui.colored_label(rgba(palette.error), buf.as_str());
+            }
+        }
+        Some(Ok(UpdateStatus::UpToDate { .. })) => {
+            ui.colored_label(
+                rgba(palette.grid_cps_ok),
+                catalog
+                    .get("update-up-to-date")
+                    .unwrap_or("You are running the latest version."),
+            );
+        }
+        Some(Ok(UpdateStatus::UpdateAvailable { latest, .. })) => {
+            buf.clear();
+            if latest.name.is_empty() || latest.name == latest.tag_name {
+                buf.push_str(&latest.tag_name);
+            } else {
+                let _ = write!(buf, "{} ({})", latest.name, latest.tag_name);
+            }
+            let ver_owned = buf.clone();
+            buf.clear();
+            if catalog.format_into("update-available", &[("version", ver_owned.as_str())], buf) {
+                ui.strong(buf.as_str());
+            } else {
+                buf.clear();
+                let _ = write!(buf, "New version available: {ver_owned}");
+                ui.strong(buf.as_str());
+            }
+            if latest.html_url.starts_with("https://") || latest.html_url.starts_with("http://") {
+                ui.hyperlink_to(
+                    catalog
+                        .get("update-open-release")
+                        .unwrap_or("Open GitHub Release"),
+                    &latest.html_url,
+                );
+            }
+            ScrollArea::vertical()
+                .id_salt("update_notes_scroll")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    ui.label(&latest.body);
+                });
+        }
+    }
+}
+
 /// Renders `Help -> Check for Updates...` backed by `version-check` (non-blocking opt-in check).
 pub(crate) fn show_update_checker_dialog(
     ui: &mut Ui,
@@ -503,6 +678,8 @@ pub(crate) fn show_update_checker_dialog(
     palette: &Palette,
     catalog: &Catalog,
 ) -> Option<DialogAction> {
+    use std::fmt::Write as _;
+
     let mut out = None;
     let uc = &mut host.update_checker;
 
@@ -514,8 +691,8 @@ pub(crate) fn show_update_checker_dialog(
     );
     ui.add_space(4.0);
 
-    let mut buf = String::with_capacity(96);
-    let cur_str = uc.current.to_string();
+    let buf = &mut uc.status_buf;
+    let cur_str = uc.current_str.as_str();
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
@@ -526,76 +703,18 @@ pub(crate) fn show_update_checker_dialog(
         {
             out = Some(DialogAction::CheckUpdatesNow);
         }
-        if catalog.format_into("update-current-version", &[("version", &cur_str)], &mut buf) {
-            ui.label(&buf);
+        buf.clear();
+        if catalog.format_into("update-current-version", &[("version", cur_str)], buf) {
+            ui.label(buf.as_str());
         } else {
-            ui.label(format!("Current version: {cur_str}"));
+            buf.clear();
+            let _ = write!(buf, "Current version: {cur_str}");
+            ui.label(buf.as_str());
         }
     });
 
     ui.separator();
-    if uc.checking {
-        ui.label(
-            catalog
-                .get("dlg-update-checking")
-                .unwrap_or("Checking GitHub Releases..."),
-        );
-    } else {
-        match &uc.dialog.status {
-            None => {
-                ui.label(
-                    catalog
-                        .get("update-not-checked")
-                        .unwrap_or("No update check performed yet."),
-                );
-            }
-            Some(Err(err)) => {
-                if catalog.format_into("update-error", &[("error", err)], &mut buf) {
-                    ui.colored_label(rgba(palette.error), &buf);
-                } else {
-                    ui.colored_label(
-                        rgba(palette.error),
-                        format!("Unable to check updates: {err}"),
-                    );
-                }
-            }
-            Some(Ok(UpdateStatus::UpToDate { .. })) => {
-                ui.colored_label(
-                    rgba(palette.grid_cps_ok),
-                    catalog
-                        .get("update-up-to-date")
-                        .unwrap_or("You are running the latest version."),
-                );
-            }
-            Some(Ok(UpdateStatus::UpdateAvailable { latest, .. })) => {
-                let ver_label = if latest.name.is_empty() || latest.name == latest.tag_name {
-                    latest.tag_name.clone()
-                } else {
-                    format!("{} ({})", latest.name, latest.tag_name)
-                };
-                if catalog.format_into("update-available", &[("version", &ver_label)], &mut buf) {
-                    ui.strong(&buf);
-                } else {
-                    ui.strong(format!("New version available: {ver_label}"));
-                }
-                if latest.html_url.starts_with("https://") || latest.html_url.starts_with("http://")
-                {
-                    ui.hyperlink_to(
-                        catalog
-                            .get("update-open-release")
-                            .unwrap_or("Open GitHub Release"),
-                        &latest.html_url,
-                    );
-                }
-                ScrollArea::vertical()
-                    .id_salt("update_notes_scroll")
-                    .max_height(160.0)
-                    .show(ui, |ui| {
-                        ui.label(&latest.body);
-                    });
-            }
-        }
-    }
+    show_update_status_body(ui, uc, palette, catalog);
 
     ui.add_space(6.0);
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");

@@ -110,6 +110,8 @@ pub struct SecondSubShellUi {
     pub pending_panel_action: SecondSubPanelAction,
     pub pending_copy_style: Option<(ass_core::AssStyle, bool)>,
     pub pending_second_style_edit: Option<(String, ass_core::EditCommand)>,
+    /// Tracks whether `ActiveDialog::StyleEditor` is currently editing the second subtitle's styles.
+    pub style_editor_targets_second: bool,
 }
 
 #[inline]
@@ -235,6 +237,9 @@ pub struct AppShell {
     /// `pending_commands` so `EditorApp` handles `second_sub`, `stage1_tracker`, and full UI/audio
     /// synchronization on the same frame.
     pub hosted_by_app_core: bool,
+    /// Set by host layers (e.g. `app-core` modal prompts) so global hotkeys are suspended while an
+    /// external modal prompt is open.
+    pub external_modal_open: bool,
 }
 
 struct ShellInitParts {
@@ -374,6 +379,7 @@ impl AppShell {
             file_menu: file_menu_state::FileMenuState::default(),
             show_main_toolbar: true,
             hosted_by_app_core: false,
+            external_modal_open: false,
         };
         shell.sync_autosave_interval_from_settings();
         shell.sync_audio_from_prefs();
@@ -406,7 +412,28 @@ impl AppShell {
             };
             self.dialogue_timing.select_line(active, ev);
             self.dialogue_timing_sync_key = Some((active, self.doc.non_text_revision()));
+        } else {
+            self.audio.active_selection = timing_controller::TimeRangeMs {
+                start_ms: 0,
+                end_ms: 0,
+            };
         }
+    }
+
+    fn sync_runtime_from_prefs(&mut self) {
+        self.theme
+            .sync_from_prefs(&self.settings.appearance, self.system_is_dark, 12 * 60);
+        self.grid
+            .apply_interface_prefs(&self.settings.interface, self.doc.script());
+        self.show_main_toolbar = self.settings.interface.show_toolbar;
+        self.sync_audio_from_prefs();
+        self.sync_autosave_interval_from_settings();
+    }
+
+    fn rollback_preferences_session(&mut self) {
+        self.prefs_dialog
+            .cancel_session(&mut self.settings, &mut self.commands);
+        self.sync_runtime_from_prefs();
     }
 
     /// Enables non-blocking background system/CJK font loading on Frame 1 (for interactive GUI
@@ -450,48 +477,53 @@ impl AppShell {
         !palette_is_light(self.theme.palette())
     }
 
+    /// Formats the window title into `out` without allocating intermediate `Vec` or `String`
+    /// buffers once `out` has sufficient capacity.
+    pub fn window_title_into(&self, out: &mut String) {
+        use std::fmt::Write as _;
+
+        out.clear();
+        if self.doc.is_dirty() || self.file_menu.second_sub_dirty {
+            out.push('*');
+        }
+        let _ = write!(
+            out,
+            "{} - {} v{}",
+            self.script_name,
+            Self::APP_NAME,
+            Self::APP_VERSION
+        );
+        let push_part = |out: &mut String, has_part: &mut bool, part: &Option<String>| {
+            if let Some(p) = part.as_deref()
+                && !p.is_empty()
+            {
+                if *has_part {
+                    out.push_str(" | ");
+                } else {
+                    out.push_str(" [");
+                    *has_part = true;
+                }
+                out.push_str(p);
+            }
+        };
+        let mut has_part = false;
+        push_part(out, &mut has_part, &self.video_indexing_progress);
+        push_part(out, &mut has_part, &self.audio_indexing_progress);
+        if !has_part {
+            push_part(out, &mut has_part, &self.indexing_progress);
+        }
+        if has_part {
+            out.push(']');
+        }
+    }
+
     /// Returns the window title (`"<script name> - HLouisSub v0"`, prefixed with `"*"` when
     /// modified, and followed by audio/video indexing progress when active).
     #[must_use]
     pub fn window_title(&self) -> String {
-        let dirty = if self.doc.is_dirty() || self.file_menu.second_sub_dirty {
-            "*"
-        } else {
-            ""
-        };
-        let mut parts: Vec<&str> = Vec::with_capacity(3);
-        if let Some(ref v) = self.video_indexing_progress
-            && !v.is_empty()
-        {
-            parts.push(v.as_str());
-        }
-        if let Some(ref a) = self.audio_indexing_progress
-            && !a.is_empty()
-        {
-            parts.push(a.as_str());
-        }
-        if parts.is_empty()
-            && let Some(ref prog) = self.indexing_progress
-            && !prog.is_empty()
-        {
-            parts.push(prog.as_str());
-        }
-        if parts.is_empty() {
-            format!(
-                "{dirty}{} - {} v{}",
-                self.script_name,
-                Self::APP_NAME,
-                Self::APP_VERSION
-            )
-        } else {
-            let joined = parts.join(" | ");
-            format!(
-                "{dirty}{} - {} v{} [{joined}]",
-                self.script_name,
-                Self::APP_NAME,
-                Self::APP_VERSION
-            )
-        }
+        let mut out = String::with_capacity(64);
+        self.window_title_into(&mut out);
+        out
     }
 
     /// Lazily rebuilds [`Self::snap_index`] only when the script's non-text revision, keyframes,
@@ -1051,8 +1083,12 @@ impl AppShell {
                 self.sync_translation_assistant_from_doc(true);
                 self.dialogs.open = Some(ActiveDialog::TranslationAssistant);
             }
-            "tool/styles_manager" => self.dialogs.open = Some(ActiveDialog::StyleManager),
+            "tool/styles_manager" => {
+                self.second_sub_ui.style_editor_targets_second = false;
+                self.dialogs.open = Some(ActiveDialog::StyleManager);
+            }
             "tool/style_editor" => {
+                self.second_sub_ui.style_editor_targets_second = false;
                 let active_style = self
                     .doc
                     .active_line()
@@ -1159,8 +1195,34 @@ impl AppShell {
                     self.grid.sync_from_script(self.doc.script());
                 }
             }
+            "edit/line/split/video" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else if let Some(pb) = self.playback.as_ref() {
+                    let active = self.doc.active_line().unwrap_or(0);
+                    let tc = self
+                        .loaded_timecodes
+                        .as_ref()
+                        .unwrap_or_else(|| pb.timecodes());
+                    let split_time = ass_core::AssTime::from_cs(
+                        tc.frame_to_time_cs(pb.current_frame(), keyframes::TimeType::Start),
+                    );
+                    if let Ok(cmd) = ass_tools::split_line(
+                        self.doc.script(),
+                        active,
+                        ass_tools::SplitMode::AtTime(split_time),
+                    ) && !matches!(&cmd, ass_core::EditCommand::Batch(v) if v.is_empty())
+                    {
+                        let _ = self.doc.commit(
+                            "split line at video",
+                            cmd,
+                            document::CommitType::ORDER,
+                        );
+                        self.grid.sync_from_script(self.doc.script());
+                    }
+                }
+            }
             "edit/line/split/by_newline"
-            | "edit/line/split/video"
             | "edit/line/split/estimate"
             | "edit/line/split/preserve" => {
                 let active = self.doc.active_line().unwrap_or(0);
@@ -1246,8 +1308,14 @@ impl AppShell {
                 }
                 self.dialogs.open = Some(ActiveDialog::JumpTo);
             }
-            "app/options" => self.dialogs.open = Some(ActiveDialog::Preferences),
+            "app/options" => {
+                self.prefs_dialog
+                    .begin_session(&self.settings, &self.commands);
+                self.dialogs.open = Some(ActiveDialog::Preferences);
+            }
             "app/hotkeys" => {
+                self.prefs_dialog
+                    .begin_session(&self.settings, &self.commands);
                 self.prefs_dialog.active_page = PrefsPage::Hotkeys;
                 self.dialogs.open = Some(ActiveDialog::Preferences);
             }
@@ -1343,7 +1411,8 @@ impl AppShell {
             }
             "video/timecodes/close" => self.close_timecodes(),
             "subtitle/open/video" => {
-                if self.doc.is_dirty() || self.file_menu.second_sub_dirty {
+                if self.hosted_by_app_core || self.doc.is_dirty() || self.file_menu.second_sub_dirty
+                {
                     let _ = self.try_handle_file_menu_command(cmd_id);
                 } else {
                     self.dialogs.open = Some(ActiveDialog::MkvImport);
@@ -1579,7 +1648,10 @@ impl AppShell {
 
         // Single merged input pass: collect OS drag-and-drop files AND keyboard/clipboard events
         // in one lock acquisition, exiting early on idle frames.
-        let handle_hotkeys = self.dialogs.open.is_none() && !self.command_palette_open;
+        let handle_hotkeys = self.dialogs.open.is_none()
+            && self.file_menu.modal.is_none()
+            && !self.command_palette_open
+            && !self.external_modal_open;
         if handle_hotkeys && let Some(copy_txt) = self.pending_copy_text.take() {
             ui.ctx().copy_text(copy_txt);
         }
@@ -1753,7 +1825,7 @@ impl AppShell {
         Panel::top("hlouis_top_chrome")
             .exact_size(top_h)
             .show(ui, |ui| {
-                self.show_menu_bar(ui, pal_rev);
+                self.show_menu_bar(ui, pal_rev, second_sub.as_deref());
                 let cur_rev = self.theme.revision();
                 if self.cached_palette_rev != cur_rev {
                     let p = self.theme.palette().clone();
@@ -2020,6 +2092,7 @@ impl AppShell {
                             && sec.edit_target == second_sub::EditTarget::Second
                     });
                     if edit_second {
+                        let prev_active_sec = second_sub.as_ref().and_then(|s| s.doc.active_line());
                         if let Some(ref mut sec) = second_sub
                             && show_edit_box(
                                 &mut child,
@@ -2030,42 +2103,82 @@ impl AppShell {
                                 &self.catalog,
                             )
                         {
-                            if let Some(active) = sec.doc.active_line() {
-                                sec.update_second_row(active);
-                            } else {
+                            if let Some(prev) = prev_active_sec {
+                                sec.update_second_row(prev);
+                            }
+                            let sel_len = sec.doc.selection().len();
+                            for idx in 0..sel_len {
+                                let row = sec.doc.selection()[idx];
+                                if Some(row) != prev_active_sec {
+                                    sec.update_second_row(row);
+                                }
+                            }
+                            if prev_active_sec.is_none() && sel_len == 0 {
                                 sec.sync_index();
                             }
+                            self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
                         }
-                    } else if show_edit_box(
-                        &mut child,
-                        &mut self.doc,
-                        &mut self.editbox,
-                        edit_tc,
-                        &pal,
-                        &self.catalog,
-                    ) && let Some(active) = self.doc.active_line()
-                        && let Some(ev) = self
-                            .doc
-                            .script()
-                            .events_section()
-                            .and_then(|s| s.get_event(active))
-                    {
-                        let txt = self
-                            .doc
-                            .effective_event_text(active)
-                            .unwrap_or_else(|| ev.text());
-                        self.grid.sync_row_with_text(active, ev, txt);
-                        if let Some(ref mut sec) = second_sub
-                            && let Some(cls) = self.grid.model.line_class_index().class_of(active)
-                        {
-                            sec.update_main_row_class(active, cls);
+                    } else {
+                        let prev_active_main = self.doc.active_line();
+                        if show_edit_box(
+                            &mut child,
+                            &mut self.doc,
+                            &mut self.editbox,
+                            edit_tc,
+                            &pal,
+                            &self.catalog,
+                        ) {
+                            let cur_active_main = self.doc.active_line();
+                            let sync_one = |grid: &mut SubtitleGridState,
+                                            doc: &DocumentController,
+                                            sec_opt: &mut Option<
+                                &mut second_sub::SecondSubController,
+                            >,
+                                            row: usize| {
+                                if let Some(ev) =
+                                    doc.script().events_section().and_then(|s| s.get_event(row))
+                                {
+                                    let txt =
+                                        doc.effective_event_text(row).unwrap_or_else(|| ev.text());
+                                    grid.sync_row_with_text(row, ev, txt);
+                                    if let Some(sec) = sec_opt.as_deref_mut()
+                                        && let Some(cls) =
+                                            grid.model.line_class_index().class_of(row)
+                                    {
+                                        sec.update_main_row_class(row, cls);
+                                    }
+                                }
+                            };
+                            if let Some(prev) = prev_active_main {
+                                sync_one(&mut self.grid, &self.doc, &mut second_sub, prev);
+                            }
+                            let sel_snapshot: Vec<usize> = self.doc.selection().to_vec();
+                            for row in sel_snapshot {
+                                if Some(row) != prev_active_main {
+                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, row);
+                                }
+                            }
+                            if cur_active_main != prev_active_main {
+                                self.grid
+                                    .model
+                                    .set_selection(cur_active_main, self.doc.selection());
+                                self.grid.scroll_to_active();
+                            }
                         }
                     }
                     if self.editbox.edit_style_requested {
                         self.editbox.edit_style_requested = false;
                         let target_name = self.editbox.style_buf.clone();
+                        let targets_sec = edit_second && second_sub.is_some();
+                        self.second_sub_ui.style_editor_targets_second = targets_sec;
+                        let target_script = if targets_sec && let Some(sec) = second_sub.as_deref()
+                        {
+                            sec.doc.script()
+                        } else {
+                            self.doc.script()
+                        };
                         self.style_editor.load_from_script(
-                            self.doc.script(),
+                            target_script,
                             Some(target_name.as_str()),
                             false,
                         );
@@ -2395,10 +2508,19 @@ impl AppShell {
                         );
                     }
                     ActiveDialog::StyleEditor => {
+                        let ed_script = if self.second_sub_ui.style_editor_targets_second
+                            && self.second_sub_ui.open
+                        {
+                            second_sub
+                                .as_deref()
+                                .map_or_else(|| self.doc.script(), |s| s.doc.script())
+                        } else {
+                            self.doc.script()
+                        };
                         style_ed_action = show_style_editor(
                             ui,
                             &mut self.style_editor,
-                            self.doc.script(),
+                            ed_script,
                             &self.available_fonts,
                             style_preview,
                             &pal,
@@ -2487,25 +2609,27 @@ impl AppShell {
             );
 
             if closed_x {
-                if active_dlg == ActiveDialog::UnsavedChangesPrompt {
-                    self.file_menu.pending_unsaved_action = None;
+                match active_dlg {
+                    ActiveDialog::UnsavedChangesPrompt => {
+                        self.file_menu.pending_unsaved_action = None;
+                    }
+                    ActiveDialog::Preferences => {
+                        self.rollback_preferences_session();
+                    }
+                    ActiveDialog::StyleManager | ActiveDialog::StyleEditor => {
+                        self.second_sub_ui.style_editor_targets_second = false;
+                    }
+                    _ => {}
                 }
                 self.dialogs.open = None;
             }
             match prefs_action {
                 PrefsDialogAction::ApplyAndClose => {
-                    self.theme.sync_from_prefs(
-                        &self.settings.appearance,
-                        self.system_is_dark,
-                        12 * 60,
-                    );
-                    self.grid
-                        .apply_interface_prefs(&self.settings.interface, self.doc.script());
-                    self.show_main_toolbar = self.settings.interface.show_toolbar;
-                    self.sync_audio_from_prefs();
+                    self.sync_runtime_from_prefs();
                     self.dialogs.open = None;
                 }
                 PrefsDialogAction::Cancel => {
+                    self.rollback_preferences_session();
                     self.dialogs.open = None;
                 }
                 PrefsDialogAction::None => {}
@@ -2526,18 +2650,103 @@ impl AppShell {
             if let Some(act) = dialog_action {
                 self.handle_dialog_action(&act);
             }
-            if self.style_manager.second_sub_available
-                && self.style_manager.target_second_sub
-                && let StyleManagerUiAction::CommitScriptEdit {
+            let target_sec_mgr =
+                self.style_manager.second_sub_available && self.style_manager.target_second_sub;
+            match style_mgr_action {
+                StyleManagerUiAction::CommitScriptEdit {
                     description,
                     command,
-                } = style_mgr_action
-            {
-                self.second_sub_ui.pending_second_style_edit = Some((description, command));
-            } else {
-                self.handle_style_manager_action(style_mgr_action);
+                } if target_sec_mgr => {
+                    if self.hosted_by_app_core {
+                        self.second_sub_ui.pending_second_style_edit = Some((description, command));
+                    } else if let Some(ref mut sec) = second_sub {
+                        if let Err(err) =
+                            sec.commit_edit(command, document::CommitType::STYLES, &description)
+                        {
+                            self.record_dialog_error(format!("Style update failed: {err}"));
+                        } else {
+                            self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+                        }
+                    }
+                }
+                StyleManagerUiAction::OpenScriptStyleEditor(name) => {
+                    let targets_sec = target_sec_mgr && second_sub.is_some();
+                    self.second_sub_ui.style_editor_targets_second = targets_sec;
+                    let target_script = if targets_sec && let Some(sec) = second_sub.as_deref() {
+                        sec.doc.script()
+                    } else {
+                        self.doc.script()
+                    };
+                    self.style_editor
+                        .load_from_script(target_script, Some(name.as_str()), true);
+                    self.dialogs.open = Some(ActiveDialog::StyleEditor);
+                }
+                StyleManagerUiAction::OpenStorageStyleEditor { .. }
+                | StyleManagerUiAction::Close => {
+                    self.second_sub_ui.style_editor_targets_second = false;
+                    self.handle_style_manager_action(style_mgr_action);
+                }
+                other => {
+                    self.handle_style_manager_action(other);
+                }
             }
-            self.handle_style_editor_action(style_ed_action);
+            if self.second_sub_ui.style_editor_targets_second && self.second_sub_ui.open {
+                match style_ed_action {
+                    StyleEditorAction::CommitScriptEdit {
+                        description,
+                        command,
+                        updated_name,
+                        close,
+                    } => {
+                        let ok = if self.hosted_by_app_core {
+                            self.second_sub_ui.pending_second_style_edit =
+                                Some((description, command));
+                            true
+                        } else if let Some(ref mut sec) = second_sub {
+                            match sec.commit_edit(
+                                command,
+                                document::CommitType::STYLES,
+                                &description,
+                            ) {
+                                Ok(_) => {
+                                    self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+                                    true
+                                }
+                                Err(err) => {
+                                    self.style_editor.error_message = Some(err.to_string());
+                                    self.record_dialog_error(format!("Style update failed: {err}"));
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if ok {
+                            self.pending_error = None;
+                            self.status_message = format!("Updated style '{updated_name}'");
+                            if close {
+                                if self.style_editor.return_to_manager {
+                                    self.dialogs.open = Some(ActiveDialog::StyleManager);
+                                } else {
+                                    self.second_sub_ui.style_editor_targets_second = false;
+                                    self.dialogs.open = None;
+                                }
+                            }
+                        }
+                    }
+                    StyleEditorAction::Cancel => {
+                        if self.style_editor.return_to_manager {
+                            self.dialogs.open = Some(ActiveDialog::StyleManager);
+                        } else {
+                            self.second_sub_ui.style_editor_targets_second = false;
+                            self.dialogs.open = None;
+                        }
+                    }
+                    other => self.handle_style_editor_action(other),
+                }
+            } else {
+                self.handle_style_editor_action(style_ed_action);
+            }
             self.handle_extra_dialog_actions(
                 att_action,
                 &fonts_action,
@@ -2592,10 +2801,25 @@ impl AppShell {
                     .ctx()
                     .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
             {
-                if active_dlg == ActiveDialog::StyleEditor && self.style_editor.return_to_manager {
-                    self.dialogs.open = Some(ActiveDialog::StyleManager);
-                } else {
-                    self.dialogs.open = None;
+                match active_dlg {
+                    ActiveDialog::StyleEditor if self.style_editor.return_to_manager => {
+                        self.dialogs.open = Some(ActiveDialog::StyleManager);
+                    }
+                    ActiveDialog::Preferences => {
+                        self.rollback_preferences_session();
+                        self.dialogs.open = None;
+                    }
+                    ActiveDialog::UnsavedChangesPrompt => {
+                        self.file_menu.pending_unsaved_action = None;
+                        self.dialogs.open = None;
+                    }
+                    ActiveDialog::StyleEditor | ActiveDialog::StyleManager => {
+                        self.second_sub_ui.style_editor_targets_second = false;
+                        self.dialogs.open = None;
+                    }
+                    _ => {
+                        self.dialogs.open = None;
+                    }
                 }
             }
         }
