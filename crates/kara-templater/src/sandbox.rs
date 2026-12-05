@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,21 +11,7 @@ use mlua::{HookTriggers, Lua, MultiValue, Table, Value, Variadic, VmState};
 
 use crate::{EngineConfig, KaraError, LineControl, RetimeMode, VideoContext, apply_retime_ctl};
 
-/// Pure-Lua Aegisub 3.5.1 `kara-templater.lua` & `utils.lua` helper definitions installed once
-/// per sandbox VM (`recall`, `remember`, `utils`, `string`/`table`/`math` extensions, `karaskel`
-/// shim, and safe `math.random` inverted-bound handling).
-const AEGISUB_HELPERS_LUA: &str = r##"
-local _floor = math.floor
-local _ceil = math.ceil
-local _min = math.min
-local _max = math.max
-local _format = string.format
-local _match = string.match
-local _gmatch = string.gmatch
-local _tonumber = tonumber
-local _tostring = tostring
-local _type = type
-
+const RECALL_HELPERS_LUA: &str = r#"
 recall = setmetatable({}, {
     __call = function(t, name, default)
         if name ~= nil and t[name] ~= nil then
@@ -51,6 +38,66 @@ function set_temp(name, value)
     end
     return ""
 end
+"#;
+
+const STRING_EXT_LUA: &str = r#"
+do
+    local _match = string.match
+    local _gmatch = string.gmatch
+    local _type = type
+    function string.trim(s)
+        if _type(s) ~= "string" then return "" end
+        return _match(s, "^%s*(.-)%s*$") or ""
+    end
+    function string.headtail(s)
+        if _type(s) ~= "string" then return "", "" end
+        local a, b = _match(s, "^%s*([^%s]+)%s*(.*)$")
+        if a then return a, b end
+        return "", ""
+    end
+    function string.words(s)
+        if _type(s) ~= "string" then return function() return nil end end
+        return _gmatch(s, "[^%s]+")
+    end
+end
+"#;
+
+const TABLE_EXT_LUA: &str = r#"
+do
+    local _type = type
+    function table.copy(t)
+        if _type(t) ~= "table" then return t end
+        local out = {}
+        for k, v in pairs(t) do
+            out[k] = v
+        end
+        return out
+    end
+    function table.copy_deep(t, seen)
+        if _type(t) ~= "table" then return t end
+        seen = seen or {}
+        if seen[t] then return seen[t] end
+        local out = {}
+        seen[t] = out
+        for k, v in pairs(t) do
+            local nk = _type(k) == "table" and table.copy_deep(k, seen) or k
+            local nv = _type(v) == "table" and table.copy_deep(v, seen) or v
+            out[nk] = nv
+        end
+        return out
+    end
+end
+"#;
+
+/// Pure-Lua Aegisub 3.5.1 `utils.lua` / `karaskel` helper definitions loaded lazily on first
+/// access (`utils`, `karaskel`, `clamp`, `interpolate`, `ass_color`, etc.).
+const UTILS_HELPERS_LUA: &str = r##"
+local _floor = math.floor
+local _ceil = math.ceil
+local _format = string.format
+local _match = string.match
+local _tonumber = tonumber
+local _type = type
 
 function clamp(val, min, max)
     if val < min then
@@ -191,47 +238,7 @@ local function _hsl_to_rgb(h, s, l)
     return _floor(r * 255 + 0.5), _floor(g * 255 + 0.5), _floor(b * 255 + 0.5)
 end
 
-function string.trim(s)
-    if _type(s) ~= "string" then return "" end
-    return _match(s, "^%s*(.-)%s*$") or ""
-end
-
-function string.headtail(s)
-    if _type(s) ~= "string" then return "", "" end
-    local a, b = _match(s, "^%s*([^%s]+)%s*(.*)$")
-    if a then return a, b end
-    return "", ""
-end
-
-function string.words(s)
-    if _type(s) ~= "string" then return function() return nil end end
-    return _gmatch(s, "[^%s]+")
-end
-
 head_tail_split = string.headtail
-
-function table.copy(t)
-    if _type(t) ~= "table" then return t end
-    local out = {}
-    for k, v in pairs(t) do
-        out[k] = v
-    end
-    return out
-end
-
-function table.copy_deep(t, seen)
-    if _type(t) ~= "table" then return t end
-    seen = seen or {}
-    if seen[t] then return seen[t] end
-    local out = {}
-    seen[t] = out
-    for k, v in pairs(t) do
-        local nk = _type(k) == "table" and table.copy_deep(k, seen) or k
-        local nv = _type(v) == "table" and table.copy_deep(v, seen) or v
-        out[nk] = nv
-    end
-    return out
-end
 
 utils = {
     clamp = clamp,
@@ -285,25 +292,6 @@ karaskel = {
     preproc_line = function(_, _, l) return l end,
     collect_head = function() return meta end,
 }
-
-do
-    local _orig_random = math.random
-    math.random = function(a, b)
-        if a == nil then
-            return _orig_random()
-        elseif b == nil then
-            if _type(a) == "number" and a < 1 then
-                return 0
-            end
-            return _orig_random(a)
-        else
-            if _type(a) == "number" and _type(b) == "number" and a > b then
-                a, b = b, a
-            end
-            return _orig_random(a, b)
-        end
-    end
-end
 "##;
 
 pub(crate) const SYL_FIELD_I: u32 = 1 << 0;
@@ -359,25 +347,76 @@ impl LuaTableUsage {
     };
 }
 
+#[derive(Default)]
+struct LazyFlags {
+    os: Cell<bool>,
+    unicode: Cell<bool>,
+    yutils: Cell<bool>,
+    bit: Cell<bool>,
+    recall: Cell<bool>,
+    utils: Cell<bool>,
+    string_ext: Cell<bool>,
+    table_ext: Cell<bool>,
+    math_ext: Cell<bool>,
+    line_ctl: Cell<bool>,
+    require_fn: Cell<bool>,
+}
+
 pub(crate) struct SandboxState {
     pub(crate) logs: Rc<RefCell<Vec<String>>>,
     pub(crate) cancelled: Rc<Cell<bool>>,
-    pub(crate) aegisub_tbl: Table,
+    video: Option<VideoContext>,
+    font_bytes: Arc<HashMap<String, Vec<u8>>>,
+    aegisub_tbl: Rc<RefCell<Option<Table>>>,
+    pending_text_extents: Rc<RefCell<Option<mlua::Function>>>,
+    flags: Rc<LazyFlags>,
+}
+
+impl SandboxState {
+    pub(crate) fn attach_text_extents(&self, f: mlua::Function) -> Result<(), mlua::Error> {
+        if let Some(ref tbl) = *self.aegisub_tbl.borrow() {
+            tbl.raw_set("text_extents", f)?;
+        } else {
+            *self.pending_text_extents.borrow_mut() = Some(f);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn detach_text_extents(&self) {
+        *self.pending_text_extents.borrow_mut() = None;
+        if let Some(ref tbl) = *self.aegisub_tbl.borrow() {
+            let _ = tbl.raw_set("text_extents", Value::Nil);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LazyLoaderCtx {
+    video: Option<VideoContext>,
+    font_bytes: Arc<HashMap<String, Vec<u8>>>,
+    logs: Rc<RefCell<Vec<String>>>,
+    cancelled: Rc<Cell<bool>>,
+    aegisub_tbl: Rc<RefCell<Option<Table>>>,
+    pending_text_extents: Rc<RefCell<Option<mlua::Function>>>,
+    ctl_state: Rc<RefCell<LineControl>>,
+    line_tbl: Option<Table>,
+    flags: Rc<LazyFlags>,
 }
 
 #[derive(Clone)]
 pub(crate) struct LuaEnvTables {
-    pub(crate) line: Table,
-    pub(crate) orgline: Table,
-    pub(crate) syl: Table,
-    pub(crate) basesyl: Table,
-    pub(crate) char_tbl: Table,
-    pub(crate) char_parent_syl_tbl: Table,
-    pub(crate) furi_tbl: Table,
+    pub(crate) line: Option<Table>,
+    pub(crate) orgline: Option<Table>,
+    pub(crate) syl: Option<Table>,
+    pub(crate) basesyl: Option<Table>,
+    pub(crate) char_tbl: Option<Table>,
+    pub(crate) char_parent_syl_tbl: Option<Table>,
+    pub(crate) furi_tbl: Option<Table>,
     pub(crate) fxgroup: Table,
     pub(crate) style_tbls: Vec<(String, Table)>,
-    pub(crate) default_style_tbl: Table,
-    pub(crate) current_style_tbl: Rc<RefCell<Table>>,
+    pub(crate) default_style_tbl: Option<Table>,
+    pub(crate) current_style_tbl: RefCell<Option<Table>>,
+    pub(crate) need_style_tables: bool,
     pub(crate) usage: LuaTableUsage,
 }
 
@@ -461,6 +500,621 @@ fn cfr_frame_from_ms(ms: i64, fps_num: u32, fps_den: u32) -> i64 {
 }
 
 #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+#[inline]
+fn lua_val_to_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Integer(i) =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(*i as f64)
+        }
+        Value::Number(f) => Some(*f),
+        Value::String(s) => s.to_str().ok().and_then(|st| st.trim().parse::<f64>().ok()),
+        _ => None,
+    }
+}
+
+fn ensure_string_ext(lua: &Lua, flags: &LazyFlags) -> mlua::Result<()> {
+    if flags.string_ext.get() {
+        return Ok(());
+    }
+    flags.string_ext.set(true);
+    if let Ok(str_tbl) = lua.globals().raw_get::<Table>("string") {
+        let _ = str_tbl.set_metatable(None);
+    }
+    lua.load(STRING_EXT_LUA).exec()
+}
+
+fn ensure_table_ext(lua: &Lua, flags: &LazyFlags) -> mlua::Result<()> {
+    if flags.table_ext.get() {
+        return Ok(());
+    }
+    flags.table_ext.set(true);
+    if let Ok(tbl) = lua.globals().raw_get::<Table>("table") {
+        let _ = tbl.set_metatable(None);
+    }
+    lua.load(TABLE_EXT_LUA).exec()
+}
+
+fn ensure_math_ext(lua: &Lua, flags: &LazyFlags) -> mlua::Result<()> {
+    if flags.math_ext.get() {
+        return Ok(());
+    }
+    flags.math_ext.set(true);
+    if let Ok(math_tbl) = lua.globals().raw_get::<Table>("math") {
+        let _ = math_tbl.set_metatable(None);
+        let trim_fn = lua.create_function(|_, (val, min, max): (Value, Value, Value)| {
+            if let (Some(vf), Some(min_f), Some(max_f)) = (
+                lua_val_to_f64(&val),
+                lua_val_to_f64(&min),
+                lua_val_to_f64(&max),
+            ) {
+                if vf < min_f {
+                    return Ok(min);
+                }
+                if vf > max_f {
+                    return Ok(max);
+                }
+            }
+            Ok(val)
+        })?;
+        math_tbl.raw_set("trim", trim_fn)?;
+    }
+    Ok(())
+}
+
+fn ensure_os(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
+    if ctx.flags.os.get()
+        && let Ok(tbl) = lua.globals().raw_get::<Table>("os")
+    {
+        return Ok(tbl);
+    }
+    ctx.flags.os.set(true);
+    let os_tbl = lua.create_table_with_capacity(0, 3)?;
+    let os_time = lua.create_function(|_, ()| {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        #[allow(clippy::cast_possible_wrap)]
+        Ok(secs as i64)
+    })?;
+    let clock_start = Instant::now();
+    let os_clock = lua.create_function(move |_, ()| Ok(clock_start.elapsed().as_secs_f64()))?;
+    let os_difftime = lua.create_function(|_, (t2, t1): (f64, f64)| Ok(t2 - t1))?;
+    os_tbl.raw_set("time", os_time)?;
+    os_tbl.raw_set("clock", os_clock)?;
+    os_tbl.raw_set("difftime", os_difftime)?;
+    lua.globals().raw_set("os", os_tbl.clone())?;
+    Ok(os_tbl)
+}
+
+#[allow(clippy::too_many_lines)]
+fn ensure_unicode(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
+    if ctx.flags.unicode.get()
+        && let Ok(tbl) = lua.globals().raw_get::<Table>("unicode")
+    {
+        return Ok(tbl);
+    }
+    ctx.flags.unicode.set(true);
+    let unicode_tbl = lua.create_table_with_capacity(0, 8)?;
+    let u_len = lua.create_function(|_, s: mlua::LuaString| {
+        let text = s.to_str().map_err(mlua::Error::external)?;
+        #[allow(clippy::cast_possible_wrap)]
+        Ok(text.chars().count() as i64)
+    })?;
+    let u_sub = lua.create_function(|_, (s, i, j): (mlua::LuaString, isize, Option<isize>)| {
+        let text = s.to_str().map_err(mlua::Error::external)?;
+        let count = text.chars().count().cast_signed();
+        let start = if i < 0 {
+            (count + i + 1).max(1)
+        } else {
+            i.max(1)
+        };
+        let end = match j {
+            None => count,
+            Some(jv) if jv < 0 => count + jv + 1,
+            Some(jv) => jv.min(count),
+        };
+        if start > end || start > count {
+            return Ok(String::new());
+        }
+        let skip = (start - 1).cast_unsigned();
+        let take = (end - start + 1).cast_unsigned();
+        Ok(text.chars().skip(skip).take(take).collect::<String>())
+    })?;
+    let u_upper = lua.create_function(|_, s: mlua::LuaString| {
+        let text = s.to_str().map_err(mlua::Error::external)?;
+        Ok(text.to_uppercase())
+    })?;
+    let u_lower = lua.create_function(|_, s: mlua::LuaString| {
+        let text = s.to_str().map_err(mlua::Error::external)?;
+        Ok(text.to_lowercase())
+    })?;
+    let u_fold = lua.create_function(|_, s: mlua::LuaString| {
+        let text = s.to_str().map_err(mlua::Error::external)?;
+        Ok(text.to_lowercase())
+    })?;
+    let u_chars = lua.create_function(|lua, s: mlua::LuaString| {
+        let owned = s.to_str().map_err(mlua::Error::external)?.to_owned();
+        let mut byte_idx = 0usize;
+        lua.create_function_mut(move |l, ()| {
+            if byte_idx >= owned.len() {
+                return Ok(None);
+            }
+            let ch = owned[byte_idx..].chars().next();
+            if let Some(c) = ch {
+                let next = byte_idx + c.len_utf8();
+                let lua_str = l.create_string(&owned.as_bytes()[byte_idx..next])?;
+                byte_idx = next;
+                Ok(Some(lua_str))
+            } else {
+                Ok(None)
+            }
+        })
+    })?;
+    let u_codepoint = lua.create_function(|_, (s, idx): (mlua::LuaString, Option<usize>)| {
+        let text = s.to_str().map_err(mlua::Error::external)?;
+        let pos = idx.unwrap_or(1);
+        if pos == 0 {
+            return Ok(None);
+        }
+        Ok(text.chars().nth(pos - 1).map(|c| i64::from(u32::from(c))))
+    })?;
+    let u_charwidth = lua.create_function(|_, (s, idx): (mlua::LuaString, Option<isize>)| {
+        let bytes = s.as_bytes();
+        let len = bytes.len();
+        let b_opt = match idx.unwrap_or(1) {
+            i if i >= 1 => (i - 1).cast_unsigned(),
+            i if i < 0 => len.saturating_sub(i.unsigned_abs()),
+            _ => usize::MAX,
+        };
+        let w = bytes.get(b_opt).map_or(1i64, |&b| {
+            if b < 0x80 {
+                1
+            } else if b < 0xE0 {
+                2
+            } else if b < 0xF0 {
+                3
+            } else if b < 0xF8 {
+                4
+            } else {
+                1
+            }
+        });
+        Ok(w)
+    })?;
+    unicode_tbl.raw_set("len", u_len)?;
+    unicode_tbl.raw_set("sub", u_sub)?;
+    unicode_tbl.raw_set("to_upper_case", u_upper)?;
+    unicode_tbl.raw_set("to_lower_case", u_lower)?;
+    unicode_tbl.raw_set("to_fold_case", u_fold)?;
+    unicode_tbl.raw_set("chars", u_chars)?;
+    unicode_tbl.raw_set("codepoint", u_codepoint)?;
+    unicode_tbl.raw_set("charwidth", u_charwidth)?;
+    lua.globals().raw_set("unicode", unicode_tbl.clone())?;
+    Ok(unicode_tbl)
+}
+
+#[allow(clippy::too_many_lines)]
+fn ensure_aegisub(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
+    if let Some(tbl) = ctx.aegisub_tbl.borrow().clone() {
+        return Ok(tbl);
+    }
+    let aegisub_tbl = lua.create_table_with_capacity(0, 11)?;
+    let video_ctx = ctx.video.clone();
+
+    let v_for_size = video_ctx.clone();
+    let ae_video_size = lua.create_function(move |_, ()| {
+        if let Some(ref v) = v_for_size
+            && v.width > 0
+            && v.height > 0
+        {
+            let ar = if v.aspect_ratio > 0.0 {
+                v.aspect_ratio
+            } else {
+                f64::from(v.width) / f64::from(v.height)
+            };
+            return Ok(Variadic::from_iter([
+                Value::Integer(i64::from(v.width)),
+                Value::Integer(i64::from(v.height)),
+                Value::Number(ar),
+                Value::Integer(i64::from(v.aspect_ratio_type)),
+            ]));
+        }
+        Ok(Variadic::new())
+    })?;
+
+    let v_for_ms = video_ctx.clone();
+    let ae_ms_from_frame =
+        lua.create_function(move |_, frame: i64| -> Result<Option<i64>, mlua::Error> {
+            let Some(ref v) = v_for_ms else {
+                return Ok(None);
+            };
+            if frame < 0 {
+                return Ok(None);
+            }
+            let f_idx = usize::try_from(frame).unwrap_or(usize::MAX);
+            if !v.frame_times_ms.is_empty() {
+                if let Some(&t) = v.frame_times_ms.get(f_idx) {
+                    return Ok(Some(t));
+                }
+                if v.fps_num > 0 && v.fps_den > 0 {
+                    let last_idx = v.frame_times_ms.len() - 1;
+                    let last_t = v.frame_times_ms[last_idx];
+                    #[allow(clippy::cast_possible_wrap)]
+                    let delta_frames = frame - (last_idx as i64);
+                    let ms = last_t.saturating_add(cfr_ms_from_frame(
+                        delta_frames,
+                        v.fps_num,
+                        v.fps_den,
+                    ));
+                    return Ok(Some(ms));
+                }
+                return Ok(None);
+            }
+            if v.fps_num > 0 && v.fps_den > 0 {
+                return Ok(Some(cfr_ms_from_frame(frame, v.fps_num, v.fps_den)));
+            }
+            Ok(None)
+        })?;
+
+    let v_for_frame = video_ctx.clone();
+    let ae_frame_from_ms =
+        lua.create_function(move |_, ms: i64| -> Result<Option<i64>, mlua::Error> {
+            let Some(ref v) = v_for_frame else {
+                return Ok(None);
+            };
+            if !v.frame_times_ms.is_empty() {
+                let f = v
+                    .frame_times_ms
+                    .partition_point(|&t| t <= ms)
+                    .saturating_sub(1);
+                #[allow(clippy::cast_possible_wrap)]
+                return Ok(Some(f as i64));
+            }
+            if v.fps_num > 0 && v.fps_den > 0 {
+                return Ok(Some(cfr_frame_from_ms(ms, v.fps_num, v.fps_den)));
+            }
+            Ok(None)
+        })?;
+
+    let ae_keyframes = lua.create_function(move |lua, ()| {
+        let kfs = video_ctx.as_ref().map_or(&[][..], |v| &v.keyframes);
+        let tbl = lua.create_table_with_capacity(kfs.len(), 0)?;
+        for (idx, &kf) in kfs.iter().enumerate() {
+            tbl.raw_set(idx + 1, i64::from(kf))?;
+        }
+        Ok(tbl)
+    })?;
+
+    let logs_out = Rc::clone(&ctx.logs);
+    let ae_debug_out = lua.create_function(move |lua, args: Variadic<Value>| {
+        let msg = format_lua_log_args(lua, args);
+        let mut l = logs_out.borrow_mut();
+        if l.len() < 1024 {
+            l.push(msg);
+        }
+        Ok(())
+    })?;
+    let debug_tbl = lua.create_table_with_capacity(0, 1)?;
+    debug_tbl.raw_set("out", ae_debug_out.clone())?;
+
+    let cancel_flag = Rc::clone(&ctx.cancelled);
+    let ae_cancel = lua.create_function(move |_, ()| -> Result<(), mlua::Error> {
+        cancel_flag.set(true);
+        Err(mlua::Error::RuntimeError("__AEGISUB_CANCEL__".to_owned()))
+    })?;
+
+    let progress_tbl = lua.create_table_with_capacity(0, 4)?;
+    let noop_str = lua.create_function(|_, _v: Variadic<Value>| Ok(()))?;
+    let cancel_check = Rc::clone(&ctx.cancelled);
+    let is_cancelled_fn = lua.create_function(move |_, ()| Ok(cancel_check.get()))?;
+    progress_tbl.raw_set("task", noop_str.clone())?;
+    progress_tbl.raw_set("set", noop_str.clone())?;
+    progress_tbl.raw_set("title", noop_str)?;
+    progress_tbl.raw_set("is_cancelled", is_cancelled_fn)?;
+
+    let ae_gettext = lua.create_function(|_, s: String| Ok(s))?;
+    let ae_proj_props = lua.create_function(|lua, ()| lua.create_table())?;
+
+    aegisub_tbl.raw_set("video_size", ae_video_size)?;
+    aegisub_tbl.raw_set("ms_from_frame", ae_ms_from_frame)?;
+    aegisub_tbl.raw_set("frame_from_ms", ae_frame_from_ms)?;
+    aegisub_tbl.raw_set("keyframes", ae_keyframes)?;
+    aegisub_tbl.raw_set("debug", debug_tbl)?;
+    aegisub_tbl.raw_set("log", ae_debug_out)?;
+    aegisub_tbl.raw_set("cancel", ae_cancel)?;
+    aegisub_tbl.raw_set("progress", progress_tbl)?;
+    aegisub_tbl.raw_set("gettext", ae_gettext)?;
+    aegisub_tbl.raw_set("project_properties", ae_proj_props)?;
+
+    if let Some(ext_fn) = ctx.pending_text_extents.borrow_mut().take() {
+        aegisub_tbl.raw_set("text_extents", ext_fn)?;
+    }
+
+    *ctx.aegisub_tbl.borrow_mut() = Some(aegisub_tbl.clone());
+    lua.globals().raw_set("aegisub", aegisub_tbl.clone())?;
+    Ok(aegisub_tbl)
+}
+
+fn ensure_yutils(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
+    if ctx.flags.yutils.get()
+        && let Ok(tbl) = lua.globals().raw_get::<Table>("Yutils")
+    {
+        return Ok(tbl);
+    }
+    ctx.flags.yutils.set(true);
+    let _ = ensure_unicode(lua, ctx)?;
+    crate::yutils::install_yutils(lua, &ctx.font_bytes)
+}
+
+fn ensure_bit(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
+    let globals = lua.globals();
+    if let Ok(existing) = globals.raw_get::<Table>("bit") {
+        if !ctx.flags.bit.get() {
+            ctx.flags.bit.set(true);
+            let _ = globals.raw_set("bit32", existing.clone());
+        }
+        return Ok(existing);
+    }
+    ctx.flags.bit.set(true);
+    let bit_tbl = lua.create_table_with_capacity(0, 12)?;
+    bit_tbl.raw_set(
+        "tobit",
+        lua.create_function(|_, x: f64| Ok(lua_f64_to_i32(x)))?,
+    )?;
+    bit_tbl.raw_set(
+        "bnot",
+        lua.create_function(|_, x: f64| Ok(!lua_f64_to_i32(x)))?,
+    )?;
+    bit_tbl.raw_set(
+        "band",
+        lua.create_function(|_, args: mlua::Variadic<f64>| {
+            Ok(args
+                .into_iter()
+                .fold(!0i32, |acc, v| acc & lua_f64_to_i32(v)))
+        })?,
+    )?;
+    bit_tbl.raw_set(
+        "bor",
+        lua.create_function(|_, args: mlua::Variadic<f64>| {
+            Ok(args
+                .into_iter()
+                .fold(0i32, |acc, v| acc | lua_f64_to_i32(v)))
+        })?,
+    )?;
+    bit_tbl.raw_set(
+        "bxor",
+        lua.create_function(|_, args: mlua::Variadic<f64>| {
+            Ok(args
+                .into_iter()
+                .fold(0i32, |acc, v| acc ^ lua_f64_to_i32(v)))
+        })?,
+    )?;
+    register_bit_shifts_and_hex(lua, &bit_tbl)?;
+    globals.raw_set("bit", bit_tbl.clone())?;
+    globals.raw_set("bit32", bit_tbl.clone())?;
+    Ok(bit_tbl)
+}
+
+fn register_bit_shifts_and_hex(lua: &Lua, bit_tbl: &Table) -> mlua::Result<()> {
+    bit_tbl.raw_set(
+        "lshift",
+        lua.create_function(|_, (x, n): (f64, f64)| {
+            let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
+            Ok(lua_f64_to_i32(x).wrapping_shl(shift))
+        })?,
+    )?;
+    bit_tbl.raw_set(
+        "rshift",
+        lua.create_function(|_, (x, n): (f64, f64)| {
+            let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
+            Ok(lua_f64_to_i32(x)
+                .cast_unsigned()
+                .wrapping_shr(shift)
+                .cast_signed())
+        })?,
+    )?;
+    bit_tbl.raw_set(
+        "arshift",
+        lua.create_function(|_, (x, n): (f64, f64)| {
+            let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
+            Ok(lua_f64_to_i32(x).wrapping_shr(shift))
+        })?,
+    )?;
+    bit_tbl.raw_set(
+        "rol",
+        lua.create_function(|_, (x, n): (f64, f64)| {
+            let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
+            Ok(lua_f64_to_i32(x)
+                .cast_unsigned()
+                .rotate_left(shift)
+                .cast_signed())
+        })?,
+    )?;
+    bit_tbl.raw_set(
+        "ror",
+        lua.create_function(|_, (x, n): (f64, f64)| {
+            let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
+            Ok(lua_f64_to_i32(x)
+                .cast_unsigned()
+                .rotate_right(shift)
+                .cast_signed())
+        })?,
+    )?;
+    bit_tbl.raw_set(
+        "bswap",
+        lua.create_function(|_, x: f64| Ok(lua_f64_to_i32(x).swap_bytes()))?,
+    )?;
+    bit_tbl.raw_set(
+        "tohex",
+        lua.create_function(|_, (x, n): (f64, Option<i32>)| {
+            let u = lua_f64_to_i32(x).cast_unsigned();
+            let width = n.unwrap_or(8);
+            let upper = width < 0;
+            let digits = usize::try_from(width.unsigned_abs())
+                .unwrap_or(8)
+                .clamp(1, 8);
+            let full = if upper {
+                format!("{u:08X}")
+            } else {
+                format!("{u:08x}")
+            };
+            Ok(full[8 - digits..].to_owned())
+        })?,
+    )?;
+    Ok(())
+}
+
+fn ensure_recall_helpers(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<()> {
+    if ctx.flags.recall.get() {
+        return Ok(());
+    }
+    ctx.flags.recall.set(true);
+    lua.load(RECALL_HELPERS_LUA).exec()
+}
+
+fn ensure_utils_extras(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<()> {
+    if ctx.flags.utils.get() {
+        return Ok(());
+    }
+    ctx.flags.utils.set(true);
+    ensure_string_ext(lua, &ctx.flags)?;
+    ensure_table_ext(lua, &ctx.flags)?;
+    ensure_math_ext(lua, &ctx.flags)?;
+    lua.load(UTILS_HELPERS_LUA).exec()
+}
+
+fn ensure_line_ctl_fns(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<()> {
+    if ctx.flags.line_ctl.get() {
+        return Ok(());
+    }
+    ctx.flags.line_ctl.set(true);
+    let globals = lua.globals();
+
+    let ctl_retime = Rc::clone(&ctx.ctl_state);
+    let line_for_retime = ctx.line_tbl.clone();
+    let retime_fn = lua.create_function(
+        move |_, (mode, s_adj, e_adj): (String, Option<f64>, Option<f64>)| {
+            let mut ctl = ctl_retime.borrow_mut();
+            if let Some(m) = RetimeMode::from_str(&mode) {
+                apply_retime_ctl(&mut ctl, m, s_adj.unwrap_or(0.0), e_adj.unwrap_or(0.0));
+                if let Some(ref line_tbl) = line_for_retime {
+                    let _ = line_tbl.raw_set("start_time", ctl.start_ms);
+                    let _ = line_tbl.raw_set("end_time", ctl.end_ms);
+                    let _ = line_tbl.raw_set("duration", ctl.end_ms.saturating_sub(ctl.start_ms));
+                    ctl.line_tbl_dirty_from_ctl = true;
+                }
+            }
+            Ok("")
+        },
+    )?;
+    globals.raw_set("retime", retime_fn)?;
+
+    let ctl_relayer = Rc::clone(&ctx.ctl_state);
+    let line_for_relayer = ctx.line_tbl.clone();
+    let relayer_fn = lua.create_function(move |_, layer: i32| {
+        let mut ctl = ctl_relayer.borrow_mut();
+        ctl.layer = layer;
+        if let Some(ref line_tbl) = line_for_relayer {
+            ctl.line_tbl_dirty_from_ctl = true;
+            let _ = line_tbl.raw_set("layer", layer);
+        }
+        Ok("")
+    })?;
+    globals.raw_set("relayer", relayer_fn)?;
+
+    let ctl_restyle = Rc::clone(&ctx.ctl_state);
+    let line_for_restyle = ctx.line_tbl.clone();
+    let restyle_fn = lua.create_function(move |_, style: String| {
+        let has_line = if let Some(ref line_tbl) = line_for_restyle {
+            let _ = line_tbl.raw_set("style", style.as_str());
+            true
+        } else {
+            false
+        };
+        let mut ctl = ctl_restyle.borrow_mut();
+        ctl.style = style;
+        ctl.line_tbl_dirty_from_ctl = has_line;
+        Ok("")
+    })?;
+    globals.raw_set("restyle", restyle_fn)?;
+
+    let ctl_maxloop = Rc::clone(&ctx.ctl_state);
+    let maxloop_fn = lua.create_function(move |lua, n: usize| {
+        let mut ctl = ctl_maxloop.borrow_mut();
+        ctl.max_loops = n;
+        ctl.loop_globals_dirty = true;
+        let _ = lua.globals().raw_set("maxj", n);
+        Ok("")
+    })?;
+    globals.raw_set("maxloop", maxloop_fn)?;
+
+    let ctl_loopctl = Rc::clone(&ctx.ctl_state);
+    let loopctl_fn = lua.create_function(move |lua, (new_j, new_maxj): (usize, usize)| {
+        let mut ctl = ctl_loopctl.borrow_mut();
+        ctl.next_j = Some(new_j);
+        ctl.max_loops = new_maxj;
+        ctl.loop_globals_dirty = true;
+        let g = lua.globals();
+        let _ = g.raw_set("j", new_j);
+        let _ = g.raw_set("maxj", new_maxj);
+        Ok("")
+    })?;
+    globals.raw_set("loopctl", loopctl_fn)?;
+    Ok(())
+}
+
+fn ensure_require_fn(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<mlua::Function> {
+    if ctx.flags.require_fn.get()
+        && let Ok(f) = lua.globals().raw_get::<mlua::Function>("require")
+    {
+        return Ok(f);
+    }
+    ctx.flags.require_fn.set(true);
+    let req_ctx = ctx.clone();
+    let require_fn =
+        lua.create_function(move |lua, mod_name: String| -> Result<Value, mlua::Error> {
+            let trimmed = mod_name.trim();
+            let norm = trimmed.strip_suffix(".lua").unwrap_or(trimmed);
+            let g = lua.globals();
+            match norm {
+                "unicode" => Ok(Value::Table(ensure_unicode(lua, &req_ctx)?)),
+                "utils" => {
+                    ensure_utils_extras(lua, &req_ctx)?;
+                    g.raw_get("utils")
+                }
+                "Yutils" | "yutils" => Ok(Value::Table(ensure_yutils(lua, &req_ctx)?)),
+                "karaskel" => {
+                    ensure_utils_extras(lua, &req_ctx)?;
+                    g.raw_get("karaskel")
+                }
+                "bit" | "bit32" => Ok(Value::Table(ensure_bit(lua, &req_ctx)?)),
+                _ => Err(mlua::Error::RuntimeError(format!(
+                    "module `{mod_name}` is blocked or unavailable in sandbox"
+                ))),
+            }
+        })?;
+    let globals = lua.globals();
+    globals.raw_set("require", require_fn.clone())?;
+    globals.raw_set("include", require_fn.clone())?;
+    Ok(require_fn)
+}
+
+fn materialize_all_lazy_globals(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<()> {
+    let _ = ensure_os(lua, ctx)?;
+    let _ = ensure_unicode(lua, ctx)?;
+    let _ = ensure_aegisub(lua, ctx)?;
+    let _ = ensure_bit(lua, ctx)?;
+    let _ = ensure_yutils(lua, ctx)?;
+    ensure_recall_helpers(lua, ctx)?;
+    ensure_utils_extras(lua, ctx)?;
+    ensure_line_ctl_fns(lua, ctx)?;
+    let _ = ensure_require_fn(lua, ctx)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState), KaraError> {
     let lua = Lua::new();
     #[cfg(feature = "luajit")]
@@ -499,314 +1153,78 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
         }
     }
 
-    // Install safe `os` subset (`os.time`, `os.clock`, `os.difftime`) for Aegisub templates
-    // (e.g. `math.randomseed(_G.os.time())`) without exposing process/filesystem APIs.
-    let os_tbl = lua
-        .create_table_with_capacity(0, 3)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let os_time = lua
-        .create_function(|_, ()| {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            #[allow(clippy::cast_possible_wrap)]
-            Ok(secs as i64)
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let clock_start = Instant::now();
-    let os_clock = lua
-        .create_function(move |_, ()| Ok(clock_start.elapsed().as_secs_f64()))
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let os_difftime = lua
-        .create_function(|_, (t2, t1): (f64, f64)| Ok(t2 - t1))
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = os_tbl.raw_set("time", os_time);
-    let _ = os_tbl.raw_set("clock", os_clock);
-    let _ = os_tbl.raw_set("difftime", os_difftime);
-    let _ = globals.raw_set("os", os_tbl);
+    let flags = Rc::new(LazyFlags::default());
 
-    // Install full Aegisub `unicode` library (`len`, `chars`, `sub`, `codepoint`,
-    // `charwidth`, `to_upper_case`, `to_lower_case`, `to_fold_case`).
-    let unicode_tbl = lua
-        .create_table_with_capacity(0, 8)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let u_len = lua
-        .create_function(|_, s: mlua::LuaString| {
-            let text = s.to_str().map_err(mlua::Error::external)?;
-            #[allow(clippy::cast_possible_wrap)]
-            Ok(text.chars().count() as i64)
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let u_sub = lua
-        .create_function(|_, (s, i, j): (mlua::LuaString, isize, Option<isize>)| {
-            let text = s.to_str().map_err(mlua::Error::external)?;
-            let count = text.chars().count().cast_signed();
-            let start = if i < 0 {
-                (count + i + 1).max(1)
-            } else {
-                i.max(1)
-            };
-            let end = match j {
-                None => count,
-                Some(jv) if jv < 0 => count + jv + 1,
-                Some(jv) => jv.min(count),
-            };
-            if start > end || start > count {
-                return Ok(String::new());
-            }
-            let skip = (start - 1).cast_unsigned();
-            let take = (end - start + 1).cast_unsigned();
-            Ok(text.chars().skip(skip).take(take).collect::<String>())
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let u_upper = lua
-        .create_function(|_, s: mlua::LuaString| {
-            let text = s.to_str().map_err(mlua::Error::external)?;
-            Ok(text.to_uppercase())
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let u_lower = lua
-        .create_function(|_, s: mlua::LuaString| {
-            let text = s.to_str().map_err(mlua::Error::external)?;
-            Ok(text.to_lowercase())
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let u_fold = lua
-        .create_function(|_, s: mlua::LuaString| {
-            let text = s.to_str().map_err(mlua::Error::external)?;
-            Ok(text.to_lowercase())
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let u_chars = lua
-        .create_function(|lua, s: mlua::LuaString| {
-            let owned = s.to_str().map_err(mlua::Error::external)?.to_owned();
-            let mut byte_idx = 0usize;
-            lua.create_function_mut(move |l, ()| {
-                if byte_idx >= owned.len() {
-                    return Ok(None);
-                }
-                let ch = owned[byte_idx..].chars().next();
-                if let Some(c) = ch {
-                    let next = byte_idx + c.len_utf8();
-                    let lua_str = l.create_string(&owned.as_bytes()[byte_idx..next])?;
-                    byte_idx = next;
-                    Ok(Some(lua_str))
-                } else {
-                    Ok(None)
-                }
+    // Patch `math.random` in Rust (handles `< 1 => 0` and inverted `a > b` swaps) with zero Lua
+    // parsing overhead, and attach lightweight lazy `__index` loaders to `math`/`string`/`table`.
+    if let Ok(math_tbl) = globals.raw_get::<Table>("math") {
+        if let Ok(orig_random) = math_tbl.raw_get::<mlua::Function>("random") {
+            let safe_random = lua
+                .create_function(move |_, (a, b): (Value, Value)| -> mlua::Result<Value> {
+                    if matches!(a, Value::Nil) {
+                        return orig_random.call(());
+                    }
+                    if matches!(b, Value::Nil) {
+                        if let Some(av) = lua_val_to_f64(&a)
+                            && av < 1.0
+                        {
+                            return Ok(Value::Integer(0));
+                        }
+                        return orig_random.call(a);
+                    }
+                    if let (Some(av), Some(bv)) = (lua_val_to_f64(&a), lua_val_to_f64(&b))
+                        && av > bv
+                    {
+                        return orig_random.call((b, a));
+                    }
+                    orig_random.call((a, b))
+                })
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+            let _ = math_tbl.raw_set("random", safe_random);
+        }
+        let math_mt = lua
+            .create_table_with_capacity(0, 1)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let math_flags = Rc::clone(&flags);
+        let math_idx = lua
+            .create_function(move |lua, (tbl, key): (Table, Value)| {
+                ensure_math_ext(lua, &math_flags)?;
+                tbl.raw_get::<Value>(key)
             })
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let u_codepoint = lua
-        .create_function(|_, (s, idx): (mlua::LuaString, Option<usize>)| {
-            let text = s.to_str().map_err(mlua::Error::external)?;
-            let pos = idx.unwrap_or(1);
-            if pos == 0 {
-                return Ok(None);
-            }
-            Ok(text.chars().nth(pos - 1).map(|c| i64::from(u32::from(c))))
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let u_charwidth = lua
-        .create_function(|_, (s, idx): (mlua::LuaString, Option<isize>)| {
-            let bytes = s.as_bytes();
-            let len = bytes.len();
-            let b_opt = match idx.unwrap_or(1) {
-                i if i >= 1 => (i - 1).cast_unsigned(),
-                i if i < 0 => len.saturating_sub(i.unsigned_abs()),
-                _ => usize::MAX,
-            };
-            let w = bytes.get(b_opt).map_or(1i64, |&b| {
-                if b < 0x80 {
-                    1
-                } else if b < 0xE0 {
-                    2
-                } else if b < 0xF0 {
-                    3
-                } else if b < 0xF8 {
-                    4
-                } else {
-                    1
-                }
-            });
-            Ok(w)
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = unicode_tbl.raw_set("len", u_len);
-    let _ = unicode_tbl.raw_set("sub", u_sub);
-    let _ = unicode_tbl.raw_set("to_upper_case", u_upper);
-    let _ = unicode_tbl.raw_set("to_lower_case", u_lower);
-    let _ = unicode_tbl.raw_set("to_fold_case", u_fold);
-    let _ = unicode_tbl.raw_set("chars", u_chars);
-    let _ = unicode_tbl.raw_set("codepoint", u_codepoint);
-    let _ = unicode_tbl.raw_set("charwidth", u_charwidth);
-    let _ = globals.raw_set("unicode", unicode_tbl);
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = math_mt.raw_set("__index", math_idx);
+        let _ = math_tbl.set_metatable(Some(math_mt));
+    }
 
-    // Install full `aegisub` table (`video_size`, `ms_from_frame`, `frame_from_ms`, `keyframes`,
-    // `debug.out`, `log`, `cancel`, `progress`, `gettext`, `project_properties`).
-    // `aegisub.text_extents` is attached lazily inside `lua.scope` in `apply_impl`.
-    let aegisub_tbl = lua
-        .create_table_with_capacity(0, 10)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let logs = Rc::new(RefCell::new(Vec::new()));
-    let cancelled = Rc::new(Cell::new(false));
-    let video_ctx: Option<VideoContext> = config.video.clone();
+    if let Ok(str_tbl) = globals.raw_get::<Table>("string") {
+        let str_mt = lua
+            .create_table_with_capacity(0, 1)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let str_flags = Rc::clone(&flags);
+        let str_idx = lua
+            .create_function(move |lua, (tbl, key): (Table, Value)| {
+                ensure_string_ext(lua, &str_flags)?;
+                tbl.raw_get::<Value>(key)
+            })
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = str_mt.raw_set("__index", str_idx);
+        let _ = str_tbl.set_metatable(Some(str_mt));
+    }
 
-    let v_for_size = video_ctx.clone();
-    let ae_video_size = lua
-        .create_function(move |_, ()| {
-            if let Some(ref v) = v_for_size
-                && v.width > 0
-                && v.height > 0
-            {
-                let ar = if v.aspect_ratio > 0.0 {
-                    v.aspect_ratio
-                } else {
-                    f64::from(v.width) / f64::from(v.height)
-                };
-                return Ok(Variadic::from_iter([
-                    Value::Integer(i64::from(v.width)),
-                    Value::Integer(i64::from(v.height)),
-                    Value::Number(ar),
-                    Value::Integer(i64::from(v.aspect_ratio_type)),
-                ]));
-            }
-            Ok(Variadic::new())
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-
-    let v_for_ms = video_ctx.clone();
-    let ae_ms_from_frame = lua
-        .create_function(move |_, frame: i64| -> Result<Option<i64>, mlua::Error> {
-            let Some(ref v) = v_for_ms else {
-                return Ok(None);
-            };
-            if frame < 0 {
-                return Ok(None);
-            }
-            let f_idx = usize::try_from(frame).unwrap_or(usize::MAX);
-            if !v.frame_times_ms.is_empty() {
-                if let Some(&t) = v.frame_times_ms.get(f_idx) {
-                    return Ok(Some(t));
-                }
-                if v.fps_num > 0 && v.fps_den > 0 {
-                    let last_idx = v.frame_times_ms.len() - 1;
-                    let last_t = v.frame_times_ms[last_idx];
-                    #[allow(clippy::cast_possible_wrap)]
-                    let delta_frames = frame - (last_idx as i64);
-                    let ms = last_t.saturating_add(cfr_ms_from_frame(
-                        delta_frames,
-                        v.fps_num,
-                        v.fps_den,
-                    ));
-                    return Ok(Some(ms));
-                }
-                return Ok(None);
-            }
-            if v.fps_num > 0 && v.fps_den > 0 {
-                return Ok(Some(cfr_ms_from_frame(frame, v.fps_num, v.fps_den)));
-            }
-            Ok(None)
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-
-    let v_for_frame = video_ctx.clone();
-    let ae_frame_from_ms = lua
-        .create_function(move |_, ms: i64| -> Result<Option<i64>, mlua::Error> {
-            let Some(ref v) = v_for_frame else {
-                return Ok(None);
-            };
-            if !v.frame_times_ms.is_empty() {
-                let f = v
-                    .frame_times_ms
-                    .partition_point(|&t| t <= ms)
-                    .saturating_sub(1);
-                #[allow(clippy::cast_possible_wrap)]
-                return Ok(Some(f as i64));
-            }
-            if v.fps_num > 0 && v.fps_den > 0 {
-                return Ok(Some(cfr_frame_from_ms(ms, v.fps_num, v.fps_den)));
-            }
-            Ok(None)
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-
-    let v_for_kf = video_ctx;
-    let ae_keyframes = lua
-        .create_function(move |lua, ()| {
-            let kfs = v_for_kf.as_ref().map_or(&[][..], |v| &v.keyframes);
-            let tbl = lua.create_table_with_capacity(kfs.len(), 0)?;
-            for (idx, &kf) in kfs.iter().enumerate() {
-                let _ = tbl.raw_set(idx + 1, i64::from(kf));
-            }
-            Ok(tbl)
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-
-    let logs_out = Rc::clone(&logs);
-    let ae_debug_out = lua
-        .create_function(move |lua, args: Variadic<Value>| {
-            let msg = format_lua_log_args(lua, args);
-            let mut l = logs_out.borrow_mut();
-            if l.len() < 1024 {
-                l.push(msg);
-            }
-            Ok(())
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let debug_tbl = lua
-        .create_table_with_capacity(0, 1)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = debug_tbl.raw_set("out", ae_debug_out.clone());
-
-    let cancel_flag = Rc::clone(&cancelled);
-    let ae_cancel = lua
-        .create_function(move |_, ()| -> Result<(), mlua::Error> {
-            cancel_flag.set(true);
-            Err(mlua::Error::RuntimeError("__AEGISUB_CANCEL__".to_owned()))
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-
-    let progress_tbl = lua
-        .create_table_with_capacity(0, 4)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let noop_str = lua
-        .create_function(|_, _v: Variadic<Value>| Ok(()))
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let cancel_check = Rc::clone(&cancelled);
-    let is_cancelled_fn = lua
-        .create_function(move |_, ()| Ok(cancel_check.get()))
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = progress_tbl.raw_set("task", noop_str.clone());
-    let _ = progress_tbl.raw_set("set", noop_str.clone());
-    let _ = progress_tbl.raw_set("title", noop_str);
-    let _ = progress_tbl.raw_set("is_cancelled", is_cancelled_fn);
-
-    let ae_gettext = lua
-        .create_function(|_, s: String| Ok(s))
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let ae_proj_props = lua
-        .create_function(|lua, ()| lua.create_table())
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-
-    let _ = aegisub_tbl.raw_set("video_size", ae_video_size);
-    let _ = aegisub_tbl.raw_set("ms_from_frame", ae_ms_from_frame);
-    let _ = aegisub_tbl.raw_set("frame_from_ms", ae_frame_from_ms);
-    let _ = aegisub_tbl.raw_set("keyframes", ae_keyframes);
-    let _ = aegisub_tbl.raw_set("debug", debug_tbl);
-    let _ = aegisub_tbl.raw_set("log", ae_debug_out);
-    let _ = aegisub_tbl.raw_set("cancel", ae_cancel);
-    let _ = aegisub_tbl.raw_set("progress", progress_tbl);
-    let _ = aegisub_tbl.raw_set("gettext", ae_gettext);
-    let _ = aegisub_tbl.raw_set("project_properties", ae_proj_props);
-    let _ = globals.raw_set("aegisub", aegisub_tbl.clone());
-
-    // Install built-in pure-Rust `Yutils` / `yutils` after `unicode` so `Yutils.utf8` binds cleanly.
-    crate::yutils::install_yutils(&lua, &config.font_bytes)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-
-    // Set `_G` self-reference before helper scripts run.
-    let _ = globals.raw_set("_G", globals.clone());
+    if let Ok(tbl_tbl) = globals.raw_get::<Table>("table") {
+        let tbl_mt = lua
+            .create_table_with_capacity(0, 1)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let tbl_flags = Rc::clone(&flags);
+        let tbl_idx = lua
+            .create_function(move |lua, (tbl, key): (Table, Value)| {
+                ensure_table_ext(lua, &tbl_flags)?;
+                tbl.raw_get::<Value>(key)
+            })
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = tbl_mt.raw_set("__index", tbl_idx);
+        let _ = tbl_tbl.set_metatable(Some(tbl_mt));
+    }
 
     let inst_counter = Arc::new(AtomicU64::new(0));
     let start_time = Instant::now();
@@ -830,9 +1248,13 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
     Ok((
         lua,
         SandboxState {
-            logs,
-            cancelled,
-            aegisub_tbl,
+            logs: Rc::new(RefCell::new(Vec::new())),
+            cancelled: Rc::new(Cell::new(false)),
+            video: config.video.clone(),
+            font_bytes: Arc::new(config.font_bytes.clone()),
+            aegisub_tbl: Rc::new(RefCell::new(None)),
+            pending_text_extents: Rc::new(RefCell::new(None)),
+            flags,
         },
     ))
 }
@@ -880,12 +1302,10 @@ fn create_style_lua_table(lua: &Lua, style: &AssStyle) -> Result<Table, KaraErro
     let _ = tbl.raw_set("scale_y", style.scale_y());
     let _ = tbl.raw_set("spacing", style.spacing());
     let _ = tbl.raw_set("angle", style.angle());
-    let _ = tbl.raw_set("borderstyle", style.border_style());
-    let _ = tbl.raw_set("border_style", style.border_style());
+    let _ = tbl_set_compat_i32(&tbl, "borderstyle", "border_style", style.border_style());
     let _ = tbl.raw_set("outline", style.outline());
     let _ = tbl.raw_set("shadow", style.shadow());
-    let _ = tbl.raw_set("align", style.alignment());
-    let _ = tbl.raw_set("alignment", style.alignment());
+    let _ = tbl_set_compat_i32(&tbl, "align", "alignment", style.alignment());
     let _ = tbl.raw_set("margin_l", style.margin_l());
     let _ = tbl.raw_set("margin_r", style.margin_r());
     let _ = tbl.raw_set("margin_t", style.margin_v());
@@ -895,12 +1315,25 @@ fn create_style_lua_table(lua: &Lua, style: &AssStyle) -> Result<Table, KaraErro
     Ok(tbl)
 }
 
-#[allow(clippy::too_many_lines, clippy::similar_names)]
+#[inline]
+fn tbl_set_compat_i32(tbl: &Table, k1: &str, k2: &str, v: i32) -> mlua::Result<()> {
+    tbl.raw_set(k1, v)?;
+    tbl.raw_set(k2, v)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
 pub(crate) fn install_tenv_helpers(
     lua: &Lua,
+    sb: &SandboxState,
     meta: &ScriptMeta,
     ctl_state: &Rc<RefCell<LineControl>>,
     usage: LuaTableUsage,
+    has_furi_tpl: bool,
+    materialize_all: bool,
     styles_list: &[&AssStyle],
     default_style: &AssStyle,
 ) -> Result<LuaEnvTables, KaraError> {
@@ -924,15 +1357,11 @@ pub(crate) fn install_tenv_helpers(
     let need_style_tables = usage.need_styleref
         || usage.need_line_kara
         || usage.need_char
+        || usage.need_basesyl
         || (usage.syl_fields & SYL_FIELD_STYLE != 0);
-    let default_style_tbl = if need_style_tables {
-        create_style_lua_table(lua, default_style)?
-    } else {
-        lua.create_table()
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?
-    };
     let mut style_tbls: Vec<(String, Table)> = Vec::new();
-    if need_style_tables {
+    let default_style_tbl = if need_style_tables {
+        let def_tbl = create_style_lua_table(lua, default_style)?;
         let styles_tbl = lua
             .create_table_with_capacity(styles_list.len(), styles_list.len() + 1)
             .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
@@ -945,253 +1374,129 @@ pub(crate) fn install_tenv_helpers(
         }
         let _ = styles_tbl.raw_set("n", styles_list.len());
         let _ = globals.raw_set("styles", styles_tbl);
-    }
-    let current_style_tbl = Rc::new(RefCell::new(default_style_tbl.clone()));
+        Some(def_tbl)
+    } else {
+        None
+    };
+    let current_style_tbl = RefCell::new(default_style_tbl.clone());
 
-    let line_tbl = lua
-        .create_table_with_capacity(0, 32)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let orgline_tbl = lua
-        .create_table_with_capacity(0, 32)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let syl_tbl = lua
-        .create_table_with_capacity(0, 24)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let basesyl_tbl = lua
-        .create_table_with_capacity(0, 24)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let char_tbl = lua
-        .create_table_with_capacity(0, 22)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let char_parent_syl_tbl = lua
-        .create_table_with_capacity(0, 22)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let furi_tbl = lua
-        .create_table_with_capacity(0, 22)
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.raw_set("line", line_tbl.clone());
-    let _ = globals.raw_set("orgline", orgline_tbl.clone());
-    let _ = globals.raw_set("syl", syl_tbl.clone());
-    let _ = globals.raw_set("basesyl", basesyl_tbl.clone());
-    let _ = globals.raw_set("char", char_tbl.clone());
-    let _ = globals.raw_set("furi", furi_tbl.clone());
+    let line_tbl = if usage.need_line {
+        let tbl = lua
+            .create_table_with_capacity(0, 32)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = globals.raw_set("line", tbl.clone());
+        Some(tbl)
+    } else {
+        None
+    };
+    let orgline_tbl = if usage.need_orgline {
+        let tbl = lua
+            .create_table_with_capacity(0, 32)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = globals.raw_set("orgline", tbl.clone());
+        Some(tbl)
+    } else {
+        None
+    };
+    let syl_tbl = if usage.syl_fields != 0 || has_furi_tpl || usage.need_char {
+        let tbl = lua
+            .create_table_with_capacity(0, 24)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = tbl.raw_set("isfuri", false);
+        let _ = globals.raw_set("syl", tbl.clone());
+        Some(tbl)
+    } else {
+        None
+    };
+    let basesyl_tbl = if usage.need_basesyl {
+        let tbl = lua
+            .create_table_with_capacity(0, 24)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = tbl.raw_set("isfuri", false);
+        let _ = globals.raw_set("basesyl", tbl.clone());
+        Some(tbl)
+    } else {
+        None
+    };
+    let (char_tbl, char_parent_syl_tbl) = if usage.need_char {
+        let ctbl = lua
+            .create_table_with_capacity(0, 22)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let psyl = lua
+            .create_table_with_capacity(0, 22)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = globals.raw_set("char", ctbl.clone());
+        (Some(ctbl), Some(psyl))
+    } else {
+        (None, None)
+    };
+    let furi_tbl = if has_furi_tpl || usage.need_line_furi {
+        let tbl = lua
+            .create_table_with_capacity(0, 22)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let _ = globals.raw_set("furi", tbl.clone());
+        Some(tbl)
+    } else {
+        None
+    };
 
-    // `retime(mode, start_adj, end_adj)`
-    let ctl_retime = Rc::clone(ctl_state);
-    let line_for_retime = line_tbl.clone();
-    let need_line_tbl = usage.need_line;
-    let retime_fn = lua
-        .create_function(
-            move |_, (mode, s_adj, e_adj): (String, Option<f64>, Option<f64>)| {
-                let mut ctl = ctl_retime.borrow_mut();
-                if let Some(m) = RetimeMode::from_str(&mode) {
-                    apply_retime_ctl(&mut ctl, m, s_adj.unwrap_or(0.0), e_adj.unwrap_or(0.0));
-                    if need_line_tbl {
-                        let _ = line_for_retime.raw_set("start_time", ctl.start_ms);
-                        let _ = line_for_retime.raw_set("end_time", ctl.end_ms);
-                        let _ = line_for_retime
-                            .raw_set("duration", ctl.end_ms.saturating_sub(ctl.start_ms));
-                        ctl.line_tbl_dirty_from_ctl = true;
+    let lazy_ctx = LazyLoaderCtx {
+        video: sb.video.clone(),
+        font_bytes: Arc::clone(&sb.font_bytes),
+        logs: Rc::clone(&sb.logs),
+        cancelled: Rc::clone(&sb.cancelled),
+        aegisub_tbl: Rc::clone(&sb.aegisub_tbl),
+        pending_text_extents: Rc::clone(&sb.pending_text_extents),
+        ctl_state: Rc::clone(ctl_state),
+        line_tbl: line_tbl.clone(),
+        flags: Rc::clone(&sb.flags),
+    };
+
+    if materialize_all {
+        materialize_all_lazy_globals(lua, &lazy_ctx)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    } else {
+        let g_mt = lua
+            .create_table_with_capacity(0, 1)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+        let lazy_for_g = lazy_ctx;
+        let g_index = lua
+            .create_function(
+                move |lua, (tbl, key): (Table, Value)| -> mlua::Result<Value> {
+                    let Value::String(ref key_s) = key else {
+                        return Ok(Value::Nil);
+                    };
+                    match key_s.as_bytes().as_ref() {
+                        b"Yutils" | b"yutils" => Ok(Value::Table(ensure_yutils(lua, &lazy_for_g)?)),
+                        b"unicode" => Ok(Value::Table(ensure_unicode(lua, &lazy_for_g)?)),
+                        b"aegisub" => Ok(Value::Table(ensure_aegisub(lua, &lazy_for_g)?)),
+                        b"os" => Ok(Value::Table(ensure_os(lua, &lazy_for_g)?)),
+                        b"bit" | b"bit32" => Ok(Value::Table(ensure_bit(lua, &lazy_for_g)?)),
+                        b"recall" | b"remember" | b"set_temp" => {
+                            ensure_recall_helpers(lua, &lazy_for_g)?;
+                            tbl.raw_get(key)
+                        }
+                        b"utils" | b"karaskel" | b"clamp" | b"interpolate" | b"ass_color"
+                        | b"ass_alpha" | b"ass_style_color" | b"interpolate_color"
+                        | b"interpolate_alpha" | b"head_tail_split" => {
+                            ensure_utils_extras(lua, &lazy_for_g)?;
+                            tbl.raw_get(key)
+                        }
+                        b"retime" | b"relayer" | b"restyle" | b"maxloop" | b"loopctl" => {
+                            ensure_line_ctl_fns(lua, &lazy_for_g)?;
+                            tbl.raw_get(key)
+                        }
+                        b"require" | b"include" => {
+                            Ok(Value::Function(ensure_require_fn(lua, &lazy_for_g)?))
+                        }
+                        _ => Ok(Value::Nil),
                     }
-                }
-                Ok("")
-            },
-        )
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.raw_set("retime", retime_fn);
-
-    // `relayer(layer)`
-    let ctl_relayer = Rc::clone(ctl_state);
-    let line_for_relayer = line_tbl.clone();
-    let relayer_fn = lua
-        .create_function(move |_, layer: i32| {
-            let mut ctl = ctl_relayer.borrow_mut();
-            ctl.layer = layer;
-            if need_line_tbl {
-                ctl.line_tbl_dirty_from_ctl = true;
-                let _ = line_for_relayer.raw_set("layer", layer);
-            }
-            Ok("")
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.raw_set("relayer", relayer_fn);
-
-    // `restyle(style)`
-    let ctl_restyle = Rc::clone(ctl_state);
-    let line_for_restyle = line_tbl.clone();
-    let restyle_fn = lua
-        .create_function(move |_, style: String| {
-            if need_line_tbl {
-                let _ = line_for_restyle.raw_set("style", style.as_str());
-            }
-            let mut ctl = ctl_restyle.borrow_mut();
-            ctl.style = style;
-            ctl.line_tbl_dirty_from_ctl = need_line_tbl;
-            Ok("")
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.raw_set("restyle", restyle_fn);
-
-    // `maxloop(n)` (supports `0` to skip emission, and updates `maxj` immediately)
-    let ctl_maxloop = Rc::clone(ctl_state);
-    let maxloop_fn = lua
-        .create_function(move |lua, n: usize| {
-            let mut ctl = ctl_maxloop.borrow_mut();
-            ctl.max_loops = n;
-            ctl.loop_globals_dirty = true;
-            let _ = lua.globals().raw_set("maxj", n);
-            Ok("")
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.raw_set("maxloop", maxloop_fn);
-
-    // `loopctl(new_j, new_maxj)`
-    let ctl_loopctl = Rc::clone(ctl_state);
-    let loopctl_fn = lua
-        .create_function(move |lua, (new_j, new_maxj): (usize, usize)| {
-            let mut ctl = ctl_loopctl.borrow_mut();
-            ctl.next_j = Some(new_j);
-            ctl.max_loops = new_maxj;
-            ctl.loop_globals_dirty = true;
-            let g = lua.globals();
-            let _ = g.raw_set("j", new_j);
-            let _ = g.raw_set("maxj", new_maxj);
-            Ok("")
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.raw_set("loopctl", loopctl_fn);
-
-    // Install Aegisub 3.5.1 `kara-templater.lua` / `utils.lua` helpers in one pure-Lua chunk.
-    lua.load(AEGISUB_HELPERS_LUA)
-        .exec()
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-
-    // Install LuaJIT-compatible `bit` library when running under vendored PUC Lua 5.1.
-    if globals.raw_get::<Table>("bit").is_err() {
-        let bit_tbl = lua
-            .create_table_with_capacity(0, 12)
+                },
+            )
             .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let tobit = lua
-            .create_function(|_, x: f64| Ok(lua_f64_to_i32(x)))
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let bnot = lua
-            .create_function(|_, x: f64| Ok(!lua_f64_to_i32(x)))
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let band = lua
-            .create_function(|_, args: mlua::Variadic<f64>| {
-                Ok(args
-                    .into_iter()
-                    .fold(!0i32, |acc, v| acc & lua_f64_to_i32(v)))
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let bor = lua
-            .create_function(|_, args: mlua::Variadic<f64>| {
-                Ok(args
-                    .into_iter()
-                    .fold(0i32, |acc, v| acc | lua_f64_to_i32(v)))
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let bxor = lua
-            .create_function(|_, args: mlua::Variadic<f64>| {
-                Ok(args
-                    .into_iter()
-                    .fold(0i32, |acc, v| acc ^ lua_f64_to_i32(v)))
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let lshift = lua
-            .create_function(|_, (x, n): (f64, f64)| {
-                let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
-                Ok(lua_f64_to_i32(x).wrapping_shl(shift))
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let rshift = lua
-            .create_function(|_, (x, n): (f64, f64)| {
-                let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
-                Ok(lua_f64_to_i32(x)
-                    .cast_unsigned()
-                    .wrapping_shr(shift)
-                    .cast_signed())
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let arshift = lua
-            .create_function(|_, (x, n): (f64, f64)| {
-                let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
-                Ok(lua_f64_to_i32(x).wrapping_shr(shift))
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let rol = lua
-            .create_function(|_, (x, n): (f64, f64)| {
-                let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
-                Ok(lua_f64_to_i32(x)
-                    .cast_unsigned()
-                    .rotate_left(shift)
-                    .cast_signed())
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let ror = lua
-            .create_function(|_, (x, n): (f64, f64)| {
-                let shift = lua_f64_to_i32(n).cast_unsigned() & 31;
-                Ok(lua_f64_to_i32(x)
-                    .cast_unsigned()
-                    .rotate_right(shift)
-                    .cast_signed())
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let bswap = lua
-            .create_function(|_, x: f64| Ok(lua_f64_to_i32(x).swap_bytes()))
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let tohex = lua
-            .create_function(|_, (x, n): (f64, Option<i32>)| {
-                let u = lua_f64_to_i32(x).cast_unsigned();
-                let width = n.unwrap_or(8);
-                let upper = width < 0;
-                let digits = usize::try_from(width.unsigned_abs())
-                    .unwrap_or(8)
-                    .clamp(1, 8);
-                let full = if upper {
-                    format!("{u:08X}")
-                } else {
-                    format!("{u:08x}")
-                };
-                Ok(full[8 - digits..].to_owned())
-            })
-            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let _ = bit_tbl.raw_set("tobit", tobit);
-        let _ = bit_tbl.raw_set("bnot", bnot);
-        let _ = bit_tbl.raw_set("band", band);
-        let _ = bit_tbl.raw_set("bor", bor);
-        let _ = bit_tbl.raw_set("bxor", bxor);
-        let _ = bit_tbl.raw_set("lshift", lshift);
-        let _ = bit_tbl.raw_set("rshift", rshift);
-        let _ = bit_tbl.raw_set("arshift", arshift);
-        let _ = bit_tbl.raw_set("rol", rol);
-        let _ = bit_tbl.raw_set("ror", ror);
-        let _ = bit_tbl.raw_set("bswap", bswap);
-        let _ = bit_tbl.raw_set("tohex", tohex);
-        let _ = globals.raw_set("bit", bit_tbl);
+        let _ = g_mt.raw_set("__index", g_index);
+        let _ = globals.set_metatable(Some(g_mt));
     }
-
-    // Install safe allowlist `require` & `include` so Aegisub scripts importing `unicode`,
-    // `utils`, `Yutils`, `karaskel`, or `bit` succeed cleanly while dangerous modules fail.
-    let require_fn = lua
-        .create_function(|lua, mod_name: String| -> Result<Value, mlua::Error> {
-            let trimmed = mod_name.trim();
-            let norm = trimmed.strip_suffix(".lua").unwrap_or(trimmed);
-            let g = lua.globals();
-            match norm {
-                "unicode" => g.raw_get("unicode"),
-                "utils" => g.raw_get("utils"),
-                "Yutils" | "yutils" => g.raw_get("Yutils"),
-                "karaskel" => g.raw_get("karaskel"),
-                "bit" | "bit32" => g.raw_get("bit"),
-                _ => Err(mlua::Error::RuntimeError(format!(
-                    "module `{mod_name}` is blocked or unavailable in sandbox"
-                ))),
-            }
-        })
-        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.raw_set("require", require_fn.clone());
-    let _ = globals.raw_set("include", require_fn);
 
     Ok(LuaEnvTables {
         line: line_tbl,
@@ -1205,17 +1510,18 @@ pub(crate) fn install_tenv_helpers(
         style_tbls,
         default_style_tbl,
         current_style_tbl,
+        need_style_tables,
         usage,
     })
 }
 
-fn find_style_table<'a>(tables: &'a LuaEnvTables, style_name: &str) -> &'a Table {
+fn find_style_table<'a>(tables: &'a LuaEnvTables, style_name: &str) -> Option<&'a Table> {
     for (name, tbl) in &tables.style_tbls {
         if name.eq_ignore_ascii_case(style_name) {
-            return tbl;
+            return Some(tbl);
         }
     }
-    &tables.default_style_tbl
+    tables.default_style_tbl.as_ref()
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1225,7 +1531,7 @@ fn populate_line_table(
     line: &PreprocessedLine,
     orig_ev: &AssEvent,
     line_style: &AssStyle,
-    style_tbl: &Table,
+    style_tbl: Option<&Table>,
     karaskel_out: &KaraskelOutput,
     usage: LuaTableUsage,
 ) {
@@ -1284,8 +1590,10 @@ fn populate_line_table(
     let _ = tbl.raw_set("text", orig_ev.text());
     let _ = tbl.raw_set("text_stripped", karaskel_out.line_text(line));
     let _ = tbl.raw_set("layer", orig_ev.layer());
-    if usage.need_styleref {
-        let _ = tbl.raw_set("styleref", style_tbl.clone());
+    if usage.need_styleref
+        && let Some(st) = style_tbl
+    {
+        let _ = tbl.raw_set("styleref", st.clone());
     }
     if usage.need_line_kara {
         let syls = karaskel_out.line_syllables(line);
@@ -1356,28 +1664,33 @@ pub(crate) fn set_line_globals(
     line_style: &AssStyle,
     karaskel_out: &KaraskelOutput,
 ) {
-    let style_tbl = find_style_table(tables, line_style.name());
-    *tables.current_style_tbl.borrow_mut() = style_tbl.clone();
-    if tables.usage.need_line {
+    let style_tbl = if tables.need_style_tables {
+        let st = find_style_table(tables, line_style.name()).cloned();
+        (*tables.current_style_tbl.borrow_mut()).clone_from(&st);
+        st
+    } else {
+        None
+    };
+    if let Some(ref line_tbl) = tables.line {
         populate_line_table(
             lua,
-            &tables.line,
+            line_tbl,
             line,
             orig_ev,
             line_style,
-            style_tbl,
+            style_tbl.as_ref(),
             karaskel_out,
             tables.usage,
         );
     }
-    if tables.usage.need_orgline {
+    if let Some(ref org_tbl) = tables.orgline {
         populate_line_table(
             lua,
-            &tables.orgline,
+            org_tbl,
             line,
             orig_ev,
             line_style,
-            style_tbl,
+            style_tbl.as_ref(),
             karaskel_out,
             tables.usage,
         );
@@ -1392,7 +1705,7 @@ fn populate_syl_table(
     syl: &KaraskelSyllable,
     syl_text: &str,
     syl_fx: &str,
-    style_tbl: &Table,
+    style_tbl: Option<&Table>,
     karaskel_out: &KaraskelOutput,
     fields: u32,
 ) {
@@ -1462,8 +1775,10 @@ fn populate_syl_table(
             karaskel_out.syllable_text_spacestripped(syl),
         );
     }
-    if fields & SYL_FIELD_STYLE != 0 {
-        let _ = tbl.raw_set("style", style_tbl.clone());
+    if fields & SYL_FIELD_STYLE != 0
+        && let Some(st) = style_tbl
+    {
+        let _ = tbl.raw_set("style", st.clone());
     }
     if fields & SYL_FIELD_HIGHLIGHTS != 0 {
         let hls = karaskel_out.syllable_highlights(syl);
@@ -1482,6 +1797,15 @@ fn populate_syl_table(
     }
 }
 
+pub(crate) fn reset_syl_isfuri(tables: &LuaEnvTables) {
+    if let Some(ref syl_tbl) = tables.syl {
+        let _ = syl_tbl.raw_set("isfuri", false);
+    }
+    if let Some(ref basesyl_tbl) = tables.basesyl {
+        let _ = basesyl_tbl.raw_set("isfuri", false);
+    }
+}
+
 pub(crate) fn set_syl_globals(
     lua: &Lua,
     tables: &LuaEnvTables,
@@ -1491,32 +1815,36 @@ pub(crate) fn set_syl_globals(
     syl_fx: &str,
     karaskel_out: &KaraskelOutput,
 ) {
-    let style_tbl = tables.current_style_tbl.borrow();
     let fields = tables.usage.syl_fields;
-    if fields != 0 {
-        let _ = tables.syl.raw_set("isfuri", false);
+    let need_style = (fields & SYL_FIELD_STYLE != 0) || tables.usage.need_basesyl;
+    let style_guard = need_style.then(|| tables.current_style_tbl.borrow());
+    let style_ref = style_guard.as_ref().and_then(|g| g.as_ref());
+    if fields != 0
+        && let Some(ref syl_tbl) = tables.syl
+    {
         populate_syl_table(
             lua,
-            &tables.syl,
+            syl_tbl,
             line,
             syl,
             syl_text,
             syl_fx,
-            &style_tbl,
+            style_ref,
             karaskel_out,
             fields,
         );
     }
-    if tables.usage.need_basesyl {
-        let _ = tables.basesyl.raw_set("isfuri", false);
+    if tables.usage.need_basesyl
+        && let Some(ref basesyl_tbl) = tables.basesyl
+    {
         populate_syl_table(
             lua,
-            &tables.basesyl,
+            basesyl_tbl,
             line,
             syl,
             syl_text,
             syl_fx,
-            &style_tbl,
+            style_ref,
             karaskel_out,
             SYL_FIELD_ALL,
         );
@@ -1540,22 +1868,26 @@ pub(crate) fn set_char_globals(
     if !tables.usage.need_char {
         return;
     }
+    let Some(ref char_tbl) = tables.char_tbl else {
+        return;
+    };
     let style_tbl = tables.current_style_tbl.borrow();
-    let _ = tables.char_tbl.raw_set("i", ci);
-    let _ = tables.char_tbl.raw_set("n", cn);
-    let _ = tables.char_tbl.raw_set("start_time", char_syl.start_time);
-    let _ = tables.char_tbl.raw_set("end_time", char_syl.end_time);
-    let _ = tables.char_tbl.raw_set("duration", char_syl.duration);
-    let _ = tables.char_tbl.raw_set("mid_time", char_syl.mid_time);
-    let _ = tables.char_tbl.raw_set("kdur", char_syl.kdur);
-    let _ = tables.char_tbl.raw_set("left", char_syl.left);
-    let _ = tables.char_tbl.raw_set("center", char_syl.center);
-    let _ = tables.char_tbl.raw_set("right", char_syl.right);
-    let _ = tables.char_tbl.raw_set("top", line.top);
-    let _ = tables.char_tbl.raw_set("middle", line.middle);
-    let _ = tables.char_tbl.raw_set("bottom", line.bottom);
-    let _ = tables.char_tbl.raw_set("width", char_syl.width);
-    let _ = tables.char_tbl.raw_set("height", char_syl.height);
+    let style_ref = style_tbl.as_ref();
+    let _ = char_tbl.raw_set("i", ci);
+    let _ = char_tbl.raw_set("n", cn);
+    let _ = char_tbl.raw_set("start_time", char_syl.start_time);
+    let _ = char_tbl.raw_set("end_time", char_syl.end_time);
+    let _ = char_tbl.raw_set("duration", char_syl.duration);
+    let _ = char_tbl.raw_set("mid_time", char_syl.mid_time);
+    let _ = char_tbl.raw_set("kdur", char_syl.kdur);
+    let _ = char_tbl.raw_set("left", char_syl.left);
+    let _ = char_tbl.raw_set("center", char_syl.center);
+    let _ = char_tbl.raw_set("right", char_syl.right);
+    let _ = char_tbl.raw_set("top", line.top);
+    let _ = char_tbl.raw_set("middle", line.middle);
+    let _ = char_tbl.raw_set("bottom", line.bottom);
+    let _ = char_tbl.raw_set("width", char_syl.width);
+    let _ = char_tbl.raw_set("height", char_syl.height);
     let char_x = match line.alignment {
         1 | 4 | 7 => line.left + char_syl.left,
         3 | 6 | 9 => line.left + char_syl.right,
@@ -1566,29 +1898,31 @@ pub(crate) fn set_char_globals(
         4..=6 => line.middle,
         _ => line.bottom,
     };
-    let _ = tables.char_tbl.raw_set("x", char_x);
-    let _ = tables.char_tbl.raw_set("y", char_y);
-    let _ = tables.char_tbl.raw_set("text", char_text);
-    let _ = tables.char_tbl.raw_set("text_stripped", char_text);
-    let _ = tables.char_tbl.raw_set("inline_fx", syl_fx);
-    let _ = tables.char_tbl.raw_set("style", style_tbl.clone());
-    if let Some(ps) = parent_syl {
+    let _ = char_tbl.raw_set("x", char_x);
+    let _ = char_tbl.raw_set("y", char_y);
+    let _ = char_tbl.raw_set("text", char_text);
+    let _ = char_tbl.raw_set("text_stripped", char_text);
+    let _ = char_tbl.raw_set("inline_fx", syl_fx);
+    if let Some(st) = style_ref {
+        let _ = char_tbl.raw_set("style", st.clone());
+    }
+    if let Some(ps) = parent_syl
+        && let Some(ref ps_tbl) = tables.char_parent_syl_tbl
+    {
         populate_syl_table(
             lua,
-            &tables.char_parent_syl_tbl,
+            ps_tbl,
             line,
             ps,
             karaskel_out.syllable_text(ps),
             karaskel_out.syllable_fx(ps),
-            &style_tbl,
+            style_ref,
             karaskel_out,
             SYL_FIELD_ALL,
         );
-        let _ = tables
-            .char_tbl
-            .raw_set("syl", tables.char_parent_syl_tbl.clone());
+        let _ = char_tbl.raw_set("syl", ps_tbl.clone());
     } else {
-        let _ = tables.char_tbl.raw_set("syl", Value::Nil);
+        let _ = char_tbl.raw_set("syl", Value::Nil);
     }
 }
 
@@ -1630,11 +1964,17 @@ pub(crate) fn set_furi_globals(
     furi: &FuriganaEntry,
     furi_text: &str,
 ) {
-    populate_furi_table(&tables.syl, line, syl_i, furi, furi_text);
-    populate_furi_table(&tables.furi_tbl, line, fi, furi, furi_text);
-    let _ = tables.furi_tbl.raw_set("n", fn_count);
-    let _ = tables.furi_tbl.raw_set("syl_i", syl_i);
-    if tables.usage.need_basesyl {
-        populate_furi_table(&tables.basesyl, line, syl_i, furi, furi_text);
+    if let Some(ref syl_tbl) = tables.syl {
+        populate_furi_table(syl_tbl, line, syl_i, furi, furi_text);
+    }
+    if let Some(ref furi_tbl) = tables.furi_tbl {
+        populate_furi_table(furi_tbl, line, fi, furi, furi_text);
+        let _ = furi_tbl.raw_set("n", fn_count);
+        let _ = furi_tbl.raw_set("syl_i", syl_i);
+    }
+    if tables.usage.need_basesyl
+        && let Some(ref basesyl_tbl) = tables.basesyl
+    {
+        populate_furi_table(basesyl_tbl, line, syl_i, furi, furi_text);
     }
 }

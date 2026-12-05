@@ -443,7 +443,7 @@ impl FastExprParser<'_> {
 /// Parses pure numeric arithmetic inline expressions (`+ - * / %`, unary `-`, parens, literals,
 /// numeric `$var`s, `j`, `maxj`) into an allocation-free RPN stack for fast Rust evaluation.
 #[allow(clippy::too_many_lines)]
-fn try_parse_fast_expr(raw: &str) -> Option<Vec<FastRpnOp>> {
+fn try_parse_fast_expr(raw: &str) -> Option<Box<[FastRpnOp]>> {
     let s = raw.trim();
     if s.is_empty() || s.contains("--") {
         return None;
@@ -572,7 +572,7 @@ fn try_parse_fast_expr(raw: &str) -> Option<Vec<FastRpnOp>> {
     if !parser.parse_expr() || parser.pos != tokens.len() || parser.rpn.len() > 64 {
         return None;
     }
-    Some(parser.rpn)
+    Some(parser.rpn.into_boxed_slice())
 }
 
 fn push_literal_segment(segs: &mut Vec<TemplateSegment>, s: &str) {
@@ -607,14 +607,11 @@ fn parse_template_segments<const FAST: bool>(
                     continue;
                 }
                 let expr_index = expr_sources.len();
-                expr_sources.push((line_index, raw.clone()));
                 if FAST && let Some(var) = try_parse_fast_loop_var(&raw) {
-                    segs.push(TemplateSegment::FastLoopVar {
-                        expr_index,
-                        var,
-                        raw,
-                    });
+                    expr_sources.push((line_index, raw));
+                    segs.push(TemplateSegment::FastLoopVar { expr_index, var });
                 } else if FAST && let Some((mode, s_adj, e_adj)) = try_parse_literal_retime(&raw) {
+                    expr_sources.push((line_index, raw));
                     segs.push(TemplateSegment::FastRetime {
                         expr_index,
                         mode,
@@ -622,12 +619,10 @@ fn parse_template_segments<const FAST: bool>(
                         e_adj,
                     });
                 } else if FAST && let Some(rpn) = try_parse_fast_expr(&raw) {
-                    segs.push(TemplateSegment::FastExpr {
-                        expr_index,
-                        rpn,
-                        raw,
-                    });
+                    expr_sources.push((line_index, raw));
+                    segs.push(TemplateSegment::FastExpr { expr_index, rpn });
                 } else {
+                    expr_sources.push((line_index, raw.clone()));
                     segs.push(TemplateSegment::Expr { expr_index, raw });
                 }
                 i = i + 2 + rel_end;

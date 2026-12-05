@@ -1144,3 +1144,42 @@ fn high_headroom_multi_loop_and_fast_expr_parity() {
     assert!(fxs[0].text().contains("\\fad(992,0)"));
     assert!(fxs[39].text().contains("\\fad(1070,0)"));
 }
+
+#[test]
+fn lazy_sandbox_globals_and_minimal_code_syl_fast_plain_parity() {
+    // 1. Minimal `code syl` + `fxgroup` + `FastRetime` + `mixin`: must run with minimal tables
+    // and zero unused Lua helper compilation while keeping fast/plain bit-identical.
+    let ass_min = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code syl,fxgroup.even = (syl.i % 2 == 0)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank fxgroup even,!retime(\"syl\",0,0)!{{\\an5}}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,mixin syl,{{\\blur2}}\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k20}}a{{\\k20}}b{{\\k20}}c{{\\k20}}d\n",
+        base_header()
+    );
+    let (s_min, r_min) = run_ass_both(&ass_min);
+    assert_eq!(r_min.generated_fx_lines, 2);
+    assert_eq!(fx_lines(&s_min)[0].text(), "{\\an5}{\\blur2}b");
+    assert_eq!(fx_lines(&s_min)[1].text(), "{\\an5}{\\blur2}d");
+
+    // 2. Direct lazy access to stdlib extensions (`string:trim`, `table.copy`, `math.trim`,
+    // `math.random`), `_G.os`, `_G.bit`, `clamp`, `recall`, `retime("syl")` w/ custom fn, and `pairs(_G)`.
+    let ass_lazy = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         assert((\"  hi  \"):trim() == \"hi\"); \
+         local a, b = string.headtail(\"one two\"); assert(a == \"one\" and b == \"two\"); \
+         local t = table.copy({{ k = 7 }}); assert(t.k == 7); \
+         assert(math.trim(12, 1, 5) == 5); \
+         assert(math.random(0) == 0); \
+         local rv = math.random(9, 5); assert(rv >= 5 and rv <= 9); \
+         assert(_G.os.time() >= 0 and _G.bit.band(6, 3) == 2); \
+         assert(clamp(-3, 0, 5) == 0 and ass_color(255, 0, 0) == \"&H0000FF&\"); \
+         recall.n = 4\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,\
+         !retime(\"syl\",0,0)!{{\\bord!recall.n!\\fscx!_G.unicode.len(\"ab\")*50!}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}x\n",
+        base_header()
+    );
+    let (s_lazy, r_lazy) = run_ass_both(&ass_lazy);
+    assert_eq!(r_lazy.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&s_lazy)[0].text(), "{\\bord4\\fscx100}x");
+}
