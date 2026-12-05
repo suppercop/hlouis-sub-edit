@@ -4,10 +4,13 @@
 //! single-fix).
 
 use crate::{AppError, EditorApp};
-use ass_core::{AssStyle, EditCommand, EventKind};
-use ass_tools::{AspectRatioMode, ResampleOptions, SearchScope, find_and_replace, shift_times};
+use ass_core::{AssEvent, AssStyle, EditCommand, EventKind};
+use ass_tools::{
+    AspectRatioMode, ResampleOptions, SearchScope, find_and_replace_filtering, shift_times,
+};
 use dialogs_model::{JumpToMode, ShiftAffectKind, ShiftModeKind};
 use document::CommitType;
+use edit_ops::delete_selected;
 use script_props::{ScriptProperties, WrapStyle};
 use std::collections::BTreeSet;
 use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
@@ -68,6 +71,26 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         Some(ActiveDialog::JumpTo) => {
             app.shell.dialogs.models.jump_to.total_frames = app.video.frame_count();
         }
+        Some(ActiveDialog::Resample) => {
+            app.shell.sync_resample_extra_from_doc();
+            let vw = app.video.width();
+            let vh = app.video.height();
+            if app.shell.playback.is_some() && vw > 0 && vh > 0 {
+                let re = &mut app.shell.dialogs.resample_extra;
+                re.video_loaded = true;
+                re.video_width = vw;
+                re.video_height = vh;
+            }
+        }
+        Some(ActiveDialog::StylingAssistant) => {
+            app.shell.sync_styling_assistant_from_doc(true);
+        }
+        Some(ActiveDialog::TranslationAssistant) => {
+            app.shell.sync_translation_assistant_from_doc(true);
+        }
+        Some(ActiveDialog::Find | ActiveDialog::FindReplace) => {
+            app.shell.dialogs.find_status_msg = None;
+        }
         _ => {}
     }
 }
@@ -114,13 +137,20 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             Ok(true)
         }
         "dialog/resample/apply" => {
-            let opts = app
+            let mut opts = app
                 .shell
                 .dialogs
                 .models
                 .resample
                 .to_resample_options()
                 .map_err(|e| AppError::Edit(e.to_string()))?;
+            let re = &app.shell.dialogs.resample_extra;
+            if re.source_override_active && re.source_x > 0 && re.source_y > 0 {
+                opts.source_override = Some((re.source_x, re.source_y));
+            }
+            if re.manual_ar {
+                opts.ar_mode = AspectRatioMode::Manual;
+            }
             let (dx, dy) = (opts.dest_x, opts.dest_y);
             app.apply_resample(&opts)?;
             app.shell.status_message = format!("Resampled script to {dx}x{dy}");
@@ -198,6 +228,34 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         }
         "dialog/style_editor/apply" => {
             apply_style_editor_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/styling/apply" => {
+            apply_styling_assistant_style(app)?;
+            Ok(true)
+        }
+        "dialog/styling/next" => {
+            step_styling_assistant(app, 1);
+            Ok(true)
+        }
+        "dialog/styling/prev" => {
+            step_styling_assistant(app, -1);
+            Ok(true)
+        }
+        "dialog/translation/commit" => {
+            apply_translation_assistant_commit(app)?;
+            Ok(true)
+        }
+        "dialog/translation/next" => {
+            step_translation_assistant(app, 1);
+            Ok(true)
+        }
+        "dialog/translation/prev" => {
+            step_translation_assistant(app, -1);
+            Ok(true)
+        }
+        "dialog/translation/delete" => {
+            apply_translation_assistant_delete(app)?;
             Ok(true)
         }
         _ => {
@@ -368,8 +426,12 @@ fn collect_matching_indices(app: &EditorApp) -> Result<Vec<usize>, AppError> {
         opts.scope = SearchScope::Selected(set);
     }
 
-    let (cmd, count) = find_and_replace(app.shell.doc.script(), opts)
-        .map_err(|e| AppError::Edit(e.to_string()))?;
+    let (cmd, count) = find_and_replace_filtering(
+        app.shell.doc.script(),
+        opts,
+        app.shell.dialogs.find_skip_comments,
+    )
+    .map_err(|e| AppError::Edit(e.to_string()))?;
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -403,7 +465,14 @@ fn collect_cmd_indices(cmd: &EditCommand, out: &mut Vec<usize>) {
 fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let matches = collect_matching_indices(app)?;
     if matches.is_empty() {
-        "Find: no matches found.".clone_into(&mut app.shell.status_message);
+        let msg = app
+            .shell
+            .catalog
+            .get("dlg-find-no-matches")
+            .unwrap_or("No matches found.")
+            .to_owned();
+        app.shell.dialogs.find_status_msg = Some(msg.clone());
+        app.shell.status_message = msg;
         return Ok(());
     }
     let active = app.shell.doc.active_line();
@@ -412,14 +481,31 @@ fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .unwrap_or(matches[0]);
     app.select_line(target);
     app.shell.grid.scroll_to_active();
-    app.shell.status_message = format!("Found match on line {}", target + 1);
+    let line_str = (target + 1).to_string();
+    let mut msg = String::new();
+    if !app
+        .shell
+        .catalog
+        .format_into("dlg-find-found-line", &[("line", &line_str)], &mut msg)
+    {
+        msg = format!("Found match on line {line_str}");
+    }
+    app.shell.dialogs.find_status_msg = Some(msg.clone());
+    app.shell.status_message = msg;
     Ok(())
 }
 
 fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let matches = collect_matching_indices(app)?;
     if matches.is_empty() {
-        "Replace: no matches found.".clone_into(&mut app.shell.status_message);
+        let msg = app
+            .shell
+            .catalog
+            .get("dlg-find-no-matches")
+            .unwrap_or("No matches found.")
+            .to_owned();
+        app.shell.dialogs.find_status_msg = Some(msg.clone());
+        app.shell.status_message = msg;
         return Ok(());
     }
     let active = app.shell.doc.active_line();
@@ -440,16 +526,32 @@ fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     opts.scope = SearchScope::Selected(&single);
     let count = app.apply_find_replace(opts)?;
     if count > 0 {
-        // Advance selection to the next match after `target` if one exists.
         if let Some(next_idx) = matches.iter().copied().find(|&idx| idx > target) {
             app.select_line(next_idx);
         } else {
             app.select_line(target);
         }
         app.shell.grid.scroll_to_active();
-        app.shell.status_message = format!("Replaced {count} occurrence(s) on line {}", target + 1);
+        let cnt_str = count.to_string();
+        let mut msg = String::new();
+        if !app.shell.catalog.format_into(
+            "dlg-find-replaced-count",
+            &[("count", &cnt_str)],
+            &mut msg,
+        ) {
+            msg = format!("Replaced {count} occurrence(s)");
+        }
+        app.shell.dialogs.find_status_msg = Some(msg.clone());
+        app.shell.status_message = msg;
     } else {
-        "Replace: no matches replaced.".clone_into(&mut app.shell.status_message);
+        let msg = app
+            .shell
+            .catalog
+            .get("dlg-find-no-matches")
+            .unwrap_or("No matches found.")
+            .to_owned();
+        app.shell.dialogs.find_status_msg = Some(msg.clone());
+        app.shell.status_message = msg;
     }
     Ok(())
 }
@@ -465,11 +567,26 @@ fn apply_replace_all_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .to_find_replace_options(&sel_set)
         .map_err(|e| AppError::Edit(e.to_string()))?;
     let count = app.apply_find_replace(opts)?;
-    app.shell.status_message = if count > 0 {
-        format!("Replaced {count} occurrence(s)")
+    let msg = if count > 0 {
+        let cnt_str = count.to_string();
+        let mut s = String::new();
+        if !app
+            .shell
+            .catalog
+            .format_into("dlg-find-replaced-count", &[("count", &cnt_str)], &mut s)
+        {
+            s = format!("Replaced {count} occurrence(s)");
+        }
+        s
     } else {
-        "Replace All: no matches found.".to_owned()
+        app.shell
+            .catalog
+            .get("dlg-find-no-matches")
+            .unwrap_or("No matches found.")
+            .to_owned()
     };
+    app.shell.dialogs.find_status_msg = Some(msg.clone());
+    app.shell.status_message = msg;
     Ok(())
 }
 
@@ -701,5 +818,227 @@ fn apply_style_editor_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     };
     app.commit_and_sync("apply style editor", cmd, commit_type)?;
     app.shell.status_message = label;
+    Ok(())
+}
+
+fn seek_video_to_line_if_enabled(app: &mut EditorApp, line_idx: usize, should_seek: bool) {
+    if !should_seek {
+        return;
+    }
+    if let Some(ev) = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(line_idx))
+    {
+        let start_ms = i64::from(ev.start().as_cs()) * 10;
+        app.shell.audio.video_marker_ms = Some(start_ms);
+        if let Some(pb) = app.shell.playback.as_mut() {
+            pb.seek_line_start(start_ms);
+            let f = pb
+                .current_frame()
+                .min(app.video.frame_count().saturating_sub(1));
+            app.video.seek_and_present_frame(f);
+            app.transport.requested_frame = Some(f);
+        }
+    }
+}
+
+fn step_styling_assistant(app: &mut EditorApp, delta: isize) {
+    let count = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    if count > 0 {
+        let cur = app.shell.doc.active_line().unwrap_or(0);
+        let next = if delta >= 0 {
+            cur.saturating_add(1).min(count - 1)
+        } else {
+            cur.saturating_sub(1)
+        };
+        app.select_line(next);
+        app.transport.last_active_line = Some(next);
+        let do_seek = app.shell.dialogs.styling_assistant.seek_to_line;
+        seek_video_to_line_if_enabled(app, next, do_seek);
+    }
+    app.shell.sync_styling_assistant_from_doc(true);
+}
+
+fn apply_styling_assistant_style(app: &mut EditorApp) -> Result<(), AppError> {
+    let count = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    if count == 0 {
+        return Ok(());
+    }
+    let active = app.shell.doc.active_line().unwrap_or(0).min(count - 1);
+    let chosen_style = app
+        .shell
+        .dialogs
+        .styling_assistant
+        .set_style_buf
+        .trim()
+        .to_owned();
+    if !chosen_style.is_empty()
+        && let Some(ev) = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(active))
+        && ev.style() != chosen_style
+    {
+        let before = ev.clone();
+        let mut after = ev.clone();
+        after.set_style(chosen_style);
+        let cmd = EditCommand::ModifyEvent {
+            index: active,
+            before: Box::new(before),
+            after: Box::new(after),
+        };
+        app.commit_and_sync(
+            "styling assistant",
+            cmd,
+            CommitType::STYLES.union(CommitType::TEXT),
+        )?;
+    }
+    let next = active.saturating_add(1).min(count - 1);
+    app.select_line(next);
+    app.transport.last_active_line = Some(next);
+    let do_seek = app.shell.dialogs.styling_assistant.seek_to_line;
+    seek_video_to_line_if_enabled(app, next, do_seek);
+    app.shell.sync_styling_assistant_from_doc(true);
+    Ok(())
+}
+
+fn next_dialogue_row(script: &ass_core::ScriptFile, cur: usize, delta: isize) -> usize {
+    let Some(sec) = script.events_section() else {
+        return 0;
+    };
+    let count = sec.event_count();
+    if count == 0 {
+        return 0;
+    }
+    let cur = cur.min(count - 1);
+    if delta >= 0 {
+        if let Some(idx) = ((cur + 1)..count).find(|&i| {
+            sec.get_event(i)
+                .is_some_and(|e| e.kind() == EventKind::Dialogue)
+        }) {
+            return idx;
+        }
+        cur.saturating_add(1).min(count - 1)
+    } else {
+        if let Some(idx) = (0..cur).rev().find(|&i| {
+            sec.get_event(i)
+                .is_some_and(|e| e.kind() == EventKind::Dialogue)
+        }) {
+            return idx;
+        }
+        cur.saturating_sub(1)
+    }
+}
+
+fn step_translation_assistant(app: &mut EditorApp, delta: isize) {
+    let cur = app.shell.doc.active_line().unwrap_or(0);
+    let next = next_dialogue_row(app.shell.doc.script(), cur, delta);
+    app.select_line(next);
+    app.transport.last_active_line = Some(next);
+    let preview = app.shell.dialogs.translation_assistant.enable_preview;
+    seek_video_to_line_if_enabled(app, next, preview);
+    app.shell.sync_translation_assistant_from_doc(true);
+}
+
+fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppError> {
+    let count = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    if count == 0 {
+        return Ok(());
+    }
+    let active = app.shell.doc.active_line().unwrap_or(0).min(count - 1);
+    let translation = app
+        .shell
+        .dialogs
+        .translation_assistant
+        .translation_buf
+        .clone();
+    if let Some(ev) = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(active))
+    {
+        let raw = ev.text();
+        let (lead, _) = ui_dialogs::split_leading_override_tags(raw);
+        let mut new_text = String::with_capacity(lead.len() + translation.len());
+        new_text.push_str(lead);
+        new_text.push_str(&translation);
+        if new_text != raw {
+            let before = ev.clone();
+            let mut after = AssEvent::clone(ev);
+            after.set_text(new_text);
+            let cmd = EditCommand::ModifyEvent {
+                index: active,
+                before: Box::new(before),
+                after: Box::new(after),
+            };
+            app.commit_and_sync("translation assistant", cmd, CommitType::TEXT)?;
+        }
+    }
+    let next = next_dialogue_row(app.shell.doc.script(), active, 1);
+    app.select_line(next);
+    app.transport.last_active_line = Some(next);
+    let preview = app.shell.dialogs.translation_assistant.enable_preview;
+    seek_video_to_line_if_enabled(app, next, preview);
+    app.shell.sync_translation_assistant_from_doc(true);
+    Ok(())
+}
+
+fn apply_translation_assistant_delete(app: &mut EditorApp) -> Result<(), AppError> {
+    let count = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    if count == 0 {
+        return Ok(());
+    }
+    let active = app.shell.doc.active_line().unwrap_or(0).min(count - 1);
+    let cmd = delete_selected(app.shell.doc.script(), &[active])
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+    app.commit_and_sync(
+        "delete line (translation assistant)",
+        cmd,
+        CommitType::ORDER,
+    )?;
+    let rem = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    if rem > 0 {
+        let next = active.min(rem - 1);
+        app.select_line(next);
+        app.transport.last_active_line = Some(next);
+        let preview = app.shell.dialogs.translation_assistant.enable_preview;
+        seek_video_to_line_if_enabled(app, next, preview);
+    } else {
+        app.shell.doc.set_selection(None, &[]);
+        app.shell.grid.model.set_selection(None, &[]);
+    }
+    app.shell.sync_translation_assistant_from_doc(true);
     Ok(())
 }

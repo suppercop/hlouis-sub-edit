@@ -8,8 +8,9 @@
 //! - Returns a single `EditCommand::Batch` so Replace All is undoable in one step.
 
 use crate::{ToolsError, skip_override_block_tracking_drawing};
-use ass_core::{AssEvent, EditCommand, EventEntry, ScriptFile};
+use ass_core::{AssEvent, EditCommand, EventEntry, EventKind, ScriptFile};
 use regex::RegexBuilder;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 /// Event field targeted by Find & Replace.
@@ -219,6 +220,69 @@ fn find_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     None
 }
 
+/// Translates Perl-style `\1`..`\9` backreferences (and `\\1`..`\\9` literal escapes) into
+/// `regex::Captures::expand` syntax (`${1}`..`${9}`). Zero-alloc when `replacement` contains no `\`.
+fn normalize_perl_replacement(replacement: &str) -> Cow<'_, str> {
+    let bytes = replacement.as_bytes();
+    if !bytes.contains(&b'\\') {
+        return Cow::Borrowed(replacement);
+    }
+    let mut needs_edit = false;
+    let mut scan = 0usize;
+    while scan < bytes.len() {
+        if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+            if matches!(bytes[scan + 1], b'1'..=b'9')
+                || (bytes[scan + 1] == b'\\'
+                    && bytes
+                        .get(scan + 2)
+                        .is_some_and(|b| matches!(b, b'1'..=b'9')))
+            {
+                needs_edit = true;
+                break;
+            }
+            if bytes[scan + 1] == b'\\' {
+                scan += 2;
+                continue;
+            }
+        }
+        scan += 1;
+    }
+    if !needs_edit {
+        return Cow::Borrowed(replacement);
+    }
+
+    let mut out = String::with_capacity(replacement.len() + 16);
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if matches!(next, b'1'..=b'9') {
+                out.push_str(&replacement[chunk_start..i]);
+                out.push_str("${");
+                out.push(char::from(next));
+                out.push('}');
+                i += 2;
+                chunk_start = i;
+                continue;
+            } else if next == b'\\' && bytes.get(i + 2).is_some_and(|b| matches!(b, b'1'..=b'9')) {
+                out.push_str(&replacement[chunk_start..i]);
+                out.push('\\');
+                out.push(char::from(bytes[i + 2]));
+                i += 3;
+                chunk_start = i;
+                continue;
+            } else if next == b'\\' {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&replacement[chunk_start..]);
+    Cow::Owned(out)
+}
+
 /// Runs Find & Replace across `script` and returns `(EditCommand::Batch, replacement_count)`.
 ///
 /// # Errors
@@ -226,6 +290,19 @@ fn find_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
 pub fn find_and_replace(
     script: &ScriptFile,
     opts: FindReplaceOptions<'_>,
+) -> Result<(EditCommand, usize), ToolsError> {
+    find_and_replace_filtering(script, opts, false)
+}
+
+/// Runs Find & Replace across `script`, optionally skipping `Comment` lines, and returns
+/// `(EditCommand::Batch, replacement_count)`.
+///
+/// # Errors
+/// Returns [`ToolsError`] if the search regex is invalid.
+pub fn find_and_replace_filtering(
+    script: &ScriptFile,
+    opts: FindReplaceOptions<'_>,
+    skip_comments: bool,
 ) -> Result<(EditCommand, usize), ToolsError> {
     if opts.query.is_empty() {
         return Ok((EditCommand::Batch(Vec::new()), 0));
@@ -236,22 +313,34 @@ pub fn find_and_replace(
     };
 
     let mut matcher = SearchMatcher::new(opts)?;
+    let expanded_repl = if opts.use_regex {
+        normalize_perl_replacement(opts.replacement)
+    } else {
+        Cow::Borrowed(opts.replacement)
+    };
+    let effective_opts = FindReplaceOptions {
+        replacement: expanded_repl.as_ref(),
+        ..opts
+    };
     let mut cmds = Vec::with_capacity(match opts.scope {
         SearchScope::Selected(sel) => sel.len().min(256),
         SearchScope::All => events_sec.event_count(),
     });
     let mut total_replacements = 0usize;
 
-    match opts.scope {
+    match effective_opts.scope {
         SearchScope::Selected(sel) => {
             for &idx in sel {
                 let Some(ev) = events_sec.get_event(idx) else {
                     continue;
                 };
+                if skip_comments && ev.kind() == EventKind::Comment {
+                    continue;
+                }
                 process_event(
                     idx,
                     ev,
-                    opts,
+                    effective_opts,
                     &mut matcher,
                     &mut cmds,
                     &mut total_replacements,
@@ -263,10 +352,13 @@ pub fn find_and_replace(
             if entries.len() == events_sec.event_count() {
                 for (idx, entry) in entries.iter().enumerate() {
                     if let EventEntry::Event(ev) = entry {
+                        if skip_comments && ev.kind() == EventKind::Comment {
+                            continue;
+                        }
                         process_event(
                             idx,
                             ev,
-                            opts,
+                            effective_opts,
                             &mut matcher,
                             &mut cmds,
                             &mut total_replacements,
@@ -275,10 +367,13 @@ pub fn find_and_replace(
                 }
             } else {
                 for (idx, ev) in events_sec.events().enumerate() {
+                    if skip_comments && ev.kind() == EventKind::Comment {
+                        continue;
+                    }
                     process_event(
                         idx,
                         ev,
-                        opts,
+                        effective_opts,
                         &mut matcher,
                         &mut cmds,
                         &mut total_replacements,
@@ -975,5 +1070,45 @@ mod tests {
         let evs: Vec<&AssEvent> = script.events().collect();
         assert_eq!(evs[0].text(), r"{\p1}m 0 0 l 10 10{\p}bar");
         assert_eq!(evs[1].text(), r"{\pos(10,20)\pbo5}bar");
+    }
+
+    #[test]
+    fn perl_backslash_capture_groups_and_skip_comments_work_with_skip_tags() {
+        let mut script = ScriptFile::new_default();
+        let mut comment =
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r"{\i1}word 42 end");
+        comment.set_kind(EventKind::Comment);
+        let dialogue = AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{\c&H00FF00&}word 42 word 7",
+        );
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(comment),
+            EventEntry::Event(dialogue),
+        ]);
+
+        // Perl \1 and \2 plus \10 (= group 1 + literal '0') and \\1 (literal \1), while skipping comments and override tags.
+        let (cmd, count) = find_and_replace_filtering(
+            &script,
+            FindReplaceOptions {
+                query: r"(word) (\d+)",
+                replacement: r"\2:\10\\1",
+                field: SearchField::Text,
+                case_sensitive: true,
+                use_regex: true,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+            true,
+        )
+        .expect("perl regex replace");
+        assert_eq!(count, 2);
+        cmd.apply(&mut script).expect("apply");
+        let evs: Vec<&AssEvent> = script.events().collect();
+        // Comment unchanged because skip_comments == true.
+        assert_eq!(evs[0].text(), r"{\i1}word 42 end");
+        // Dialogue replaced with backrefs expanded and tags intact.
+        assert_eq!(evs[1].text(), r"{\c&H00FF00&}42:word0\1 7:word0\1");
     }
 }

@@ -24,7 +24,10 @@ use theme::Palette;
 use ui_dialogs::{ActiveDialog, DialogAction, HelpTopic};
 use ui_dialogs_extra::ExportDialogAction;
 use ui_theme::icon_atlas::slot_uv;
-use ui_theme::{FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas};
+use ui_theme::{
+    FILE_MENU_ICON_COUNT, FileMenuIcon, MENU_ICON_COUNT, MenuIcon, build_file_menu_icon_atlas,
+    build_menu_icon_atlas,
+};
 
 /// Owner-decided Recent menu cap (10 most recently opened subtitle files, newest first).
 pub const MAX_RECENT_FILES: usize = 10;
@@ -100,6 +103,32 @@ impl FileMenuIconAtlasCache {
     }
 }
 
+#[derive(Default)]
+struct MenuIconAtlasCache {
+    key: Option<(u64, usize)>,
+    texture: Option<TextureHandle>,
+}
+
+impl MenuIconAtlasCache {
+    fn ensure(&mut self, ui: &Ui, theme_rev: u64, pal: &Palette) -> TextureId {
+        let ppp = ui.ctx().pixels_per_point();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let slot_px = ((16.0 * ppp).round() as usize).clamp(16, 64);
+        let key = (theme_rev, slot_px);
+        if self.key != Some(key) || self.texture.is_none() {
+            let img = build_menu_icon_atlas(slot_px, pal);
+            let tex = ui
+                .ctx()
+                .load_texture("hlouis_menu_icons", img, TextureOptions::LINEAR);
+            self.texture = Some(tex);
+            self.key = Some(key);
+        }
+        self.texture
+            .as_ref()
+            .map_or(TextureId::default(), TextureHandle::id)
+    }
+}
+
 /// Shell-side state for the Aegisub 3.5.1 + owner File menu rework.
 #[allow(clippy::struct_excessive_bools)]
 pub struct FileMenuState {
@@ -140,6 +169,8 @@ pub struct FileMenuState {
     pub confirmed_non_ass_save: Option<(PathBuf, String, bool, Option<f64>)>,
     /// Lazily built modern vector icon atlas (never built unless File menu is opened).
     icon_atlas: FileMenuIconAtlasCache,
+    /// Lazily built Cyber-HUD icon atlas covering File, Edit, and Subtitle menus.
+    menu_icon_atlas: MenuIconAtlasCache,
 }
 
 impl Default for FileMenuState {
@@ -164,6 +195,7 @@ impl Default for FileMenuState {
             non_ass_dont_show_again: false,
             confirmed_non_ass_save: None,
             icon_atlas: FileMenuIconAtlasCache::default(),
+            menu_icon_atlas: MenuIconAtlasCache::default(),
         }
     }
 }
@@ -203,6 +235,7 @@ impl FileMenuState {
     }
 
     /// Lazily ensures the File menu icon atlas is uploaded for the active theme & DPI.
+    #[allow(dead_code)]
     pub(crate) fn ensure_icon_atlas(
         &mut self,
         ui: &Ui,
@@ -212,11 +245,30 @@ impl FileMenuState {
         self.icon_atlas.ensure(ui, theme_rev, pal)
     }
 
+    /// Lazily ensures the unified File/Edit/Subtitle Cyber-HUD icon atlas is uploaded for the
+    /// active theme & DPI (`0` allocations when all menus are closed).
+    pub(crate) fn ensure_menu_icon_atlas(
+        &mut self,
+        ui: &Ui,
+        theme_rev: u64,
+        pal: &Palette,
+    ) -> TextureId {
+        self.menu_icon_atlas.ensure(ui, theme_rev, pal)
+    }
+
     /// Returns the atlas UV rect for `icon`.
     #[inline]
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn icon_uv(icon: FileMenuIcon) -> Rect {
         slot_uv(icon as usize, FILE_MENU_ICON_COUNT)
+    }
+
+    /// Returns the unified menu atlas UV rect for `icon`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn menu_icon_uv(icon: MenuIcon) -> Rect {
+        slot_uv(icon.slot_index(), MENU_ICON_COUNT)
     }
 }
 

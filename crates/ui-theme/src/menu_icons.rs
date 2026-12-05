@@ -1,0 +1,497 @@
+//! Unified Futuristic Sci-Fi / Cyber-HUD vector icon atlas covering all `File`, `Edit`, and
+//! `Subtitle` dropdown menu items, rasterized lazily per `(theme_rev, slot_px)` from
+//! [`theme::Palette`] tokens (zero hard-coded colors, crisp at 100%–200% DPI).
+
+use crate::file_icons::{
+    FileMenuIcon, IconColors, draw_chamfer_sheet, draw_hud_brackets, draw_modern_toolbar_file_icon,
+};
+use crate::icon_atlas::{IconAtlasBuilder, IconSlot, slot_uv};
+use egui::{ColorImage, Rect};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use theme::Palette;
+
+/// Number of icons in [`MenuIcon`].
+pub const MENU_ICON_COUNT: usize = 37;
+
+/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), and `Subtitle` (25..37).
+#[repr(usize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MenuIcon {
+    // File (14)
+    NewSubtitles = 0,
+    OpenSubtitles = 1,
+    OpenWithCharset = 2,
+    OpenFromVideo = 3,
+    OpenAutosaved = 4,
+    SaveSubtitles = 5,
+    SaveSubtitlesAs = 6,
+    ExportSubtitles = 7,
+    Recent = 8,
+    Properties = 9,
+    Attachments = 10,
+    FontsCollector = 11,
+    NewWindow = 12,
+    Exit = 13,
+    // Edit (11)
+    Undo = 14,
+    Redo = 15,
+    Find = 16,
+    FindReplace = 17,
+    SpellCheck = 18,
+    NormalizeToneMarks = 19,
+    NormalizeToneMarksSelected = 20,
+    SelectByStyle = 21,
+    SelectByStyleQuick = 22,
+    CleanWhitespace = 23,
+    AutoSave = 24,
+    // Subtitle (12)
+    StylesManager = 25,
+    StylingAssistant = 26,
+    TranslationAssistant = 27,
+    ResampleResolution = 28,
+    SplitKaraoke = 29,
+    SortAllLines = 30,
+    SortSelectedLines = 31,
+    SelectAll = 32,
+    SecondSubOpen = 33,
+    SecondSubFromVideo = 34,
+    SecondSubMode = 35,
+    SecondSubClose = 36,
+}
+
+impl MenuIcon {
+    /// All 37 menu icons in atlas slot order.
+    pub const ALL: [Self; MENU_ICON_COUNT] = [
+        Self::NewSubtitles,
+        Self::OpenSubtitles,
+        Self::OpenWithCharset,
+        Self::OpenFromVideo,
+        Self::OpenAutosaved,
+        Self::SaveSubtitles,
+        Self::SaveSubtitlesAs,
+        Self::ExportSubtitles,
+        Self::Recent,
+        Self::Properties,
+        Self::Attachments,
+        Self::FontsCollector,
+        Self::NewWindow,
+        Self::Exit,
+        Self::Undo,
+        Self::Redo,
+        Self::Find,
+        Self::FindReplace,
+        Self::SpellCheck,
+        Self::NormalizeToneMarks,
+        Self::NormalizeToneMarksSelected,
+        Self::SelectByStyle,
+        Self::SelectByStyleQuick,
+        Self::CleanWhitespace,
+        Self::AutoSave,
+        Self::StylesManager,
+        Self::StylingAssistant,
+        Self::TranslationAssistant,
+        Self::ResampleResolution,
+        Self::SplitKaraoke,
+        Self::SortAllLines,
+        Self::SortSelectedLines,
+        Self::SelectAll,
+        Self::SecondSubOpen,
+        Self::SecondSubFromVideo,
+        Self::SecondSubMode,
+        Self::SecondSubClose,
+    ];
+
+    /// Atlas slot index (`0..MENU_ICON_COUNT`).
+    #[inline]
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        self as usize
+    }
+
+    /// UV rectangle for this icon in the horizontal atlas produced by [`build_menu_icon_atlas`].
+    #[inline]
+    #[must_use]
+    pub fn uv(self) -> Rect {
+        slot_uv(self.slot_index(), MENU_ICON_COUNT)
+    }
+
+    /// Converts a [`FileMenuIcon`] into the corresponding [`MenuIcon`].
+    #[inline]
+    #[must_use]
+    pub const fn from_file(icon: FileMenuIcon) -> Self {
+        match icon {
+            FileMenuIcon::NewSubtitles => Self::NewSubtitles,
+            FileMenuIcon::OpenSubtitles => Self::OpenSubtitles,
+            FileMenuIcon::OpenWithCharset => Self::OpenWithCharset,
+            FileMenuIcon::OpenFromVideo => Self::OpenFromVideo,
+            FileMenuIcon::OpenAutosaved => Self::OpenAutosaved,
+            FileMenuIcon::SaveSubtitles => Self::SaveSubtitles,
+            FileMenuIcon::SaveSubtitlesAs => Self::SaveSubtitlesAs,
+            FileMenuIcon::ExportSubtitles => Self::ExportSubtitles,
+            FileMenuIcon::Recent => Self::Recent,
+            FileMenuIcon::Properties => Self::Properties,
+            FileMenuIcon::Attachments => Self::Attachments,
+            FileMenuIcon::FontsCollector => Self::FontsCollector,
+            FileMenuIcon::NewWindow => Self::NewWindow,
+            FileMenuIcon::Exit => Self::Exit,
+        }
+    }
+
+    #[inline]
+    const fn as_file(self) -> Option<FileMenuIcon> {
+        match self {
+            Self::NewSubtitles => Some(FileMenuIcon::NewSubtitles),
+            Self::OpenSubtitles => Some(FileMenuIcon::OpenSubtitles),
+            Self::OpenWithCharset => Some(FileMenuIcon::OpenWithCharset),
+            Self::OpenFromVideo => Some(FileMenuIcon::OpenFromVideo),
+            Self::OpenAutosaved => Some(FileMenuIcon::OpenAutosaved),
+            Self::SaveSubtitles => Some(FileMenuIcon::SaveSubtitles),
+            Self::SaveSubtitlesAs => Some(FileMenuIcon::SaveSubtitlesAs),
+            Self::ExportSubtitles => Some(FileMenuIcon::ExportSubtitles),
+            Self::Recent => Some(FileMenuIcon::Recent),
+            Self::Properties => Some(FileMenuIcon::Properties),
+            Self::Attachments => Some(FileMenuIcon::Attachments),
+            Self::FontsCollector => Some(FileMenuIcon::FontsCollector),
+            Self::NewWindow => Some(FileMenuIcon::NewWindow),
+            Self::Exit => Some(FileMenuIcon::Exit),
+            _ => None,
+        }
+    }
+}
+
+/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 37 [`MenuIcon`] glyphs
+/// at `slot_px × slot_px` resolution (crisp at 100%–200% DPI) themed strictly from `palette`.
+#[must_use]
+pub fn build_menu_icon_atlas(slot_px: usize, palette: &Palette) -> ColorImage {
+    let mut atlas = IconAtlasBuilder::new(MENU_ICON_COUNT, slot_px);
+    for icon in MenuIcon::ALL {
+        let mut slot = atlas.slot(icon.slot_index());
+        draw_menu_icon(&mut slot, icon, palette);
+    }
+    atlas.into_color_image()
+}
+
+/// Draws one futuristic Cyber-HUD [`MenuIcon`] into `slot` using only `palette` tokens.
+pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette) {
+    if let Some(f) = icon.as_file() {
+        draw_modern_toolbar_file_icon(slot, f, palette);
+        return;
+    }
+    let c = IconColors::from_palette(palette);
+    match icon {
+        MenuIcon::Undo => draw_undo(slot, &c),
+        MenuIcon::Redo => draw_redo(slot, &c),
+        MenuIcon::Find => draw_find(slot, &c),
+        MenuIcon::FindReplace => draw_find_replace(slot, &c),
+        MenuIcon::SpellCheck => draw_spell_check(slot, &c),
+        MenuIcon::NormalizeToneMarks => draw_normalize_tones(slot, &c),
+        MenuIcon::NormalizeToneMarksSelected => draw_normalize_tones_sel(slot, &c),
+        MenuIcon::SelectByStyle => draw_select_by_style(slot, &c),
+        MenuIcon::SelectByStyleQuick => draw_select_by_style_quick(slot, &c),
+        MenuIcon::CleanWhitespace => draw_clean_whitespace(slot, &c),
+        MenuIcon::AutoSave => draw_auto_save(slot, &c),
+        MenuIcon::StylesManager => draw_styles_manager(slot, &c),
+        MenuIcon::StylingAssistant => draw_styling_assistant(slot, &c),
+        MenuIcon::TranslationAssistant => draw_translation_assistant(slot, &c),
+        MenuIcon::ResampleResolution => draw_resample(slot, &c),
+        MenuIcon::SplitKaraoke => draw_split_karaoke(slot, &c),
+        MenuIcon::SortAllLines => draw_sort_all(slot, &c),
+        MenuIcon::SortSelectedLines => draw_sort_selected(slot, &c),
+        MenuIcon::SelectAll => draw_select_all(slot, &c),
+        MenuIcon::SecondSubOpen => draw_second_open(slot, &c),
+        MenuIcon::SecondSubFromVideo => draw_second_from_video(slot, &c),
+        MenuIcon::SecondSubMode => draw_second_mode(slot, &c),
+        MenuIcon::SecondSubClose => draw_second_close(slot, &c),
+        _ => {}
+    }
+}
+
+fn draw_undo(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.arc(8.4, 8.8, 4.8, 4.6, -PI * 0.88, PI * 0.45, 1.35, c.fg);
+    s.fill_tri([2.6, 5.4], [5.8, 3.0], [5.6, 7.6], c.cyber);
+    s.fill_circle(11.4, 11.4, 1.25, c.cyber);
+}
+
+fn draw_redo(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.arc(7.6, 8.8, 4.8, 4.6, PI * 0.55, PI * 1.88, 1.35, c.fg);
+    s.fill_tri([13.4, 5.4], [10.2, 3.0], [10.4, 7.6], c.cyber);
+    s.fill_circle(4.6, 11.4, 1.25, c.cyber);
+}
+
+fn draw_find(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(6.8, 6.8, 4.2, c.cyber_fill);
+    s.stroke_circle(6.8, 6.8, 4.2, 1.2, c.fg);
+    // Reticle cross inside lens
+    s.line(4.4, 6.8, 9.2, 6.8, 0.9, c.cyber);
+    s.line(6.8, 4.4, 6.8, 9.2, 0.9, c.cyber);
+    s.fill_circle(6.8, 6.8, 1.0, c.cyber);
+    // Ergonomic cyber handle
+    s.line(9.8, 9.8, 13.6, 13.6, 1.65, c.cyber);
+    s.line(9.8, 9.8, 13.4, 13.4, 1.0, c.fg);
+}
+
+fn draw_find_replace(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Upper-left source lens
+    s.fill_circle(5.6, 5.6, 3.3, c.panel_fill);
+    s.stroke_circle(5.6, 5.6, 3.3, 1.1, c.fg);
+    s.line(8.0, 8.0, 10.4, 10.4, 1.2, c.fg);
+    // Lower-right target node + swap chevron arrow
+    s.fill_rect(8.6, 8.4, 14.0, 13.8, 0.9, c.cyber_fill);
+    s.stroke_rect(8.6, 8.4, 14.0, 13.8, 0.9, 1.1, c.cyber);
+    s.line(9.8, 11.1, 12.8, 11.1, 1.05, c.cyber);
+    s.line(11.6, 9.6, 13.0, 11.1, 1.05, c.cyber);
+    s.line(11.6, 12.6, 13.0, 11.1, 1.05, c.cyber);
+    s.fill_circle(5.6, 5.6, 1.0, c.cyber);
+}
+
+fn draw_spell_check(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Chamfered shield / hologram verification plate with cyan tick
+    s.fill_rect(2.4, 2.4, 13.6, 11.6, 1.2, c.panel_fill);
+    s.stroke_rect(2.4, 2.4, 13.6, 11.6, 1.2, 1.05, c.fg);
+    s.line(4.4, 4.8, 8.2, 4.8, 1.0, c.muted);
+    // Bold glowing verification tick
+    s.line(4.6, 9.2, 7.2, 12.0, 1.45, c.cyber);
+    s.line(7.2, 12.0, 12.6, 5.4, 1.45, c.cyber);
+    s.fill_circle(12.6, 5.4, 1.0, c.cyber);
+}
+
+fn draw_normalize_tones(s: &mut IconSlot<'_>, c: &IconColors) {
+    draw_hud_brackets(s, [2.0, 2.0, 14.0, 14.0], 2.2, 0.95, c.muted);
+    // Stylized 'o' base ring with acute/diacritic cyan stabilizer above
+    s.stroke_circle(8.0, 9.6, 3.0, 1.25, c.fg);
+    s.line(6.4, 4.8, 10.0, 3.2, 1.35, c.cyber);
+    s.fill_circle(10.0, 3.2, 1.05, c.cyber);
+}
+
+fn draw_normalize_tones_sel(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Highlighted selection stripe + diacritic node
+    s.fill_rect(2.2, 5.6, 13.8, 13.4, 0.8, c.cyber_fill);
+    s.stroke_rect(2.2, 5.6, 13.8, 13.4, 0.8, 1.0, c.cyber);
+    s.stroke_circle(8.0, 9.6, 2.5, 1.2, c.fg);
+    s.line(6.6, 3.8, 10.2, 2.2, 1.35, c.cyber);
+    s.fill_circle(10.2, 2.2, 1.0, c.cyber);
+}
+
+fn draw_select_by_style(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Three stacked HUD layer bars with top & bottom highlighted
+    s.fill_rect(2.4, 2.8, 13.6, 5.2, 0.6, c.cyber_fill);
+    s.stroke_rect(2.4, 2.8, 13.6, 5.2, 0.6, 1.05, c.cyber);
+    s.stroke_rect(2.4, 6.8, 11.4, 9.2, 0.6, 1.0, c.muted);
+    s.fill_rect(2.4, 10.8, 13.6, 13.2, 0.6, c.cyber_fill);
+    s.stroke_rect(2.4, 10.8, 13.6, 13.2, 0.6, 1.05, c.cyber);
+    s.fill_circle(4.2, 4.0, 0.9, c.cyber);
+    s.fill_circle(4.2, 12.0, 0.9, c.cyber);
+}
+
+fn draw_select_by_style_quick(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Layer stack + fast electric energy bolt
+    s.line(2.2, 4.0, 9.6, 4.0, 1.15, c.muted);
+    s.line(2.2, 8.0, 7.6, 8.0, 1.15, c.fg);
+    s.line(2.2, 12.0, 9.2, 12.0, 1.15, c.muted);
+    s.fill_tri([11.8, 2.0], [8.2, 8.4], [11.2, 8.4], c.cyber);
+    s.fill_tri([13.8, 7.6], [10.0, 14.0], [10.6, 7.6], c.cyber);
+}
+
+fn draw_clean_whitespace(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Laser sweeper diagonal blade clearing dot-matrix debris
+    s.line(3.0, 12.8, 12.2, 3.6, 1.5, c.fg);
+    s.fill_circle(12.6, 3.2, 1.2, c.cyber);
+    // Clean laser sweep swath lower-left
+    s.fill_tri([2.2, 13.6], [7.8, 13.6], [5.8, 8.8], c.cyber_fill);
+    s.line(2.6, 13.6, 8.4, 13.6, 1.2, c.cyber);
+    // Micro spark dots
+    s.fill_circle(11.6, 10.8, 0.85, c.cyber);
+    s.fill_circle(13.4, 12.4, 0.75, c.muted);
+}
+
+fn draw_auto_save(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Sleek data chip + glowing emerald/cyan live orbital sync arc
+    draw_chamfer_sheet(
+        s,
+        [3.0, 2.8, 13.0, 13.2],
+        2.4,
+        c.panel_fill,
+        c.fg,
+        c.cyber_fill,
+    );
+    s.arc(8.0, 8.2, 5.8, 5.8, -FRAC_PI_4, PI * 0.85, 1.15, c.cyber);
+    s.fill_rect(5.4, 3.2, 9.8, 6.2, 0.3, c.cyber_fill);
+    s.fill_circle(8.0, 9.8, 1.5, c.cyber);
+}
+
+fn draw_styles_manager(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Twin docked style cards with cyan bridge link
+    s.fill_rect(1.8, 2.6, 7.6, 13.4, 0.8, c.panel_fill);
+    s.stroke_rect(1.8, 2.6, 7.6, 13.4, 0.8, 1.05, c.fg);
+    s.fill_rect(8.4, 2.6, 14.2, 13.4, 0.8, c.cyber_fill);
+    s.stroke_rect(8.4, 2.6, 14.2, 13.4, 0.8, 1.05, c.cyber);
+    s.line(3.2, 5.4, 6.2, 5.4, 1.0, c.muted);
+    s.line(9.8, 5.4, 12.8, 5.4, 1.0, c.cyber);
+    s.line(6.4, 8.6, 9.6, 8.6, 1.25, c.cyber);
+    s.fill_circle(6.4, 8.6, 0.9, c.cyber);
+    s.fill_circle(9.6, 8.6, 0.9, c.cyber);
+}
+
+fn draw_styling_assistant(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Holographic magic styler beam + stacked HUD preview bars
+    s.line(2.8, 13.2, 10.6, 5.4, 1.4, c.fg);
+    s.fill_circle(11.6, 4.4, 1.7, c.cyber);
+    s.line(11.6, 1.8, 11.6, 2.8, 1.0, c.cyber);
+    s.line(13.4, 4.4, 14.4, 4.4, 1.0, c.cyber);
+    s.line(8.8, 10.6, 13.8, 10.6, 1.1, c.cyber);
+    s.line(7.4, 13.2, 13.8, 13.2, 1.1, c.muted);
+}
+
+fn draw_translation_assistant(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Twin overlapping cyber dialogue plates + directional translation vector
+    s.fill_rect(1.8, 2.2, 9.6, 8.6, 0.9, c.panel_fill);
+    s.stroke_rect(1.8, 2.2, 9.6, 8.6, 0.9, 1.05, c.fg);
+    s.line(3.6, 5.4, 7.6, 5.4, 1.1, c.fg);
+    s.fill_rect(6.4, 7.4, 14.2, 13.8, 0.9, c.cyber_fill);
+    s.stroke_rect(6.4, 7.4, 14.2, 13.8, 0.9, 1.05, c.cyber);
+    s.line(8.2, 10.6, 12.4, 10.6, 1.15, c.cyber);
+    // Transfer pip
+    s.fill_circle(12.4, 4.2, 1.2, c.cyber);
+    s.line(10.6, 4.2, 12.4, 4.2, 1.0, c.cyber);
+    s.line(12.4, 4.2, 12.4, 6.2, 1.0, c.cyber);
+}
+
+fn draw_resample(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Outer target canvas + inner source sub-canvas + diagonal scale vector
+    s.stroke_rect(1.8, 2.2, 14.2, 13.8, 0.8, 1.1, c.fg);
+    s.fill_rect(2.2, 7.4, 8.4, 13.4, 0.5, c.cyber_fill);
+    s.stroke_rect(2.2, 7.4, 8.4, 13.4, 0.5, 1.0, c.cyber);
+    s.line(6.8, 9.4, 12.4, 4.0, 1.25, c.cyber);
+    s.fill_tri([13.2, 3.2], [9.8, 3.6], [12.8, 6.6], c.cyber);
+}
+
+fn draw_split_karaoke(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Left and right audio/karaoke waveform blocks sliced by a vertical cyan beam
+    s.fill_rect(2.0, 5.2, 6.4, 10.8, 0.7, c.panel_fill);
+    s.stroke_rect(2.0, 5.2, 6.4, 10.8, 0.7, 1.05, c.fg);
+    s.fill_rect(9.6, 5.2, 14.0, 10.8, 0.7, c.panel_fill);
+    s.stroke_rect(9.6, 5.2, 14.0, 10.8, 0.7, 1.05, c.fg);
+    // Vertical laser split beam
+    s.line(8.0, 2.0, 8.0, 14.0, 1.35, c.cyber);
+    s.fill_circle(8.0, 8.0, 1.15, c.cyber);
+}
+
+fn draw_sort_all(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Ascending/descending staggered bars + downward cyan sort vector
+    s.line(2.2, 3.8, 9.2, 3.8, 1.35, c.fg);
+    s.line(2.2, 7.8, 7.4, 7.8, 1.35, c.muted);
+    s.line(2.2, 11.8, 5.6, 11.8, 1.35, c.cyber);
+    s.line(11.6, 3.0, 11.6, 12.0, 1.3, c.cyber);
+    s.fill_tri([11.6, 13.8], [9.0, 10.4], [14.2, 10.4], c.cyber);
+}
+
+fn draw_sort_selected(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Selected bracket zone around bars + sort arrow
+    s.fill_rect(1.8, 5.6, 8.8, 13.4, 0.7, c.cyber_fill);
+    s.stroke_rect(1.8, 5.6, 8.8, 13.4, 0.7, 1.0, c.cyber);
+    s.line(3.0, 7.6, 7.4, 7.6, 1.15, c.fg);
+    s.line(3.0, 11.0, 6.2, 11.0, 1.15, c.fg);
+    s.line(11.8, 3.0, 11.8, 12.0, 1.3, c.cyber);
+    s.fill_tri([11.8, 13.8], [9.2, 10.4], [14.4, 10.4], c.cyber);
+}
+
+fn draw_select_all(s: &mut IconSlot<'_>, c: &IconColors) {
+    draw_hud_brackets(s, [2.0, 2.0, 14.0, 14.0], 2.6, 1.15, c.cyber);
+    s.fill_rect(4.0, 4.0, 12.0, 12.0, 0.6, c.cyber_fill);
+    s.line(5.0, 5.8, 11.0, 5.8, 1.15, c.fg);
+    s.line(5.0, 8.0, 11.0, 8.0, 1.15, c.fg);
+    s.line(5.0, 10.2, 11.0, 10.2, 1.15, c.fg);
+}
+
+fn draw_second_open(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Primary rail muted + bright secondary track card below
+    s.stroke_rect(2.0, 2.4, 13.6, 6.4, 0.7, 1.0, c.muted);
+    s.fill_rect(2.4, 8.2, 14.0, 13.6, 0.8, c.cyber_fill);
+    s.stroke_rect(2.4, 8.2, 14.0, 13.6, 0.8, 1.1, c.cyber);
+    s.line(4.4, 10.9, 11.6, 10.9, 1.2, c.fg);
+    s.fill_circle(12.2, 4.4, 1.0, c.cyber);
+}
+
+fn draw_second_from_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 2.4, 14.0, 10.2, 0.8, c.panel_fill);
+    s.stroke_rect(2.0, 2.4, 14.0, 10.2, 0.8, 1.05, c.fg);
+    s.fill_tri([6.6, 4.4], [6.6, 8.2], [10.2, 6.3], c.fg);
+    // Dual cyber subtitle rails underneath
+    s.line(2.4, 11.8, 13.6, 11.8, 1.1, c.muted);
+    s.line(2.4, 14.0, 13.6, 14.0, 1.25, c.cyber);
+}
+
+fn draw_second_mode(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Dual tracks + mode toggle orbital switch
+    s.stroke_rect(2.0, 2.6, 11.6, 7.0, 0.7, 1.0, c.muted);
+    s.fill_rect(2.0, 9.0, 11.6, 13.4, 0.7, c.cyber_fill);
+    s.stroke_rect(2.0, 9.0, 11.6, 13.4, 0.7, 1.05, c.cyber);
+    s.line(13.2, 3.2, 13.2, 12.8, 1.2, c.fg);
+    s.fill_circle(13.2, 10.6, 1.65, c.cyber);
+}
+
+fn draw_second_close(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 3.0, 11.6, 12.6, 0.8, 1.0, c.muted);
+    s.line(3.6, 7.8, 8.2, 7.8, 1.0, c.muted);
+    // Bold crimson disconnect X badge bottom-right
+    s.fill_circle(11.4, 11.2, 3.1, c.err_fill);
+    s.stroke_circle(11.4, 11.2, 3.0, 1.0, c.err);
+    s.line(9.8, 9.6, 13.0, 12.8, 1.25, c.err);
+    s.line(13.0, 9.6, 9.8, 12.8, 1.25, c.err);
+    let _ = FRAC_PI_2;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use theme::{BaseTheme, ThemeSpec};
+
+    fn extract_slot_pixels(img: &ColorImage, slot: usize, slot_px: usize) -> Vec<egui::Color32> {
+        let atlas_w = img.size[0];
+        let mut out = Vec::with_capacity(slot_px * slot_px);
+        let x0 = slot * slot_px;
+        for y in 0..slot_px {
+            let row = y * atlas_w + x0;
+            out.extend_from_slice(&img.pixels[row..row + slot_px]);
+        }
+        out
+    }
+
+    #[test]
+    fn all_37_menu_icons_are_non_empty_and_distinct_across_dpi_and_themes() {
+        let themes = [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 60,
+            },
+        ];
+        for spec in themes {
+            let pal = theme::palette(spec);
+            for slot_px in [16usize, 24, 32] {
+                let atlas = build_menu_icon_atlas(slot_px, &pal);
+                assert_eq!(atlas.size, [slot_px * MENU_ICON_COUNT, slot_px]);
+                let mut seen: HashSet<Vec<egui::Color32>> = HashSet::with_capacity(MENU_ICON_COUNT);
+                for icon in MenuIcon::ALL {
+                    let pixels = extract_slot_pixels(&atlas, icon.slot_index(), slot_px);
+                    let non_transparent = pixels.iter().filter(|p| p.a() > 0).count();
+                    assert!(
+                        non_transparent >= (slot_px * slot_px) / 18,
+                        "menu icon {icon:?} at {slot_px}px ({spec:?}) looks empty ({non_transparent} px)"
+                    );
+                    assert!(
+                        seen.insert(pixels),
+                        "menu icon {icon:?} at {slot_px}px ({spec:?}) duplicated another icon"
+                    );
+                }
+                assert_eq!(seen.len(), MENU_ICON_COUNT);
+            }
+        }
+    }
+}

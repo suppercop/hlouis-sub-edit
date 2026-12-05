@@ -4,8 +4,9 @@
 //!
 //! [`WsolaTimeStretcher`] implements **Waveform Similarity Overlap-Add (WSOLA)** rather than
 //! simple linear/cubic resampling:
-//! - **Subtitle-timing clarity:** Speech and dialogue remain intelligible at `0.5x`, `0.75x`,
-//!   `1.25x`, `1.5x`, and `2.0x` because voice pitch is preserved (no chipmunk/slow-mo shift).
+//! - **Subtitle-timing clarity:** Speech and dialogue remain intelligible from `0.25x` up to
+//!   `4.0x` (`0.25x`, `0.5x`, `0.75x`, `1.25x`, `1.5x`, `2.0x`, `3.0x`, `4.0x`) because voice pitch
+//!   is preserved (no chipmunk/slow-mo shift).
 //! - **Pure Rust & zero dependencies:** Uses only `std`, no `unsafe`, and pre-allocates all
 //!   working buffers in [`WsolaTimeStretcher::new`] so [`AudioTimeStretcher::process`] performs
 //!   **0 heap allocations**.
@@ -25,13 +26,14 @@ pub struct StretchOutcome {
     pub output_frames_written: usize,
 }
 
-/// Real-time audio time-stretching interface for variable-speed playback (`0.5x` .. `2.0x`),
+/// Real-time audio time-stretching interface for variable-speed playback (`0.25x` .. `4.0x`),
 /// designed for `audio-out` (e.g. WASAPI callback pipeline) to implement or wrap.
 ///
 /// Buffers are interleaved `f32` samples with [`Self::channels`] samples per frame.
 /// Implementations must be allocation-free inside [`Self::process`] after construction.
 pub trait AudioTimeStretcher: Send {
-    /// Sets the target playback speed multiplier (e.g. `0.5`, `0.75`, `1.0`, `1.25`, `1.5`, `2.0`).
+    /// Sets the target playback speed multiplier (e.g. `0.25`, `0.5`, `0.75`, `1.0`, `1.25`,
+    /// `1.5`, `2.0`, `3.0`, `4.0`).
     fn set_speed(&mut self, speed: f64);
 
     /// Returns the active playback speed multiplier.
@@ -107,7 +109,7 @@ impl WsolaTimeStretcher {
             fade_in.push(w);
         }
 
-        let in_cap_frames = 4 * win_frames + 2 * search_radius;
+        let in_cap_frames = 8 * win_frames + 4 * search_radius;
         let out_cap_frames = 4 * win_frames;
 
         Self {
@@ -303,12 +305,14 @@ impl WsolaTimeStretcher {
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let discard = (self.ana_pos.floor().max(0.0) as usize).saturating_sub(self.search_radius);
-        if discard > 0 && discard <= self.in_frames {
-            let rem = self.in_frames - discard;
-            self.in_buf
-                .copy_within(discard * ch..self.in_frames * ch, 0);
+        let drop = discard.min(self.in_frames);
+        if drop > 0 {
+            let rem = self.in_frames - drop;
+            if rem > 0 {
+                self.in_buf.copy_within(drop * ch..self.in_frames * ch, 0);
+            }
             self.in_frames = rem;
-            self.ana_pos -= discard as f64;
+            self.ana_pos -= drop as f64;
         }
 
         true
@@ -539,6 +543,66 @@ mod tests {
                 }
             }
             assert_eq!(best_fast, best_ref, "stride {stride} argmax mismatch");
+        }
+    }
+
+    #[test]
+    fn wsola_3x_and_4x_small_chunks_make_forward_progress_without_deadlock() {
+        let sr = 48_000u32;
+        let ch = 2usize;
+        let total_in_frames = 48_000usize;
+        let mut sine = Vec::with_capacity(total_in_frames * ch);
+        for n in 0..total_in_frames {
+            #[allow(clippy::cast_possible_truncation)]
+            let v = (2.0 * std::f64::consts::PI * 440.0 * (n as f64) / f64::from(sr)).sin() as f32
+                * 0.5;
+            sine.push(v);
+            sine.push(v);
+        }
+
+        for speed in [3.0_f64, 4.0_f64] {
+            let mut s = WsolaTimeStretcher::new(sr, ch);
+            s.set_speed(speed);
+            assert_eq!(s.speed().to_bits(), speed.to_bits());
+
+            let mut in_pos = 0usize;
+            let mut rendered = Vec::new();
+            let mut chunk_out = vec![0.0f32; 128 * ch];
+            let mut iters = 0usize;
+            while in_pos < total_in_frames {
+                iters += 1;
+                assert!(iters < 5_000, "WSOLA stalled on small chunks at {speed}x");
+                let end = (in_pos + 128).min(total_in_frames);
+                let res = s.process(&sine[in_pos * ch..end * ch], &mut chunk_out);
+                in_pos += res.input_frames_consumed;
+                rendered.extend_from_slice(&chunk_out[..res.output_frames_written * ch]);
+                if res.input_frames_consumed == 0 && res.output_frames_written == 0 {
+                    break;
+                }
+            }
+            loop {
+                let res = s.process(&[], &mut chunk_out);
+                rendered.extend_from_slice(&chunk_out[..res.output_frames_written * ch]);
+                if res.output_frames_written == 0 {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                in_pos, total_in_frames,
+                "must consume all input at {speed}x"
+            );
+            let out_frames = rendered.len() / ch;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let expected = (total_in_frames as f64 / speed) as usize;
+            let len_err = (out_frames as f64 - expected as f64).abs() / (expected as f64);
+            assert!(
+                len_err < 0.05,
+                "length err {len_err:.3} at {speed}x (got {out_frames}, expected ~{expected})"
+            );
+            for &sample in &rendered {
+                assert!(sample.is_finite());
+            }
         }
     }
 }

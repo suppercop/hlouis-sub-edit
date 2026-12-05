@@ -17,8 +17,10 @@ mod tpp;
 use ass_core::RawOverrideItem;
 use thiserror::Error;
 
-pub use find_replace::{FindReplaceOptions, SearchField, SearchScope, find_and_replace};
-pub use join_split::{JoinMode, SplitMode, join_lines, split_line};
+pub use find_replace::{
+    FindReplaceOptions, SearchField, SearchScope, find_and_replace, find_and_replace_filtering,
+};
+pub use join_split::{JoinMode, SplitMode, join_lines, split_line, split_selected_by_karaoke};
 pub use karaoke::{
     KaraokeSyllable, merge_syllables, parse_karaoke_syllables, rebuild_karaoke_line,
     rebuild_karaoke_line_into, split_syllable,

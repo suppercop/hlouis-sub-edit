@@ -62,13 +62,16 @@ fn make_harness(shell: &Rc<RefCell<AppShell>>) -> Harness<'static> {
         })
 }
 
-/// All 28 `ActiveDialog` variants paired with their non-destructive Close/Cancel button label.
+/// All 31 `ActiveDialog` variants paired with their non-destructive Close/Cancel button label.
 const ALL_DIALOGS: &[(ActiveDialog, &str)] = &[
     (ActiveDialog::ShiftTimes, "Cancel"),
     (ActiveDialog::TimingPostProcessor, "Cancel"),
-    (ActiveDialog::FindReplace, "Close"),
+    (ActiveDialog::Find, "Cancel"),
+    (ActiveDialog::FindReplace, "Cancel"),
     (ActiveDialog::SelectLines, "Cancel"),
     (ActiveDialog::Resample, "Cancel"),
+    (ActiveDialog::StylingAssistant, "Cancel"),
+    (ActiveDialog::TranslationAssistant, "Cancel"),
     (ActiveDialog::StyleManager, "Close"),
     (ActiveDialog::StyleEditor, "Cancel"),
     (ActiveDialog::Properties, "Cancel"),

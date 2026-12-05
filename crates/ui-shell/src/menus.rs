@@ -1,15 +1,20 @@
-//! Top-level menu bar with cached locale labels and pre-shaped galleys to avoid per-frame
-//! catalog lookups and text shaping.
+//! Top-level menu bar with uniform airy Aegisub-style row spacing across all 9 menus,
+//! Cyber-HUD vector icons on File / Edit / Subtitle, cached locale titles, and zero per-frame
+//! allocations when dropdowns are closed.
 
 use crate::file_menu_state::FileMenuState;
 use crate::{AppShell, VideoSplit};
-use egui::{Galley, Image, TextStyle, TextureId, Ui, Vec2, WidgetText};
+use egui::containers::menu::{MenuState, SubMenu, SubMenuButton};
+use egui::{
+    Color32, CornerRadius, Galley, Pos2, Rect, Response, Role, Sense, Stroke, TextStyle, TextureId,
+    Ui, Vec2, WidgetInfo, WidgetText,
+};
 use i18n_catalog::{Catalog, Locale};
 use settings::ThemeMode;
 use std::path::PathBuf;
 use std::sync::Arc;
 use theme::{BaseTheme, ThemeSpec};
-use ui_theme::FileMenuIcon;
+use ui_theme::MenuIcon;
 
 const MENU_KEYS: [(&str, &str); 9] = [
     ("menu-file", "File"),
@@ -22,6 +27,16 @@ const MENU_KEYS: [(&str, &str); 9] = [
     ("menu-view", "View"),
     ("menu-help", "Help"),
 ];
+
+/// Uniform Aegisub-style dropdown geometry shared across all 9 menus:
+/// 8 px left pad + 16 px icon + 11 px gap = crisp 35 px label alignment gutter.
+pub(crate) const MENU_ROW_HEIGHT: f32 = 25.0;
+pub(crate) const MENU_LEFT_PAD: f32 = 8.0;
+pub(crate) const MENU_ICON_SIZE: f32 = 16.0;
+pub(crate) const MENU_ICON_GAP: f32 = 11.0;
+pub(crate) const MENU_TEXT_LEFT: f32 = MENU_LEFT_PAD + MENU_ICON_SIZE + MENU_ICON_GAP;
+pub(crate) const MENU_SHORTCUT_GAP: f32 = 26.0;
+pub(crate) const MENU_RIGHT_PAD: f32 = 10.0;
 
 pub(crate) struct CachedMenuLabels {
     locale: Locale,
@@ -85,20 +100,237 @@ impl CachedMenuLabels {
     }
 }
 
-fn file_menu_item(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn paint_menu_row(
     ui: &mut Ui,
-    tex_id: TextureId,
-    icon: FileMenuIcon,
+    tex_id: Option<TextureId>,
+    icon: Option<MenuIcon>,
     label: &str,
     shortcut: &str,
     enabled: bool,
-) -> egui::Response {
-    let img = Image::from_texture((tex_id, Vec2::splat(14.0))).uv(FileMenuState::icon_uv(icon));
-    let mut btn = egui::Button::image_and_text(img, label);
-    if !shortcut.is_empty() {
-        btn = btn.shortcut_text(shortcut);
+    checked: Option<bool>,
+    is_open: bool,
+    is_submenu: bool,
+) -> Response {
+    let font_id = TextStyle::Button.resolve(ui.style());
+    let text_col = if enabled {
+        ui.visuals().widgets.inactive.text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    let shortcut_col = if enabled {
+        ui.visuals().weak_text_color()
+    } else {
+        Color32::from_rgba_unmultiplied(
+            ui.visuals().weak_text_color().r(),
+            ui.visuals().weak_text_color().g(),
+            ui.visuals().weak_text_color().b(),
+            128,
+        )
+    };
+
+    let (label_galley, shortcut_galley) = ui.fonts_mut(|f| {
+        let lg = f.layout_no_wrap(label.to_owned(), font_id.clone(), text_col);
+        let sg = (!shortcut.is_empty())
+            .then(|| f.layout_no_wrap(shortcut.to_owned(), font_id, shortcut_col));
+        (lg, sg)
+    });
+
+    let trailing_w = if is_submenu {
+        12.0
+    } else if let Some(ref sg) = shortcut_galley {
+        sg.size().x
+    } else if checked.is_some() && icon.is_some() {
+        14.0
+    } else {
+        0.0
+    };
+    let trailing_gap = if trailing_w > 0.0 {
+        MENU_SHORTCUT_GAP
+    } else {
+        MENU_RIGHT_PAD
+    };
+    let min_row_w =
+        MENU_TEXT_LEFT + label_galley.size().x + trailing_gap + trailing_w + MENU_RIGHT_PAD;
+    let alloc_w = min_row_w.max(ui.available_width());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(alloc_w, MENU_ROW_HEIGHT), sense);
+    resp.widget_info(|| {
+        if let Some(chk) = checked {
+            WidgetInfo::selected(Role::CheckBox, enabled, chk, label)
+        } else {
+            WidgetInfo::labeled(Role::Button, enabled, label)
+        }
+    });
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if enabled && (resp.hovered() || resp.has_focus() || is_open) {
+            let bg = if is_open || resp.is_pointer_button_down_on() {
+                ui.visuals().widgets.open.weak_bg_fill
+            } else {
+                ui.visuals().widgets.hovered.weak_bg_fill
+            };
+            painter.rect_filled(rect, CornerRadius::same(3), bg);
+        }
+
+        let icon_rect = Rect::from_min_size(
+            Pos2::new(
+                rect.left() + MENU_LEFT_PAD,
+                rect.center().y - MENU_ICON_SIZE * 0.5,
+            ),
+            Vec2::splat(MENU_ICON_SIZE),
+        );
+
+        if let (Some(tid), Some(ic)) = (tex_id, icon) {
+            if checked == Some(true) {
+                let badge = ui.visuals().selection.bg_fill;
+                painter.rect_filled(
+                    icon_rect.expand(1.5),
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(badge.r(), badge.g(), badge.b(), 64),
+                );
+            }
+            let tint = if enabled {
+                Color32::WHITE
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 105)
+            };
+            painter.image(tid, icon_rect, FileMenuState::menu_icon_uv(ic), tint);
+        } else if let Some(chk) = checked {
+            let box_rect = Rect::from_center_size(icon_rect.center(), Vec2::splat(13.0));
+            let stroke_col = if chk {
+                ui.visuals().selection.bg_fill
+            } else {
+                text_col
+            };
+            if chk {
+                painter.rect_filled(
+                    box_rect,
+                    CornerRadius::same(2),
+                    ui.visuals().selection.bg_fill,
+                );
+                let tick_col = ui.visuals().selection.stroke.color;
+                painter.line_segment(
+                    [
+                        Pos2::new(box_rect.left() + 2.8, box_rect.center().y + 0.3),
+                        Pos2::new(box_rect.center().x - 0.5, box_rect.bottom() - 3.0),
+                    ],
+                    Stroke::new(1.6, tick_col),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(box_rect.center().x - 0.5, box_rect.bottom() - 3.0),
+                        Pos2::new(box_rect.right() - 2.6, box_rect.top() + 3.0),
+                    ],
+                    Stroke::new(1.6, tick_col),
+                );
+            } else {
+                painter.rect_stroke(
+                    box_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.1, stroke_col),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+
+        let label_pos = Pos2::new(
+            rect.left() + MENU_TEXT_LEFT,
+            rect.center().y - label_galley.size().y * 0.5,
+        );
+        painter.galley(label_pos, label_galley, text_col);
+
+        if is_submenu {
+            let arrow_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - MENU_RIGHT_PAD - 4.0, rect.center().y),
+                Vec2::splat(10.0),
+            );
+            painter.add(SubMenuButton::arrow_shape(arrow_rect, text_col));
+        } else if let Some(sg) = shortcut_galley {
+            let sx = rect.right() - MENU_RIGHT_PAD - sg.size().x;
+            let sy = rect.center().y - sg.size().y * 0.5;
+            painter.galley(Pos2::new(sx, sy), sg, shortcut_col);
+        } else if checked == Some(true) && icon.is_some() {
+            let cx = rect.right() - MENU_RIGHT_PAD - 6.0;
+            let cy = rect.center().y;
+            let tick_col = ui.visuals().selection.bg_fill;
+            painter.line_segment(
+                [Pos2::new(cx - 4.0, cy), Pos2::new(cx - 1.2, cy + 3.2)],
+                Stroke::new(1.65, tick_col),
+            );
+            painter.line_segment(
+                [Pos2::new(cx - 1.2, cy + 3.2), Pos2::new(cx + 4.2, cy - 3.2)],
+                Stroke::new(1.65, tick_col),
+            );
+        }
     }
-    ui.add_enabled(enabled, btn)
+
+    resp
+}
+
+fn styled_menu_item(
+    ui: &mut Ui,
+    tex_id: Option<TextureId>,
+    icon: Option<MenuIcon>,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+) -> Response {
+    paint_menu_row(
+        ui, tex_id, icon, label, shortcut, enabled, None, false, false,
+    )
+}
+
+fn styled_menu_checkbox(
+    ui: &mut Ui,
+    tex_id: Option<TextureId>,
+    icon: Option<MenuIcon>,
+    checked: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> (bool, Response) {
+    let resp = paint_menu_row(
+        ui,
+        tex_id,
+        icon,
+        label,
+        "",
+        enabled,
+        Some(*checked),
+        false,
+        false,
+    );
+    let changed = if enabled && resp.clicked() {
+        *checked = !*checked;
+        true
+    } else {
+        false
+    };
+    (changed, resp)
+}
+
+fn styled_submenu_button(
+    ui: &mut Ui,
+    tex_id: Option<TextureId>,
+    icon: Option<MenuIcon>,
+    label: &str,
+    enabled: bool,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let next_id = ui.next_auto_id();
+    let is_open = enabled
+        && MenuState::from_ui(ui, |state, _| {
+            state.open_item == Some(SubMenu::id_from_widget_id(next_id))
+        });
+    let resp = paint_menu_row(ui, tex_id, icon, label, "", enabled, None, is_open, true);
+    if enabled {
+        SubMenu::new().show(ui, &resp, add_contents);
+    }
 }
 
 impl AppShell {
@@ -114,49 +346,27 @@ impl AppShell {
             let mut cmd_to_run: Option<&'static str> = None;
             let mut recent_clicked: Option<(PathBuf, bool)> = None;
 
+            // 1. FILE MENU (Exact 14 items matching FILE-MENU-SPEC)
             ui.menu_button(self.cached_menu_labels.title(0), |ui| {
-                ui.set_min_width(250.0);
+                ui.set_min_width(270.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
                 let pal = Arc::clone(&self.cached_palette);
-                let tex_id = self.file_menu.ensure_icon_atlas(ui, theme_rev, &pal);
+                let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                 let can_open_from_video = self.can_open_subtitles_from_video();
                 let can_save = self.can_save_subtitles();
 
-                // 1. New Subtitles [Ctrl+N]
                 let lbl_new = self.catalog.get("menu-file-new").unwrap_or("New Subtitles");
-                if file_menu_item(
-                    ui,
-                    tex_id,
-                    FileMenuIcon::NewSubtitles,
-                    lbl_new,
-                    "Ctrl+N",
-                    true,
-                )
-                .clicked()
-                {
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::NewSubtitles), lbl_new, "Ctrl+N", true).clicked() {
                     cmd_to_run = Some("subtitle/new");
                     ui.close();
                 }
 
-                // 2. Open Subtitles... [Ctrl+O]
-                let lbl_open = self
-                    .catalog
-                    .get("menu-file-open")
-                    .unwrap_or("Open Subtitles...");
-                if file_menu_item(
-                    ui,
-                    tex_id,
-                    FileMenuIcon::OpenSubtitles,
-                    lbl_open,
-                    "Ctrl+O",
-                    true,
-                )
-                .clicked()
-                {
+                let lbl_open = self.catalog.get("menu-file-open").unwrap_or("Open Subtitles...");
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::OpenSubtitles), lbl_open, "Ctrl+O", true).clicked() {
                     cmd_to_run = Some("subtitle/open");
                     ui.close();
                 }
 
-                // 3. Open Subtitles with Charset... (+ [OWN] hover tooltip en + vi)
                 let lbl_charset = self
                     .catalog
                     .get("menu-file-open-charset")
@@ -169,10 +379,10 @@ impl AppShell {
                          because an older file is not Unicode or was detected wrongly; \
                          pick the right encoding here.",
                     );
-                if file_menu_item(
+                if styled_menu_item(
                     ui,
                     tex_id,
-                    FileMenuIcon::OpenWithCharset,
+                    Some(MenuIcon::OpenWithCharset),
                     lbl_charset,
                     "",
                     true,
@@ -184,15 +394,14 @@ impl AppShell {
                     ui.close();
                 }
 
-                // 4. Open Subtitles from Video (enabled ONLY when video is loaded AND has >= 1 sub stream)
                 let lbl_from_video = self
                     .catalog
                     .get("menu-file-open-video")
                     .unwrap_or("Open Subtitles from Video");
-                if file_menu_item(
+                if styled_menu_item(
                     ui,
                     tex_id,
-                    FileMenuIcon::OpenFromVideo,
+                    Some(MenuIcon::OpenFromVideo),
                     lbl_from_video,
                     "",
                     can_open_from_video,
@@ -203,15 +412,14 @@ impl AppShell {
                     ui.close();
                 }
 
-                // 5. Open Autosaved Subtitles...
                 let lbl_autosave = self
                     .catalog
                     .get("menu-file-open-autosave")
                     .unwrap_or("Open Autosaved Subtitles...");
-                if file_menu_item(
+                if styled_menu_item(
                     ui,
                     tex_id,
-                    FileMenuIcon::OpenAutosaved,
+                    Some(MenuIcon::OpenAutosaved),
                     lbl_autosave,
                     "",
                     true,
@@ -222,15 +430,11 @@ impl AppShell {
                     ui.close();
                 }
 
-                // 6. Save Subtitles [Ctrl+S] (greyed out when clean or Untitled with no edits)
-                let lbl_save = self
-                    .catalog
-                    .get("menu-file-save")
-                    .unwrap_or("Save Subtitles");
-                if file_menu_item(
+                let lbl_save = self.catalog.get("menu-file-save").unwrap_or("Save Subtitles");
+                if styled_menu_item(
                     ui,
                     tex_id,
-                    FileMenuIcon::SaveSubtitles,
+                    Some(MenuIcon::SaveSubtitles),
                     lbl_save,
                     "Ctrl+S",
                     can_save,
@@ -241,15 +445,14 @@ impl AppShell {
                     ui.close();
                 }
 
-                // 7. Save Subtitles as... [Ctrl+Shift+S]
                 let lbl_save_as = self
                     .catalog
                     .get("menu-file-save-as")
                     .unwrap_or("Save Subtitles as...");
-                if file_menu_item(
+                if styled_menu_item(
                     ui,
                     tex_id,
-                    FileMenuIcon::SaveSubtitlesAs,
+                    Some(MenuIcon::SaveSubtitlesAs),
                     lbl_save_as,
                     "Ctrl+Shift+S",
                     true,
@@ -260,35 +463,14 @@ impl AppShell {
                     ui.close();
                 }
 
-                // 7b. Auto-Save toggle (moved out of Subtitle Edit Box row 3)
-                let auto_save_lbl = self
-                    .catalog
-                    .get("menu-file-auto-save")
-                    .unwrap_or("Auto-Save");
-                let auto_save_tip = self
-                    .catalog
-                    .get("menu-file-auto-save-tooltip")
-                    .unwrap_or(
-                        "Automatically save modified files when closing and mark changes for auto-save.",
-                    );
-                if ui
-                    .checkbox(&mut self.editbox.auto_save, auto_save_lbl)
-                    .on_hover_text(auto_save_tip)
-                    .changed()
-                {
-                    self.settings.general.save_on_close = self.editbox.auto_save;
-                    ui.close();
-                }
-
-                // 8. Export Subtitles...
                 let lbl_export = self
                     .catalog
                     .get("menu-file-export")
                     .unwrap_or("Export Subtitles...");
-                if file_menu_item(
+                if styled_menu_item(
                     ui,
                     tex_id,
-                    FileMenuIcon::ExportSubtitles,
+                    Some(MenuIcon::ExportSubtitles),
                     lbl_export,
                     "",
                     true,
@@ -299,26 +481,20 @@ impl AppShell {
                     ui.close();
                 }
 
-                // 9. Recent > (10 most recently opened subtitle files, newest first)
                 let lbl_recent = self.catalog.get("menu-file-recent").unwrap_or("Recent");
-                ui.menu_button(lbl_recent, |ui| {
+                styled_submenu_button(ui, tex_id, Some(MenuIcon::Recent), lbl_recent, true, |ui| {
+                    ui.set_min_width(220.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
                     let entries = self.file_menu.build_recent_entries();
                     if entries.is_empty() {
                         let empty_lbl = self
                             .catalog
                             .get("menu-file-recent-empty")
                             .unwrap_or("(No recent files)");
-                        ui.add_enabled(false, egui::Button::new(empty_lbl));
+                        let _ = styled_menu_item(ui, None, None, empty_lbl, "", false);
                     } else {
                         for entry in entries {
-                            let text = if entry.exists {
-                                egui::RichText::new(&entry.label)
-                            } else {
-                                egui::RichText::new(&entry.label)
-                                    .color(ui.visuals().weak_text_color())
-                            };
-                            if ui
-                                .button(text)
+                            if styled_menu_item(ui, None, None, &entry.label, "", entry.exists)
                                 .on_hover_text(entry.path.to_string_lossy().as_ref())
                                 .clicked()
                             {
@@ -331,44 +507,34 @@ impl AppShell {
 
                 ui.separator();
 
-                // 10. Properties...
                 let lbl_props = self
                     .catalog
                     .get("menu-file-properties")
                     .unwrap_or("Properties...");
-                if file_menu_item(ui, tex_id, FileMenuIcon::Properties, lbl_props, "", true)
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::Properties), lbl_props, "", true)
                     .clicked()
                 {
                     cmd_to_run = Some("subtitle/properties");
                     ui.close();
                 }
 
-                // 11. Attachments...
                 let lbl_att = self
                     .catalog
                     .get("menu-file-attachments")
                     .unwrap_or("Attachments...");
-                if file_menu_item(ui, tex_id, FileMenuIcon::Attachments, lbl_att, "", true)
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::Attachments), lbl_att, "", true)
                     .clicked()
                 {
                     cmd_to_run = Some("subtitle/attachment");
                     ui.close();
                 }
 
-                // 12. Fonts Collector...
                 let lbl_fonts = self
                     .catalog
                     .get("menu-file-fonts-collector")
                     .unwrap_or("Fonts Collector...");
-                if file_menu_item(
-                    ui,
-                    tex_id,
-                    FileMenuIcon::FontsCollector,
-                    lbl_fonts,
-                    "",
-                    true,
-                )
-                .clicked()
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::FontsCollector), lbl_fonts, "", true)
+                    .clicked()
                 {
                     cmd_to_run = Some("tool/fonts_collector");
                     ui.close();
@@ -376,441 +542,596 @@ impl AppShell {
 
                 ui.separator();
 
-                // 13. New Window
                 let lbl_new_win = self
                     .catalog
                     .get("menu-file-new-window")
                     .unwrap_or("New Window");
-                if file_menu_item(ui, tex_id, FileMenuIcon::NewWindow, lbl_new_win, "", true)
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::NewWindow), lbl_new_win, "", true)
                     .clicked()
                 {
                     cmd_to_run = Some("app/new_window");
                     ui.close();
                 }
 
-                // 14. Exit [Ctrl+Q]
                 let lbl_exit = self.catalog.get("menu-file-exit").unwrap_or("Exit");
-                if file_menu_item(ui, tex_id, FileMenuIcon::Exit, lbl_exit, "Ctrl+Q", true)
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::Exit), lbl_exit, "Ctrl+Q", true)
                     .clicked()
                 {
                     cmd_to_run = Some("app/exit");
                     ui.close();
                 }
             });
+
+            // 2. EDIT MENU (Exact 5 groups)
             ui.menu_button(self.cached_menu_labels.title(1), |ui| {
-                if ui
-                    .button(self.catalog.get("menu-edit-undo").unwrap_or("Undo"))
+                ui.set_min_width(290.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let pal = Arc::clone(&self.cached_palette);
+                let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
+
+                // Group 1: Undo / Redo with dynamic description
+                let can_undo = self.doc.can_undo();
+                let mut undo_buf = String::new();
+                if let Some(desc) = self.doc.undo_description() {
+                    if !self.catalog.format_into(
+                        "menu-edit-undo-named",
+                        &[("action", desc)],
+                        &mut undo_buf,
+                    ) {
+                        undo_buf = format!("Undo {desc}");
+                    }
+                } else {
+                    self.catalog
+                        .get("menu-edit-nothing-undo")
+                        .unwrap_or("Nothing to undo")
+                        .clone_into(&mut undo_buf);
+                }
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::Undo), &undo_buf, "Ctrl+Z", can_undo)
                     .clicked()
                 {
                     cmd_to_run = Some("edit/undo");
                     ui.close();
                 }
-                if ui
-                    .button(self.catalog.get("menu-edit-redo").unwrap_or("Redo"))
+
+                let can_redo = self.doc.can_redo();
+                let mut redo_buf = String::new();
+                if let Some(desc) = self.doc.redo_description() {
+                    if !self.catalog.format_into(
+                        "menu-edit-redo-named",
+                        &[("action", desc)],
+                        &mut redo_buf,
+                    ) {
+                        redo_buf = format!("Redo {desc}");
+                    }
+                } else {
+                    self.catalog
+                        .get("menu-edit-nothing-redo")
+                        .unwrap_or("Nothing to redo")
+                        .clone_into(&mut redo_buf);
+                }
+                if styled_menu_item(ui, tex_id, Some(MenuIcon::Redo), &redo_buf, "Ctrl+Y", can_redo)
                     .clicked()
                 {
                     cmd_to_run = Some("edit/redo");
                     ui.close();
                 }
+
                 ui.separator();
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-edit-paste-over")
-                            .unwrap_or("Paste Lines Over..."),
-                    )
-                    .clicked()
+
+                // Group 2: Find / Find Next & Find and Replace...
+                let find_lbl = self
+                    .catalog
+                    .get("menu-edit-find-next")
+                    .unwrap_or("Find / Find Next");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::Find),
+                    find_lbl,
+                    "Ctrl+F / F3",
+                    true,
+                )
+                .clicked()
                 {
-                    cmd_to_run = Some("edit/line/paste/over");
+                    cmd_to_run = Some("edit/find");
                     ui.close();
                 }
-                ui.menu_button(
-                    self.catalog
-                        .get("menu-edit-join-lines")
-                        .unwrap_or("Join Lines"),
-                    |ui| {
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-edit-join-concat")
-                                    .unwrap_or("Concatenate"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("edit/line/join/concatenate");
-                            ui.close();
-                        }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-edit-join-keep-first")
-                                    .unwrap_or("Keep First"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("edit/line/join/keep_first");
-                            ui.close();
-                        }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-edit-join-karaoke")
-                                    .unwrap_or("As Karaoke"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("edit/line/join/as_karaoke");
-                            ui.close();
-                        }
-                    },
-                );
-                ui.menu_button(
-                    self.catalog
-                        .get("menu-edit-split-line")
-                        .unwrap_or("Split Line"),
-                    |ui| {
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-edit-split-cursor")
-                                    .unwrap_or("At Cursor (Estimate Times)"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("edit/line/split/estimate");
-                            ui.close();
-                        }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-edit-split-newline")
-                                    .unwrap_or("By \\N Line Break"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("edit/line/split/by_newline");
-                            ui.close();
-                        }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-edit-split-karaoke")
-                                    .unwrap_or("By Karaoke"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("edit/line/split/by_karaoke");
-                            ui.close();
-                        }
-                    },
-                );
-                ui.separator();
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-edit-find-replace")
-                            .unwrap_or("Find and Replace..."),
-                    )
-                    .clicked()
+                let replace_lbl = self
+                    .catalog
+                    .get("menu-edit-find-replace")
+                    .unwrap_or("Find and Replace...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::FindReplace),
+                    replace_lbl,
+                    "Ctrl+H",
+                    true,
+                )
+                .clicked()
                 {
                     cmd_to_run = Some("edit/find_replace");
                     ui.close();
                 }
+
                 ui.separator();
-                ui.checkbox(
+
+                // Group 3: Spell Check (checked true by default) + Tone Marks
+                let spell_lbl = self
+                    .catalog
+                    .get("menu-edit-spellcheck")
+                    .unwrap_or("Spell Check");
+                let _ = styled_menu_checkbox(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SpellCheck),
                     &mut self.settings.spellcheck.enabled,
-                    self.catalog
-                        .get("menu-edit-spellcheck")
-                        .unwrap_or("Spell Check"),
+                    spell_lbl,
+                    true,
                 );
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-edit-normalize-tones")
-                            .unwrap_or("Normalize tone marks"),
-                    )
-                    .clicked()
+                let norm_all_lbl = self
+                    .catalog
+                    .get("menu-edit-normalize-tones")
+                    .unwrap_or("Normalize tone marks");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::NormalizeToneMarks),
+                    norm_all_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
                 {
                     cmd_to_run = Some("edit/normalize_tone_marks");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-edit-normalize-tones-sel")
-                            .unwrap_or("Normalize tone marks (selected lines)"),
-                    )
-                    .clicked()
+                let norm_sel_lbl = self
+                    .catalog
+                    .get("menu-edit-normalize-tones-sel")
+                    .unwrap_or("Normalize tone marks (selected lines)");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::NormalizeToneMarksSelected),
+                    norm_sel_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
                 {
                     cmd_to_run = Some("edit/normalize_tone_marks_selection");
                     ui.close();
                 }
+
+                ui.separator();
+
+                // Group 4: Select Lines by Style / Quick / Clean Whitespace
+                let sel_style_dlg_lbl = self
+                    .catalog
+                    .get("menu-sub-hlouis-select-dlg")
+                    .unwrap_or("Select Lines by Style...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SelectByStyle),
+                    sel_style_dlg_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("hlouis/select_by_style_dialog");
+                    ui.close();
+                }
+                let sel_style_quick_lbl = self
+                    .catalog
+                    .get("menu-sub-hlouis-select-quick")
+                    .unwrap_or("Select Lines by Style (Quick)");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SelectByStyleQuick),
+                    sel_style_quick_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("hlouis/select_by_style");
+                    ui.close();
+                }
+                let clean_ws_lbl = self
+                    .catalog
+                    .get("menu-sub-hlouis-clean")
+                    .unwrap_or("Clean Whitespace & Line Break...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::CleanWhitespace),
+                    clean_ws_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("hlouis/clean_whitespace");
+                    ui.close();
+                }
+
+                ui.separator();
+
+                // Group 5: Auto-Save alone at bottom
+                let auto_save_lbl = self
+                    .catalog
+                    .get("menu-file-auto-save")
+                    .unwrap_or("Auto-Save");
+                let auto_save_tip = self
+                    .catalog
+                    .get("menu-file-auto-save-tooltip")
+                    .unwrap_or(
+                        "Automatically save modified files when closing and mark changes for auto-save.",
+                    );
+                let (as_changed, as_resp) = styled_menu_checkbox(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::AutoSave),
+                    &mut self.editbox.auto_save,
+                    auto_save_lbl,
+                    true,
+                );
+                let _ = as_resp.on_hover_text(auto_save_tip);
+                if as_changed {
+                    self.settings.general.save_on_close = self.editbox.auto_save;
+                    ui.close();
+                }
             });
+
+            // 3. SUBTITLE MENU (Exact 3 groups)
             ui.menu_button(self.cached_menu_labels.title(2), |ui| {
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-sub-styles-manager")
-                            .unwrap_or("Styles Manager..."),
-                    )
-                    .clicked()
+                ui.set_min_width(275.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let pal = Arc::clone(&self.cached_palette);
+                let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
+                let can_open_from_video = self.can_open_subtitles_from_video();
+
+                // Group 1: Styles Manager, Styling Assistant, Translation Assistant, Resample Resolution
+                let styles_mgr_lbl = self
+                    .catalog
+                    .get("menu-sub-styles-manager")
+                    .unwrap_or("Styles Manager...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::StylesManager),
+                    styles_mgr_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
                 {
                     cmd_to_run = Some("tool/styles_manager");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-sub-style-editor")
-                            .unwrap_or("Style Editor..."),
-                    )
-                    .clicked()
+                let styling_asst_lbl = self
+                    .catalog
+                    .get("menu-sub-styling-assistant")
+                    .unwrap_or("Styling Assistant...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::StylingAssistant),
+                    styling_asst_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
                 {
-                    cmd_to_run = Some("tool/style_editor");
+                    cmd_to_run = Some("tool/styling_assistant");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-sub-resample")
-                            .unwrap_or("Resample Resolution..."),
-                    )
-                    .clicked()
+                let trans_asst_lbl = self
+                    .catalog
+                    .get("menu-sub-translation-assistant")
+                    .unwrap_or("Translation Assistant...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::TranslationAssistant),
+                    trans_asst_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("tool/translation_assistant");
+                    ui.close();
+                }
+                let res_lbl = self
+                    .catalog
+                    .get("menu-sub-resample")
+                    .unwrap_or("Resample Resolution...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::ResampleResolution),
+                    res_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
                 {
                     cmd_to_run = Some("tool/resample");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-sub-select-lines")
-                            .unwrap_or("Select Lines..."),
-                    )
-                    .clicked()
-                {
-                    cmd_to_run = Some("tool/line/select");
-                    ui.close();
-                }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-sub-sort-lines")
-                            .unwrap_or("Sort Lines..."),
-                    )
-                    .clicked()
-                {
-                    cmd_to_run = Some("subtitle/sort/dialog");
-                    ui.close();
-                }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-sub-fonts-check")
-                            .unwrap_or("Fonts Check..."),
-                    )
-                    .clicked()
-                {
-                    cmd_to_run = Some("tool/fonts_collector");
-                    ui.close();
-                }
+
                 ui.separator();
-                ui.menu_button("HLouis", |ui| {
-                    if ui
-                        .button(
-                            self.catalog
-                                .get("menu-sub-hlouis-select-quick")
-                                .unwrap_or("Select Lines by Style (Quick)"),
-                        )
-                        .clicked()
-                    {
-                        cmd_to_run = Some("hlouis/select_by_style");
-                        ui.close();
-                    }
-                    if ui
-                        .button(
-                            self.catalog
-                                .get("menu-sub-hlouis-select-dlg")
-                                .unwrap_or("Select Lines by Style..."),
-                        )
-                        .clicked()
-                    {
-                        cmd_to_run = Some("hlouis/select_by_style_dialog");
-                        ui.close();
-                    }
-                    if ui
-                        .button(
-                            self.catalog
-                                .get("menu-sub-hlouis-clean")
-                                .unwrap_or("Clean Whitespace & Line Breaks..."),
-                        )
-                        .clicked()
-                    {
-                        cmd_to_run = Some("hlouis/clean_whitespace");
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                ui.menu_button(
-                    self.catalog
-                        .get("menu-sub-second")
-                        .unwrap_or("Second subtitle"),
+
+                // Group 2: Split Lines (by karaoke), Sort All Lines >, Sort Selected Lines >, Select All
+                let split_kara_lbl = self
+                    .catalog
+                    .get("menu-sub-split-karaoke")
+                    .unwrap_or("Split Lines (by karaoke)");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SplitKaraoke),
+                    split_kara_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("edit/line/split/by_karaoke");
+                    ui.close();
+                }
+
+                let sort_all_lbl = self
+                    .catalog
+                    .get("menu-sub-sort-all")
+                    .unwrap_or("Sort All Lines");
+                styled_submenu_button(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SortAllLines),
+                    sort_all_lbl,
+                    true,
                     |ui| {
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-sub-second-open")
-                                    .unwrap_or("Open..."),
-                            )
-                            .clicked()
+                        ui.set_min_width(180.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (key, fb, cmd) in [
+                            ("menu-sort-start", "Start Time", "subtitle/sort/start"),
+                            ("menu-sort-end", "End Time", "subtitle/sort/end"),
+                            ("menu-sort-style", "Style Name", "subtitle/sort/style"),
+                            ("menu-sort-actor", "Actor Name", "subtitle/sort/actor"),
+                            ("menu-sort-effect", "Effect", "subtitle/sort/effect"),
+                            ("menu-sort-layer", "Layer", "subtitle/sort/layer"),
+                        ] {
+                            let lbl = self.catalog.get(key).unwrap_or(fb);
+                            if styled_menu_item(ui, None, None, lbl, "", true).clicked() {
+                                cmd_to_run = Some(cmd);
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+
+                let sort_sel_lbl = self
+                    .catalog
+                    .get("menu-sub-sort-selected")
+                    .unwrap_or("Sort Selected Lines");
+                let has_sel = !self.doc.selection().is_empty();
+                styled_submenu_button(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SortSelectedLines),
+                    sort_sel_lbl,
+                    has_sel,
+                    |ui| {
+                        ui.set_min_width(180.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (key, fb, cmd) in [
+                            ("menu-sort-start", "Start Time", "subtitle/sort/selected/start"),
+                            ("menu-sort-end", "End Time", "subtitle/sort/selected/end"),
+                            ("menu-sort-style", "Style Name", "subtitle/sort/selected/style"),
+                            ("menu-sort-actor", "Actor Name", "subtitle/sort/selected/actor"),
+                            ("menu-sort-effect", "Effect", "subtitle/sort/selected/effect"),
+                            ("menu-sort-layer", "Layer", "subtitle/sort/selected/layer"),
+                        ] {
+                            let lbl = self.catalog.get(key).unwrap_or(fb);
+                            if styled_menu_item(ui, None, None, lbl, "", true).clicked() {
+                                cmd_to_run = Some(cmd);
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+
+                let select_all_lbl = self
+                    .catalog
+                    .get("menu-sub-select-all")
+                    .unwrap_or("Select All");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SelectAll),
+                    select_all_lbl,
+                    "Ctrl+A",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("subtitle/select/all");
+                    ui.close();
+                }
+
+                ui.separator();
+
+                // Group 3: Flattened Second Subtitle items
+                let sec_open_lbl = self
+                    .catalog
+                    .get("menu-sub-second-open-full")
+                    .unwrap_or("Open Second Subtitle...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SecondSubOpen),
+                    sec_open_lbl,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("subtitle/second/open");
+                    ui.close();
+                }
+
+                let sec_vid_lbl = self
+                    .catalog
+                    .get("menu-sub-second-open-video-full")
+                    .unwrap_or("Open Second Subtitle from Video...");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SecondSubFromVideo),
+                    sec_vid_lbl,
+                    "",
+                    can_open_from_video,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("subtitle/second/open_video");
+                    ui.close();
+                }
+
+                let sec_mode_lbl = self
+                    .catalog
+                    .get("menu-sub-second-mode-full")
+                    .unwrap_or("Mode Second Subtitle");
+                styled_submenu_button(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SecondSubMode),
+                    sec_mode_lbl,
+                    true,
+                    |ui| {
+                        ui.set_min_width(190.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        let mut ref_checked = !self.second_sub_ui.editable;
+                        let second_ref_lbl = self
+                            .catalog
+                            .get("menu-sub-second-ref")
+                            .unwrap_or("Reference only");
+                        if styled_menu_checkbox(
+                            ui,
+                            None,
+                            None,
+                            &mut ref_checked,
+                            second_ref_lbl,
+                            true,
+                        )
+                        .0
                         {
-                            cmd_to_run = Some("subtitle/second/open");
+                            cmd_to_run = Some("subtitle/second/mode_reference");
                             ui.close();
                         }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-sub-second-open-mkv")
-                                    .unwrap_or("Open from Video (MKV)..."),
-                            )
-                            .clicked()
+                        let mut edit_checked = self.second_sub_ui.editable;
+                        let edit_lbl = self
+                            .catalog
+                            .get("menu-sub-second-edit")
+                            .unwrap_or("Editable");
+                        if styled_menu_checkbox(ui, None, None, &mut edit_checked, edit_lbl, true)
+                            .0
                         {
-                            cmd_to_run = Some("subtitle/second/open_video");
-                            ui.close();
-                        }
-                        ui.menu_button(
-                            self.catalog.get("menu-sub-second-mode").unwrap_or("Mode"),
-                            |ui| {
-                                if ui
-                                    .selectable_label(
-                                        !self.second_sub_ui.editable,
-                                        self.catalog
-                                            .get("menu-sub-second-ref")
-                                            .unwrap_or("Reference only"),
-                                    )
-                                    .clicked()
-                                {
-                                    cmd_to_run = Some("subtitle/second/mode_reference");
-                                    ui.close();
-                                }
-                                if ui
-                                    .selectable_label(
-                                        self.second_sub_ui.editable,
-                                        self.catalog
-                                            .get("menu-sub-second-edit")
-                                            .unwrap_or("Editable"),
-                                    )
-                                    .clicked()
-                                {
-                                    cmd_to_run = Some("subtitle/second/mode_editable");
-                                    ui.close();
-                                }
-                            },
-                        );
-                        if ui
-                            .add_enabled(
-                                self.second_sub_ui.open && self.second_sub_ui.editable,
-                                egui::Button::new(
-                                    self.catalog
-                                        .get("menu-sub-second-save")
-                                        .unwrap_or("Save second subtitle"),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("subtitle/second/save");
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(
-                                self.second_sub_ui.open,
-                                egui::Button::new(self.catalog.get("btn-close").unwrap_or("Close")),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("subtitle/second/close");
+                            cmd_to_run = Some("subtitle/second/mode_editable");
                             ui.close();
                         }
                     },
                 );
-            });
-            ui.menu_button(self.cached_menu_labels.title(3), |ui| {
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-time-shift")
-                            .unwrap_or("Shift Times..."),
-                    )
-                    .clicked()
+
+                let sec_close_lbl = self
+                    .catalog
+                    .get("menu-sub-second-close-full")
+                    .unwrap_or("Close Second Subtitle");
+                if styled_menu_item(
+                    ui,
+                    tex_id,
+                    Some(MenuIcon::SecondSubClose),
+                    sec_close_lbl,
+                    "",
+                    self.second_sub_ui.open,
+                )
+                .clicked()
                 {
+                    cmd_to_run = Some("subtitle/second/close");
+                    ui.close();
+                }
+            });
+
+            // 4. TIMING MENU (Uniform airy spacing)
+            ui.menu_button(self.cached_menu_labels.title(3), |ui| {
+                ui.set_min_width(230.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let shift_lbl = self
+                    .catalog
+                    .get("menu-time-shift")
+                    .unwrap_or("Shift Times...");
+                if styled_menu_item(ui, None, None, shift_lbl, "Ctrl+I", true).clicked() {
                     cmd_to_run = Some("time/shift");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-time-tpp")
-                            .unwrap_or("Timing Post-Processor..."),
-                    )
-                    .clicked()
-                {
+                let tpp_lbl = self
+                    .catalog
+                    .get("menu-time-tpp")
+                    .unwrap_or("Timing Post-Processor...");
+                if styled_menu_item(ui, None, None, tpp_lbl, "", true).clicked() {
                     cmd_to_run = Some("tool/timing_processor");
                     ui.close();
                 }
                 ui.separator();
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-time-jump-speech")
-                            .unwrap_or("Jump to Next Speech"),
-                    )
-                    .clicked()
-                {
+                let jump_lbl = self
+                    .catalog
+                    .get("menu-time-jump-speech")
+                    .unwrap_or("Jump to Next Speech");
+                if styled_menu_item(ui, None, None, jump_lbl, "", true).clicked() {
                     cmd_to_run = Some("timing/jump_to_next_speech");
                     ui.close();
                 }
             });
+
+            // 5. VIDEO MENU (Uniform airy spacing; Zoom presets capped at 100%)
             ui.menu_button(self.cached_menu_labels.title(4), |ui| {
-                if ui
-                    .button(self.catalog.get("menu-vid-open").unwrap_or("Open Video..."))
-                    .clicked()
-                {
+                ui.set_min_width(255.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let vopen_lbl = self.catalog.get("menu-vid-open").unwrap_or("Open Video...");
+                if styled_menu_item(ui, None, None, vopen_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/open");
                     ui.close();
                 }
-                if ui
-                    .button(self.catalog.get("menu-vid-close").unwrap_or("Close Video"))
-                    .clicked()
-                {
+                let vclose_lbl = self.catalog.get("menu-vid-close").unwrap_or("Close Video");
+                if styled_menu_item(ui, None, None, vclose_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/close");
                     ui.close();
                 }
                 ui.separator();
-                if ui
-                    .button(self.catalog.get("menu-vid-jump").unwrap_or("Jump To..."))
-                    .clicked()
-                {
+                let vjump_lbl = self.catalog.get("menu-vid-jump").unwrap_or("Jump To...");
+                if styled_menu_item(ui, None, None, vjump_lbl, "Ctrl+G", true).clicked() {
                     cmd_to_run = Some("video/jump");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-vid-details")
-                            .unwrap_or("Video Details..."),
-                    )
-                    .clicked()
-                {
+                let vdet_lbl = self
+                    .catalog
+                    .get("menu-vid-details")
+                    .unwrap_or("Video Details...");
+                if styled_menu_item(ui, None, None, vdet_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/details");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-vid-ycbcr")
-                            .unwrap_or("Check YCbCr Matrix..."),
-                    )
-                    .clicked()
-                {
+                let vyc_lbl = self
+                    .catalog
+                    .get("menu-vid-ycbcr")
+                    .unwrap_or("Check YCbCr Matrix...");
+                if styled_menu_item(ui, None, None, vyc_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/ycbcr_check");
                     ui.close();
                 }
@@ -823,89 +1144,74 @@ impl AppShell {
                         .get("menu-vid-detach")
                         .unwrap_or("Detach Video")
                 };
-                if ui.button(detach_lbl).clicked() {
+                if styled_menu_item(ui, None, None, detach_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/detach");
                     ui.close();
                 }
                 ui.separator();
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-vid-kf-open")
-                            .unwrap_or("Open Keyframes..."),
-                    )
-                    .clicked()
-                {
+                let kf_open_lbl = self
+                    .catalog
+                    .get("menu-vid-kf-open")
+                    .unwrap_or("Open Keyframes...");
+                if styled_menu_item(ui, None, None, kf_open_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/keyframes/open");
                     ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        !self.loaded_keyframes.is_empty(),
-                        egui::Button::new(
-                            self.catalog
-                                .get("menu-vid-kf-save")
-                                .unwrap_or("Save Keyframes..."),
-                        ),
-                    )
+                let kf_save_lbl = self
+                    .catalog
+                    .get("menu-vid-kf-save")
+                    .unwrap_or("Save Keyframes...");
+                if styled_menu_item(ui, None, None, kf_save_lbl, "", !self.loaded_keyframes.is_empty())
                     .clicked()
                 {
                     cmd_to_run = Some("video/keyframes/save");
                     ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        !self.loaded_keyframes.is_empty() || self.keyframes_path.is_some(),
-                        egui::Button::new(
-                            self.catalog
-                                .get("menu-vid-kf-close")
-                                .unwrap_or("Close Keyframes"),
-                        ),
-                    )
-                    .clicked()
+                let kf_close_lbl = self
+                    .catalog
+                    .get("menu-vid-kf-close")
+                    .unwrap_or("Close Keyframes");
+                if styled_menu_item(
+                    ui,
+                    None,
+                    None,
+                    kf_close_lbl,
+                    "",
+                    !self.loaded_keyframes.is_empty() || self.keyframes_path.is_some(),
+                )
+                .clicked()
                 {
                     cmd_to_run = Some("video/keyframes/close");
                     ui.close();
                 }
                 ui.separator();
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-vid-tc-open")
-                            .unwrap_or("Open Timecodes..."),
-                    )
-                    .clicked()
-                {
+                let tc_open_lbl = self
+                    .catalog
+                    .get("menu-vid-tc-open")
+                    .unwrap_or("Open Timecodes...");
+                if styled_menu_item(ui, None, None, tc_open_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/timecodes/open");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-vid-tc-save")
-                            .unwrap_or("Save Timecodes..."),
-                    )
-                    .clicked()
-                {
+                let tc_save_lbl = self
+                    .catalog
+                    .get("menu-vid-tc-save")
+                    .unwrap_or("Save Timecodes...");
+                if styled_menu_item(ui, None, None, tc_save_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/timecodes/save");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-vid-tc-close")
-                            .unwrap_or("Close Timecodes"),
-                    )
-                    .clicked()
-                {
+                let tc_close_lbl = self
+                    .catalog
+                    .get("menu-vid-tc-close")
+                    .unwrap_or("Close Timecodes");
+                if styled_menu_item(ui, None, None, tc_close_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/timecodes/close");
                     ui.close();
                 }
                 ui.separator();
-                if ui
-                    .button(self.catalog.get("menu-vid-zoom-fit").unwrap_or("Zoom Fit"))
-                    .clicked()
-                {
+                let zfit_lbl = self.catalog.get("menu-vid-zoom-fit").unwrap_or("Zoom Fit");
+                if styled_menu_item(ui, None, None, zfit_lbl, "", true).clicked() {
                     self.video.zoom_mode = ui_video::ZoomMode::Fit;
                     self.video_split = VideoSplit::Auto;
                     ui.close();
@@ -917,10 +1223,9 @@ impl AppShell {
                     (500, "50%"),
                     (750, "75%"),
                     (1000, "100%"),
-                    (1500, "150%"),
-                    (2000, "200%"),
                 ] {
-                    if ui.button(format!("{zoom_pfx} {label}")).clicked() {
+                    let row_lbl = format!("{zoom_pfx} {label}");
+                    if styled_menu_item(ui, None, None, &row_lbl, "", true).clicked() {
                         self.video.zoom_tenths = tenths;
                         self.video.zoom_mode = ui_video::ZoomMode::Fixed;
                         self.video_split = VideoSplit::Auto;
@@ -929,193 +1234,159 @@ impl AppShell {
                 }
                 ui.separator();
                 let mut sd_enabled = self.settings.video.scene_detection;
-                if ui
-                    .checkbox(
-                        &mut sd_enabled,
-                        self.catalog
-                            .get("menu-vid-scene-detect")
-                            .unwrap_or("Background Scene Detection"),
-                    )
-                    .changed()
-                {
+                let sd_lbl = self
+                    .catalog
+                    .get("menu-vid-scene-detect")
+                    .unwrap_or("Background Scene Detection");
+                if styled_menu_checkbox(ui, None, None, &mut sd_enabled, sd_lbl, true).0 {
                     cmd_to_run = Some("video/scene_detection/toggle");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-vid-align")
-                            .unwrap_or("Align Subtitle to Video"),
-                    )
-                    .clicked()
-                {
+                let align_lbl = self
+                    .catalog
+                    .get("menu-vid-align")
+                    .unwrap_or("Align Subtitle to Video");
+                if styled_menu_item(ui, None, None, align_lbl, "", true).clicked() {
                     cmd_to_run = Some("video/align");
                     ui.close();
                 }
             });
+
+            // 6. AUDIO MENU (Uniform airy spacing)
             ui.menu_button(self.cached_menu_labels.title(5), |ui| {
-                if ui
-                    .button(self.catalog.get("menu-aud-open").unwrap_or("Open Audio..."))
-                    .clicked()
-                {
+                ui.set_min_width(235.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let aopen_lbl = self.catalog.get("menu-aud-open").unwrap_or("Open Audio...");
+                if styled_menu_item(ui, None, None, aopen_lbl, "", true).clicked() {
                     cmd_to_run = Some("audio/open");
                     ui.close();
                 }
-                if ui
-                    .button(self.catalog.get("menu-aud-close").unwrap_or("Close Audio"))
-                    .clicked()
-                {
+                let aclose_lbl = self.catalog.get("menu-aud-close").unwrap_or("Close Audio");
+                if styled_menu_item(ui, None, None, aclose_lbl, "", true).clicked() {
                     cmd_to_run = Some("audio/close");
                     ui.close();
                 }
                 ui.separator();
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-aud-waveform")
-                            .unwrap_or("Waveform Mode"),
-                    )
-                    .clicked()
-                {
+                let wf_lbl = self
+                    .catalog
+                    .get("menu-aud-waveform")
+                    .unwrap_or("Waveform Mode");
+                if styled_menu_item(ui, None, None, wf_lbl, "", true).clicked() {
                     self.audio.spectrum_mode = false;
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-aud-spectrum")
-                            .unwrap_or("Spectrum Mode"),
-                    )
-                    .clicked()
-                {
+                let sp_lbl = self
+                    .catalog
+                    .get("menu-aud-spectrum")
+                    .unwrap_or("Spectrum Mode");
+                if styled_menu_item(ui, None, None, sp_lbl, "", true).clicked() {
                     self.audio.spectrum_mode = true;
                     ui.close();
                 }
                 ui.separator();
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-aud-karaoke")
-                            .unwrap_or("Toggle Karaoke Mode"),
-                    )
-                    .clicked()
-                {
-                    self.audio.karaoke_mode = !self.audio.karaoke_mode;
+                let mut kara_checked = self.audio.karaoke_mode;
+                let kara_lbl = self
+                    .catalog
+                    .get("menu-aud-karaoke")
+                    .unwrap_or("Toggle Karaoke Mode");
+                if styled_menu_checkbox(ui, None, None, &mut kara_checked, kara_lbl, true).0 {
+                    self.audio.karaoke_mode = kara_checked;
                     ui.close();
                 }
                 ui.separator();
-                ui.menu_button(
-                    self.catalog
-                        .get("menu-playback-speed")
-                        .unwrap_or("Playback Speed"),
-                    |ui| {
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-playback-speed-up")
-                                    .unwrap_or("Speed Up"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("playback/speed_up");
-                            ui.close();
-                        }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-playback-speed-down")
-                                    .unwrap_or("Speed Down"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("playback/speed_down");
-                            ui.close();
-                        }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-playback-speed-reset")
-                                    .unwrap_or("Reset Speed (1.0x)"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("playback/speed_reset");
-                            ui.close();
-                        }
-                    },
-                );
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-audio-equalizer")
-                            .unwrap_or("Audio Equalizer..."),
-                    )
-                    .clicked()
-                {
+                let spd_menu_lbl = self
+                    .catalog
+                    .get("menu-playback-speed")
+                    .unwrap_or("Playback Speed");
+                styled_submenu_button(ui, None, None, spd_menu_lbl, true, |ui| {
+                    ui.set_min_width(195.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let up_lbl = self
+                        .catalog
+                        .get("menu-playback-speed-up")
+                        .unwrap_or("Speed Up");
+                    if styled_menu_item(ui, None, None, up_lbl, "Ctrl+]", true).clicked() {
+                        cmd_to_run = Some("playback/speed_up");
+                        ui.close();
+                    }
+                    let dn_lbl = self
+                        .catalog
+                        .get("menu-playback-speed-down")
+                        .unwrap_or("Speed Down");
+                    if styled_menu_item(ui, None, None, dn_lbl, "Ctrl+[", true).clicked() {
+                        cmd_to_run = Some("playback/speed_down");
+                        ui.close();
+                    }
+                    let rs_lbl = self
+                        .catalog
+                        .get("menu-playback-speed-reset")
+                        .unwrap_or("Reset Speed (1.0x)");
+                    if styled_menu_item(ui, None, None, rs_lbl, "Ctrl+0", true).clicked() {
+                        cmd_to_run = Some("playback/speed_reset");
+                        ui.close();
+                    }
+                });
+                let eq_lbl = self
+                    .catalog
+                    .get("menu-audio-equalizer")
+                    .unwrap_or("Audio Equalizer...");
+                if styled_menu_item(ui, None, None, eq_lbl, "", true).clicked() {
                     cmd_to_run = Some("audio/equalizer");
                     ui.close();
                 }
             });
+
+            // 7. AUTOMATION MENU (Uniform airy spacing)
             ui.menu_button(self.cached_menu_labels.title(6), |ui| {
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-auto-kara-templater")
-                            .unwrap_or("Apply Karaoke Template..."),
-                    )
-                    .clicked()
-                {
+                ui.set_min_width(240.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let kt_lbl = self
+                    .catalog
+                    .get("menu-auto-kara-templater")
+                    .unwrap_or("Apply Karaoke Template...");
+                if styled_menu_item(ui, None, None, kt_lbl, "", true).clicked() {
                     cmd_to_run = Some("automation/kara_templater");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-auto-doctor")
-                            .unwrap_or("Template Doctor..."),
-                    )
-                    .clicked()
-                {
+                let td_lbl = self
+                    .catalog
+                    .get("menu-auto-doctor")
+                    .unwrap_or("Template Doctor...");
+                if styled_menu_item(ui, None, None, td_lbl, "", true).clicked() {
                     cmd_to_run = Some("automation/template_doctor");
                     ui.close();
                 }
             });
+
+            // 8. VIEW MENU (Uniform airy spacing)
             let mut next_theme: Option<ThemeSpec> = None;
             let mut next_locale: Option<Locale> = None;
             ui.menu_button(self.cached_menu_labels.title(7), |ui| {
-                if ui
-                    .button(self.catalog.get("menu-view-full").unwrap_or("Full View"))
-                    .clicked()
-                {
+                ui.set_min_width(225.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let view_full_lbl = self.catalog.get("menu-view-full").unwrap_or("Full View");
+                if styled_menu_item(ui, None, None, view_full_lbl, "", true).clicked() {
                     cmd_to_run = Some("app/display/full");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-view-standard")
-                            .unwrap_or("Video & Subs"),
-                    )
-                    .clicked()
-                {
+                let view_video_subs_lbl = self
+                    .catalog
+                    .get("menu-view-standard")
+                    .unwrap_or("Video & Subs");
+                if styled_menu_item(ui, None, None, view_video_subs_lbl, "", true).clicked() {
                     cmd_to_run = Some("app/display/standard");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-view-audio-subs")
-                            .unwrap_or("Audio & Subs"),
-                    )
-                    .clicked()
-                {
+                let view_audio_subs_lbl = self
+                    .catalog
+                    .get("menu-view-audio-subs")
+                    .unwrap_or("Audio & Subs");
+                if styled_menu_item(ui, None, None, view_audio_subs_lbl, "", true).clicked() {
                     cmd_to_run = Some("app/display/audio_subs");
                     ui.close();
                 }
-                if ui
-                    .button(self.catalog.get("menu-view-subs").unwrap_or("Subs Only"))
-                    .clicked()
-                {
+                let view_subs_only_lbl = self.catalog.get("menu-view-subs").unwrap_or("Subs Only");
+                if styled_menu_item(ui, None, None, view_subs_only_lbl, "", true).clicked() {
                     cmd_to_run = Some("app/display/subs");
                     ui.close();
                 }
@@ -1125,223 +1396,199 @@ impl AppShell {
                     .catalog
                     .get("menu-view-line-filter")
                     .unwrap_or("Line Filter");
-                ui.menu_button(filter_menu_lbl, |ui| {
+                styled_submenu_button(ui, None, None, filter_menu_lbl, true, |ui| {
+                    ui.set_min_width(180.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let mut all_chk = cur_filter == ui_grid::LineFilter::All;
                     let all_lbl = self
                         .catalog
                         .get("menu-view-line-filter-all")
                         .unwrap_or("All Lines");
-                    if ui
-                        .selectable_label(cur_filter == ui_grid::LineFilter::All, all_lbl)
-                        .clicked()
-                    {
+                    if styled_menu_checkbox(ui, None, None, &mut all_chk, all_lbl, true).0 {
                         cmd_to_run = Some("view/filter/all");
                         ui.close();
                     }
+                    let mut dlg_chk = cur_filter == ui_grid::LineFilter::Dialogue;
                     let dlg_lbl = self
                         .catalog
                         .get("menu-view-line-filter-dialogue")
                         .unwrap_or("Dialogue Only");
-                    if ui
-                        .selectable_label(cur_filter == ui_grid::LineFilter::Dialogue, dlg_lbl)
-                        .clicked()
-                    {
+                    if styled_menu_checkbox(ui, None, None, &mut dlg_chk, dlg_lbl, true).0 {
                         cmd_to_run = Some("view/filter/dialogue");
                         ui.close();
                     }
+                    let mut kara_chk = cur_filter == ui_grid::LineFilter::Karaoke;
                     let kara_lbl = self
                         .catalog
                         .get("menu-view-line-filter-karaoke")
                         .unwrap_or("Karaoke Only");
-                    if ui
-                        .selectable_label(cur_filter == ui_grid::LineFilter::Karaoke, kara_lbl)
-                        .clicked()
-                    {
+                    if styled_menu_checkbox(ui, None, None, &mut kara_chk, kara_lbl, true).0 {
                         cmd_to_run = Some("view/filter/karaoke");
                         ui.close();
                     }
                 });
-                ui.menu_button(
-                    self.catalog
-                        .get("menu-view-layout-presets")
-                        .unwrap_or("Layout Presets"),
-                    |ui| {
-                        let names: Vec<(String, bool)> = self
-                            .layout_presets
-                            .presets
-                            .iter()
-                            .map(|p| (p.name.clone(), p.builtin))
-                            .collect();
-                        let del_lbl = self.catalog.get("btn-delete").unwrap_or("Delete");
-                        for (name, builtin) in names {
-                            ui.horizontal(|ui| {
-                                let active = self.layout_presets.active_preset == name;
-                                if ui.selectable_label(active, &name).clicked() {
-                                    let _ = self
-                                        .layout_presets
-                                        .apply_preset(&name, &mut self.layout_state);
-                                    ui.close();
-                                }
-                                if !builtin && ui.small_button(del_lbl).clicked() {
-                                    let _ = self.layout_presets.delete_preset(&name);
-                                }
-                            });
-                        }
-                        ui.separator();
+                let presets_lbl = self
+                    .catalog
+                    .get("menu-view-layout-presets")
+                    .unwrap_or("Layout Presets");
+                styled_submenu_button(ui, None, None, presets_lbl, true, |ui| {
+                    ui.set_min_width(210.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let names: Vec<(String, bool)> = self
+                        .layout_presets
+                        .presets
+                        .iter()
+                        .map(|p| (p.name.clone(), p.builtin))
+                        .collect();
+                    let del_lbl = self.catalog.get("btn-delete").unwrap_or("Delete");
+                    for (name, builtin) in names {
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut self.layout_presets.new_preset_name,
-                                )
+                            let active = self.layout_presets.active_preset == name;
+                            if ui.selectable_label(active, &name).clicked() {
+                                let _ = self
+                                    .layout_presets
+                                    .apply_preset(&name, &mut self.layout_state);
+                                ui.close();
+                            }
+                            if !builtin && ui.small_button(del_lbl).clicked() {
+                                let _ = self.layout_presets.delete_preset(&name);
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.layout_presets.new_preset_name)
                                 .hint_text(
                                     self.catalog
                                         .get("menu-view-preset-hint")
                                         .unwrap_or("Preset name..."),
                                 )
                                 .desired_width(110.0),
-                            );
-                            if ui
-                                .button(self.catalog.get("btn-save").unwrap_or("Save"))
-                                .clicked()
-                            {
-                                let n = self.layout_presets.new_preset_name.clone();
-                                if self.layout_presets.save_preset(&n, self.layout_state) {
-                                    self.layout_presets.new_preset_name.clear();
-                                }
+                        );
+                        if ui
+                            .button(self.catalog.get("btn-save").unwrap_or("Save"))
+                            .clicked()
+                        {
+                            let n = self.layout_presets.new_preset_name.clone();
+                            if self.layout_presets.save_preset(&n, self.layout_state) {
+                                self.layout_presets.new_preset_name.clear();
                             }
+                        }
+                    });
+                    let rst_lbl = self
+                        .catalog
+                        .get("menu-view-reset-layout")
+                        .unwrap_or("Reset Classic 3.2.2");
+                    if styled_menu_item(ui, None, None, rst_lbl, "", true).clicked() {
+                        cmd_to_run = Some("app/layout/reset");
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                let theme_lbl = self.catalog.get("menu-view-theme").unwrap_or("Theme");
+                styled_submenu_button(ui, None, None, theme_lbl, true, |ui| {
+                    ui.set_min_width(195.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let light_lbl = self.catalog.get("theme-light").unwrap_or("Light");
+                    if styled_menu_item(ui, None, None, light_lbl, "", true).clicked() {
+                        self.settings.appearance.theme_mode = ThemeMode::Light;
+                        next_theme = Some(ThemeSpec::Light);
+                        ui.close();
+                    }
+                    let dark_lbl = self.catalog.get("theme-dark").unwrap_or("Dark");
+                    if styled_menu_item(ui, None, None, dark_lbl, "", true).clicked() {
+                        self.settings.appearance.theme_mode = ThemeMode::Dark;
+                        next_theme = Some(ThemeSpec::Dark);
+                        ui.close();
+                    }
+                    let eye_light_lbl = self
+                        .catalog
+                        .get("theme-eye-light")
+                        .unwrap_or("Eye Comfort Light");
+                    if styled_menu_item(ui, None, None, eye_light_lbl, "", true).clicked() {
+                        self.settings.appearance.theme_mode = ThemeMode::EyeComfortLight;
+                        next_theme = Some(ThemeSpec::EyeComfort {
+                            base: BaseTheme::Light,
+                            strength: self.settings.appearance.eye_comfort_strength,
                         });
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("menu-view-reset-layout")
-                                    .unwrap_or("Reset Classic 3.2.2"),
-                            )
-                            .clicked()
-                        {
-                            cmd_to_run = Some("app/layout/reset");
-                            ui.close();
+                        ui.close();
+                    }
+                    let eye_dark_lbl = self
+                        .catalog
+                        .get("theme-eye-dark")
+                        .unwrap_or("Eye Comfort Dark");
+                    if styled_menu_item(ui, None, None, eye_dark_lbl, "", true).clicked() {
+                        self.settings.appearance.theme_mode = ThemeMode::EyeComfortDark;
+                        next_theme = Some(ThemeSpec::EyeComfort {
+                            base: BaseTheme::Dark,
+                            strength: self.settings.appearance.eye_comfort_strength,
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    let mut strength = self.settings.appearance.eye_comfort_strength;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut strength, 0..=100)
+                                .text(
+                                    self.catalog
+                                        .get("theme-eye-comfort")
+                                        .unwrap_or("Eye Comfort"),
+                                )
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        self.settings.appearance.eye_comfort_strength = strength;
+                        if let ThemeSpec::EyeComfort { base, .. } = self.theme.spec() {
+                            next_theme = Some(ThemeSpec::EyeComfort { base, strength });
                         }
-                    },
-                );
+                    }
+                });
+                let lang_lbl = self.catalog.get("menu-view-language").unwrap_or("Language");
+                styled_submenu_button(ui, None, None, lang_lbl, true, |ui| {
+                    ui.set_min_width(160.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    if styled_menu_item(ui, None, None, "English", "", true).clicked() {
+                        next_locale = Some(Locale::En);
+                        ui.close();
+                    }
+                    if styled_menu_item(ui, None, None, "Tiếng Việt", "", true).clicked() {
+                        next_locale = Some(Locale::Vi);
+                        ui.close();
+                    }
+                });
                 ui.separator();
-                ui.menu_button(
-                    self.catalog.get("menu-view-theme").unwrap_or("Theme"),
-                    |ui| {
-                        if ui
-                            .button(self.catalog.get("theme-light").unwrap_or("Light"))
-                            .clicked()
-                        {
-                            self.settings.appearance.theme_mode = ThemeMode::Light;
-                            next_theme = Some(ThemeSpec::Light);
-                            ui.close();
-                        }
-                        if ui
-                            .button(self.catalog.get("theme-dark").unwrap_or("Dark"))
-                            .clicked()
-                        {
-                            self.settings.appearance.theme_mode = ThemeMode::Dark;
-                            next_theme = Some(ThemeSpec::Dark);
-                            ui.close();
-                        }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("theme-eye-light")
-                                    .unwrap_or("Eye Comfort Light"),
-                            )
-                            .clicked()
-                        {
-                            self.settings.appearance.theme_mode = ThemeMode::EyeComfortLight;
-                            next_theme = Some(ThemeSpec::EyeComfort {
-                                base: BaseTheme::Light,
-                                strength: self.settings.appearance.eye_comfort_strength,
-                            });
-                            ui.close();
-                        }
-                        if ui
-                            .button(
-                                self.catalog
-                                    .get("theme-eye-dark")
-                                    .unwrap_or("Eye Comfort Dark"),
-                            )
-                            .clicked()
-                        {
-                            self.settings.appearance.theme_mode = ThemeMode::EyeComfortDark;
-                            next_theme = Some(ThemeSpec::EyeComfort {
-                                base: BaseTheme::Dark,
-                                strength: self.settings.appearance.eye_comfort_strength,
-                            });
-                            ui.close();
-                        }
-                        ui.separator();
-                        let mut strength = self.settings.appearance.eye_comfort_strength;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut strength, 0..=100)
-                                    .text(
-                                        self.catalog
-                                            .get("theme-eye-comfort")
-                                            .unwrap_or("Eye Comfort"),
-                                    )
-                                    .suffix("%"),
-                            )
-                            .changed()
-                        {
-                            self.settings.appearance.eye_comfort_strength = strength;
-                            if let ThemeSpec::EyeComfort { base, .. } = self.theme.spec() {
-                                next_theme = Some(ThemeSpec::EyeComfort { base, strength });
-                            }
-                        }
-                    },
-                );
-                ui.menu_button(
-                    self.catalog.get("menu-view-language").unwrap_or("Language"),
-                    |ui| {
-                        if ui.button("English").clicked() {
-                            next_locale = Some(Locale::En);
-                            ui.close();
-                        }
-                        if ui.button("Tiếng Việt").clicked() {
-                            next_locale = Some(Locale::Vi);
-                            ui.close();
-                        }
-                    },
-                );
-                ui.separator();
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-view-hotkeys")
-                            .unwrap_or("Hotkeys..."),
-                    )
-                    .clicked()
-                {
+                let hk_lbl = self
+                    .catalog
+                    .get("menu-view-hotkeys")
+                    .unwrap_or("Hotkeys...");
+                if styled_menu_item(ui, None, None, hk_lbl, "", true).clicked() {
                     cmd_to_run = Some("app/hotkeys");
                     ui.close();
                 }
-                if ui
-                    .button(
-                        self.catalog
-                            .get("menu-view-options")
-                            .unwrap_or("Preferences..."),
-                    )
-                    .clicked()
-                {
+                let opt_lbl = self
+                    .catalog
+                    .get("menu-view-options")
+                    .unwrap_or("Preferences...");
+                if styled_menu_item(ui, None, None, opt_lbl, "", true).clicked() {
                     cmd_to_run = Some("app/options");
                     ui.close();
                 }
             });
+
+            // 9. HELP MENU (Uniform airy spacing)
             ui.menu_button(self.cached_menu_labels.title(8), |ui| {
-                if ui
-                    .button(self.catalog.get("log-title").unwrap_or("Event Log"))
-                    .clicked()
-                {
+                ui.set_min_width(200.0);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let log_lbl = self.catalog.get("log-title").unwrap_or("Event Log");
+                if styled_menu_item(ui, None, None, log_lbl, "", true).clicked() {
                     cmd_to_run = Some("app/log");
                     ui.close();
                 }
-                if ui
-                    .button(self.catalog.get("menu-help-about").unwrap_or("About"))
-                    .clicked()
-                {
+                let about_lbl = self.catalog.get("menu-help-about").unwrap_or("About");
+                if styled_menu_item(ui, None, None, about_lbl, "", true).clicked() {
                     cmd_to_run = Some("app/about");
                     ui.close();
                 }
