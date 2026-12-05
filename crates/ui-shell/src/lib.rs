@@ -67,7 +67,7 @@ use ui_style_manager::{
     StylePreviewTarget, show_style_editor, show_styles_manager,
 };
 use ui_theme::{FontConfig, ThemeController, rgba};
-use ui_video::{VideoFrameSupplier, VideoPanelState, show_video_panel};
+use ui_video::{VideoFrameSupplier, VideoPanelAction, VideoPanelState, show_video_panel};
 
 /// Snapshot of the last computed logical pane rectangles (used for layout & zero-overlap checks).
 #[derive(Debug, Clone, Copy)]
@@ -836,8 +836,23 @@ impl AppShell {
                     "No next speech segment found.".clone_into(&mut self.status_message);
                 }
             }
-            "edit/find_replace" | "subtitle/find" => {
+            "edit/find" | "subtitle/find" => {
+                self.dialogs.find_status_msg = None;
+                self.dialogs.open = Some(ActiveDialog::Find);
+            }
+            "edit/find_replace" => {
+                self.dialogs.find_status_msg = None;
                 self.dialogs.open = Some(ActiveDialog::FindReplace);
+            }
+            "edit/find_next" | "subtitle/find/next" => {
+                self.dialogs.find_status_msg = None;
+                if self.dialogs.models.find_replace.query.is_empty() {
+                    self.dialogs.open = Some(ActiveDialog::Find);
+                } else if self.hosted_by_app_core {
+                    self.pending_commands.push("dialog/find/next".to_owned());
+                } else {
+                    self.dialogs.open = Some(ActiveDialog::Find);
+                }
             }
             "edit/normalize_tone_marks" => {
                 self.normalize_tone_marks_command(false);
@@ -846,7 +861,18 @@ impl AppShell {
                 self.normalize_tone_marks_command(true);
             }
             "tool/line/select" => self.dialogs.open = Some(ActiveDialog::SelectLines),
-            "tool/resample" => self.dialogs.open = Some(ActiveDialog::Resample),
+            "tool/resample" => {
+                self.sync_resample_extra_from_doc();
+                self.dialogs.open = Some(ActiveDialog::Resample);
+            }
+            "tool/styling_assistant" => {
+                self.sync_styling_assistant_from_doc(true);
+                self.dialogs.open = Some(ActiveDialog::StylingAssistant);
+            }
+            "tool/translation_assistant" => {
+                self.sync_translation_assistant_from_doc(true);
+                self.dialogs.open = Some(ActiveDialog::TranslationAssistant);
+            }
             "tool/styles_manager" => self.dialogs.open = Some(ActiveDialog::StyleManager),
             "tool/style_editor" => {
                 let active_style = self
@@ -904,14 +930,26 @@ impl AppShell {
                     self.grid.sync_from_script(self.doc.script());
                 }
             }
+            "edit/line/split/by_karaoke" => {
+                let mut sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
+                if sel.is_empty() {
+                    sel.insert(self.doc.active_line().unwrap_or(0));
+                }
+                if let Ok(cmd) = ass_tools::split_selected_by_karaoke(self.doc.script(), &sel)
+                    && !matches!(&cmd, ass_core::EditCommand::Batch(v) if v.is_empty())
+                {
+                    let _ =
+                        self.doc
+                            .commit("split lines by karaoke", cmd, document::CommitType::ORDER);
+                    self.grid.sync_from_script(self.doc.script());
+                }
+            }
             "edit/line/split/by_newline"
             | "edit/line/split/video"
             | "edit/line/split/estimate"
-            | "edit/line/split/preserve"
-            | "edit/line/split/by_karaoke" => {
+            | "edit/line/split/preserve" => {
                 let active = self.doc.active_line().unwrap_or(0);
                 let mode = match cmd_id {
-                    "edit/line/split/by_karaoke" => ass_tools::SplitMode::ByKaraoke,
                     "edit/line/split/estimate" | "edit/line/split/preserve" => {
                         let text = self
                             .doc
@@ -931,6 +969,45 @@ impl AppShell {
                         .commit("split line", cmd, document::CommitType::ORDER);
                     self.grid.sync_from_script(self.doc.script());
                 }
+            }
+            "video/zoom/fit" => {
+                self.video.zoom_mode = ui_video::ZoomMode::Fit;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/25" => {
+                self.video.zoom_tenths = 250;
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/37.5" => {
+                self.video.zoom_tenths = 375;
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/50" => {
+                self.video.zoom_tenths = 500;
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/75" => {
+                self.video.zoom_tenths = 750;
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/100" | "video/zoom/200" => {
+                self.video.zoom_tenths = 1000;
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/in" => {
+                self.video.zoom_tenths = ui_video::step_zoom_preset(self.video.zoom_tenths, true);
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
+            }
+            "video/zoom/out" => {
+                self.video.zoom_tenths = ui_video::step_zoom_preset(self.video.zoom_tenths, false);
+                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                self.video_split = VideoSplit::Auto;
             }
             "video/jump" => {
                 let total_frames = if self.loaded_video_frames > 0 {
@@ -1069,6 +1146,29 @@ impl AppShell {
             "view/filter/dialogue" => self.set_line_filter(ui_grid::LineFilter::Dialogue),
             "view/filter/karaoke" => self.set_line_filter(ui_grid::LineFilter::Karaoke),
             "view/filter/cycle" => self.cycle_line_filter(),
+            "subtitle/sort/start"
+            | "subtitle/sort/end"
+            | "subtitle/sort/style"
+            | "subtitle/sort/actor"
+            | "subtitle/sort/effect"
+            | "subtitle/sort/layer"
+            | "subtitle/sort/selected/start"
+            | "subtitle/sort/selected/end"
+            | "subtitle/sort/selected/style"
+            | "subtitle/sort/selected/actor"
+            | "subtitle/sort/selected/effect"
+            | "subtitle/sort/selected/layer" => {
+                let (key, selected_only) = sort_spec_for_cmd(cmd_id);
+                let scope = selected_only.then_some(self.doc.selection());
+                if let Ok(cmd) = edit_ops::stable_sort(self.doc.script(), key, false, scope)
+                    && !matches!(&cmd, ass_core::EditCommand::Batch(v) if v.is_empty())
+                {
+                    let _ = self
+                        .doc
+                        .commit("sort lines", cmd, document::CommitType::ORDER);
+                    self.grid.sync_from_script(self.doc.script());
+                }
+            }
             "subtitle/select/all" => {
                 self.grid.model.select_all();
                 let sel = self.grid.model.selected_indices();
@@ -1115,6 +1215,7 @@ impl AppShell {
             "playback/speed_up" => {
                 let next = settings::step_playback_speed_up(self.settings.playback_speed);
                 self.settings.playback_speed = next;
+                self.video.playback_speed = next;
                 let mut msg = String::new();
                 let speed_str = format!("{next:.2}");
                 let trimmed = speed_str.trim_end_matches('0').trim_end_matches('.');
@@ -1130,6 +1231,7 @@ impl AppShell {
             "playback/speed_down" => {
                 let next = settings::step_playback_speed_down(self.settings.playback_speed);
                 self.settings.playback_speed = next;
+                self.video.playback_speed = next;
                 let mut msg = String::new();
                 let speed_str = format!("{next:.2}");
                 let trimmed = speed_str.trim_end_matches('0').trim_end_matches('.');
@@ -1144,6 +1246,7 @@ impl AppShell {
             }
             "playback/speed_reset" => {
                 self.settings.playback_speed = 1.0;
+                self.video.playback_speed = 1.0;
                 let mut msg = String::new();
                 if !self
                     .catalog
@@ -1326,7 +1429,8 @@ impl AppShell {
                         && !mods.shift
                         && !mods.alt
                         && matches!(key, Key::A | Key::C | Key::X | Key::V);
-                    if (mods.ctrl || mods.alt) && !is_text_clip_or_sel {
+                    let is_find_next_f3 = key == Key::F3 && !mods.alt;
+                    if ((mods.ctrl || mods.alt) || is_find_next_f3) && !is_text_clip_or_sel {
                         self.commands
                             .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
                             .or_else(|| {
@@ -1480,51 +1584,56 @@ impl AppShell {
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(2)))
             .show(ui, |ui| {
                 let avail = ui.available_rect_before_wrap();
-                self.layout_state.video_aspect = (self.playback.is_some()
+                let avail_w = avail.width().max(320.0);
+                let avail_h = avail.height().max(240.0);
+                // Keep `self.layout_state.top_height_ratio` untouched while temporarily growing
+                // top height for Fixed zooms (`50%`, `75%`, `100%`) so switching back to `Fit`
+                // restores the user's exact base split ratio cleanly.
+                let mut effective_layout = self.layout_state;
+                effective_layout.video_aspect = (self.playback.is_some()
                     && self.video_split == VideoSplit::Auto
                     && self.video.zoom_mode == ui_video::ZoomMode::Fit
                     && self.video.display_aspect.is_finite()
                     && self.video.display_aspect > 0.0)
                     .then_some(self.video.display_aspect);
-                self.layout_state.preferred_video_size = if self.playback.is_some()
+                effective_layout.preferred_video_size = if self.playback.is_some()
                     && self.video_split == VideoSplit::Auto
                     && self.video.zoom_mode == ui_video::ZoomMode::Fixed
                 {
-                    let vw = self.video.display.video_w.max(1.0) as f32;
-                    let vh = self.video.display.video_h.max(1.0) as f32;
-                    let aspect = if self.video.display_aspect.is_finite()
-                        && self.video.display_aspect > 0.0
-                    {
-                        self.video.display_aspect
-                    } else {
-                        vw / vh
-                    };
-                    let scale = (f32::from(self.video.zoom_tenths.max(250)) / 1000.0).max(0.25);
-                    let draw_h = vh * scale;
-                    let draw_w = draw_h * aspect;
-                    Some((
-                        layout::VIDEO_PANEL_CHROME_W + draw_w,
-                        layout::VIDEO_PANEL_CHROME_H + draw_h,
-                    ))
+                    let (draw_w, draw_h) = self.video.fixed_zoom_draw_size();
+                    let extra_bar_h = self.video.extra_subtoolbar_height();
+                    let pref_w = layout::VIDEO_PANEL_CHROME_W + draw_w;
+                    let pref_h = layout::VIDEO_PANEL_CHROME_H + extra_bar_h + draw_h;
+                    let max_grow_ratio = ((avail_h
+                        - self.layout_state.mins.grid_h
+                        - self.layout_state.mins.splitter)
+                        .max(layout::VIDEO_PANEL_CHROME_H + 120.0)
+                        / avail_h)
+                        .clamp(effective_layout.top_height_ratio, 0.92);
+                    if pref_h > avail_h * effective_layout.top_height_ratio {
+                        effective_layout.top_height_ratio = (pref_h / avail_h)
+                            .clamp(effective_layout.top_height_ratio, max_grow_ratio);
+                    }
+                    Some((pref_w, pref_h))
                 } else {
                     None
                 };
-                let avail_w = avail.width().max(320.0);
-                let avail_h = avail.height().max(240.0);
+                self.layout_state.video_aspect = effective_layout.video_aspect;
+                self.layout_state.preferred_video_size = effective_layout.preferred_video_size;
                 let comp = match self.cached_layout {
                     Some((wb, hb, st, cached))
                         if wb == avail_w.to_bits()
                             && hb == avail_h.to_bits()
-                            && st == self.layout_state =>
+                            && st == effective_layout =>
                     {
                         cached
                     }
                     _ => {
-                        let computed = self.layout_state.compute_logical(avail_w, avail_h);
+                        let computed = effective_layout.compute_logical(avail_w, avail_h);
                         self.cached_layout = Some((
                             avail_w.to_bits(),
                             avail_h.to_bits(),
-                            self.layout_state,
+                            effective_layout,
                             computed,
                         ));
                         computed
@@ -1548,7 +1657,7 @@ impl AppShell {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(vr));
                     child.set_clip_rect(vr);
                     if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
-                        self.last_video_action = show_video_panel(
+                        let act = show_video_panel(
                             &mut child,
                             &mut self.video,
                             vs,
@@ -1557,7 +1666,10 @@ impl AppShell {
                             &pal,
                             &self.catalog,
                         );
-                        if pb.commit_scrub(clock).is_some() {
+                        self.on_video_panel_action(act, clock);
+                        if let Some(pb) = self.playback.as_mut()
+                            && pb.commit_scrub(clock).is_some()
+                        {
                             self.audio.video_marker_ms = Some(pb.current_time_ms());
                             child.ctx().request_repaint();
                         }
@@ -1876,7 +1988,7 @@ impl AppShell {
                     .resizable(true)
                     .show(ui.ctx(), |ui| {
                         if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
-                            self.last_video_action = show_video_panel(
+                            let act = show_video_panel(
                                 ui,
                                 &mut self.video,
                                 vs,
@@ -1885,7 +1997,10 @@ impl AppShell {
                                 &pal,
                                 &self.catalog,
                             );
-                            if pb.commit_scrub(clock).is_some() {
+                            self.on_video_panel_action(act, clock);
+                            if let Some(pb) = self.playback.as_mut()
+                                && pb.commit_scrub(clock).is_some()
+                            {
                                 self.audio.video_marker_ms = Some(pb.current_time_ms());
                                 ui.ctx().request_repaint();
                             }
@@ -1933,7 +2048,7 @@ impl AppShell {
                         });
                         egui::CentralPanel::default().show(vp_ui, |ui| {
                             if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
-                                self.last_video_action = show_video_panel(
+                                let act = show_video_panel(
                                     ui,
                                     &mut self.video,
                                     vs,
@@ -1942,7 +2057,10 @@ impl AppShell {
                                     &pal,
                                     &self.catalog,
                                 );
-                                if pb.commit_scrub(clock).is_some() {
+                                self.on_video_panel_action(act, clock);
+                                if let Some(pb) = self.playback.as_mut()
+                                    && pb.commit_scrub(clock).is_some()
+                                {
                                     self.audio.video_marker_ms = Some(pb.current_time_ms());
                                     scrub_committed = true;
                                 }
@@ -2320,6 +2438,151 @@ impl AppShell {
                 self.command_palette_open = false;
             }
         }
+    }
+
+    fn on_video_panel_action(&mut self, action: Option<VideoPanelAction>, clock: &dyn Clock) {
+        self.last_video_action = action;
+        if let Some(VideoPanelAction::SetPlaybackSpeed(speed)) = action {
+            let snapped = settings::snap_playback_speed(speed);
+            self.settings.playback_speed = snapped;
+            self.video.playback_speed = snapped;
+            if let Some(pb) = self.playback.as_mut() {
+                pb.set_speed_at(snapped, clock);
+            }
+        }
+    }
+
+    /// Synchronizes `ResampleExtraState` source/script metadata from the active script header.
+    pub fn sync_resample_extra_from_doc(&mut self) {
+        let info = self.doc.script().script_info();
+        let parse_dim = |key: &str| -> Option<u32> {
+            info.and_then(|s| s.get(key))
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&v| v > 0)
+        };
+        let play_x = parse_dim("PlayResX").unwrap_or(640);
+        let play_y = parse_dim("PlayResY").unwrap_or(480);
+        let ycbcr = info
+            .and_then(|s| s.get("YCbCr Matrix"))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("None")
+            .to_owned();
+        let re = &mut self.dialogs.resample_extra;
+        re.script_width = play_x;
+        re.script_height = play_y;
+        re.script_ycbcr_matrix.clone_from(&ycbcr);
+        if !re.source_override_active {
+            re.source_x = play_x;
+            re.source_y = play_y;
+            re.source_ycbcr_matrix.clone_from(&ycbcr);
+        }
+        re.video_loaded = self.playback.is_some()
+            && self.video_details.width > 0
+            && self.video_details.height > 0;
+        re.video_width = self.video_details.width;
+        re.video_height = self.video_details.height;
+        self.video_details
+            .ycbcr_matrix
+            .as_str()
+            .clone_into(&mut re.video_ycbcr_matrix);
+        if self.dialogs.models.resample.dest_x == 0 || self.dialogs.models.resample.dest_y == 0 {
+            self.dialogs.models.resample.dest_x = play_x;
+            self.dialogs.models.resample.dest_y = play_y;
+        }
+        if self.dialogs.models.resample.ycbcr_matrix.is_none() && ycbcr != "None" {
+            self.dialogs.models.resample.ycbcr_matrix = Some(ycbcr);
+        }
+    }
+
+    /// Synchronizes Styling Assistant fields from the active document line and script styles.
+    pub fn sync_styling_assistant_from_doc(&mut self, request_focus: bool) {
+        let styles: Vec<String> = self
+            .doc
+            .script()
+            .styles()
+            .map(|st| st.name().to_owned())
+            .collect();
+        let total = self
+            .doc
+            .script()
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        let active = self.doc.active_line().unwrap_or(0);
+        let sa = &mut self.dialogs.styling_assistant;
+        sa.available_styles = if styles.is_empty() {
+            vec!["Default".to_owned()]
+        } else {
+            styles
+        };
+        sa.total_lines = total;
+        if let Some(ev) = self
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(active))
+        {
+            sa.line_index = active;
+            sa.current_line_text = ev.text().to_owned();
+            sa.current_style = ev.style().to_owned();
+            sa.set_style_buf = ev.style().to_owned();
+        } else {
+            sa.line_index = 0;
+            sa.current_line_text.clear();
+            sa.current_style.clear();
+            sa.set_style_buf = sa.available_styles.first().cloned().unwrap_or_default();
+        }
+        sa.request_focus = request_focus;
+    }
+
+    /// Synchronizes Translation Assistant fields from the active document line.
+    pub fn sync_translation_assistant_from_doc(&mut self, request_focus: bool) {
+        let total = self
+            .doc
+            .script()
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        let active = self.doc.active_line().unwrap_or(0);
+        let ta = &mut self.dialogs.translation_assistant;
+        ta.total_lines = total;
+        if let Some(ev) = self
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(active))
+        {
+            ta.line_index = active;
+            let raw = ev.text();
+            ta.original_text = raw.to_owned();
+            let (lead, body) = ui_dialogs::split_leading_override_tags(raw);
+            ta.leading_tags = lead.to_owned();
+            ta.plain_original = body.to_owned();
+            ta.translation_buf.clear();
+        } else {
+            ta.line_index = 0;
+            ta.original_text.clear();
+            ta.leading_tags.clear();
+            ta.plain_original.clear();
+            ta.translation_buf.clear();
+        }
+        ta.request_focus = request_focus;
+    }
+}
+
+fn sort_spec_for_cmd(cmd_id: &str) -> (edit_ops::SortKey, bool) {
+    match cmd_id {
+        "subtitle/sort/end" => (edit_ops::SortKey::End, false),
+        "subtitle/sort/style" => (edit_ops::SortKey::Style, false),
+        "subtitle/sort/actor" => (edit_ops::SortKey::Actor, false),
+        "subtitle/sort/effect" => (edit_ops::SortKey::Effect, false),
+        "subtitle/sort/layer" => (edit_ops::SortKey::Layer, false),
+        "subtitle/sort/selected/start" => (edit_ops::SortKey::Start, true),
+        "subtitle/sort/selected/end" => (edit_ops::SortKey::End, true),
+        "subtitle/sort/selected/style" => (edit_ops::SortKey::Style, true),
+        "subtitle/sort/selected/actor" => (edit_ops::SortKey::Actor, true),
+        "subtitle/sort/selected/effect" => (edit_ops::SortKey::Effect, true),
+        "subtitle/sort/selected/layer" => (edit_ops::SortKey::Layer, true),
+        _ => (edit_ops::SortKey::Start, false),
     }
 }
 

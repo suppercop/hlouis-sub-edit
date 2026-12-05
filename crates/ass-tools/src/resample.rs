@@ -15,8 +15,10 @@
 //!   `ScaledBorderAndShadow` `no -> yes`, optional `YCbCr Matrix`), all `[V4+ Styles]` (fontsize,
 //!   outline, shadow, spacing, `scale_x`, margins), and all event override tags (`\pos`, `\move`,
 //!   `\org`, `\clip`/`\iclip` rect & vector, `\fs`, `\fsp`, `\bord`, `\xbord`, `\ybord`, `\shad`,
-//!   `\xshad`, `\yshad`, `\be`, `\blur`, `\fscx`, `\pbo`, including tags nested inside `\t(...)`)
-//!   plus `\p>0` vector drawing coordinates.
+//!   `\xshad`, `\fscx`, `\pbo`, including tags nested inside `\t(...)`; `\blur` and `\be`
+//!   are never scaled!) plus `\p>0` vector drawing coordinates.
+//! - `[UPGRADE]`: Accurately reads, computes, and updates `LayoutResX`/`LayoutResY` alongside
+//!   `PlayResX`/`PlayResY`, and never scales `\blur` or `\be`.
 
 use crate::{ToolsError, scan_override_block_fast, update_drawing_level};
 use ass_core::{AssStyle, EditCommand, EventEntry, RawOverrideItem, ScriptFile};
@@ -33,6 +35,8 @@ pub enum AspectRatioMode {
     AddBorders,
     /// Keep aspect ratio by cropping (`r = max(rx, ry)` + negative centering offset).
     RemoveBorders,
+    /// Manual aspect handling using user-specified margin offsets and independent X/Y scaling.
+    Manual,
 }
 
 /// Configuration for [`resample_resolution`].
@@ -319,13 +323,23 @@ pub fn resample_resolution(
         return Err(ToolsError::InvalidResolution(opts.dest_x, opts.dest_y));
     }
 
-    let (src_x, src_y) = resolve_source_res(script, opts.source_override)?;
+    let SourceAndLayout {
+        play: (play_x, play_y),
+        layout: (layout_x, layout_y),
+    } = resolve_source_and_layout(script, opts.source_override)?;
     let info = script.script_info();
     let scaled_border_and_shadow = info
         .and_then(|s| s.get("ScaledBorderAndShadow"))
         .is_none_or(|v| !v.trim().eq_ignore_ascii_case("no"));
 
-    let mut state = compute_state(src_x, src_y, opts, scaled_border_and_shadow);
+    let mut state = compute_state(
+        play_x,
+        play_y,
+        layout_x,
+        layout_y,
+        opts,
+        scaled_border_and_shadow,
+    );
     state.color_conv = resolve_color_converter(script, opts);
 
     let ev_cap = script
@@ -514,23 +528,47 @@ fn resolve_event_alignment(
     style_alignments.get(style_name).copied().unwrap_or(2)
 }
 
-/// Resolves the source resolution. A *missing* `PlayRes` key falls back to Aegisub's 640x480
-/// default; a key that is present but invalid is an error (never silently replaced).
-fn resolve_source_res(
+struct SourceAndLayout {
+    play: (u32, u32),
+    layout: (u32, u32),
+}
+
+/// Resolves source script (`PlayRes`) and display layout (`LayoutRes`) dimensions.
+/// Missing `PlayRes` falls back to `LayoutRes` when present, else Aegisub's 640x480 default;
+/// invalid values present in `[Script Info]` return an explicit error unless `override_res` is set.
+fn resolve_source_and_layout(
     script: &ScriptFile,
     override_res: Option<(u32, u32)>,
-) -> Result<(u32, u32), ToolsError> {
+) -> Result<SourceAndLayout, ToolsError> {
+    let info = script.script_info();
     if let Some((x, y)) = override_res {
         if x == 0 || y == 0 {
             return Err(ToolsError::InvalidResolution(x, y));
         }
-        return Ok((x, y));
+        let read_soft = |key: &'static str| -> Option<u32> {
+            info.and_then(|s| s.get(key))
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| n > 0)
+        };
+        let same_as_play = read_soft("PlayResX") == Some(x) && read_soft("PlayResY") == Some(y);
+        let layout = if same_as_play {
+            (
+                read_soft("LayoutResX").unwrap_or(x),
+                read_soft("LayoutResY").unwrap_or(y),
+            )
+        } else {
+            (x, y)
+        };
+        return Ok(SourceAndLayout {
+            play: (x, y),
+            layout,
+        });
     }
-    let read = |key: &'static str, default: u32| -> Result<u32, ToolsError> {
-        match script.script_info().and_then(|s| s.get(key)) {
-            None => Ok(default),
+    let read_opt = |key: &'static str| -> Result<Option<u32>, ToolsError> {
+        match info.and_then(|s| s.get(key)) {
+            None => Ok(None),
             Some(v) => match v.trim().parse::<u32>() {
-                Ok(n) if n > 0 => Ok(n),
+                Ok(n) if n > 0 => Ok(Some(n)),
                 _ => Err(ToolsError::InvalidSourceResolution {
                     key,
                     value: v.to_owned(),
@@ -538,37 +576,53 @@ fn resolve_source_res(
             },
         }
     };
-    Ok((read("PlayResX", 640)?, read("PlayResY", 480)?))
+    let horiz_play = read_opt("PlayResX")?;
+    let vert_play = read_opt("PlayResY")?;
+    let horiz_layout = read_opt("LayoutResX")?;
+    let vert_layout = read_opt("LayoutResY")?;
+    let play_x = horiz_play.or(horiz_layout).unwrap_or(640);
+    let play_y = vert_play.or(vert_layout).unwrap_or(480);
+    let layout_x = horiz_layout.unwrap_or(play_x);
+    let layout_y = vert_layout.unwrap_or(play_y);
+    Ok(SourceAndLayout {
+        play: (play_x, play_y),
+        layout: (layout_x, layout_y),
+    })
 }
 
 fn compute_state(
-    src_x: u32,
-    src_y: u32,
+    play_x: u32,
+    play_y: u32,
+    layout_x: u32,
+    layout_y: u32,
     opts: &ResampleOptions,
     scaled_border_and_shadow: bool,
 ) -> ResampleState {
-    let eff_src_x =
-        (f64::from(src_x) + f64::from(opts.margin_left) + f64::from(opts.margin_right)).max(1.0);
-    let eff_src_y =
-        (f64::from(src_y) + f64::from(opts.margin_top) + f64::from(opts.margin_bottom)).max(1.0);
-    let scale_x = f64::from(opts.dest_x) / eff_src_x;
-    let scale_y = f64::from(opts.dest_y) / eff_src_y;
+    let eff_layout_x =
+        (f64::from(layout_x) + f64::from(opts.margin_left) + f64::from(opts.margin_right)).max(1.0);
+    let eff_layout_y =
+        (f64::from(layout_y) + f64::from(opts.margin_top) + f64::from(opts.margin_bottom)).max(1.0);
+    let lx = f64::from(opts.dest_x) / eff_layout_x;
+    let ly = f64::from(opts.dest_y) / eff_layout_y;
 
-    let (rx, ry, ar, border_x, border_y) = match opts.ar_mode {
-        AspectRatioMode::Stretch => (scale_x, scale_y, scale_x / scale_y, 0.0, 0.0),
+    let (scale_horiz, scale_vert, ar, border_x, border_y) = match opts.ar_mode {
+        AspectRatioMode::Stretch | AspectRatioMode::Manual => (lx, ly, lx / ly, 0.0, 0.0),
         AspectRatioMode::AddBorders => {
-            let r = scale_x.min(scale_y);
-            let bx = (f64::from(opts.dest_x) - eff_src_x * r) * 0.5;
-            let by = (f64::from(opts.dest_y) - eff_src_y * r) * 0.5;
+            let r = lx.min(ly);
+            let bx = (f64::from(opts.dest_x) - eff_layout_x * r) * 0.5;
+            let by = (f64::from(opts.dest_y) - eff_layout_y * r) * 0.5;
             (r, r, 1.0, bx, by)
         }
         AspectRatioMode::RemoveBorders => {
-            let r = scale_x.max(scale_y);
-            let bx = (f64::from(opts.dest_x) - eff_src_x * r) * 0.5;
-            let by = (f64::from(opts.dest_y) - eff_src_y * r) * 0.5;
+            let r = lx.max(ly);
+            let bx = (f64::from(opts.dest_x) - eff_layout_x * r) * 0.5;
+            let by = (f64::from(opts.dest_y) - eff_layout_y * r) * 0.5;
             (r, r, 1.0, bx, by)
         }
     };
+
+    let rx = scale_horiz * (f64::from(layout_x) / f64::from(play_x).max(1.0));
+    let ry = scale_vert * (f64::from(layout_y) / f64::from(play_y).max(1.0));
 
     let (bscale_x, bscale_y) = if scaled_border_and_shadow {
         (rx, ry)
@@ -582,10 +636,10 @@ fn compute_state(
         ar,
         border_rx: bscale_x,
         border_ry: bscale_y,
-        shift_x: f64::from(opts.margin_left) * rx + border_x,
-        shift_right: f64::from(opts.margin_right) * rx + border_x,
-        shift_y: f64::from(opts.margin_top) * ry + border_y,
-        shift_bottom: f64::from(opts.margin_bottom) * ry + border_y,
+        shift_x: f64::from(opts.margin_left) * scale_horiz + border_x,
+        shift_right: f64::from(opts.margin_right) * scale_horiz + border_x,
+        shift_y: f64::from(opts.margin_top) * scale_vert + border_y,
+        shift_bottom: f64::from(opts.margin_bottom) * scale_vert + border_y,
         color_conv: None,
     }
 }
@@ -754,18 +808,13 @@ fn write_resampled_tag(
                 return;
             }
         }
-        "bord" | "ybord" | "shad" | "yshad" | "blur" => {
+        "bord" | "ybord" | "shad" | "yshad" => {
             if write_scaled_scalar(out, raw_args, s.border_ry, changed, false) {
                 return;
             }
         }
         "xbord" | "xshad" => {
             if write_scaled_scalar(out, raw_args, s.border_rx, changed, false) {
-                return;
-            }
-        }
-        "be" => {
-            if write_scaled_int(out, raw_args, s.border_ry, changed) {
                 return;
             }
         }
@@ -1327,7 +1376,7 @@ Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\\pos(640,360)\\fs40\\bord2\\shad1\\blur2\\t(0,500,\\fs60)\\clip(0,0,100,50)}Hello
+Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\\pos(640,360)\\fs40\\bord2\\shad1\\blur2\\be1\\t(0,500,\\fs60)\\clip(0,0,100,50)}Hello
 Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0,0,0,,{\\p1\\pbo10}m 0 0 l 100 0 100 50{\\p0}
 ";
         let mut script = parse_ass(raw).value;
@@ -1362,7 +1411,7 @@ Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0,0,0,,{\\p1\\pbo10}m 0 0 l 100 0 100
         let evs: Vec<_> = script.events().collect();
         assert_eq!(
             evs[0].text(),
-            r"{\pos(960,540)\fs60\bord3\shad1.5\blur3\t(0,500,\fs90)\clip(0,0,150,75)}Hello"
+            r"{\pos(960,540)\fs60\bord3\shad1.5\blur2\be1\t(0,500,\fs90)\clip(0,0,150,75)}Hello"
         );
         assert_eq!(evs[1].text(), r"{\p1\pbo15}m 0 0 l 150 0 150 75{\p0}");
 
@@ -1656,5 +1705,123 @@ Dialogue: 0,0:00:02.00,0:00:03.00,Bot,,0,0,0,,{\\p1}m0 0 l100 50{\\p}plain
         assert!(parse_ycbcr_colorspace("PC.2020").is_some());
         assert!(parse_ass_hex_abgr("00FF00").is_none());
         assert!(parse_ass_hex_abgr("&H00FF00&").is_some());
+    }
+
+    #[test]
+    fn blur_and_be_are_never_scaled_by_resample() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\blur2.5\\be3\\bord2\\shad1\\t(0,500,\\blur6\\be2)}Soft
+";
+        let mut up = parse_ass(raw).value;
+        resample_resolution(&up, &ResampleOptions::new(3840, 2160))
+            .expect("upscale")
+            .apply(&mut up)
+            .expect("apply up");
+        assert_eq!(
+            up.events().next().unwrap().text(),
+            r"{\blur2.5\be3\bord6\shad3\t(0,500,\blur6\be2)}Soft"
+        );
+
+        let mut down = parse_ass(raw).value;
+        resample_resolution(&down, &ResampleOptions::new(640, 360))
+            .expect("downscale")
+            .apply(&mut down)
+            .expect("apply down");
+        assert_eq!(
+            down.events().next().unwrap().text(),
+            r"{\blur2.5\be3\bord1\shad0.5\t(0,500,\blur6\be2)}Soft"
+        );
+    }
+
+    #[test]
+    fn layout_res_read_compute_and_update_works_accurately() {
+        // Case 1: Anamorphic storage PlayRes (720x480) + 16:9 LayoutRes (854x480) -> 1920x1080 AddBorders
+        // keeps ScaleX=100 (LayoutRes reflects 16:9 DAR) and avoids false pillarbox bars.
+        let anamorphic = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 720
+PlayResY: 480
+LayoutResX: 854
+LayoutResY: 480
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(360,240)\\fs40}DVD16x9
+";
+        let mut script_a = parse_ass(anamorphic).value;
+        resample_resolution(&script_a, &ResampleOptions::new(1920, 1080))
+            .expect("anamorphic layoutres")
+            .apply(&mut script_a)
+            .expect("apply");
+        let info_a = script_a.script_info().unwrap();
+        assert_eq!(info_a.get("PlayResX"), Some("1920"));
+        assert_eq!(info_a.get("PlayResY"), Some("1080"));
+        assert_eq!(info_a.get("LayoutResX"), Some("1920"));
+        assert_eq!(info_a.get("LayoutResY"), Some("1080"));
+        let st_a = script_a.styles().next().unwrap();
+        assert!((st_a.scale_x() - 100.0).abs() < 1e-6);
+        let text_a = script_a.events().next().unwrap().text();
+        assert!(text_a.contains(r"\pos(960,"), "got {text_a}");
+
+        // Case 2: Only LayoutRes present (PlayRes omitted) -> uses LayoutRes instead of 640x480 default.
+        let layout_only = "\
+[Script Info]
+ScriptType: v4.00+
+LayoutResX: 1280
+LayoutResY: 720
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(640,360)}Center
+";
+        let mut script_b = parse_ass(layout_only).value;
+        resample_resolution(&script_b, &ResampleOptions::new(1920, 1080))
+            .expect("layout only")
+            .apply(&mut script_b)
+            .expect("apply b");
+        assert_eq!(
+            script_b.script_info().unwrap().get("PlayResX"),
+            Some("1920")
+        );
+        assert_eq!(
+            script_b.script_info().unwrap().get("LayoutResX"),
+            Some("1920")
+        );
+        assert_eq!(
+            script_b.events().next().unwrap().text(),
+            r"{\pos(960,540)}Center"
+        );
+
+        // Case 3: Manual aspect mode applies asymmetric margins and updates LayoutRes cleanly.
+        let mut script_c = parse_ass(layout_only).value;
+        let mut opts_m = ResampleOptions::new(1920, 1080);
+        opts_m.ar_mode = AspectRatioMode::Manual;
+        opts_m.margin_left = 100;
+        opts_m.margin_right = 100;
+        resample_resolution(&script_c, &opts_m)
+            .expect("manual")
+            .apply(&mut script_c)
+            .expect("apply manual");
+        assert_eq!(
+            script_c.script_info().unwrap().get("LayoutResX"),
+            Some("1920")
+        );
     }
 }

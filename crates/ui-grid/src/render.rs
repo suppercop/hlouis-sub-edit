@@ -302,15 +302,7 @@ pub fn show_subtitle_grid_with_second_sub(
             }
         };
         let gh = hgalley.size().y;
-        let gw = hgalley.size().x;
-        let label_x = if matches!(
-            col,
-            GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
-        ) {
-            hx + (col_w - gw) * 0.5
-        } else {
-            hx + 6.0
-        };
+        let label_x = hx + 6.0;
         header_shapes.push(Shape::galley(
             Pos2::new(label_x, header_rect.center().y - gh * 0.5),
             hgalley,
@@ -481,8 +473,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 (top_f.floor() as usize).min(total_rows)
             };
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let max_row =
-                (((viewport.max.y / row_height).ceil().max(0.0) as usize) + 1).min(total_rows);
+            let max_row = ((viewport.max.y / row_height).ceil().max(0.0) as usize).min(total_rows);
 
             #[allow(clippy::cast_precision_loss)]
             let y_min = ui.max_rect().top() + (min_row as f32) * row_height;

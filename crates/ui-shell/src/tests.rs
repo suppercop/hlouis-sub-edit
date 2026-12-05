@@ -897,3 +897,319 @@ fn key_home_end_without_media_settles_in_one_frame_without_trailing_repaint() {
         "AppShell Key::Home without media queued unexpected repaint: {home_causes:?}"
     );
 }
+
+#[test]
+fn ctrl_f_opens_find_ctrl_h_opens_replace_and_f3_triggers_next_or_find() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "First line"),
+    );
+    let mut shell = AppShell::new(script);
+    shell.hosted_by_app_core = true;
+
+    let ctx = egui::Context::default();
+    let run_key = |sh: &mut AppShell, mods: egui::Modifiers, key: Key| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                sh.show(ui, None, None, &ZeroClock);
+            },
+        );
+        out.textures_delta.clear();
+    };
+
+    // Ctrl+F -> dedicated Find dialog (not FindReplace!)
+    run_key(&mut shell, egui::Modifiers::CTRL, Key::F);
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::Find));
+    shell.dialogs.open = None;
+
+    // Ctrl+H -> FindReplace dialog
+    run_key(&mut shell, egui::Modifiers::CTRL, Key::H);
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::FindReplace));
+    shell.dialogs.open = None;
+
+    // F3 with empty query -> opens Find dialog
+    shell.dialogs.models.find_replace.query.clear();
+    run_key(&mut shell, egui::Modifiers::NONE, Key::F3);
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::Find));
+    shell.dialogs.open = None;
+
+    // F3 with non-empty query -> triggers dialog/find/next without forcing Find dialog open
+    shell.dialogs.models.find_replace.query = "First".to_owned();
+    shell.pending_commands.clear();
+    run_key(&mut shell, egui::Modifiers::NONE, Key::F3);
+    assert_eq!(shell.dialogs.open, None);
+    assert!(
+        shell
+            .pending_commands
+            .iter()
+            .any(|c| c == "dialog/find/next")
+    );
+}
+
+#[test]
+fn video_zoom_fit_50_75_100_grows_without_clipping_and_fit_restores_split() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    shell.attach_video(tc, 1_000, vec![0], 1280, 720);
+    let base_ratio = shell.layout_state.top_height_ratio;
+    let vid = TinyVideo(vec![90u8; 16 * 9 * 4]);
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1400.0, 1020.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, Some(&vid), None, &ZeroClock);
+        });
+
+    let step_and_measure = |h: &mut Harness<'_>, zoom_cmd: Option<&str>| -> (f32, f32, Rect) {
+        if let Some(cmd) = zoom_cmd {
+            shell_rc.borrow_mut().execute_command(cmd);
+        }
+        h.run_steps(2);
+        let s = shell_rc.borrow();
+        let pane = s.last_pane_rects.video.expect("video pane");
+        (
+            pane.height(),
+            s.video.last_video_rect.height(),
+            s.video.last_canvas_rect,
+        )
+    };
+
+    let (fit_pane_h, _, _) = step_and_measure(&mut harness, None);
+    let (h50_pane, h50_draw, canvas50) = step_and_measure(&mut harness, Some("video/zoom/50"));
+    let (h75_pane, h75_draw, canvas75) = step_and_measure(&mut harness, Some("video/zoom/75"));
+    let (h100_pane, h100_draw, canvas100) = step_and_measure(&mut harness, Some("video/zoom/100"));
+
+    assert!(
+        h75_pane > h50_pane + 40.0,
+        "75% zoom should grow top panel ({h75_pane} vs {h50_pane})"
+    );
+    assert!(
+        h100_pane > h75_pane + 40.0,
+        "100% zoom should grow top panel ({h100_pane} vs {h75_pane})"
+    );
+    assert!(
+        (h50_draw - 360.0).abs() <= 2.0 && h50_draw <= canvas50.height() + 0.5,
+        "50% zoom height clipped: draw={h50_draw}, canvas={}",
+        canvas50.height()
+    );
+    assert!(
+        (h75_draw - 540.0).abs() <= 2.0 && h75_draw <= canvas75.height() + 0.5,
+        "75% zoom height clipped: draw={h75_draw}, canvas={}",
+        canvas75.height()
+    );
+    assert!(
+        (h100_draw - 720.0).abs() <= 2.0 && h100_draw <= canvas100.height() + 0.5,
+        "100% zoom height clipped: draw={h100_draw}, canvas={}",
+        canvas100.height()
+    );
+
+    // Base split ratio was never overwritten, and returning to Fit restores the original height.
+    assert!((shell_rc.borrow().layout_state.top_height_ratio - base_ratio).abs() < 1e-6);
+    let (fit_back_h, _, _) = step_and_measure(&mut harness, Some("video/zoom/fit"));
+    assert!(
+        (fit_back_h - fit_pane_h).abs() <= 1.0,
+        "Fit should restore base video pane height: {fit_back_h} vs {fit_pane_h}"
+    );
+}
+
+fn assert_edit_menu_w8_structure(
+    harness: &mut Harness<'_>,
+    shell_rc: &std::rc::Rc<std::cell::RefCell<AppShell>>,
+) {
+    // Edit menu: initial "Nothing to undo" & "Nothing to redo", no Paste Lines Over / Join Lines / Split Line,
+    // plus Find / Find Next, Find and Replace..., Spell Check, Normalize tone marks, Select Lines by Style,
+    // Clean Whitespace & Line Break..., and Auto-Save in final group.
+    harness
+        .query_all_by_label("Edit")
+        .next()
+        .expect("Edit menu")
+        .click();
+    harness.run();
+    assert!(harness.query_by_label("Nothing to undo").is_some());
+    assert!(harness.query_by_label("Nothing to redo").is_some());
+    assert!(harness.query_by_label("Find / Find Next").is_some());
+    assert!(harness.query_by_label("Find and Replace...").is_some());
+    assert!(harness.query_by_label("Spell Check").is_some());
+    assert!(harness.query_by_label("Normalize tone marks").is_some());
+    assert!(harness.query_by_label("Select Lines by Style...").is_some());
+    assert!(
+        harness
+            .query_by_label("Clean Whitespace & Line Break...")
+            .is_some()
+    );
+    assert!(harness.query_by_label("Auto-Save").is_some());
+    assert!(harness.query_by_label("Paste Lines Over...").is_none());
+    assert!(harness.query_by_label("Join Lines").is_none());
+    assert!(harness.query_by_label("Split Line").is_none());
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    // After committing an edit, Edit menu displays dynamic "Undo <description>".
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.doc
+            .commit(
+                "timing edit",
+                ass_core::EditCommand::InsertEvent {
+                    index: 1,
+                    event: AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Beta"),
+                },
+                document::CommitType::ORDER,
+            )
+            .expect("commit");
+    }
+    harness
+        .query_all_by_label("Edit")
+        .next()
+        .expect("Edit menu")
+        .click();
+    harness.run();
+    assert!(harness.query_by_label("Undo timing edit").is_some());
+    assert!(harness.query_by_label("Nothing to redo").is_some());
+    harness.key_press(Key::Escape);
+    harness.run();
+}
+
+fn assert_subtitle_and_video_menu_w8_structure(harness: &mut Harness<'_>) {
+    // Subtitle menu: 3 clean groups, no Second Subtitle nested wrapper, Sort All Lines & Sort Selected Lines.
+    harness.get_by_label("Subtitle").click();
+    harness.run();
+    assert!(harness.query_by_label("Styles Manager...").is_some());
+    assert!(harness.query_by_label("Styling Assistant...").is_some());
+    assert!(harness.query_by_label("Translation Assistant...").is_some());
+    assert!(harness.query_by_label("Resample Resolution...").is_some());
+    assert!(harness.query_by_label("Split Lines (by karaoke)").is_some());
+    assert!(harness.query_by_label("Sort All Lines").is_some());
+    assert!(harness.query_by_label("Sort Selected Lines").is_some());
+    assert!(harness.query_by_label("Select All").is_some());
+    assert!(harness.query_by_label("Second Subtitle").is_none());
+    assert!(harness.query_by_label("Open Second Subtitle...").is_some());
+    assert!(
+        harness
+            .query_by_label("Open Second Subtitle from Video...")
+            .is_some()
+    );
+    assert!(harness.query_by_label("Mode Second Subtitle").is_some());
+    assert!(harness.query_by_label("Close Second Subtitle").is_some());
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    // Video menu zoom entries capped at 100% (no 150%/200%).
+    harness.get_by_label("Video").click();
+    harness.run();
+    assert!(harness.query_by_label("Zoom Fit").is_some());
+    assert!(harness.query_by_label("Zoom 100%").is_some());
+    assert!(harness.query_by_label("Zoom 150%").is_none());
+    assert!(harness.query_by_label("Zoom 200%").is_none());
+    harness.key_press(Key::Escape);
+    harness.run();
+}
+
+#[test]
+fn edit_subtitle_and_file_menus_match_exact_w8_structure_and_dynamic_undo() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Alpha"),
+    );
+    let shell = AppShell::new(script);
+    assert!(
+        shell.settings.spellcheck.enabled,
+        "Spell Check must be enabled by default"
+    );
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+
+    // File menu must no longer contain Auto-Save.
+    harness.get_by_label("File").click();
+    harness.run();
+    assert!(harness.query_by_label("Auto-Save").is_none());
+    assert!(harness.query_by_label("Save Subtitles").is_some());
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    assert_edit_menu_w8_structure(&mut harness, &shell_rc);
+    assert_subtitle_and_video_menu_w8_structure(&mut harness);
+}
+
+#[test]
+fn all_9_menus_have_spacious_rows_and_aligned_gutter() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shell = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
+    let shell_ui = Rc::clone(&shell);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+
+    // Sample representative items from File (icon), Edit (icon & iconless), Subtitle (icon & submenu),
+    // Timing (iconless), Video, Audio, Automation, View, Help (all using shared 25px row helper).
+    let checks: &[(&str, &str)] = &[
+        ("File", "Save Subtitles"),
+        ("Edit", "Spell Check"),
+        ("Subtitle", "Sort All Lines"),
+        ("Timing", "Shift Times..."),
+        ("Video", "Detach Video"),
+        ("Audio", "Audio Equalizer..."),
+        ("Automation", "Template Doctor..."),
+        ("View", "Preferences..."),
+        ("Help", "About"),
+    ];
+    for &(menu_lbl, item_lbl) in checks {
+        harness
+            .query_all_by_label(menu_lbl)
+            .next()
+            .expect("top-level menu")
+            .click();
+        harness.run();
+        let r = harness.get_by_label(item_lbl).rect();
+        assert!(
+            r.height() >= 24.5,
+            "{menu_lbl} -> {item_lbl} row height {} < 24.5",
+            r.height()
+        );
+        harness.key_press(Key::Escape);
+        harness.run();
+    }
+}

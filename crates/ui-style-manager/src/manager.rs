@@ -34,6 +34,8 @@ pub enum StyleManagerUiAction {
     },
     /// Copy a script style to the other subtitle (`to_second == true` copies Main -> Second).
     CopyStyleToOther { style: AssStyle, to_second: bool },
+    /// Open contextual help for Styles Manager.
+    Help,
     /// Close the Styles Manager window.
     Close,
 }
@@ -1354,7 +1356,12 @@ pub fn show_styles_manager(
         ui.small(msg);
     }
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-    if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+    let help_lbl = catalog.get("btn-help").unwrap_or("Help");
+    let [help_c, close_c] =
+        ui_theme::dialog_footer_buttons(ui, [(help_lbl, true, false), (close_lbl, true, true)]);
+    if help_c {
+        action = StyleManagerUiAction::Help;
+    } else if close_c {
         action = StyleManagerUiAction::Close;
     }
 
@@ -1448,5 +1455,38 @@ mod tests {
                 "found English leak {leaked:?} in Vietnamese Styles Manager"
             );
         }
+    }
+
+    #[test]
+    fn styles_manager_help_button_emits_help_action() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use i18n_catalog::Locale;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let script = ScriptFile::new_default();
+        let state = Rc::new(RefCell::new(StyleManagerState::new_in_memory()));
+        let state_ui = state.clone();
+        let emitted: Rc<RefCell<Option<StyleManagerUiAction>>> = Rc::new(RefCell::new(None));
+        let emitted_ui = emitted.clone();
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(760.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut st = state_ui.borrow_mut();
+                let act = show_styles_manager(ui, &mut st, &script, &cat);
+                if !matches!(act, StyleManagerUiAction::None) {
+                    *emitted_ui.borrow_mut() = Some(act);
+                }
+            });
+        harness.run();
+        harness.get_by_label("Help").click();
+        harness.run();
+        assert!(matches!(
+            *emitted.borrow(),
+            Some(StyleManagerUiAction::Help)
+        ));
     }
 }

@@ -23,8 +23,8 @@ pub use persistence::merge_settings_file;
 /// Current JSON schema version for `settings.json`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
-/// Supported discrete playback speed multipliers (`0.5x` .. `2.0x`).
-pub const PLAYBACK_SPEED_STEPS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+/// Supported discrete playback speed multipliers (`0.25x` .. `4.0x`).
+pub const PLAYBACK_SPEED_STEPS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 /// Minimum equalizer band gain in decibels.
 pub const AUDIO_EQ_MIN_DB: f32 = -12.0;
@@ -50,7 +50,7 @@ pub fn snap_playback_speed(speed: f64) -> f64 {
     best
 }
 
-/// Steps playback speed up by one discrete step (clamped at `2.0`).
+/// Steps playback speed up by one discrete step (clamped at `4.0`).
 #[must_use]
 pub fn step_playback_speed_up(speed: f64) -> f64 {
     let snapped = snap_playback_speed(speed);
@@ -62,7 +62,7 @@ pub fn step_playback_speed_up(speed: f64) -> f64 {
     PLAYBACK_SPEED_STEPS[PLAYBACK_SPEED_STEPS.len() - 1]
 }
 
-/// Steps playback speed down by one discrete step (clamped at `0.5`).
+/// Steps playback speed down by one discrete step (clamped at `0.25`).
 #[must_use]
 pub fn step_playback_speed_down(speed: f64) -> f64 {
     let snapped = snap_playback_speed(speed);
@@ -1561,14 +1561,19 @@ mod tests {
 
         // Speed snapping & stepping.
         assert!((snap_playback_speed(f64::NAN) - 1.0).abs() < f64::EPSILON);
-        assert!((snap_playback_speed(0.1) - 0.5).abs() < f64::EPSILON);
+        assert!((snap_playback_speed(0.1) - 0.25).abs() < f64::EPSILON);
         assert!((snap_playback_speed(0.8) - 0.75).abs() < f64::EPSILON);
         assert!((snap_playback_speed(1.3) - 1.25).abs() < f64::EPSILON);
         assert!((snap_playback_speed(1.8) - 2.0).abs() < f64::EPSILON);
+        assert!((snap_playback_speed(2.8) - 3.0).abs() < f64::EPSILON);
+        assert!((snap_playback_speed(5.0) - 4.0).abs() < f64::EPSILON);
         assert!((step_playback_speed_up(1.0) - 1.25).abs() < f64::EPSILON);
-        assert!((step_playback_speed_up(2.0) - 2.0).abs() < f64::EPSILON);
+        assert!((step_playback_speed_up(2.0) - 3.0).abs() < f64::EPSILON);
+        assert!((step_playback_speed_up(3.0) - 4.0).abs() < f64::EPSILON);
+        assert!((step_playback_speed_up(4.0) - 4.0).abs() < f64::EPSILON);
         assert!((step_playback_speed_down(1.0) - 0.75).abs() < f64::EPSILON);
-        assert!((step_playback_speed_down(0.5) - 0.5).abs() < f64::EPSILON);
+        assert!((step_playback_speed_down(0.5) - 0.25).abs() < f64::EPSILON);
+        assert!((step_playback_speed_down(0.25) - 0.25).abs() < f64::EPSILON);
 
         // EQ clamping & round-trip.
         let mut s = AppSettings {
@@ -1837,7 +1842,8 @@ mod tests {
             let n_words = usize::try_from(next_u32() % 4).unwrap_or(0);
             s.spellcheck.user_dictionary =
                 (0..n_words).map(|w| format!("Word{case}_{w}")).collect();
-            s.playback_speed = PLAYBACK_SPEED_STEPS[usize::try_from(next_u32()).unwrap_or(0) % 6];
+            s.playback_speed = PLAYBACK_SPEED_STEPS
+                [usize::try_from(next_u32()).unwrap_or(0) % PLAYBACK_SPEED_STEPS.len()];
             s.audio_eq_enabled = next_u32() % 2 == 0;
             let mut j = s.save_json().expect("save random");
             if case % 4 == 0 {

@@ -60,7 +60,7 @@ pub struct TransportState {
     /// plus `[Events]` header & `Format:` line) rebuilt only on `non_text_revision` changes.
     snippet_header_prefix: String,
     snippet_cache_rev: Option<u64>,
-    requested_frame: Option<u32>,
+    pub(crate) requested_frame: Option<u32>,
     pub(crate) last_active_line: Option<usize>,
     was_playing: bool,
     audio_running: bool,
@@ -934,6 +934,25 @@ impl EditorApp {
                     self.start_audio(t, end);
                 }
             }
+            VideoPanelAction::SetPlaybackSpeed(speed) => {
+                let snapped = settings::snap_playback_speed(speed);
+                self.shell.settings.playback_speed = snapped;
+                self.shell.video.playback_speed = snapped;
+                if let Some(pb) = self.shell.playback.as_mut() {
+                    pb.set_speed_at(snapped, clock);
+                }
+                let speed_str = format!("{snapped:.2}");
+                let trimmed = speed_str.trim_end_matches('0').trim_end_matches('.');
+                let mut msg = String::new();
+                if !self.shell.catalog.format_into(
+                    "status-playback-speed",
+                    &[("speed", trimmed)],
+                    &mut msg,
+                ) {
+                    msg = format!("Playback speed: {trimmed}x");
+                }
+                self.shell.status_message = msg;
+            }
             VideoPanelAction::VisualOverlayEdited
             | VideoPanelAction::ShowVisualHelp
             | VideoPanelAction::SetSecondSubVideo(_) => {}
@@ -1333,6 +1352,17 @@ impl EditorApp {
             | "file/txt_import_confirmed"
             | "file/non_ass_save_confirmed" => {
                 crate::file_menu::run_file_menu_host_command(self, cmd, ctx)?;
+            }
+            "dialog/styling/play_audio" | "dialog/translation/play_audio" => {
+                if let Some((_, s, e)) = self.active_event_times() {
+                    self.start_audio(s, e);
+                }
+            }
+            "dialog/styling/play_video" | "dialog/translation/play_video" => {
+                if let Some((idx, s, e)) = self.active_event_times() {
+                    self.play_range(s, e, clock);
+                    self.arm_active_line_play(idx, s, e);
+                }
             }
             other => {
                 // Remaining IDs are handled by the editing command layer.

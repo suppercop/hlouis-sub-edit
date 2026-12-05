@@ -11,6 +11,7 @@
 pub mod color_picker;
 pub mod file_icons;
 pub mod icon_atlas;
+pub mod menu_icons;
 pub mod modal;
 
 pub use color_picker::{
@@ -19,6 +20,7 @@ pub use color_picker::{
 pub use file_icons::{
     FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas, draw_modern_toolbar_file_icon,
 };
+pub use menu_icons::{MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas, draw_menu_icon};
 pub use modal::{
     dialog_button, dialog_button_enabled, dialog_footer_buttons, dialog_footer_right,
     fast_dialog_button, fast_dialog_footer_right, show_modal_dialog_window,

@@ -18,9 +18,14 @@
 #![allow(clippy::cast_precision_loss)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod assistants;
 pub mod audio_eq;
 pub mod properties_help;
 
+pub use assistants::{
+    ResampleExtraState, StylingAssistantState, TranslationAssistantState,
+    split_leading_override_tags,
+};
 pub use audio_eq::{
     AudioEqUiState, CURVE_SAMPLES, curve_frequency_hz, evaluate_response_curve,
     show_audio_eq_dialog,
@@ -32,9 +37,8 @@ pub use properties_help::{
 
 use commands::CommandRegistry;
 use dialogs_model::{
-    ArModeKind, DialogFieldKind, DialogsState, FontsCheckAction, JumpToMode, SelectActionKind,
-    SelectMatchKind, ShiftAffectKind, ShiftDirectionKind, ShiftModeKind, ShiftTargetKind,
-    StyleManagerAction,
+    DialogFieldKind, DialogsState, FontsCheckAction, JumpToMode, SelectActionKind, SelectMatchKind,
+    ShiftAffectKind, ShiftDirectionKind, ShiftModeKind, ShiftTargetKind, StyleManagerAction,
 };
 use egui::{
     Color32, Galley, RichText, Role, ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
@@ -158,9 +162,12 @@ pub trait StylePreviewRenderer {
 pub enum ActiveDialog {
     ShiftTimes,
     TimingPostProcessor,
+    Find,
     FindReplace,
     SelectLines,
     Resample,
+    StylingAssistant,
+    TranslationAssistant,
     StyleManager,
     StyleEditor,
     Properties,
@@ -196,9 +203,14 @@ impl ActiveDialog {
         let (key, fallback) = match self {
             Self::ShiftTimes => ("dlg-shift-title", "Shift Times"),
             Self::TimingPostProcessor => ("dlg-tpp-title", "Timing Post-Processor"),
-            Self::FindReplace => ("dlg-find-title", "Find and Replace"),
+            Self::Find => ("dlg-find-only-title", "Find"),
+            Self::FindReplace => ("dlg-find-title", "Replace"),
             Self::SelectLines => ("dlg-select-title", "Select Lines"),
             Self::Resample => ("dlg-resample-title", "Resample Resolution"),
+            Self::StylingAssistant => ("dlg-styling-assistant-title", "Styling assistant"),
+            Self::TranslationAssistant => {
+                ("dlg-translation-assistant-title", "Translation assistant")
+            }
             Self::StyleManager => ("dlg-styles-title", "Styles Manager"),
             Self::StyleEditor => ("dlg-style-editor-title", "Style Editor"),
             Self::Properties => ("dlg-props-title", "Script Properties"),
@@ -233,6 +245,18 @@ impl ActiveDialog {
                 ("dlg-help-fonts-title", "Help · Fonts Collector")
             }
             Self::Help(HelpTopic::Export) => ("dlg-help-export-title", "Help · Export"),
+            Self::Help(HelpTopic::StylesManager) => {
+                ("dlg-help-styles-title", "Help · Styles Manager")
+            }
+            Self::Help(HelpTopic::StylingAssistant) => {
+                ("dlg-help-styling-title", "Help · Styling Assistant")
+            }
+            Self::Help(HelpTopic::TranslationAssistant) => {
+                ("dlg-help-translation-title", "Help · Translation Assistant")
+            }
+            Self::Help(HelpTopic::ResampleResolution) => {
+                ("dlg-help-resample-title", "Help · Resample Resolution")
+            }
             Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
         };
         catalog.get(key).unwrap_or(fallback).to_owned()
@@ -253,8 +277,9 @@ impl ActiveDialog {
             | Self::OpenAutosave
             | Self::LogWindow
             | Self::TemplateDoctor
-            | Self::FindReplace
             | Self::Properties
+            | Self::StylingAssistant
+            | Self::TranslationAssistant
             | Self::VideoDetails
             | Self::AudioEqualizer
             | Self::Help(_) => true,
@@ -266,6 +291,8 @@ impl ActiveDialog {
             | Self::SortLines
             | Self::ChooseEncoding
             | Self::PasteOver
+            | Self::Find
+            | Self::FindReplace
             | Self::Resample
             | Self::KaraokeTemplater
             | Self::HlouisCleanWhitespace
@@ -288,6 +315,11 @@ impl ActiveDialog {
             Self::Help(_) => Vec2::new(520.0, 380.0),
             Self::UnsavedChangesPrompt => Vec2::new(420.0, 160.0),
             Self::Export => Vec2::new(400.0, 390.0),
+            Self::Find => Vec2::new(400.0, 225.0),
+            Self::FindReplace => Vec2::new(405.0, 278.0),
+            Self::Resample => Vec2::new(430.0, 405.0),
+            Self::StylingAssistant => Vec2::new(470.0, 385.0),
+            Self::TranslationAssistant => Vec2::new(500.0, 440.0),
             Self::FontsCheck => Vec2::new(480.0, 420.0),
             Self::ChooseEncoding => Vec2::new(420.0, 440.0),
             Self::JumpTo => Vec2::new(340.0, 175.0),
@@ -351,6 +383,17 @@ pub enum DialogAction {
     TemplateDoctorFixAllSafe,
     AudioEqChanged,
     OpenHelp(HelpTopic),
+    StylingSetStyle(String),
+    StylingNextLine,
+    StylingPrevLine,
+    StylingPlayAudio,
+    StylingPlayVideo,
+    TranslationCommitNext(String),
+    TranslationNextLine,
+    TranslationPrevLine,
+    TranslationDeleteCurrentLine,
+    TranslationPlayAudio,
+    TranslationPlayVideo,
     UnsavedSave,
     UnsavedDontSave,
     UnsavedCancel,
@@ -457,6 +500,11 @@ pub struct DialogHostState {
     pub template_diags: Vec<Diagnostic>,
     // Audio Equalizer UI state & reusable scratch buffers
     pub audio_eq_ui: AudioEqUiState,
+    pub find_skip_comments: bool,
+    pub find_status_msg: Option<String>,
+    pub resample_extra: ResampleExtraState,
+    pub styling_assistant: StylingAssistantState,
+    pub translation_assistant: TranslationAssistantState,
     // Jump To live Frame <-> h:mm:ss.cc state
     pub jump_to_fps: f64,
     jump_to_frame_text: String,
@@ -524,6 +572,11 @@ impl DialogHostState {
             kara_last_log: "Ready to execute karaoke templates.".to_owned(),
             template_diags: Vec::new(),
             audio_eq_ui: AudioEqUiState::default(),
+            find_skip_comments: false,
+            find_status_msg: None,
+            resample_extra: ResampleExtraState::default(),
+            styling_assistant: StylingAssistantState::default(),
+            translation_assistant: TranslationAssistantState::default(),
             jump_to_fps: 24_000.0 / 1_001.0,
             jump_to_frame_text: "0".to_owned(),
             jump_to_time_text: "0:00:00.00".to_owned(),
@@ -1081,79 +1134,11 @@ pub fn show_active_dialog(
                 });
             });
         }
+        ActiveDialog::Find => {
+            out = assistants::show_find_or_replace_dialog(ui, host, palette, catalog, false);
+        }
         ActiveDialog::FindReplace => {
-            let d = &mut host.models.find_replace;
-            ui.horizontal(|ui| {
-                let lbl = ui.label(catalog.get("dlg-find-label").unwrap_or("Find:"));
-                let resp = ui.text_edit_singleline(&mut d.query).labelled_by(lbl.id);
-                focus_first_on_open(ui, ActiveDialog::FindReplace, &resp);
-            });
-            ui.horizontal(|ui| {
-                let lbl = ui.label(catalog.get("dlg-find-replace-label").unwrap_or("Replace:"));
-                ui.text_edit_singleline(&mut d.replacement)
-                    .labelled_by(lbl.id);
-            });
-            field_kind_radios(ui, &mut d.field, catalog);
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut d.case_sensitive,
-                    catalog.get("dlg-find-match-case").unwrap_or("Match case"),
-                );
-                ui.checkbox(
-                    &mut d.use_regex,
-                    catalog
-                        .get("dlg-find-regex-label")
-                        .unwrap_or("Regular expression"),
-                );
-                ui.checkbox(
-                    &mut d.skip_tags,
-                    catalog
-                        .get("dlg-find-skip-tags")
-                        .unwrap_or("Skip override tags"),
-                );
-                ui.checkbox(
-                    &mut d.selected_only,
-                    catalog
-                        .get("dlg-find-selected-only")
-                        .unwrap_or("Selected lines only"),
-                );
-            });
-            let valid = d.validate().is_ok();
-            reserved_status_slot(ui, 18.0, |ui| {
-                if !valid {
-                    ui.colored_label(
-                        rgba(palette.text_secondary),
-                        catalog
-                            .get("dlg-find-enter-hint")
-                            .unwrap_or("Enter search text to find or replace."),
-                    );
-                }
-            });
-            let find_next_lbl = catalog.get("dlg-find-next").unwrap_or("Find Next");
-            let replace_lbl = catalog.get("dlg-find-replace").unwrap_or("Replace");
-            let replace_all_lbl = catalog.get("dlg-find-replace-all").unwrap_or("Replace All");
-            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-            let [next_c, repl_c, repl_all_c, close_c] = ui_theme::dialog_footer_buttons(
-                ui,
-                [
-                    (find_next_lbl, valid, true),
-                    (replace_lbl, valid, false),
-                    (replace_all_lbl, valid, false),
-                    (close_lbl, true, false),
-                ],
-            );
-            if next_c {
-                d.push_history();
-                out = Some(DialogAction::FindNext);
-            } else if repl_c {
-                d.push_history();
-                out = Some(DialogAction::ReplaceOne);
-            } else if repl_all_c {
-                d.push_history();
-                out = Some(DialogAction::ReplaceAll);
-            } else if close_c {
-                out = Some(DialogAction::Close);
-            }
+            out = assistants::show_find_or_replace_dialog(ui, host, palette, catalog, true);
         }
         ActiveDialog::SelectLines => {
             let d = &mut host.models.select_lines;
@@ -1202,62 +1187,13 @@ pub fn show_active_dialog(
             }
         }
         ActiveDialog::Resample => {
-            let d = &mut host.models.resample;
-            ui.horizontal(|ui| {
-                ui.label("Destination resolution:");
-                let dx = ui.add(egui::DragValue::new(&mut d.dest_x).range(1..=16384));
-                focus_first_on_open(ui, ActiveDialog::Resample, &dx);
-                dx.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_x), "Destination width")
-                });
-                ui.label("×");
-                let dy = ui.add(egui::DragValue::new(&mut d.dest_y).range(1..=16384));
-                dy.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_y), "Destination height")
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut d.ar_mode, ArModeKind::Stretch, "Stretch");
-                ui.radio_value(&mut d.ar_mode, ArModeKind::AddBorders, "Add Borders");
-                ui.radio_value(&mut d.ar_mode, ArModeKind::RemoveBorders, "Remove Borders");
-            });
-            ui.horizontal(|ui| {
-                ui.label("Margins:");
-                let ml = ui.add(egui::DragValue::new(&mut d.margin_left).prefix("L:"));
-                ml.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.margin_left), "Margin Left")
-                });
-                let mr = ui.add(egui::DragValue::new(&mut d.margin_right).prefix("R:"));
-                mr.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.margin_right), "Margin Right")
-                });
-                let mt = ui.add(egui::DragValue::new(&mut d.margin_top).prefix("T:"));
-                mt.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.margin_top), "Margin Top")
-                });
-                let mb = ui.add(egui::DragValue::new(&mut d.margin_bottom).prefix("B:"));
-                mb.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.margin_bottom), "Margin Bottom")
-                });
-            });
-            let valid = d.validate().is_ok();
-            let err_msg = d.validate().err().map(|e| e.to_string());
-            reserved_status_slot(ui, 18.0, |ui| {
-                if let Some(msg) = err_msg {
-                    ui.colored_label(rgba(palette.error), msg);
-                }
-            });
-            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
-                ui,
-                [(ok_lbl, valid, true), (cancel_lbl, true, false)],
-            );
-            if ok_c {
-                out = Some(DialogAction::ApplyResample);
-            } else if canc_c {
-                out = Some(DialogAction::Close);
-            }
+            out = assistants::show_resample_dialog(ui, host, palette, catalog);
+        }
+        ActiveDialog::StylingAssistant => {
+            out = assistants::show_styling_assistant_dialog(ui, host, palette, catalog);
+        }
+        ActiveDialog::TranslationAssistant => {
+            out = assistants::show_translation_assistant_dialog(ui, host, palette, catalog);
         }
         ActiveDialog::StyleManager => {
             // Catalog selector row
@@ -2326,7 +2262,7 @@ pub fn show_active_dialog(
                 out = match active {
                     ActiveDialog::ShiftTimes => Some(DialogAction::ApplyShiftTimes),
                     ActiveDialog::TimingPostProcessor => Some(DialogAction::ApplyTpp),
-                    ActiveDialog::FindReplace => {
+                    ActiveDialog::Find | ActiveDialog::FindReplace => {
                         host.models.find_replace.validate().ok().map(|()| {
                             host.models.find_replace.push_history();
                             DialogAction::FindNext
@@ -2398,6 +2334,8 @@ pub fn show_active_dialog(
                     | ActiveDialog::VideoDetails
                     | ActiveDialog::Export
                     | ActiveDialog::AudioEqualizer
+                    | ActiveDialog::StylingAssistant
+                    | ActiveDialog::TranslationAssistant
                     | ActiveDialog::OpenAutosave => None,
                 };
             } else if esc_pressed
@@ -2486,9 +2424,12 @@ mod tests {
         let all_dialogs = [
             ActiveDialog::ShiftTimes,
             ActiveDialog::TimingPostProcessor,
+            ActiveDialog::Find,
             ActiveDialog::FindReplace,
             ActiveDialog::SelectLines,
             ActiveDialog::Resample,
+            ActiveDialog::StylingAssistant,
+            ActiveDialog::TranslationAssistant,
             ActiveDialog::StyleManager,
             ActiveDialog::StyleEditor,
             ActiveDialog::Properties,
@@ -2510,6 +2451,10 @@ mod tests {
             ActiveDialog::Help(HelpTopic::Attachments),
             ActiveDialog::Help(HelpTopic::FontsCollector),
             ActiveDialog::Help(HelpTopic::Export),
+            ActiveDialog::Help(HelpTopic::StylesManager),
+            ActiveDialog::Help(HelpTopic::StylingAssistant),
+            ActiveDialog::Help(HelpTopic::TranslationAssistant),
+            ActiveDialog::Help(HelpTopic::ResampleResolution),
             ActiveDialog::UnsavedChangesPrompt,
         ];
         let themes = [
@@ -2740,7 +2685,11 @@ mod tests {
         assert!(ActiveDialog::StyleManager.is_resizable());
         assert!(ActiveDialog::Preferences.is_resizable());
         assert!(ActiveDialog::Export.is_resizable());
-        assert!(ActiveDialog::FindReplace.is_resizable());
+        assert!(!ActiveDialog::Find.is_resizable());
+        assert!(!ActiveDialog::FindReplace.is_resizable());
+        assert!(!ActiveDialog::Resample.is_resizable());
+        assert!(ActiveDialog::StylingAssistant.is_resizable());
+        assert!(ActiveDialog::TranslationAssistant.is_resizable());
         assert!(ActiveDialog::Help(HelpTopic::Export).is_resizable());
     }
 
@@ -2810,38 +2759,217 @@ mod tests {
         assert_vi_dialog_labels(
             ActiveDialog::FindReplace,
             &[
-                "Tìm:",
+                "Tìm nội dung:",
                 "Thay bằng:",
-                "Trường:",
+                "Trong trường",
+                "Giới hạn",
+                "Tất cả các dòng",
+                "Các dòng đang chọn",
                 "Nội dung",
                 "Kiểu (Style)",
                 "Nhân vật",
                 "Hiệu ứng",
                 "Phân biệt hoa/thường",
-                "Biểu thức chính quy",
+                "Dùng biểu thức chính quy (Regex)",
+                "Bỏ qua dòng ghi chú",
                 "Bỏ qua thẻ override",
-                "Chỉ trong các dòng đang chọn",
-                "Nhập nội dung cần tìm hoặc thay thế.",
                 "Tìm tiếp",
-                "Thay thế",
-                "Thay thế tất cả",
+                "Thay tiếp",
+                "Thay tất cả",
+                "Hủy",
             ],
             &[
-                "Find:",
-                "Replace:",
-                "Field:",
+                "Find what:",
+                "Replace with:",
+                "In Field",
+                "Limit to",
+                "All rows",
+                "Selected rows",
                 "Style",
                 "Actor",
                 "Effect",
                 "Match case",
-                "Regular expression",
-                "Skip override tags",
-                "Selected lines only",
-                "Enter search text to find or replace.",
-                "Find Next",
-                "Replace",
-                "Replace All",
+                "Use regular expressions",
+                "Skip Comments",
+                "Skip Override Tags",
+                "Find next",
+                "Replace next",
+                "Replace all",
+                "Cancel",
             ],
         );
+    }
+
+    #[test]
+    fn find_dialog_only_shows_find_next_and_cancel_and_localizes_in_vi() {
+        assert_vi_dialog_labels(
+            ActiveDialog::Find,
+            &[
+                "Tìm nội dung:",
+                "Trong trường",
+                "Giới hạn",
+                "Phân biệt hoa/thường",
+                "Dùng biểu thức chính quy (Regex)",
+                "Bỏ qua dòng ghi chú",
+                "Bỏ qua thẻ override",
+                "Tìm tiếp",
+                "Hủy",
+            ],
+            &[
+                "Find what:",
+                "Replace with:",
+                "Thay bằng:",
+                "Replace next",
+                "Thay tiếp",
+                "Replace all",
+                "Thay tất cả",
+                "Cancel",
+            ],
+        );
+    }
+
+    #[test]
+    fn resample_manual_symmetrical_and_help_actions_work() {
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        {
+            let mut g = state.borrow_mut();
+            g.0.open = Some(ActiveDialog::Resample);
+            g.0.models.resample.margin_left = 12;
+            g.0.models.resample.margin_top = 8;
+        }
+        let state_ui = Rc::clone(&state);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(560.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat) {
+                    *last = Some(act);
+                }
+            });
+        harness.run();
+        harness.get_by_label("Manual").click();
+        harness.run();
+        assert!(state.borrow().0.resample_extra.manual_ar);
+        harness.get_by_label("Help").click();
+        harness.run();
+        assert_eq!(
+            state.borrow().2,
+            Some(DialogAction::OpenHelp(HelpTopic::ResampleResolution))
+        );
+    }
+
+    #[test]
+    fn styling_assistant_and_translation_assistant_emit_actions_and_localize() {
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+
+        let sa_state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        {
+            let mut g = sa_state.borrow_mut();
+            g.0.open = Some(ActiveDialog::StylingAssistant);
+            g.0.styling_assistant.available_styles = vec!["Default".to_owned(), "Sign".to_owned()];
+            g.0.styling_assistant.current_line_text = "Sample line".to_owned();
+        }
+        let sa_ui = Rc::clone(&sa_state);
+        let pal_sa = pal.clone();
+        let cmds_sa = cmds.clone();
+        let cat_sa = cat.clone();
+        let mut sa_harness = Harness::builder()
+            .with_size(Vec2::new(560.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = sa_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, h, s, &cmds_sa, None, &pal_sa, &cat_sa) {
+                    *last = Some(act);
+                }
+            });
+        sa_harness.run();
+        sa_harness.get_by_label("Sign").click();
+        sa_harness.run();
+        assert_eq!(sa_state.borrow().0.styling_assistant.set_style_buf, "Sign");
+        sa_harness.get_by_label("Play Audio").click();
+        sa_harness.run();
+        assert_eq!(sa_state.borrow().2, Some(DialogAction::StylingPlayAudio));
+        sa_harness.get_by_label("Help").click();
+        sa_harness.run();
+        assert_eq!(
+            sa_state.borrow().2,
+            Some(DialogAction::OpenHelp(HelpTopic::StylingAssistant))
+        );
+
+        let ta_state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        {
+            let mut g = ta_state.borrow_mut();
+            g.0.open = Some(ActiveDialog::TranslationAssistant);
+            g.0.translation_assistant.original_text = r"{\pos(100,200)}Hello".to_owned();
+            g.0.translation_assistant.plain_original = "Hello".to_owned();
+        }
+        let ta_ui = Rc::clone(&ta_state);
+        let mut ta_harness = Harness::builder()
+            .with_size(Vec2::new(560.0, 460.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = ta_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat) {
+                    *last = Some(act);
+                }
+            });
+        ta_harness.run();
+        ta_harness.get_by_label("Play Video").click();
+        ta_harness.run();
+        assert_eq!(
+            ta_state.borrow().2,
+            Some(DialogAction::TranslationPlayVideo)
+        );
+
+        assert_vi_dialog_labels(
+            ActiveDialog::TranslationAssistant,
+            &[
+                "Bản gốc",
+                "Bản dịch",
+                "Phím tắt",
+                "Bật xem trước",
+                "Phát âm thanh",
+                "Phát video",
+            ],
+            &[
+                "Original",
+                "Translation",
+                "Keys",
+                "Enable preview",
+                "Play Audio",
+                "Play Video",
+            ],
+        );
+
+        assert_eq!(
+            split_leading_override_tags(r"{\pos(100,200)}{\fad(10,10)}Hello {\i1}world"),
+            (r"{\pos(100,200)}{\fad(10,10)}", r"Hello {\i1}world")
+        );
+        assert_eq!(split_leading_override_tags("{unclosed"), ("", "{unclosed"));
     }
 }

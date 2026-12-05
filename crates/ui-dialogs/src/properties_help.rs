@@ -17,6 +17,10 @@ pub enum HelpTopic {
     Attachments,
     FontsCollector,
     Export,
+    StylesManager,
+    StylingAssistant,
+    TranslationAssistant,
+    ResampleResolution,
 }
 
 /// Extra Aegisub 3.5.1 Script Properties fields and loaded-video metadata held alongside
@@ -106,8 +110,9 @@ impl PropertiesExtraState {
     }
 }
 
-const YCBCR_MATRICES: [&str; 9] = [
-    "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.FCC", "PC.FCC", "TV.240M", "PC.240M",
+pub(crate) const YCBCR_MATRICES: [&str; 11] = [
+    "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.2020", "PC.2020", "TV.FCC", "PC.FCC",
+    "TV.240M", "PC.240M",
 ];
 
 const WRAP_STYLES: [(u8, &str, &str); 4] = [
@@ -406,6 +411,7 @@ pub fn show_properties_dialog(
     out
 }
 
+#[allow(clippy::too_many_lines)]
 const fn help_topic_content(
     topic: HelpTopic,
 ) -> (
@@ -494,6 +500,78 @@ const fn help_topic_content(
                     "Encoding & Formats: Choose the output character encoding, then click Export... \
                      and pick any supported subtitle format (.ass, .ssa, .srt, .sub, .txt, .ttxt, \
                      .vtt, .stl, .encore.txt, .transtation.txt).",
+                ),
+            ],
+        ),
+        HelpTopic::StylesManager => (
+            "dlg-help-styles-heading",
+            "Styles Manager Help",
+            &[
+                (
+                    "dlg-help-styles-catalog",
+                    "Editing styles: Store reusable style catalogs (.sty) on the left and manage \
+                     styles embedded in the active script on the right. Copy styles in either \
+                     direction, reorder script styles, or import styles from another .ass script.",
+                ),
+                (
+                    "dlg-help-styles-editor",
+                    "Double-click or press Edit to open the Style Editor for font face, size, \
+                     colors & alpha, borders/shadows, alignment, and margins. Deleting an in-use \
+                     style confirms before removing it.",
+                ),
+            ],
+        ),
+        HelpTopic::StylingAssistant => (
+            "dlg-help-styling-heading",
+            "Styling Assistant Help",
+            &[
+                (
+                    "dlg-help-styling-overview",
+                    "Styling Assistant lets you rapidly assign styles line by line. Type a style \
+                     name prefix in 'Set style' and press Enter (or double-click a style in 'Styles \
+                     available') to apply it with full Undo and jump to the next line.",
+                ),
+                (
+                    "dlg-help-styling-keys",
+                    "Navigation & playback: PageUp/PageDown move between lines without committing; \
+                     'Seek video to line start time' seeks the video automatically; Home / Play Video \
+                     and End / Play Audio preview the current line.",
+                ),
+            ],
+        ),
+        HelpTopic::TranslationAssistant => (
+            "dlg-help-translation-heading",
+            "Translation Assistant Help",
+            &[
+                (
+                    "dlg-help-translation-overview",
+                    "Translation Assistant displays the original line with ASS {override tags} \
+                     highlighted cleanly and preserves leading override tags automatically when \
+                     committing your translation.",
+                ),
+                (
+                    "dlg-help-translation-keys",
+                    "Keys: Enter commits and advances to the next dialogue line; Shift+Enter inserts \
+                     \\N; Insert copies the original text; PageUp/PageDown navigate lines; \
+                     Ctrl+Delete removes the current line.",
+                ),
+            ],
+        ),
+        HelpTopic::ResampleResolution => (
+            "dlg-help-resample-heading",
+            "Resample Resolution Help",
+            &[
+                (
+                    "dlg-help-resample-overview",
+                    "Scales script PlayResX/PlayResY and LayoutResX/LayoutResY alongside styles, \
+                     margins, override coordinates (\\pos, \\move, \\clip), font sizes, borders, \
+                     and vector drawings. \\blur and \\be filter radii stay invariant.",
+                ),
+                (
+                    "dlg-help-resample-options",
+                    "Choose Stretch, Add borders, Remove borders, or Manual (unlocks individual or \
+                     Symmetrical margin offsets). Use From script / From video and YCbCr Matrix \
+                     to match color space conversion cleanly.",
                 ),
             ],
         ),
