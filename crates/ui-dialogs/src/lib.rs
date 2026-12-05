@@ -41,8 +41,8 @@ pub use tools_dialogs::{
 
 use commands::CommandRegistry;
 use dialogs_model::{
-    DialogsState, FontsCheckAction, JumpToMode, ShiftAffectKind, ShiftDirectionKind, ShiftModeKind,
-    ShiftTargetKind, StyleManagerAction,
+    DialogsState, JumpToMode, ShiftAffectKind, ShiftDirectionKind, ShiftModeKind, ShiftTargetKind,
+    StyleManagerAction,
 };
 use egui::{
     Color32, Galley, RichText, Role, ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
@@ -50,7 +50,7 @@ use egui::{
 use hlouis_tools::{CleanOptions, CleanPreview, StyleCountEntry};
 use i18n_catalog::{Catalog, Locale};
 use mkv_import::{MultiTrackMode, TrackPickerModel};
-use settings::{AppSettings, ThemeMode};
+use settings::AppSettings;
 use std::cell::RefCell;
 use std::sync::Arc;
 use template_doctor::{Diagnostic, Severity};
@@ -1176,253 +1176,6 @@ pub fn show_active_dialog(
         ActiveDialog::TranslationAssistant => {
             out = assistants::show_translation_assistant_dialog(ui, host, palette, catalog);
         }
-        ActiveDialog::StyleManager => {
-            // Catalog selector row
-            ui.horizontal(|ui| {
-                let cat_lbl = ui.label(
-                    catalog
-                        .get("dlg-styles-catalog-label")
-                        .unwrap_or("Catalog:"),
-                );
-                egui::ComboBox::from_id_salt("style_mgr_catalog")
-                    .selected_text(&host.models.style_manager.active_storage)
-                    .show_ui(ui, |ui| {
-                        for cat_name in &host.style_catalogs {
-                            ui.selectable_value(
-                                &mut host.models.style_manager.active_storage,
-                                cat_name.clone(),
-                                cat_name,
-                            );
-                        }
-                    })
-                    .response
-                    .labelled_by(cat_lbl.id);
-                if ui
-                    .button(
-                        catalog
-                            .get("dlg-styles-new-catalog-btn")
-                            .unwrap_or("New Catalog"),
-                    )
-                    .clicked()
-                {
-                    let n = format!("Catalog {}", host.style_catalogs.len() + 1);
-                    host.style_catalogs.push(n.clone());
-                    host.models.style_manager.active_storage = n;
-                }
-                if ui
-                    .button(
-                        catalog
-                            .get("dlg-styles-import-script")
-                            .unwrap_or("Import from Script..."),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::StyleManager(
-                        StyleManagerAction::ImportFromScript,
-                    ));
-                }
-            });
-            ui.separator();
-
-            // Two side-by-side panels: Storage (Catalog) vs Current Script
-            ui.columns(2, |cols| {
-                cols[0].group(|ui| {
-                    ui.label(
-                        RichText::new(catalog.get("dlg-styles-storage-plain").unwrap_or("Storage"))
-                            .strong(),
-                    );
-                    ScrollArea::vertical()
-                        .id_salt("style_mgr_storage_scroll")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for (i, name) in host.storage_styles.iter().enumerate() {
-                                let sel = host.selected_storage_style == Some(i);
-                                if ui.selectable_label(sel, name).clicked() {
-                                    host.selected_storage_style = Some(i);
-                                    host.models.style_manager.selected_storage_style =
-                                        Some(name.clone());
-                                }
-                            }
-                        });
-                    let has_storage_sel = host
-                        .selected_storage_style
-                        .is_some_and(|i| i < host.storage_styles.len());
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                has_storage_sel,
-                                egui::Button::new(
-                                    catalog
-                                        .get("dlg-styles-copy-script-btn")
-                                        .unwrap_or("Copy to Script >>"),
-                                ),
-                            )
-                            .clicked()
-                            && let Some(i) = host.selected_storage_style
-                            && let Some(name) = host.storage_styles.get(i).cloned()
-                        {
-                            if !host.script_styles.contains(&name) {
-                                host.script_styles.push(name);
-                            }
-                            out =
-                                Some(DialogAction::StyleManager(StyleManagerAction::CopyToScript));
-                        }
-                        if ui.button(catalog.get("btn-new").unwrap_or("New")).clicked() {
-                            let n = format!("Style {}", host.storage_styles.len() + 1);
-                            host.storage_styles.push(n.clone());
-                            host.selected_storage_style = Some(host.storage_styles.len() - 1);
-                            host.models.style_manager.selected_storage_style = Some(n);
-                        }
-                        if ui
-                            .add_enabled(
-                                has_storage_sel,
-                                egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
-                            )
-                            .clicked()
-                            && let Some(i) = host.selected_storage_style
-                            && let Some(name) = host.storage_styles.get(i)
-                        {
-                            host.style_editor.name.clone_from(name);
-                            host.open = Some(ActiveDialog::StyleEditor);
-                        }
-                        if ui
-                            .add_enabled(
-                                has_storage_sel,
-                                egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")),
-                            )
-                            .clicked()
-                            && let Some(i) = host.selected_storage_style
-                            && let Some(name) = host.storage_styles.get(i).cloned()
-                        {
-                            host.storage_styles.push(format!("{name} (copy)"));
-                        }
-                        if ui
-                            .add_enabled(
-                                has_storage_sel,
-                                egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
-                            )
-                            .clicked()
-                            && let Some(i) = host.selected_storage_style
-                            && i < host.storage_styles.len()
-                        {
-                            host.storage_styles.remove(i);
-                            if host.storage_styles.is_empty() {
-                                host.selected_storage_style = None;
-                                host.models.style_manager.selected_storage_style = None;
-                            } else {
-                                let next = i.min(host.storage_styles.len() - 1);
-                                host.selected_storage_style = Some(next);
-                                host.models.style_manager.selected_storage_style =
-                                    host.storage_styles.get(next).cloned();
-                            }
-                        }
-                        if ui
-                            .button(catalog.get("dlg-styles-sort").unwrap_or("Sort"))
-                            .clicked()
-                        {
-                            host.storage_styles.sort();
-                        }
-                    });
-                });
-
-                cols[1].group(|ui| {
-                    ui.label(
-                        RichText::new(
-                            catalog
-                                .get("dlg-styles-current-script")
-                                .unwrap_or("Current Script"),
-                        )
-                        .strong(),
-                    );
-                    ScrollArea::vertical()
-                        .id_salt("style_mgr_script_scroll")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for (i, name) in host.script_styles.iter().enumerate() {
-                                let sel = host.selected_script_style == Some(i);
-                                if ui.selectable_label(sel, name).clicked() {
-                                    host.selected_script_style = Some(i);
-                                    host.models.style_manager.selected_script_style =
-                                        Some(name.clone());
-                                }
-                            }
-                        });
-                    let has_script_sel = host
-                        .selected_script_style
-                        .is_some_and(|i| i < host.script_styles.len());
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                has_script_sel,
-                                egui::Button::new(
-                                    catalog
-                                        .get("dlg-styles-copy-storage-btn")
-                                        .unwrap_or("<< Copy to Storage"),
-                                ),
-                            )
-                            .clicked()
-                            && let Some(i) = host.selected_script_style
-                            && let Some(name) = host.script_styles.get(i).cloned()
-                        {
-                            if !host.storage_styles.contains(&name) {
-                                host.storage_styles.push(name);
-                            }
-                            out = Some(DialogAction::StyleManager(
-                                StyleManagerAction::CopyToStorage,
-                            ));
-                        }
-                        if ui.button(catalog.get("btn-new").unwrap_or("New")).clicked() {
-                            let n = format!("ScriptStyle {}", host.script_styles.len() + 1);
-                            host.script_styles.push(n.clone());
-                            host.selected_script_style = Some(host.script_styles.len() - 1);
-                            host.models.style_manager.selected_script_style = Some(n);
-                            out = Some(DialogAction::StyleManager(StyleManagerAction::New));
-                        }
-                        if ui
-                            .add_enabled(
-                                has_script_sel,
-                                egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
-                            )
-                            .clicked()
-                            && let Some(i) = host.selected_script_style
-                            && let Some(name) = host.script_styles.get(i)
-                        {
-                            host.style_editor.name.clone_from(name);
-                            host.open = Some(ActiveDialog::StyleEditor);
-                        }
-                        if ui
-                            .add_enabled(
-                                has_script_sel,
-                                egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")),
-                            )
-                            .clicked()
-                        {
-                            out = Some(DialogAction::StyleManager(StyleManagerAction::Duplicate));
-                        }
-                        if ui
-                            .add_enabled(
-                                has_script_sel,
-                                egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
-                            )
-                            .clicked()
-                        {
-                            out = Some(DialogAction::StyleManager(StyleManagerAction::Delete));
-                        }
-                        if ui
-                            .button(catalog.get("dlg-styles-sort").unwrap_or("Sort"))
-                            .clicked()
-                        {
-                            host.script_styles.sort();
-                        }
-                    });
-                });
-            });
-
-            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
-                out = Some(DialogAction::Close);
-            }
-        }
         ActiveDialog::StyleEditor => {
             let st = &mut host.style_editor;
             ui.horizontal(|ui| {
@@ -1621,46 +1374,6 @@ pub fn show_active_dialog(
                 catalog,
             );
         }
-        ActiveDialog::FontsCheck => {
-            let d = &mut host.models.fonts_check;
-            ui.radio_value(
-                &mut d.action,
-                FontsCheckAction::CheckOnly,
-                "Check fonts only",
-            );
-            ui.radio_value(
-                &mut d.action,
-                FontsCheckAction::CopyToFolder,
-                "Copy fonts to folder",
-            );
-            ui.radio_value(
-                &mut d.action,
-                FontsCheckAction::CreateZip,
-                "Create zipped archive",
-            );
-            ui.horizontal(|ui| {
-                let lbl = ui.label("Destination:");
-                ui.text_edit_singleline(&mut d.destination_dir)
-                    .labelled_by(lbl.id);
-            });
-            let valid = d.validate().is_ok();
-            let err_msg = d.validate().err().map(|e| e.to_string());
-            reserved_status_slot(ui, 18.0, |ui| {
-                if let Some(msg) = err_msg {
-                    ui.colored_label(rgba(palette.error), msg);
-                }
-            });
-            let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-            let [start_c, close_c] = ui_theme::dialog_footer_buttons(
-                ui,
-                [("Start", valid, true), (close_lbl, true, false)],
-            );
-            if start_c {
-                out = Some(DialogAction::RunFontsCheck);
-            } else if close_c {
-                out = Some(DialogAction::Close);
-            }
-        }
         ActiveDialog::JumpTo => {
             ui.set_min_width(310.0);
             let d = &mut host.models.jump_to;
@@ -1754,72 +1467,6 @@ pub fn show_active_dialog(
                 out = Some(DialogAction::Close);
             }
         }
-        ActiveDialog::Preferences => {
-            ui.horizontal(|ui| {
-                for (page, label) in [
-                    (PrefsPage::General, "General"),
-                    (PrefsPage::Appearance, "Appearance"),
-                    (PrefsPage::Interface, "Interface"),
-                    (PrefsPage::Audio, "Audio"),
-                    (PrefsPage::Video, "Video"),
-                    (PrefsPage::Timing, "Timing"),
-                    (PrefsPage::Paths, "Paths"),
-                    (PrefsPage::Advanced, "Advanced"),
-                ] {
-                    ui.selectable_value(&mut host.prefs_page, page, label);
-                }
-            });
-            ui.separator();
-            match host.prefs_page {
-                PrefsPage::Appearance => {
-                    let a = &mut settings.appearance;
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut a.theme_mode, ThemeMode::System, "System");
-                        ui.radio_value(&mut a.theme_mode, ThemeMode::Light, "Light");
-                        ui.radio_value(&mut a.theme_mode, ThemeMode::Dark, "Dark");
-                        ui.radio_value(&mut a.theme_mode, ThemeMode::EyeComfortLight, "Eye Light");
-                        ui.radio_value(&mut a.theme_mode, ThemeMode::EyeComfortDark, "Eye Dark");
-                    });
-                    ui.add(
-                        egui::Slider::new(&mut a.eye_comfort_strength, 0..=100)
-                            .text("Eye Comfort Strength"),
-                    );
-                    ui.checkbox(&mut a.eye_comfort_schedule_enabled, "Enable schedule");
-                    ui.checkbox(&mut a.show_performance_overlay, "Performance overlay");
-                }
-                PrefsPage::General => {
-                    ui.horizontal(|ui| {
-                        let lbl = ui.label("Language:");
-                        ui.text_edit_singleline(&mut settings.general.language)
-                            .labelled_by(lbl.id);
-                    });
-                    let undo = ui.add(
-                        egui::DragValue::new(&mut settings.general.undo_levels).prefix("Undo: "),
-                    );
-                    undo.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(settings.general.undo_levels),
-                            "Undo levels",
-                        )
-                    });
-                }
-                _ => {
-                    ui.label(format!("Page: {:?}", host.prefs_page));
-                }
-            }
-            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
-            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-            let [ok_c, canc_c] = ui_theme::dialog_footer_buttons(
-                ui,
-                [(ok_lbl, true, true), (cancel_lbl, true, false)],
-            );
-            if ok_c {
-                out = Some(DialogAction::SavePreferences);
-            } else if canc_c {
-                out = Some(DialogAction::Close);
-            }
-        }
         ActiveDialog::Hotkeys => {
             let conflicts = commands.conflicts();
             if conflicts.is_empty() {
@@ -1839,63 +1486,6 @@ pub fn show_active_dialog(
             });
             let close_lbl = catalog.get("btn-close").unwrap_or("Close");
             if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
-                out = Some(DialogAction::Close);
-            }
-        }
-        ActiveDialog::MkvImport => {
-            let mut toggle_track: Option<u64> = None;
-            ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                for row in host.mkv_picker.rows() {
-                    let mut sel = row.selected;
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                row.selectable,
-                                egui::Checkbox::new(
-                                    &mut sel,
-                                    format!(
-                                        "#{} [{}] {}",
-                                        row.track_number, row.language, row.codec_id
-                                    ),
-                                ),
-                            )
-                            .changed()
-                        {
-                            toggle_track = Some(row.track_number);
-                        }
-                        if let Some(ref reason) = row.unselectable_reason {
-                            ui.colored_label(rgba(palette.warning), reason);
-                        }
-                    });
-                }
-            });
-            if let Some(num) = toggle_track {
-                let _ = host.mkv_picker.toggle_select(num);
-            }
-            ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut host.mkv_mode,
-                    MultiTrackMode::MergeSeparateStyles,
-                    "Merge (separate styles)",
-                );
-                ui.radio_value(
-                    &mut host.mkv_mode,
-                    MultiTrackMode::SeparateScripts,
-                    "Separate scripts",
-                );
-            });
-            let has_selection = host.mkv_picker.rows().iter().any(|r| r.selected);
-            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-            let [imp_c, canc_c] = ui_theme::dialog_footer_buttons(
-                ui,
-                [("Import", has_selection, true), (cancel_lbl, true, false)],
-            );
-            if imp_c {
-                out = Some(DialogAction::ImportMkvTracks {
-                    tracks: host.mkv_picker.selected_track_numbers(),
-                    mode: host.mkv_mode,
-                });
-            } else if canc_c {
                 out = Some(DialogAction::Close);
             }
         }
@@ -1925,52 +1515,6 @@ pub fn show_active_dialog(
                 out = Some(DialogAction::DiscardCrashFiles);
             } else if canc_c {
                 out = Some(DialogAction::Close);
-            }
-        }
-        ActiveDialog::MismatchPrompt => {
-            let mut summary = String::new();
-            if !catalog.format_into(
-                "dlg-mismatch-summary",
-                &[
-                    ("script_res", host.mismatch_script_res.as_str()),
-                    ("script_ycbcr", host.mismatch_script_ycbcr.as_str()),
-                    ("video_res", host.mismatch_video_res.as_str()),
-                    ("video_ycbcr", host.mismatch_video_ycbcr.as_str()),
-                ],
-                &mut summary,
-            ) {
-                summary = format!(
-                    "Script: {} ({})  vs  Video: {} ({})",
-                    host.mismatch_script_res,
-                    host.mismatch_script_ycbcr,
-                    host.mismatch_video_res,
-                    host.mismatch_video_ycbcr
-                );
-            }
-            ui.label(summary);
-            let res_lbl = catalog
-                .get("prompt-res-mismatch-resample")
-                .unwrap_or("Resample Script");
-            let hdr_lbl = catalog
-                .get("prompt-res-mismatch-set-header")
-                .unwrap_or("Update Header Only");
-            let ign_lbl = catalog
-                .get("prompt-res-mismatch-ignore")
-                .unwrap_or("Keep As Is");
-            let [res_c, hdr_c, ign_c] = ui_theme::dialog_footer_buttons(
-                ui,
-                [
-                    (res_lbl, true, true),
-                    (hdr_lbl, true, false),
-                    (ign_lbl, true, false),
-                ],
-            );
-            if res_c {
-                out = Some(DialogAction::ResolveMismatchResample);
-            } else if hdr_c {
-                out = Some(DialogAction::ResolveMismatchHeaderOnly);
-            } else if ign_c {
-                out = Some(DialogAction::ResolveMismatchIgnore);
             }
         }
         ActiveDialog::About => {
@@ -2151,7 +1695,12 @@ pub fn show_active_dialog(
         | ActiveDialog::VideoDetails
         | ActiveDialog::DummyVideo
         | ActiveDialog::Export
-        | ActiveDialog::OpenAutosave => {}
+        | ActiveDialog::OpenAutosave
+        | ActiveDialog::StyleManager
+        | ActiveDialog::FontsCheck
+        | ActiveDialog::Preferences
+        | ActiveDialog::MkvImport
+        | ActiveDialog::MismatchPrompt => {}
         ActiveDialog::Help(topic) => {
             out = show_help_dialog(ui, topic, catalog);
         }
@@ -2278,26 +1827,12 @@ pub fn show_active_dialog(
                         .validate()
                         .ok()
                         .map(|()| DialogAction::ApplyProperties),
-                    ActiveDialog::FontsCheck => host
-                        .models
-                        .fonts_check
-                        .validate()
-                        .ok()
-                        .map(|()| DialogAction::RunFontsCheck),
                     ActiveDialog::JumpTo => host
                         .models
                         .jump_to
                         .validate()
                         .ok()
                         .map(|()| DialogAction::ApplyJumpTo),
-                    ActiveDialog::Preferences => Some(DialogAction::SavePreferences),
-                    ActiveDialog::MkvImport => {
-                        let tracks = host.mkv_picker.selected_track_numbers();
-                        (!tracks.is_empty()).then_some(DialogAction::ImportMkvTracks {
-                            tracks,
-                            mode: host.mkv_mode,
-                        })
-                    }
                     ActiveDialog::CrashRecovery => Some(DialogAction::RecoverCrashFiles),
                     ActiveDialog::HlouisSelectByStyle => {
                         Some(DialogAction::ApplyHlouisSelectByStyle {
@@ -2317,6 +1852,9 @@ pub fn show_active_dialog(
                     | ActiveDialog::TemplateDoctor
                     | ActiveDialog::Help(_) => Some(DialogAction::Close),
                     ActiveDialog::MismatchPrompt
+                    | ActiveDialog::Preferences
+                    | ActiveDialog::MkvImport
+                    | ActiveDialog::FontsCheck
                     | ActiveDialog::Attachments
                     | ActiveDialog::ChooseEncoding
                     | ActiveDialog::PasteOver
@@ -3190,5 +2728,153 @@ mod tests {
         h.get_by_label("Check Now").click();
         h.run();
         assert_eq!(state.borrow().2, Some(DialogAction::CheckUpdatesNow));
+    }
+
+    #[test]
+    fn find_and_replace_dialog_width_stays_bounded_across_20_frames() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        for (dlg, locale, query, use_regex) in [
+            (
+                ActiveDialog::FindReplace,
+                Locale::En,
+                "([A-Za-z0-9_]+".repeat(8),
+                true,
+            ),
+            (
+                ActiveDialog::FindReplace,
+                Locale::Vi,
+                "Tìm chuỗi rất dài có thể làm giãn hộp thoại nếu không khóa chiều rộng".to_owned(),
+                false,
+            ),
+            (
+                ActiveDialog::Find,
+                Locale::Vi,
+                "chuỗi tìm kiếm".to_owned(),
+                false,
+            ),
+        ] {
+            let cat = Catalog::for_locale(locale);
+            let mut host = DialogHostState::new();
+            host.open = Some(dlg);
+            host.models.find_replace.query = query;
+            host.models.find_replace.replacement = "replacement".repeat(6);
+            host.models.find_replace.use_regex = use_regex;
+            let state = Rc::new(RefCell::new((
+                host,
+                AppSettings::default(),
+                Vec::<f32>::new(),
+            )));
+            let state_ui = Rc::clone(&state);
+            let def_sz = dlg.default_size();
+            let pal_c = pal.clone();
+            let cmds_c = cmds.clone();
+            let font_defs = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let mut fonts_set = false;
+            let mut h = Harness::builder()
+                .with_size(Vec2::new(960.0, 540.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !fonts_set {
+                        ui.ctx().set_fonts(font_defs.clone());
+                        fonts_set = true;
+                    }
+                    let mut g = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings, ref mut widths) = *g;
+                    let title = dlg.title(&cat).clone();
+                    let (_, _) = ui_theme::show_modal_dialog_window(
+                        ui.ctx(),
+                        ui.make_persistent_id(("test_find_rep", dlg)),
+                        &title,
+                        "Close",
+                        def_sz,
+                        dlg.is_resizable(),
+                        &pal_c,
+                        |ui| {
+                            widths.push(ui.available_width());
+                            let _ =
+                                show_active_dialog(ui, host, settings, &cmds_c, None, &pal_c, &cat);
+                        },
+                    );
+                });
+            for _ in 0..20 {
+                h.run();
+            }
+            let widths = &state.borrow().2;
+            let first = widths[0];
+            let last = *widths.last().expect("at least 20 frames");
+            assert!(
+                last <= 460.0 && (last - first).abs() <= 4.0,
+                "dialog {dlg:?} ({locale:?}) width drifted across frames: first={first}, last={last}, all={widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p1_4_p1_5_dialog_caches_populate_and_partial_eq_ignores_caches() {
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 480.0));
+
+        let mut host = DialogHostState::new();
+        host.transform_fps.input_fps = 24.0;
+        host.transform_fps.output_fps = 25.0;
+        host.frame_check.has_run = true;
+        host.frame_check.checked_events = 10;
+        host.frame_check.checked_boundaries = 20;
+        host.frame_check.mismatches.push(FrameCheckRow {
+            line_num: 1,
+            boundary: "start".to_owned(),
+            frame: 42,
+            verdict: "mismatch".to_owned(),
+        });
+        host.styling_assistant.available_styles = vec!["Default".to_owned(), "Alt".to_owned()];
+        host.styling_assistant.set_style_buf = "Al".to_owned();
+        host.translation_assistant.original_text = r"{\pos(100,200)}Hello".to_owned();
+        host.translation_assistant.plain_original = "Hello".to_owned();
+
+        let reference = host.clone();
+        let mut settings = AppSettings::default();
+        for dlg in [
+            ActiveDialog::TransformFramerate,
+            ActiveDialog::FrameCheck,
+            ActiveDialog::StylingAssistant,
+            ActiveDialog::TranslationAssistant,
+        ] {
+            host.open = Some(dlg);
+            for _ in 0..2 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let _ = show_active_dialog(
+                            ui,
+                            &mut host,
+                            &mut settings,
+                            &cmds,
+                            None,
+                            &pal,
+                            &cat,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+            }
+        }
+        host.open = None;
+        assert_eq!(host.transform_fps, reference.transform_fps);
+        assert_eq!(host.frame_check, reference.frame_check);
+        assert_eq!(host.styling_assistant, reference.styling_assistant);
+        assert_eq!(host.translation_assistant, reference.translation_assistant);
     }
 }

@@ -1765,3 +1765,307 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
     assert!(harness.query_by_label("Xếp thứ tự tùy chọn...").is_some());
     assert!(harness.query_by_label("Tác vụ phụ đề thứ hai").is_some());
 }
+
+#[test]
+fn p0_regressions_split_video_open_video_and_modals() {
+    // 1. P0-4: edit/line/split/video splits at video frame in standalone & forwards when hosted.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(400),
+            "Split me smoothly".to_owned(),
+        ));
+    let mut shell = AppShell::new(script);
+    let tc = keyframes::Timecodes::from_cfr(25, 1).expect("cfr25");
+    shell.attach_video(tc, 250, vec![0, 50], 640, 360);
+    if let Some(ref mut pb) = shell.playback {
+        pb.seek_frame(50); // frame 50 @ 25fps => start midpoint 1.98s
+    }
+    shell.execute_command("edit/line/split/video");
+    let evs: Vec<_> = shell.doc.script().events().collect();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].start().as_cs(), 0);
+    assert_eq!(evs[0].end().as_cs(), 198);
+    assert_eq!(evs[1].start().as_cs(), 198);
+    assert_eq!(evs[1].end().as_cs(), 400);
+
+    shell.hosted_by_app_core = true;
+    shell.pending_commands.clear();
+    shell.execute_command("edit/line/split/video");
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"edit/line/split/video".to_owned())
+    );
+
+    // 2. P0-5: hosted subtitle/open/video queues command (when clean) or opens UnsavedChangesPrompt (when dirty).
+    shell.pending_commands.clear();
+    while shell.doc.can_undo() {
+        let _ = shell.doc.undo();
+    }
+    assert!(!shell.doc.is_dirty());
+    shell.execute_command("subtitle/open/video");
+    assert_eq!(
+        shell.pending_commands,
+        vec!["subtitle/open/video".to_owned()]
+    );
+    assert_eq!(shell.dialogs.open, None);
+
+    // 3. P0-6: Esc on UnsavedChangesPrompt clears pending_unsaved_action; Esc on Preferences rolls back.
+    shell.file_menu.pending_unsaved_action =
+        Some(crate::file_menu_state::UnsavedPendingAction::OpenFromVideo);
+    shell.dialogs.open = Some(ui_dialogs::ActiveDialog::UnsavedChangesPrompt);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let esc_event = vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 640.0))),
+            events: esc_event.clone(),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ZeroClock),
+    );
+    out.textures_delta.clear();
+    assert_eq!(shell.dialogs.open, None);
+    assert_eq!(shell.file_menu.pending_unsaved_action, None);
+
+    let base_undo = shell.settings.general.undo_levels;
+    shell.execute_command("app/options");
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 640.0))),
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ZeroClock),
+    );
+    out.textures_delta.clear();
+    shell.settings.general.undo_levels = base_undo + 55;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 640.0))),
+            events: esc_event,
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ZeroClock),
+    );
+    out.textures_delta.clear();
+    assert_eq!(shell.dialogs.open, None);
+    assert_eq!(shell.settings.general.undo_levels, base_undo);
+}
+
+#[test]
+fn p0_7_external_modal_open_blocks_global_hotkeys() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.pending_commands.clear();
+    shell.external_modal_open = true;
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let ctrl_n = vec![egui::Event::Key {
+        key: egui::Key::N,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL,
+    }];
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 640.0))),
+            events: ctrl_n,
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ZeroClock),
+    );
+    out.textures_delta.clear();
+    assert!(!shell.pending_commands.iter().any(|c| c == "subtitle/new"));
+}
+
+#[test]
+fn p0_regressions_edit_menu_second_sub_undo_and_style_editor() {
+    use second_sub::{
+        EditTarget, LoadedSecondSub, SecondSubController, SecondSubFormat, SecondSubMode,
+    };
+
+    let shell = AppShell::new(ScriptFile::new_default());
+    let mut sec_script = ScriptFile::new_default();
+    sec_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Second line".to_owned(),
+        ));
+    let mut sec = SecondSubController::from_loaded(LoadedSecondSub {
+        path: None,
+        script: sec_script,
+        format: SecondSubFormat::Ass,
+        warnings: Vec::new(),
+    });
+    sec.set_mode(SecondSubMode::Editable);
+    sec.set_edit_target(EditTarget::Second);
+    let _ = sec.doc.amend_text(0, "edit second", "Edited second");
+    let _ = sec.doc.flush_amend();
+    assert!(sec.doc.can_undo());
+
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let sec_rc = std::rc::Rc::new(std::cell::RefCell::new(sec));
+    let sh_c = std::rc::Rc::clone(&shell_rc);
+    let second_sub_ref = std::rc::Rc::clone(&sec_rc);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1120.0, 640.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !inited {
+                ui.ctx().set_fonts(fonts.clone());
+                inited = true;
+            }
+            let mut sh = sh_c.borrow_mut();
+            let mut sc = second_sub_ref.borrow_mut();
+            sh.show_with_providers_and_second_sub(
+                ui,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut sc),
+                &ZeroClock,
+            );
+        });
+    harness.run();
+    harness
+        .get_all_by_label("Edit")
+        .next()
+        .expect("Edit menu item")
+        .click();
+    harness.run();
+    assert!(
+        harness.query_by_label("Undo edit second").is_some(),
+        "Edit menu must show second subtitle undo description when EditTarget::Second is active"
+    );
+
+    // Clicking Edit style in EditBox while EditTarget::Second is active targets second subtitle.
+    {
+        let mut sh = shell_rc.borrow_mut();
+        sh.editbox.edit_style_requested = true;
+    }
+    harness.run();
+    assert!(shell_rc.borrow().second_sub_ui.style_editor_targets_second);
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ui_dialogs::ActiveDialog::StyleEditor)
+    );
+}
+
+#[test]
+fn p0_12_shift_enter_commit_and_advance_syncs_prev_row_grid_and_second_sub_dirty() {
+    use second_sub::{
+        EditTarget, LoadedSecondSub, SecondSubController, SecondSubFormat, SecondSubMode,
+    };
+
+    let mut script = ScriptFile::new_default();
+    let evs = script.ensure_events_section_mut();
+    evs.push_event(AssEvent::dialogue(
+        AssTime::from_cs(0),
+        AssTime::from_cs(200),
+        "Old row 0".to_owned(),
+    ));
+    evs.push_event(AssEvent::dialogue(
+        AssTime::from_cs(200),
+        AssTime::from_cs(400),
+        "Row 1".to_owned(),
+    ));
+    let mut shell = AppShell::new(script);
+    shell.editbox.shift_enter_mode = ui_editbox::ShiftEnterMode::CommitAndNextLine;
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let run_shell =
+        |sh: &mut AppShell, sec: Option<&mut SecondSubController>, events: Vec<egui::Event>| {
+            let mut s_opt = sec;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 640.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    sh.show_with_providers_and_second_sub(
+                        ui,
+                        None,
+                        None,
+                        None,
+                        None,
+                        s_opt.as_deref_mut(),
+                        &ZeroClock,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+    run_shell(&mut shell, None, Vec::new());
+    shell.editbox.text_buf = "Committed row 0".to_owned();
+    let _ = shell.doc.amend_text(0, "typing", "Committed row 0");
+    // Focus edit_box and press Shift+Enter -> CommitAndNextLine moves doc active to 1.
+    shell.editbox.request_focus = true;
+    run_shell(&mut shell, None, Vec::new());
+    run_shell(
+        &mut shell,
+        None,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }],
+    );
+    assert_eq!(shell.doc.active_line(), Some(1));
+    assert_eq!(shell.grid.model.active_row(), Some(1));
+    let row0_txt = shell.grid.row_display_text(0).unwrap_or("");
+    assert_eq!(row0_txt, "Committed row 0");
+
+    // Second-sub edits in EditBox must mark file_menu.second_sub_dirty on the same frame.
+    let mut sec_script = ScriptFile::new_default();
+    sec_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Second raw".to_owned(),
+        ));
+    let mut sec = SecondSubController::from_loaded(LoadedSecondSub {
+        path: None,
+        script: sec_script,
+        format: SecondSubFormat::Ass,
+        warnings: Vec::new(),
+    });
+    sec.set_mode(SecondSubMode::Editable);
+    sec.set_edit_target(EditTarget::Second);
+    shell.file_menu.second_sub_dirty = false;
+    run_shell(&mut shell, Some(&mut sec), Vec::new());
+    assert!(!shell.file_menu.second_sub_dirty);
+    shell.editbox.request_focus = true;
+    run_shell(&mut shell, Some(&mut sec), Vec::new());
+    run_shell(
+        &mut shell,
+        Some(&mut sec),
+        vec![egui::Event::Text("!".to_owned())],
+    );
+    assert!(shell.file_menu.second_sub_dirty);
+}

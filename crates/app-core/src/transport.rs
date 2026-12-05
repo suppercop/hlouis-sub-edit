@@ -743,7 +743,12 @@ impl EditorApp {
                 pts_ms,
                 frame,
             );
-            if !self.video.presented_frame_exact(pb.current_frame()) {
+            let cur_frame = pb.current_frame();
+            let kfs = self.shell.loaded_keyframes.clone();
+            let tc = self.active_video_timecodes();
+            self.refresh_markers(&kfs, &tc);
+            crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
+            if !self.video.presented_frame_exact(cur_frame) {
                 self.transport.requested_frame = None;
             }
             self.transport.last_snippet_frame_cs = None;
@@ -2432,8 +2437,11 @@ impl EditorApp {
             .doc
             .amend_time(line_idx, true, "smart timing end", new_end);
         let _ = self.shell.doc.flush_amend();
-        self.sync_ui_from_doc();
-        self.shell.audio.active_selection = snapped;
+        self.sync_times_only_from_doc();
+        self.shell.audio.active_selection = timing_controller::TimeRangeMs {
+            start_ms: i64::from(new_start.as_cs()) * 10,
+            end_ms: i64::from(new_end.as_cs()) * 10,
+        };
     }
 }
 
@@ -3456,5 +3464,79 @@ mod debounce_tests {
         }
         assert!(!is_video_path(Path::new("subs.ass")));
         assert!(!is_audio_path(Path::new("frame.png")));
+    }
+
+    #[test]
+    fn p0_10_refined_meta_refreshes_markers_and_video_details() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        let tc1 = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let meta1 = crate::media::VideoMeta {
+            width: 1280,
+            height: 720,
+            sar: (1, 1),
+            frame_count: 100,
+            timecodes: tc1,
+            keyframes: vec![0],
+        };
+        app.apply_meta(&meta1, Some((0, 0)), false);
+        assert_eq!(app.shell.audio_markers.keyframes_ms.len(), 1);
+
+        let tc2 = keyframes::Timecodes::from_cfr(25, 1).expect("cfr25");
+        let meta2 = crate::media::VideoMeta {
+            width: 640,
+            height: 360,
+            sar: (1, 1),
+            frame_count: 250,
+            timecodes: tc2,
+            keyframes: vec![0, 25, 50],
+        };
+        app.video = Box::new(DummyVideoProvider::new(640, 360, 250, 1));
+        app.apply_meta(&meta2, Some((1000, 25)), true);
+        assert_eq!(app.shell.loaded_keyframes, vec![0, 25, 50]);
+        assert_eq!(app.shell.audio_markers.keyframes_ms, vec![0, 980, 1980]);
+        assert_eq!(app.shell.video_details.width, 640);
+        assert_eq!(app.shell.video_details.height, 360);
+        assert_eq!(app.shell.video_details.frame_count, 250);
+    }
+
+    #[test]
+    fn p0_11_smart_timing_updates_grid_times_and_cs_rounded_selection() {
+        let mut script = build_demo_script(1);
+        script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(0),
+                "Untimed line".to_owned(),
+            ));
+        let mut app = EditorApp::new(script);
+        app.shell.settings.audio.smart_timing = true;
+        app.shell.settings.audio.lead_in_ms = 0;
+        app.shell.settings.audio.lead_out_ms = 0;
+        app.vad_cache.set_ready(
+            "test-smart-timing".to_owned(),
+            vec![timing_controller::SpeechSegment {
+                start_ms: 123,
+                end_ms: 2457,
+            }],
+        );
+        app.apply_smart_timing_to_untimed_line(1, 0);
+        let ev = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(1))
+            .expect("line 1");
+        assert!(ev.end().as_cs() > ev.start().as_cs());
+        let expected_s = i64::from(ev.start().as_cs()) * 10;
+        let expected_e = i64::from(ev.end().as_cs()) * 10;
+        assert_eq!(expected_s, 120);
+        assert_eq!(expected_e, 2460);
+        assert_eq!(app.shell.audio.active_selection.start_ms, expected_s);
+        assert_eq!(app.shell.audio.active_selection.end_ms, expected_e);
+        let rt = app.shell.grid.model.row_timing(1);
+        assert_eq!(rt.start_cs, ev.start().as_cs());
+        assert_eq!(rt.end_cs, ev.end().as_cs());
     }
 }

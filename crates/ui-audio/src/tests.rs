@@ -2237,3 +2237,104 @@ fn play_selection_rect_tracks_visible_toolbar_button_and_resets_when_clipped() {
     out.textures_delta.clear();
     assert_eq!(state.play_selection_rect, None);
 }
+
+#[test]
+fn p1_3_karaoke_bar_reuses_button_and_syllable_galleys() {
+    let mut k_ev = AssEvent::default();
+    k_ev.set_start(AssTime::from_ms_rounded(1_000));
+    k_ev.set_end(AssTime::from_ms_rounded(3_000));
+    k_ev.set_text("{\\k100}ka{\\k100}ra");
+    let mut karaoke = KaraokeTimingController::from_event(0, &k_ev);
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.karaoke_mode = true;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 0.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 3_000,
+    };
+
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    for _ in 0..2 {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let _ = show_audio_panel_with_snap(
+                            ui,
+                            &mut state,
+                            &SineProvider,
+                            &markers,
+                            None,
+                            None,
+                            Some(&mut karaoke),
+                            &pal,
+                            1,
+                            &cat,
+                        );
+                    });
+            },
+        );
+        out.textures_delta.clear();
+    }
+
+    assert_eq!(state.kara_divider_xs.len(), 1);
+    assert_eq!(state.kara_syl_rects.len(), 2);
+    assert_eq!(state.kara_syl_galleys.len(), 2);
+    let btn0 = Arc::clone(state.kara_btn_galleys[0].as_ref().expect("btn 0"));
+    let btn1 = Arc::clone(state.kara_btn_galleys[1].as_ref().expect("btn 1"));
+    let syl0 = Arc::clone(&state.kara_syl_galleys[0].1);
+    let syl1 = Arc::clone(&state.kara_syl_galleys[1].1);
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = show_audio_panel_with_snap(
+                        ui,
+                        &mut state,
+                        &SineProvider,
+                        &markers,
+                        None,
+                        None,
+                        Some(&mut karaoke),
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+        },
+    );
+    out.textures_delta.clear();
+
+    assert!(Arc::ptr_eq(
+        &btn0,
+        state.kara_btn_galleys[0].as_ref().expect("btn 0")
+    ));
+    assert!(Arc::ptr_eq(
+        &btn1,
+        state.kara_btn_galleys[1].as_ref().expect("btn 1")
+    ));
+    assert!(Arc::ptr_eq(&syl0, &state.kara_syl_galleys[0].1));
+    assert!(Arc::ptr_eq(&syl1, &state.kara_syl_galleys[1].1));
+}

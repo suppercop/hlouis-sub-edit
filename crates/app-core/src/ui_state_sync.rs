@@ -691,21 +691,26 @@ impl EditorApp {
         y: Option<f32>,
         maximized: bool,
     ) {
-        let u = &mut self.shell.settings.ui_state;
-        if width.is_finite() && width >= 200.0 {
-            u.window_width = Some(width);
-        }
-        if height.is_finite() && height >= 150.0 {
-            u.window_height = Some(height);
+        if !width.is_finite() || !height.is_finite() || width < 200.0 || height < 150.0 {
+            return;
         }
         if let Some(px) = x
-            && px.is_finite()
+            && (!px.is_finite() || px <= -30_000.0)
         {
-            u.window_x = Some(px);
+            return;
         }
         if let Some(py) = y
-            && py.is_finite()
+            && (!py.is_finite() || py <= -30_000.0)
         {
+            return;
+        }
+        let u = &mut self.shell.settings.ui_state;
+        u.window_width = Some(width);
+        u.window_height = Some(height);
+        if let Some(px) = x {
+            u.window_x = Some(px);
+        }
+        if let Some(py) = y {
             u.window_y = Some(py);
         }
         u.window_maximized = maximized;
@@ -827,5 +832,23 @@ mod tests {
         app.shell.settings.autosave.enabled = !app.shell.settings.autosave.enabled;
         let fp_en = app.compute_ui_state_fingerprint();
         assert_ne!(fp_keep, fp_en);
+    }
+
+    #[test]
+    fn capture_window_geometry_ignores_minimized_sentinel_and_tiny_dims() {
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.capture_window_geometry(1280.0, 720.0, Some(100.0), Some(80.0), false);
+        assert_eq!(app.shell.settings.ui_state.window_width, Some(1280.0));
+        assert_eq!(app.shell.settings.ui_state.window_height, Some(720.0));
+        assert_eq!(app.shell.settings.ui_state.window_x, Some(100.0));
+        assert_eq!(app.shell.settings.ui_state.window_y, Some(80.0));
+
+        // Windows iconic / minimized sentinel coords (-32000) & tiny dims must be rejected.
+        app.capture_window_geometry(160.0, 40.0, Some(-32000.0), Some(-32000.0), false);
+        app.capture_window_geometry(1280.0, 720.0, Some(-32000.0), Some(80.0), false);
+        assert_eq!(app.shell.settings.ui_state.window_width, Some(1280.0));
+        assert_eq!(app.shell.settings.ui_state.window_height, Some(720.0));
+        assert_eq!(app.shell.settings.ui_state.window_x, Some(100.0));
+        assert_eq!(app.shell.settings.ui_state.window_y, Some(80.0));
     }
 }

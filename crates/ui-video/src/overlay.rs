@@ -1657,12 +1657,41 @@ pub(crate) fn paint_visual_overlay_impl(
                         ],
                         cross_stroke,
                     );
-                    let label = format!("{}, {}", sx.round() as i64, sy.round() as i64);
-                    let galley = painter.layout_no_wrap(
-                        label,
-                        egui::FontId::monospace(11.0),
-                        rgba(palette.text_primary),
-                    );
+                    let ix = sx.round() as i64;
+                    let iy = sy.round() as i64;
+                    let text_col = rgba(palette.text_primary);
+                    let epoch = state.crosshair_epoch.sync(painter.ctx());
+                    let ppp_bits = ppp.to_bits();
+                    let galley = match &state.crosshair_galley {
+                        Some((hx, hy, c, pb, ep, g))
+                            if *hx == ix
+                                && *hy == iy
+                                && *c == text_col
+                                && *pb == ppp_bits
+                                && *ep == epoch =>
+                        {
+                            std::sync::Arc::clone(g)
+                        }
+                        _ => {
+                            use std::fmt::Write as _;
+                            state.crosshair_buf.clear();
+                            let _ = write!(state.crosshair_buf, "{ix}, {iy}");
+                            let g = painter.layout_no_wrap(
+                                state.crosshair_buf.clone(),
+                                egui::FontId::monospace(11.0),
+                                text_col,
+                            );
+                            state.crosshair_galley = Some((
+                                ix,
+                                iy,
+                                text_col,
+                                ppp_bits,
+                                epoch,
+                                std::sync::Arc::clone(&g),
+                            ));
+                            g
+                        }
+                    };
                     let pad = Vec2::new(4.0, 2.0);
                     let box_size = galley.size() + pad * 2.0;
                     let mut lx = cx + 8.0;

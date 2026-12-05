@@ -267,6 +267,11 @@ pub struct AudioPanelState {
     freq_scale_galley_key: (Color32, u64),
     snap_badge_galleys: [Option<Arc<Galley>>; 2],
     snap_badge_galley_key: (Color32, u64),
+    kara_divider_xs: Vec<(usize, f32)>,
+    kara_syl_rects: Vec<(usize, Rect)>,
+    kara_syl_galleys: Vec<(String, Arc<Galley>)>,
+    kara_btn_galleys: [Option<Arc<Galley>>; 2],
+    kara_galley_key: (Color32, Color32, Color32, u64),
 }
 
 impl Default for AudioPanelState {
@@ -675,6 +680,16 @@ impl AudioPanelState {
             freq_scale_galley_key: (Color32::TRANSPARENT, 0),
             snap_badge_galleys: [None, None],
             snap_badge_galley_key: (Color32::TRANSPARENT, 0),
+            kara_divider_xs: Vec::new(),
+            kara_syl_rects: Vec::new(),
+            kara_syl_galleys: Vec::new(),
+            kara_btn_galleys: [None, None],
+            kara_galley_key: (
+                Color32::TRANSPARENT,
+                Color32::TRANSPARENT,
+                Color32::TRANSPARENT,
+                0,
+            ),
         }
     }
 
@@ -2974,12 +2989,30 @@ pub fn show_audio_panel_with_snap(
                     Stroke::new(1.0, bar_border),
                     egui::StrokeKind::Inside,
                 );
-                kp.text(
-                    cancel_r.center(),
-                    Align2::CENTER_CENTER,
-                    "✕",
-                    FontId::proportional(11.0),
-                    rgba(palette.error),
+                let err_col = rgba(palette.error);
+                let ok_col = rgba(palette.grid_cps_ok);
+                let text_col = rgba(palette.text_primary);
+                if state.kara_galley_key != (text_col, err_col, ok_col, generation) {
+                    state.kara_syl_galleys.clear();
+                    state.kara_btn_galleys = [None, None];
+                    state.kara_galley_key = (text_col, err_col, ok_col, generation);
+                }
+                let btn_font = FontId::proportional(11.0);
+                let cancel_galley = if let Some(ref g) = state.kara_btn_galleys[0] {
+                    Arc::clone(g)
+                } else {
+                    let g = ui
+                        .ctx()
+                        .fonts_mut(|f| f.layout_no_wrap("✕".to_owned(), btn_font.clone(), err_col));
+                    state.kara_btn_galleys[0] = Some(Arc::clone(&g));
+                    g
+                };
+                kp.galley(
+                    Align2::CENTER_CENTER
+                        .anchor_size(cancel_r.center(), cancel_galley.size())
+                        .min,
+                    cancel_galley,
+                    err_col,
                 );
                 kp.rect_stroke(
                     accept_r,
@@ -2987,12 +3020,21 @@ pub fn show_audio_panel_with_snap(
                     Stroke::new(1.0, bar_border),
                     egui::StrokeKind::Inside,
                 );
-                kp.text(
-                    accept_r.center(),
-                    Align2::CENTER_CENTER,
-                    "✓",
-                    FontId::proportional(11.0),
-                    rgba(palette.grid_cps_ok),
+                let accept_galley = if let Some(ref g) = state.kara_btn_galleys[1] {
+                    Arc::clone(g)
+                } else {
+                    let g = ui
+                        .ctx()
+                        .fonts_mut(|f| f.layout_no_wrap("✓".to_owned(), btn_font, ok_col));
+                    state.kara_btn_galleys[1] = Some(Arc::clone(&g));
+                    g
+                };
+                kp.galley(
+                    Align2::CENTER_CENTER
+                        .anchor_size(accept_r.center(), accept_galley.size())
+                        .min,
+                    accept_galley,
+                    ok_col,
                 );
                 if kbar_resp.clicked()
                     && let Some(cp) = kbar_resp.interact_pointer_pos()
@@ -3015,21 +3057,38 @@ pub fn show_audio_panel_with_snap(
                     None
                 };
                 let divider_col = rgba(palette.focus_ring);
-                let text_col = rgba(palette.text_primary);
                 let active_fill = rgba(palette.selection_bg);
                 let font_id = FontId::monospace(12.5);
                 let kp_text = kp.with_clip_rect(text_area);
                 let mut cur_x = text_area.left() + 4.0;
-                let mut divider_xs: Vec<(usize, f32)> = Vec::with_capacity(syl_count);
-                let mut syl_rects: Vec<(usize, Rect)> = Vec::with_capacity(syl_count);
+                state.kara_divider_xs.clear();
+                state.kara_syl_rects.clear();
+                state.kara_syl_galleys.truncate(syl_count);
 
                 for idx in 0..syl_count {
                     let Some(syl) = k.syllable(idx) else {
                         continue;
                     };
-                    let galley = ui.ctx().fonts_mut(|f| {
-                        f.layout_no_wrap(syl.text.to_owned(), font_id.clone(), text_col)
-                    });
+                    let galley = if let Some((cached_txt, cached_g)) =
+                        state.kara_syl_galleys.get(idx)
+                        && cached_txt == syl.text
+                    {
+                        Arc::clone(cached_g)
+                    } else {
+                        let g = ui.ctx().fonts_mut(|f| {
+                            f.layout_no_wrap(syl.text.to_owned(), font_id.clone(), text_col)
+                        });
+                        if let Some((slot_txt, slot_g)) = state.kara_syl_galleys.get_mut(idx) {
+                            slot_txt.clear();
+                            slot_txt.push_str(syl.text);
+                            *slot_g = Arc::clone(&g);
+                        } else {
+                            state
+                                .kara_syl_galleys
+                                .push((syl.text.to_owned(), Arc::clone(&g)));
+                        }
+                        g
+                    };
                     let gw = galley.size().x.max(10.0);
                     let cell_w = gw + 8.0;
                     let srect = Rect::from_min_max(
@@ -3044,7 +3103,7 @@ pub fn show_audio_panel_with_snap(
                         galley,
                         text_col,
                     );
-                    syl_rects.push((idx, srect));
+                    state.kara_syl_rects.push((idx, srect));
                     cur_x += cell_w;
                     if idx + 1 < syl_count {
                         let dx = snap_px(cur_x, ppp);
@@ -3055,21 +3114,25 @@ pub fn show_audio_panel_with_snap(
                             ],
                             Stroke::new(1.5, divider_col),
                         );
-                        divider_xs.push((idx, dx));
+                        state.kara_divider_xs.push((idx, dx));
                     }
                 }
 
                 if let Some(cp) = click_pos
                     && text_area.contains(cp)
                 {
-                    if let Some((join_idx, _)) = divider_xs
+                    if let Some((join_idx, _)) = state
+                        .kara_divider_xs
                         .iter()
                         .copied()
                         .find(|&(_, dx)| (cp.x - dx).abs() <= 4.5)
                     {
                         let _ = k.join_range(join_idx, join_idx + 1);
-                    } else if let Some((idx, srect)) =
-                        syl_rects.iter().copied().find(|&(_, r)| r.contains(cp))
+                    } else if let Some((idx, srect)) = state
+                        .kara_syl_rects
+                        .iter()
+                        .copied()
+                        .find(|&(_, r)| r.contains(cp))
                         && let Some(syl) = k.syllable(idx)
                     {
                         let chars = syl.text.chars().count();

@@ -54,7 +54,7 @@ impl Default for ResampleExtraState {
 }
 
 /// Live UI state for `Subtitle -> Styling Assistant...`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct StylingAssistantState {
     pub line_index: usize,
     pub total_lines: usize,
@@ -64,7 +64,25 @@ pub struct StylingAssistantState {
     pub set_style_buf: String,
     pub seek_to_line: bool,
     pub request_focus: bool,
+    counter_key: Option<(usize, usize, i18n_catalog::Locale)>,
+    counter_buf: String,
+    hint_buf: String,
 }
+
+impl PartialEq for StylingAssistantState {
+    fn eq(&self, other: &Self) -> bool {
+        self.line_index == other.line_index
+            && self.total_lines == other.total_lines
+            && self.current_line_text == other.current_line_text
+            && self.current_style == other.current_style
+            && self.available_styles == other.available_styles
+            && self.set_style_buf == other.set_style_buf
+            && self.seek_to_line == other.seek_to_line
+            && self.request_focus == other.request_focus
+    }
+}
+
+impl Eq for StylingAssistantState {}
 
 impl Default for StylingAssistantState {
     fn default() -> Self {
@@ -77,12 +95,15 @@ impl Default for StylingAssistantState {
             set_style_buf: "Default".to_owned(),
             seek_to_line: true,
             request_focus: false,
+            counter_key: None,
+            counter_buf: String::with_capacity(16),
+            hint_buf: String::with_capacity(32),
         }
     }
 }
 
 /// Live UI state for `Subtitle -> Translation Assistant...`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TranslationAssistantState {
     pub line_index: usize,
     pub total_lines: usize,
@@ -92,7 +113,25 @@ pub struct TranslationAssistantState {
     pub translation_buf: String,
     pub enable_preview: bool,
     pub request_focus: bool,
+    counter_key: Option<(usize, usize, i18n_catalog::Locale)>,
+    counter_buf: String,
+    orig_job_cache: Option<(String, u32, Color32, Color32, LayoutJob)>,
 }
+
+impl PartialEq for TranslationAssistantState {
+    fn eq(&self, other: &Self) -> bool {
+        self.line_index == other.line_index
+            && self.total_lines == other.total_lines
+            && self.original_text == other.original_text
+            && self.leading_tags == other.leading_tags
+            && self.plain_original == other.plain_original
+            && self.translation_buf == other.translation_buf
+            && self.enable_preview == other.enable_preview
+            && self.request_focus == other.request_focus
+    }
+}
+
+impl Eq for TranslationAssistantState {}
 
 impl Default for TranslationAssistantState {
     fn default() -> Self {
@@ -105,6 +144,9 @@ impl Default for TranslationAssistantState {
             translation_buf: String::new(),
             enable_preview: true,
             request_focus: false,
+            counter_key: None,
+            counter_buf: String::with_capacity(24),
+            orig_job_cache: None,
         }
     }
 }
@@ -207,6 +249,8 @@ fn unified_history_combo(
                             Vec2::new(edit_w, combo_h - 6.0),
                             TextEdit::singleline(text)
                                 .id(focus_id)
+                                .clip_text(true)
+                                .desired_width(edit_w)
                                 .frame(egui::Frame::NONE),
                         );
                         te_resp_opt = Some(resp);
@@ -256,6 +300,18 @@ pub(crate) fn show_find_or_replace_dialog(
     catalog: &Catalog,
     is_replace: bool,
 ) -> Option<DialogAction> {
+    const DLG_CONTENT_W: f32 = 452.0;
+    const TOP_LBL_W: f32 = 88.0;
+    const TOP_COMBO_W: f32 = 242.0;
+    const TOP_LEFT_GAP: f32 = 6.0;
+    const TOP_COL_W: f32 = TOP_LBL_W + TOP_LEFT_GAP + TOP_COMBO_W;
+    const TOP_COL_GAP: f32 = 8.0;
+    const TOP_BTN_W: f32 = 104.0;
+    const TOP_BTN_H: f32 = 24.0;
+    const BOT_LEFT_W: f32 = 250.0;
+    const BOT_GAP_W: f32 = 8.0;
+    const BOT_RIGHT_W: f32 = DLG_CONTENT_W - BOT_LEFT_W - BOT_GAP_W;
+
     let mut out = None;
     let d = &mut host.models.find_replace;
     let active_dlg = if is_replace {
@@ -266,15 +322,19 @@ pub(crate) fn show_find_or_replace_dialog(
     let valid = d.validate().is_ok();
     let empty_lbl = catalog.get("dlg-find-no-history").unwrap_or("(empty)");
 
+    ui.set_min_width(DLG_CONTENT_W);
+    ui.set_max_width(DLG_CONTENT_W);
+
     ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         ui.vertical(|ui| {
-            let lbl_w = 90.0_f32;
-            let combo_w = 252.0_f32;
-            ui.set_width(lbl_w + 6.0 + combo_w);
+            ui.set_width(TOP_COL_W);
+            ui.set_max_width(TOP_COL_W);
 
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = TOP_LEFT_GAP;
                 ui.add_sized(
-                    Vec2::new(lbl_w, 23.0),
+                    Vec2::new(TOP_LBL_W, 23.0),
                     egui::Label::new(catalog.get("dlg-find-what-colon").unwrap_or("Find what:")),
                 );
                 let resp = unified_history_combo(
@@ -287,7 +347,7 @@ pub(crate) fn show_find_or_replace_dialog(
                     &mut d.query,
                     &d.search_history,
                     empty_lbl,
-                    combo_w,
+                    TOP_COMBO_W,
                 );
                 focus_first_on_open(ui, active_dlg, &resp);
             });
@@ -295,8 +355,9 @@ pub(crate) fn show_find_or_replace_dialog(
             if is_replace {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = TOP_LEFT_GAP;
                     ui.add_sized(
-                        Vec2::new(lbl_w, 23.0),
+                        Vec2::new(TOP_LBL_W, 23.0),
                         egui::Label::new(
                             catalog
                                 .get("dlg-find-replace-with-colon")
@@ -309,7 +370,7 @@ pub(crate) fn show_find_or_replace_dialog(
                         &mut d.replacement,
                         &d.replace_history,
                         empty_lbl,
-                        combo_w,
+                        TOP_COMBO_W,
                     );
                 });
             }
@@ -339,11 +400,11 @@ pub(crate) fn show_find_or_replace_dialog(
             );
         });
 
-        ui.add_space(8.0);
+        ui.add_space(TOP_COL_GAP);
         ui.vertical(|ui| {
-            let btn_w = 96.0_f32;
-            let btn_h = 24.0_f32;
-            let btn_size = Vec2::new(btn_w, btn_h);
+            ui.set_width(TOP_BTN_W);
+            ui.set_max_width(TOP_BTN_W);
+            let btn_size = Vec2::new(TOP_BTN_W, TOP_BTN_H);
             let next_lbl = catalog.get("dlg-find-next").unwrap_or("Find next");
             let next_btn = ui.add_enabled(valid, egui::Button::new(next_lbl).min_size(btn_size));
             if next_btn.clicked() {
@@ -384,16 +445,16 @@ pub(crate) fn show_find_or_replace_dialog(
     });
 
     ui.add_space(6.0);
-    let total_w = ui.available_width().max(400.0);
-    let left_w = (total_w * 0.56).round();
-    let right_w = (total_w - left_w - 8.0).max(160.0);
     ui.horizontal_top(|ui| {
-        ui.allocate_ui(Vec2::new(left_w, 44.0), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.allocate_ui(Vec2::new(BOT_LEFT_W, 44.0), |ui| {
+            ui.set_max_width(BOT_LEFT_W);
             ui_theme::titled_group_box(
                 ui,
                 catalog.get("dlg-find-in-field").unwrap_or("In Field"),
                 |ui| {
-                    ui.set_min_width((left_w - 16.0).max(100.0));
+                    ui.set_min_width((BOT_LEFT_W - 16.0).max(100.0));
+                    ui.set_max_width((BOT_LEFT_W - 16.0).max(100.0));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.radio_value(
@@ -420,13 +481,15 @@ pub(crate) fn show_find_or_replace_dialog(
                 },
             );
         });
-        ui.add_space(8.0);
-        ui.allocate_ui(Vec2::new(right_w, 44.0), |ui| {
+        ui.add_space(BOT_GAP_W);
+        ui.allocate_ui(Vec2::new(BOT_RIGHT_W, 44.0), |ui| {
+            ui.set_max_width(BOT_RIGHT_W);
             ui_theme::titled_group_box(
                 ui,
                 catalog.get("dlg-find-limit-to").unwrap_or("Limit to"),
                 |ui| {
-                    ui.set_min_width((right_w - 16.0).max(100.0));
+                    ui.set_min_width((BOT_RIGHT_W - 16.0).max(100.0));
+                    ui.set_max_width((BOT_RIGHT_W - 16.0).max(100.0));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.radio_value(
@@ -449,12 +512,12 @@ pub(crate) fn show_find_or_replace_dialog(
 
     if let Some(ref msg) = host.find_status_msg {
         ui.add_space(3.0);
-        ui.colored_label(rgba(palette.text_secondary), msg);
+        ui.add(egui::Label::new(RichText::new(msg).color(rgba(palette.text_secondary))).wrap());
     } else if !d.query.is_empty()
         && let Err(err) = d.validate()
     {
         ui.add_space(3.0);
-        ui.colored_label(rgba(palette.error), err.to_string());
+        ui.add(egui::Label::new(RichText::new(err.to_string()).color(rgba(palette.error))).wrap());
     }
 
     out
@@ -807,17 +870,23 @@ pub(crate) fn show_styling_assistant_dialog(
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut pos = String::new();
-                let cur_n = (sa.line_index + 1).to_string();
-                let tot_n = sa.total_lines.max(1).to_string();
-                if !catalog.format_into(
-                    "dlg-assistant-line-counter",
-                    &[("cur", &cur_n), ("total", &tot_n)],
-                    &mut pos,
-                ) {
-                    pos = format!("{cur_n}/{tot_n}");
+                let ckey = (sa.line_index, sa.total_lines, catalog.locale());
+                if sa.counter_key != Some(ckey) {
+                    use std::fmt::Write as _;
+                    let cur_s = (sa.line_index + 1).to_string();
+                    let tot_s = sa.total_lines.max(1).to_string();
+                    sa.counter_buf.clear();
+                    if !catalog.format_into(
+                        "dlg-assistant-line-counter",
+                        &[("cur", cur_s.as_str()), ("total", tot_s.as_str())],
+                        &mut sa.counter_buf,
+                    ) {
+                        sa.counter_buf.clear();
+                        let _ = write!(sa.counter_buf, "{cur_s}/{tot_s}");
+                    }
+                    sa.counter_key = Some(ckey);
                 }
-                ui.small(pos);
+                ui.small(sa.counter_buf.as_str());
             });
         });
         ScrollArea::vertical()
@@ -846,16 +915,27 @@ pub(crate) fn show_styling_assistant_dialog(
                     .id_salt("styling_assistant_list")
                     .max_height(190.0)
                     .show(ui, |ui| {
-                        for st in sa.available_styles.clone() {
-                            let is_cur = sa.set_style_buf.eq_ignore_ascii_case(&st);
-                            let resp = ui.selectable_label(is_cur, &st);
+                        let mut clicked_idx: Option<usize> = None;
+                        let mut double_clicked_idx: Option<usize> = None;
+                        for (idx, st) in sa.available_styles.iter().enumerate() {
+                            let is_cur = sa.set_style_buf.eq_ignore_ascii_case(st);
+                            let resp = ui.selectable_label(is_cur, st.as_str());
                             if resp.clicked() {
-                                sa.set_style_buf.clone_from(&st);
+                                clicked_idx = Some(idx);
                             }
                             if resp.double_clicked() {
-                                sa.set_style_buf.clone_from(&st);
-                                out = Some(DialogAction::StylingSetStyle(st));
+                                double_clicked_idx = Some(idx);
                             }
+                        }
+                        if let Some(idx) = double_clicked_idx
+                            && let Some(st) = sa.available_styles.get(idx)
+                        {
+                            sa.set_style_buf.clone_from(st);
+                            out = Some(DialogAction::StylingSetStyle(st.clone()));
+                        } else if let Some(idx) = clicked_idx
+                            && let Some(st) = sa.available_styles.get(idx)
+                        {
+                            sa.set_style_buf.clone_from(st);
                         }
                     });
             });
@@ -885,7 +965,10 @@ pub(crate) fn show_styling_assistant_dialog(
                     && !sa.set_style_buf.trim().is_empty()
                     && !matched.eq_ignore_ascii_case(sa.set_style_buf.trim())
                 {
-                    ui.colored_label(rgba(palette.text_secondary), format!("-> {matched}"));
+                    sa.hint_buf.clear();
+                    sa.hint_buf.push_str("-> ");
+                    sa.hint_buf.push_str(matched);
+                    ui.colored_label(rgba(palette.text_secondary), sa.hint_buf.as_str());
                 }
             });
 
@@ -1074,31 +1157,48 @@ pub(crate) fn show_translation_assistant_dialog(
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut counter = String::new();
-                let cur_n = (ta.line_index + 1).to_string();
-                let tot_n = ta.total_lines.max(1).to_string();
-                if !catalog.format_into(
-                    "dlg-ta-current-line-fmt",
-                    &[("cur", &cur_n), ("total", &tot_n)],
-                    &mut counter,
-                ) {
-                    counter = format!("Current line: {cur_n}/{tot_n}");
+                let ckey = (ta.line_index, ta.total_lines, catalog.locale());
+                if ta.counter_key != Some(ckey) {
+                    use std::fmt::Write as _;
+                    let cur_s = (ta.line_index + 1).to_string();
+                    let tot_s = ta.total_lines.max(1).to_string();
+                    ta.counter_buf.clear();
+                    if !catalog.format_into(
+                        "dlg-ta-current-line-fmt",
+                        &[("cur", cur_s.as_str()), ("total", tot_s.as_str())],
+                        &mut ta.counter_buf,
+                    ) {
+                        ta.counter_buf.clear();
+                        let _ = write!(ta.counter_buf, "Current line: {cur_s}/{tot_s}");
+                    }
+                    ta.counter_key = Some(ckey);
                 }
-                ui.small(counter);
+                ui.small(ta.counter_buf.as_str());
             });
         });
         let avail_w = (ui.available_width() - 10.0).max(80.0);
-        let job = build_ass_highlighted_job(
-            &ta.original_text,
-            avail_w,
-            rgba(palette.text_primary),
-            rgba(palette.focus_ring),
+        let avail_bits = avail_w.to_bits();
+        let norm_col = rgba(palette.text_primary);
+        let tag_col = rgba(palette.focus_ring);
+        let need_rebuild = !matches!(
+            &ta.orig_job_cache,
+            Some((t, w, nc, tc, _))
+                if *t == ta.original_text && *w == avail_bits && *nc == norm_col && *tc == tag_col
         );
+        if need_rebuild {
+            let job = build_ass_highlighted_job(&ta.original_text, avail_w, norm_col, tag_col);
+            ta.orig_job_cache =
+                Some((ta.original_text.clone(), avail_bits, norm_col, tag_col, job));
+        }
+        let job_ref = ta
+            .orig_job_cache
+            .as_ref()
+            .map_or_else(LayoutJob::default, |c| c.4.clone());
         ScrollArea::vertical()
             .id_salt("ta_original_scroll")
             .max_height(84.0)
             .show(ui, |ui| {
-                ui.add(egui::Label::new(job).wrap());
+                ui.add(egui::Label::new(job_ref).wrap());
             });
     });
 

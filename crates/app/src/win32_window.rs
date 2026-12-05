@@ -647,12 +647,13 @@ mod native {
         }
         // SAFETY: `GetDpiForWindow` safely returns current window DPI (falls back to 96 if 0).
         let scale = (unsafe { GetDpiForWindow(hwnd) }.max(96)) as f32 / 96.0;
-        let max_width_px = ((work_width_px as f32) * 0.84).round();
-        let max_height_px = ((work_height_px as f32) * 0.84).round();
-        #[allow(clippy::cast_possible_truncation)]
-        let target_width = ((normal.width * scale).round()).clamp(320.0, max_width_px) as i32;
-        #[allow(clippy::cast_possible_truncation)]
-        let target_height = ((normal.height * scale).round()).clamp(240.0, max_height_px) as i32;
+        let (target_width, target_height) = compute_clamped_normal_size(
+            work_width_px,
+            work_height_px,
+            normal.width,
+            normal.height,
+            scale,
+        );
         // `rcNormalPosition` uses workspace coordinates with (0, 0) at `mi.rc_work` top-left.
         let left = (work_width_px - target_width) / 2;
         let top = (work_height_px - target_height) / 2;
@@ -666,6 +667,26 @@ mod native {
         unsafe {
             SetWindowPlacement(hwnd, &raw const wp);
         }
+    }
+
+    pub(super) fn compute_clamped_normal_size(
+        work_width_px: i32,
+        work_height_px: i32,
+        normal_width: f32,
+        normal_height: f32,
+        scale: f32,
+    ) -> (i32, i32) {
+        let max_width_px = ((work_width_px as f32) * 0.84).round().max(1.0);
+        let max_height_px = ((work_height_px as f32) * 0.84).round().max(1.0);
+        let min_width_px = 320.0_f32.min(max_width_px);
+        let min_height_px = 240.0_f32.min(max_height_px);
+        #[allow(clippy::cast_possible_truncation)]
+        let target_width =
+            ((normal_width * scale).round()).clamp(min_width_px, max_width_px) as i32;
+        #[allow(clippy::cast_possible_truncation)]
+        let target_height =
+            ((normal_height * scale).round()).clamp(min_height_px, max_height_px) as i32;
+        (target_width, target_height)
     }
 
     const fn is_blocked_caption_hit(hit: isize) -> bool {
@@ -1337,5 +1358,22 @@ mod tests {
             }),
             Some(&ctrl)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compute_clamped_normal_size_never_panics_on_tiny_work_area() {
+        assert_eq!(
+            native::compute_clamped_normal_size(200, 150, 1280.0, 720.0, 1.0),
+            (168, 126)
+        );
+        assert_eq!(
+            native::compute_clamped_normal_size(1920, 1080, 100.0, 100.0, 1.0),
+            (320, 240)
+        );
+        assert_eq!(
+            native::compute_clamped_normal_size(1920, 1080, 1280.0, 720.0, 1.0),
+            (1280, 720)
+        );
     }
 }

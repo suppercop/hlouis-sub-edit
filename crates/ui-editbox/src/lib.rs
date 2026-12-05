@@ -19,8 +19,9 @@ mod a11y;
 
 use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
 use document::{CommitType, DocumentController};
+pub use edit_box_ops::ShiftEnterMode;
 use edit_box_ops::{
-    ShiftEnterAction, ShiftEnterMode, TextSelection, autocomplete_actors, autocomplete_effects,
+    ShiftEnterAction, TextSelection, autocomplete_actors, autocomplete_effects,
     default_fallback_timecodes, handle_shift_enter, insert_hard_space, parse_time_or_frame,
     set_color, set_font_name, toggle_bold, toggle_italic, toggle_strikeout, toggle_underline,
 };
@@ -1189,10 +1190,22 @@ fn paint_ab_colour_button(
 }
 
 /// Paints a vector green checkmark commit button (avoids Unicode `"✓"` glyph lookup).
-fn paint_commit_check_button(ui: &mut Ui, pal: &Palette, a11y_enabled: bool) -> bool {
+fn paint_commit_check_button(
+    ui: &mut Ui,
+    pal: &Palette,
+    a11y_enabled: bool,
+    catalog: &Catalog,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
     if a11y_enabled {
-        a11y::emit_button(ui.ctx(), resp.id, "Commit changes", rect);
+        a11y::emit_button(
+            ui.ctx(),
+            resp.id,
+            catalog
+                .get("editbox-commit-a11y")
+                .unwrap_or("Commit changes"),
+            rect,
+        );
     }
     let p = ui.painter();
     let bg = if resp.hovered() {
@@ -1223,12 +1236,55 @@ fn paint_commit_check_button(ui: &mut Ui, pal: &Palette, a11y_enabled: bool) -> 
         ],
         st,
     );
-    resp.on_hover_text("Commit changes (Ctrl+Enter)").clicked()
+    resp.on_hover_text(
+        catalog
+            .get("editbox-commit-tip")
+            .unwrap_or("Commit changes (Ctrl+Enter)"),
+    )
+    .clicked()
+}
+
+fn paint_spin_arrow_btn(ui: &Ui, rect: egui::Rect, hovered: bool, up: bool, pal: &Palette) {
+    let p = ui.painter();
+    let arrow_st = Stroke::new(1.2, rgba(pal.text_primary));
+    p.rect_filled(
+        rect,
+        1.0,
+        if hovered {
+            rgba(pal.hover)
+        } else {
+            rgba(pal.toolbar_bg)
+        },
+    );
+    p.rect_stroke(
+        rect,
+        1.0,
+        Stroke::new(0.8, rgba(pal.border)),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let tip = if up { -1.5 } else { 1.5 };
+    let base = -tip * 0.8;
+    p.line_segment(
+        [Pos2::new(c.x - 2.5, c.y + base), Pos2::new(c.x, c.y + tip)],
+        arrow_st,
+    );
+    p.line_segment(
+        [Pos2::new(c.x, c.y + tip), Pos2::new(c.x + 2.5, c.y + base)],
+        arrow_st,
+    );
 }
 
 /// Paints a spin box with compact up/down arrows (no text prefix, matching Aegisub Layer).
-fn layer_spin_box(ui: &mut Ui, value: &mut i32, pal: &Palette, a11y_enabled: bool) -> bool {
+fn layer_spin_box(
+    ui: &mut Ui,
+    value: &mut i32,
+    pal: &Palette,
+    a11y_enabled: bool,
+    catalog: &Catalog,
+) -> bool {
     let mut changed = false;
+    let layer_lbl = catalog.get("editbox-layer").unwrap_or("Layer");
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
         let drag_resp = ui
@@ -1238,9 +1294,9 @@ fn layer_spin_box(ui: &mut Ui, value: &mut i32, pal: &Palette, a11y_enabled: boo
                     .range(0..=9999)
                     .fixed_decimals(0),
             )
-            .on_hover_text("Layer");
+            .on_hover_text(layer_lbl);
         if a11y_enabled {
-            a11y::set_label(ui.ctx(), drag_resp.id, "Layer");
+            a11y::set_label(ui.ctx(), drag_resp.id, layer_lbl);
         }
         changed |= drag_resp.changed();
         ui.vertical(|ui| {
@@ -1248,63 +1304,25 @@ fn layer_spin_box(ui: &mut Ui, value: &mut i32, pal: &Palette, a11y_enabled: boo
             let (up_r, up_resp) = ui.allocate_exact_size(Vec2::new(11.0, 11.0), Sense::click());
             let (dn_r, dn_resp) = ui.allocate_exact_size(Vec2::new(11.0, 11.0), Sense::click());
             if a11y_enabled {
-                a11y::emit_button(ui.ctx(), up_resp.id, "Increment Layer", up_r);
-                a11y::emit_button(ui.ctx(), dn_resp.id, "Decrement Layer", dn_r);
+                a11y::emit_button(
+                    ui.ctx(),
+                    up_resp.id,
+                    catalog
+                        .get("editbox-layer-inc-a11y")
+                        .unwrap_or("Increment Layer"),
+                    up_r,
+                );
+                a11y::emit_button(
+                    ui.ctx(),
+                    dn_resp.id,
+                    catalog
+                        .get("editbox-layer-dec-a11y")
+                        .unwrap_or("Decrement Layer"),
+                    dn_r,
+                );
             }
-            let p = ui.painter();
-            let fg = rgba(pal.text_primary);
-            let bd = Stroke::new(0.8, rgba(pal.border));
-            let arrow_st = Stroke::new(1.2, fg);
-            p.rect_filled(
-                up_r,
-                1.0,
-                if up_resp.hovered() {
-                    rgba(pal.hover)
-                } else {
-                    rgba(pal.toolbar_bg)
-                },
-            );
-            p.rect_stroke(up_r, 1.0, bd, egui::StrokeKind::Inside);
-            let uc = up_r.center();
-            p.line_segment(
-                [
-                    Pos2::new(uc.x - 2.5, uc.y + 1.2),
-                    Pos2::new(uc.x, uc.y - 1.5),
-                ],
-                arrow_st,
-            );
-            p.line_segment(
-                [
-                    Pos2::new(uc.x, uc.y - 1.5),
-                    Pos2::new(uc.x + 2.5, uc.y + 1.2),
-                ],
-                arrow_st,
-            );
-            p.rect_filled(
-                dn_r,
-                1.0,
-                if dn_resp.hovered() {
-                    rgba(pal.hover)
-                } else {
-                    rgba(pal.toolbar_bg)
-                },
-            );
-            p.rect_stroke(dn_r, 1.0, bd, egui::StrokeKind::Inside);
-            let dc = dn_r.center();
-            p.line_segment(
-                [
-                    Pos2::new(dc.x - 2.5, dc.y - 1.2),
-                    Pos2::new(dc.x, dc.y + 1.5),
-                ],
-                arrow_st,
-            );
-            p.line_segment(
-                [
-                    Pos2::new(dc.x, dc.y + 1.5),
-                    Pos2::new(dc.x + 2.5, dc.y - 1.2),
-                ],
-                arrow_st,
-            );
+            paint_spin_arrow_btn(ui, up_r, up_resp.hovered(), true, pal);
+            paint_spin_arrow_btn(ui, dn_r, dn_resp.hovered(), false, pal);
             if up_resp.clicked() {
                 *value = (*value + 1).min(9999);
                 changed = true;
@@ -1556,7 +1574,11 @@ pub fn show_edit_box(
                     Vec2::new(40.0, 22.0),
                     egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
                 )
-                .on_hover_text("Edit active style")
+                .on_hover_text(
+                    catalog
+                        .get("editbox-edit-style-tip")
+                        .unwrap_or("Edit active style"),
+                )
                 .clicked()
             {
                 state.edit_style_requested = true;
@@ -1614,7 +1636,9 @@ pub fn show_edit_box(
                 a11y::emit_readout(
                     ui.ctx(),
                     box_resp.id,
-                    "Maximum line length",
+                    catalog
+                        .get("editbox-max-len-a11y")
+                        .unwrap_or("Maximum line length"),
                     &state.max_len_buf,
                     box_rect,
                 );
@@ -1670,7 +1694,7 @@ pub fn show_edit_box(
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().interact_size.y = 22.0;
-            if layer_spin_box(ui, &mut layer, palette, a11y_enabled) {
+            if layer_spin_box(ui, &mut layer, palette, a11y_enabled, catalog) {
                 commit_field_for_selection(doc, line_idx, "change layer", |ev| {
                     ev.set_layer(layer);
                 });
@@ -1727,6 +1751,7 @@ pub fn show_edit_box(
             {
                 changed = true;
             }
+            let dur_lbl = catalog.get("editbox-duration").unwrap_or("Duration");
             let dur_resp = show_overwrite_time_edit(
                 ui,
                 &mut state.dur_buf,
@@ -1734,9 +1759,9 @@ pub fn show_edit_box(
                 ("edit_dur", line_idx),
                 !state.frame_mode,
             )
-            .on_hover_text("Duration");
+            .on_hover_text(dur_lbl);
             if a11y_enabled {
-                a11y::set_label_and_value(ui.ctx(), dur_resp.id, "Duration", &state.dur_buf);
+                a11y::set_label_and_value(ui.ctx(), dur_resp.id, dur_lbl, &state.dur_buf);
             }
             if (dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed))
                 && let Some(ev_snap) = state.cached_event.clone()
@@ -1753,19 +1778,26 @@ pub fn show_edit_box(
             }
 
             // Plain margin number boxes (no "L:", "R:", "V:" prefixes).
+            let left_lbl = catalog.get("editbox-margin-left").unwrap_or("Left margin");
+            let right_lbl = catalog
+                .get("editbox-margin-right")
+                .unwrap_or("Right margin");
+            let vert_lbl = catalog
+                .get("editbox-margin-vertical")
+                .unwrap_or("Vertical margin");
             let left_resp = ui
                 .add(egui::DragValue::new(&mut ml).range(0..=9999))
-                .on_hover_text("Left margin");
+                .on_hover_text(left_lbl);
             let right_resp = ui
                 .add(egui::DragValue::new(&mut mr).range(0..=9999))
-                .on_hover_text("Right margin");
+                .on_hover_text(right_lbl);
             let vert_resp = ui
                 .add(egui::DragValue::new(&mut mv).range(0..=9999))
-                .on_hover_text("Vertical margin");
+                .on_hover_text(vert_lbl);
             if a11y_enabled {
-                a11y::set_label(ui.ctx(), left_resp.id, "Left margin");
-                a11y::set_label(ui.ctx(), right_resp.id, "Right margin");
-                a11y::set_label(ui.ctx(), vert_resp.id, "Vertical margin");
+                a11y::set_label(ui.ctx(), left_resp.id, left_lbl);
+                a11y::set_label(ui.ctx(), right_resp.id, right_lbl);
+                a11y::set_label(ui.ctx(), vert_resp.id, vert_lbl);
             }
             let left_changed = left_resp.changed();
             let right_changed = right_resp.changed();
@@ -1942,7 +1974,7 @@ pub fn show_edit_box(
         }
 
         ui.add_space(4.0);
-        if paint_commit_check_button(ui, palette, a11y_enabled) {
+        if paint_commit_check_button(ui, palette, a11y_enabled, catalog) {
             let _ = doc.flush_amend();
             changed = true;
         }

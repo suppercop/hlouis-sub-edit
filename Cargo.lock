@@ -2338,6 +2338,7 @@ dependencies = [
  "render",
  "rfd",
  "settings",
+ "ui-theme",
  "ui-video",
  "video-geometry",
  "wgpu",

@@ -86,9 +86,22 @@ impl DummyVideoConfig {
 }
 
 /// Persistent UI state for the Dummy Video dialog.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct DummyVideoDialogState {
     pub config: DummyVideoConfig,
+    res_key: Option<(u32, u32, i18n_catalog::Locale)>,
+    res_label_buf: String,
+    fps_key: Option<u64>,
+    fps_label_buf: String,
+    dur_key: Option<(u32, u64, i18n_catalog::Locale)>,
+    dur_hms_buf: String,
+    dur_msg_buf: String,
+}
+
+impl PartialEq for DummyVideoDialogState {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config
+    }
 }
 
 /// Outcome emitted by [`show_dummy_video_dialog`].
@@ -115,13 +128,16 @@ const FPS_PRESETS: &[(f64, &str)] = &[
     (60.0, "60.000"),
 ];
 
-fn current_res_preset_label(cfg: DummyVideoConfig, catalog: &Catalog) -> String {
+fn fill_res_preset_label(cfg: DummyVideoConfig, catalog: &Catalog, out: &mut String) {
+    use std::fmt::Write as _;
+    out.clear();
     for &(w, h, key, fallback) in RES_PRESETS {
         if cfg.width == w && cfg.height == h {
-            return catalog.get(key).unwrap_or(fallback).to_owned();
+            out.push_str(catalog.get(key).unwrap_or(fallback));
+            return;
         }
     }
-    format!("{}x{}", cfg.width, cfg.height)
+    let _ = write!(out, "{}x{}", cfg.width, cfg.height);
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -179,16 +195,21 @@ fn paint_preview_swatch(ui: &mut Ui, cfg: DummyVideoConfig) {
     );
 }
 
-fn render_dummy_res_and_fps(ui: &mut Ui, config: &mut DummyVideoConfig, catalog: &Catalog) {
+fn render_dummy_res_and_fps(ui: &mut Ui, state: &mut DummyVideoDialogState, catalog: &Catalog) {
+    let config = &mut state.config;
     let res_lbl = catalog.get("dlg-dummy-resolution").unwrap_or("Resolution:");
     let fps_lbl = catalog.get("dlg-dummy-fps").unwrap_or("Frame rate (fps):");
 
     let res_lbl_r = ui.label(res_lbl);
+    let rkey = (config.width, config.height, catalog.locale());
+    if state.res_key != Some(rkey) {
+        fill_res_preset_label(*config, catalog, &mut state.res_label_buf);
+        state.res_key = Some(rkey);
+    }
     ui.horizontal(|ui| {
-        let cur_res = current_res_preset_label(*config, catalog);
         ComboBox::from_id_salt("dummy_res_preset")
             .width(134.0)
-            .selected_text(cur_res)
+            .selected_text(state.res_label_buf.as_str())
             .show_ui(ui, |ui| {
                 for &(w, h, key, fallback) in RES_PRESETS {
                     let lbl = catalog.get(key).unwrap_or(fallback);
@@ -218,10 +239,17 @@ fn render_dummy_res_and_fps(ui: &mut Ui, config: &mut DummyVideoConfig, catalog:
     ui.end_row();
 
     let fps_lbl_r = ui.label(fps_lbl);
+    let fkey = config.fps.to_bits();
+    if state.fps_key != Some(fkey) {
+        use std::fmt::Write as _;
+        state.fps_label_buf.clear();
+        let _ = write!(state.fps_label_buf, "{:.3}", config.fps);
+        state.fps_key = Some(fkey);
+    }
     ui.horizontal(|ui| {
         ComboBox::from_id_salt("dummy_fps_preset")
             .width(92.0)
-            .selected_text(format!("{:.3}", config.fps))
+            .selected_text(state.fps_label_buf.as_str())
             .show_ui(ui, |ui| {
                 for &(fps_val, fps_txt) in FPS_PRESETS {
                     let selected = (config.fps - fps_val).abs() < 0.002;
@@ -243,7 +271,7 @@ fn render_dummy_res_and_fps(ui: &mut Ui, config: &mut DummyVideoConfig, catalog:
     ui.end_row();
 }
 
-fn render_dummy_video_grid(ui: &mut Ui, config: &mut DummyVideoConfig, catalog: &Catalog) {
+fn render_dummy_video_grid(ui: &mut Ui, state: &mut DummyVideoDialogState, catalog: &Catalog) {
     let dur_lbl = catalog
         .get("dlg-dummy-duration")
         .unwrap_or("Duration (frames):");
@@ -257,22 +285,52 @@ fn render_dummy_video_grid(ui: &mut Ui, config: &mut DummyVideoConfig, catalog: 
         .num_columns(2)
         .spacing([10.0, 7.0])
         .show(ui, |ui| {
-            render_dummy_res_and_fps(ui, config, catalog);
+            render_dummy_res_and_fps(ui, state, catalog);
 
             let dur_lbl_r = ui.label(dur_lbl);
             ui.vertical(|ui| {
                 ui.add(
-                    DragValue::new(&mut config.frame_count)
+                    DragValue::new(&mut state.config.frame_count)
                         .range(1..=1_000_000)
                         .speed(10.0),
                 )
                 .labelled_by(dur_lbl_r.id);
-                let hms = config.resulting_hms();
-                let mut dur_msg = String::new();
-                if !catalog.format_into("dlg-dummy-duration-hms", &[("hms", &hms)], &mut dur_msg) {
-                    dur_msg = format!("Resulting duration: {hms}");
+                let dkey = (
+                    state.config.frame_count,
+                    state.config.fps.to_bits(),
+                    catalog.locale(),
+                );
+                if state.dur_key != Some(dkey) {
+                    use std::fmt::Write as _;
+                    let clamped = state.config.clamped();
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let total_cs = ((f64::from(clamped.frame_count) / clamped.fps) * 100.0)
+                        .round()
+                        .clamp(0.0, f64::from(u32::MAX)) as u64;
+                    let cs = total_cs % 100;
+                    let all_secs = total_cs / 100;
+                    let s = all_secs % 60;
+                    let all_mins = all_secs / 60;
+                    let m = all_mins % 60;
+                    let h = all_mins / 60;
+                    state.dur_hms_buf.clear();
+                    let _ = write!(state.dur_hms_buf, "{h}:{m:02}:{s:02}.{cs:02}");
+                    state.dur_msg_buf.clear();
+                    if !catalog.format_into(
+                        "dlg-dummy-duration-hms",
+                        &[("hms", state.dur_hms_buf.as_str())],
+                        &mut state.dur_msg_buf,
+                    ) {
+                        state.dur_msg_buf.clear();
+                        let _ = write!(
+                            state.dur_msg_buf,
+                            "Resulting duration: {}",
+                            state.dur_hms_buf
+                        );
+                    }
+                    state.dur_key = Some(dkey);
                 }
-                ui.small(dur_msg);
+                ui.small(state.dur_msg_buf.as_str());
             });
             ui.end_row();
 
@@ -282,15 +340,15 @@ fn render_dummy_video_grid(ui: &mut Ui, config: &mut DummyVideoConfig, catalog: 
                     ui_theme::exact_color_edit_button_srgb(
                         ui,
                         "dummy_vid_color",
-                        &mut config.color_rgb,
+                        &mut state.config.color_rgb,
                     );
                     ui.add_space(4.0);
-                    ui.checkbox(&mut config.checkerboard, chk_lbl);
+                    ui.checkbox(&mut state.config.checkerboard, chk_lbl);
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.small(preview_lbl);
-                    paint_preview_swatch(ui, *config);
+                    paint_preview_swatch(ui, state.config);
                 });
             });
             ui.end_row();
@@ -308,7 +366,7 @@ pub fn show_dummy_video_dialog(
     egui::Frame::NONE
         .inner_margin(Margin::symmetric(2, 2))
         .show(ui, |ui| {
-            render_dummy_video_grid(ui, &mut state.config, catalog);
+            render_dummy_video_grid(ui, state, catalog);
 
             ui.add_space(8.0);
             ui.painter().hline(
@@ -333,4 +391,40 @@ pub fn show_dummy_video_dialog(
         });
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p1_6_dummy_video_label_caches_populate_and_partial_eq_ignores_caches() {
+        let mut state = DummyVideoDialogState::default();
+        let reference = state.clone();
+        let catalog = i18n_catalog::Catalog::for_locale(i18n_catalog::Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(440.0, 320.0));
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_dummy_video_dialog(ui, &mut state, &catalog);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(state.res_key.is_some());
+        assert!(state.fps_key.is_some());
+        assert!(state.dur_key.is_some());
+        assert_ne!(state.res_label_buf, "");
+        assert_ne!(state.fps_label_buf, "");
+        assert_ne!(state.dur_msg_buf, "");
+        assert_eq!(state, reference);
+    }
 }
