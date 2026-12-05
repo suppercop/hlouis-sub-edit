@@ -2,6 +2,7 @@
 //! (`BestSource` with instant fast-open, FFMS2 fallback, libass compositing).
 
 use crate::gpu_preview::GpuPreview;
+use crate::hdr_surface::HdrSurface;
 use crate::video_player::{PlaybackDrive, PlayerCmd, PlayerEvent, ReadyFrame, VideoPlayerHandle};
 use app_core::media::{MediaEvent, VideoMeta, VideoProvider};
 use app_core::transport::timecodes_for;
@@ -48,6 +49,10 @@ pub struct NativeVideo {
     keyframes: Vec<u32>,
     latest: Option<ReadyFrame>,
     gpu: Option<GpuPreview>,
+    hdr_surface: Option<HdrSurface>,
+    display_rotation_deg: i32,
+    hdr_mode: settings::HdrDisplayMode,
+    deinterlace_mode: settings::DeinterlaceMode,
     revision: u64,
     frame_request: u64,
     min_accepted_request: u64,
@@ -102,6 +107,29 @@ impl NativeVideo {
         instant_open: bool,
         index_preferences: (bool, u64),
     ) -> Result<Self, String> {
+        Self::open_track_with_gpu(
+            path,
+            -1,
+            ctx,
+            ass_text,
+            gate,
+            gpu,
+            instant_open,
+            index_preferences,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_track_with_gpu(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        ass_text: String,
+        gate: Arc<AudioGate>,
+        gpu: Option<egui_wgpu::RenderState>,
+        instant_open: bool,
+        index_preferences: (bool, u64),
+    ) -> Result<Self, String> {
         let has_gpu = gpu.is_some();
         // Start the worker (cached index open + libass init + frame 0 decode) before compiling
         // the wgpu YUV pipeline so GPU pipeline setup overlaps with file and index I/O.
@@ -115,7 +143,8 @@ impl NativeVideo {
             PlaybackDrive::Transport,
         )
         .map_err(|e| e.to_string())?;
-        handle.open_video(path.to_path_buf())?;
+        handle.open_video_track(path.to_path_buf(), track)?;
+        let hdr_surface = gpu.clone().map(HdrSurface::new);
         let gpu = gpu
             .map(|state| GpuPreview::new(state, ctx.clone()))
             .transpose()
@@ -132,6 +161,10 @@ impl NativeVideo {
             keyframes: Vec::new(),
             latest: None,
             gpu,
+            hdr_surface,
+            display_rotation_deg: 0,
+            hdr_mode: settings::HdrDisplayMode::Auto,
+            deinterlace_mode: settings::DeinterlaceMode::Auto,
             revision: 0,
             frame_request: 0,
             min_accepted_request: 0,
@@ -281,6 +314,113 @@ impl NativeVideo {
             });
         }
     }
+
+    fn handle_player_event(
+        &mut self,
+        evt: PlayerEvent,
+        events: &mut std::iter::Peekable<std::vec::IntoIter<PlayerEvent>>,
+        out: &mut Vec<MediaEvent>,
+    ) {
+        match evt {
+            PlayerEvent::IndexingProgress { current, total } => {
+                if total > 0 {
+                    let pct = current * 100 / total;
+                    if pct - self.last_pct >= 5 {
+                        self.last_pct = pct;
+                        out.push(MediaEvent::Status(format!("Indexing video {pct}%")));
+                    }
+                }
+            }
+            PlayerEvent::IndexingCancelled => {
+                out.push(MediaEvent::Status("Video open cancelled".to_owned()));
+            }
+            PlayerEvent::VideoReady { info, file_name } => {
+                if let Some(meta) = self.adopt(&info) {
+                    out.push(MediaEvent::Status(format!("Opened {file_name}")));
+                    out.push(MediaEvent::VideoReady(meta));
+                } else {
+                    out.push(MediaEvent::Error(format!(
+                        "{file_name}: the video reports invalid timing information"
+                    )));
+                }
+            }
+            PlayerEvent::VideoTracks {
+                entries,
+                active_stream_index,
+            } => {
+                out.push(MediaEvent::VideoTracks {
+                    entries,
+                    active_stream_index,
+                });
+            }
+            PlayerEvent::VideoDisplayRotation(deg) => {
+                self.display_rotation_deg = deg;
+                out.push(MediaEvent::VideoDisplayRotation(deg));
+            }
+            PlayerEvent::PacketReady { info, position } => {
+                self.refine(&info, Some(position), false, out);
+            }
+            PlayerEvent::VerifiedFrameNumbersChanged => {
+                out.push(MediaEvent::VideoFrameNumbersChanged);
+            }
+            PlayerEvent::ExactReady {
+                info,
+                position,
+                timeline_unchanged,
+            } => {
+                if timeline_unchanged {
+                    out.push(MediaEvent::VideoVerified);
+                } else {
+                    self.refine(&info, position, true, out);
+                }
+            }
+            PlayerEvent::ExactIndexing {
+                phase,
+                fraction,
+                eta_secs,
+            } => {
+                self.report_exact_indexing(phase, fraction, eta_secs, out);
+            }
+            PlayerEvent::ExactAudioReady => self.gate.set(GateState::Ready),
+            PlayerEvent::ExactAudioFailed(msg) => {
+                self.gate.set(GateState::Failed(msg.clone()));
+                out.push(MediaEvent::Error(format!("Audio index failed: {msg}")));
+            }
+            PlayerEvent::ExactIndexFailed(msg) => {
+                out.push(MediaEvent::VideoVerificationFailed(msg));
+            }
+            PlayerEvent::HardwareFallback(reason) => {
+                out.push(MediaEvent::HardwareFallback(reason));
+            }
+            PlayerEvent::ProviderNotice(msg) => out.push(MediaEvent::Status(msg)),
+            PlayerEvent::PreindexStatus(progress) => {
+                if let Some(error) = progress.and_then(|progress| progress.last_error) {
+                    out.push(MediaEvent::Status(error));
+                }
+            }
+            PlayerEvent::PlaybackEnded => {}
+            PlayerEvent::Frame(frame) => {
+                if let Some(PlayerEvent::PacketReady { info, position }) =
+                    events.next_if(|event| matches!(event, PlayerEvent::PacketReady { .. }))
+                {
+                    self.refine(&info, Some(position), false, out);
+                }
+                if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request >= frame.request)
+                {
+                    self.finish_frame(frame, false);
+                } else {
+                    self.queue_frame(frame);
+                }
+            }
+            PlayerEvent::AssError(e) => {
+                if self.last_ass_error.as_deref() != Some(e.as_str()) {
+                    out.push(MediaEvent::Error(format!("Subtitle rendering: {e}")));
+                    self.last_ass_error = Some(e);
+                }
+            }
+            PlayerEvent::Error(e) => out.push(MediaEvent::Error(e)),
+        }
+    }
 }
 
 impl VideoProvider for NativeVideo {
@@ -339,13 +479,13 @@ impl VideoProvider for NativeVideo {
         self.send_frame_request(frame, true, self.gpu.is_some());
     }
     fn set_subtitles(&mut self, ass_text: String) {
-        if self.handle.send(PlayerCmd::LoadAssMemory(ass_text)).is_ok() {
+        if self.handle.queue_ass_memory(ass_text).is_ok() {
             self.playback_snapshot = false;
         }
     }
     fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
         if self.subtitle_epoch.is_none_or(|last| epoch > last)
-            && self.handle.send(PlayerCmd::LoadAssMemory(ass_text)).is_ok()
+            && self.handle.queue_ass_memory(ass_text).is_ok()
         {
             self.subtitle_epoch = Some(epoch);
             self.playback_snapshot = false;
@@ -371,17 +511,54 @@ impl VideoProvider for NativeVideo {
             return true;
         }
         let edit = edit.map(|(index, text)| (index, text.to_owned()));
-        let cmd = if reuse_snapshot && self.playback_snapshot {
-            PlayerCmd::EditAssText(edit)
+        let res = if reuse_snapshot && self.playback_snapshot {
+            self.handle.queue_ass_edit(edit)
         } else {
-            PlayerCmd::LoadAssScript(Box::new(script.clone()), edit)
+            self.handle.queue_ass_script(script, edit)
         };
-        if self.handle.send(cmd).is_err() {
+        if res.is_err() {
             return false;
         }
         self.subtitle_epoch = Some(epoch);
         self.playback_snapshot = true;
         true
+    }
+    fn display_rotation_deg(&self) -> i32 {
+        self.display_rotation_deg
+    }
+    fn set_hdr_display_mode(&mut self, mode: settings::HdrDisplayMode) {
+        if self.hdr_mode != mode {
+            self.hdr_mode = mode;
+            let _ = self.handle.send(PlayerCmd::SetHdrMode(mode));
+        }
+    }
+    fn set_deinterlace_mode(&mut self, mode: settings::DeinterlaceMode) {
+        if self.deinterlace_mode != mode {
+            self.deinterlace_mode = mode;
+            let _ = self.handle.send(PlayerCmd::SetDeinterlaceMode(mode));
+        }
+    }
+    fn sync_hdr_surface(
+        &mut self,
+        parent_hwnd: isize,
+        video_rect_px: Option<[i32; 4]>,
+        uv_subrect: [f32; 4],
+        rotation_flags: u8,
+        overlay_blocked: bool,
+        hdr_mode: settings::HdrDisplayMode,
+    ) {
+        if let Some(hdr) = &mut self.hdr_surface {
+            hdr.sync(
+                parent_hwnd,
+                video_rect_px,
+                uv_subrect,
+                rotation_flags,
+                overlay_blocked,
+                hdr_mode,
+                self.revision,
+                self.latest.as_ref(),
+            );
+        }
     }
     fn last_subtitle_epoch(&self) -> u64 {
         self.subtitle_epoch.unwrap_or(0)
@@ -389,95 +566,7 @@ impl VideoProvider for NativeVideo {
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
         let mut events = self.handle.drain_events().into_iter().peekable();
         while let Some(evt) = events.next() {
-            match evt {
-                PlayerEvent::IndexingProgress { current, total } => {
-                    if total > 0 {
-                        let pct = current * 100 / total;
-                        if pct - self.last_pct >= 5 {
-                            self.last_pct = pct;
-                            out.push(MediaEvent::Status(format!("Indexing video {pct}%")));
-                        }
-                    }
-                }
-                PlayerEvent::IndexingCancelled => {
-                    out.push(MediaEvent::Status("Video open cancelled".to_owned()));
-                }
-                PlayerEvent::VideoReady { info, file_name } => {
-                    if let Some(meta) = self.adopt(&info) {
-                        out.push(MediaEvent::Status(format!("Opened {file_name}")));
-                        out.push(MediaEvent::VideoReady(meta));
-                    } else {
-                        out.push(MediaEvent::Error(format!(
-                            "{file_name}: the video reports invalid timing information"
-                        )));
-                    }
-                }
-
-                PlayerEvent::PacketReady { info, position } => {
-                    self.refine(&info, Some(position), false, out);
-                }
-                PlayerEvent::VerifiedFrameNumbersChanged => {
-                    out.push(MediaEvent::VideoFrameNumbersChanged);
-                }
-                PlayerEvent::ExactReady {
-                    info,
-                    position,
-                    timeline_unchanged,
-                } => {
-                    if timeline_unchanged {
-                        out.push(MediaEvent::VideoVerified);
-                    } else {
-                        self.refine(&info, position, true, out);
-                    }
-                }
-                PlayerEvent::ExactIndexing {
-                    phase,
-                    fraction,
-                    eta_secs,
-                } => {
-                    self.report_exact_indexing(phase, fraction, eta_secs, out);
-                }
-                PlayerEvent::ExactAudioReady => self.gate.set(GateState::Ready),
-                PlayerEvent::ExactAudioFailed(msg) => {
-                    self.gate.set(GateState::Failed(msg.clone()));
-                    out.push(MediaEvent::Error(format!("Audio index failed: {msg}")));
-                }
-                PlayerEvent::ExactIndexFailed(msg) => {
-                    out.push(MediaEvent::VideoVerificationFailed(msg));
-                }
-                PlayerEvent::HardwareFallback(reason) => {
-                    out.push(MediaEvent::HardwareFallback(reason));
-                }
-                PlayerEvent::ProviderNotice(msg) => out.push(MediaEvent::Status(msg)),
-                PlayerEvent::PreindexStatus(progress) => {
-                    if let Some(error) = progress.and_then(|progress| progress.last_error) {
-                        out.push(MediaEvent::Status(error));
-                    }
-                }
-                PlayerEvent::PlaybackEnded => {}
-                PlayerEvent::Frame(frame) => {
-                    // The packet-map handoff queues its newly mapped hardware frame just
-                    // before the metadata. Refine first so that frame stays current.
-                    if let Some(PlayerEvent::PacketReady { info, position }) =
-                        events.next_if(|event| matches!(event, PlayerEvent::PacketReady { .. }))
-                    {
-                        self.refine(&info, Some(position), false, out);
-                    }
-                    if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request >= frame.request)
-                    {
-                        self.finish_frame(frame, false);
-                    } else {
-                        self.queue_frame(frame);
-                    }
-                }
-                PlayerEvent::AssError(e) => {
-                    if self.last_ass_error.as_deref() != Some(e.as_str()) {
-                        out.push(MediaEvent::Error(format!("Subtitle rendering: {e}")));
-                        self.last_ass_error = Some(e);
-                    }
-                }
-                PlayerEvent::Error(e) => out.push(MediaEvent::Error(e)),
-            }
+            self.handle_player_event(evt, &mut events, out);
         }
         self.adopt_uploaded_frame();
     }

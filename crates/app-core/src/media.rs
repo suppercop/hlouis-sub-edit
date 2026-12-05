@@ -216,6 +216,25 @@ pub trait VideoProvider {
         _renderer: &dyn SubtitleRenderer,
     ) {
     }
+
+    /// Updates live HDR presentation mode (`Auto` / `HdrPassthrough` / `ToneMapSdr`).
+    fn set_hdr_display_mode(&mut self, _mode: settings::HdrDisplayMode) {}
+
+    /// Updates live deinterlacing mode (`Auto` / `TopFieldFirst` / `BottomFieldFirst` / `Off`).
+    fn set_deinterlace_mode(&mut self, _mode: settings::DeinterlaceMode) {}
+
+    /// Synchronizes an optional native Windows HDR child surface overlay with the current layout
+    /// and visibility blockers (menus, modals, popups, visual tools, minimized, or `ToneMapSdr`).
+    fn sync_hdr_surface(
+        &mut self,
+        _parent_hwnd: isize,
+        _video_rect_px: Option<[i32; 4]>,
+        _uv_subrect: [f32; 4],
+        _rotation_flags: u8,
+        _overlay_blocked: bool,
+        _hdr_mode: settings::HdrDisplayMode,
+    ) {
+    }
 }
 
 /// Trait supplying PCM audio samples and waveform peak columns.

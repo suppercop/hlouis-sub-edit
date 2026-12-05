@@ -21,6 +21,8 @@ media = { path = "../media" }
 render = { path = "../render" }
 rfd.workspace = true
 settings = { path = "../settings" }
+ui-video = { path = "../ui-video" }
+video-geometry = { path = "../video-geometry" }
 wgpu.workspace = true
 windows-sys.workspace = true
 

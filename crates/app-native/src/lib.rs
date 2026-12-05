@@ -5,8 +5,11 @@
 mod audio;
 mod audio_control;
 mod factory;
+mod ffi;
 mod fonts;
 mod gpu_preview;
+pub mod hdr_surface;
+pub mod monitor_hdr;
 mod video;
 pub mod video_player;
 

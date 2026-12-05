@@ -242,6 +242,67 @@ impl EditorShell {
             );
         }
     }
+
+    fn sync_video_modes_and_hdr(&mut self, ctx: &egui::Context) {
+        let hdr_mode = self.app.shell.settings.video.hdr_mode;
+        let deint_mode = self.app.shell.settings.video.deinterlace_mode;
+        self.app.video.set_hdr_display_mode(hdr_mode);
+        self.app.video.set_deinterlace_mode(deint_mode);
+
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let vs = &self.app.shell.video;
+        let video_visible = self.app.shell.playback.is_some()
+            && self.app.shell.layout_state.mode.shows_video()
+            && !self.app.shell.layout_state.detached_video.detached;
+        let visual_overlay_active = !matches!(vs.active_tool, ui_video::ActiveVisualTool::Cross)
+            || vs.overlay.is_dragging()
+            || vs.overlay.hover_script_pos.is_some()
+            || vs.show_visual_help;
+        let overlay_blocked = !video_visible
+            || self.app.has_any_modal_open()
+            || popup_open
+            || visual_overlay_active
+            || minimized;
+
+        let video_rect = vs.last_video_rect;
+        let visible_rect = video_rect.intersect(vs.last_canvas_rect);
+        let (rect_px, uv_subrect) = if !overlay_blocked
+            && video_rect.is_positive()
+            && visible_rect.is_positive()
+            && video_rect.width() > 0.0
+            && video_rect.height() > 0.0
+        {
+            let px = win32_window::physical_rect_from_logical(visible_rect, ctx.pixels_per_point());
+            let uv = [
+                ((visible_rect.min.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0),
+                ((visible_rect.min.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0),
+                ((visible_rect.max.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0),
+                ((visible_rect.max.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0),
+            ];
+            (px.map(|r| [r.left, r.top, r.right, r.bottom]), uv)
+        } else {
+            (None, [0.0, 0.0, 1.0, 1.0])
+        };
+
+        let rot_bits: u8 = match vs.display.rotation {
+            video_geometry::Rotation::Deg0 => 0,
+            video_geometry::Rotation::Deg90 => 1,
+            video_geometry::Rotation::Deg180 => 2,
+            video_geometry::Rotation::Deg270 => 3,
+        };
+        let rotation_flags =
+            rot_bits | (u8::from(vs.display.flip_h) << 2) | (u8::from(vs.display.flip_v) << 3);
+
+        self.app.video.sync_hdr_surface(
+            self.win32_hwnd,
+            rect_px,
+            uv_subrect,
+            rotation_flags,
+            overlay_blocked,
+            hdr_mode,
+        );
+    }
 }
 
 impl eframe::App for EditorShell {
@@ -339,9 +400,18 @@ impl eframe::App for EditorShell {
             }
         }
         self.sync_fast_play_state(&ctx, modal_open);
+        self.sync_video_modes_and_hdr(&ctx);
     }
 
     fn on_exit(&mut self) {
+        self.app.video.sync_hdr_surface(
+            0,
+            None,
+            [0.0, 0.0, 1.0, 1.0],
+            0,
+            true,
+            self.app.shell.settings.video.hdr_mode,
+        );
         self.last_fast_play_target = None;
         win32_window::sync_fast_play_target(None);
         win32_window::set_fast_play_control(None);

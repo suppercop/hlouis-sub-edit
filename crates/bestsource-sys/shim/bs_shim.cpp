@@ -3403,8 +3403,9 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         const AVFrame *Frame = Display.Last;
         if (!Frame || !Frame->data[0] || bs_quick::PtsOf(Frame) != Timing.TargetPts)
             return BS_OK; // The packet target has no matching decoded frame.
-        if ((Frame->format != AV_PIX_FMT_NV12 && Frame->format != AV_PIX_FMT_P010LE) ||
-            Frame->width != q->Width || Frame->height != q->Height)
+        if (Frame->format != AV_PIX_FMT_NV12 && Frame->format != AV_PIX_FMT_P010LE)
+            throw BestSourceHWDecoderException("Decoder does not support device type d3d11va");
+        if (Frame->width != q->Width || Frame->height != q->Height)
             throw BestSourceHWDecoderException("unexpected D3D11VA preview frame format");
         q->LastFrameProps = PopulateFrameProps(Frame, &q->StreamMeta, &q->VP);
         WriteDisplayFrame(Frame, q->LastFrameProps, q->DisplayBudget.Query(Frame), out);
