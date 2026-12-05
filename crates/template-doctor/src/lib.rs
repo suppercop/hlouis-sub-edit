@@ -85,10 +85,11 @@ pub struct FixResult {
 // ===========================================================================
 
 const KNOWN_ASS_TAGS: &[&str] = &[
-    "an", "a", "alpha", "1a", "2a", "3a", "4a", "c", "1c", "2c", "3c", "4c", "b", "i", "u", "s",
-    "bord", "xbord", "ybord", "shad", "xshad", "yshad", "be", "blur", "fn", "fs", "fscx", "fscy",
-    "fsp", "fr", "frx", "fry", "frz", "fax", "fay", "fe", "k", "K", "kf", "ko", "kt", "q", "r",
-    "pos", "move", "org", "fad", "fade", "t", "clip", "iclip", "p", "pbo",
+    "an", "a", "alpha", "1a", "2a", "3a", "4a", "c", "1c", "2c", "3c", "4c", "1vc", "2vc", "3vc",
+    "4vc", "1va", "2va", "3va", "4va", "b", "i", "u", "s", "bord", "xbord", "ybord", "shad",
+    "xshad", "yshad", "be", "blur", "fn", "fs", "fscx", "fscy", "fsp", "fr", "frx", "fry", "frz",
+    "fax", "fay", "fe", "k", "K", "kf", "ko", "kt", "q", "r", "pos", "move", "org", "fad", "fade",
+    "t", "clip", "iclip", "p", "pbo",
 ];
 
 /// Sorted ASCII-lowercase template/code/mixin modifiers for O(log N) `binary_search`.
@@ -264,6 +265,11 @@ const KNOWN_LUA_GLOBALS: &[&str] = &[
     "bit",
     "bit32",
     "_G",
+    "_ENV",
+    "require",
+    "include",
+    "Yutils",
+    "yutils",
     // kara-templater / karaskel / Aegisub utils
     "retime",
     "relayer",
@@ -542,8 +548,8 @@ fn lint_script_into_impl<const FAST: bool>(script: &ScriptFile, out: &mut Vec<Di
                     }
                 }
             }
-        } else if ev.kind() == EventKind::Dialogue && has_karaoke_tag(ev.text()) {
-            lint_karaoke_line(idx, ev.text(), out);
+        } else if ev.kind() == EventKind::Dialogue {
+            lint_dialogue_karaoke(idx, ev.text(), out);
         }
     }
 }
@@ -2211,28 +2217,124 @@ fn check_unknown_lua_calls(
 // Karaoke `\k` line checker
 // ===========================================================================
 
-fn has_karaoke_tag(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\\' && matches!(bytes[i + 1], b'k' | b'K') {
-            return true;
-        }
-        i += 1;
+#[cold]
+#[inline(never)]
+fn handle_nonfast_kara_tag(
+    line_index: usize,
+    text: &str,
+    bytes: &[u8],
+    open_pos: usize,
+    tag_pos: usize,
+    scan: &mut usize,
+    out: &mut Vec<Diagnostic>,
+) -> bool {
+    let len = bytes.len();
+    let mut close_probe = *scan;
+    while close_probe < len && bytes[close_probe] != b'}' {
+        close_probe += 1;
     }
-    false
+    if close_probe == len {
+        out.push(Diagnostic {
+            line_index,
+            column: open_pos + 1,
+            severity: Severity::Error,
+            code: "E_KARA_UNCLOSED_BRACE",
+            target: DiagnosticTarget::Text,
+            message_en: "Unclosed `{` in karaoke line.".to_owned(),
+            message_vi: "Thiếu dấu `}` trong dòng karaoke.".to_owned(),
+            fix: None,
+        });
+        return false;
+    }
+
+    let mut arg_end = *scan;
+    while arg_end < close_probe && bytes[arg_end] != b'\\' {
+        arg_end += 1;
+    }
+    let mut arg_start = tag_pos + 2;
+    if bytes[tag_pos + 1] == b'k'
+        && arg_start < arg_end
+        && matches!(bytes[arg_start], b'f' | b'o' | b't')
+    {
+        arg_start += 1;
+    }
+    let arg = text[arg_start..arg_end].trim();
+    if arg.is_empty() || !matches!(arg.parse::<i64>(), Ok(val) if val >= 0) {
+        out.push(Diagnostic {
+            line_index,
+            column: tag_pos + 1,
+            severity: Severity::Error,
+            code: "E_KARA_BAD_K",
+            target: DiagnosticTarget::Text,
+            message_en: format!("Invalid karaoke duration `\\k` argument `{arg}`."),
+            message_vi: format!("Thời lượng karaoke `\\k` không hợp lệ: `{arg}`."),
+            fix: None,
+        });
+    }
+    *scan = arg_end;
+    true
 }
 
-fn lint_karaoke_line(line_index: usize, text: &str, out: &mut Vec<Diagnostic>) {
+fn lint_dialogue_karaoke(line_index: usize, text: &str, out: &mut Vec<Diagnostic>) {
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'{' {
-            let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'}') else {
+    let mut saw_karaoke = false;
+    let mut pos = 0usize;
+
+    while pos < len {
+        while pos < len && bytes[pos] != b'{' {
+            pos += 1;
+        }
+        if pos >= len {
+            return;
+        }
+        let open_pos = pos;
+        pos += 1;
+        let mut closed = false;
+        while pos < len {
+            let byte = bytes[pos];
+            if byte == b'}' {
+                pos += 1;
+                closed = true;
+                break;
+            }
+            if byte == b'\\' && pos + 1 < len && matches!(bytes[pos + 1], b'k' | b'K') {
+                saw_karaoke = true;
+                let tag_pos = pos;
+                let mut scan = pos + 2;
+                if bytes[pos + 1] == b'k' && scan < len && matches!(bytes[scan], b'f' | b'o' | b't')
+                {
+                    scan += 1;
+                }
+                while scan < len && bytes[scan].is_ascii_whitespace() {
+                    scan += 1;
+                }
+                let digit_start = scan;
+                while scan < len && bytes[scan].is_ascii_digit() {
+                    scan += 1;
+                }
+                let digits = scan - digit_start;
+                while scan < len && bytes[scan].is_ascii_whitespace() {
+                    scan += 1;
+                }
+                let at_tag_end = scan == len || matches!(bytes[scan], b'\\' | b'}');
+                if (digits == 0 || digits > 18 || !at_tag_end)
+                    && !handle_nonfast_kara_tag(
+                        line_index, text, bytes, open_pos, tag_pos, &mut scan, out,
+                    )
+                {
+                    return;
+                }
+                pos = scan;
+                continue;
+            }
+            pos += 1;
+        }
+        if !closed {
+            if saw_karaoke {
                 out.push(Diagnostic {
                     line_index,
-                    column: i + 1,
+                    column: open_pos + 1,
                     severity: Severity::Error,
                     code: "E_KARA_UNCLOSED_BRACE",
                     target: DiagnosticTarget::Text,
@@ -2240,45 +2342,9 @@ fn lint_karaoke_line(line_index: usize, text: &str, out: &mut Vec<Diagnostic>) {
                     message_vi: "Thiếu dấu `}` trong dòng karaoke.".to_owned(),
                     fix: None,
                 });
-                return;
-            };
-            let block = &text[i + 1..i + 1 + rel];
-            let blk = block.as_bytes();
-            let mut j = 0usize;
-            while j + 1 < blk.len() {
-                if blk[j] == b'\\' && matches!(blk[j + 1], b'k' | b'K') {
-                    let mut arg_start = j + 2;
-                    if blk[j + 1] == b'k'
-                        && arg_start < blk.len()
-                        && matches!(blk[arg_start], b'f' | b'o' | b't')
-                    {
-                        arg_start += 1;
-                    }
-                    let arg_end = block[arg_start..]
-                        .find('\\')
-                        .map_or(block.len(), |p| arg_start + p);
-                    let arg = block[arg_start..arg_end].trim();
-                    if arg.is_empty() || arg.parse::<i64>().map_or(true, |v| v < 0) {
-                        out.push(Diagnostic {
-                            line_index,
-                            column: i + 1 + j + 1,
-                            severity: Severity::Error,
-                            code: "E_KARA_BAD_K",
-                            target: DiagnosticTarget::Text,
-                            message_en: format!("Invalid karaoke duration `\\k` argument `{arg}`."),
-                            message_vi: format!("Thời lượng karaoke `\\k` không hợp lệ: `{arg}`."),
-                            fix: None,
-                        });
-                    }
-                    j = arg_end;
-                    continue;
-                }
-                j += 1;
             }
-            i = i + 1 + rel + 1;
-            continue;
+            return;
         }
-        i += 1;
     }
 }
 
@@ -2290,10 +2356,10 @@ fn lint_karaoke_line(line_index: usize, text: &str, out: &mut Vec<Diagnostic>) {
 fn match_known_tag_prefix(s: &str) -> Option<&'static str> {
     let first = *s.as_bytes().first()?;
     let candidates: &[&'static str] = match first {
-        b'1' => &["1a", "1c"],
-        b'2' => &["2a", "2c"],
-        b'3' => &["3a", "3c"],
-        b'4' => &["4a", "4c"],
+        b'1' => &["1vc", "1va", "1a", "1c"],
+        b'2' => &["2vc", "2va", "2a", "2c"],
+        b'3' => &["3vc", "3va", "3a", "3c"],
+        b'4' => &["4vc", "4va", "4a", "4c"],
         b'a' => &["alpha", "an", "a"],
         b'b' => &["bord", "blur", "be", "b"],
         b'c' => &["clip", "c"],
@@ -2907,6 +2973,68 @@ mod tests {
             lint_script(&script_from_events(&cases[5]))
                 .iter()
                 .any(|d| d.code == "E_KARA_BAD_K")
+        );
+    }
+
+    #[test]
+    fn newly_supported_constructs_and_vsfiltermod_produce_zero_false_positives() {
+        let script = script_from_events(&[
+            (
+                "Comment",
+                "code once",
+                r#"require("Yutils"); include("utils.lua"); recall.time = 0; do local u = _G.unicode.len("a"); local w, h = _G.aegisub.video_size(); _G.aegisub.debug.out(2, "ok %d", 1) end"#,
+            ),
+            ("Comment", "code syl", "fxgroup.first_syl = (syl.i == 1)"),
+            (
+                "Comment",
+                "template char fxgroup first_syl",
+                r"{\an5\pos($left,$y)\1vc(&HFF0000&,&H00FF00&,&H0000FF&,&HFFFFFF&)\1va(&H00&,&H10&,&H20&,&H30&)}!retime('line')!",
+            ),
+            (
+                "Comment",
+                "template furi noblank",
+                r"{\an5\pos($fleft,$fmiddle)\2vc(&HFF&,&H00&,&HFF&,&H00&)\t(0,100,\1vc(&H00&,&HFF&,&H00&,&HFF&))}!Yutils.shape.move('m 0 0 l 10 0', 1, 2)!",
+            ),
+            (
+                "Comment",
+                "template syl",
+                r"{\bord!utils.interpolate(0.5, 1, 5)!}!char.i!",
+            ),
+            // Literal `\k` outside `{...}` in a regular dialogue line must not trigger karaoke errors.
+            ("Dialogue", "", r"path C:\karaoke\test"),
+            ("Dialogue", "", r"{\i1}ok{\b0} path C:\karaoke\test"),
+            ("Dialogue", "karaoke", r"{\k50}漢字|かんじ"),
+        ]);
+        let diags = lint_script(&script);
+        let plain = lint_script_plain(&script);
+        assert_eq!(diags, plain);
+        assert_eq!(
+            diags,
+            [] as [Diagnostic; 0],
+            "unexpected doctor diagnostics: {diags:?}"
+        );
+
+        let edge_kara = script_from_events(&[
+            ("Dialogue", "karaoke", r"{\k20}ok {unclosed"),
+            ("Dialogue", "karaoke", r"{\\k}"),
+            ("Dialogue", "karaoke", r"{\k20 unclosed"),
+            ("Dialogue", "karaoke", r"{\k-5"),
+        ]);
+        let edge_diags = lint_script(&edge_kara);
+        assert_eq!(edge_diags, lint_script_plain(&edge_kara));
+        assert_eq!(
+            edge_diags
+                .iter()
+                .filter(|d| d.code == "E_KARA_UNCLOSED_BRACE")
+                .count(),
+            3
+        );
+        assert_eq!(
+            edge_diags
+                .iter()
+                .filter(|d| d.code == "E_KARA_BAD_K")
+                .count(),
+            1
         );
     }
 }

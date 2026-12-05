@@ -83,3 +83,22 @@ fn real_inline_expr_errors_are_still_reported() {
         "expected E_TAG_ARG_COUNT for 5-arg \\t, got {diags:#?}"
     );
 }
+
+#[test]
+fn yutils_and_advanced_constructs_produce_zero_diagnostics() {
+    let ass = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+        [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+        Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+        [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+        Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,Yutils = require(\"Yutils\"); include(\"utils.lua\"); recall.time = 0; do local u = _G.unicode.len(\"abc\"); _G.aegisub.debug.out(2, \"len=%d\", u) end\n\
+        Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code syl,fxgroup.first_syl = (syl.i == 1)\n\
+        Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char fxgroup first_syl notext,!retime(\"line\")!{\\an5\\pos($left,$y)\\1vc(&HFF0000&,&H00FF00&,&H0000FF&,&HFFFFFF&)\\1va(&H00&,&H10&,&H20&,&H30&)\\p1}!Yutils.shape.text(char.text, line.styleref, nil, nil, nil, nil, 48)!\n\
+        Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template furi noblank,!retime(\"syl\")!{\\pos($fleft,$fmiddle)\\bord!utils.interpolate(0.5,1,4)!}\n\
+        Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}漢字|かんじ\n";
+    let script = ass_core::parse_ass(ass).value;
+    let diags = lint_script(&script);
+    assert!(
+        diags.is_empty(),
+        "expected 0 diagnostics on Yutils/char/furi/VSFilterMod script, got {diags:#?}"
+    );
+}
