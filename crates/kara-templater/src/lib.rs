@@ -1834,19 +1834,13 @@ impl KaraTemplater {
         let working: &mut ScriptFile = staged.as_mut().unwrap_or(script);
         let stripped_fx_lines = strip_fx_lines(working);
 
-        // Case-insensitive style lookup (linear scan for small style tables avoids HashMap + String allocs).
+        // Case-insensitive style lookup (linear scan for small style tables avoids allocation;
+        // zero-alloc ASCII case-insensitive map avoids per-line / per-text_extents String allocs).
         let styles_list: Vec<&AssStyle> = working.styles().collect();
         let fallback_style = AssStyle::default();
         let default_style_ref = styles_list.first().copied().unwrap_or(&fallback_style);
-        let styles_map: Option<HashMap<String, &AssStyle>> = if styles_list.len() > 16 {
-            let mut m = HashMap::with_capacity(styles_list.len());
-            for &st in &styles_list {
-                m.insert(st.name().to_ascii_lowercase(), st);
-            }
-            Some(m)
-        } else {
-            None
-        };
+        let styles_map: Option<AsciiCiStyleMap<'_>> =
+            (styles_list.len() > 16).then(|| AsciiCiStyleMap::from_styles(&styles_list));
 
         // 2. Preprocess karaoke lines via `karaskel`.
         let mut karaskel_out = KaraskelOutput::default();
@@ -2036,9 +2030,7 @@ impl KaraTemplater {
                                         Value::String(s) => {
                                             let name = s.to_str().map_err(mlua::Error::external)?;
                                             let st = if let Some(ref map) = styles_map {
-                                                map.get(&name.to_ascii_lowercase())
-                                                    .copied()
-                                                    .unwrap_or(default_style_ref)
+                                                map.get(&name).unwrap_or(default_style_ref)
                                             } else {
                                                 styles_list
                                                     .iter()
@@ -2202,6 +2194,62 @@ fn call_code_fn(f: &Function, line_index: usize, cancelled: &Cell<bool>) -> Resu
     })
 }
 
+struct AsciiCiStyleMap<'a> {
+    slots: Box<[Option<(&'a str, &'a AssStyle)>]>,
+    mask: usize,
+}
+
+impl<'a> AsciiCiStyleMap<'a> {
+    #[inline]
+    fn hash_ci(s: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in s.bytes() {
+            h ^= u64::from(b.to_ascii_lowercase());
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            (h ^ (h >> 32)) as usize
+        }
+    }
+
+    fn from_styles(styles: &[&'a AssStyle]) -> Self {
+        let cap = (styles.len().saturating_mul(2)).max(4).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots: Box<[Option<(&'a str, &'a AssStyle)>]> = vec![None; cap].into_boxed_slice();
+        for &st in styles {
+            let name = st.name();
+            let mut idx = Self::hash_ci(name) & mask;
+            loop {
+                match slots[idx] {
+                    Some((k, _)) if k.eq_ignore_ascii_case(name) => {
+                        slots[idx] = Some((name, st));
+                        break;
+                    }
+                    None => {
+                        slots[idx] = Some((name, st));
+                        break;
+                    }
+                    Some(_) => idx = (idx + 1) & mask,
+                }
+            }
+        }
+        Self { slots, mask }
+    }
+
+    #[inline]
+    fn get(&self, name: &str) -> Option<&'a AssStyle> {
+        let mut idx = Self::hash_ci(name) & self.mask;
+        while let Some((k, st)) = self.slots[idx] {
+            if k.eq_ignore_ascii_case(name) {
+                return Some(st);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_line_loop<const FAST: bool>(
     working: &ScriptFile,
@@ -2210,7 +2258,7 @@ fn run_line_loop<const FAST: bool>(
     meta: &ScriptMeta,
     styles_list: &[&AssStyle],
     default_style_ref: &AssStyle,
-    styles_map: Option<&HashMap<String, &AssStyle>>,
+    styles_map: Option<&AsciiCiStyleMap<'_>>,
     parsed_templates: &[ParsedTemplate],
     code_line: &[usize],
     code_syl: &[usize],
@@ -2283,9 +2331,7 @@ fn run_line_loop<const FAST: bool>(
         }
 
         let line_style = if let Some(map) = styles_map {
-            map.get(&orig_ev.style().to_ascii_lowercase())
-                .copied()
-                .unwrap_or(default_style_ref)
+            map.get(orig_ev.style()).unwrap_or(default_style_ref)
         } else {
             styles_list
                 .iter()

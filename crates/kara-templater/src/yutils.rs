@@ -629,14 +629,13 @@ enum ShapeCmd {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ShapeToken<'a> {
+enum ShapeToken {
     Cmd(u8),
     Num(f64),
-    #[allow(dead_code)]
-    Raw(&'a str),
+    Skip,
 }
 
-fn tokenize_shape(shape: &str) -> Vec<ShapeToken<'_>> {
+fn tokenize_shape(shape: &str) -> Vec<ShapeToken> {
     let mut toks = Vec::new();
     for part in shape.split_whitespace() {
         let bytes = part.as_bytes();
@@ -647,7 +646,7 @@ fn tokenize_shape(shape: &str) -> Vec<ShapeToken<'_>> {
         {
             toks.push(ShapeToken::Num(v));
         } else {
-            toks.push(ShapeToken::Raw(part));
+            toks.push(ShapeToken::Skip);
         }
     }
     toks
@@ -658,7 +657,7 @@ fn parse_shape_cmds(shape: &str) -> Vec<ShapeCmd> {
     let mut cmds = Vec::new();
     let mut cur_cmd = b'm';
     let mut i = 0usize;
-    let take_num = |toks: &[ShapeToken<'_>], idx: &mut usize| -> Option<f64> {
+    let take_num = |toks: &[ShapeToken], idx: &mut usize| -> Option<f64> {
         if let Some(ShapeToken::Num(v)) = toks.get(*idx) {
             *idx += 1;
             Some(*v)
@@ -705,7 +704,7 @@ fn parse_shape_cmds(shape: &str) -> Vec<ShapeCmd> {
                 }
                 _ => i += 1,
             },
-            ShapeToken::Raw(_) => i += 1,
+            ShapeToken::Skip => i += 1,
         }
     }
     cmds
@@ -859,36 +858,80 @@ fn flatten_cmds(cmds: &[ShapeCmd], tolerance: f64) -> Vec<ShapeCmd> {
     out
 }
 
-fn split_shape(shape: &str, max_len: f64) -> String {
+const MAX_SPLIT_VERTICES: usize = 1_000_000;
+
+fn split_shape(shape: &str, max_len: f64) -> Result<String, mlua::Error> {
     let cmds = flatten_cmds(&parse_shape_cmds(shape), 0.5);
-    let max_d = max_len.max(0.05);
-    let mut out = Vec::with_capacity(cmds.len() * 2);
+    if cmds.len() > MAX_SPLIT_VERTICES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Yutils.shape.split: vertex limit exceeded ({MAX_SPLIT_VERTICES})"
+        )));
+    }
+    let max_d = if max_len.is_finite() {
+        max_len.max(0.05)
+    } else {
+        0.05
+    };
+    let mut out = Vec::with_capacity(cmds.len().saturating_mul(2).min(MAX_SPLIT_VERTICES));
     let mut cur = (0.0, 0.0);
     for cmd in cmds {
         match cmd {
             ShapeCmd::Move(x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(mlua::Error::RuntimeError(
+                        "Yutils.shape.split: non-finite vertex coordinate".to_owned(),
+                    ));
+                }
+                if out.len() >= MAX_SPLIT_VERTICES {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Yutils.shape.split: vertex limit exceeded ({MAX_SPLIT_VERTICES})"
+                    )));
+                }
                 cur = (x, y);
                 out.push(ShapeCmd::Move(x, y));
             }
             ShapeCmd::Line(x, y) => {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(mlua::Error::RuntimeError(
+                        "Yutils.shape.split: non-finite vertex coordinate".to_owned(),
+                    ));
+                }
                 let dx = x - cur.0;
                 let dy = y - cur.1;
                 let dist = dx.hypot(dy);
+                if !dist.is_finite() {
+                    return Err(mlua::Error::RuntimeError(
+                        "Yutils.shape.split: segment distance is not finite".to_owned(),
+                    ));
+                }
                 if dist > max_d {
+                    let remaining = MAX_SPLIT_VERTICES.saturating_sub(out.len());
                     #[allow(
                         clippy::cast_possible_truncation,
                         clippy::cast_sign_loss,
                         clippy::cast_precision_loss
                     )]
-                    let (steps, f_steps) = ((dist / max_d).ceil() as usize, (dist / max_d).ceil());
-                    let steps = steps.max(1);
-                    let f_steps = f_steps.max(1.0);
+                    let f_steps = (dist / max_d).ceil().max(1.0);
+                    #[allow(clippy::cast_precision_loss)]
+                    if !f_steps.is_finite() || f_steps > (remaining as f64) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Yutils.shape.split: vertex limit exceeded ({MAX_SPLIT_VERTICES})"
+                        )));
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let steps = (f_steps as usize).max(1);
+                    out.reserve(steps);
                     for k in 1..=steps {
                         #[allow(clippy::cast_precision_loss)]
                         let t = (k as f64) / f_steps;
                         out.push(ShapeCmd::Line(cur.0 + dx * t, cur.1 + dy * t));
                     }
                 } else {
+                    if out.len() >= MAX_SPLIT_VERTICES {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "Yutils.shape.split: vertex limit exceeded ({MAX_SPLIT_VERTICES})"
+                        )));
+                    }
                     out.push(ShapeCmd::Line(x, y));
                 }
                 cur = (x, y);
@@ -896,7 +939,7 @@ fn split_shape(shape: &str, max_len: f64) -> String {
             ShapeCmd::Bezier(..) => {}
         }
     }
-    format_cmds(&out)
+    Ok(format_cmds(&out))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1444,14 +1487,14 @@ end
 )]
 pub(crate) fn install_yutils(
     lua: &Lua,
-    custom_fonts: &HashMap<String, Vec<u8>>,
+    custom_fonts: &Arc<HashMap<String, Vec<u8>>>,
 ) -> Result<Table, mlua::Error> {
     let globals = lua.globals();
     let yutils_tbl = lua.create_table_with_capacity(0, 6)?;
     let shape_tbl = lua.create_table_with_capacity(0, 10)?;
     let decode_tbl = lua.create_table_with_capacity(0, 2)?;
 
-    let custom_arc = Arc::new(custom_fonts.clone());
+    let custom_arc = Arc::clone(custom_fonts);
 
     let custom_for_text = Arc::clone(&custom_arc);
     let shape_text = lua.create_function(
@@ -1619,7 +1662,7 @@ pub(crate) fn install_yutils(
     })?;
 
     let shape_split =
-        lua.create_function(|_, (shape, max_len): (String, f64)| Ok(split_shape(&shape, max_len)))?;
+        lua.create_function(|_, (shape, max_len): (String, f64)| split_shape(&shape, max_len))?;
 
     let shape_to_outline = lua.create_function(
         |_, (shape, width_xy, width_y, mode): (String, f64, Option<f64>, Option<String>)| {

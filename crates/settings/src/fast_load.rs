@@ -269,7 +269,7 @@ impl<'a> Scanner<'a> {
         Some(())
     }
 
-    fn parse_f32_array_10(&mut self, dst: &mut [f32; 10]) -> Option<()> {
+    fn parse_f32_array<const N: usize>(&mut self, dst: &mut [f32; N]) -> Option<()> {
         if !self.eat(b'[') {
             return None;
         }
@@ -282,6 +282,21 @@ impl<'a> Scanner<'a> {
         if !self.eat(b']') {
             return None;
         }
+        Some(())
+    }
+
+    #[inline]
+    fn parse_opt_f32_array_12(&mut self, dst: &mut Option<[f32; 12]>) -> Option<()> {
+        self.skip_ws();
+        let rest = self.b.get(self.pos..)?;
+        if rest.len() >= 4 && &rest[..4] == b"null" {
+            self.pos += 4;
+            *dst = None;
+            return Some(());
+        }
+        let mut arr = [0.0f32; 12];
+        self.parse_f32_array(&mut arr)?;
+        *dst = Some(arr);
         Some(())
     }
 
@@ -306,7 +321,7 @@ impl<'a> Scanner<'a> {
                     "bands_db" => {
                         mark_seen(&mut seen, 1)?;
                         let mut arr = [0.0f32; 10];
-                        s.parse_f32_array_10(&mut arr)?;
+                        s.parse_f32_array(&mut arr)?;
                         bands = Some(arr);
                     }
                     _ => return None,
@@ -460,6 +475,37 @@ fn mark_seen(seen: &mut u32, bit: u32) -> Option<()> {
     }
     *seen |= mask;
     Some(())
+}
+
+#[inline]
+fn mark_seen_u64(seen: &mut u64, bit: u32) -> Option<()> {
+    let mask = 1u64 << bit;
+    if *seen & mask != 0 {
+        return None;
+    }
+    *seen |= mask;
+    Some(())
+}
+
+#[inline]
+fn parse_hdr_mode(s: &str) -> Option<HdrDisplayMode> {
+    match s {
+        "Auto" => Some(HdrDisplayMode::Auto),
+        "HdrPassthrough" => Some(HdrDisplayMode::HdrPassthrough),
+        "ToneMapSdr" => Some(HdrDisplayMode::ToneMapSdr),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_deinterlace_mode(s: &str) -> Option<DeinterlaceMode> {
+    match s {
+        "Auto" => Some(DeinterlaceMode::Auto),
+        "TopFieldFirst" => Some(DeinterlaceMode::TopFieldFirst),
+        "BottomFieldFirst" => Some(DeinterlaceMode::BottomFieldFirst),
+        "Off" => Some(DeinterlaceMode::Off),
+        _ => None,
+    }
 }
 
 fn parse_general(sc: &mut Scanner<'_>, dst: &mut GeneralPrefs) -> Option<()> {
@@ -784,22 +830,11 @@ fn parse_video(sc: &mut Scanner<'_>, dst: &mut VideoPrefs) -> Option<()> {
             }
             "hdr_mode" => {
                 mark_seen(&mut seen, 14)?;
-                dst.hdr_mode = match s.str_slice()? {
-                    "Auto" => HdrDisplayMode::Auto,
-                    "HdrPassthrough" => HdrDisplayMode::HdrPassthrough,
-                    "ToneMapSdr" => HdrDisplayMode::ToneMapSdr,
-                    _ => return None,
-                };
+                dst.hdr_mode = parse_hdr_mode(s.str_slice()?)?;
             }
             "deinterlace_mode" => {
                 mark_seen(&mut seen, 15)?;
-                dst.deinterlace_mode = match s.str_slice()? {
-                    "Auto" => DeinterlaceMode::Auto,
-                    "TopFieldFirst" => DeinterlaceMode::TopFieldFirst,
-                    "BottomFieldFirst" => DeinterlaceMode::BottomFieldFirst,
-                    "Off" => DeinterlaceMode::Off,
-                    _ => return None,
-                };
+                dst.deinterlace_mode = parse_deinterlace_mode(s.str_slice()?)?;
             }
             _ => return None,
         }
@@ -1002,136 +1037,152 @@ fn parse_advanced(sc: &mut Scanner<'_>, dst: &mut AdvancedPrefs) -> Option<()> {
 
 #[allow(clippy::too_many_lines)]
 fn parse_ui_state(sc: &mut Scanner<'_>, dst: &mut UiStatePrefs) -> Option<()> {
-    let mut seen = 0u32;
+    let mut seen = 0u64;
     let mut m = 0u8;
     sc.object(|k, s| {
         match k {
             "audio_h_zoom_ms_per_px" => {
-                mark_seen(&mut seen, 0)?;
+                mark_seen_u64(&mut seen, 0)?;
                 dst.audio_h_zoom_ms_per_px = s.f64_val()?;
             }
             "audio_v_zoom" => {
-                mark_seen(&mut seen, 1)?;
+                mark_seen_u64(&mut seen, 1)?;
                 dst.audio_v_zoom = s.f32_val()?;
             }
             "audio_volume" => {
-                mark_seen(&mut seen, 2)?;
+                mark_seen_u64(&mut seen, 2)?;
                 dst.audio_volume = s.f32_val()?;
             }
             "audio_spectrum_mode" => {
-                mark_seen(&mut seen, 3)?;
+                mark_seen_u64(&mut seen, 3)?;
                 dst.audio_spectrum_mode = s.bool_val()?;
             }
             "top_height_ratio" => {
-                mark_seen(&mut seen, 4)?;
+                mark_seen_u64(&mut seen, 4)?;
                 dst.top_height_ratio = s.f32_val()?;
             }
             "video_width_ratio" => {
-                mark_seen(&mut seen, 5)?;
+                mark_seen_u64(&mut seen, 5)?;
                 dst.video_width_ratio = s.f32_val()?;
             }
             "audio_height_ratio" => {
-                mark_seen(&mut seen, 6)?;
+                mark_seen_u64(&mut seen, 6)?;
                 dst.audio_height_ratio = s.f32_val()?;
             }
             "video_zoom_fit" => {
-                mark_seen(&mut seen, 7)?;
+                mark_seen_u64(&mut seen, 7)?;
                 dst.video_zoom_fit = s.bool_val()?;
             }
             "video_zoom_tenths" => {
-                mark_seen(&mut seen, 8)?;
+                mark_seen_u64(&mut seen, 8)?;
                 dst.video_zoom_tenths = u16::try_from(s.u64_val()?).ok()?;
             }
             "window_width" => {
-                mark_seen(&mut seen, 9)?;
+                mark_seen_u64(&mut seen, 9)?;
                 s.parse_opt_f32(&mut dst.window_width)?;
             }
             "window_height" => {
-                mark_seen(&mut seen, 10)?;
+                mark_seen_u64(&mut seen, 10)?;
                 s.parse_opt_f32(&mut dst.window_height)?;
             }
             "window_x" => {
-                mark_seen(&mut seen, 11)?;
+                mark_seen_u64(&mut seen, 11)?;
                 s.parse_opt_f32(&mut dst.window_x)?;
             }
             "window_y" => {
-                mark_seen(&mut seen, 12)?;
+                mark_seen_u64(&mut seen, 12)?;
                 s.parse_opt_f32(&mut dst.window_y)?;
             }
             "window_maximized" => {
-                mark_seen(&mut seen, 13)?;
+                mark_seen_u64(&mut seen, 13)?;
                 dst.window_maximized = s.bool_val()?;
             }
             "dialogs_json" => {
-                mark_seen(&mut seen, 14)?;
+                mark_seen_u64(&mut seen, 14)?;
                 s.parse_opt_string(&mut dst.dialogs_json)?;
             }
             "sort_key" => {
-                mark_seen(&mut seen, 15)?;
+                mark_seen_u64(&mut seen, 15)?;
                 s.set_string(&mut dst.sort_key)?;
                 m |= 1;
             }
             "sort_reverse" => {
-                mark_seen(&mut seen, 16)?;
+                mark_seen_u64(&mut seen, 16)?;
                 dst.sort_reverse = s.bool_val()?;
             }
             "sort_selected_only" => {
-                mark_seen(&mut seen, 17)?;
+                mark_seen_u64(&mut seen, 17)?;
                 dst.sort_selected_only = s.bool_val()?;
             }
             "export_format" => {
-                mark_seen(&mut seen, 18)?;
+                mark_seen_u64(&mut seen, 18)?;
                 s.set_string(&mut dst.export_format)?;
                 m |= 2;
             }
             "export_fps_enabled" => {
-                mark_seen(&mut seen, 19)?;
+                mark_seen_u64(&mut seen, 19)?;
                 dst.export_fps_enabled = s.bool_val()?;
             }
             "export_fps_mode" => {
-                mark_seen(&mut seen, 20)?;
+                mark_seen_u64(&mut seen, 20)?;
                 s.set_string(&mut dst.export_fps_mode)?;
                 m |= 4;
             }
             "export_input_fps" => {
-                mark_seen(&mut seen, 21)?;
+                mark_seen_u64(&mut seen, 21)?;
                 dst.export_input_fps = s.f64_val()?;
             }
             "export_output_fps" => {
-                mark_seen(&mut seen, 22)?;
+                mark_seen_u64(&mut seen, 22)?;
                 dst.export_output_fps = s.f64_val()?;
             }
             "export_fps_reverse" => {
-                mark_seen(&mut seen, 23)?;
+                mark_seen_u64(&mut seen, 23)?;
                 dst.export_fps_reverse = s.bool_val()?;
             }
             "export_clean_enabled" => {
-                mark_seen(&mut seen, 24)?;
+                mark_seen_u64(&mut seen, 24)?;
                 dst.export_clean_enabled = s.bool_val()?;
             }
             "export_strip_garbage" => {
-                mark_seen(&mut seen, 25)?;
+                mark_seen_u64(&mut seen, 25)?;
                 dst.export_strip_garbage = s.bool_val()?;
             }
             "export_strip_extra_info" => {
-                mark_seen(&mut seen, 26)?;
+                mark_seen_u64(&mut seen, 26)?;
                 dst.export_strip_extra_info = s.bool_val()?;
             }
             "export_strip_unused_styles" => {
-                mark_seen(&mut seen, 27)?;
+                mark_seen_u64(&mut seen, 27)?;
                 dst.export_strip_unused_styles = s.bool_val()?;
             }
             "export_strip_comments" => {
-                mark_seen(&mut seen, 28)?;
+                mark_seen_u64(&mut seen, 28)?;
                 dst.export_strip_comments = s.bool_val()?;
             }
             "recent_video_for_sub" => {
-                mark_seen(&mut seen, 29)?;
+                mark_seen_u64(&mut seen, 29)?;
                 s.parse_string_map(&mut dst.recent_video_for_sub)?;
             }
             "recent_line_filter_for_sub" => {
-                mark_seen(&mut seen, 30)?;
+                mark_seen_u64(&mut seen, 30)?;
                 s.parse_string_map(&mut dst.recent_line_filter_for_sub)?;
+            }
+            "audio_h_zoom" => {
+                mark_seen_u64(&mut seen, 31)?;
+                s.parse_opt_f32(&mut dst.audio_h_zoom)?;
+            }
+            "audio_link_zoom_volume" => {
+                mark_seen_u64(&mut seen, 32)?;
+                dst.audio_link_zoom_volume = s.bool_val()?;
+            }
+            "grid_column_widths" => {
+                mark_seen_u64(&mut seen, 33)?;
+                s.parse_opt_f32_array_12(&mut dst.grid_column_widths)?;
+            }
+            "layout_view_mode" => {
+                mark_seen_u64(&mut seen, 34)?;
+                s.set_string(&mut dst.layout_view_mode)?;
             }
             _ => return None,
         }
@@ -1558,6 +1609,18 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     out.video.frame_cache_max_mb = s.u64_val()?;
+    let pos_before_hdr = s.pos;
+    if s.comma_key_colon(br#""hdr_mode""#) {
+        out.video.hdr_mode = parse_hdr_mode(s.str_slice()?)?;
+    } else {
+        s.pos = pos_before_hdr;
+    }
+    let pos_before_deint = s.pos;
+    if s.comma_key_colon(br#""deinterlace_mode""#) {
+        out.video.deinterlace_mode = parse_deinterlace_mode(s.str_slice()?)?;
+    } else {
+        s.pos = pos_before_deint;
+    }
     if !s.eat(b'}') {
         return None;
     }
@@ -1843,7 +1906,7 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
             s.parse_string_map(&mut out.ui_state.recent_line_filter_for_sub)?;
             let pos_before_hz = s.pos;
             if s.comma_key_colon(br#""audio_h_zoom""#) {
-                out.ui_state.audio_h_zoom = Some(s.f32_val()?);
+                s.parse_opt_f32(&mut out.ui_state.audio_h_zoom)?;
             } else {
                 s.pos = pos_before_hz;
             }
@@ -1852,6 +1915,18 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
                 out.ui_state.audio_link_zoom_volume = s.bool_val()?;
             } else {
                 s.pos = pos_before_link;
+            }
+            let pos_before_widths = s.pos;
+            if s.comma_key_colon(br#""grid_column_widths""#) {
+                s.parse_opt_f32_array_12(&mut out.ui_state.grid_column_widths)?;
+            } else {
+                s.pos = pos_before_widths;
+            }
+            let pos_before_layout = s.pos;
+            if s.comma_key_colon(br#""layout_view_mode""#) {
+                s.set_string(&mut out.ui_state.layout_view_mode)?;
+            } else {
+                s.pos = pos_before_layout;
             }
             if !s.eat(b'}') {
                 return None;
@@ -1898,7 +1973,7 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
     if !s.comma_key_colon(br#""audio_eq_bands_db""#) {
         return None;
     }
-    s.parse_f32_array_10(&mut out.audio_eq_bands_db)?;
+    s.parse_f32_array(&mut out.audio_eq_bands_db)?;
     if !s.comma_key_colon(br#""audio_eq_profiles""#) {
         return None;
     }
@@ -1992,7 +2067,7 @@ pub fn try_parse(json: &str) -> Option<AppSettings> {
             }
             "audio_eq_bands_db" => {
                 mark_seen(&mut seen_top, 15)?;
-                s.parse_f32_array_10(&mut out.audio_eq_bands_db)?;
+                s.parse_f32_array(&mut out.audio_eq_bands_db)?;
             }
             "audio_eq_profiles" => {
                 mark_seen(&mut seen_top, 16)?;

@@ -185,6 +185,23 @@ pub(crate) fn for_each_word<'a>(ass_text: &'a str, mut f: impl FnMut(WordToken<'
     });
 }
 
+/// Streams all spell-checkable words from pre-computed plain segments of `ass_text`.
+#[inline]
+pub(crate) fn for_each_word_in_segments<'a>(
+    ass_text: &'a str,
+    segments: &[(usize, usize)],
+    mut f: impl FnMut(WordToken<'a>),
+) {
+    for &(seg_s, seg_e) in segments {
+        let seg = &ass_text[seg_s..seg_e];
+        for_each_ws_chunk(seg, seg_s, |chunk_abs, chunk| {
+            if !is_url_or_email(chunk) {
+                for_each_word_in_chunk(ass_text, chunk_abs, chunk, &mut f);
+            }
+        });
+    }
+}
+
 /// Extracts all spell-checkable words from `ass_text`, skipping ASS tags, drawings, escapes,
 /// URLs, numbers, and short ALL-CAPS tokens.
 #[must_use]

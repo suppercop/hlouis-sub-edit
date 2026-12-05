@@ -1411,4 +1411,19 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn deeply_nested_json_returns_safely_without_stack_overflow() {
+        let deep_valid = format!("{{\"Extra\":{}{}}}", "[".repeat(10_000), "]".repeat(10_000));
+        assert!(fast_parse::try_parse_config(&deep_valid).is_none());
+        let imported = import_config_json(&deep_valid).expect("serde IgnoredAny skips iteratively");
+        assert_eq!(imported.unknown_top_level_keys, vec!["Extra"]);
+
+        let deep_unclosed = format!("{{\"Extra\":{}", "[".repeat(10_000));
+        assert!(fast_parse::try_parse_config(&deep_unclosed).is_none());
+        assert!(matches!(
+            import_config_json(&deep_unclosed),
+            Err(ConfigImportError::Json(_))
+        ));
+    }
 }

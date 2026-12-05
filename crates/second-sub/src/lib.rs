@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub use index::{IntervalIndex, KaraokeRole, MatchGroup, MatchHit, style_name_hash};
-pub use karaoke_scale::{build_use_timing_command, has_karaoke_tags, scale_karaoke_to_duration};
+pub use karaoke_scale::{build_use_timing_command, scale_karaoke_to_duration};
 pub use line_class::{LineClass, LineClassIndex, LineFilter, StyleClassOverride};
 pub use panel_cache::{CachedMatchRow, SecondSubPanelCache, format_ass_time_cs};
 pub use vtt::{parse_vtt, parse_vtt_bytes, write_vtt};
@@ -40,6 +40,15 @@ fn script_event_count(script: &ScriptFile) -> usize {
     script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count)
+}
+
+#[inline]
+fn index_sync_key(doc: &DocumentController) -> (u64, u64, bool) {
+    (
+        doc.commit_id(),
+        doc.non_text_revision(),
+        doc.amended_text_line().is_some(),
+    )
 }
 
 #[inline]
@@ -283,8 +292,8 @@ pub struct SecondSubController {
     main_classes: Vec<LineClass>,
     /// Active grid line filter (`All` / `Dialogue` / `Karaoke`) scoping matches (Rule 5).
     active_filter: LineFilter,
-    /// Last `doc.commit_id()` synchronized into `index`.
-    last_indexed_commit: u64,
+    /// Last `(commit_id, non_text_revision, amend_text_active)` synchronized into `index`.
+    last_indexed_state: (u64, u64, bool),
     /// Reusable scratch vector for zero-alloc queries.
     match_scratch: Vec<MatchHit>,
     /// Last commit ID enqueued for background autosave.
@@ -301,6 +310,7 @@ impl SecondSubController {
         let mut index = IntervalIndex::new();
         index.rebuild_from_script(doc.script());
         let cid = doc.commit_id();
+        let sync_state = index_sync_key(&doc);
         Self {
             doc,
             path: loaded.path,
@@ -317,7 +327,7 @@ impl SecondSubController {
             second_style_overrides: Vec::new(),
             main_classes: Vec::new(),
             active_filter: LineFilter::All,
-            last_indexed_commit: cid,
+            last_indexed_state: sync_state,
             match_scratch: Vec::with_capacity(8),
             autosave_enqueued_commit: None,
             show_grid_column: false,
@@ -333,6 +343,7 @@ impl SecondSubController {
         let mut index = IntervalIndex::new();
         index.rebuild_from_script_classified(doc.script(), second_class.classes());
         let cid = doc.commit_id();
+        let sync_state = index_sync_key(&doc);
         Self {
             doc,
             path: loaded.path,
@@ -349,7 +360,7 @@ impl SecondSubController {
             second_style_overrides: Vec::new(),
             main_classes: Vec::new(),
             active_filter: LineFilter::All,
-            last_indexed_commit: cid,
+            last_indexed_state: sync_state,
             match_scratch: Vec::with_capacity(8),
             autosave_enqueued_commit: None,
             show_grid_column: false,
@@ -407,7 +418,7 @@ impl SecondSubController {
             self.index
                 .rebuild_from_script_classified(self.doc.script(), cls.classes());
             self.second_class = Some(cls);
-            self.last_indexed_commit = self.doc.commit_id();
+            self.last_indexed_state = index_sync_key(&self.doc);
         }
     }
 
@@ -496,7 +507,7 @@ impl SecondSubController {
         } else {
             self.index.update_row(row, start_cs, end_cs, None);
         }
-        self.last_indexed_commit = self.doc.commit_id();
+        self.last_indexed_state = index_sync_key(&self.doc);
     }
 
     /// Sets the active grid [`LineFilter`] (`All` / `Dialogue` / `Karaoke`) scoping panel and
@@ -642,15 +653,20 @@ impl SecondSubController {
     }
 
     /// Ensures the interval index (and `second_class` when enabled) is up to date with `self.doc`.
-    /// O(1) no-op when `self.doc.commit_id()` has not changed.
+    /// O(1) no-op when `(commit_id, non_text_revision, amended_text_line().is_some())` has not changed.
     #[inline]
     pub fn sync_index(&mut self) {
-        let cid = self.doc.commit_id();
-        if cid == self.last_indexed_commit {
+        let state = index_sync_key(&self.doc);
+        if state == self.last_indexed_state {
             return;
         }
         if let Some(ref mut sec_cls) = self.second_class {
             *sec_cls = LineClassIndex::from_script(self.doc.script());
+            if let Some((amend_idx, amend_txt)) = self.doc.amended_text_line()
+                && let Some(ev) = script_get_event(self.doc.script(), amend_idx)
+            {
+                sec_cls.update_line_fields(amend_idx, ev.style(), ev.effect(), amend_txt);
+            }
             for (style, mode) in &self.second_style_overrides {
                 sec_cls.set_style_override(style, *mode);
             }
@@ -659,7 +675,7 @@ impl SecondSubController {
         } else {
             self.index.rebuild_from_script(self.doc.script());
         }
-        self.last_indexed_commit = cid;
+        self.last_indexed_state = state;
     }
 
     /// Incrementally updates a single edited row in the interval index and `second_class`
@@ -854,7 +870,7 @@ impl SecondSubController {
         {
             self.sync_index();
         } else {
-            self.last_indexed_commit = cid;
+            self.last_indexed_state = index_sync_key(&self.doc);
         }
         Ok(cid)
     }
@@ -1220,5 +1236,36 @@ mod tests {
         let rev0 = ctrl.index.revision();
         ctrl.set_group_filter(&[MatchGroup::Excluded], &[MatchGroup::Dialogue]);
         assert_ne!(ctrl.index.revision(), rev0);
+    }
+
+    #[test]
+    fn sync_index_tracks_amend_text_and_flush_amend_state_transitions() {
+        let second = sample_script(&[(100, 300, "Plain line")]);
+        let mut ctrl =
+            SecondSubController::from_script_classified(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(SecondSubMode::Editable);
+        assert_eq!(
+            ctrl.second_class_index().and_then(|c| c.class_of(0)),
+            Some(LineClass::Dialogue)
+        );
+
+        // Un-flushed amend to karaoke tag reclassifies row 0 via `effective_event_text`.
+        ctrl.doc
+            .amend_text(0, "typing", r"{\k50}Updated")
+            .expect("amend");
+        ctrl.sync_index();
+        assert_eq!(
+            ctrl.second_class_index().and_then(|c| c.class_of(0)),
+            Some(LineClass::Karaoke)
+        );
+
+        // Flushing commits to ScriptFile without bumping `commit_id`; `sync_index` keeps tracking.
+        ctrl.doc.flush_amend().expect("flush");
+        ctrl.sync_index();
+        assert_eq!(ctrl.last_indexed_state, index_sync_key(&ctrl.doc));
+        assert_eq!(
+            ctrl.second_class_index().and_then(|c| c.class_of(0)),
+            Some(LineClass::Karaoke)
+        );
     }
 }

@@ -522,6 +522,47 @@ fn bundled_dicts() -> &'static (Arc<HunspellDict>, Arc<HunspellDict>) {
     })
 }
 
+struct PlainSegments {
+    stack: [(usize, usize); 16],
+    len: usize,
+    overflow: Option<Vec<(usize, usize)>>,
+}
+
+impl PlainSegments {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [(0, 0); 16],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, s: usize, e: usize) {
+        if let Some(ref mut v) = self.overflow {
+            v.push((s, e));
+        } else if self.len < self.stack.len() {
+            self.stack[self.len] = (s, e);
+            self.len += 1;
+        } else {
+            let mut v = Vec::with_capacity(32);
+            v.extend_from_slice(&self.stack);
+            v.push((s, e));
+            self.overflow = Some(v);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        if let Some(ref v) = self.overflow {
+            v.as_slice()
+        } else {
+            &self.stack[..self.len]
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SpellChecker {
     dicts: HashMap<String, Arc<HunspellDict>>,
@@ -669,6 +710,13 @@ impl SpellChecker {
     }
 
     #[inline]
+    fn contains_lower_key(&self, key: &str) -> bool {
+        self.user_dict.contains(key)
+            || self.script_ignored.contains(key)
+            || self.script_names.contains(key)
+    }
+
+    #[inline]
     fn is_in_custom_lists(&self, word: &str) -> bool {
         if self.user_dict.is_empty()
             && self.script_ignored.is_empty()
@@ -676,10 +724,29 @@ impl SpellChecker {
         {
             return false;
         }
-        let key = to_nfc(word).to_lowercase();
-        self.user_dict.contains(&key)
-            || self.script_ignored.contains(&key)
-            || self.script_names.contains(&key)
+        if word.is_ascii() {
+            if !word.bytes().any(|b| b.is_ascii_uppercase()) {
+                return self.contains_lower_key(word);
+            }
+            if word.len() <= 64 {
+                let mut buf = [0u8; 64];
+                for (dst, src) in buf.iter_mut().zip(word.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if let Ok(folded) = std::str::from_utf8(&buf[..word.len()]) {
+                    return self.contains_lower_key(folded);
+                }
+            }
+            return self.contains_lower_key(&word.to_ascii_lowercase());
+        }
+        let nfc = to_nfc(word);
+        if matches!(nfc, std::borrow::Cow::Borrowed(_))
+            && nfc.chars().all(|c| !c.is_alphabetic() || c.is_lowercase())
+        {
+            return self.contains_lower_key(&nfc);
+        }
+        let key = nfc.to_lowercase();
+        self.contains_lower_key(&key)
     }
 
     #[inline]
@@ -725,6 +792,51 @@ impl SpellChecker {
     }
 
     #[inline]
+    fn check_line_single_dict_segments(
+        &self,
+        ass_text: &str,
+        segments: &[(usize, usize)],
+        dict: &HunspellDict,
+        skip_foreign_names: bool,
+        max_suggestions: usize,
+        errors: &mut Vec<MisspelledSpan>,
+    ) {
+        tokenize::for_each_word_in_segments(ass_text, segments, |tok| {
+            self.check_single_dict_token(&tok, dict, skip_foreign_names, max_suggestions, errors);
+        });
+    }
+
+    #[inline]
+    fn check_single_dict_token(
+        &self,
+        tok: &WordToken<'_>,
+        dict: &HunspellDict,
+        skip_foreign_names: bool,
+        max_suggestions: usize,
+        errors: &mut Vec<MisspelledSpan>,
+    ) {
+        if self.is_in_custom_lists(tok.text)
+            || (skip_foreign_names && is_probable_foreign_name(tok.text))
+        {
+            return;
+        }
+        if !Self::check_word_with_dict(dict, tok.text) {
+            let suggestions = if max_suggestions > 0 {
+                dict.suggest(tok.text, max_suggestions)
+            } else {
+                Vec::new()
+            };
+            errors.push(MisspelledSpan {
+                start: tok.start,
+                end: tok.end,
+                word: tok.text.to_owned(),
+                suggestions,
+                kind: SpanKind::Spelling,
+            });
+        }
+    }
+
+    #[inline]
     fn check_line_single_dict(
         &self,
         ass_text: &str,
@@ -734,25 +846,7 @@ impl SpellChecker {
         errors: &mut Vec<MisspelledSpan>,
     ) {
         tokenize::for_each_word(ass_text, |tok| {
-            if self.is_in_custom_lists(tok.text)
-                || (skip_foreign_names && is_probable_foreign_name(tok.text))
-            {
-                return;
-            }
-            if !Self::check_word_with_dict(dict, tok.text) {
-                let suggestions = if max_suggestions > 0 {
-                    dict.suggest(tok.text, max_suggestions)
-                } else {
-                    Vec::new()
-                };
-                errors.push(MisspelledSpan {
-                    start: tok.start,
-                    end: tok.end,
-                    word: tok.text.to_owned(),
-                    suggestions,
-                    kind: SpanKind::Spelling,
-                });
-            }
+            self.check_single_dict_token(&tok, dict, skip_foreign_names, max_suggestions, errors);
         });
     }
 
@@ -792,9 +886,11 @@ impl SpellChecker {
         });
     }
 
-    fn check_line_auto_unicode(
+    fn check_line_auto_unicode_segments(
         &self,
         ass_text: &str,
+        segments: &[(usize, usize)],
+        line_is_vi: bool,
         max_suggestions: usize,
         errors: &mut Vec<MisspelledSpan>,
     ) {
@@ -803,14 +899,8 @@ impl SpellChecker {
         if vi_dict.is_none() && en_dict.is_none() {
             return;
         }
-        let mut line_is_vi = false;
-        tokenize::for_each_plain_segment(ass_text, |s, e| {
-            if !line_is_vi && has_vietnamese_diacritics(&ass_text[s..e]) {
-                line_is_vi = true;
-            }
-        });
 
-        tokenize::for_each_word(ass_text, |tok| {
+        tokenize::for_each_word_in_segments(ass_text, segments, |tok| {
             if self.is_in_custom_lists(tok.text) {
                 return;
             }
@@ -881,7 +971,7 @@ impl SpellChecker {
         }
         let mut errors = Vec::new();
         match lang {
-            SpellLanguage::None => return errors,
+            SpellLanguage::None => {}
             SpellLanguage::En => {
                 if let Some(en_dict) = self.dicts.get("en").map(Arc::as_ref) {
                     self.check_line_single_dict(
@@ -892,17 +982,35 @@ impl SpellChecker {
                         &mut errors,
                     );
                 }
-                return errors;
             }
             SpellLanguage::Vi => {
                 if let Some(vi_dict) = self.dicts.get("vi").map(Arc::as_ref) {
-                    self.check_line_single_dict(
-                        ass_text,
-                        vi_dict,
-                        true,
-                        max_suggestions,
-                        &mut errors,
-                    );
+                    if self.tone_style != ToneStyle::Both && !ass_text.is_ascii() {
+                        let mut segs = PlainSegments::new();
+                        tokenize::for_each_plain_segment(ass_text, |s, e| segs.push(s, e));
+                        self.check_line_single_dict_segments(
+                            ass_text,
+                            segs.as_slice(),
+                            vi_dict,
+                            true,
+                            max_suggestions,
+                            &mut errors,
+                        );
+                        self.add_tone_style_spans_segments(
+                            ass_text,
+                            lang,
+                            segs.as_slice(),
+                            &mut errors,
+                        );
+                    } else {
+                        self.check_line_single_dict(
+                            ass_text,
+                            vi_dict,
+                            true,
+                            max_suggestions,
+                            &mut errors,
+                        );
+                    }
                 }
             }
             SpellLanguage::Custom(code) => {
@@ -917,27 +1025,40 @@ impl SpellChecker {
                         &mut errors,
                     );
                 }
-                return errors;
             }
             SpellLanguage::Auto if ass_text.is_ascii() => {
                 if let Some(en_dict) = self.dicts.get("en").map(Arc::as_ref) {
                     self.check_line_auto_ascii(ass_text, en_dict, max_suggestions, &mut errors);
                 }
-                return errors;
             }
             SpellLanguage::Auto => {
-                self.check_line_auto_unicode(ass_text, max_suggestions, &mut errors);
+                let mut segs = PlainSegments::new();
+                let mut line_is_vi = false;
+                tokenize::for_each_plain_segment(ass_text, |s, e| {
+                    segs.push(s, e);
+                    if !line_is_vi && has_vietnamese_diacritics(&ass_text[s..e]) {
+                        line_is_vi = true;
+                    }
+                });
+                self.check_line_auto_unicode_segments(
+                    ass_text,
+                    segs.as_slice(),
+                    line_is_vi,
+                    max_suggestions,
+                    &mut errors,
+                );
+                self.add_tone_style_spans_segments(ass_text, lang, segs.as_slice(), &mut errors);
             }
         }
-        self.add_tone_style_spans(ass_text, lang, &mut errors);
         errors
     }
 
     /// Appends soft "other tone-mark style" spans (never overlapping a real spelling error).
-    fn add_tone_style_spans(
+    fn add_tone_style_spans_segments(
         &self,
         ass_text: &str,
         lang: &SpellLanguage,
+        segments: &[(usize, usize)],
         errors: &mut Vec<MisspelledSpan>,
     ) {
         if self.tone_style == ToneStyle::Both
@@ -948,20 +1069,25 @@ impl SpellChecker {
             return;
         }
         let before = errors.len();
-        for ch in find_tone_changes(ass_text, self.tone_style) {
-            if self.is_in_custom_lists(&ch.original)
-                || errors.iter().any(|e| ch.start < e.end && e.start < ch.end)
-            {
-                continue;
-            }
-            errors.push(MisspelledSpan {
-                start: ch.start,
-                end: ch.end,
-                word: ch.original,
-                suggestions: vec![ch.converted],
-                kind: SpanKind::ToneStyle,
-            });
-        }
+        tone::for_each_tone_change_in_segments(
+            ass_text,
+            segments,
+            self.tone_style,
+            |start, end, orig, conv| {
+                if self.is_in_custom_lists(orig)
+                    || errors.iter().any(|e| start < e.end && e.start < end)
+                {
+                    return;
+                }
+                errors.push(MisspelledSpan {
+                    start,
+                    end,
+                    word: orig.to_owned(),
+                    suggestions: vec![conv.to_owned()],
+                    kind: SpanKind::ToneStyle,
+                });
+            },
+        );
         if errors.len() != before {
             errors.sort_by_key(|e| e.start);
         }
@@ -1574,5 +1700,34 @@ mod tests {
         assert!(dict.check("unvalids"));
         assert!(!dict.check("comp"));
         assert!(!dict.check("uncomps"));
+    }
+
+    #[test]
+    fn custom_lists_fast_ascii_and_nfc_lowercase_paths_match_nfd_and_case() {
+        let mut checker = SpellChecker::with_bundled();
+        checker.add_user_word("MyCustomWord");
+        checker.add_user_word(&"X".repeat(80));
+        checker.add_script_name("Hòa");
+        checker.ignore_in_script("thủy");
+
+        assert!(checker.is_in_custom_lists("mycustomword"));
+        assert!(checker.is_in_custom_lists("MYCUSTOMWORD"));
+        assert!(checker.is_in_custom_lists(&"x".repeat(80)));
+        assert!(checker.is_in_custom_lists("hòa"));
+        assert!(checker.is_in_custom_lists("Ho\u{0300}a"));
+        assert!(checker.is_in_custom_lists("THỦY"));
+        assert!(!checker.is_in_custom_lists("unknownword"));
+
+        // Tone style warnings + custom list suppression + many tag segments (>16) all agree cleanly.
+        let mut many_segs = String::from(r"{\k10}Hoà bình, ");
+        for i in 0..18usize {
+            use std::fmt::Write as _;
+            let _ = write!(many_segs, "{{\\k10}}s{i} ");
+        }
+        many_segs.push_str("MyCustomWord.");
+        let errs = checker.check_line(&many_segs, &SpellLanguage::Auto, 3);
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].word, "Hoà");
+        assert_eq!(errs[0].kind, SpanKind::ToneStyle);
     }
 }
