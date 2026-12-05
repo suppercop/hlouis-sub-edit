@@ -1251,7 +1251,13 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
             logs: Rc::new(RefCell::new(Vec::new())),
             cancelled: Rc::new(Cell::new(false)),
             video: config.video.clone(),
-            font_bytes: Arc::new(config.font_bytes.clone()),
+            font_bytes: if config.font_bytes.is_empty() {
+                static EMPTY_FONT_BYTES: std::sync::OnceLock<Arc<HashMap<String, Vec<u8>>>> =
+                    std::sync::OnceLock::new();
+                Arc::clone(EMPTY_FONT_BYTES.get_or_init(|| Arc::new(HashMap::new())))
+            } else {
+                Arc::new(config.font_bytes.clone())
+            },
             aegisub_tbl: Rc::new(RefCell::new(None)),
             pending_text_extents: Rc::new(RefCell::new(None)),
             flags,

@@ -5,14 +5,6 @@ use ass_core::{AssEvent, AssTime, EditCommand, EventTimeChange};
 use ass_tools::karaoke::rebuild_karaoke_line_into;
 use ass_tools::parse_karaoke_syllables;
 
-/// Returns `true` if `text` contains at least one ASS karaoke tag (`\k`, `\kf`, `\ko`, `\K`).
-#[must_use]
-pub fn has_karaoke_tags(text: &str) -> bool {
-    parse_karaoke_syllables(text)
-        .iter()
-        .any(|s| s.kind.is_some())
-}
-
 /// Scales all karaoke syllable durations proportionally so their sum equals `new_duration_cs`
 /// **exactly in centiseconds** using the Largest Remainder (Hamilton) method.
 ///

@@ -349,6 +349,11 @@ impl<'a> JsonScanner<'a> {
     }
 
     fn skip_value(&mut self) -> Option<()> {
+        const MAX_SKIP_DEPTH: usize = 128;
+        self.skip_value_depth(MAX_SKIP_DEPTH)
+    }
+
+    fn skip_value_depth(&mut self, depth: usize) -> Option<()> {
         let ch = self.peek()?;
         match ch {
             b'"' => {
@@ -356,6 +361,7 @@ impl<'a> JsonScanner<'a> {
                 Some(())
             }
             b'{' => {
+                let next_depth = depth.checked_sub(1)?;
                 self.pos += 1;
                 if self.eat(b'}') {
                     return Some(());
@@ -365,7 +371,7 @@ impl<'a> JsonScanner<'a> {
                     if !self.eat(b':') {
                         return None;
                     }
-                    self.skip_value()?;
+                    self.skip_value_depth(next_depth)?;
                     if self.eat(b',') {
                         continue;
                     }
@@ -373,12 +379,13 @@ impl<'a> JsonScanner<'a> {
                 }
             }
             b'[' => {
+                let next_depth = depth.checked_sub(1)?;
                 self.pos += 1;
                 if self.eat(b']') {
                     return Some(());
                 }
                 loop {
-                    self.skip_value()?;
+                    self.skip_value_depth(next_depth)?;
                     if self.eat(b',') {
                         continue;
                     }

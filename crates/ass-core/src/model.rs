@@ -369,7 +369,7 @@ impl ScriptFile {
         let pos = self
             .sections
             .iter()
-            .position(|s| matches!(s, Section::Events(_)));
+            .rposition(|s| matches!(s, Section::Events(_)));
         let idx = if let Some(i) = pos {
             i
         } else {
@@ -1990,5 +1990,29 @@ mod event_index_tests {
         assert_index_invariant(&sparse);
         assert_eq!(sparse.event_count(), 1);
         assert_eq!(sparse.entry_index_of_event(0), Some(2));
+    }
+
+    #[test]
+    fn ensure_events_section_mut_targets_same_section_as_events_section_when_duplicated() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n\
+                   [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,FirstSection\n\n\
+                   [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,SecondSection\n";
+        let mut script = parse_ass(raw).value;
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(300),
+                AssTime::from_cs(400),
+                "Appended",
+            ));
+        let texts: Vec<&str> = script
+            .events_section()
+            .expect("events")
+            .events()
+            .map(AssEvent::text)
+            .collect();
+        assert_eq!(texts, vec!["SecondSection", "Appended"]);
     }
 }

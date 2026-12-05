@@ -864,9 +864,9 @@ pub fn upsert_tag_replacing_into(
 
         // Frame-accurate `\t(...)` handling: if `rel_window` is provided and an active `\t`
         // block contains `tag_name` (or `also_remove`) and `rel_ms > t1`, update inside `\t`.
-        if let Some((rel_ms, dur_ms)) = rel_window
+        if let Some((rel_ms, _dur_ms)) = rel_window
             && let Some((abs_s, abs_e)) =
-                find_active_transform_tag_span(body, tag_name, also_remove, rel_ms, dur_ms)
+                find_active_transform_tag_span(body, tag_name, also_remove, rel_ms)
         {
             out.push('{');
             out.push_str(&body[..abs_s]);
@@ -936,15 +936,13 @@ fn find_active_transform_tag_span(
     tag_name: &str,
     also_remove: Option<&str>,
     rel_ms: i64,
-    dur_ms: i64,
 ) -> Option<(usize, usize)> {
     let mut parsed = ParsedVisualTags::default();
     parse_tags_in_body(body, &mut parsed, true);
     let mut best: Option<(usize, usize)> = None;
     for tb in &parsed.transforms {
         let t1 = tb.t1.unwrap_or(0);
-        let t2 = tb.t2.unwrap_or(dur_ms.max(1));
-        if rel_ms <= t1 && rel_ms < t2 {
+        if rel_ms <= t1 {
             continue;
         }
         let inner = &body[tb.tags_span.0..tb.tags_span.1];
@@ -1694,5 +1692,50 @@ mod tests {
             assert!(out.contains(needle), "missing {needle} in {out}");
         }
         assert!(out.ends_with("}Sign"), "unexpected tail: {out}");
+    }
+
+    #[test]
+    fn visual_rotation_leaves_inverted_transform_intact_before_t1() {
+        let script = ass_core::ScriptFile::new_default();
+        let coords = ScriptCoords::from_script(&script, 1920.0, 1080.0, 16.0 / 9.0);
+        let ev = ass_core::AssEvent::dialogue(
+            ass_core::AssTime::ZERO,
+            ass_core::AssTime::from_cs(200),
+            r"{\frz10\t(1000,500,\frz90)}Hi",
+        );
+        let mut scratch = String::new();
+        let mut out = String::new();
+        apply_visual_op_into(
+            &script,
+            &ev,
+            ev.text(),
+            true,
+            &coords,
+            700,
+            &VisualEditOp::RotateZ {
+                abs_deg: 45.0,
+                delta_deg: 0.0,
+            },
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out, r"{\frz45\t(1000,500,\frz90)}Hi");
+
+        // After `t1` (`1200 > 1000`), `TransformBlock::factor_at` evaluates to `1.0`, so `\t` updates.
+        apply_visual_op_into(
+            &script,
+            &ev,
+            ev.text(),
+            true,
+            &coords,
+            1200,
+            &VisualEditOp::RotateZ {
+                abs_deg: 45.0,
+                delta_deg: 0.0,
+            },
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out, r"{\frz10\t(1000,500,\frz45)}Hi");
     }
 }

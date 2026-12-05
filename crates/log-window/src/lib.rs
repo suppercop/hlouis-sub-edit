@@ -125,7 +125,9 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
         while hit_le != 0 {
             let off = hit_le.trailing_zeros() as usize >> 3;
             let pos = i + off;
-            if h[pos + 1..pos + n.len()].eq_ignore_ascii_case(&n[1..]) {
+            if (h[pos] == first || h[pos] == first_alt)
+                && h[pos + 1..pos + n.len()].eq_ignore_ascii_case(&n[1..])
+            {
                 return true;
             }
             hit_le &= hit_le - 1;
@@ -1021,5 +1023,19 @@ mod tests {
         let snap = buf.snapshot_filtered(LogLevel::Trace, "", "");
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].message, "still logging");
+    }
+
+    #[test]
+    fn contains_ascii_ci_rejects_swar_intra_word_borrows_across_alignments() {
+        for pad in 0..=16usize {
+            let pfx = "z".repeat(pad);
+            assert!(!contains_ascii_ci(&format!("{pfx}nothing !"), "nt"));
+            assert!(!contains_ascii_ci(&format!("{pfx}default  "), "df"));
+            assert!(!contains_ascii_ci(&format!("{pfx}103000000"), "13"));
+            // True positives adjacent to borrow-prone pairs still match at every alignment.
+            assert!(contains_ascii_ci(&format!("{pfx}nothing !NT"), "nt"));
+            assert!(contains_ascii_ci(&format!("{pfx}default  Df"), "df"));
+            assert!(contains_ascii_ci(&format!("{pfx}103000013"), "13"));
+        }
     }
 }

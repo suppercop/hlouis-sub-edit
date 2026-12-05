@@ -76,17 +76,11 @@ impl SubtitleFormat {
     #[must_use]
     pub fn from_path(path: &std::path::Path) -> Option<Self> {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            let trimmed = name.trim();
-            if trimmed.len() >= ".encore.txt".len()
-                && trimmed[trimmed.len() - ".encore.txt".len()..]
-                    .eq_ignore_ascii_case(".encore.txt")
-            {
+            let trimmed = name.trim().as_bytes();
+            if ends_with_ascii_ci(trimmed, b".encore.txt") {
                 return Some(Self::Encore);
             }
-            if trimmed.len() >= ".transtation.txt".len()
-                && trimmed[trimmed.len() - ".transtation.txt".len()..]
-                    .eq_ignore_ascii_case(".transtation.txt")
-            {
+            if ends_with_ascii_ci(trimmed, b".transtation.txt") {
                 return Some(Self::TranStation);
             }
         }
@@ -671,4 +665,43 @@ pub fn write_subtitle_bytes(
     let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     let (encoded, _actual_enc, _had_unmappable) = enc.encode(stripped);
     Ok(encoded.into_owned())
+}
+
+#[inline]
+fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubtitleFormat;
+    use std::path::Path;
+
+    #[test]
+    fn from_path_handles_multibyte_utf8_and_compound_suffixes() {
+        assert_eq!(
+            SubtitleFormat::from_path(Path::new("Tiếng Việt.txt")),
+            Some(SubtitleFormat::PlainText)
+        );
+        assert_eq!(
+            SubtitleFormat::from_path(Path::new("TiếngNhật.txt")),
+            Some(SubtitleFormat::PlainText)
+        );
+        assert_eq!(
+            SubtitleFormat::from_path(Path::new("A.ENCORE.TXT")),
+            Some(SubtitleFormat::Encore)
+        );
+        assert_eq!(
+            SubtitleFormat::from_path(Path::new("B.TRANSTATION.TXT")),
+            Some(SubtitleFormat::TranStation)
+        );
+        assert_eq!(
+            SubtitleFormat::from_path(Path::new("Tiếng Việt.encore.txt")),
+            Some(SubtitleFormat::Encore)
+        );
+        assert_eq!(
+            SubtitleFormat::from_path(Path::new("Tiếng Việt.transtation.txt")),
+            Some(SubtitleFormat::TranStation)
+        );
+    }
 }

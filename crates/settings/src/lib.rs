@@ -1063,9 +1063,6 @@ impl AppSettings {
     /// Returns [`SettingsError::Json`] if `json` is syntactically invalid.
     pub fn load_json(json: &str) -> Result<Self, SettingsError> {
         let clean = json.strip_prefix('\u{FEFF}').unwrap_or(json);
-        if clean == DEFAULT_SETTINGS_JSON {
-            return Ok(Self::default());
-        }
         let mut settings: Self = match fast_load::try_parse(clean) {
             Some(parsed) => parsed,
             None => serde_json::from_str(clean)?,
@@ -2029,5 +2026,30 @@ mod tests {
                 assert_eq!(back.video.deinterlace_mode, deint);
             }
         }
+    }
+
+    #[test]
+    fn fast_load_roundtrips_all_six_wave_5_to_9_non_default_fields() {
+        let mut s = AppSettings::default();
+        s.video.hdr_mode = HdrDisplayMode::ToneMapSdr;
+        s.video.deinterlace_mode = DeinterlaceMode::BottomFieldFirst;
+        s.ui_state.audio_h_zoom = Some(2.75);
+        s.ui_state.audio_link_zoom_volume = false;
+        s.ui_state.grid_column_widths = Some([
+            32.0, 72.0, 72.0, 96.0, 96.0, 96.0, 48.0, 48.0, 48.0, 44.0, 320.0, 80.0,
+        ]);
+        s.ui_state.layout_view_mode = "VideoAndSubs".to_owned();
+
+        let saved = s.save_json().expect("save");
+        let parsed = fast_load::try_parse(&saved).expect(
+            "canonical save_json with all 6 Wave 5-9 non-default fields must hit fast_load",
+        );
+        assert_eq!(parsed, s);
+
+        let compact = serde_json::to_string(&s).expect("compact serde");
+        let parsed_compact = fast_load::try_parse(&compact).expect(
+            "general fast_load path with all 6 Wave 5-9 non-default fields must hit fast_load",
+        );
+        assert_eq!(parsed_compact, s);
     }
 }

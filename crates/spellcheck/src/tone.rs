@@ -271,73 +271,66 @@ fn convert_syllable_into(run: &str, target: ToneStyle, out: &mut String) -> bool
     true
 }
 
-/// Converts one NFC letter run (a single syllable) to `target`, or `None` if it does not differ.
 #[inline]
-fn convert_syllable(run: &str, target: ToneStyle) -> Option<String> {
-    let mut out = String::new();
-    if convert_syllable_into(run, target, &mut out) {
-        Some(out)
-    } else {
-        None
-    }
+fn scan_runs_in_segment(text: &str, seg_s: usize, seg_e: usize, f: &mut impl FnMut(usize, usize)) {
+    let seg = &text[seg_s..seg_e];
+    for_each_ws_chunk(seg, seg_s, |abs, chunk| {
+        if is_url_or_email(chunk) {
+            return;
+        }
+        let bytes = chunk.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut start: Option<usize> = None;
+        while i < len {
+            let b = bytes[i];
+            if b < 0x80 {
+                if b.is_ascii_alphabetic() {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                } else if let Some(s) = start.take() {
+                    f(abs + s, abs + i);
+                }
+                i += 1;
+            } else if b == 0xE1 && i + 1 < len && (bytes[i + 1] == 0xBA || bytes[i + 1] == 0xBB) {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                i += 3;
+            } else if (0xC3..=0xC6).contains(&b)
+                && i + 1 < len
+                && !(b == 0xC3 && (bytes[i + 1] == 0x97 || bytes[i + 1] == 0xB7))
+            {
+                if start.is_none() {
+                    start = Some(i);
+                }
+                i += 2;
+            } else {
+                let Some(ch) = chunk[i..].chars().next() else {
+                    break;
+                };
+                if ch.is_alphabetic() || is_combining_mark(ch) {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                } else if let Some(s) = start.take() {
+                    f(abs + s, abs + i);
+                }
+                i += ch.len_utf8();
+            }
+        }
+        if let Some(s) = start {
+            f(abs + s, abs + len);
+        }
+    });
 }
 
 /// Calls `f(start, end)` for every letter run (letters + combining marks) of plain text.
 #[inline]
 fn for_each_run(text: &str, mut f: impl FnMut(usize, usize)) {
     for_each_plain_segment(text, |seg_s, seg_e| {
-        let seg = &text[seg_s..seg_e];
-        for_each_ws_chunk(seg, seg_s, |abs, chunk| {
-            if is_url_or_email(chunk) {
-                return;
-            }
-            let bytes = chunk.as_bytes();
-            let len = bytes.len();
-            let mut i = 0usize;
-            let mut start: Option<usize> = None;
-            while i < len {
-                let b = bytes[i];
-                if b < 0x80 {
-                    if b.is_ascii_alphabetic() {
-                        if start.is_none() {
-                            start = Some(i);
-                        }
-                    } else if let Some(s) = start.take() {
-                        f(abs + s, abs + i);
-                    }
-                    i += 1;
-                } else if b == 0xE1 && i + 1 < len && (bytes[i + 1] == 0xBA || bytes[i + 1] == 0xBB)
-                {
-                    if start.is_none() {
-                        start = Some(i);
-                    }
-                    i += 3;
-                } else if (0xC3..=0xC6).contains(&b)
-                    && i + 1 < len
-                    && !(b == 0xC3 && (bytes[i + 1] == 0x97 || bytes[i + 1] == 0xB7))
-                {
-                    if start.is_none() {
-                        start = Some(i);
-                    }
-                    i += 2;
-                } else {
-                    let Some(ch) = chunk[i..].chars().next() else {
-                        break;
-                    };
-                    if ch.is_alphabetic() || is_combining_mark(ch) {
-                        if start.is_none() {
-                            start = Some(i);
-                        }
-                    } else if let Some(s) = start.take() {
-                        f(abs + s, abs + i);
-                    }
-                    i += ch.len_utf8();
-                }
-            }
-            if let Some(s) = start {
-                f(abs + s, abs + len);
-            }
-        });
+        scan_runs_in_segment(text, seg_s, seg_e, &mut f);
     });
 }
 
@@ -376,6 +369,33 @@ pub fn convert_word(word: &str, target: ToneStyle) -> Option<String> {
     }
 }
 
+/// Streams tone-style mismatches over pre-computed plain segments reusing one scratch `String`.
+#[inline]
+pub(crate) fn for_each_tone_change_in_segments<'a>(
+    text: &'a str,
+    segments: &[(usize, usize)],
+    target: ToneStyle,
+    mut f: impl FnMut(usize, usize, &'a str, &str),
+) {
+    if target == ToneStyle::Both || text.is_empty() || text.is_ascii() {
+        return;
+    }
+    let mut conv_buf = String::with_capacity(16);
+    for &(seg_s, seg_e) in segments {
+        scan_runs_in_segment(text, seg_s, seg_e, &mut |s, e| {
+            let slice = &text[s..e];
+            if slice.is_ascii() {
+                return;
+            }
+            let nfc = to_nfc(slice);
+            conv_buf.clear();
+            if convert_syllable_into(&nfc, target, &mut conv_buf) {
+                f(s, e, slice, &conv_buf);
+            }
+        });
+    }
+}
+
 /// Finds every syllable in `text` written in the style opposite to `target`
 /// (always empty for [`ToneStyle::Both`]).
 #[must_use]
@@ -384,18 +404,20 @@ pub fn find_tone_changes(text: &str, target: ToneStyle) -> Vec<ToneChange> {
     if target == ToneStyle::Both || text.is_empty() || text.is_ascii() {
         return out;
     }
+    let mut conv_buf = String::with_capacity(16);
     for_each_run(text, |s, e| {
         let slice = &text[s..e];
         if slice.is_ascii() {
             return;
         }
         let nfc = to_nfc(slice);
-        if let Some(conv) = convert_syllable(&nfc, target) {
+        conv_buf.clear();
+        if convert_syllable_into(&nfc, target, &mut conv_buf) {
             out.push(ToneChange {
                 start: s,
                 end: e,
                 original: slice.to_owned(),
-                converted: conv,
+                converted: conv_buf.clone(),
             });
         }
     });

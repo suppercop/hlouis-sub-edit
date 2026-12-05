@@ -1183,3 +1183,63 @@ fn lazy_sandbox_globals_and_minimal_code_syl_fast_plain_parity() {
     assert_eq!(r_lazy.generated_fx_lines, 1);
     assert_eq!(fx_lines(&s_lazy)[0].text(), "{\\bord4\\fscx100}x");
 }
+
+#[test]
+fn yutils_shape_split_rejects_huge_and_non_finite_coordinates_fast() {
+    let inf_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!Yutils.shape.split(\"m -1e308 0 l 1e308 0\", 1)!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut script_inf = parse_ass(&inf_ass).value;
+    let engine = KaraTemplater::new(EngineConfig::default());
+    let err_inf = engine.apply(&mut script_inf, &MonoExtents);
+    assert!(
+        err_inf.is_err(),
+        "extreme infinity shape must return Err fast"
+    );
+
+    let huge_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!Yutils.shape.split(\"m 0 0 l 1e9 0\", 0.05)!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut script_huge = parse_ass(&huge_ass).value;
+    let err_huge = engine.apply(&mut script_huge, &MonoExtents);
+    assert!(
+        err_huge.is_err(),
+        "oversized vertex split must return Err fast"
+    );
+
+    // Normal split still succeeds and preserves shape output.
+    let ok_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!Yutils.shape.split(\"m 0 0 l 10 0\", 5)!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (ok_script, ok_report) = run_ass_both(&ok_ass);
+    assert_eq!(ok_report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&ok_script)[0].text(), "m 0 0 l 5 0 10 0a");
+}
+
+#[test]
+fn large_style_table_uses_case_insensitive_style_lookup_map() {
+    use std::fmt::Write as _;
+    let mut ass = String::from(base_header());
+    let insert_idx = ass.find("\n[Events]").expect("events");
+    let mut extra_styles = String::new();
+    for i in 0..20usize {
+        let _ = write!(
+            extra_styles,
+            "\nStyle: CustomStyle_{i},Arial,32,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1"
+        );
+    }
+    ass.insert_str(insert_idx, &extra_styles);
+    ass.push_str(
+        "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank all,!retime(\"syl\",0,0)!{\\fscx!aegisub.text_extents(\"customstyle_19\", \"hi\")*10!}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,customstyle_19,,0,0,0,karaoke,{\\k50}hi\n",
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&script)[0].text(), "{\\fscx400}hi");
+}

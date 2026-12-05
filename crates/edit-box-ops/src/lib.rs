@@ -479,7 +479,7 @@ fn apply_override_block_to_state<'a>(
                     );
                 }
             }
-            b'r' => {
+            b'r' if is_r_reset_tag(tag.as_bytes(), styles) => {
                 let rest = &tag[1..];
                 let target = if rest.is_empty() {
                     base_style
@@ -674,7 +674,7 @@ pub fn set_color(
                 let tag_end = find_tag_end(block_bytes, cur + 1);
                 let rem = tag_end - (cur + 1);
                 // Preserve any colour tags before a `\r` reset in the same block.
-                if rem >= 1 && block_bytes[cur + 1] == b'r' {
+                if rem >= 1 && is_r_reset_tag(&block_bytes[cur + 1..tag_end], &[]) {
                     first_span = None;
                     has_duplicate = false;
                 } else {
@@ -1164,11 +1164,60 @@ fn rfind_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
     None
 }
 
-/// Single-pass branchless 8-byte SWAR pre-check: returns `true` if `slice` contains any `\`
-/// immediately followed by `r` or by `tag_byte` (not followed by an ASCII letter). If `false`,
-/// no override block inside `slice` can possibly modify the boolean state of `tag_byte`.
+/// Returns `true` when `tag` (without leading `\`) is a `VSFilterMod` `\rnd`, `\rndx`, `\rndy`,
+/// or `\rndz` tag rather than an ASS `\r` style reset.
 #[inline]
-fn has_relevant_binary_tag(slice: &[u8], tag_byte: u8) -> bool {
+fn is_vsfiltermod_rnd(tag: &[u8]) -> bool {
+    if tag.len() < 3 || !tag[..3].eq_ignore_ascii_case(b"rnd") {
+        return false;
+    }
+    match tag.get(3).copied() {
+        None => true,
+        Some(b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z') => {
+            !tag.get(4).is_some_and(u8::is_ascii_alphabetic)
+        }
+        Some(c) => !c.is_ascii_alphabetic(),
+    }
+}
+
+/// Returns `true` when `raw` (without leading `\`, either up to tag end or extending to slice end)
+/// represents an ASS `\r` style reset rather than `VSFilterMod` `\rnd*` (unless a style matching the
+/// tag's remainder explicitly exists in `styles`).
+#[inline]
+fn is_r_reset_tag(raw: &[u8], styles: &[AssStyle]) -> bool {
+    if raw.is_empty() || raw[0] != b'r' {
+        return false;
+    }
+    if raw.len() == 1 {
+        return true;
+    }
+    if is_vsfiltermod_rnd(raw) {
+        if styles.is_empty() {
+            return false;
+        }
+        if let Ok(style_name) = std::str::from_utf8(&raw[1..]) {
+            return styles
+                .iter()
+                .any(|s| s.name().eq_ignore_ascii_case(style_name));
+        }
+        return false;
+    }
+    true
+}
+
+/// Checks if any style name starts with `"nd"` (so `\rnd*` could match a literal style name).
+#[inline]
+fn has_nd_style(styles: &[AssStyle]) -> bool {
+    styles
+        .iter()
+        .any(|s| s.name().len() >= 2 && s.name().as_bytes()[..2].eq_ignore_ascii_case(b"nd"))
+}
+
+/// Single-pass branchless 8-byte SWAR pre-check: returns `true` if `slice` contains any `\`
+/// immediately followed by a `\r` reset or by `tag_byte` (not followed by an ASCII letter). If
+/// `false`, no override block inside `slice` can possibly modify the boolean state of `tag_byte`.
+#[inline]
+fn has_relevant_binary_tag(slice: &[u8], tag_byte: u8, allow_rnd_reset: bool) -> bool {
     let len = slice.len();
     if len < 2 {
         return false;
@@ -1217,7 +1266,7 @@ fn has_relevant_binary_tag(slice: &[u8], tag_byte: u8) -> bool {
                 };
                 let next_pos = offset + next_idx;
                 let next = slice[next_pos];
-                if next == b'r'
+                if (next == b'r' && (allow_rnd_reset || !is_vsfiltermod_rnd(&slice[next_pos..])))
                     || (next == tag_byte
                         && (next_pos + 1 >= len || !slice[next_pos + 1].is_ascii_alphabetic()))
                 {
@@ -1229,7 +1278,7 @@ fn has_relevant_binary_tag(slice: &[u8], tag_byte: u8) -> bool {
     }
     if prev_bs != 0 {
         let next = slice[offset];
-        if next == b'r'
+        if (next == b'r' && (allow_rnd_reset || !is_vsfiltermod_rnd(&slice[offset..])))
             || (next == tag_byte && (offset + 1 >= len || !slice[offset + 1].is_ascii_alphabetic()))
         {
             return true;
@@ -1239,7 +1288,7 @@ fn has_relevant_binary_tag(slice: &[u8], tag_byte: u8) -> bool {
         if b == b'\\' {
             let bs = offset + j;
             let next = slice[bs + 1];
-            if next == b'r'
+            if (next == b'r' && (allow_rnd_reset || !is_vsfiltermod_rnd(&slice[bs + 1..])))
                 || (next == tag_byte && (bs + 2 >= len || !slice[bs + 2].is_ascii_alphabetic()))
             {
                 return true;
@@ -1344,7 +1393,7 @@ fn apply_block_binary_flag(
     ignore_target_tag: bool,
 ) {
     let bytes = block.as_bytes();
-    if !has_relevant_binary_tag(bytes, tag_byte) {
+    if !has_relevant_binary_tag(bytes, tag_byte, has_nd_style(styles)) {
         return;
     }
     let len = bytes.len();
@@ -1372,7 +1421,7 @@ fn apply_block_binary_flag(
             {
                 *flag = nz;
             }
-        } else if first == b'r' {
+        } else if is_r_reset_tag(&bytes[tag_start..j], styles) {
             let rest = &block[tag_start + 1..j];
             let reset_val = if rest.is_empty() {
                 base_flag
@@ -1404,7 +1453,7 @@ fn apply_block_binary_dual(
     flag_without: &mut bool,
 ) {
     let bytes = block.as_bytes();
-    if !has_relevant_binary_tag(bytes, tag_byte) {
+    if !has_relevant_binary_tag(bytes, tag_byte, has_nd_style(styles)) {
         return;
     }
     let len = bytes.len();
@@ -1432,7 +1481,7 @@ fn apply_block_binary_dual(
             {
                 *flag_with = nz;
             }
-        } else if first == b'r' {
+        } else if is_r_reset_tag(&bytes[tag_start..j], styles) {
             let rest = &block[tag_start + 1..j];
             let reset_val = if rest.is_empty() {
                 base_flag
@@ -1473,7 +1522,7 @@ fn toggle_binary_tag(
     let mut currently_on = base_flag;
     let mut state_without_start = base_flag;
     let mut cur_base_flag = base_flag;
-    if has_relevant_binary_tag(&bytes[..eff_pos], tag_byte) {
+    if has_relevant_binary_tag(&bytes[..eff_pos], tag_byte, has_nd_style(styles)) {
         let mut flag = base_flag;
         let mut pos = 0usize;
         let mut handled_start_block = false;
@@ -1551,7 +1600,7 @@ fn toggle_binary_tag(
     if sel.is_empty() {
         let mut out = String::with_capacity(text.len() + 6);
         out.push_str(&text[..start_edit.span_start()]);
-        emit_boundary_edit(&mut out, text, tag_byte, start_edit);
+        emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
         let delta = out.len().cast_signed() - start_edit.span_end().cast_signed();
         out.push_str(&text[start_edit.span_end()..]);
         let new_start = sel.start.saturating_add_signed(delta);
@@ -1585,7 +1634,7 @@ fn toggle_binary_tag(
         // Degenerate case: selection is strictly inside a single `{...}` block.
         let mut out = String::with_capacity(text.len() + 6);
         out.push_str(&text[..start_edit.span_start()]);
-        emit_boundary_edit(&mut out, text, tag_byte, start_edit);
+        emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
         let delta = out.len().cast_signed() - start_edit.span_end().cast_signed();
         out.push_str(&text[start_edit.span_end()..]);
         let new_start = sel.start.saturating_add_signed(delta);
@@ -1603,7 +1652,11 @@ fn toggle_binary_tag(
     let mut state_without_end = target_on;
 
     if eff_pos < end_scan_limit
-        && has_relevant_binary_tag(&bytes[eff_pos..end_scan_limit], tag_byte)
+        && has_relevant_binary_tag(
+            &bytes[eff_pos..end_scan_limit],
+            tag_byte,
+            has_nd_style(styles),
+        )
     {
         let mut post_flag = target_on;
         let mut post_base = cur_base_flag;
@@ -1711,10 +1764,10 @@ fn toggle_binary_tag(
     // Build final string in a single allocation.
     let mut out = String::with_capacity(text.len() + 12);
     out.push_str(&text[..start_edit.span_start()]);
-    emit_boundary_edit(&mut out, text, tag_byte, start_edit);
+    emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
     let delta_start = out.len().cast_signed() - start_edit.span_end().cast_signed();
     out.push_str(&text[start_edit.span_end()..end_edit.span_start()]);
-    emit_boundary_edit(&mut out, text, tag_byte, end_edit);
+    emit_boundary_edit(&mut out, text, tag_byte, end_edit, styles);
     out.push_str(&text[end_edit.span_end()..]);
 
     let new_start = sel.start.saturating_add_signed(delta_start);
@@ -1727,7 +1780,13 @@ fn toggle_binary_tag(
 }
 
 #[inline]
-fn emit_boundary_edit(out: &mut String, text: &str, tag_byte: u8, edit: BoundaryEdit) {
+fn emit_boundary_edit(
+    out: &mut String,
+    text: &str,
+    tag_byte: u8,
+    edit: BoundaryEdit,
+    styles: &[AssStyle],
+) {
     match edit {
         BoundaryEdit::None { .. } => {}
         BoundaryEdit::Insert { val, .. } => {
@@ -1746,7 +1805,7 @@ fn emit_boundary_edit(out: &mut String, text: &str, tag_byte: u8, edit: Boundary
             let before_len = out.len();
             out.push('{');
             let body_start = out.len();
-            write_block_with_tag(out, block, tag_name, val_str);
+            write_block_with_tag_with_styles(out, block, tag_name, val_str, styles);
             if out.len() == body_start {
                 // Block became empty after stripping the tag -> drop `{}` too.
                 out.truncate(before_len);
@@ -1761,6 +1820,16 @@ fn emit_boundary_edit(out: &mut String, text: &str, tag_byte: u8, edit: Boundary
 /// occurrence of `clean_name` with `\<clean_name><value>` (or appending it if absent) and skipping
 /// any duplicates. When `value` is `None`, strips all occurrences of `clean_name`.
 fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: Option<&str>) {
+    write_block_with_tag_with_styles(out, block, clean_name, value, &[]);
+}
+
+fn write_block_with_tag_with_styles(
+    out: &mut String,
+    block: &str,
+    clean_name: &str,
+    value: Option<&str>,
+    styles: &[AssStyle],
+) {
     let bytes = block.as_bytes();
     let target = clean_name.as_bytes();
     let takes_text = target == b"fn" || target == b"r";
@@ -1779,7 +1848,7 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
                 }
             }
             let m = find_tag_end(bytes, k + 1);
-            if bytes.get(k + 1) == Some(&b'r') {
+            if is_r_reset_tag(&bytes[k + 1..m], styles) {
                 scan_start = m;
             }
             k = m;
@@ -1802,7 +1871,9 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
         let raw = &bytes[start + 1..j];
         let is_exact = raw.starts_with(target) && {
             let rest = &raw[target.len()..];
-            takes_text || rest.is_empty() || !rest[0].is_ascii_alphabetic()
+            (takes_text && (target != b"r" || is_r_reset_tag(raw, &[])))
+                || rest.is_empty()
+                || !rest[0].is_ascii_alphabetic()
         };
         let is_color_alias = target == b"1c"
             && raw.starts_with(b"c")
@@ -2184,7 +2255,7 @@ mod tests {
             for i in 0..len.saturating_sub(1) {
                 if slice[i] == b'\\' {
                     let next = slice[i + 1];
-                    if next == b'r'
+                    if (next == b'r' && !is_vsfiltermod_rnd(&slice[i + 1..]))
                         || (next == tag_byte
                             && (i + 2 >= len || !slice[i + 2].is_ascii_alphabetic()))
                     {
@@ -2205,6 +2276,9 @@ mod tests {
             r"\blur1",
             r"\r",
             r"\rStyle",
+            r"\rnd",
+            r"\rnd10",
+            r"\rndx5",
             r"\an8\pos(10,20)\fs48\c&HFFFFFF&",
         ];
         for pad in 0..17usize {
@@ -2215,7 +2289,7 @@ mod tests {
                     let b = s.as_bytes();
                     for &tag in b"bius" {
                         assert_eq!(
-                            has_relevant_binary_tag(b, tag),
+                            has_relevant_binary_tag(b, tag, false),
                             scalar_has_relevant(b, tag),
                             "mismatch on {s:?} tag={}",
                             tag as char
@@ -2233,5 +2307,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn vsfiltermod_rnd_tags_are_not_treated_as_r_style_reset() {
+        let st_bold = bold_style();
+        assert_eq!(
+            toggle_bold(
+                r"{\b1\rnd10}Hi",
+                TextSelection::caret(0),
+                "BoldDef",
+                std::slice::from_ref(&st_bold),
+            )
+            .text,
+            r"{\b0\rnd10}Hi"
+        );
+        assert_eq!(
+            toggle_bold(r"{\b1\rnd10}Hi", TextSelection::caret(0), "Default", &[]).text,
+            r"{\rnd10}Hi"
+        );
+        assert_eq!(
+            toggle_italic(r"{\rndx5\i1}Hi", TextSelection::caret(0), "Default", &[]).text,
+            r"{\rndx5}Hi"
+        );
+        assert_eq!(
+            set_font_size(r"{\fs20\rndx5}Hi", TextSelection::caret(0), 30.0).text,
+            r"{\fs30\rndx5}Hi"
+        );
+        assert_eq!(
+            set_color(
+                r"{\c&H0000FF&\rndy2}Hi",
+                TextSelection::caret(0),
+                1,
+                0,
+                255,
+                0
+            )
+            .expect("color")
+            .text,
+            r"{\1c&H00FF00&\rndy2}Hi"
+        );
+        assert_eq!(
+            set_tag(r"{\rnd10}Hi", TextSelection::caret(0), "r", "Alt").text,
+            r"{\rnd10\rAlt}Hi"
+        );
+
+        let st = effective_state_at(r"{\b1\rnd10\rndy-2\rndz3}Hi", "Default", &[], usize::MAX);
+        assert!(st.bold);
+
+        // If a script literally defines a style named "nd10", `\rnd10` matches that style name.
+        let mut custom_style = AssStyle::default();
+        custom_style.set_name("nd10".to_owned());
+        custom_style.set_bold(0);
+        assert_eq!(
+            toggle_bold(
+                r"{\b1\rnd10}Hi",
+                TextSelection::caret(0),
+                "Default",
+                &[custom_style],
+            )
+            .text,
+            r"{\b1\rnd10\b1}Hi"
+        );
     }
 }

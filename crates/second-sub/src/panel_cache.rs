@@ -2,7 +2,7 @@
 
 use crate::{EditTarget, MatchHit, SecondSubController, SecondSubMode};
 use ass_core::ScriptFile;
-use edit_ops::{CpsOptions, event_metrics};
+use edit_ops::{CpsOptions, count_text_metrics};
 use std::fmt::Write as _;
 
 /// Pre-formatted single matched line displayed in the second-subtitle panel.
@@ -22,6 +22,8 @@ struct PanelCacheKey {
     main_row: Option<usize>,
     main_commit_id: u64,
     second_commit_id: u64,
+    second_non_text_rev: u64,
+    second_amend_active: bool,
     index_rev: u64,
     mode: SecondSubMode,
     edit_target: EditTarget,
@@ -79,6 +81,8 @@ impl SecondSubPanelCache {
             main_row,
             main_commit_id,
             second_commit_id: second.doc.commit_id(),
+            second_non_text_rev: second.doc.non_text_revision(),
+            second_amend_active: second.doc.amended_text_line().is_some(),
             index_rev: second.index.revision(),
             mode: second.mode,
             edit_target: second.edit_target,
@@ -121,15 +125,27 @@ impl SecondSubPanelCache {
             entry.time_range.push_str(" -> ");
             format_ass_time_cs(hit.end_cs, &mut entry.time_range);
 
-            let metrics = event_metrics(sec_ev, cps_opts);
+            let eff_text = second
+                .doc
+                .effective_event_text(hit.second_row)
+                .unwrap_or_else(|| sec_ev.text());
+            let (char_count, _max_line_len, _line_count) = count_text_metrics(eff_text, cps_opts);
+            let raw_dur_cs = i64::from(sec_ev.end().as_cs()) - i64::from(sec_ev.start().as_cs());
+            #[allow(clippy::cast_precision_loss)]
+            let cps = if char_count == 0 || raw_dur_cs <= 0 {
+                0.0
+            } else {
+                let dur_cs = raw_dur_cs.max(cps_opts.min_duration_cs.max(1));
+                (char_count as f64) * 100.0 / (dur_cs as f64)
+            };
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let cps_rounded = metrics.cps.round().max(0.0) as u32;
+            let cps_rounded = cps.round().max(0.0) as u32;
             entry.cps = cps_rounded;
             entry.cps_label.clear();
             let _ = write!(entry.cps_label, "{cps_rounded} CPS");
 
             entry.text.clear();
-            entry.text.push_str(sec_ev.text());
+            entry.text.push_str(eff_text);
             self.active_len = out_idx + 1;
         }
     }
@@ -217,5 +233,49 @@ mod tests {
         assert_eq!(cache.rows().len(), 1);
         assert_eq!(cache.rows()[0].second_row, 0);
         assert_eq!(cache.rows()[0].text, "Keep");
+    }
+
+    #[test]
+    fn panel_cache_reflects_amend_text_and_flush_amend_without_stale_snapshot() {
+        let main = make_script(&[(100, 300, "Main")]);
+        let second = make_script(&[(100, 300, "Initial")]);
+        let mut ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(crate::SecondSubMode::Editable);
+
+        let mut cache = SecondSubPanelCache::new();
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(cache.rows().len(), 1);
+        assert_eq!(cache.rows()[0].text, "Initial");
+
+        // Un-flushed `amend_text` must be visible immediately via `effective_event_text`.
+        ctrl.doc
+            .amend_text(0, "typing", "Updated")
+            .expect("amend_text");
+        ctrl.sync_index();
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(cache.rows()[0].text, "Updated");
+
+        // `flush_amend` keeps `commit_id` unchanged; cache must refresh cleanly and keep "Updated".
+        ctrl.doc.flush_amend().expect("flush_amend");
+        ctrl.sync_index();
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(cache.rows()[0].text, "Updated");
+
+        // Even when `refresh` ran BEFORE `amend_text` without `sync_index`, both amend and
+        // flush (including revert to original where `non_text_revision` stays constant) stay fresh.
+        ctrl.doc
+            .amend_text(0, "typing", "TempEdit")
+            .expect("amend temp");
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(cache.rows()[0].text, "TempEdit");
+
+        ctrl.doc
+            .amend_text(0, "typing", "Updated")
+            .expect("amend back");
+        ctrl.doc.flush_amend().expect("flush noop revert");
+        let gen_before = cache.generation();
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_ne!(cache.generation(), gen_before);
+        assert_eq!(cache.rows()[0].text, "Updated");
     }
 }
