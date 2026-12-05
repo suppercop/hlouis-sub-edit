@@ -85,10 +85,11 @@ pub struct FixResult {
 // ===========================================================================
 
 const KNOWN_ASS_TAGS: &[&str] = &[
-    "an", "a", "alpha", "1a", "2a", "3a", "4a", "c", "1c", "2c", "3c", "4c", "b", "i", "u", "s",
-    "bord", "xbord", "ybord", "shad", "xshad", "yshad", "be", "blur", "fn", "fs", "fscx", "fscy",
-    "fsp", "fr", "frx", "fry", "frz", "fax", "fay", "fe", "k", "K", "kf", "ko", "kt", "q", "r",
-    "pos", "move", "org", "fad", "fade", "t", "clip", "iclip", "p", "pbo",
+    "an", "a", "alpha", "1a", "2a", "3a", "4a", "c", "1c", "2c", "3c", "4c", "1vc", "2vc", "3vc",
+    "4vc", "1va", "2va", "3va", "4va", "b", "i", "u", "s", "bord", "xbord", "ybord", "shad",
+    "xshad", "yshad", "be", "blur", "fn", "fs", "fscx", "fscy", "fsp", "fr", "frx", "fry", "frz",
+    "fax", "fay", "fe", "k", "K", "kf", "ko", "kt", "q", "r", "pos", "move", "org", "fad", "fade",
+    "t", "clip", "iclip", "p", "pbo",
 ];
 
 /// Sorted ASCII-lowercase template/code/mixin modifiers for O(log N) `binary_search`.
@@ -264,6 +265,11 @@ const KNOWN_LUA_GLOBALS: &[&str] = &[
     "bit",
     "bit32",
     "_G",
+    "_ENV",
+    "require",
+    "include",
+    "Yutils",
+    "yutils",
     // kara-templater / karaskel / Aegisub utils
     "retime",
     "relayer",
@@ -2213,10 +2219,17 @@ fn check_unknown_lua_calls(
 
 fn has_karaoke_tag(text: &str) -> bool {
     let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\\' && matches!(bytes[i + 1], b'k' | b'K') {
-            return true;
+    let mut in_brace = false;
+    while i < len {
+        match bytes[i] {
+            b'{' => in_brace = true,
+            b'}' => in_brace = false,
+            b'\\' if in_brace && i + 1 < len && matches!(bytes[i + 1], b'k' | b'K') => {
+                return true;
+            }
+            _ => {}
         }
         i += 1;
     }
@@ -2290,10 +2303,10 @@ fn lint_karaoke_line(line_index: usize, text: &str, out: &mut Vec<Diagnostic>) {
 fn match_known_tag_prefix(s: &str) -> Option<&'static str> {
     let first = *s.as_bytes().first()?;
     let candidates: &[&'static str] = match first {
-        b'1' => &["1a", "1c"],
-        b'2' => &["2a", "2c"],
-        b'3' => &["3a", "3c"],
-        b'4' => &["4a", "4c"],
+        b'1' => &["1vc", "1va", "1a", "1c"],
+        b'2' => &["2vc", "2va", "2a", "2c"],
+        b'3' => &["3vc", "3va", "3a", "3c"],
+        b'4' => &["4vc", "4va", "4a", "4c"],
         b'a' => &["alpha", "an", "a"],
         b'b' => &["bord", "blur", "be", "b"],
         b'c' => &["clip", "c"],
@@ -2907,6 +2920,44 @@ mod tests {
             lint_script(&script_from_events(&cases[5]))
                 .iter()
                 .any(|d| d.code == "E_KARA_BAD_K")
+        );
+    }
+
+    #[test]
+    fn newly_supported_constructs_and_vsfiltermod_produce_zero_false_positives() {
+        let script = script_from_events(&[
+            (
+                "Comment",
+                "code once",
+                r#"require("Yutils"); include("utils.lua"); recall.time = 0; do local u = _G.unicode.len("a"); local w, h = _G.aegisub.video_size(); _G.aegisub.debug.out(2, "ok %d", 1) end"#,
+            ),
+            ("Comment", "code syl", "fxgroup.first_syl = (syl.i == 1)"),
+            (
+                "Comment",
+                "template char fxgroup first_syl",
+                r"{\an5\pos($left,$y)\1vc(&HFF0000&,&H00FF00&,&H0000FF&,&HFFFFFF&)\1va(&H00&,&H10&,&H20&,&H30&)}!retime('line')!",
+            ),
+            (
+                "Comment",
+                "template furi noblank",
+                r"{\an5\pos($fleft,$fmiddle)\2vc(&HFF&,&H00&,&HFF&,&H00&)\t(0,100,\1vc(&H00&,&HFF&,&H00&,&HFF&))}!Yutils.shape.move('m 0 0 l 10 0', 1, 2)!",
+            ),
+            (
+                "Comment",
+                "template syl",
+                r"{\bord!utils.interpolate(0.5, 1, 5)!}!char.i!",
+            ),
+            // Literal `\k` outside `{...}` in a regular dialogue line must not trigger karaoke errors.
+            ("Dialogue", "", r"path C:\karaoke\test"),
+            ("Dialogue", "karaoke", r"{\k50}漢字|かんじ"),
+        ]);
+        let diags = lint_script(&script);
+        let plain = lint_script_plain(&script);
+        assert_eq!(diags, plain);
+        assert_eq!(
+            diags,
+            [] as [Diagnostic; 0],
+            "unexpected doctor diagnostics: {diags:?}"
         );
     }
 }

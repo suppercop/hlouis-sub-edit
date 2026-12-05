@@ -349,7 +349,7 @@ fn sandbox_blocks_io_os_loadlib_require_and_infinite_loops() {
     assert!(matches!(err, KaraError::LuaError { line_index: 0, .. }));
 
     let ass_req = format!(
-        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,assert(require == nil and load == nil and loadstring == nil and collectgarbage == nil and os.execute == nil)\n\
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,assert(not pcall(require, 'os') and not pcall(require, 'io') and not pcall(require, 'debug') and not pcall(include, 'evil.lua') and require('unicode') == unicode and require('utils') == utils and require('Yutils') == Yutils and load == nil and loadstring == nil and collectgarbage == nil and os.execute == nil)\n\
          Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
         base_header()
     );
@@ -907,4 +907,240 @@ Dialogue: 0,0:05:20.00,0:05:24.76,KC,,0,0,0,karaoke,{\k41}Ki{\k30}n
     assert_eq!(fxs[57].style(), "KC");
     assert!(fxs[57].text().ends_with("b -14 80 -14 0 40 0"));
     assert!(!fxs[57].text().contains("Kin"));
+}
+
+#[test]
+fn sandbox_g_recall_table_and_call_math_random_and_unicode_api() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         assert(_G == tenv and _G.unicode == unicode and _G.aegisub == aegisub and _G.utils == utils and _G.Yutils == Yutils); \
+         recall.time = 100; remember(\"k\", 7); assert(recall.k == 7 and recall(\"k\", 0) == 7); \
+         math.randomseed(42); \
+         local r_inv = math.random(40, 15); assert(r_inv >= 15 and r_inv <= 40); \
+         assert(math.random(0) == 0)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code syl,\
+         recall.time = recall.time + syl.duration\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,\
+         !recall.time!,!_G.unicode.len(\"Āあ\")!,!unicode.codepoint(\"Āあ\",2)!,!unicode.charwidth(\"Āあ\",1)!,!unicode.charwidth(\"Āあ\",3)!,!unicode.to_upper_case(\"ab\")!,!unicode.to_lower_case(\"AB\")!,!table.concat((function() local t={{}} for c in unicode.chars(\"xあ\") do t[#t+1]=c end return t end)(), \",\")!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k30}}hi{{\\k20}}yo\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 2);
+    let fxs = fx_lines(&script);
+    assert_eq!(fxs[0].text(), "400,2,12354,2,3,AB,ab,x,あ:hi");
+    assert_eq!(fxs[1].text(), "600,2,12354,2,3,AB,ab,x,あ:yo");
+}
+
+#[test]
+fn aegisub_api_with_and_without_video_and_cancel_atomicity() {
+    // 1. Without video metadata, video queries return nil / empty keyframes.
+    let ass_no_vid = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         assert(aegisub.video_size() == nil and aegisub.ms_from_frame(5) == nil and aegisub.frame_from_ms(500) == nil and #aegisub.keyframes() == 0); \
+         _G.aegisub.debug.out(2, \"hello %s %d\", \"world\", 9); aegisub.log(\"direct log\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!select(1, aegisub.text_extents(\"Default\", \"ab\"))!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ab\n",
+        base_header()
+    );
+    let (s0, r0) = run_ass_both(&ass_no_vid);
+    assert_eq!(r0.logs, vec!["hello world 9", "direct log"]);
+    assert_eq!(fx_lines(&s0)[0].text(), "40ab");
+
+    // 2. With VideoContext supplied, video_size, ms_from_frame, frame_from_ms, keyframes work.
+    let ass_vid = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         local w, h, ar, art = _G.aegisub.video_size(); \
+         local m1 = aegisub.ms_from_frame(1); local f1 = aegisub.frame_from_ms(m1); \
+         local kfs = aegisub.keyframes(); \
+         assert(w == 1920 and h == 1080 and math.abs(ar - 1920/1080) < 1e-6 and art == 2 and f1 == 1 and kfs[1] == 0 and kfs[2] == 24)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!table.concat({{aegisub.text_extents(line.styleref, \"abc\")}}, \",\")!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}z\n",
+        base_header()
+    );
+    let cfg = EngineConfig {
+        video: Some(VideoContext {
+            width: 1920,
+            height: 1080,
+            aspect_ratio: 0.0,
+            aspect_ratio_type: 2,
+            fps_num: 24_000,
+            fps_den: 1001,
+            frame_times_ms: Vec::new(),
+            keyframes: vec![0, 24, 96],
+        }),
+        ..EngineConfig::default()
+    };
+    let mut sv = parse_ass(&ass_vid).value;
+    let rv = KaraTemplater::new(cfg)
+        .apply(&mut sv, &MonoExtents)
+        .expect("video context apply");
+    assert_eq!(rv.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&sv)[0].text(), "60,40,8,0:z");
+
+    // 3. `aegisub.cancel()` aborts cleanly without mutating the input script.
+    let ass_cancel = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code syl,if syl.i == 1 then aegisub.cancel() end\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{{\\b1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}keep\n",
+        base_header()
+    );
+    let mut sc = parse_ass(&ass_cancel).value;
+    let orig = sc.clone();
+    let err = KaraTemplater::new(EngineConfig::default())
+        .apply(&mut sc, &MonoExtents)
+        .expect_err("cancel must return KaraError::Cancelled");
+    assert!(matches!(err, KaraError::Cancelled));
+    assert_eq!(sc.events().count(), orig.events().count());
+    assert!(sc.events().all(|e| e.effect() != "fx"));
+}
+
+#[test]
+fn char_target_prespace_parent_syl_fxgroup_and_1arg_retime() {
+    // 1. `template char` with leading prespace `{\k50} a`, parent syl `$sleft`/`$swidth` vs
+    //    char `$left`/`char.left`/`char.syl.width`, `code char`, and `fxgroup.first_syl`.
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code char,\
+         fxgroup.first_syl = (char.syl.i == 1)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char noblank fxgroup first_syl,\
+         !retime(\"syl\")!$left,$sleft,!char.i!,!char.n!,!char.syl.width!:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!retime(\"line\")!!maxloop(math.ceil($dur/500))!!j!/!maxj!:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!retime(\"start2syl\")!S2S:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!retime(\"syl2end\")!S2E:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k40}} ab{{\\k60}}cd\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    let fxs = fx_lines(&script);
+    // template line maxloop(2) = 2 lines
+    // template char fxgroup first_syl on syl 1 (" ab", prespace=" ", noblank skips " ") = 2 lines
+    // template syl start2syl & syl2end on 2 syls = 4 lines -> total 8
+    assert_eq!(report.generated_fx_lines, 8);
+    // `line` duration is 1000 ms -> maxloop(ceil(1000/500)) = 2
+    assert_eq!(fxs[0].start().as_cs(), 100);
+    assert_eq!(fxs[0].end().as_cs(), 200);
+    assert_eq!(fxs[0].text(), "1/2: abcd");
+    assert_eq!(fxs[1].text(), "2/2: abcd");
+    // In MonoExtents (font size 40 -> char width 20):
+    // Line text stripped = " abcd" (len 5 -> width 100, left = 960 - 50 = 910).
+    // syl[1] = " ab": prespace = " " (w=20), stripped = "ab" (w=40 -> left = 20, screen left = 930).
+    // Char 'a' (cidx=1 -> char.i=2 of cn=3) sits at screen 930 (== $sleft!), width=20, char.syl.width=40!
+    assert_eq!(fxs[2].text(), "930,930,2,3,40:a");
+    assert_eq!(fxs[3].text(), "950,930,3,3,40:b");
+    assert_eq!(fxs[2].start().as_cs(), 100);
+    assert_eq!(fxs[2].end().as_cs(), 140);
+    // 1-arg start2syl & syl2end on syl 2 (start=1400, end=2000)
+    assert_eq!(fxs[6].start().as_cs(), 100);
+    assert_eq!(fxs[6].end().as_cs(), 140);
+    assert_eq!(fxs[7].start().as_cs(), 200);
+    assert_eq!(fxs[7].end().as_cs(), 200);
+}
+
+#[test]
+fn utils_module_and_lua_stdlib_extensions() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         local c_s = utils.ass_style_color(255, 16, 32, 128); \
+         assert(c_s == \"&H802010FF&\"); \
+         local r, g, b, a = utils.extract_color(c_s); \
+         assert(r == 255 and g == 16 and b == 32 and a == 128); \
+         assert(utils.color_from_style(c_s) == \"&H2010FF&\"); \
+         assert(utils.alpha_from_style(c_s) == \"&H80&\"); \
+         local hr, hg, hb = utils.HSV_to_RGB(120, 1, 1); assert(hr == 0 and hg == 255 and hb == 0); \
+         local lr, lg, lb = utils.HSL_to_RGB(240, 1, 0.5); assert(lr == 0 and lg == 0 and lb == 255); \
+         assert(string.trim(\"  hi  \") == \"hi\"); \
+         local h, t = string.headtail(\"  one   two three\"); assert(h == \"one\" and t == \"two three\"); \
+         local ws = {{}}; for w in string.words(\"a  b c\") do ws[#ws+1] = w end; assert(table.concat(ws, \",\") == \"a,b,c\"); \
+         local orig = {{ nested = {{ 1 }} }}; local cpy = table.copy(orig); local deep = table.copy_deep(orig); \
+         deep.nested[1] = 99; assert(orig.nested[1] == 1 and math.trim(15, 0, 10) == 10)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,\
+         !utils.interpolate(0.5, 10, 20)!,!utils.interpolate_color(0.5, \"&H000000&\", \"&HFFFFFF&\")!,!utils.interpolate_alpha(0.5, \"&H00&\", \"&HFE&\")!,!(function() local n=0; for s,e,i,tot in utils.frames(0,100,40) do n=n+1 end return n end)()!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}u\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&script)[0].text(), "15,&H808080&,&H7F&,3:u");
+}
+
+#[test]
+fn karaskel_subtables_kara_furi_inline_fx_highlights_and_styleref() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,code line,\
+         assert(line.kara[0].i == 0 and line.kara.n == 2 and line.kara[1].prespace == \" \"); \
+         assert(line.kara[2].inline_fx == \"furi_fx\" and line.kara[2].highlights.n == 2); \
+         assert(line.furi.n == 1 and line.furi[1].text == \"かんじ\"); \
+         assert(line.styleref.color1 == \"&H00FFFFFF&\" and styles[\"Romaji\"].fontname == \"Arial\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,code syl,\
+         assert(syl.style.name == \"Romaji\"); line.start_time = 99999; assert(orgline.text_stripped == \" a漢\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,template syl fx lead,!syl.prespace!|!syl.postspace!|!syl.text_spacestripped!:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,template furi noblank,F:!furi.i!/!furi.n!:!furi.text!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Romaji,,0,0,0,karaoke,{{\\-lead\\k30}} a{{\\-furi_fx\\k20}}漢|かんじ{{\\k20}}#\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    let fxs = fx_lines(&script);
+    assert_eq!(report.generated_fx_lines, 2);
+    assert_eq!(fxs[0].text(), " ||a: a");
+    assert_eq!(fxs[1].style(), "Romaji-furigana");
+    assert_eq!(fxs[1].text(), "F:1/1:かんじ:かんじ");
+}
+
+#[test]
+fn yutils_pure_rust_shape_math_ass_and_utf8() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         Y = require(\"Yutils\"); assert(Y == yutils); \
+         local s = \"m 0 0 l 20 0 l 20 10 l 0 10\"; \
+         local m = Y.shape.move(s, 5, -2); \
+         local x0, y0, x1, y1 = Y.shape.bounding(m); \
+         assert(x0 == 5 and y0 == -2 and x1 == 25 and y1 == 8); \
+         local sc = Y.shape.scale(\"m 0 0 l 10 20\", 2, 0.5); \
+         local sx0, sy0, sx1, sy1 = Y.shape.bounding(sc); assert(sx1 == 20 and sy1 == 10); \
+         local rot = Y.shape.rotate(\"m 10 0 l 10 10\", 90); \
+         local fl = Y.shape.flatten(\"m 0 0 b 5 10 15 10 20 0\", 1); assert(fl:find(\"l \") ~= nil); \
+         local fi = Y.shape.filter(\"m 1 2 l 3 4\", function(x, y) return x * 2, y + 1 end); assert(fi == \"m 2 3 l 6 5\"); \
+         local sp = Y.shape.split(\"m 0 0 l 10 0\", 2); assert(sp:find(\"l 2 0\") ~= nil); \
+         local ol = Y.shape.to_outline(\"m 0 0 l 20 0 l 20 20 l 0 20\", 2); assert(#ol > 0); \
+         local txt_shape = Yutils.shape.text(\"A\", line.styleref, nil, nil, nil, nil, 48); \
+         assert(txt_shape:sub(1, 2) == \"m \"); \
+         local mat = Y.math.create_matrix().translate(3, 4); local tx, ty = mat.transform(1, 2); assert(tx == 4 and ty == 6); \
+         local bpt = Y.math.bezier(0.5, {{ {{0,0}}, {{10,0}} }}); assert(bpt[1] == 5 and bpt[2] == 0); \
+         assert(Y.math.distance(3, 4) == 5 and Y.math.round(1.6) == 2 and Y.math.trim(9, 0, 5) == 5); \
+         assert(Y.ass.convert_coloralpha(\"&H00FFFFFF&\") ~= nil and Y.utf8.len(\"aあ\") == 2)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line notext,!Y.shape.move(\"m 0 0 l 10 0\", 2, 3)!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}v\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&script)[0].text(), "m 2 3 l 12 3");
+}
+
+#[test]
+fn high_headroom_multi_loop_and_fast_expr_parity() {
+    use std::fmt::Write as _;
+    // Stress test: 40-loop x 6 templates + arithmetic FastExpr + 1-arg retime across 40 syls (9,600+ lines).
+    let mut ass = String::from(base_header());
+    ass.push_str(
+        "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,recall.time = 0\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank loop 40,!retime(\"line\")!{\\pos(!($left+$right)/2!,!$y+480!)\\fad(!990+j*2!,0)}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank loop 40,!retime(\"syl\")!{\\pos($center,!$y-100!)\\bord!j*0.5!}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank loop 40,!retime(\"start2syl\")!{\\pos($x,$y)}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank loop 40,!retime(\"syl2end\")!{\\pos($x,$y)}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank loop 40,!retime(\"syl\",0,50)!{\\alpha&H80&}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank loop 40,!retime(\"line\",-50,50)!{\\blur1}\n\
+         Dialogue: 0,0:00:01.00,0:00:09.00,Default,,0,0,0,karaoke,",
+    );
+    for idx in 0..40 {
+        let _ = write!(ass, "{{\\k20}}s{idx}");
+    }
+    ass.push('\n');
+
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 9600);
+    let fxs = fx_lines(&script);
+    assert_eq!(fxs.len(), 9600);
+    assert!(fxs[0].text().contains("\\fad(992,0)"));
+    assert!(fxs[39].text().contains("\\fad(1070,0)"));
 }

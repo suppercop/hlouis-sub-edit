@@ -1644,6 +1644,24 @@ fn parse_syllables_into(
                         }
                         let part = &text[part_start..i];
                         if let Some(fx_name) = part.strip_prefix('-') {
+                            if have_started && block_has_k_tag(&text[i..close]) {
+                                contiguous &= flush_syl(
+                                    out,
+                                    generate_furigana,
+                                    has_furi_style,
+                                    line_syl_base,
+                                    &mut syl_counter,
+                                    &mut cur_ms,
+                                    &mut cur_dur_ms,
+                                    &mut cur_has_k,
+                                    cur_tag,
+                                    &mut cur_fx_range,
+                                    &mut pending_fx,
+                                    &mut cur_hl_start,
+                                    &mut cur_text_start,
+                                );
+                                have_started = false;
+                            }
                             pending_fx = Some(fx_name);
                             continue;
                         }
@@ -1757,6 +1775,27 @@ fn parse_syllables_into(
         );
     }
     contiguous
+}
+
+#[inline]
+fn block_has_k_tag(rest: &str) -> bool {
+    let mut i = 0;
+    let b = rest.as_bytes();
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i] != b'\\' {
+                i += 1;
+            }
+            if parse_k_tag(&rest[start..i]).is_some() {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 #[inline]
@@ -2147,5 +2186,61 @@ Dialogue: 0,0:00:12.00,0:00:15.00,Default,,0,0,0,,{\\k20}short{\\k20}exact_16_by
             (collect_head(&script, Some(f64::INFINITY)).video_x_correct_factor - 1.0).abs() < 1e-9
         );
         assert!((collect_head(&script, Some(-1.0)).video_x_correct_factor - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn inline_fx_before_k_and_reset_stay_scoped_to_syllables() {
+        let raw = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\-spark\\k50} foo {\\k40\\-}bar
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+        let syls = out.line_syllables(&out.lines[0]);
+        assert_eq!(syls.len(), 3);
+        assert_eq!(syls[0].i, 0);
+        assert_eq!(out.syllable_fx(&syls[0]), "");
+        assert_eq!(syls[1].i, 1);
+        assert_eq!(out.syllable_fx(&syls[1]), "spark");
+        assert_eq!(out.syllable_prespace(&syls[1]), " ");
+        assert_eq!(out.syllable_text_spacestripped(&syls[1]), "foo");
+        assert_eq!(out.syllable_postspace(&syls[1]), " ");
+        assert_eq!(syls[2].i, 2);
+        assert_eq!(out.syllable_fx(&syls[2]), "");
+        assert_eq!(out.syllable_text(&syls[2]), "bar");
+
+        let raw2 = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\-lead\\k30} a{\\-furi_fx\\k20}漢|かんじ{\\k20}#
+";
+        let script2 = ass_core::parse_ass(raw2).value;
+        let out2 = preprocess_script(&script2, &MonoExtents, true);
+        let syls2 = out2.line_syllables(&out2.lines[0]);
+        assert_eq!(syls2.len(), 3);
+        assert_eq!(syls2[1].i, 1);
+        assert_eq!(out2.syllable_fx(&syls2[1]), "lead");
+        assert_eq!(out2.syllable_text(&syls2[1]), " a");
+        assert_eq!(syls2[2].i, 2);
+        assert_eq!(out2.syllable_fx(&syls2[2]), "furi_fx");
+        assert_eq!(out2.syllable_highlights(&syls2[2]).len(), 2);
+        assert_eq!(out2.syllable_furigana(&syls2[2]).len(), 1);
     }
 }

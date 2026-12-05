@@ -1,7 +1,7 @@
 use ass_core::{AssEvent, EventKind};
 use karaskel::{TemplateClass, TemplateKind, classify_template_effect};
 
-use crate::{InlineVar, ParsedTemplate, RetimeMode, TemplateSegment};
+use crate::{FastRpnOp, InlineVar, ParsedTemplate, RetimeMode, TemplateSegment};
 
 pub(crate) fn parse_template_line<const FAST: bool>(
     line_index: usize,
@@ -51,6 +51,7 @@ pub(crate) fn parse_template_line<const FAST: bool>(
         fx: mods.fx,
         fxgroup: mods.fxgroup,
         compiled_segments,
+        used_vars: Vec::new(),
     })
 }
 
@@ -310,6 +311,270 @@ fn try_parse_fast_loop_var(raw: &str) -> Option<InlineVar> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FastTok {
+    Num(f64),
+    Var(InlineVar),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    LParen,
+    RParen,
+}
+
+struct FastExprParser<'a> {
+    tokens: &'a [FastTok],
+    pos: usize,
+    rpn: Vec<FastRpnOp>,
+}
+
+impl FastExprParser<'_> {
+    #[inline]
+    fn peek(&self) -> Option<FastTok> {
+        self.tokens.get(self.pos).copied()
+    }
+
+    fn parse_expr(&mut self) -> bool {
+        if !self.parse_term() {
+            return false;
+        }
+        while let Some(tok) = self.peek() {
+            match tok {
+                FastTok::Plus => {
+                    self.pos += 1;
+                    if !self.parse_term() {
+                        return false;
+                    }
+                    self.rpn.push(FastRpnOp::Add);
+                }
+                FastTok::Minus => {
+                    self.pos += 1;
+                    if !self.parse_term() {
+                        return false;
+                    }
+                    self.rpn.push(FastRpnOp::Sub);
+                }
+                _ => break,
+            }
+        }
+        true
+    }
+
+    fn parse_term(&mut self) -> bool {
+        if !self.parse_unary() {
+            return false;
+        }
+        while let Some(tok) = self.peek() {
+            match tok {
+                FastTok::Star => {
+                    self.pos += 1;
+                    if !self.parse_unary() {
+                        return false;
+                    }
+                    self.rpn.push(FastRpnOp::Mul);
+                }
+                FastTok::Slash => {
+                    self.pos += 1;
+                    if !self.parse_unary() {
+                        return false;
+                    }
+                    self.rpn.push(FastRpnOp::Div);
+                }
+                FastTok::Percent => {
+                    self.pos += 1;
+                    if !self.parse_unary() {
+                        return false;
+                    }
+                    self.rpn.push(FastRpnOp::Mod);
+                }
+                _ => break,
+            }
+        }
+        true
+    }
+
+    fn parse_unary(&mut self) -> bool {
+        match self.peek() {
+            // Lua 5.1 rejects unary `+`.
+            Some(FastTok::Plus) => false,
+            Some(FastTok::Minus) => {
+                self.pos += 1;
+                if !self.parse_unary() {
+                    return false;
+                }
+                self.rpn.push(FastRpnOp::Neg);
+                true
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> bool {
+        match self.peek() {
+            Some(FastTok::Num(v)) => {
+                self.pos += 1;
+                self.rpn.push(FastRpnOp::Const(v));
+                true
+            }
+            Some(FastTok::Var(v)) => {
+                self.pos += 1;
+                self.rpn.push(FastRpnOp::Var(v));
+                true
+            }
+            Some(FastTok::LParen) => {
+                self.pos += 1;
+                if !self.parse_expr() {
+                    return false;
+                }
+                if self.peek() == Some(FastTok::RParen) {
+                    self.pos += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Parses pure numeric arithmetic inline expressions (`+ - * / %`, unary `-`, parens, literals,
+/// numeric `$var`s, `j`, `maxj`) into an allocation-free RPN stack for fast Rust evaluation.
+#[allow(clippy::too_many_lines)]
+fn try_parse_fast_expr(raw: &str) -> Option<Vec<FastRpnOp>> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains("--") {
+        return None;
+    }
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut tokens: Vec<FastTok> = Vec::with_capacity(16);
+    let mut i = 0usize;
+    while i < len {
+        let ch = b[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'+' => {
+                tokens.push(FastTok::Plus);
+                i += 1;
+            }
+            b'-' => {
+                tokens.push(FastTok::Minus);
+                i += 1;
+            }
+            b'*' => {
+                tokens.push(FastTok::Star);
+                i += 1;
+            }
+            b'/' => {
+                tokens.push(FastTok::Slash);
+                i += 1;
+            }
+            b'%' => {
+                tokens.push(FastTok::Percent);
+                i += 1;
+            }
+            b'(' => {
+                tokens.push(FastTok::LParen);
+                i += 1;
+            }
+            b')' => {
+                tokens.push(FastTok::RParen);
+                i += 1;
+            }
+            b'$' => {
+                let mut end = i + 1;
+                while end < len && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                    end += 1;
+                }
+                if end == i + 1 {
+                    return None;
+                }
+                let var = InlineVar::from_str_ci(&s[i + 1..end])?;
+                if var.is_string_var() {
+                    return None;
+                }
+                tokens.push(FastTok::Var(var));
+                i = end;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                let start = i;
+                i += 1;
+                while i < len && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                match &s[start..i] {
+                    "j" => tokens.push(FastTok::Var(InlineVar::J)),
+                    "maxj" => tokens.push(FastTok::Var(InlineVar::MaxJ)),
+                    _ => return None,
+                }
+            }
+            b'0'..=b'9' | b'.' => {
+                if ch == b'.' && !b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                let num_start = i;
+                let mut has_dot = false;
+                let mut has_digits = false;
+                while i < len {
+                    if b[i].is_ascii_digit() {
+                        has_digits = true;
+                        i += 1;
+                    } else if b[i] == b'.' && !has_dot {
+                        has_dot = true;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !has_digits {
+                    return None;
+                }
+                if i < len && (b[i] == b'e' || b[i] == b'E') {
+                    i += 1;
+                    if i < len && (b[i] == b'+' || b[i] == b'-') {
+                        i += 1;
+                    }
+                    let exp_start = i;
+                    while i < len && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == exp_start {
+                        return None;
+                    }
+                }
+                if i < len && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                    return None;
+                }
+                let v = s[num_start..i].parse::<f64>().ok()?;
+                if !v.is_finite() {
+                    return None;
+                }
+                tokens.push(FastTok::Num(v));
+            }
+            _ => return None,
+        }
+    }
+
+    if tokens.is_empty() || tokens.len() > 64 {
+        return None;
+    }
+    let mut parser = FastExprParser {
+        tokens: &tokens,
+        pos: 0,
+        rpn: Vec::with_capacity(tokens.len()),
+    };
+    if !parser.parse_expr() || parser.pos != tokens.len() || parser.rpn.len() > 64 {
+        return None;
+    }
+    Some(parser.rpn)
+}
+
 fn push_literal_segment(segs: &mut Vec<TemplateSegment>, s: &str) {
     if let Some(TemplateSegment::Literal(prev)) = segs.last_mut() {
         prev.push_str(s);
@@ -355,6 +620,12 @@ fn parse_template_segments<const FAST: bool>(
                         mode,
                         s_adj,
                         e_adj,
+                    });
+                } else if FAST && let Some(rpn) = try_parse_fast_expr(&raw) {
+                    segs.push(TemplateSegment::FastExpr {
+                        expr_index,
+                        rpn,
+                        raw,
                     });
                 } else {
                     segs.push(TemplateSegment::Expr { expr_index, raw });
