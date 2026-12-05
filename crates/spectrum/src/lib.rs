@@ -310,9 +310,7 @@ impl SpectrumCache {
             DEFAULT_DERIVATION_SCALE
         };
         let gain = 256.0 * scale * inv_fft_sq;
-        let quarter_gain = 0.25 * gain;
-        // Pre-scale window by sqrt(gain) so the FFT output already includes `gain` and unpack
-        // avoids a per-bin multiply (`quarter_gain` becomes `0.25`).
+        // Pre-scale window by sqrt(gain) so the FFT output already includes `gain`.
         let gain_sqrt = gain.sqrt();
         let scaled_window: Vec<f32> = window.iter().map(|&w| w * gain_sqrt).collect();
         // Batch multiple FFTs per `process_with_scratch` call to amortize virtual dispatch while
@@ -351,7 +349,9 @@ impl SpectrumCache {
                                 .zip(x1.iter())
                                 .zip(scaled_window.iter())
                             {
-                                *dst = Complex::new(v0 * w, v1 * w);
+                                let a = if v0.is_finite() { v0 * w } else { 0.0 };
+                                let b = if v1.is_finite() { v1 * w } else { 0.0 };
+                                *dst = Complex::new(a, b);
                             }
                         }
 
@@ -396,7 +396,8 @@ impl SpectrumCache {
                             .zip(samples[s0..s0 + fft_size].iter())
                             .zip(scaled_window.iter())
                         {
-                            *dst = Complex::new(v * w, 0.0);
+                            let clean = if v.is_finite() { v } else { 0.0 };
+                            *dst = Complex::new(clean * w, 0.0);
                         }
                         fft.process_with_scratch(buf, scratch);
 
@@ -407,7 +408,6 @@ impl SpectrumCache {
                         }
                     }
 
-                    let _ = quarter_gain;
                     (
                         TileKey {
                             zoom_level: 0,
@@ -1777,6 +1777,46 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn build_from_mono_sanitizes_nan_and_inf_preserving_1500hz_peak() {
+        let sr = 48_000u32;
+        let len = 16_384usize;
+        let mut samples = Vec::with_capacity(len);
+        for i in 0..len {
+            let phase = 2.0 * std::f32::consts::PI * 1_500.0 * (i as f32) / (sr as f32);
+            samples.push(phase.sin() * 0.6);
+        }
+        // Inject NaN and +/-Inf inside overlapping windows (pair and potential odd tail column).
+        samples[512] = f32::NAN;
+        samples[513] = f32::INFINITY;
+        samples[514] = f32::NEG_INFINITY;
+        samples[len - 10] = f32::NAN;
+
+        let quality = SpectrumQuality::Regular;
+        let cache = SpectrumCache::build_from_mono(&samples, sr, quality, 1.0);
+        let bins = quality.freq_bins();
+        let bin_1500 = ((1_500.0_f64 / 24_000.0) * ((bins - 1) as f64)).round() as usize;
+        let tile = cache
+            .tiles
+            .get(&TileKey {
+                zoom_level: 0,
+                tile_index: 0,
+            })
+            .expect("tile 0");
+        for col in 0..tile.width {
+            let col_slice = &tile.intensities[col * bins..(col + 1) * bins];
+            let peak = col_slice[bin_1500.saturating_sub(1)..=(bin_1500 + 1).min(bins - 1)]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0);
+            assert!(
+                peak > 200,
+                "NaN/Inf wiped column {col} 1500 Hz peak (peak={peak})"
+            );
         }
     }
 }

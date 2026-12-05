@@ -1013,6 +1013,77 @@ fn render_spatial_pass(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryOutcome<T> {
+    Primary(T),
+    Stopped,
+}
+
+fn sleep_interruptible(stop: &AtomicBool, total: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < total {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let rem = total.saturating_sub(start.elapsed());
+        std::thread::sleep(rem.min(Duration::from_millis(10)));
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+fn recover_with_backoff<T, F>(
+    stop: &AtomicBool,
+    mut try_primary: impl FnMut() -> Option<T>,
+    mut try_fallback: impl FnMut(Arc<AtomicBool>) -> Result<F, crate::AudioOutError>,
+    mut wait: impl FnMut(&AtomicBool, Duration) -> bool,
+) -> RecoveryOutcome<T> {
+    const INITIAL_BACKOFF: Duration = Duration::from_millis(20);
+    const MAX_BACKOFF: Duration = Duration::from_millis(250);
+    const FALLBACK_POLL: Duration = Duration::from_millis(25);
+    const MAX_PRIMARY_TRIES: usize = 5;
+
+    let fallback_err = Arc::new(AtomicBool::new(false));
+    loop {
+        let mut backoff = INITIAL_BACKOFF;
+        for _ in 0..MAX_PRIMARY_TRIES {
+            if !wait(stop, backoff) {
+                return RecoveryOutcome::Stopped;
+            }
+            if let Some(reopened) = try_primary() {
+                return RecoveryOutcome::Primary(reopened);
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+
+        fallback_err.store(false, Ordering::Release);
+        match try_fallback(Arc::clone(&fallback_err)) {
+            Ok(fallback_stream) => {
+                while !stop.load(Ordering::Acquire) {
+                    if fallback_err.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !wait(stop, FALLBACK_POLL) {
+                        drop(fallback_stream);
+                        return RecoveryOutcome::Stopped;
+                    }
+                }
+                drop(fallback_stream);
+                if stop.load(Ordering::Acquire) {
+                    return RecoveryOutcome::Stopped;
+                }
+                if !wait(stop, INITIAL_BACKOFF) {
+                    return RecoveryOutcome::Stopped;
+                }
+            }
+            Err(_) => {
+                if !wait(stop, MAX_BACKOFF) {
+                    return RecoveryOutcome::Stopped;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recover_spatial_stream(
     source: &Arc<dyn PcmSource>,
@@ -1024,30 +1095,31 @@ fn recover_spatial_stream(
     act: &mut ActivatedSpatialStream,
     interleaved: &mut Vec<f32>,
 ) -> bool {
-    std::thread::sleep(Duration::from_millis(20));
-    if stop.load(Ordering::Acquire) {
-        return false;
-    }
-    if let Some(reopened) = try_activate_spatial_client(source, bed_gain) {
-        *act = reopened;
-        interleaved.resize(
-            (act.max_frames as usize).saturating_mul(usize::from(act.bed_layout.channels())),
-            0.0,
-        );
-        shared.set_wake_event(act.wake_event as usize);
-        let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = act.event as usize;
-        return true;
-    }
-    if let Ok(cpal_fallback) =
-        crate::open_default_cpal_with_shared(Arc::clone(fallback_source), Arc::clone(shared))
-    {
-        while !stop.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(25));
+    match recover_with_backoff(
+        stop,
+        || try_activate_spatial_client(source, bed_gain),
+        |err_flag| {
+            crate::open_default_cpal_with_error_flag(
+                Arc::clone(fallback_source),
+                Arc::clone(shared),
+                err_flag,
+            )
+        },
+        sleep_interruptible,
+    ) {
+        RecoveryOutcome::Primary(reopened) => {
+            *act = reopened;
+            interleaved.resize(
+                (act.max_frames as usize).saturating_mul(usize::from(act.bed_layout.channels())),
+                0.0,
+            );
+            shared.set_wake_event(act.wake_event as usize);
+            let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = act.event as usize;
+            true
         }
-        drop(cpal_fallback);
+        RecoveryOutcome::Stopped => false,
     }
-    false
 }
 
 fn pump_spatial_pass(
@@ -1604,24 +1676,25 @@ fn recover_low_latency_stream(
 ) -> bool {
     // SAFETY: release old client and clear `wake_event` on `Shared` before recreating.
     unsafe { close_low_latency_resources(act, shared) };
-    std::thread::sleep(Duration::from_millis(20));
-    if stop.load(Ordering::Acquire) {
-        return false;
-    }
-    if let Some(reopened) = try_activate_low_latency(source) {
-        *act = reopened;
-        shared.set_wake_event(act.wake_event as usize);
-        return true;
-    }
-    if let Ok(cpal_fallback) =
-        crate::open_default_cpal_with_shared(Arc::clone(source), Arc::clone(shared))
-    {
-        while !stop.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(25));
+    match recover_with_backoff(
+        stop,
+        || try_activate_low_latency(source),
+        |err_flag| {
+            crate::open_default_cpal_with_error_flag(
+                Arc::clone(source),
+                Arc::clone(shared),
+                err_flag,
+            )
+        },
+        sleep_interruptible,
+    ) {
+        RecoveryOutcome::Primary(reopened) => {
+            *act = reopened;
+            shared.set_wake_event(act.wake_event as usize);
+            true
         }
-        drop(cpal_fallback);
+        RecoveryOutcome::Stopped => false,
     }
-    false
 }
 
 fn flush_idle_and_start(
@@ -1936,5 +2009,81 @@ mod tests {
         assert!(!should_allow_spatial_client(-1, 0, 128, oem_speaker_mask));
         assert!(!should_allow_spatial_client(0, -1, 128, oem_speaker_mask));
         assert!(should_allow_spatial_client(0, 0, 128, oem_speaker_mask));
+    }
+
+    #[test]
+    fn recover_with_backoff_retries_primary_and_reenters_on_fallback_error() {
+        // 1) Transient failure x3, then primary succeeds on 4th attempt with exponential backoff.
+        let stop = AtomicBool::new(false);
+        let mut primary_attempts = 0usize;
+        let mut waits = Vec::new();
+        let outcome = recover_with_backoff(
+            &stop,
+            || {
+                primary_attempts += 1;
+                if primary_attempts >= 4 {
+                    Some(42u32)
+                } else {
+                    None
+                }
+            },
+            |_| Err::<(), _>(crate::AudioOutError::NoDevice),
+            |s, d| {
+                waits.push(d);
+                !s.load(Ordering::Acquire)
+            },
+        );
+        assert_eq!(outcome, RecoveryOutcome::Primary(42));
+        assert_eq!(primary_attempts, 4);
+        assert_eq!(
+            waits,
+            vec![
+                Duration::from_millis(20),
+                Duration::from_millis(40),
+                Duration::from_millis(80),
+                Duration::from_millis(160),
+            ]
+        );
+
+        // 2) Exhausted primary -> opens fallback -> fallback errors -> drops fallback and
+        //    re-enters recovery until primary comes back on the next cycle.
+        let stop2 = AtomicBool::new(false);
+        let mut attempts2 = 0usize;
+        let mut fb_polls = 0usize;
+        let mut fb_opened = 0usize;
+        let fb_err_ref: std::cell::RefCell<Option<Arc<AtomicBool>>> = std::cell::RefCell::new(None);
+        let outcome2 = recover_with_backoff(
+            &stop2,
+            || {
+                attempts2 += 1;
+                if attempts2 == 7 { Some(77u32) } else { None }
+            },
+            |err_flag| {
+                fb_opened += 1;
+                *fb_err_ref.borrow_mut() = Some(Arc::clone(&err_flag));
+                Ok::<(), crate::AudioOutError>(())
+            },
+            |s, _| {
+                fb_polls += 1;
+                if let Some(ref f) = *fb_err_ref.borrow()
+                    && fb_polls >= 8
+                {
+                    f.store(true, Ordering::Release);
+                }
+                !s.load(Ordering::Acquire)
+            },
+        );
+        assert_eq!(outcome2, RecoveryOutcome::Primary(77));
+        assert_eq!(fb_opened, 1);
+
+        // 3) Stop flag interrupts recovery cleanly without hanging.
+        let stop4 = AtomicBool::new(true);
+        let outcome4 = recover_with_backoff(
+            &stop4,
+            || None::<u32>,
+            |_| Err::<(), _>(crate::AudioOutError::NoDevice),
+            |s, _| !s.load(Ordering::Acquire),
+        );
+        assert_eq!(outcome4, RecoveryOutcome::Stopped);
     }
 }

@@ -93,7 +93,7 @@ impl WsolaTimeStretcher {
     #[must_use]
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         let sr = sample_rate.clamp(8_000, 384_000);
-        let ch = channels.clamp(1, 32);
+        let ch = channels.max(1);
         // 20 ms analysis window (even frame count), 10 ms synthesis hop, 5 ms search radius.
         let raw_win = ((sr as usize) * 20 / 1_000).max(64);
         let win_frames = raw_win + (raw_win & 1);
@@ -131,6 +131,22 @@ impl WsolaTimeStretcher {
             has_prev: false,
             ana_pos: 0.0,
         }
+    }
+
+    /// Upper bound on WSOLA algorithmic latency (`syn_hop`) across all non-1.0x speeds.
+    ///
+    /// Unlike [`AudioTimeStretcher::latency_frames`], this never drops to `0` at `1.0x` bypass,
+    /// so downstream FIFO capacities allocated at startup remain sufficient when speed changes
+    /// dynamically on the real-time thread.
+    #[must_use]
+    pub const fn max_latency_frames(&self) -> usize {
+        self.syn_hop
+    }
+
+    /// Maximum input staging capacity (frames) that WSOLA can buffer before synthesizing a hop.
+    #[must_use]
+    pub const fn max_refill_frames(&self) -> usize {
+        self.in_cap_frames
     }
 
     #[inline]
@@ -482,9 +498,9 @@ mod tests {
 
     #[test]
     fn extreme_sample_rate_and_nan_inf_inputs_are_safe() {
-        let s = WsolaTimeStretcher::new(u32::MAX, usize::MAX);
+        let s = WsolaTimeStretcher::new(u32::MAX, 64);
         assert_eq!(s.sample_rate(), 384_000);
-        assert_eq!(s.channels(), 32);
+        assert_eq!(s.channels(), 64);
         let mut s_low = WsolaTimeStretcher::new(0, 0);
         assert_eq!(s_low.sample_rate(), 8_000);
         assert_eq!(s_low.channels(), 1);
@@ -603,6 +619,70 @@ mod tests {
             for &sample in &rendered {
                 assert!(sample.is_finite());
             }
+        }
+    }
+
+    #[test]
+    fn wsola_supports_36_channels_without_clamping() {
+        let ch = 36usize;
+        let mut s = WsolaTimeStretcher::new(48_000, ch);
+        assert_eq!(s.channels(), ch);
+
+        let frames = 1024usize;
+        let mut input = vec![0.0f32; frames * ch];
+        for f in 0..frames {
+            for c in 0..ch {
+                input[f * ch + c] = ((f as f32) * 0.01 + (c as f32) * 0.05).sin() * 0.5;
+            }
+        }
+
+        // 1.0x pass-through must match frame count and samples across all 36 channels.
+        let mut passthrough = vec![0.0f32; frames * ch];
+        let res_1x = s.process(&input, &mut passthrough);
+        assert_eq!(res_1x.input_frames_consumed, frames);
+        assert_eq!(res_1x.output_frames_written, frames);
+        assert_eq!(passthrough, input);
+
+        // 2.0x stretch across 36 channels must finish cleanly without panic or channel mismatch.
+        s.set_speed(2.0);
+        let mut stretched = Vec::new();
+        let mut out_chunk = vec![0.0f32; 512 * ch];
+        let total_frames = 48_000usize;
+        let long_in: Vec<f32> = input
+            .iter()
+            .copied()
+            .cycle()
+            .take(total_frames * ch)
+            .collect();
+        let mut pos = 0usize;
+        while pos < total_frames {
+            let end = (pos + 256).min(total_frames);
+            let res = s.process(&long_in[pos * ch..end * ch], &mut out_chunk);
+            pos += res.input_frames_consumed;
+            stretched.extend_from_slice(&out_chunk[..res.output_frames_written * ch]);
+            if res.input_frames_consumed == 0 && res.output_frames_written == 0 {
+                break;
+            }
+        }
+        assert_eq!(pos, total_frames);
+        let out_frames = stretched.len() / ch;
+        let expected = total_frames / 2;
+        let err = (out_frames as f64 - expected as f64).abs() / expected as f64;
+        assert!(err < 0.05, "unexpected 36ch 2.0x length err {err}");
+    }
+
+    #[test]
+    fn max_latency_and_refill_budget_cover_high_rate_4x() {
+        for sr in [192_000u32, 384_000u32] {
+            let mut s = WsolaTimeStretcher::new(sr, 2);
+            assert_eq!(s.latency_frames(), 0);
+            assert!(
+                s.max_latency_frames() >= (sr as usize) * 10 / 1_000,
+                "max_latency_frames must remain non-zero at 1.0x for {sr} Hz"
+            );
+            assert!(s.max_refill_frames() >= s.max_latency_frames() * 8);
+            s.set_speed(4.0);
+            assert_eq!(s.latency_frames(), s.max_latency_frames());
         }
     }
 }

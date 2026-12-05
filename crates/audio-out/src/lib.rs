@@ -47,7 +47,7 @@ pub use source::{LayoutPcmSource, PcmSource};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use engine::{Engine, Shared, position_at};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -212,12 +212,19 @@ fn build_stream_for_format(
     config: &cpal::StreamConfig,
     engine: Engine,
     shared: Arc<Shared>,
+    error_flag: Option<Arc<AtomicBool>>,
 ) -> Result<cpal::Stream, AudioOutError> {
     match format {
-        cpal::SampleFormat::F32 => build_f32(device, config, engine, shared),
-        cpal::SampleFormat::I16 => build_converted::<i16>(device, config, engine, shared),
-        cpal::SampleFormat::I32 => build_converted::<i32>(device, config, engine, shared),
-        cpal::SampleFormat::U16 => build_converted::<u16>(device, config, engine, shared),
+        cpal::SampleFormat::F32 => build_f32(device, config, engine, shared, error_flag),
+        cpal::SampleFormat::I16 => {
+            build_converted::<i16>(device, config, engine, shared, error_flag)
+        }
+        cpal::SampleFormat::I32 => {
+            build_converted::<i32>(device, config, engine, shared, error_flag)
+        }
+        cpal::SampleFormat::U16 => {
+            build_converted::<u16>(device, config, engine, shared, error_flag)
+        }
         other => Err(AudioOutError::UnsupportedFormat(other.to_string())),
     }
 }
@@ -764,21 +771,7 @@ impl AudioOutput {
     /// Source frame audible right now (fractional), latency and speed compensated.
     #[must_use]
     pub fn position_f64(&self) -> f64 {
-        let snap = self.shared.snapshot();
-        let requested = self.shared.command_seq();
-        let (start, _) = self.shared.command_range();
-        if snap.seq != requested {
-            // The callback has not picked up the latest command yet.
-            return if self.shared_play_requested() {
-                start as f64
-            } else {
-                self.stopped_at.load(Ordering::Relaxed) as f64
-            };
-        }
-        if !snap.playing {
-            return self.stopped_at.load(Ordering::Relaxed) as f64;
-        }
-        position_at(&snap, self.shared.now_ns(), self.src_rate, self.dev_rate)
+        position_f64_from_shared(&self.shared, &self.stopped_at, self.src_rate, self.dev_rate)
     }
 
     /// Source frame audible right now, latency compensated (the master playback clock).
@@ -793,20 +786,7 @@ impl AudioOutput {
     /// `true` while a play range is active and its last frame has not been heard yet.
     #[must_use]
     pub fn is_playing(&self) -> bool {
-        if !self.shared_play_requested() {
-            return false;
-        }
-        let snap = self.shared.snapshot();
-        if snap.seq != self.shared.command_seq() {
-            return true;
-        }
-        let (_, end) = self.shared.command_range();
-        let effective_end = end.min(snap.end);
-        snap.playing && self.position_f64() < (effective_end as f64 - 0.5).max(0.0)
-    }
-
-    fn shared_play_requested(&self) -> bool {
-        self.shared.play_requested()
+        is_playing_from_shared(&self.shared, &self.stopped_at, self.src_rate, self.dev_rate)
     }
 
     /// Output latency of the latest callback (time from writing a frame until it is audible).
@@ -870,8 +850,7 @@ impl OfflineRenderer {
         device_channels: u16,
     ) -> Result<Self, AudioOutError> {
         Ok(Self {
-            engine: Engine::new(source, device_rate.max(1), device_channels)
-                .map_err(|e| AudioOutError::Resampler(e.to_string()))?,
+            engine: Engine::new(source, device_rate.max(1), device_channels)?,
             shared: Shared::new(),
         })
     }
@@ -880,7 +859,8 @@ impl OfflineRenderer {
     /// downmix/pass-through rendering).
     ///
     /// # Errors
-    /// [`AudioOutError::Resampler`] if the rate pair is unsupported.
+    /// [`AudioOutError::Config`] or [`AudioOutError::Resampler`] if channel counts or the rate pair
+    /// are unsupported.
     pub fn new_with_layouts(
         source: Arc<dyn PcmSource>,
         device_rate: u32,
@@ -895,8 +875,7 @@ impl OfflineRenderer {
                 device_channels,
                 src_layout,
                 dev_layout,
-            )
-            .map_err(|e| AudioOutError::Resampler(e.to_string()))?,
+            )?,
             shared: Shared::new(),
         })
     }
@@ -942,6 +921,51 @@ impl OfflineRenderer {
     }
 }
 
+fn position_f64_from_shared(
+    shared: &Shared,
+    stopped_at: &std::sync::atomic::AtomicU64,
+    src_rate: u32,
+    dev_rate: u32,
+) -> f64 {
+    let snap = shared.snapshot();
+    let (requested, start, _, play_req) = shared.command_state();
+    if snap.seq != requested {
+        // The callback has not picked up the latest command yet.
+        return if play_req {
+            start as f64
+        } else {
+            stopped_at.load(Ordering::Relaxed) as f64
+        };
+    }
+    if !snap.playing {
+        return stopped_at.load(Ordering::Relaxed) as f64;
+    }
+    position_at(&snap, shared.now_ns(), src_rate, dev_rate)
+}
+
+fn is_playing_from_shared(
+    shared: &Shared,
+    stopped_at: &std::sync::atomic::AtomicU64,
+    src_rate: u32,
+    dev_rate: u32,
+) -> bool {
+    let (requested, _, end, play_req) = shared.command_state();
+    if !play_req {
+        return false;
+    }
+    let snap = shared.snapshot();
+    if snap.seq != requested {
+        return true;
+    }
+    let effective_end = end.min(snap.end);
+    let pos = if snap.playing {
+        position_at(&snap, shared.now_ns(), src_rate, dev_rate)
+    } else {
+        stopped_at.load(Ordering::Relaxed) as f64
+    };
+    snap.playing && pos < (effective_end as f64 - 0.5).max(0.0)
+}
+
 fn latency_ns(info: &cpal::OutputCallbackInfo) -> u64 {
     let ts = info.timestamp();
     u64::try_from(
@@ -957,6 +981,16 @@ fn open_cpal_stream_with_shared(
     source: Arc<dyn PcmSource>,
     dev_channel_mask: Option<u32>,
     shared: Arc<Shared>,
+) -> Result<(cpal::Stream, OutputInfo), AudioOutError> {
+    open_cpal_stream_with_shared_err(device, source, dev_channel_mask, shared, None)
+}
+
+fn open_cpal_stream_with_shared_err(
+    device: &cpal::Device,
+    source: Arc<dyn PcmSource>,
+    dev_channel_mask: Option<u32>,
+    shared: Arc<Shared>,
+    error_flag: Option<Arc<AtomicBool>>,
 ) -> Result<(cpal::Stream, OutputInfo), AudioOutError> {
     let supported = device
         .default_output_config()
@@ -977,8 +1011,7 @@ fn open_cpal_stream_with_shared(
         config.channels,
         src_layout,
         dev_layout,
-    )
-    .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
+    )?;
     engine.set_end_fade_enabled(true);
     let info = OutputInfo {
         device_name,
@@ -993,16 +1026,26 @@ fn open_cpal_stream_with_shared(
     // Request the minimum low-latency shared-mode buffer (~5 ms) and fall back to WASAPI's
     // default buffer if the driver rejects the fixed size.
     config.buffer_size = select_low_latency_buffer_size(supported_buf, dev_rate);
-    let stream = match build_stream_for_format(device, format, &config, engine, Arc::clone(&shared))
-    {
+    let stream = match build_stream_for_format(
+        device,
+        format,
+        &config,
+        engine,
+        Arc::clone(&shared),
+        error_flag.clone(),
+    ) {
         Ok(s) => s,
         Err(_) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
             config.buffer_size = cpal::BufferSize::Default;
-            let mut fallback_engine =
-                Engine::new_with_layouts(source, dev_rate, config.channels, src_layout, dev_layout)
-                    .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
+            let mut fallback_engine = Engine::new_with_layouts(
+                source,
+                dev_rate,
+                config.channels,
+                src_layout,
+                dev_layout,
+            )?;
             fallback_engine.set_end_fade_enabled(true);
-            build_stream_for_format(device, format, &config, fallback_engine, shared)?
+            build_stream_for_format(device, format, &config, fallback_engine, shared, error_flag)?
         }
         Err(err) => return Err(err),
     };
@@ -1012,9 +1055,10 @@ fn open_cpal_stream_with_shared(
     Ok((stream, info))
 }
 
-pub(crate) fn open_default_cpal_with_shared(
+pub(crate) fn open_default_cpal_with_error_flag(
     source: Arc<dyn PcmSource>,
     shared: Arc<Shared>,
+    error_flag: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, AudioOutError> {
     let host = cpal::default_host();
     let device = host
@@ -1022,7 +1066,8 @@ pub(crate) fn open_default_cpal_with_shared(
         .ok_or(AudioOutError::NoDevice)?;
     let dev_mask = ffi::default_device_channel_mask();
     let source = StereoDownmixSource::wrap_if_multichannel(source);
-    let (stream, _) = open_cpal_stream_with_shared(&device, source, dev_mask, shared)?;
+    let (stream, _) =
+        open_cpal_stream_with_shared_err(&device, source, dev_mask, shared, Some(error_flag))?;
     Ok(stream)
 }
 
@@ -1036,6 +1081,7 @@ fn build_f32(
     config: &cpal::StreamConfig,
     mut engine: Engine,
     shared: Arc<Shared>,
+    error_flag: Option<Arc<AtomicBool>>,
 ) -> Result<cpal::Stream, AudioOutError> {
     let channels = u64::from(config.channels.max(1));
     device
@@ -1048,10 +1094,40 @@ fn build_f32(
                 let busy = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 shared.record_callback(busy, data.len() as u64 / channels);
             },
-            |e| on_error(&e),
+            move |e| {
+                if let Some(ref flag) = error_flag {
+                    flag.store(true, Ordering::Release);
+                }
+                on_error(&e);
+            },
             None,
         )
         .map_err(|e| AudioOutError::Stream(e.to_string()))
+}
+
+fn render_converted_buffer<T>(
+    engine: &mut Engine,
+    shared: &Shared,
+    scratch: &mut Vec<f32>,
+    ch_usize: usize,
+    now: u64,
+    lat: u64,
+    data: &mut [T],
+) where
+    T: cpal::Sample + cpal::FromSample<f32>,
+{
+    let aligned_len = data.len() - (data.len() % ch_usize);
+    if aligned_len == 0 {
+        return;
+    }
+    if scratch.len() < aligned_len {
+        scratch.resize(aligned_len, 0.0);
+    }
+    let buf = &mut scratch[..aligned_len];
+    engine.render(shared, buf, now, lat);
+    for (d, s) in data[..aligned_len].iter_mut().zip(buf.iter()) {
+        *d = <T as cpal::Sample>::from_sample(*s);
+    }
 }
 
 fn build_converted<T>(
@@ -1059,37 +1135,42 @@ fn build_converted<T>(
     config: &cpal::StreamConfig,
     mut engine: Engine,
     shared: Arc<Shared>,
+    error_flag: Option<Arc<AtomicBool>>,
 ) -> Result<cpal::Stream, AudioOutError>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = u64::from(config.channels.max(1));
     let ch_usize = usize::from(config.channels.max(1));
-    // Pre-sized for 200 ms at output channel count (minimum 8 ch); avoids heap allocation in callback.
-    let mut scratch = vec![0.0f32; (48_000 / 5) * ch_usize.max(8)];
+    let rate_usize = usize::try_from(config.sample_rate.max(48_000)).unwrap_or(48_000);
+    // Pre-sized for 200 ms at device sample rate & channel count (minimum 8 ch); avoids heap
+    // allocation on normal callbacks and preserves single-render ClockSnapshot coherence.
+    let mut scratch = vec![0.0f32; (rate_usize / 5) * ch_usize.max(8)];
     device
         .build_output_stream(
             *config,
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                 let t0 = Instant::now();
-                let mut offset = 0usize;
                 let now = shared.now_ns();
                 let lat = latency_ns(info);
-                while offset < data.len() {
-                    let chunk = (data.len() - offset).min(scratch.len());
-                    let aligned = chunk - (chunk % ch_usize);
-                    let n = if aligned > 0 { aligned } else { chunk };
-                    let buf = &mut scratch[..n];
-                    engine.render(&shared, buf, now, lat);
-                    for (d, s) in data[offset..offset + n].iter_mut().zip(buf.iter()) {
-                        *d = <T as cpal::Sample>::from_sample(*s);
-                    }
-                    offset += n;
-                }
+                render_converted_buffer(
+                    &mut engine,
+                    &shared,
+                    &mut scratch,
+                    ch_usize,
+                    now,
+                    lat,
+                    data,
+                );
                 let busy = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 shared.record_callback(busy, data.len() as u64 / channels);
             },
-            |e| on_error(&e),
+            move |e| {
+                if let Some(ref flag) = error_flag {
+                    flag.store(true, Ordering::Release);
+                }
+                on_error(&e);
+            },
             None,
         )
         .map_err(|e| AudioOutError::Stream(e.to_string()))
@@ -1567,5 +1648,84 @@ mod tests {
 
         // Endpoint probe never panics on headless or live hosts.
         let _ = ffi::is_spatial_audio_enabled();
+    }
+
+    #[test]
+    fn build_converted_192khz_i16_single_render_preserves_snapshot_and_resizes_if_needed() {
+        let rate = 192_000u32;
+        let ch = 2u16;
+        let ch_usize = usize::from(ch);
+        let frames = u64::from(rate);
+        let cache =
+            AudioCache::<i16>::new(AudioCacheConfig::new(rate, ch, frames, 16 << 20)).unwrap();
+        let bf = cache.config().block_frames;
+        for b in 0..usize::try_from(frames).unwrap().div_ceil(bf) {
+            let n = bf.min(usize::try_from(frames).unwrap() - b * bf);
+            let mut blk = vec![0i16; n * ch_usize];
+            for i in 0..n {
+                blk[i * 2] = 16_000;
+                blk[i * 2 + 1] = -16_000;
+            }
+            cache.put_block(b, blk.into_boxed_slice()).unwrap();
+        }
+        let src: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo));
+        let mut engine = Engine::new(src, rate, ch).unwrap();
+        let shared = Shared::new();
+        shared.play(0, frames);
+
+        // Callback buffer >200 ms at 192 kHz (0.25 s = 48_000 frames) with initial 200 ms scratch:
+        // must resize once and invoke engine.render ONCE so ClockSnapshot.buffer equals 48_000.
+        let mut scratch = vec![0.0f32; (rate as usize / 5) * ch_usize.max(8)];
+        let cb_frames = (rate as usize) / 4;
+        let mut out_i16 = vec![0i16; cb_frames * ch_usize];
+        render_converted_buffer(
+            &mut engine,
+            &shared,
+            &mut scratch,
+            ch_usize,
+            1_000_000,
+            5_000_000,
+            &mut out_i16,
+        );
+        let snap = shared.snapshot();
+        assert_eq!(snap.buffer, cb_frames as u64);
+        assert_eq!(snap.emitted, 0);
+        assert!(out_i16[0] > 10_000 && out_i16[1] < -10_000);
+        assert!(out_i16[out_i16.len() - 2] > 10_000);
+
+        render_converted_buffer(
+            &mut engine,
+            &shared,
+            &mut scratch,
+            ch_usize,
+            1_250_000_000,
+            5_000_000,
+            &mut out_i16,
+        );
+        let snap2 = shared.snapshot();
+        assert_eq!(snap2.emitted, cb_frames as u64);
+        assert_eq!(snap2.buffer, cb_frames as u64);
+    }
+
+    #[test]
+    fn position_and_is_playing_read_consistent_command_state() {
+        let shared = Arc::new(Shared::new());
+        let stopped_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let w_shared = Arc::clone(&shared);
+        let w_done = Arc::clone(&done);
+        let writer = std::thread::spawn(move || {
+            for i in 1u64..8_000 {
+                let start = i * 1_000;
+                w_shared.play(start, start + 500);
+            }
+            w_done.store(true, Ordering::Release);
+        });
+        while !done.load(Ordering::Acquire) {
+            let pos = position_f64_from_shared(&shared, &stopped_at, 48_000, 48_000);
+            assert!(pos.is_finite() && pos >= 0.0);
+            let _playing = is_playing_from_shared(&shared, &stopped_at, 48_000, 48_000);
+        }
+        writer.join().unwrap();
     }
 }

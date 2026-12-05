@@ -1038,6 +1038,7 @@ impl DialogueTimingController {
                     .clamp(0, max_start);
                 let desired_end = desired_start.saturating_add(dur);
 
+                let in_bounds = |s: i64| (0..=max_start).contains(&s);
                 let (mut winner, raw_start) = if can_snap {
                     let snap_start = snap_index.snap_excluding_kind_max_d(
                         desired_start,
@@ -1049,12 +1050,14 @@ impl DialogueTimingController {
                         Some(&mut self.kf_hint_start),
                         Some(&mut self.bound_hint_start),
                     );
-                    if snap_start.source.is_some() {
+                    let start_ok = snap_start.source.is_some() && in_bounds(snap_start.snapped_ms);
+                    if start_ok {
                         let d_start = snap_start.snapped_ms.abs_diff(desired_start);
                         if d_start == 0 {
                             (snap_start, snap_start.snapped_ms)
                         } else {
-                            // End edge only beats start edge if strictly closer (`d_end < d_start`).
+                            // End edge only beats start edge if strictly closer (`d_end < d_start`)
+                            // AND the resulting start stays within `[0..=max_start]`.
                             let end_max_d = (d_start - 1).min(max_d);
                             let snap_end = snap_index.snap_excluding_kind_max_d(
                                 desired_end,
@@ -1066,8 +1069,9 @@ impl DialogueTimingController {
                                 Some(&mut self.kf_hint_end),
                                 Some(&mut self.bound_hint_end),
                             );
-                            if snap_end.source.is_some() {
-                                (snap_end, snap_end.snapped_ms.saturating_sub(dur))
+                            let end_cand_start = snap_end.snapped_ms.saturating_sub(dur);
+                            if snap_end.source.is_some() && in_bounds(end_cand_start) {
+                                (snap_end, end_cand_start)
                             } else {
                                 (snap_start, snap_start.snapped_ms)
                             }
@@ -1083,10 +1087,17 @@ impl DialogueTimingController {
                             Some(&mut self.kf_hint_end),
                             Some(&mut self.bound_hint_end),
                         );
-                        if snap_end.source.is_some() {
-                            (snap_end, snap_end.snapped_ms.saturating_sub(dur))
+                        let end_cand_start = snap_end.snapped_ms.saturating_sub(dur);
+                        if snap_end.source.is_some() && in_bounds(end_cand_start) {
+                            (snap_end, end_cand_start)
                         } else {
-                            (snap_start, snap_start.snapped_ms)
+                            (
+                                SnapResult {
+                                    snapped_ms: desired_start,
+                                    source: None,
+                                },
+                                desired_start,
+                            )
                         }
                     }
                 } else {
@@ -1693,5 +1704,32 @@ mod tests {
         let cs =
             AssTime::from_ms_rounded(u64::try_from(res.snapped_ms.max(0)).unwrap_or(0)).as_cs();
         assert_eq!(cs, 8807, "88.088 end snap must be 1:28.07, not 1:28.11");
+    }
+
+    #[test]
+    fn drag_both_does_not_let_out_of_bounds_end_snap_discard_valid_start_snap() {
+        let script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.20,0:00:01.20,Default,,0,0,0,,Line 0\n",
+        )
+        .value;
+        let ev = script.events().next().expect("ev").clone();
+        // Keyframes at 15 ms and 999 ms; desired_start = 5 -> start snap=15 (d=10),
+        // end target = 1005 -> closer end snap=999 (d=6), but 999 - 1000 = -1 (< 0)!
+        let snap_idx = SnapIndex::build(&script, &[15, 999]);
+        let mut ctrl = DialogueTimingController::new(TimingControllerConfig::default(), 10_000);
+        ctrl.select_line(0, &ev);
+        ctrl.begin_drag(DragTarget::Both {
+            anchor_offset_ms: 0,
+        });
+        let res = ctrl.update_drag(5, 25, false, &snap_idx);
+        assert_eq!(res.source, Some(SnapSource::Keyframe));
+        assert_eq!(res.snapped_ms, 15);
+        assert_eq!(
+            ctrl.selection_ms(),
+            TimeRangeMs {
+                start_ms: 15,
+                end_ms: 1_015
+            }
+        );
     }
 }

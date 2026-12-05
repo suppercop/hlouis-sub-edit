@@ -62,6 +62,40 @@ impl Default for VadConfig {
     }
 }
 
+impl VadConfig {
+    /// Returns a copy with non-finite float thresholds replaced by defaults and bounded safely.
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let def = Self::default();
+        Self {
+            window_ms: self.window_ms.max(5),
+            hop_ms: self.hop_ms.max(1),
+            min_speech_ms: self.min_speech_ms.max(0),
+            merge_gap_ms: self.merge_gap_ms.max(0),
+            energy_margin_db: if self.energy_margin_db.is_finite() {
+                self.energy_margin_db.max(0.0)
+            } else {
+                def.energy_margin_db
+            },
+            min_energy_db: if self.min_energy_db.is_finite() {
+                self.min_energy_db.clamp(-120.0, 0.0)
+            } else {
+                def.min_energy_db
+            },
+            max_spectral_flatness: if self.max_spectral_flatness.is_finite() {
+                self.max_spectral_flatness.clamp(0.0, 1.0)
+            } else {
+                def.max_spectral_flatness
+            },
+            max_zcr: if self.max_zcr.is_finite() {
+                self.max_zcr.clamp(0.0, 1.0)
+            } else {
+                def.max_zcr
+            },
+        }
+    }
+}
+
 trait PcmSample: Copy {
     fn window_scale() -> f32;
     fn analyze_frame(frame: &[Self], inv_fft_len: f32, inv_zcr_denom: f32) -> (f32, f32);
@@ -420,7 +454,7 @@ pub fn detect_speech_segments_i16(
 fn detect_speech_segments_impl<S: PcmSample>(
     samples: &[S],
     sample_rate: u32,
-    cfg: VadConfig,
+    raw_cfg: VadConfig,
 ) -> Vec<SpeechSegment> {
     // 10 * log10(2) converts log2(mean_sq) directly to 20 * log10(rms).
     const DB_PER_LOG2_POWER: f32 = 10.0 * std::f32::consts::LOG10_2;
@@ -428,6 +462,7 @@ fn detect_speech_segments_impl<S: PcmSample>(
     if samples.is_empty() || sample_rate < 200 {
         return Vec::new();
     }
+    let cfg = raw_cfg.sanitized();
     let sr = sample_rate as usize;
     let hop = (sr.saturating_mul(cfg.hop_ms.max(1)) / 1000).max(1);
     let raw_win = (sr.saturating_mul(cfg.window_ms.max(5)) / 1000).max(64);
@@ -943,5 +978,22 @@ mod tests {
             ..VadConfig::default()
         };
         let _ = detect_speech_segments(&samples, 16_000, huge_cfg);
+    }
+
+    #[test]
+    fn vad_config_nan_or_inf_thresholds_do_not_drop_speech() {
+        let samples = synth_speech_signal(1_600, 16_000, &[(300, 1_100)], 0.005);
+        let baseline = detect_speech_segments(&samples, 16_000, VadConfig::default());
+        assert_eq!(baseline.len(), 1);
+
+        let poisoned = VadConfig {
+            energy_margin_db: f32::NAN,
+            min_energy_db: f32::INFINITY,
+            max_spectral_flatness: f32::NAN,
+            max_zcr: f32::NEG_INFINITY,
+            ..VadConfig::default()
+        };
+        let sanitized = detect_speech_segments(&samples, 16_000, poisoned);
+        assert_eq!(sanitized, baseline);
     }
 }
