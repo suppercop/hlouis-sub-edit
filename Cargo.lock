@@ -2637,6 +2637,7 @@ dependencies = [
  "mlua",
  "template-doctor",
  "thiserror 2.0.21",
+ "ttf-parser",
 ]
 
 [[package]]

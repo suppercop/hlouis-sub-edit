@@ -21,6 +21,7 @@ karaskel = { path = "../karaskel" }
 mlua = { version = "0.12", default-features = false, features = ["vendored"] }
 template-doctor = { path = "../template-doctor" }
 thiserror = "2.0"
+ttf-parser = "0.25.1"
 
 [dev-dependencies]
 criterion.workspace = true
