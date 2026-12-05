@@ -417,8 +417,18 @@ fn set_locale_vi_updates_settings_language_and_modal_close_button_has_no_english
     harness.run();
     assert_eq!(shell.borrow().dialogs.open, None);
 
-    // Auto-Save toggle moved cleanly into File ("Tệp") menu with Vietnamese label.
+    // Auto-Save toggle moved cleanly into Edit ("Chỉnh sửa") menu (and NOT in File "Tệp" menu) with Vietnamese label.
     harness.get_by_label("Tệp").click();
+    harness.run();
+    assert!(harness.query_by_label("Tự động lưu").is_none());
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness
+        .query_all_by_label("Chỉnh sửa")
+        .next()
+        .expect("Chỉnh sửa menu")
+        .click();
     harness.run();
     assert!(harness.query_by_label("Auto-Save").is_none());
     assert!(harness.query_by_label("Tự động lưu").is_some());
@@ -579,14 +589,14 @@ fn file_menu_auto_save_checkbox_syncs_editbox_and_save_on_close_setting() {
     assert!(harness.query_by_label("Auto Save").is_none());
     assert!(harness.query_by_label("Auto-Save").is_none());
 
-    harness.get_by_label("File").click();
+    harness.get_by_label("Edit").click();
     harness.run();
     harness.get_by_label("Auto-Save").click();
     harness.run();
     assert!(!shell.borrow().editbox.auto_save);
     assert!(!shell.borrow().settings.general.save_on_close);
 
-    harness.get_by_label("File").click();
+    harness.get_by_label("Edit").click();
     harness.run();
     harness.get_by_label("Auto-Save").click();
     harness.run();

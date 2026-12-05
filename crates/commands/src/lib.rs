@@ -524,11 +524,6 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
         "subtitle/select/all",
     ),
     (
-        HotkeyContext::Always,
-        KeyChord::from_code(KeyChord::CTRL, b'F' as u16),
-        "edit/find_replace",
-    ),
-    (
         HotkeyContext::Default,
         KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'Z' as u16),
         "edit/redo",
@@ -601,12 +596,12 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     (
         HotkeyContext::Default,
         KeyChord::from_code(KeyChord::CTRL, b'F' as u16),
-        "subtitle/find",
+        "edit/find",
     ),
     (
         HotkeyContext::Default,
         KeyChord::from_code(0, KEY_F3),
-        "subtitle/find/next",
+        "edit/find_next",
     ),
     (
         HotkeyContext::Default,
@@ -1242,24 +1237,27 @@ pub fn default_menus() -> Vec<MenuGroup> {
                 MenuItem::Command("edit/undo"),
                 MenuItem::Command("edit/redo"),
                 MenuItem::Separator,
-                MenuItem::Command("edit/line/cut"),
-                MenuItem::Command("edit/line/copy"),
-                MenuItem::Command("edit/line/paste"),
-                MenuItem::Command("edit/line/paste/over"),
-                MenuItem::Separator,
+                MenuItem::Command("edit/find"),
                 MenuItem::Command("edit/find_replace"),
+                MenuItem::Separator,
+                MenuItem::Command("edit/normalize_tone_marks"),
+                MenuItem::Command("edit/normalize_tone_marks_selection"),
+                MenuItem::Separator,
+                MenuItem::Command("hlouis/select_by_style_dialog"),
+                MenuItem::Command("hlouis/select_by_style"),
+                MenuItem::Command("hlouis/clean_whitespace"),
             ],
         },
         MenuGroup {
             title: "Subtitle",
             items: vec![
                 MenuItem::Command("tool/styles_manager"),
+                MenuItem::Command("tool/styling_assistant"),
+                MenuItem::Command("tool/translation_assistant"),
                 MenuItem::Command("tool/resample"),
                 MenuItem::Separator,
-                MenuItem::Command("edit/line/duplicate"),
-                MenuItem::Command("edit/line/delete"),
                 MenuItem::Command("edit/line/split/by_karaoke"),
-                MenuItem::Command("edit/line/recombine"),
+                MenuItem::Command("subtitle/select/all"),
             ],
         },
         MenuGroup {
@@ -1700,5 +1698,31 @@ mod tests {
                 Some(expected_cmd)
             );
         }
+    }
+
+    #[test]
+    fn ctrl_f_f3_and_ctrl_h_are_separated_cleanly() {
+        let reg = CommandRegistry::new_default();
+        let ctrl_f = KeyChord::from_parts(KeyChord::CTRL, "F").expect("Ctrl+F");
+        let ctrl_h = KeyChord::from_parts(KeyChord::CTRL, "H").expect("Ctrl+H");
+        let f3 = KeyChord::from_parts(0, "F3").expect("F3");
+
+        for ctx in [
+            HotkeyContext::Default,
+            HotkeyContext::SubtitleGrid,
+            HotkeyContext::SubtitleEditBox,
+            HotkeyContext::Video,
+            HotkeyContext::Audio,
+        ] {
+            assert_eq!(reg.lookup(ctx, ctrl_f), Some("edit/find"), "ctx={ctx:?}");
+            assert_eq!(reg.lookup(ctx, f3), Some("edit/find_next"), "ctx={ctx:?}");
+            assert_eq!(
+                reg.lookup(ctx, ctrl_h),
+                Some("edit/find_replace"),
+                "ctx={ctx:?}"
+            );
+        }
+        assert!(reg.get("tool/styling_assistant").is_some());
+        assert!(reg.get("tool/translation_assistant").is_some());
     }
 }

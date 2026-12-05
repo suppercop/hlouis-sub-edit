@@ -1514,3 +1514,77 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
         "expected non-ASCII overflowing rows"
     );
 }
+
+#[test]
+fn all_column_headers_are_left_aligned_at_hx_plus_6() {
+    let mut script = ScriptFile::new_default();
+    let mut ev = AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(300),
+        "Header alignment test line",
+    );
+    ev.set_layer(2);
+    ev.set_name("Alice".to_owned());
+    ev.set_effect("fx".to_owned());
+    script
+        .ensure_events_section_mut()
+        .set_entries(vec![EventEntry::Event(ev)]);
+
+    let mut state = SubtitleGridState {
+        row_height: 22.0,
+        ..Default::default()
+    };
+    state.model.columns.layer = true;
+    state.model.columns.actor = true;
+    state.model.columns.effect = true;
+    state.model.columns.margin_l = true;
+    state.model.columns.margin_r = true;
+    state.model.columns.margin_v = true;
+    state.model.columns.cps = true;
+    state.sync_from_script(&script);
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 320.0));
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut header_positions: Vec<(String, f32)> = Vec::new();
+    let header_max_y = 8.0 + state.row_height;
+    let mut stack: Vec<&Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
+    while let Some(s) = stack.pop() {
+        match s {
+            Shape::Text(ts) if ts.pos.y < header_max_y => {
+                header_positions.push((ts.galley.job.text.clone(), ts.pos.x));
+            }
+            Shape::Vec(v) => stack.extend(v.iter()),
+            _ => {}
+        }
+    }
+
+    let mut vis = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
+    let n = crate::render::compute_vis_cols_for_test(&state, 1280.0 - 16.0, false, &mut vis);
+    assert!(n >= 5, "expected multiple visible columns");
+
+    let header_left = 8.0; // CentralPanel inner margin
+    for &(col, _, x_rel, _col_w) in &vis[..n] {
+        let lbl = cat
+            .get(SubtitleGridState::column_header_key(col))
+            .unwrap_or("Second");
+        let found_x = header_positions
+            .iter()
+            .find(|(txt, _)| txt == lbl)
+            .map_or_else(
+                || panic!("missing header text for column {col:?} ({lbl:?})"),
+                |(_, x)| *x,
+            );
+        let expected_x = header_left + x_rel + 6.0;
+        assert!(
+            (found_x - expected_x).abs() < 0.1,
+            "column {col:?} ({lbl}) header not left-aligned: got x={found_x}, expected hx+6={expected_x}"
+        );
+    }
+}

@@ -25,8 +25,9 @@ pub mod visual_tools_bridge;
 use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile, parse_ass, serialize_ass};
 use ass_tools::{
     FindReplaceOptions, JoinMode, ResampleOptions, SelectLinesOptions, ShiftAffect, ShiftAmount,
-    ShiftDirection, ShiftOptions, ShiftTarget, SplitMode, TppOptions, find_and_replace, join_lines,
-    resample_resolution, select_lines, shift_times, split_line, timing_post_process,
+    ShiftDirection, ShiftOptions, ShiftTarget, SplitMode, TppOptions, find_and_replace_filtering,
+    join_lines, resample_resolution, select_lines, shift_times, split_line,
+    split_selected_by_karaoke, timing_post_process,
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
@@ -1035,6 +1036,8 @@ impl EditorApp {
         self.shell.audio.link_zoom_volume = prev_link;
         self.audio = Some(Box::new(wav));
         self.audio_path = Some(wav_path.to_path_buf());
+        self.rebuild_markers();
+        self.sync_audio_selection_after_attach();
         self.vad_cache.clear();
         self.maybe_kickoff_vad_for_audio();
         Ok(())
@@ -1287,6 +1290,9 @@ impl EditorApp {
                 self.shell.audio.start_snapped_keyframe_ms = None;
                 self.shell.audio.end_snapped_keyframe_ms = None;
                 self.shell.dialogue_timing.select_line(active, ev);
+                if let Some(audio) = self.audio.as_ref() {
+                    audio.request_spectrum_audio(s);
+                }
             }
         }
     }
@@ -1569,20 +1575,45 @@ impl EditorApp {
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("toggle comment", cmd, CommitType::ORDER)?;
             }
-            "subtitle/sort/start" => {
-                let cmd = stable_sort(self.shell.doc.script(), SortKey::Start, false, None)
+            "subtitle/sort/start"
+            | "subtitle/sort/end"
+            | "subtitle/sort/style"
+            | "subtitle/sort/actor"
+            | "subtitle/sort/effect"
+            | "subtitle/sort/layer" => {
+                let key = match cmd_id {
+                    "subtitle/sort/end" => SortKey::End,
+                    "subtitle/sort/style" => SortKey::Style,
+                    "subtitle/sort/actor" => SortKey::Actor,
+                    "subtitle/sort/effect" => SortKey::Effect,
+                    "subtitle/sort/layer" => SortKey::Layer,
+                    _ => SortKey::Start,
+                };
+                let cmd = stable_sort(self.shell.doc.script(), key, false, None)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("sort by start", cmd, CommitType::ORDER)?;
+                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.commit_and_sync("sort all lines", cmd, CommitType::ORDER)?;
+                }
             }
-            "subtitle/sort/end" => {
-                let cmd = stable_sort(self.shell.doc.script(), SortKey::End, false, None)
+            "subtitle/sort/selected/start"
+            | "subtitle/sort/selected/end"
+            | "subtitle/sort/selected/style"
+            | "subtitle/sort/selected/actor"
+            | "subtitle/sort/selected/effect"
+            | "subtitle/sort/selected/layer" => {
+                let key = match cmd_id {
+                    "subtitle/sort/selected/end" => SortKey::End,
+                    "subtitle/sort/selected/style" => SortKey::Style,
+                    "subtitle/sort/selected/actor" => SortKey::Actor,
+                    "subtitle/sort/selected/effect" => SortKey::Effect,
+                    "subtitle/sort/selected/layer" => SortKey::Layer,
+                    _ => SortKey::Start,
+                };
+                let cmd = stable_sort(self.shell.doc.script(), key, false, Some(&sel))
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("sort by end", cmd, CommitType::ORDER)?;
-            }
-            "subtitle/sort/style" => {
-                let cmd = stable_sort(self.shell.doc.script(), SortKey::Style, false, None)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("sort by style", cmd, CommitType::ORDER)?;
+                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.commit_and_sync("sort selected lines", cmd, CommitType::ORDER)?;
+                }
             }
             "subtitle/select/all" => {
                 self.shell.grid.model.select_all();
@@ -1768,10 +1799,22 @@ impl EditorApp {
                 }
             }
             "edit/line/split/by_karaoke" => {
-                let cmd = split_line(self.shell.doc.script(), active, SplitMode::ByKaraoke)
+                let mut sel_set: BTreeSet<usize> = sel.iter().copied().collect();
+                if sel_set.is_empty() {
+                    sel_set.insert(active);
+                }
+                let cmd = split_selected_by_karaoke(self.shell.doc.script(), &sel_set)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
-                    self.commit_and_sync("split line (karaoke)", cmd, CommitType::ORDER)?;
+                    self.commit_and_sync("split lines (karaoke)", cmd, CommitType::ORDER)?;
+                }
+            }
+            "edit/find_next" | "subtitle/find/next" => {
+                self.shell.dialogs.find_status_msg = None;
+                if self.shell.dialogs.models.find_replace.query.is_empty() {
+                    self.shell.dialogs.open = Some(ActiveDialog::Find);
+                } else {
+                    let _ = dialogs_exec::try_run_dialog_command(self, "dialog/find/next")?;
                 }
             }
             "hlouis/select_by_style" => {
@@ -1991,6 +2034,7 @@ impl EditorApp {
                     if let Some(ref mut sec) = self.second_sub {
                         sec.set_active_line_filter(self.shell.grid.model.line_filter());
                     }
+                    dialogs_exec::sync_dialog_on_open(self);
                 }
             }
         }
@@ -2132,8 +2176,12 @@ impl EditorApp {
         if let Some(ref set) = filtered_scope {
             effective_opts.scope = ass_tools::SearchScope::Selected(set);
         }
-        let (cmd, count) = find_and_replace(self.shell.doc.script(), effective_opts)
-            .map_err(|e| AppError::Edit(e.to_string()))?;
+        let (cmd, count) = find_and_replace_filtering(
+            self.shell.doc.script(),
+            effective_opts,
+            self.shell.dialogs.find_skip_comments,
+        )
+        .map_err(|e| AppError::Edit(e.to_string()))?;
         if count > 0 {
             self.commit_and_sync("find and replace", cmd, CommitType::TEXT)?;
         }

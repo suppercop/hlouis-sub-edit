@@ -8,8 +8,8 @@
 //! - True-colour video frame filling the panel cleanly without oversized black margins.
 //! - Dense seek bar with keyframe tick marks and a crisp small slider thumb.
 //! - Classic Aegisub playback row: Play, Play line (`[▶]`), Pause/Stop, `AUTO` scroll toggle,
-//!   time/frame box (`0:05:13.897 - 7526`), offset box (`+3607ms; -23ms`), optional playback-speed
-//!   badge when `speed != 1.0`, and Zoom combo (`Fit`, `12.5%`..`400%`).
+//!   compact time/frame box (`0:05:13.897 - 7526`), offset box (`+3607ms; -23ms`), playback-speed
+//!   combo (`0.25x`..`4x`, default `1x`), and Zoom combo (`Fit`, `12.5%`..`100%`).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -34,7 +34,25 @@ pub use overlay::{
 };
 pub use visual_tools::vector_clip::{VectorClipMode, VectorClipPath};
 
-const ZOOM_PRESETS_TENTHS: &[u16] = &[125, 250, 375, 500, 750, 1000, 1500, 2000, 3000, 4000];
+const ZOOM_PRESETS_TENTHS: &[u16] = &[125, 250, 375, 500, 750, 1000];
+
+/// Returns all fixed zoom preset percentages in tenths of a percent (`12.5%` .. `100%`).
+#[must_use]
+pub const fn zoom_presets_tenths() -> &'static [u16] {
+    ZOOM_PRESETS_TENTHS
+}
+
+const PLAYBACK_SPEED_PRESETS: &[(f64, &str)] = &[
+    (0.25, "0.25x"),
+    (0.5, "0.5x"),
+    (0.75, "0.75x"),
+    (1.0, "1x"),
+    (1.25, "1.25x"),
+    (1.5, "1.5x"),
+    (2.0, "2x"),
+    (3.0, "3x"),
+    (4.0, "4x"),
+];
 
 /// Active visual typesetting tool (matches Aegisub's left video toolbar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,7 +122,7 @@ pub trait VideoFrameSupplier {
 }
 
 /// Action emitted by the video panel controls or visual tool drag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VideoPanelAction {
     PlayToggle,
     PlayLine,
@@ -115,6 +133,7 @@ pub enum VideoPanelAction {
     VisualOverlayEdited,
     ShowVisualHelp,
     SetSecondSubVideo(bool),
+    SetPlaybackSpeed(f64),
 }
 
 /// How the video is scaled inside the panel.
@@ -193,6 +212,70 @@ impl VideoPanelState {
     #[must_use]
     pub fn is_approximate(&self) -> bool {
         self.frame_accuracy == FrameAccuracy::Approximate
+    }
+
+    /// Extra vertical height occupied when an active visual tool renders a sub-toolbar.
+    #[inline]
+    #[must_use]
+    pub const fn extra_subtoolbar_height(&self) -> f32 {
+        if matches!(
+            self.active_tool,
+            ActiveVisualTool::Drag | ActiveVisualTool::RectClip | ActiveVisualTool::VectorClip
+        ) {
+            22.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Sanitized `(video_w, video_h)` in logical video pixels (always `>= 1.0`).
+    #[must_use]
+    pub fn display_video_dims(&self) -> (f32, f32) {
+        let vw = if self.display.video_w.is_finite() {
+            self.display.video_w.max(1.0) as f32
+        } else {
+            1.0
+        };
+        let vh = if self.display.video_h.is_finite() {
+            self.display.video_h.max(1.0) as f32
+        } else {
+            1.0
+        };
+        (vw, vh)
+    }
+
+    /// Effective display aspect ratio of the current video, honoring rotation and SAR overrides.
+    #[must_use]
+    pub fn effective_display_aspect(&self) -> f32 {
+        let (vw, vh) = self.display_video_dims();
+        if self.display.aspect_mode != AspectRatioMode::Default
+            || self.display.rotation != Rotation::Deg0
+        {
+            let eff = self.display.effective_aspect() as f32;
+            if eff.is_finite() && eff > 0.0 {
+                eff
+            } else {
+                vw / vh
+            }
+        } else if self.display_aspect.is_finite() && self.display_aspect > 0.0 {
+            self.display_aspect
+        } else {
+            vw / vh
+        }
+    }
+
+    /// Logical `(width, height)` of the video picture at the current fixed zoom preset, accounting
+    /// for rotation and display aspect ratio.
+    #[must_use]
+    pub fn fixed_zoom_draw_size(&self) -> (f32, f32) {
+        let (vw, vh) = self.display_video_dims();
+        let video_aspect = self.effective_display_aspect();
+        let scale = (f32::from(self.zoom_tenths.clamp(125, 1000)) / 1000.0).max(0.125);
+        let base_h = match self.display.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => vh,
+            Rotation::Deg90 | Rotation::Deg270 => vw,
+        };
+        (base_h * scale * video_aspect, base_h * scale)
     }
 
     /// Switches the active visual tool, finalizing any in-progress overlay drag with a
@@ -672,11 +755,28 @@ fn zoom_label_static(tenths: u16) -> Option<&'static str> {
         500 => Some("50%"),
         750 => Some("75%"),
         1000 => Some("100%"),
-        1500 => Some("150%"),
-        2000 => Some("200%"),
-        3000 => Some("300%"),
-        4000 => Some("400%"),
         _ => None,
+    }
+}
+
+fn speed_label_static(speed: f64) -> Option<&'static str> {
+    let snapped = playback::snap_playback_speed(speed);
+    for &(preset, lbl) in PLAYBACK_SPEED_PRESETS {
+        if (snapped - preset).abs() <= 1e-4 {
+            return Some(lbl);
+        }
+    }
+    None
+}
+
+fn format_speed_combo(speed: f64, scratch: &mut String) -> std::borrow::Cow<'static, str> {
+    if let Some(s) = speed_label_static(speed) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    if format_playback_speed_into(speed, scratch) {
+        std::borrow::Cow::Owned(scratch.clone())
+    } else {
+        std::borrow::Cow::Borrowed("1x")
     }
 }
 
@@ -716,13 +816,16 @@ pub fn format_playback_speed_into(speed: f64, buf: &mut String) -> bool {
     true
 }
 
-fn step_zoom_preset(current: u16, zoom_in: bool) -> u16 {
+/// Steps `current` zoom (in tenths of a percent, e.g. `500` = `50%`) to the next preset up or
+/// down, clamped cleanly to `[125 ..= 1000]` (`12.5% ..= 100%`).
+#[must_use]
+pub fn step_zoom_preset(current: u16, zoom_in: bool) -> u16 {
     if zoom_in {
         ZOOM_PRESETS_TENTHS
             .iter()
             .copied()
             .find(|&z| z > current)
-            .unwrap_or(*ZOOM_PRESETS_TENTHS.last().unwrap_or(&4000))
+            .unwrap_or(*ZOOM_PRESETS_TENTHS.last().unwrap_or(&1000))
     } else {
         ZOOM_PRESETS_TENTHS
             .iter()
@@ -756,14 +859,7 @@ pub fn show_video_panel(
     let total = raw_total.max(1);
 
     let _ = overlay::handle_visual_tool_hotkeys(ui, state);
-    let extra_vclip_h = if matches!(
-        state.active_tool,
-        ActiveVisualTool::Drag | ActiveVisualTool::RectClip | ActiveVisualTool::VectorClip
-    ) {
-        22.0
-    } else {
-        0.0
-    };
+    let extra_vclip_h = state.extra_subtoolbar_height();
     let bottom_bars_h = 44.0 + extra_vclip_h;
     let canvas_h = (ui.available_height() - bottom_bars_h).max(72.0);
     let canvas_w = (ui.available_width() - 28.0).max(120.0);
@@ -903,44 +999,17 @@ pub fn show_video_panel(
         // Main true-colour video canvas filling the panel cleanly at aspect ratio.
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::click_and_drag());
-        let vw = if state.display.video_w.is_finite() {
-            state.display.video_w.max(1.0) as f32
-        } else {
-            1.0
-        };
-        let vh = if state.display.video_h.is_finite() {
-            state.display.video_h.max(1.0) as f32
-        } else {
-            1.0
-        };
-        let video_aspect = if state.display.aspect_mode != AspectRatioMode::Default
-            || state.display.rotation != Rotation::Deg0
-        {
-            let eff = state.display.effective_aspect() as f32;
-            if eff.is_finite() && eff > 0.0 {
-                eff
-            } else {
-                vw / vh
-            }
-        } else if state.display_aspect.is_finite() && state.display_aspect > 0.0 {
-            state.display_aspect
-        } else {
-            vw / vh
-        };
-        let box_aspect = rect.width() / rect.height().max(1.0);
+        let (vw, vh) = state.display_video_dims();
         let (draw_w, draw_h) = if state.zoom_mode == ZoomMode::Fit {
+            let video_aspect = state.effective_display_aspect();
+            let box_aspect = rect.width() / rect.height().max(1.0);
             if box_aspect > video_aspect {
                 (rect.height() * video_aspect, rect.height())
             } else {
                 (rect.width(), rect.width() / video_aspect)
             }
         } else {
-            let scale = (f32::from(state.zoom_tenths.max(125)) / 1000.0).max(0.125);
-            let base_h = match state.display.rotation {
-                Rotation::Deg0 | Rotation::Deg180 => vh,
-                Rotation::Deg90 | Rotation::Deg270 => vw,
-            };
-            (base_h * scale * video_aspect, base_h * scale)
+            state.fixed_zoom_draw_size()
         };
         let video_rect = Rect::from_center_size(rect.center(), Vec2::new(draw_w, draw_h));
         state.last_canvas_rect = rect;
@@ -1153,19 +1222,24 @@ pub fn show_video_panel(
             state.auto_scroll_video = !state.auto_scroll_video;
         }
 
-        let show_speed = format_playback_speed_into(state.playback_speed, &mut state.speed_buf);
-        let speed_w = if show_speed { 38.0 } else { 0.0 };
+        let speed_w = 52.0;
         let second_sub_w = if state.second_sub_switch_visible {
             40.0
         } else {
             0.0
         };
-
-        // Time box and offset box stretch to share the remaining row width; speed, 2nd-sub & zoom stay at right.
         let zoom_w = 58.0;
-        let boxes_w = (ui.available_width() - zoom_w - speed_w - second_sub_w - 14.0).max(96.0);
-        let time_w = (boxes_w * 0.52).max(48.0);
-        let offset_w = (boxes_w - time_w).max(48.0);
+        // Keep time and offset readouts compact (time ~124px, offset ~114px) on wide panels
+        // and shrink proportionally on very narrow panes so Speed & Zoom never get clipped.
+        let avail_boxes = (ui.available_width() - zoom_w - speed_w - second_sub_w - 16.0).max(88.0);
+        let (time_w, offset_w, trailing_gap) = if avail_boxes >= 244.0 {
+            let tw = 124.0_f32;
+            let ow = 114.0_f32;
+            (tw, ow, (avail_boxes - tw - ow).max(0.0))
+        } else {
+            let tw = (avail_boxes * 0.52).max(44.0);
+            (tw, (avail_boxes - tw).max(44.0), 0.0)
+        };
 
         let can_seek = supplier.total_frames() > 1;
         let cur_ms = pb.current_time_ms();
@@ -1246,37 +1320,8 @@ pub fn show_video_panel(
             )
         });
 
-        if show_speed {
-            let (badge_rect, badge_resp) =
-                ui.allocate_exact_size(Vec2::new(speed_w - 2.0, 18.0), Sense::hover());
-            let bp = ui.painter();
-            let warn = rgba(palette.warning);
-            bp.rect_filled(badge_rect, 2.5, with_alpha(warn, 36));
-            bp.rect_stroke(
-                badge_rect,
-                2.5,
-                Stroke::new(1.0, warn),
-                egui::StrokeKind::Inside,
-            );
-            bp.text(
-                badge_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                &state.speed_buf,
-                FontId::proportional(10.5),
-                rgba(palette.text_primary),
-            );
-            if badge_resp.hovered() {
-                let speed_num = state.speed_buf.trim_end_matches('x');
-                if !catalog.format_into(
-                    "status-playback-speed",
-                    &[("speed", speed_num)],
-                    &mut state.speed_tip_buf,
-                ) {
-                    state.speed_tip_buf.clear();
-                    let _ = write!(state.speed_tip_buf, "Playback speed: {}", state.speed_buf);
-                }
-                let _ = badge_resp.on_hover_text(state.speed_tip_buf.as_str());
-            }
+        if trailing_gap > 0.0 {
+            ui.add_space(trailing_gap);
         }
 
         if state.second_sub_switch_visible {
@@ -1310,6 +1355,47 @@ pub fn show_video_panel(
                 state.show_second_sub_on_video = next;
                 action = Some(VideoPanelAction::SetSecondSubVideo(next));
             }
+        }
+
+        let speed_text = format_speed_combo(state.playback_speed, &mut state.speed_buf);
+        let speed_combo = egui::ComboBox::from_id_salt("video_playback_speed_combo")
+            .width(speed_w)
+            .selected_text(RichText::new(speed_text).small())
+            .show_ui(ui, |ui| {
+                for &(spd, lbl) in PLAYBACK_SPEED_PRESETS {
+                    let selected =
+                        (playback::snap_playback_speed(state.playback_speed) - spd).abs() < 1e-4;
+                    if ui.selectable_label(selected, lbl).clicked() {
+                        state.playback_speed = spd;
+                        action = Some(VideoPanelAction::SetPlaybackSpeed(spd));
+                    }
+                }
+            });
+        if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
+            let speed_a11y_label = catalog
+                .get("menu-playback-speed")
+                .unwrap_or("Playback Speed");
+            let speed_cur_val = speed_label_static(state.playback_speed).unwrap_or("1x");
+            ui.ctx()
+                .accesskit_node_builder(speed_combo.response.id, |node| {
+                    node.set_label(speed_a11y_label);
+                    node.set_value(speed_cur_val);
+                });
+        }
+        if speed_combo.response.hovered() {
+            let cur_lbl = speed_label_static(state.playback_speed).unwrap_or("1x");
+            let speed_num = cur_lbl.trim_end_matches('x');
+            if !catalog.format_into(
+                "status-playback-speed",
+                &[("speed", speed_num)],
+                &mut state.speed_tip_buf,
+            ) {
+                state.speed_tip_buf.clear();
+                let _ = write!(state.speed_tip_buf, "Playback speed: {cur_lbl}");
+            }
+            let _ = speed_combo
+                .response
+                .on_hover_text(state.speed_tip_buf.as_str());
         }
 
         let zoom_text = if state.zoom_mode == ZoomMode::Fit {
@@ -1982,5 +2068,66 @@ mod tests {
             },
         );
         out2.textures_delta.clear();
+    }
+
+    #[test]
+    fn zoom_presets_capped_at_100_percent_and_playback_speed_combo_emits_action() {
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        assert_eq!(zoom_presets_tenths(), &[125, 250, 375, 500, 750, 1000]);
+        assert_eq!(step_zoom_preset(1000, true), 1000);
+        assert_eq!(step_zoom_preset(750, true), 1000);
+        assert!(zoom_label_static(1500).is_none());
+        assert!(zoom_label_static(2000).is_none());
+
+        let mut buf = String::new();
+        assert!(format_playback_speed_into(0.25, &mut buf));
+        assert_eq!(buf, "0.25x");
+        assert!(format_playback_speed_into(3.0, &mut buf));
+        assert_eq!(buf, "3x");
+        assert!(format_playback_speed_into(4.0, &mut buf));
+        assert_eq!(buf, "4x");
+
+        let mut state = VideoPanelState::new(1280, 720);
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+        let actions: Rc<RefCell<Vec<VideoPanelAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let actions_ui = actions.clone();
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(720.0, 420.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if let Some(act) =
+                    show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat)
+                {
+                    actions_ui.borrow_mut().push(act);
+                }
+            });
+        harness.run();
+        let speed_combo_node =
+            harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Playback Speed");
+        assert_eq!(
+            speed_combo_node.value().as_deref(),
+            Some("1x"),
+            "default playback speed dropdown must display 1x"
+        );
+        speed_combo_node.click();
+        harness.run();
+        assert!(harness.query_by_label("4x").is_some());
+        harness.get_by_label("4x").click();
+        harness.run();
+        assert!(
+            actions.borrow().iter().any(
+                |a| matches!(a, VideoPanelAction::SetPlaybackSpeed(s) if (*s - 4.0).abs() < 1e-6)
+            ),
+            "expected SetPlaybackSpeed(4.0), got {:?}",
+            *actions.borrow()
+        );
     }
 }

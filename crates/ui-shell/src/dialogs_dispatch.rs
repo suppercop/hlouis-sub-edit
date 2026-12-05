@@ -89,6 +89,9 @@ impl AppShell {
             StyleManagerUiAction::Close => {
                 self.dialogs.open = None;
             }
+            StyleManagerUiAction::Help => {
+                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::StylesManager));
+            }
             StyleManagerUiAction::CopyStyleToOther { style, to_second } => {
                 self.second_sub_ui.pending_copy_style = Some((style, to_second));
             }
@@ -585,6 +588,47 @@ impl AppShell {
             }
             DialogAction::OpenHelp(topic) => {
                 self.dialogs.open = Some(ActiveDialog::Help(*topic));
+            }
+            DialogAction::StylingSetStyle(style_name) => {
+                self.dialogs
+                    .styling_assistant
+                    .set_style_buf
+                    .clone_from(style_name);
+                self.forward_dialog_command("dialog/styling/apply", false);
+            }
+            DialogAction::StylingNextLine => {
+                self.forward_dialog_command("dialog/styling/next", false);
+            }
+            DialogAction::StylingPrevLine => {
+                self.forward_dialog_command("dialog/styling/prev", false);
+            }
+            DialogAction::StylingPlayAudio => {
+                self.forward_dialog_command("dialog/styling/play_audio", false);
+            }
+            DialogAction::StylingPlayVideo => {
+                self.forward_dialog_command("dialog/styling/play_video", false);
+            }
+            DialogAction::TranslationCommitNext(text) => {
+                self.dialogs
+                    .translation_assistant
+                    .translation_buf
+                    .clone_from(text);
+                self.forward_dialog_command("dialog/translation/commit", false);
+            }
+            DialogAction::TranslationNextLine => {
+                self.forward_dialog_command("dialog/translation/next", false);
+            }
+            DialogAction::TranslationPrevLine => {
+                self.forward_dialog_command("dialog/translation/prev", false);
+            }
+            DialogAction::TranslationDeleteCurrentLine => {
+                self.forward_dialog_command("dialog/translation/delete", false);
+            }
+            DialogAction::TranslationPlayAudio => {
+                self.forward_dialog_command("dialog/translation/play_audio", false);
+            }
+            DialogAction::TranslationPlayVideo => {
+                self.forward_dialog_command("dialog/translation/play_video", false);
             }
             DialogAction::UnsavedSave => {
                 self.dialogs.open = None;

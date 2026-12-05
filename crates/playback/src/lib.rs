@@ -19,8 +19,8 @@ pub use stretcher::{AudioTimeStretcher, StretchOutcome, WsolaTimeStretcher};
 
 use keyframes::{TimeType, Timecodes};
 
-/// Supported discrete playback speed multipliers (`0.5x` .. `2.0x`).
-pub const ALLOWED_PLAYBACK_SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+/// Supported discrete playback speed multipliers (`0.25x` .. `4.0x`).
+pub const ALLOWED_PLAYBACK_SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
 /// Default normal-rate playback speed multiplier (`1.0x`).
 pub const DEFAULT_PLAYBACK_SPEED: f64 = 1.0;
@@ -44,14 +44,17 @@ pub fn snap_playback_speed(speed: f64) -> f64 {
     best
 }
 
-/// Maps exact quarter-speed multipliers (`0.5`, `0.75`, `1.0`, `1.25`, `1.5`, `2.0`) to an exact
-/// integer numerator over 4 for drift-free integer nanosecond-to-millisecond conversion.
+/// Maps exact quarter-speed multipliers (`0.25`, `0.5`, `0.75`, `1.0`, `1.25`, `1.5`, `2.0`,
+/// `3.0`, `4.0`) to an exact integer numerator over 4 for drift-free integer
+/// nanosecond-to-millisecond conversion.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 const fn exact_speed_quarters(speed: f64) -> u32 {
     let bits = speed.to_bits();
     if bits == 1.0f64.to_bits() {
         4
+    } else if bits == 0.25f64.to_bits() {
+        1
     } else if bits == 0.5f64.to_bits() {
         2
     } else if bits == 0.75f64.to_bits() {
@@ -62,6 +65,10 @@ const fn exact_speed_quarters(speed: f64) -> u32 {
         6
     } else if bits == 2.0f64.to_bits() {
         8
+    } else if bits == 3.0f64.to_bits() {
+        12
+    } else if bits == 4.0f64.to_bits() {
+        16
     } else {
         0
     }
@@ -425,7 +432,8 @@ impl PlaybackController {
     }
 
     /// Sets the playback speed multiplier, snapping to the nearest value in
-    /// [`ALLOWED_PLAYBACK_SPEEDS`] (`0.5`, `0.75`, `1.0`, `1.25`, `1.5`, `2.0`).
+    /// [`ALLOWED_PLAYBACK_SPEEDS`] (`0.25`, `0.5`, `0.75`, `1.0`, `1.25`, `1.5`, `2.0`, `3.0`,
+    /// `4.0`).
     ///
     /// If called mid-playback, reanchors the media clock at [`Self::current_time_ms`] so the
     /// next [`Self::tick`] resumes smoothly at the new rate with zero discontinuity.
@@ -476,13 +484,13 @@ impl PlaybackController {
         snapped
     }
 
-    /// Steps playback speed up to the next entry in [`ALLOWED_PLAYBACK_SPEEDS`] (max `2.0`).
+    /// Steps playback speed up to the next entry in [`ALLOWED_PLAYBACK_SPEEDS`] (max `4.0`).
     pub fn speed_up(&mut self) -> f64 {
         let next = next_speed_step(self.config.speed, true);
         self.set_speed(next)
     }
 
-    /// Steps playback speed down to the previous entry in [`ALLOWED_PLAYBACK_SPEEDS`] (min `0.5`).
+    /// Steps playback speed down to the previous entry in [`ALLOWED_PLAYBACK_SPEEDS`] (min `0.25`).
     pub fn speed_down(&mut self) -> f64 {
         let next = next_speed_step(self.config.speed, false);
         self.set_speed(next)
@@ -848,7 +856,7 @@ impl PlaybackController {
         if speed_quarters == 4 {
             return (delta_ns / 1_000_000).cast_signed();
         }
-        if speed_quarters != 0 && delta_ns <= u64::MAX / 8 {
+        if speed_quarters != 0 && delta_ns <= u64::MAX / 16 {
             return ((delta_ns * u64::from(speed_quarters)) / 4_000_000).cast_signed();
         }
         Self::elapsed_ms_from_ns_cold(delta_ns, speed, speed_quarters)
@@ -1223,7 +1231,7 @@ fn next_speed_step(current: f64, up: bool) -> f64 {
     let idx = ALLOWED_PLAYBACK_SPEEDS
         .iter()
         .position(|&s| s.to_bits() == snapped.to_bits())
-        .unwrap_or(2);
+        .unwrap_or(3);
     let target_idx = if up {
         (idx + 1).min(ALLOWED_PLAYBACK_SPEEDS.len() - 1)
     } else {
@@ -1672,20 +1680,27 @@ mod tests {
         assert_eq!(pb.speed_up().to_bits(), 1.25f64.to_bits());
         assert_eq!(pb.speed_up().to_bits(), 1.5f64.to_bits());
         assert_eq!(pb.speed_up().to_bits(), 2.0f64.to_bits());
-        assert_eq!(pb.speed_up().to_bits(), 2.0f64.to_bits()); // clamped
+        assert_eq!(pb.speed_up().to_bits(), 3.0f64.to_bits());
+        assert_eq!(pb.speed_up().to_bits(), 4.0f64.to_bits());
+        assert_eq!(pb.speed_up().to_bits(), 4.0f64.to_bits()); // clamped
+        assert_eq!(pb.speed_down().to_bits(), 3.0f64.to_bits());
+        assert_eq!(pb.speed_down().to_bits(), 2.0f64.to_bits());
         assert_eq!(pb.speed_down().to_bits(), 1.5f64.to_bits());
         assert_eq!(pb.reset_speed_at(&clk).to_bits(), 1.0f64.to_bits());
         assert_eq!(pb.speed_down_at(&clk).to_bits(), 0.75f64.to_bits());
         assert_eq!(pb.speed_down_at(&clk).to_bits(), 0.5f64.to_bits());
-        assert_eq!(pb.speed_down_at(&clk).to_bits(), 0.5f64.to_bits()); // clamped
-        assert_eq!(pb.speed_up_at(&clk).to_bits(), 0.75f64.to_bits());
+        assert_eq!(pb.speed_down_at(&clk).to_bits(), 0.25f64.to_bits());
+        assert_eq!(pb.speed_down_at(&clk).to_bits(), 0.25f64.to_bits()); // clamped
+        assert_eq!(pb.speed_up_at(&clk).to_bits(), 0.5f64.to_bits());
 
-        // Invalid speeds snap to 1.0
+        // Invalid speeds snap safely into [0.25 .. 4.0]
         assert_eq!(snap_playback_speed(f64::NAN).to_bits(), 1.0f64.to_bits());
         assert_eq!(snap_playback_speed(-1.0).to_bits(), 1.0f64.to_bits());
         assert_eq!(snap_playback_speed(0.0).to_bits(), 1.0f64.to_bits());
+        assert_eq!(snap_playback_speed(0.1).to_bits(), 0.25f64.to_bits());
         assert_eq!(snap_playback_speed(1.3).to_bits(), 1.25f64.to_bits());
-        assert_eq!(snap_playback_speed(5.0).to_bits(), 2.0f64.to_bits());
+        assert_eq!(snap_playback_speed(2.8).to_bits(), 3.0f64.to_bits());
+        assert_eq!(snap_playback_speed(5.0).to_bits(), 4.0f64.to_bits());
 
         // Sub-ms advance check
         clk.advance_ns(500_000);
@@ -1801,7 +1816,7 @@ mod tests {
             assert_eq!(a.to_bits(), b.to_bits(), "1.0x must be bit-identical");
         }
 
-        // 2. Pitch preservation & duration scaling across all 6 speeds on a 440 Hz sine wave.
+        // 2. Pitch preservation & duration scaling across all 9 speeds on a 440 Hz sine wave.
         let freq = 440.0f64;
         let total_in_frames = 48_000usize; // 1.0 s
         let mut sine = Vec::with_capacity(total_in_frames * ch);

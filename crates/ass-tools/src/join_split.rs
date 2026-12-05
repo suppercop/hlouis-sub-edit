@@ -246,6 +246,27 @@ pub fn join_lines(
     Ok(EditCommand::Batch(cmds))
 }
 
+/// Splits every selected line containing karaoke syllables (`\k`, `\kf`, `\K`, `\ko`, `\kt`)
+/// into separate timed dialogue lines inside one atomic [`EditCommand::Batch`].
+/// Lines without 2+ karaoke pieces are skipped.
+///
+/// # Errors
+/// Returns [`ToolsError`] if any selected index is out of range.
+pub fn split_selected_by_karaoke(
+    script: &ScriptFile,
+    selected: &BTreeSet<usize>,
+) -> Result<EditCommand, ToolsError> {
+    let mut cmds = Vec::new();
+    for &idx in selected.iter().rev() {
+        let cmd = split_line(script, idx, SplitMode::ByKaraoke)?;
+        match cmd {
+            EditCommand::Batch(items) => cmds.extend(items),
+            other => cmds.push(other),
+        }
+    }
+    Ok(EditCommand::Batch(cmds))
+}
+
 /// Splits the event at `index` according to `mode`, returning one atomic [`EditCommand::Batch`].
 /// If the line cannot be split into 2+ pieces (e.g. no `\N` or no karaoke tags), returns an empty batch.
 ///
@@ -815,5 +836,45 @@ mod tests {
         let cmd_noop =
             split_line(&script, 0, SplitMode::AtTime(AssTime::from_cs(100))).expect("noop");
         assert!(matches!(cmd_noop, EditCommand::Batch(v) if v.is_empty()));
+    }
+
+    #[test]
+    fn split_selected_by_karaoke_splits_multiple_lines_atomically_with_undo() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                r"{\k40}Ha{\kf60}na",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "No karaoke here",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(200),
+                AssTime::from_cs(320),
+                r"{\ko50}Yo{\K70}ru",
+            )),
+        ]);
+
+        let sel = BTreeSet::from([0usize, 1, 2]);
+        let cmd = split_selected_by_karaoke(&script, &sel).expect("split multi karaoke");
+        let mut history = UndoHistory::default();
+        history.execute(&mut script, cmd).expect("exec");
+
+        let evs: Vec<_> = script.events().collect();
+        assert_eq!(evs.len(), 5);
+        assert_eq!(evs[0].text(), "Ha");
+        assert_eq!(evs[1].text(), "na");
+        assert_eq!(evs[2].text(), "No karaoke here");
+        assert_eq!(evs[3].text(), "Yo");
+        assert_eq!(evs[4].text(), "ru");
+
+        history.undo(&mut script).expect("undo");
+        assert_eq!(script.events().count(), 3);
+        assert_eq!(script.events().next().unwrap().text(), r"{\k40}Ha{\kf60}na");
+        assert_eq!(script.events().nth(2).unwrap().text(), r"{\ko50}Yo{\K70}ru");
     }
 }

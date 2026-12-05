@@ -34,18 +34,14 @@ fn playback_speed_commands_hotkeys_and_settings_roundtrip() {
         Some("playback/speed_reset")
     );
 
-    // Step up: 1.0 -> 1.25 -> 1.5 -> 2.0 (clamped at 2.0).
-    app.shell.execute_command("playback/speed_up");
-    assert!((app.shell.settings.playback_speed - 1.25).abs() < f64::EPSILON);
-    app.shell.execute_command("playback/speed_up");
-    assert!((app.shell.settings.playback_speed - 1.5).abs() < f64::EPSILON);
-    app.shell.execute_command("playback/speed_up");
-    assert!((app.shell.settings.playback_speed - 2.0).abs() < f64::EPSILON);
-    app.shell.execute_command("playback/speed_up");
-    assert!((app.shell.settings.playback_speed - 2.0).abs() < f64::EPSILON);
+    // Step up: 1.0 -> 1.25 -> 1.5 -> 2.0 -> 3.0 -> 4.0 (clamped at 4.0).
+    for expected in [1.25, 1.5, 2.0, 3.0, 4.0, 4.0] {
+        app.shell.execute_command("playback/speed_up");
+        assert!((app.shell.settings.playback_speed - expected).abs() < f64::EPSILON);
+    }
 
-    // Step down: 2.0 -> 1.5 -> 1.25 -> 1.0 -> 0.75 -> 0.5 (clamped at 0.5).
-    for expected in [1.5, 1.25, 1.0, 0.75, 0.5, 0.5] {
+    // Step down: 4.0 -> 3.0 -> 2.0 -> 1.5 -> 1.25 -> 1.0 -> 0.75 -> 0.5 -> 0.25 (clamped at 0.25).
+    for expected in [3.0, 2.0, 1.5, 1.25, 1.0, 0.75, 0.5, 0.25, 0.25] {
         app.shell.execute_command("playback/speed_down");
         assert!((app.shell.settings.playback_speed - expected).abs() < f64::EPSILON);
     }
