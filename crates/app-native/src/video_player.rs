@@ -1902,6 +1902,8 @@ fn poll_exact_index(
             let frame_numbers_changed = had_packets && !video.verified_frame_numbers_match();
 
             let timeline_unchanged = state.displayed_exact && video.verified_timeline_matches();
+            let preserve_cached_frames =
+                video.verified_timeline_matches() && !frame_numbers_changed;
             let still_indexing = video.is_indexing();
             let pts_ms = state.displayed_pts.unwrap_or(0);
             let mapped = remap_position(
@@ -1911,8 +1913,7 @@ fn poll_exact_index(
                 pts_ms,
                 state.displayed_pts_ns,
             );
-            state.clear_clean_paused();
-            state.discard_lookahead();
+            reconcile_caches_after_upgrade(state, preserve_cached_frames);
             if state.instant_open && frame_numbers_changed {
                 let _ = evt_tx.send(PlayerEvent::VerifiedFrameNumbersChanged);
             }
@@ -2007,6 +2008,13 @@ fn remap_position(
         fallback
     };
     u32::try_from(frame).unwrap_or(u32::MAX)
+}
+
+fn reconcile_caches_after_upgrade(state: &mut WorkerState, preserve_cached_frames: bool) {
+    if !preserve_cached_frames {
+        state.clear_clean_paused();
+        state.discard_lookahead();
+    }
 }
 
 fn manage_preindexer(
@@ -2836,5 +2844,47 @@ mod tests {
         assert!(!file_content.has_events_at(0));
         assert!(file_content.has_events_at(10_500));
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn upgrade_switch_preserves_lookahead_and_clean_cache_only_when_timeline_matches() {
+        let mut state = test_state();
+        let mk_ready = |frame_index: usize| ReadyFrame {
+            generation: state.generation,
+            request: state.frame_request,
+            frame_index,
+            pts_ms: i64::try_from(frame_index * 40).unwrap_or(0),
+            source_pts: Some(i64::try_from(frame_index * 40_000_000).unwrap_or(0)),
+            exact: true,
+            width: 32,
+            height: 32,
+            rgba: vec![0x5A; 32 * 32 * 4],
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.5,
+            render_ms: 0.0,
+        };
+        state.lookahead.push_back(mk_ready(5));
+        state.clean_paused_cache.push_back(CleanPausedFrame {
+            frame_index: 4,
+            source_pts: Some(160_000_000),
+            pts_ms: 160,
+            width: 32,
+            height: 32,
+            rgba: vec![0x3C; 32 * 32 * 4],
+            yuv: None,
+        });
+
+        // Matching timeline preserves active playback lookahead & paused cache (zero stall/drop).
+        reconcile_caches_after_upgrade(&mut state, true);
+        assert_eq!(state.lookahead.len(), 1);
+        assert_eq!(state.clean_paused_cache.len(), 1);
+        assert_eq!(state.buffer_pool.len(), 0);
+
+        // Mismatched timeline invalidates caches and recycles lookahead buffers into the pool.
+        reconcile_caches_after_upgrade(&mut state, false);
+        assert!(state.lookahead.is_empty());
+        assert!(state.clean_paused_cache.is_empty());
+        assert_eq!(state.buffer_pool.len(), 1);
     }
 }

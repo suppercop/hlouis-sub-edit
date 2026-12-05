@@ -40,6 +40,10 @@ const PLAY_START_POLICY: PlayStartWaitPolicy = PlayStartWaitPolicy {
 };
 /// RAM budget of the decoded PCM cache; older blocks spill to a temp file beyond it.
 const CACHE_RAM_BYTES: usize = 160 * 1024 * 1024;
+/// Number of sequential `BLOCK_FRAMES` blocks covering the initial default waveform viewport
+/// (~10.9 s at 48 kHz). Urgent UI refreshes stay active and background `PriorityDecode::preopen`
+/// is deferred through this window so the first waveform paint finishes without contention.
+const INITIAL_WAVEFORM_BLOCKS: usize = 8;
 /// Minimum interval between coalesced `DataChanged` / repaint notifications (~60 Hz).
 const NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(16);
 /// Minimum interval between publishing a fresh `WaveformPyramid` snapshot to the UI.
@@ -600,6 +604,10 @@ impl AudioBlocks {
 
 fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
     out.clear();
+    convert_to_i16_append(bytes, info, out);
+}
+
+fn convert_to_i16_append(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
     let bps = info.bytes_per_sample as usize;
     if bps == 0 {
         return;
@@ -1107,9 +1115,6 @@ fn emit_loaded_and_open_output(
         let _ = decode.tx.send(Msg::OutputReady(Box::new(output)));
         decode.ctx.request_repaint();
     }
-    if let Some(p) = priority {
-        p.preopen();
-    }
     Ok(true)
 }
 
@@ -1127,6 +1132,7 @@ fn fill(
     let mut frame = 0u64;
     let mut ready = false;
     let mut block = 0usize;
+    let mut preopened = false;
     if let Some(p) = priority {
         if decode.cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -1148,9 +1154,7 @@ fn fill(
                 let rem_req = BLOCK_FRAMES - first_got;
                 rem_got = read(first_got as u64, rem_req, &mut bytes)?;
                 if rem_got > 0 {
-                    let mut rem_pcm = Vec::new();
-                    convert_to_i16(&bytes, info, &mut rem_pcm);
-                    pcm.extend_from_slice(&rem_pcm);
+                    convert_to_i16_append(&bytes, info, &mut pcm);
                 }
             }
             blocks.write(0, &pcm, BlockState::Exact)?;
@@ -1187,12 +1191,23 @@ fn fill(
         block += 1;
 
         if ready {
-            decode.notify_data_changed(blocks, block_start..frame, block <= 4);
+            decode.notify_data_changed(
+                blocks,
+                block_start..frame,
+                block <= INITIAL_WAVEFORM_BLOCKS,
+            );
         } else {
             if !emit_loaded_and_open_output(info, blocks, priority, decode)? {
                 return Ok(());
             }
             ready = true;
+        }
+        if !preopened
+            && block >= INITIAL_WAVEFORM_BLOCKS
+            && let Some(p) = priority
+        {
+            preopened = true;
+            p.preopen();
         }
         if got < count {
             break;
@@ -2686,6 +2701,89 @@ mod tests {
         assert_eq!(
             tail[0],
             i16::try_from((STREAM_FIRST_PROVISIONAL_FRAMES % 2000) + 100).unwrap()
+        );
+    }
+
+    #[test]
+    fn streaming_fill_defers_priority_preopen_until_after_initial_viewport_and_marks_10s_urgent() {
+        const BLOCKS: usize = INITIAL_WAVEFORM_BLOCKS + 2;
+        let total = (BLOCKS * BLOCK_FRAMES) as u64;
+        let info = media::AudioInfo {
+            track: 0,
+            sample_rate: 48_000,
+            channels: 1,
+            bits_per_sample: 16,
+            bytes_per_sample: 2,
+            is_float: false,
+            num_samples: total,
+            start_time_s: 0.0,
+            channel_layout: 0,
+            downmix_info: None,
+        };
+        let blocks = prepare_cache(&info).expect("prepare cache");
+        let priority = Arc::new(PriorityDecode::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let decode = DecodeProgress {
+            cancel: &cancel,
+            tx: &tx,
+            ctx: &ctx,
+            spatial_audio: false,
+            notifier: DataNotifier::new(),
+        };
+
+        let mut preopen_observed_before_viewport = false;
+        let mut preopen_observed_at_end = false;
+        let mut read_count = 0usize;
+        fill(
+            &info,
+            &blocks,
+            Some(&priority),
+            &decode,
+            |start, req, out| {
+                read_count += 1;
+                let preopen = priority
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .preopen;
+                if start < (INITIAL_WAVEFORM_BLOCKS * BLOCK_FRAMES) as u64 && preopen {
+                    preopen_observed_before_viewport = true;
+                }
+                preopen_observed_at_end = preopen;
+
+                out.clear();
+                let avail = usize::try_from(total.saturating_sub(start)).unwrap_or(0);
+                let n = req.min(avail);
+                out.resize(n * 2, 0);
+                Ok(n)
+            },
+        )
+        .expect("fill succeeds");
+
+        assert!(read_count > INITIAL_WAVEFORM_BLOCKS);
+        assert!(
+            !preopen_observed_before_viewport,
+            "PriorityDecode::preopen must wait until the initial ~10.9 s waveform viewport finishes"
+        );
+        assert!(
+            preopen_observed_at_end,
+            "PriorityDecode::preopen must arm immediately once INITIAL_WAVEFORM_BLOCKS finish"
+        );
+
+        let data_changes: Vec<std::ops::Range<u64>> = rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                Msg::DataChanged(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        // Every block inside INITIAL_WAVEFORM_BLOCKS sends an urgent un-throttled update.
+        assert!(
+            data_changes.len() >= INITIAL_WAVEFORM_BLOCKS,
+            "expected urgent DataChanged per initial block, got {}",
+            data_changes.len()
         );
     }
 }

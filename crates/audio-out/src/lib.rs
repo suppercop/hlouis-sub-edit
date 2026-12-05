@@ -222,6 +222,113 @@ fn build_stream_for_format(
     }
 }
 
+/// Stack buffer capacity (in `f32` samples) for lock-free, allocation-free `>2ch -> Stereo`
+/// downmixing inside standard WASAPI `read_f32` (`160 * 24 = 3840` floats = 15 KiB).
+const DOWNMIX_STACK_SAMPLES: usize = 160 * layout::MAX_MIX_CHANNELS;
+
+/// Adapts a multichannel (`> 2` ch) [`PcmSource`] to balanced `FFmpeg` `libswresample`-normalized
+/// [`ChannelLayout::Stereo`] using a stack scratch buffer (zero heap allocations on the audio
+/// thread). When routed to a `> 2` ch WASAPI virtual bed (e.g. Dolby Atmos for Speakers 7.1 bed),
+/// `Engine` places `[L, R]` directly on `FL/FR` and zeros channels `2..dev_ch` identically to stereo
+/// playback.
+struct StereoDownmixSource {
+    inner: Arc<dyn PcmSource>,
+    mixer: ChannelMixer,
+    src_ch: usize,
+}
+
+impl StereoDownmixSource {
+    fn wrap_if_multichannel(source: Arc<dyn PcmSource>) -> Arc<dyn PcmSource> {
+        let ch = usize::from(source.channels());
+        if ch <= 2 || ch > DOWNMIX_STACK_SAMPLES {
+            return source;
+        }
+        let src_layout = source.channel_layout();
+        let layout_ch = usize::from(src_layout.channels());
+        if layout_ch != ch {
+            // Preserve exact frame stride when a custom source reports non-matching layout metadata.
+            let fallback = ChannelLayout::from_channel_count(source.channels());
+            let mixer = ChannelMixer::new_with_downmix(
+                fallback,
+                ChannelLayout::Stereo,
+                source.downmix_levels(),
+            );
+            return Arc::new(Self {
+                inner: source,
+                mixer,
+                src_ch: ch,
+            });
+        }
+        let mixer = ChannelMixer::new_with_downmix(
+            src_layout,
+            ChannelLayout::Stereo,
+            source.downmix_levels(),
+        );
+        Arc::new(Self {
+            inner: source,
+            mixer,
+            src_ch: ch,
+        })
+    }
+}
+
+impl PcmSource for StereoDownmixSource {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        2
+    }
+
+    fn total_frames(&self) -> u64 {
+        self.inner.total_frames()
+    }
+
+    fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+        let out_frames = out.len() / 2;
+        if out_frames == 0 || self.src_ch == 0 || self.src_ch > DOWNMIX_STACK_SAMPLES {
+            return 0;
+        }
+        let mut scratch = [0.0f32; DOWNMIX_STACK_SAMPLES];
+        let chunk_frames = DOWNMIX_STACK_SAMPLES / self.src_ch;
+        let mut done = 0usize;
+        while done < out_frames {
+            let want = (out_frames - done).min(chunk_frames);
+            let got = self
+                .inner
+                .read_f32(
+                    start_frame + done as u64,
+                    &mut scratch[..want * self.src_ch],
+                )
+                .min(want);
+            if got == 0 {
+                break;
+            }
+            let mut gain = 1.0f32;
+            self.mixer.mix_frames(
+                &scratch[..got * self.src_ch],
+                &mut out[done * 2..(done + got) * 2],
+                &mut gain,
+                0.0,
+            );
+            done += got;
+            if got < want {
+                break;
+            }
+        }
+        done
+    }
+
+    fn channel_layout(&self) -> ChannelLayout {
+        ChannelLayout::Stereo
+    }
+
+    fn downmix_levels(&self) -> DownmixLevels {
+        DownmixLevels::default()
+    }
+}
+
 impl AudioOutput {
     /// Opens the default output device of the default host (WASAPI on Windows) in shared mode
     /// with its mix format and the smallest shared-mode buffer (with default [`OutputOptions`]).
@@ -272,8 +379,10 @@ impl AudioOutput {
             });
         }
 
+        let wasapi_source = StereoDownmixSource::wrap_if_multichannel(source);
+
         if let Some((low_lat, linfo)) =
-            ffi::WasapiLowLatencyStream::try_open(Arc::clone(&source), Arc::clone(&shared))
+            ffi::WasapiLowLatencyStream::try_open(Arc::clone(&wasapi_source), Arc::clone(&shared))
         {
             let info = OutputInfo {
                 device_name: "Windows WASAPI Low-Latency".to_owned(),
@@ -300,7 +409,7 @@ impl AudioOutput {
             .ok_or(AudioOutError::NoDevice)?;
         let dev_mask = ffi::default_device_channel_mask();
         let (stream, info) =
-            open_cpal_stream_with_shared(&device, source, dev_mask, Arc::clone(&shared))?;
+            open_cpal_stream_with_shared(&device, wasapi_source, dev_mask, Arc::clone(&shared))?;
         let dev_rate = info.device_rate;
         Ok(Self {
             backend: OutputBackend::Cpal(stream),
@@ -330,6 +439,7 @@ impl AudioOutput {
     ) -> Result<Self, AudioOutError> {
         let shared = Arc::new(Shared::new());
         let src_rate = source.sample_rate().max(1);
+        let source = StereoDownmixSource::wrap_if_multichannel(source);
         let (stream, info) =
             open_cpal_stream_with_shared(device, source, dev_channel_mask, Arc::clone(&shared))?;
         let dev_rate = info.device_rate;
@@ -677,6 +787,7 @@ pub(crate) fn open_default_cpal_with_shared(
         .default_output_device()
         .ok_or(AudioOutError::NoDevice)?;
     let dev_mask = ffi::default_device_channel_mask();
+    let source = StereoDownmixSource::wrap_if_multichannel(source);
     let (stream, _) = open_cpal_stream_with_shared(&device, source, dev_mask, shared)?;
     Ok(stream)
 }
@@ -748,4 +859,160 @@ where
             None,
         )
         .map_err(|e| AudioOutError::Stream(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audio_cache::{AudioCache, AudioCacheConfig};
+
+    fn make_surround_source(
+        sr: u32,
+        frames: usize,
+        layout: ChannelLayout,
+        levels: DownmixLevels,
+    ) -> Arc<dyn PcmSource> {
+        let ch = layout.channels();
+        let ch_usize = usize::from(ch);
+        let cache =
+            AudioCache::<i16>::new(AudioCacheConfig::new(sr, ch, frames as u64, 16 << 20)).unwrap();
+        let mut block = Vec::with_capacity(frames * ch_usize);
+        for f in 0..frames {
+            let t = f as f64 / f64::from(sr);
+            let tau = 2.0 * std::f64::consts::PI;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                // Identical harmonic beds on paired L/R channels so L/R balance must be 0.000 dB,
+                // strong center dialogue on FC (ch 2), and hot LFE (ch 3) that must stay excluded.
+                let fl = (0.30 * (tau * 220.0 * t).sin() * 32_767.0) as i16;
+                let fr = (0.30 * (tau * 220.0 * t).sin() * 32_767.0) as i16;
+                let fc = (0.45 * (tau * 440.0 * t).sin() * 32_767.0) as i16;
+                let lfe = (0.80 * (tau * 50.0 * t).sin() * 32_767.0) as i16;
+                let sl = (0.20 * (tau * 660.0 * t).sin() * 32_767.0) as i16;
+                let sr_s = (0.20 * (tau * 660.0 * t).sin() * 32_767.0) as i16;
+                block.extend_from_slice(&[fl, fr, fc, lfe, sl, sr_s]);
+                if ch_usize == 8 {
+                    let bl = (0.15 * (tau * 550.0 * t).sin() * 32_767.0) as i16;
+                    let br = (0.15 * (tau * 550.0 * t).sin() * 32_767.0) as i16;
+                    block.extend_from_slice(&[bl, br]);
+                }
+            }
+        }
+        cache.put_block(0, block.into_boxed_slice()).unwrap();
+        Arc::new(LayoutPcmSource::with_downmix(
+            Arc::new(cache),
+            layout,
+            levels,
+        ))
+    }
+
+    #[test]
+    fn stereo_downmix_source_renders_identical_balanced_fl_fr_across_2ch_and_8ch_endpoints() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 4_800;
+        let eac3 = DownmixLevels {
+            center_mix_level: 10.0f32.powf(-4.5 / 20.0),
+            surround_mix_level: 0.5,
+            lfe_mix_level: 0.0,
+        };
+
+        for layout in [
+            ChannelLayout::Layout5Point1Side,
+            ChannelLayout::Layout5Point1,
+            ChannelLayout::Layout7Point1,
+        ] {
+            for levels in [DownmixLevels::default(), eac3] {
+                let raw_src = make_surround_source(SR, FRAMES, layout, levels);
+                let wrapped = StereoDownmixSource::wrap_if_multichannel(Arc::clone(&raw_src));
+                assert_eq!(wrapped.channels(), 2);
+                assert_eq!(wrapped.channel_layout(), ChannelLayout::Stereo);
+
+                // Direct 2ch endpoint (Spatial Off on 2ch speaker) vs 8ch 7.1 virtual bed
+                // (Dolby Atmos for Speakers exposing 8ch shared-mode WASAPI format).
+                let mut dev2 = OfflineRenderer::new_with_layouts(
+                    Arc::clone(&raw_src),
+                    SR,
+                    2,
+                    layout,
+                    ChannelLayout::Stereo,
+                )
+                .unwrap();
+                let mut dev8 = OfflineRenderer::new_with_layouts(
+                    Arc::clone(&wrapped),
+                    SR,
+                    8,
+                    wrapped.channel_layout(),
+                    ChannelLayout::Layout7Point1,
+                )
+                .unwrap();
+                dev2.play(0, FRAMES as u64);
+                dev8.play(0, FRAMES as u64);
+
+                let mut out2 = vec![0.0f32; FRAMES * 2];
+                let mut out8 = vec![0.0f32; FRAMES * 8];
+                dev2.render(&mut out2);
+                dev8.render(&mut out8);
+
+                let (mut l2_sq, mut r2_sq, mut l8_sq, mut r8_sq) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                for f in 0..FRAMES {
+                    let l2 = out2[f * 2];
+                    let r2 = out2[f * 2 + 1];
+                    let l8 = out8[f * 8];
+                    let r8 = out8[f * 8 + 1];
+                    assert!(
+                        (l8 - l2).abs() < 1e-6 && (r8 - r2).abs() < 1e-6,
+                        "{layout:?} frame {f} diverged: 2ch=({l2},{r2}) vs 8ch=({l8},{r8})"
+                    );
+                    assert_eq!(&out8[f * 8 + 2..f * 8 + 8], &[0.0; 6]);
+                    l2_sq += f64::from(l2) * f64::from(l2);
+                    r2_sq += f64::from(r2) * f64::from(r2);
+                    l8_sq += f64::from(l8) * f64::from(l8);
+                    r8_sq += f64::from(r8) * f64::from(r8);
+                }
+
+                let rms2 = (f64::midpoint(l2_sq, r2_sq) / FRAMES as f64).sqrt();
+                let rms8 = (f64::midpoint(l8_sq, r8_sq) / FRAMES as f64).sqrt();
+                let diff_db = 20.0 * (rms8 / rms2).log10().abs();
+                let lr8_db = 20.0 * (l8_sq.sqrt() / r8_sq.sqrt()).log10().abs();
+                assert!(
+                    diff_db < 1e-4,
+                    "{layout:?} 2ch vs 8ch loudness diff {diff_db} dB"
+                );
+                assert!(lr8_db < 1e-4, "{layout:?} L/R imbalance {lr8_db} dB");
+            }
+        }
+
+        // Stereo and Mono sources must pass through unwrapped with 0 overhead.
+        let mono_src = Arc::new(
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 1, FRAMES as u64, 1 << 20)).unwrap(),
+        ) as Arc<dyn PcmSource>;
+        assert_eq!(
+            StereoDownmixSource::wrap_if_multichannel(Arc::clone(&mono_src)).channels(),
+            1
+        );
+        let stereo_src = Arc::new(
+            AudioCache::<i16>::new(AudioCacheConfig::new(SR, 2, FRAMES as u64, 1 << 20)).unwrap(),
+        ) as Arc<dyn PcmSource>;
+        assert_eq!(
+            StereoDownmixSource::wrap_if_multichannel(Arc::clone(&stereo_src)).channels(),
+            2
+        );
+    }
+
+    #[test]
+    fn stereo_downmix_source_chunks_exceeding_stack_window_and_handles_short_reads() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 1_500;
+        let src = make_surround_source(
+            SR,
+            FRAMES,
+            ChannelLayout::Layout5Point1Side,
+            DownmixLevels::default(),
+        );
+        let wrapped = StereoDownmixSource::wrap_if_multichannel(Arc::clone(&src));
+        let mut out = vec![0.0f32; 2_000 * 2];
+        let got = wrapped.read_f32(0, &mut out);
+        assert_eq!(got, 1_500);
+        assert!(out[..1_500 * 2].iter().any(|&v| v.abs() > 0.01));
+    }
 }

@@ -6,14 +6,35 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+struct WakeHook {
+    queued: Arc<AtomicBool>,
+    signal: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for WakeHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WakeHook")
+            .field("queued", &self.queued.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl WakeHook {
+    fn claim(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        (!self.queued.swap(true, Ordering::AcqRel)).then(|| Arc::clone(&self.signal))
+    }
+}
 
 #[derive(Debug, Default)]
 struct ActivityState {
     latest: Option<Instant>,
     playing: bool,
     playback_marker: Option<std::os::windows::io::OwnedHandle>,
+    wake: Option<WakeHook>,
 }
 
 /// Foreground signals shared with the verification monitor.
@@ -33,10 +54,15 @@ impl std::fmt::Debug for VerifyActivity {
 
 impl VerifyActivity {
     pub fn note(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .latest = Some(Instant::now());
+        let now = Instant::now();
+        let wake = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.latest = Some(now);
+            state.wake.as_ref().and_then(WakeHook::claim)
+        };
+        if let Some(signal) = wake {
+            signal();
+        }
     }
 
     /// Returns the shared [`crate::SceneTap`] associated with this verifier activity handle.
@@ -46,19 +72,43 @@ impl VerifyActivity {
     }
 
     pub fn set_playing(&self, playing: bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.playing == playing {
-            return;
-        }
-        state.playing = playing;
-        if playing {
-            match crate::ffi::win::open_playback_marker() {
-                Ok(marker) => state.playback_marker = Some(marker),
-                Err(err) => eprintln!("cannot coordinate verifier with editor playback: {err}"),
+        let wake = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.playing == playing {
+                return;
             }
-        } else {
-            state.playback_marker = None;
+            state.playing = playing;
+            if playing {
+                match crate::ffi::win::open_playback_marker() {
+                    Ok(marker) => state.playback_marker = Some(marker),
+                    Err(err) => eprintln!("cannot coordinate verifier with editor playback: {err}"),
+                }
+            } else {
+                state.playback_marker = None;
+            }
+            state.wake.as_ref().and_then(WakeHook::claim)
+        };
+        if let Some(signal) = wake {
+            signal();
         }
+    }
+
+    pub(crate) fn install_wake_hook(
+        &self,
+        queued: Arc<AtomicBool>,
+        signal: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wake = Some(WakeHook { queued, signal });
+    }
+
+    pub(crate) fn clear_wake_hook(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wake = None;
     }
 
     pub(crate) fn other_editors_playing(&self) -> bool {
@@ -413,5 +463,41 @@ mod tests {
             recommended_verify_threads(1280, 720, VideoCodecClass::Other, 0),
             1
         );
+    }
+
+    #[test]
+    fn activity_wake_hook_fires_and_coalesces_immediately() {
+        use std::sync::atomic::AtomicUsize;
+
+        let activity = VerifyActivity::default();
+        let queued = Arc::new(AtomicBool::new(false));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        activity.install_wake_hook(
+            Arc::clone(&queued),
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+
+        // Rapid burst coalesces into a single wake until the consumer clears `queued`.
+        activity.note();
+        activity.note();
+        activity.note();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+
+        queued.store(false, Ordering::Release);
+        activity.set_playing(true);
+        activity.set_playing(true); // Duplicate state must not wake again.
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+
+        queued.store(false, Ordering::Release);
+        activity.set_playing(false);
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+
+        activity.clear_wake_hook();
+        queued.store(false, Ordering::Release);
+        activity.note();
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
     }
 }

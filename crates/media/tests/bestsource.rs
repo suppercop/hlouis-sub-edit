@@ -1372,3 +1372,432 @@ fn open_cached_only_eager_d3d11_interoperates_with_sw_fallback() {
         );
     }
 }
+
+fn probe_sorted_packet_pts_ms(path: &Path) -> Vec<i64> {
+    let exe = tool("ffprobe", "HLOUIS_FFPROBE").expect("ffprobe");
+    let out = Command::new(exe)
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args(["packet=pts_time", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("spawn ffprobe");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut pts_ms: Vec<i64> = text
+        .lines()
+        .filter_map(|line| {
+            let secs: f64 = line.trim().parse().ok()?;
+            #[allow(clippy::cast_possible_truncation)]
+            Some((secs * 1_000.0).round() as i64)
+        })
+        .collect();
+    pts_ms.sort_unstable();
+    pts_ms
+}
+
+fn interleaved_bytes_to_f32(raw: &[u8], info: &media::AudioInfo) -> Vec<f32> {
+    if info.is_float && info.bytes_per_sample == 4 {
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect()
+    } else if !info.is_float && info.bytes_per_sample == 2 {
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| f32::from(i16::from_le_bytes(c)) / 32_768.0)
+            .collect()
+    } else {
+        panic!(
+            "unsupported test audio sample format: float={} bps={}",
+            info.is_float, info.bytes_per_sample
+        );
+    }
+}
+
+fn best_alignment_and_corr(
+    reference: &[f32],
+    target_sample: usize,
+    clip: &[f32],
+    channels: usize,
+) -> (isize, f64) {
+    let probe_frames = clip.len() / channels;
+    let max_lag = 256isize;
+    let mut best_lag = 0isize;
+    let mut best_corr = f64::NEG_INFINITY;
+    for lag in -max_lag..=max_lag {
+        let Some(ref_start) = target_sample.checked_add_signed(lag) else {
+            continue;
+        };
+        if ref_start + probe_frames > reference.len() / channels {
+            continue;
+        }
+        let ref_slice = &reference[ref_start * channels..(ref_start + probe_frames) * channels];
+        let mut dot = 0.0f64;
+        let mut norm_a = 0.0f64;
+        let mut norm_b = 0.0f64;
+        for (&a, &b) in ref_slice.iter().zip(clip.iter()) {
+            let af = f64::from(a);
+            let bf = f64::from(b);
+            dot += af * bf;
+            norm_a += af * af;
+            norm_b += bf * bf;
+        }
+        let denom = (norm_a * norm_b).sqrt();
+        if denom > 1e-9 {
+            let corr = dot / denom;
+            if corr > best_corr {
+                best_corr = corr;
+                best_lag = lag;
+            }
+        }
+    }
+    (best_lag, best_corr)
+}
+
+fn assert_multitrack_packet_scan(dir: &Path, name: &str, extra_args: &[&str]) {
+    let clip = dir.join(name);
+    let mut args = vec![
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=30:duration=6",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=6",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:sample_rate=48000:duration=6",
+    ];
+    args.extend_from_slice(extra_args);
+    args.push(clip.to_str().expect("clip path"));
+    run_ffmpeg(&args);
+
+    let expected_kf = probe_keyframes(&clip);
+    let expected_pts_ms = probe_sorted_packet_pts_ms(&clip);
+    assert_eq!(expected_pts_ms.len(), 180, "{name} ffprobe frame count");
+    assert_eq!(
+        expected_kf,
+        [0, 30, 60, 90, 120, 150],
+        "{name} ffprobe keyframes"
+    );
+
+    let store = IndexStore::new(dir.join(format!("idx-{name}")), 8 * 1024 * 1024);
+    let opts = HybridOptions {
+        fast: FastOpen::Quick,
+        instant_open: true,
+        index_audio: false,
+        store: Some(store),
+        ..HybridOptions::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut hybrid =
+        HybridVideo::open(&clip, &opts, &cancel, |_, _| {}).expect("quick open multitrack");
+    let start = std::time::Instant::now();
+    while !hybrid.poll_packet_map().expect("poll packet scan") {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(15),
+            "{name} packet scan timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert!(hybrid.is_frame_exact(), "{name} exact after scan");
+    assert_eq!(hybrid.info().num_frames, 180, "{name} scanned frame count");
+    assert_eq!(hybrid.info().keyframes, expected_kf, "{name} keyframes");
+
+    let scanned = hybrid.time_map().expect("scanned time map").clone();
+    assert_eq!(scanned.pts_ns.len(), expected_pts_ms.len());
+    for (idx, (&pts_ns, &ref_ms)) in scanned
+        .pts_ns
+        .iter()
+        .zip(expected_pts_ms.iter())
+        .enumerate()
+    {
+        let got_ms = (pts_ns + 500_000) / 1_000_000;
+        assert!(
+            (got_ms - ref_ms).abs() <= 1,
+            "{name} frame {idx}: scanned={got_ms} ms vs ffprobe={ref_ms} ms"
+        );
+    }
+
+    assert!(matches!(hybrid.wait_upgrade(), UpgradeStatus::Switched));
+    assert!(
+        scanned.agrees_with(hybrid.time_map().expect("verified time map")),
+        "{name} scan vs verified time map agreement"
+    );
+}
+
+#[test]
+fn packet_scan_discards_non_video_streams_and_matches_ffprobe_on_multitrack_mkv_and_mp4() {
+    if ffmpeg().is_none() || tool("ffprobe", "HLOUIS_FFPROBE").is_none() {
+        return;
+    }
+    let dir = work_dir().join("packet-scan-multitrack");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+
+    for (name, extra_args) in [
+        (
+            "multitrack.mkv",
+            &[
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-c:v",
+                "libopenh264",
+                "-g",
+                "30",
+                "-c:a:0",
+                "flac",
+                "-c:a:1",
+                "aac",
+            ][..],
+        ),
+        (
+            "multitrack.mp4",
+            &[
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "libopenh264",
+                "-g",
+                "30",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+            ][..],
+        ),
+    ] {
+        assert_multitrack_packet_scan(&dir, name, extra_args);
+    }
+}
+
+fn build_long_gop_ref(
+    dir: &Path,
+    name: &str,
+    codec_args: &[&str],
+) -> (PathBuf, media::AudioInfo, Vec<f32>) {
+    let clip = dir.join(name);
+    let mut args = vec![
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=24:duration=12",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=12",
+        "-c:v",
+        "libopenh264",
+        "-g",
+        "240",
+    ];
+    args.extend_from_slice(codec_args);
+    args.push(clip.to_str().expect("fixture path"));
+    run_ffmpeg(&args);
+
+    let mut seq = media::StreamingAudio::open(&clip).expect("open sequential reference");
+    let info = seq.info().clone();
+    let ch = info.channels as usize;
+    let total_frames = usize::try_from(info.num_samples).expect("sample count fits");
+    let mut raw_ref = Vec::new();
+    let mut ref_pcm = Vec::with_capacity(total_frames * ch);
+    while ref_pcm.len() / ch < total_frames {
+        let want = (total_frames - ref_pcm.len() / ch).min(16_384);
+        let got = seq.read(want, &mut raw_ref).expect("read sequential chunk");
+        if got == 0 {
+            break;
+        }
+        ref_pcm.extend(interleaved_bytes_to_f32(&raw_ref, &info));
+    }
+    assert!(ref_pcm.len() / ch >= 11 * 48_000, "{name} decoded duration");
+    (clip, info, ref_pcm)
+}
+
+fn assert_long_gop_streaming_seeks(dir: &Path, name: &str, codec_args: &[&str]) {
+    let (clip, info, ref_pcm) = build_long_gop_ref(dir, name, codec_args);
+    let ch = info.channels as usize;
+    let mut seek_stream = media::StreamingAudio::open(&clip).expect("open seekable stream");
+    let mut raw_probe = Vec::new();
+    assert_eq!(
+        seek_stream
+            .read(24_000, &mut raw_probe)
+            .expect("initial 0.5s"),
+        24_000
+    );
+
+    // 1. Exact no-op seek at cur_sample == 24_000 must stay bit-exact with sequential PCM.
+    seek_stream.seek(24_000).expect("noop seek");
+    assert_eq!(
+        seek_stream.read(4_800, &mut raw_probe).expect("post-noop"),
+        4_800
+    );
+    let probe_noop = interleaved_bytes_to_f32(&raw_probe, &info);
+    assert_eq!(
+        probe_noop,
+        &ref_pcm[24_000 * ch..28_800 * ch],
+        "{name} noop seek drifted from sequential position"
+    );
+
+    // 2. Short forward skip (+125 ms <= 250 ms) consumes exact sequential samples without flush.
+    let forward_target = 28_800 + 6_000;
+    seek_stream
+        .seek(forward_target as u64)
+        .expect("short forward skip");
+    assert_eq!(
+        seek_stream.read(4_800, &mut raw_probe).expect("post-skip"),
+        4_800
+    );
+    let probe_skip = interleaved_bytes_to_f32(&raw_probe, &info);
+    assert_eq!(
+        probe_skip,
+        &ref_pcm[forward_target * ch..(forward_target + 4_800) * ch],
+        "{name} forward skip drifted from sequential position"
+    );
+
+    // 3. Mid-GOP backward & forward seeks (deep inside 0..10 s video GOP!) stay sample-accurate.
+    for &target in &[73_440usize, 219_216, 474_048, 15_408] {
+        seek_stream.seek(target as u64).expect("cold mid-GOP seek");
+        assert_eq!(
+            seek_stream
+                .read(4_800, &mut raw_probe)
+                .expect("read seek window"),
+            4_800
+        );
+        let probe = interleaved_bytes_to_f32(&raw_probe, &info);
+        let (lag, corr) = best_alignment_and_corr(&ref_pcm, target, &probe, ch);
+        assert!(
+            lag.abs() <= 48 && corr > 0.999,
+            "{name} seek({target}) misaligned: lag={lag} samples, corr={corr:.6}"
+        );
+    }
+
+    // 4. Past-EOF seek returns 0 samples cleanly, and a subsequent backward seek recovers cleanly.
+    seek_stream
+        .seek(info.num_samples + 48_000)
+        .expect("past-EOF seek");
+    assert_eq!(
+        seek_stream.read(4_800, &mut raw_probe).expect("EOF read"),
+        0
+    );
+    seek_stream.seek(120_000).expect("recover from EOF");
+    assert_eq!(
+        seek_stream
+            .read(4_800, &mut raw_probe)
+            .expect("post-EOF read"),
+        4_800
+    );
+    let recovered = interleaved_bytes_to_f32(&raw_probe, &info);
+    let (lag, corr) = best_alignment_and_corr(&ref_pcm, 120_000, &recovered, ch);
+    assert!(
+        lag.abs() <= 48 && corr > 0.999,
+        "{name} recovery seek misaligned: lag={lag}, corr={corr:.6}"
+    );
+}
+
+#[test]
+fn streaming_audio_long_gop_mkv_and_mp4_aac_opus_seeks_match_sequential_and_fast_paths() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("stream-seek-fastpaths");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+
+    for (name, codec_args) in [
+        ("longgop-opus.mkv", &["-c:a", "libopus", "-b:a", "96k"][..]),
+        ("longgop-aac.mp4", &["-c:a", "aac", "-b:a", "128k"][..]),
+    ] {
+        assert_long_gop_streaming_seeks(&dir, name, codec_args);
+    }
+}
+
+#[test]
+fn cached_reopen_mp4_header_fast_path_preserves_video_and_audio_parity() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("cached-mp4-fast-probe");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let clip = dir.join("clip.mp4");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=30:duration=4",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=523:sample_rate=48000:duration=4",
+        "-c:v",
+        "libopenh264",
+        "-g",
+        "30",
+        "-c:a",
+        "aac",
+        clip.to_str().expect("fixture path"),
+    ]);
+
+    let store = IndexStore::new(dir.join("indices"), 8 * 1024 * 1024);
+    let opts = HybridOptions {
+        fast: FastOpen::Quick,
+        instant_open: true,
+        index_audio: true,
+        store: Some(store.clone()),
+        ..HybridOptions::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut hybrid = HybridVideo::open(&clip, &opts, &cancel, |_, _| {}).expect("seed mp4 cache");
+    assert!(matches!(hybrid.wait_upgrade(), UpgradeStatus::Switched));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !matches!(hybrid.poll_audio(), AudioUpgradeStatus::Ready) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mp4 audio index timeout"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let expected_num_frames = hybrid.info().num_frames;
+    let expected_keyframes = hybrid.info().keyframes.clone();
+    let mut expected_rgba = Vec::new();
+    let expected_pts = hybrid
+        .decode_frame_into(75, &mut expected_rgba)
+        .expect("ref frame 75");
+    let expected_samples = hybrid
+        .audio()
+        .expect("audio provider")
+        .audio_info()
+        .num_samples;
+    drop(hybrid);
+
+    let bs_opts = BestSourceOptions {
+        cache: store.cache_for(&clip).expect("video cache path"),
+        ..BestSourceOptions::default()
+    };
+    let mut cached_v =
+        BestSourceProvider::open_cached_only(&clip, &bs_opts).expect("cached mp4 video");
+    assert_eq!(cached_v.info().num_frames, expected_num_frames);
+    assert_eq!(cached_v.info().keyframes, expected_keyframes);
+    let mut got_rgba = Vec::new();
+    assert_eq!(
+        cached_v
+            .decode_frame_into(75, &mut got_rgba)
+            .expect("cached frame 75"),
+        expected_pts
+    );
+    assert_eq!(got_rgba, expected_rgba);
+
+    let cached_a = BestSourceAudio::open_cached_only(&clip, &bs_opts).expect("cached mp4 audio");
+    assert_eq!(cached_a.audio_info().num_samples, expected_samples);
+}

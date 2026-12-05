@@ -778,9 +778,23 @@ fn prune_after_repair(
     Ok(())
 }
 
+enum MonitorEvent {
+    Line(std::io::Result<String>),
+    ReaderEof,
+    Wake,
+}
+
+struct WakeGuard<'a>(&'a VerifyActivity);
+
+impl Drop for WakeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_wake_hook();
+    }
+}
+
 fn spawn_progress_reader(
     output: std::process::ChildStdout,
-    tx: std::sync::mpsc::Sender<std::io::Result<String>>,
+    tx: std::sync::mpsc::Sender<MonitorEvent>,
 ) -> Result<thread::JoinHandle<()>, MediaError> {
     thread::Builder::new()
         .name("verify-progress".into())
@@ -790,10 +804,11 @@ fn spawn_progress_reader(
                 let _trace = perf_metrics::frame_trace::span("worker.helper_pipe_read");
                 lines.next()
             } {
-                if tx.send(line).is_err() {
-                    break;
+                if tx.send(MonitorEvent::Line(line)).is_err() {
+                    return;
                 }
             }
+            let _ = tx.send(MonitorEvent::ReaderEof);
         })
         .map_err(helper_error)
 }
@@ -988,6 +1003,15 @@ fn monitor(
         _ => None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
+    let wake_queued = Arc::new(AtomicBool::new(false));
+    let wake_tx = tx.clone();
+    activity.install_wake_hook(
+        Arc::clone(&wake_queued),
+        Arc::new(move || {
+            let _ = wake_tx.send(MonitorEvent::Wake);
+        }),
+    );
+    let _wake_guard = WakeGuard(activity);
     let reader = spawn_progress_reader(output, tx)?;
     let result = (|| {
         // BrokenPipe can accompany a useful startup diagnostic already on stdout.
@@ -1002,6 +1026,7 @@ fn monitor(
         let mut schedule = MonitorSchedule::new();
         let mut partial_acc = crate::partial_protocol::PartialBatchAccumulator::new();
         loop {
+            wake_queued.store(false, Ordering::Release);
             if cancel.load(Ordering::Relaxed) {
                 return Err(MediaError::Cancelled);
             }
@@ -1016,7 +1041,7 @@ fn monitor(
                 return Err(helper_error(e));
             }
             match rx.recv_timeout(POLL) {
-                Ok(Ok(line)) => {
+                Ok(MonitorEvent::Line(Ok(line))) => {
                     if line == "boost 1" {
                         schedule.boosted = true;
                     } else if line == "boost 0" {
@@ -1036,9 +1061,10 @@ fn monitor(
                         );
                     }
                 }
-                Ok(Err(e)) => return Err(helper_error(e)),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(MonitorEvent::Line(Err(e))) => return Err(helper_error(e)),
+                Ok(MonitorEvent::Wake) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(MonitorEvent::ReaderEof)
+                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         let status = match status {
