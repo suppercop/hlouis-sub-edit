@@ -481,8 +481,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 (top_f.floor() as usize).min(total_rows)
             };
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let max_row =
-                (((viewport.max.y / row_height).ceil().max(0.0) as usize) + 1).min(total_rows);
+            let max_row = ((viewport.max.y / row_height).ceil().max(0.0) as usize).min(total_rows);
 
             #[allow(clippy::cast_precision_loss)]
             let y_min = ui.max_rect().top() + (min_row as f32) * row_height;

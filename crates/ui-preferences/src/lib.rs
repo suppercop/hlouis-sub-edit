@@ -90,10 +90,12 @@ struct ChromeGalleyCache {
 struct InterfaceGalleyCache {
     heading: Arc<Galley>,
     theme_modes: [Arc<Galley>; 5],
+    eye_strength_text: &'static str,
     eye_schedule: Arc<Galley>,
     perf_overlay: Arc<Galley>,
     grid_heading: Arc<Galley>,
     hidden_marker_lbl: Arc<Galley>,
+    marker_labels: [&'static str; 4],
     hide_karaoke_markers: Arc<Galley>,
 }
 
@@ -133,6 +135,9 @@ impl InterfaceGalleyCache {
                 ),
                 theme_modes: THEME_MODE_ITEMS
                     .map(|(_, key, fb)| layout(catalog.get(key).unwrap_or(fb), &button_font)),
+                eye_strength_text: catalog
+                    .get("prefs-eye-comfort-strength")
+                    .unwrap_or("Eye Comfort strength"),
                 eye_schedule: layout(
                     catalog
                         .get("prefs-eye-comfort-schedule")
@@ -155,6 +160,16 @@ impl InterfaceGalleyCache {
                         .unwrap_or("Hidden tag marker:"),
                     &body_font,
                 ),
+                marker_labels: [
+                    catalog
+                        .get("prefs-iface-marker-circle")
+                        .unwrap_or("Aegisub circle"),
+                    catalog.get("prefs-iface-marker-dot").unwrap_or("Small dot"),
+                    catalog
+                        .get("prefs-iface-marker-sun")
+                        .unwrap_or("Aegisub sun"),
+                    catalog.get("prefs-iface-marker-none").unwrap_or("None"),
+                ],
                 hide_karaoke_markers: layout(
                     catalog.get("prefs-iface-hide-karaoke-markers").unwrap_or(
                         r"Hide markers for karaoke-only blocks ({\k \kf \ko \K} with nothing else)",
@@ -358,7 +373,7 @@ pub enum PrefsDialogAction {
     Cancel,
 }
 
-fn fast_selectable_inner(
+pub(crate) fn fast_selectable_inner(
     ui: &mut Ui,
     selected: bool,
     galley: &Arc<Galley>,
@@ -408,7 +423,7 @@ fn fast_sidebar_item(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> egui:
 }
 
 /// Renders a cached checkbox directly without `WidgetText` overhead.
-fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
+pub(crate) fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
     let icon_w = ui.spacing().icon_width;
     let icon_gap = ui.spacing().icon_spacing;
     let size = Vec2::new(
@@ -471,7 +486,7 @@ fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
 }
 
 /// Renders a cached label directly on `ui` without `WidgetText` overhead.
-fn paint_galley(ui: &mut Ui, galley: &Arc<Galley>) {
+pub(crate) fn paint_galley(ui: &mut Ui, galley: &Arc<Galley>) {
     let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter()
@@ -480,7 +495,7 @@ fn paint_galley(ui: &mut Ui, galley: &Arc<Galley>) {
 }
 
 /// Renders a cached button directly on `ui` without `WidgetText` overhead.
-fn fast_button(ui: &mut Ui, galley: &Arc<Galley>) -> bool {
+pub(crate) fn fast_button(ui: &mut Ui, galley: &Arc<Galley>) -> bool {
     let pad = ui.spacing().button_padding;
     let size = Vec2::new(
         galley.size().x + pad.x * 2.0,
@@ -612,15 +627,17 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     cache: &mut ChromeGalleyCache,
     active_slot: &mut Option<usize>,
     pending_focus_slot: &mut Option<usize>,
+    has_accesskit: bool,
+    focused_id: Option<egui::Id>,
     slot: usize,
-    label_galley: Option<Arc<Galley>>,
+    label_galley: Option<&Arc<Galley>>,
     value: &mut T,
     value_u64: u64,
     range: RangeInclusive<T>,
 ) {
     if *active_slot == Some(slot) {
         ui.horizontal(|ui| {
-            let lbl_id = label_galley.map(|lbl| ui.label(lbl).id);
+            let lbl_id = label_galley.map(|lbl| ui.label(Arc::clone(lbl)).id);
             let resp = ui.add(egui::DragValue::new(value).range(range).speed(1.0));
             let resp = if let Some(id) = lbl_id {
                 resp.labelled_by(id)
@@ -652,7 +669,7 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     let num_galley = cache.numeric_galley(ui, slot, value_u64);
     let pad = ui.spacing().button_padding;
     let gap = ui.spacing().item_spacing.x;
-    let lbl_size = label_galley.as_ref().map_or(Vec2::ZERO, |g| g.size());
+    let lbl_size = label_galley.map_or(Vec2::ZERO, |g| g.size());
     let box_w = (num_galley.size().x + pad.x * 2.0).max(ui.spacing().interact_size.x);
     let box_h = (num_galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y);
     let row_size = Vec2::new(lbl_size.x + gap + box_w, box_h.max(lbl_size.y));
@@ -672,18 +689,14 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     let enabled = ui.is_enabled();
     let box_id = ui.scope_id().with(("pref_drag_box", slot));
     let box_resp = ui.interact(box_rect, box_id, Sense::click_and_drag());
-    if enabled {
-        ui.memory_mut(|mem| mem.interested_in_focus(box_id, ui.layer_id()));
-    }
 
     let val_f64 = value.to_f64();
-    let min_f64 = range.start().to_f64();
-    let max_f64 = range.end().to_f64();
     box_resp.widget_info(|| egui::WidgetInfo::drag_value(enabled, val_f64));
 
-    let has_accesskit = ui.ctx().has_accesskit_node(box_id);
     if has_accesskit {
-        let lbl_id = label_galley.as_ref().map(|lbl| {
+        let min_f64 = range.start().to_f64();
+        let max_f64 = range.end().to_f64();
+        let lbl_id = label_galley.map(|lbl| {
             let id = ui.scope_id().with(("pref_drag_lbl", slot));
             let lbl_resp = ui.interact(lbl_rect, id, Sense::hover());
             lbl_resp
@@ -716,7 +729,7 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
 
     if ui.is_rect_visible(row_rect) {
         let painter = ui.painter();
-        if let Some(ref lbl) = label_galley {
+        if let Some(lbl) = label_galley {
             painter.galley(lbl_rect.min, Arc::clone(lbl), ui.visuals().text_color());
         }
         let visuals = ui.style().interact(&box_resp);
@@ -735,8 +748,10 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     }
 
     if enabled {
-        let box_has_focus = box_resp.has_focus();
+        let box_has_focus = focused_id == Some(box_id);
         if has_accesskit || box_has_focus {
+            let min_f64 = range.start().to_f64();
+            let max_f64 = range.end().to_f64();
             let mut next_val = val_f64;
             let mut changed = false;
             ui.input_mut(|input| {
@@ -778,6 +793,8 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
             let mdelta = box_resp.drag_delta();
             let delta = f64::from(mdelta.x - mdelta.y);
             if delta != 0.0 {
+                let min_f64 = range.start().to_f64();
+                let max_f64 = range.end().to_f64();
                 let precise = ui
                     .data_mut(|d| d.get_temp::<f64>(box_id))
                     .unwrap_or(val_f64)
@@ -790,7 +807,7 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
             if box_resp.drag_stopped() {
                 ui.data_mut(|d| d.remove::<f64>(box_id));
             }
-            if box_resp.clicked() || box_resp.has_focus() || box_resp.gained_focus() {
+            if box_resp.clicked() || box_has_focus {
                 *active_slot = Some(slot);
                 *pending_focus_slot = Some(slot);
                 ui.ctx().request_repaint();
@@ -804,34 +821,42 @@ fn show_autosave_fields(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
+    has_accesskit: bool,
+    focused_id: Option<egui::Id>,
 ) {
-    let interval_lbl = state.chrome_cache.autosave_interval_label.clone();
     let v_int = settings.autosave.interval_seconds;
+    let interval_lbl = state.chrome_cache.autosave_interval_label.take();
     show_labeled_cached_drag(
         ui,
         &mut state.chrome_cache,
         &mut state.active_drag_slot,
         &mut state.pending_drag_focus_slot,
+        has_accesskit,
+        focused_id,
         2,
-        interval_lbl,
+        interval_lbl.as_ref(),
         &mut settings.autosave.interval_seconds,
         v_int,
         10..=3600,
     );
+    state.chrome_cache.autosave_interval_label = interval_lbl;
 
-    let keep_lbl = state.chrome_cache.autosave_keep_label.clone();
     let v_keep = settings.autosave.keep_count as u64;
+    let keep_lbl = state.chrome_cache.autosave_keep_label.take();
     show_labeled_cached_drag(
         ui,
         &mut state.chrome_cache,
         &mut state.active_drag_slot,
         &mut state.pending_drag_focus_slot,
+        has_accesskit,
+        focused_id,
         3,
-        keep_lbl,
+        keep_lbl.as_ref(),
         &mut settings.autosave.keep_count,
         v_keep,
         1..=100,
     );
+    state.chrome_cache.autosave_keep_label = keep_lbl;
 
     if let Some(ref info) = state.chrome_cache.autosave_retention_info {
         paint_galley(ui, info);
@@ -839,37 +864,45 @@ fn show_autosave_fields(
 }
 
 fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: &mut AppSettings) {
+    let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    let focused_id = ui.memory(egui::Memory::focused);
     if let Some(ref heading) = state.chrome_cache.general_heading {
         paint_galley(ui, heading);
     }
 
-    let undo_lbl = state.chrome_cache.undo_label.clone();
     let v_undo = u64::from(settings.general.undo_levels);
+    let undo_lbl = state.chrome_cache.undo_label.take();
     show_labeled_cached_drag(
         ui,
         &mut state.chrome_cache,
         &mut state.active_drag_slot,
         &mut state.pending_drag_focus_slot,
+        has_accesskit,
+        focused_id,
         0,
-        undo_lbl,
+        undo_lbl.as_ref(),
         &mut settings.general.undo_levels,
         v_undo,
         10..=10_000,
     );
+    state.chrome_cache.undo_label = undo_lbl;
 
-    let recent_lbl = state.chrome_cache.max_recent_label.clone();
     let v_recent = u64::from(settings.general.max_recent_files);
+    let recent_lbl = state.chrome_cache.max_recent_label.take();
     show_labeled_cached_drag(
         ui,
         &mut state.chrome_cache,
         &mut state.active_drag_slot,
         &mut state.pending_drag_focus_slot,
+        has_accesskit,
+        focused_id,
         1,
-        recent_lbl,
+        recent_lbl.as_ref(),
         &mut settings.general.max_recent_files,
         v_recent,
         1..=64,
     );
+    state.chrome_cache.max_recent_label = recent_lbl;
 
     if let Some(ref chk) = state.chrome_cache.update_check {
         fast_checkbox(ui, &mut settings.general.check_for_updates, chk);
@@ -883,10 +916,10 @@ fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: 
         fast_checkbox(ui, &mut settings.autosave.enabled, chk);
     }
     if settings.autosave.enabled {
-        show_autosave_fields(ui, state, settings);
+        show_autosave_fields(ui, state, settings, has_accesskit, focused_id);
     } else {
         ui.add_enabled_ui(false, |ui| {
-            show_autosave_fields(ui, state, settings);
+            show_autosave_fields(ui, state, settings, has_accesskit, focused_id);
         });
     }
 
@@ -1033,11 +1066,7 @@ fn show_interface_page(
     if ui
         .add(
             egui::Slider::new(&mut settings.appearance.eye_comfort_strength, 0..=100)
-                .text(
-                    catalog
-                        .get("prefs-eye-comfort-strength")
-                        .unwrap_or("Eye Comfort strength"),
-                )
+                .text(cache.eye_strength_text)
                 .suffix("%"),
         )
         .changed()
@@ -1063,14 +1092,13 @@ fn show_interface_page(
         &mut settings.appearance.show_performance_overlay,
         &cache.perf_overlay,
     );
-    show_interface_grid_section(ui, cache, settings, catalog);
+    show_interface_grid_section(ui, cache, settings);
 }
 
 fn show_interface_grid_section(
     ui: &mut Ui,
     cache: &InterfaceGalleyCache,
     settings: &mut AppSettings,
-    catalog: &Catalog,
 ) {
     ui.separator();
     paint_galley(ui, &cache.grid_heading);
@@ -1093,16 +1121,10 @@ fn show_interface_grid_section(
         }
         let marker_lbl_id = lbl_resp.id;
         let marker_text = |m: HiddenTagMarker| match m {
-            HiddenTagMarker::AegisubCircle => catalog
-                .get("prefs-iface-marker-circle")
-                .unwrap_or("Aegisub circle"),
-            HiddenTagMarker::SmallDot => {
-                catalog.get("prefs-iface-marker-dot").unwrap_or("Small dot")
-            }
-            HiddenTagMarker::AegisubSun => catalog
-                .get("prefs-iface-marker-sun")
-                .unwrap_or("Aegisub sun"),
-            HiddenTagMarker::None => catalog.get("prefs-iface-marker-none").unwrap_or("None"),
+            HiddenTagMarker::AegisubCircle => cache.marker_labels[0],
+            HiddenTagMarker::SmallDot => cache.marker_labels[1],
+            HiddenTagMarker::AegisubSun => cache.marker_labels[2],
+            HiddenTagMarker::None => cache.marker_labels[3],
         };
         let current_label = marker_text(settings.interface.hidden_tag_marker);
         egui::ComboBox::from_id_salt("prefs_hidden_tag_marker")
@@ -1751,19 +1773,22 @@ mod tests {
         let mut val_cached: u32 = 200;
         let mut out_cached = ctx_cached.run_ui(raw(), |ui| {
             cache.sync(ui, &cat);
-            let lbl = cache.undo_label.clone();
+            let lbl = cache.undo_label.take();
             let v_u64 = u64::from(val_cached);
             show_labeled_cached_drag(
                 ui,
                 &mut cache,
                 &mut active_slot,
                 &mut pending_focus,
+                false,
+                None,
                 0,
-                lbl,
+                lbl.as_ref(),
                 &mut val_cached,
                 v_u64,
                 10..=10_000,
             );
+            cache.undo_label = lbl;
         });
         out_cached.textures_delta.clear();
 
