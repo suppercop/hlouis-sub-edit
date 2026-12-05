@@ -156,7 +156,7 @@ impl FastCfrScale {
         let max_cs = AssTime::MAX.as_cs();
         let s_raw = old_start.as_cs();
         let e_raw = old_end.as_cs();
-        if s_raw > max_cs || e_raw > max_cs {
+        if s_raw.max(e_raw) > max_cs {
             return None;
         }
         let max_cs_u64 = u64::from(max_cs);
@@ -178,6 +178,35 @@ impl FastCfrScale {
         }
         .max(start_cs)
         .min(max_cs_u64);
+        #[allow(clippy::cast_possible_truncation)]
+        let new_end = AssTime::from_cs(end_cs as u32);
+        Some((new_start, new_end))
+    }
+
+    #[inline]
+    fn map_pair_div(
+        self,
+        fd: FastDivU64,
+        old_start: AssTime,
+        old_end: AssTime,
+    ) -> Option<(AssTime, AssTime)> {
+        let max_cs = AssTime::MAX.as_cs();
+        let s_raw = old_start.as_cs();
+        let e_raw = old_end.as_cs();
+        if s_raw.max(e_raw) > max_cs {
+            return None;
+        }
+        let max_cs_u64 = u64::from(max_cs);
+        let start_cs = fd.div(u64::from(s_raw) * self.mul).min(max_cs_u64);
+        #[allow(clippy::cast_possible_truncation)]
+        let new_start = AssTime::from_cs(start_cs as u32);
+        if old_end <= old_start || e_raw == 0 {
+            return Some((new_start, new_start));
+        }
+        let end_cs = fd
+            .div(u64::from(e_raw) * self.mul + self.div_minus_one)
+            .max(start_cs)
+            .min(max_cs_u64);
         #[allow(clippy::cast_possible_truncation)]
         let new_end = AssTime::from_cs(end_cs as u32);
         Some((new_start, new_end))
@@ -223,31 +252,21 @@ pub fn map_event_times_transform(
     map_event_times(old_start, old_end, input, output)
 }
 
-/// Transforms all events in `script` from `input` timecodes to `output` timecodes (CFR<->VFR),
-/// keeping timing locked to video frames and rewriting `\t`/`\move`/`\fad`/`\fade`/`\k` tag times
-/// inside `Text`, mutating `script` in place with zero unnecessary event clones.
-///
-/// Returns the number of events modified.
-///
-/// # Errors
-/// Returns [`FrameToolsError::MissingEventsSection`] if `[Events]` is absent.
-pub fn transform_framerate_in_place(
-    script: &mut ScriptFile,
+#[inline]
+fn apply_transform_in_place<F>(
+    sec: &mut ass_core::EventsSection,
     input: &Timecodes,
     output: &Timecodes,
-) -> Result<usize, FrameToolsError> {
-    let sec = script
-        .events_section_mut()
-        .ok_or(FrameToolsError::MissingEventsSection)?;
+    mut map_times: F,
+) -> usize
+where
+    F: FnMut(AssTime, AssTime) -> (AssTime, AssTime),
+{
     let mut changed = 0usize;
-    let fast_scale = FastCfrScale::try_new(input, output);
-
     sec.events_mut().for_each(|ev| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = fast_scale
-            .and_then(|fs| fs.map_pair(old_start, old_end))
-            .unwrap_or_else(|| map_event_times_transform(old_start, old_end, input, output));
+        let (new_start, new_end) = map_times(old_start, old_end);
 
         let text = ev.text();
         let new_text = if text.as_bytes().contains(&b'{') {
@@ -273,31 +292,62 @@ pub fn transform_framerate_in_place(
             changed += 1;
         }
     });
+    changed
+}
+
+/// Transforms all events in `script` from `input` timecodes to `output` timecodes (CFR<->VFR),
+/// keeping timing locked to video frames and rewriting `\t`/`\move`/`\fad`/`\fade`/`\k` tag times
+/// inside `Text`, mutating `script` in place with zero unnecessary event clones.
+///
+/// Returns the number of events modified.
+///
+/// # Errors
+/// Returns [`FrameToolsError::MissingEventsSection`] if `[Events]` is absent.
+pub fn transform_framerate_in_place(
+    script: &mut ScriptFile,
+    input: &Timecodes,
+    output: &Timecodes,
+) -> Result<usize, FrameToolsError> {
+    let sec = script
+        .events_section_mut()
+        .ok_or(FrameToolsError::MissingEventsSection)?;
+    let changed = match FastCfrScale::try_new(input, output) {
+        Some(fs) => {
+            if let Some(fd) = fs.fast_div {
+                apply_transform_in_place(sec, input, output, |s, e| {
+                    fs.map_pair_div(fd, s, e)
+                        .unwrap_or_else(|| map_event_times_transform(s, e, input, output))
+                })
+            } else {
+                apply_transform_in_place(sec, input, output, |s, e| {
+                    fs.map_pair(s, e)
+                        .unwrap_or_else(|| map_event_times_transform(s, e, input, output))
+                })
+            }
+        }
+        None => apply_transform_in_place(sec, input, output, |s, e| {
+            map_event_times_transform(s, e, input, output)
+        }),
+    };
 
     Ok(changed)
 }
 
-/// Atomic undoable version of Framerate Transform returning an [`EditCommand::Batch`].
-///
-/// # Errors
-/// Returns [`FrameToolsError::MissingEventsSection`] if `[Events]` is absent.
-pub fn transform_framerate(
-    script: &ScriptFile,
+#[inline]
+fn build_transform_commands<F>(
+    sec: &ass_core::EventsSection,
     input: &Timecodes,
     output: &Timecodes,
-) -> Result<EditCommand, FrameToolsError> {
-    let sec = script
-        .events_section()
-        .ok_or(FrameToolsError::MissingEventsSection)?;
+    mut map_times: F,
+) -> Vec<EditCommand>
+where
+    F: FnMut(AssTime, AssTime) -> (AssTime, AssTime),
+{
     let mut cmds = Vec::with_capacity(sec.event_count());
-    let fast_scale = FastCfrScale::try_new(input, output);
-
     sec.events().enumerate().for_each(|(idx, ev)| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = fast_scale
-            .and_then(|fs| fs.map_pair(old_start, old_end))
-            .unwrap_or_else(|| map_event_times_transform(old_start, old_end, input, output));
+        let (new_start, new_end) = map_times(old_start, old_end);
 
         let text = ev.text();
         let new_text = if text.as_bytes().contains(&b'{') {
@@ -329,6 +379,39 @@ pub fn transform_framerate(
             });
         }
     });
+    cmds
+}
+
+/// Atomic undoable version of Framerate Transform returning an [`EditCommand::Batch`].
+///
+/// # Errors
+/// Returns [`FrameToolsError::MissingEventsSection`] if `[Events]` is absent.
+pub fn transform_framerate(
+    script: &ScriptFile,
+    input: &Timecodes,
+    output: &Timecodes,
+) -> Result<EditCommand, FrameToolsError> {
+    let sec = script
+        .events_section()
+        .ok_or(FrameToolsError::MissingEventsSection)?;
+    let cmds = match FastCfrScale::try_new(input, output) {
+        Some(fs) => {
+            if let Some(fd) = fs.fast_div {
+                build_transform_commands(sec, input, output, |s, e| {
+                    fs.map_pair_div(fd, s, e)
+                        .unwrap_or_else(|| map_event_times_transform(s, e, input, output))
+                })
+            } else {
+                build_transform_commands(sec, input, output, |s, e| {
+                    fs.map_pair(s, e)
+                        .unwrap_or_else(|| map_event_times_transform(s, e, input, output))
+                })
+            }
+        }
+        None => build_transform_commands(sec, input, output, |s, e| {
+            map_event_times_transform(s, e, input, output)
+        }),
+    };
 
     Ok(EditCommand::Batch(cmds))
 }
