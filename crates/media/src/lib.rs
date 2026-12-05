@@ -60,7 +60,10 @@ pub use bestsource::{
     BestSourceAudio, BestSourceOptions, BestSourceProvider, DisplayFrame, IndexCache, PlanarFormat,
     PlanarFrame, track_types,
 };
-pub use ffi::bestsource::{AudioTrackDesc, DisplayPlane, PartialIndex, list_audio_tracks};
+pub use ffi::bestsource::{
+    AudioTrackDesc, DisplayPlane, PartialIndex, VideoTrackDesc, VideoTrackEntry, list_audio_tracks,
+    list_video_tracks,
+};
 pub use ffi::win::{
     PreviewPresence, ThreadPriority, process_cpu_time, process_memory_bytes,
     set_current_process_high_qos, set_current_thread_eco_qos, set_current_thread_priority,
@@ -168,6 +171,103 @@ impl VideoInfo {
     #[must_use]
     pub fn is_keyframe(&self, frame: usize) -> bool {
         self.keyframes.binary_search(&frame).is_ok()
+    }
+}
+
+/// Stream- and frame-level interlacing, colorimetry, HDR metadata, and orientation properties.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VideoFrameProps {
+    pub interlaced_frame: bool,
+    pub top_field_first: bool,
+    /// Raw `FFmpeg` `AVColorSpace` enum (`15` = Dolby Vision Profile 5 `AVCOL_SPC_IPT_C2`).
+    pub colorspace: i32,
+    /// Raw `FFmpeg` `AVColorPrimaries` enum (`9` = BT.2020).
+    pub primaries: i32,
+    /// Raw `FFmpeg` `AVColorTransferCharacteristic` enum (`16` = SMPTE ST.2084 PQ, `18` = HLG).
+    pub transfer: i32,
+    pub max_cll: u32,
+    pub max_fall: u32,
+    pub mastering_max_nits: f32,
+    /// Clockwise display rotation normalized to `{0, 90, 180, 270}` degrees.
+    pub rotation_deg: i32,
+}
+
+/// Stream-level video colorimetry, HDR, interlacing, and display orientation metadata.
+pub type VideoStreamMetadata = VideoFrameProps;
+
+impl VideoFrameProps {
+    /// Returns `true` when the signal uses PQ ST.2084, HLG, or Dolby Vision Profile 5 (`IPT_C2`).
+    #[must_use]
+    pub const fn is_hdr(&self) -> bool {
+        self.transfer == bestsource_sys::AVCOL_TRC_SMPTE2084
+            || self.transfer == bestsource_sys::AVCOL_TRC_ARIB_STD_B67
+            || self.colorspace == bestsource_sys::AVCOL_SPC_IPT_C2
+    }
+
+    /// Returns `true` for Dolby Vision Profile 5 (`AVCOL_SPC_IPT_C2`).
+    #[must_use]
+    pub const fn is_dovi_profile5(&self) -> bool {
+        self.colorspace == bestsource_sys::AVCOL_SPC_IPT_C2
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn from_raw(p: &bestsource_sys::bs_frame_props) -> Self {
+        Self {
+            interlaced_frame: p.interlaced_frame != 0,
+            top_field_first: p.top_field_first != 0,
+            colorspace: p.colorspace,
+            primaries: p.primaries,
+            transfer: p.transfer,
+            max_cll: p.max_cll,
+            max_fall: p.max_fall,
+            mastering_max_nits: if p.mastering_max_nits.is_finite() && p.mastering_max_nits > 0.0 {
+                p.mastering_max_nits as f32
+            } else {
+                0.0
+            },
+            rotation_deg: p.rotation_deg,
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn from_video_props(p: &bestsource_sys::bs_video_props) -> Self {
+        Self {
+            interlaced_frame: p.interlaced_frame != 0,
+            top_field_first: p.top_field_first != 0,
+            colorspace: p.colorspace,
+            primaries: p.primaries,
+            transfer: p.transfer,
+            max_cll: p.max_cll,
+            max_fall: p.max_fall,
+            mastering_max_nits: if p.mastering_max_nits.is_finite() && p.mastering_max_nits > 0.0 {
+                p.mastering_max_nits as f32
+            } else {
+                0.0
+            },
+            rotation_deg: p.rotation_deg,
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub(crate) fn from_quick_props(p: &bestsource_sys::bs_quick_props) -> Self {
+        Self {
+            interlaced_frame: p.interlaced_frame != 0,
+            top_field_first: p.top_field_first != 0,
+            colorspace: p.colorspace,
+            primaries: p.primaries,
+            transfer: p.transfer,
+            max_cll: p.max_cll,
+            max_fall: p.max_fall,
+            mastering_max_nits: if p.mastering_max_nits.is_finite() && p.mastering_max_nits > 0.0 {
+                p.mastering_max_nits as f32
+            } else {
+                0.0
+            },
+            rotation_deg: p.rotation_deg,
+        }
     }
 }
 

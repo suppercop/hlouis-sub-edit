@@ -313,6 +313,116 @@ pub fn list_audio_tracks(path: &Path) -> Result<Vec<AudioTrackDesc>, MediaError>
         .collect())
 }
 
+/// Container-level video stream metadata discovered without reading media packets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoTrackEntry {
+    pub stream_index: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_default: bool,
+    pub is_forced: bool,
+    /// Clockwise display rotation normalized to `{0, 90, 180, 270}` degrees.
+    pub rotation_deg: i32,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+}
+
+/// Alias kept for symmetry with [`AudioTrackDesc`].
+pub type VideoTrackDesc = VideoTrackEntry;
+
+impl VideoTrackEntry {
+    /// Human-readable track label for the Video Track selection menu.
+    #[must_use]
+    pub fn display_label(&self, ordinal_1based: usize) -> String {
+        use std::fmt::Write;
+
+        let mut out = format!("#{ordinal_1based}");
+        let title = self.title.trim();
+        if !title.is_empty() {
+            let _ = write!(out, ": {title}");
+        }
+        let lang = self.language.trim();
+        if !lang.is_empty() {
+            let _ = write!(out, " [{lang}]");
+        }
+        let mut has_detail = false;
+        let codec = self.codec.trim();
+        if !codec.is_empty() {
+            out.push_str(" (");
+            out.push_str(codec);
+            has_detail = true;
+        }
+        if self.width > 0 && self.height > 0 {
+            out.push_str(if has_detail { ", " } else { " (" });
+            let _ = write!(out, "{}x{}", self.width, self.height);
+            has_detail = true;
+        }
+        if self.rotation_deg != 0 {
+            out.push_str(if has_detail { ", " } else { " (" });
+            let _ = write!(out, "{}deg", self.rotation_deg);
+            has_detail = true;
+        }
+        if has_detail {
+            out.push(')');
+        }
+        out
+    }
+}
+
+/// Lists non-attached-picture video tracks in `path` from container metadata in stream order.
+pub fn list_video_tracks(path: &Path) -> Result<Vec<VideoTrackEntry>, MediaError> {
+    let path = c_path(path)?;
+    let mut raw = vec![sys::bs_video_track_info::default(); 32];
+    let mut err = [0; ERR_LEN];
+    // SAFETY: `path` is NUL-terminated and `raw` holds `raw.len()` initialized entries.
+    let mut total = unsafe {
+        sys::bs_video_track_list(
+            path.as_ptr(),
+            raw.as_mut_ptr(),
+            c_int::try_from(raw.len()).unwrap_or(c_int::MAX),
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if total < 0 {
+        return Err(MediaError::BestSource(err_string(&err)));
+    }
+    let count = usize::try_from(total).unwrap_or(0);
+    if count > raw.len() {
+        raw.resize(count, sys::bs_video_track_info::default());
+        err = [0; ERR_LEN];
+        // SAFETY: resized buffer holds `count` entries for the full track list.
+        total = unsafe {
+            sys::bs_video_track_list(
+                path.as_ptr(),
+                raw.as_mut_ptr(),
+                c_int::try_from(raw.len()).unwrap_or(c_int::MAX),
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if total < 0 {
+            return Err(MediaError::BestSource(err_string(&err)));
+        }
+    }
+    let filled = usize::try_from(total).unwrap_or(0).min(raw.len());
+    Ok(raw[..filled]
+        .iter()
+        .map(|entry| VideoTrackEntry {
+            stream_index: entry.stream_index,
+            width: u32::try_from(entry.width).unwrap_or(0),
+            height: u32::try_from(entry.height).unwrap_or(0),
+            is_default: entry.is_default != 0,
+            is_forced: entry.is_forced != 0,
+            rotation_deg: entry.rotation_deg,
+            codec: fixed_cstr(&entry.codec),
+            language: fixed_cstr(&entry.language),
+            title: fixed_cstr(&entry.title),
+        })
+        .collect())
+}
+
 /// Sequential decoder for progressively filling the PCM cache.
 pub struct StreamingAudio {
     handle: NonNull<sys::bs_stream_audio>,
@@ -820,6 +930,13 @@ impl RawBsVideo {
         p
     }
 
+    pub(crate) fn last_frame_props(&self) -> sys::bs_frame_props {
+        let mut p = sys::bs_frame_props::default();
+        // SAFETY: `handle` is valid and `p` is a valid out pointer.
+        unsafe { sys::bs_video_get_frame_props(self.handle.as_ptr(), &raw mut p) };
+        p
+    }
+
     pub(crate) fn frame_table(&self, count: usize) -> Result<(Vec<i64>, Vec<u8>), MediaError> {
         let mut pts = vec![0i64; count];
         let mut key = vec![0u8; count];
@@ -895,6 +1012,12 @@ fn display_frame<'a, T>(
             borrow: std::marker::PhantomData,
         })
     };
+    #[allow(clippy::cast_possible_truncation)]
+    let mastering_max_nits = if raw.mastering_max_nits.is_finite() && raw.mastering_max_nits > 0.0 {
+        raw.mastering_max_nits as f32
+    } else {
+        0.0
+    };
     Ok(crate::bestsource::DisplayFrame {
         planes: [
             plane(0, height, luma_bytes)?,
@@ -910,16 +1033,24 @@ fn display_frame<'a, T>(
         transfer: raw.transfer,
         pts_ms,
         lookahead_budget: raw.lookahead_budget,
+        interlaced_frame: raw.interlaced_frame != 0,
+        top_field_first: raw.top_field_first != 0,
+        colorspace: raw.colorspace,
+        max_cll: raw.max_cll,
+        max_fall: raw.max_fall,
+        mastering_max_nits,
+        rotation_deg: raw.rotation_deg,
     })
 }
 
 impl RawBsVideo {
-    pub(crate) fn frame_rgba(
+    pub(crate) fn frame_rgba_opt(
         &mut self,
         n: i64,
         dst: &mut [u8],
         width: u32,
         height: u32,
+        tone_map_hdr: bool,
     ) -> Result<i64, MediaError> {
         let stride = (width as usize)
             .checked_mul(4)
@@ -936,15 +1067,16 @@ impl RawBsVideo {
         let mut pts = 0i64;
         let mut err = [0 as c_char; ERR_LEN];
         // SAFETY: `dst` holds at least `stride * height` writable bytes (checked above), which is
-        // exactly what sws_scale writes for a `width x height` RGBA image at that stride.
+        // what sws_scale or HDR LUT conversion writes for a `width x height` RGBA image at that stride.
         let rc = unsafe {
-            sys::bs_video_get_frame_rgba(
+            sys::bs_video_get_frame_rgba_opt(
                 self.handle.as_ptr(),
                 n,
                 dst.as_mut_ptr(),
                 s,
                 w,
                 h,
+                c_int::from(tone_map_hdr),
                 &raw mut pts,
                 err.as_mut_ptr(),
                 ERR_LEN,
@@ -1280,12 +1412,20 @@ impl RawBsQuick {
         p
     }
 
-    pub(crate) fn frame_rgba(
+    pub(crate) fn last_frame_props(&self) -> sys::bs_frame_props {
+        let mut p = sys::bs_frame_props::default();
+        // SAFETY: `handle` is valid and `p` is a valid out pointer.
+        unsafe { sys::bs_quick_get_frame_props(self.handle.as_ptr(), &raw mut p) };
+        p
+    }
+
+    pub(crate) fn frame_rgba_opt(
         &mut self,
         n: i64,
         dst: &mut [u8],
         width: u32,
         height: u32,
+        tone_map_hdr: bool,
     ) -> Result<i64, MediaError> {
         let stride = (width as usize)
             .checked_mul(4)
@@ -1302,15 +1442,16 @@ impl RawBsQuick {
         let mut pts = 0i64;
         let mut err = [0 as c_char; ERR_LEN];
         // SAFETY: `dst` holds at least `stride * height` bytes (checked above), what sws_scale
-        // writes for a `width x height` RGBA image.
+        // or HDR LUT conversion writes for a `width x height` RGBA image.
         let rc = unsafe {
-            sys::bs_quick_get_frame_rgba(
+            sys::bs_quick_get_frame_rgba_opt(
                 self.handle.as_ptr(),
                 n,
                 dst.as_mut_ptr(),
                 s,
                 w,
                 h,
+                c_int::from(tone_map_hdr),
                 &raw mut pts,
                 err.as_mut_ptr(),
                 ERR_LEN,

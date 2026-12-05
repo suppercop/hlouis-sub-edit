@@ -914,6 +914,11 @@ pub fn blend_rgba_mask_overlay(
     Ok(())
 }
 
+pub mod color;
+pub mod deinterlace;
+
+pub use color::{ColorSpaceMatrix, DeinterlaceField, HdrOutputMode, VideoColorConfig};
+
 #[cfg(feature = "gpu-video")]
 pub mod yuv;
 

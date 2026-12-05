@@ -63,6 +63,16 @@ pub trait VideoProvider: Send {
 
     /// Static metadata, timestamps and keyframe indices.
     fn info(&self) -> &VideoInfo;
+
+    /// Stream-level colorimetry, HDR metadata, interlacing, and rotation.
+    fn stream_metadata(&self) -> crate::VideoStreamMetadata {
+        crate::VideoStreamMetadata::default()
+    }
+
+    /// Metadata extracted from the most recently decoded frame (falls back to stream metadata).
+    fn last_frame_props(&self) -> crate::VideoFrameProps {
+        self.stream_metadata()
+    }
     /// PTS of a just-decoded or indexed frame in nanoseconds.
     fn presentation_ns(&self, frame: usize) -> Option<i64> {
         self.time_map()?
@@ -134,6 +144,16 @@ pub trait VideoProvider: Send {
         frame_index: usize,
         out_rgba: &mut Vec<u8>,
     ) -> Result<i64, MediaError>;
+
+    /// Decodes frame `frame_index` to RGBA8, optionally applying CPU HDR LUT tone-mapping.
+    fn decode_frame_with_options_into(
+        &mut self,
+        frame_index: usize,
+        out_rgba: &mut Vec<u8>,
+        _tone_map_hdr: bool,
+    ) -> Result<i64, MediaError> {
+        self.decode_frame_into(frame_index, out_rgba)
+    }
 
     /// Next keyframe strictly after `current`.
     fn next_keyframe(&self, current: usize) -> Option<usize> {
@@ -1455,6 +1475,30 @@ impl VideoProvider for HybridVideo {
 
     fn info(&self) -> &VideoInfo {
         self.active.info()
+    }
+
+    fn stream_metadata(&self) -> crate::VideoStreamMetadata {
+        self.active.stream_metadata()
+    }
+
+    fn last_frame_props(&self) -> crate::VideoFrameProps {
+        self.active.last_frame_props()
+    }
+
+    fn decode_frame_with_options_into(
+        &mut self,
+        frame_index: usize,
+        out_rgba: &mut Vec<u8>,
+        tone_map_hdr: bool,
+    ) -> Result<i64, MediaError> {
+        if !tone_map_hdr {
+            return self.decode_frame_into(frame_index, out_rgba);
+        }
+        let res = self
+            .active
+            .decode_frame_with_options_into(frame_index, out_rgba, true);
+        self.first_frame_gate.signal();
+        res
     }
 
     fn decode_frame_into(
