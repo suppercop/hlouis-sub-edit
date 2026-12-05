@@ -324,6 +324,7 @@ dependencies = [
  "ui-style-manager",
  "ui-theme",
  "ui-video",
+ "video-geometry",
 ]
 
 [[package]]

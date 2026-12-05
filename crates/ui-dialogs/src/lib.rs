@@ -189,6 +189,7 @@ pub enum ActiveDialog {
     PasteOver,
     SortLines,
     VideoDetails,
+    DummyVideo,
     Export,
     AudioEqualizer,
     OpenAutosave,
@@ -223,8 +224,10 @@ impl ActiveDialog {
             Self::MismatchPrompt => ("dlg-mismatch-title", "Resolution / YCbCr Mismatch"),
             Self::About => ("dlg-about-title", "About HLouis Sub Edit"),
             Self::LogWindow => ("dlg-log-title", "Event Log"),
-            Self::HlouisSelectByStyle => ("dlg-hlouis-select-title", "HLouis · Select by Style"),
-            Self::HlouisCleanWhitespace => ("dlg-hlouis-clean-title", "HLouis · Clean Whitespace"),
+            Self::HlouisSelectByStyle => ("dlg-hlouis-select-title", "Select Lines by Style"),
+            Self::HlouisCleanWhitespace => {
+                ("dlg-hlouis-clean-title", "Clean Whitespace & Line Break")
+            }
             Self::KaraokeTemplater => ("dlg-kara-title", "Apply Karaoke Template"),
             Self::TemplateDoctor => ("dlg-doctor-title", "Automation · Template Doctor"),
             Self::Attachments => ("dlg-attach-title", "Attachment List"),
@@ -232,6 +235,7 @@ impl ActiveDialog {
             Self::PasteOver => ("dlg-paste-over-title", "Paste Lines Over"),
             Self::SortLines => ("dlg-sort-title", "Sort Lines"),
             Self::VideoDetails => ("dlg-video-details-title", "Video Details"),
+            Self::DummyVideo => ("dlg-dummy-video-title", "Dummy video options"),
             Self::Export => ("dlg-export-title", "Export"),
             Self::AudioEqualizer => ("dlg-eq-title", "Audio Equalizer"),
             Self::OpenAutosave => ("dlg-autosave-title", "Open autosave file"),
@@ -289,6 +293,7 @@ impl ActiveDialog {
             | Self::About
             | Self::JumpTo
             | Self::SortLines
+            | Self::DummyVideo
             | Self::ChooseEncoding
             | Self::PasteOver
             | Self::Find
@@ -307,7 +312,8 @@ impl ActiveDialog {
     #[must_use]
     pub const fn default_size(self) -> Vec2 {
         match self {
-            Self::StyleManager | Self::Preferences | Self::MkvImport => Vec2::new(768.0, 432.0),
+            Self::StyleManager => Vec2::new(848.0, 477.0),
+            Self::Preferences | Self::MkvImport => Vec2::new(768.0, 432.0),
             Self::StyleEditor => Vec2::new(720.0, 405.0),
             Self::AudioEqualizer => Vec2::new(720.0, 440.0),
             Self::OpenAutosave => Vec2::new(680.0, 380.0),
@@ -315,8 +321,9 @@ impl ActiveDialog {
             Self::Help(_) => Vec2::new(520.0, 380.0),
             Self::UnsavedChangesPrompt => Vec2::new(420.0, 160.0),
             Self::Export => Vec2::new(400.0, 390.0),
-            Self::Find => Vec2::new(400.0, 225.0),
-            Self::FindReplace => Vec2::new(405.0, 278.0),
+            Self::DummyVideo => Vec2::new(430.0, 275.0),
+            Self::Find => Vec2::new(476.0, 205.0),
+            Self::FindReplace => Vec2::new(476.0, 235.0),
             Self::Resample => Vec2::new(430.0, 405.0),
             Self::StylingAssistant => Vec2::new(470.0, 385.0),
             Self::TranslationAssistant => Vec2::new(500.0, 440.0),
@@ -2168,6 +2175,7 @@ pub fn show_active_dialog(
         | ActiveDialog::PasteOver
         | ActiveDialog::SortLines
         | ActiveDialog::VideoDetails
+        | ActiveDialog::DummyVideo
         | ActiveDialog::Export
         | ActiveDialog::OpenAutosave => {}
         ActiveDialog::Help(topic) => {
@@ -2332,6 +2340,7 @@ pub fn show_active_dialog(
                     | ActiveDialog::PasteOver
                     | ActiveDialog::SortLines
                     | ActiveDialog::VideoDetails
+                    | ActiveDialog::DummyVideo
                     | ActiveDialog::Export
                     | ActiveDialog::AudioEqualizer
                     | ActiveDialog::StylingAssistant
@@ -2442,6 +2451,7 @@ mod tests {
             ActiveDialog::MismatchPrompt,
             ActiveDialog::About,
             ActiveDialog::LogWindow,
+            ActiveDialog::DummyVideo,
             ActiveDialog::HlouisSelectByStyle,
             ActiveDialog::HlouisCleanWhitespace,
             ActiveDialog::KaraokeTemplater,
@@ -2971,6 +2981,62 @@ mod tests {
             (r"{\pos(100,200)}{\fad(10,10)}", r"Hello {\i1}world")
         );
         assert_eq!(split_leading_override_tags("{unclosed"), ("", "{unclosed"));
+    }
+
+    #[test]
+    fn find_and_replace_match_compact_sizes_horizontal_radios_and_hide_idle_hint() {
+        use egui_kittest::kittest::Queryable as _;
+        let find_sz = ActiveDialog::Find.default_size();
+        let rep_sz = ActiveDialog::FindReplace.default_size();
+        assert!((find_sz.x - 476.0).abs() < f32::EPSILON);
+        assert!((find_sz.y - 205.0).abs() < f32::EPSILON);
+        assert!((rep_sz.x - 476.0).abs() < f32::EPSILON);
+        assert!((rep_sz.y - 235.0).abs() < f32::EPSILON);
+        assert!((ActiveDialog::StyleManager.default_size().x - 848.0).abs() < f32::EPSILON);
+        assert!((ActiveDialog::StyleManager.default_size().y - 477.0).abs() < f32::EPSILON);
+        assert!(!ActiveDialog::DummyVideo.is_resizable());
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        assert_eq!(
+            ActiveDialog::HlouisSelectByStyle.title(&cat),
+            "Select Lines by Style"
+        );
+        assert_eq!(
+            ActiveDialog::HlouisCleanWhitespace.title(&cat),
+            "Clean Whitespace & Line Break"
+        );
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::Find);
+        let mut settings = AppSettings::default();
+        let mut h = Harness::builder()
+            .with_size(find_sz)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_active_dialog(ui, &mut host, &mut settings, &cmds, None, &pal, &cat);
+            });
+        h.run();
+        assert!(
+            h.query_by_label("Enter search text to find.").is_none(),
+            "idle Find dialog must not show permanent bottom hint"
+        );
+        assert!(
+            h.query_by_label("Enter search text to find or replace.")
+                .is_none(),
+            "idle Find dialog must not show permanent bottom hint"
+        );
+        // Verify In Field (4 radios) and Limit to (2 radios) are visible horizontally.
+        for lbl in [
+            "Text",
+            "Style",
+            "Actor",
+            "Effect",
+            "All rows",
+            "Selected rows",
+        ] {
+            assert!(h.query_by_label(lbl).is_some(), "missing radio `{lbl}`");
+        }
     }
 
     #[test]

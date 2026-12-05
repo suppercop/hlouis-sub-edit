@@ -83,6 +83,29 @@ impl UiStatePersistence {
         self.baseline = Some(Box::new(settings.clone()));
     }
 
+    pub(crate) fn baseline_snapshot(&self) -> AppSettings {
+        if let Some(writer) = self.writer.as_ref() {
+            return writer
+                .baseline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+        }
+        self.baseline.as_deref().cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn record_external_save(&mut self, saved: &AppSettings) {
+        self.baseline = Some(Box::new(saved.clone()));
+        self.dirty_since = None;
+        if let Some(writer) = self.writer.as_ref() {
+            let mut guard = writer
+                .baseline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *guard = saved.clone();
+        }
+    }
+
     /// Marks the persisted settings as dirty so the next [`EditorApp::poll_persist_ui_state`]
     /// schedules a debounced background save even when `restore_ui_state_from_settings` just ran.
     pub(crate) fn mark_dirty_for_persist(&mut self) {
@@ -369,6 +392,11 @@ impl EditorApp {
         let vid = &self.shell.video;
         h = hash_u64(h, u64::from(vid.zoom_mode == ZoomMode::Fit));
         h = hash_u64(h, u64::from(vid.zoom_tenths));
+        let app_s = &self.shell.settings;
+        h = hash_u64(h, app_s.appearance.theme_mode as u64);
+        h = hash_u64(h, u64::from(app_s.appearance.eye_comfort_strength));
+        h = hash_u64(h, app_s.video.hdr_mode as u64);
+        h = hash_u64(h, app_s.video.deinterlace_mode as u64);
 
         let ui_st = &self.shell.settings.ui_state;
         h = hash_opt_f32(h, ui_st.window_width);
@@ -732,6 +760,24 @@ impl EditorApp {
                 self.notify_error(e.to_string());
             }
         }
+    }
+
+    /// Captures a validated live [`AppSettings`] snapshot and updates `ui_state_persist`
+    /// bookkeeping without performing blocking disk I/O.
+    pub fn prepare_new_window_settings_snapshot(
+        &mut self,
+    ) -> (Option<PathBuf>, AppSettings, AppSettings) {
+        self.snapshot_ui_state_into_settings();
+        self.shell.settings.audio.auto_commit = self.shell.audio.auto_commit;
+        let mut live = self.shell.settings.clone();
+        live.validate_and_clamp();
+        let fp = self.compute_ui_state_fingerprint();
+        self.ui_state_persist.last_fingerprint = Some(fp);
+        let base = self.ui_state_persist.baseline_snapshot();
+        if self.settings_path.is_some() {
+            self.ui_state_persist.record_external_save(&live);
+        }
+        (self.settings_path.clone(), base, live)
     }
 
     /// Synchronously flushes any pending UI-state changes to `self.settings_path` (call on close

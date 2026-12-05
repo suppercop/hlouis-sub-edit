@@ -820,16 +820,19 @@ fn main() -> anyhow::Result<()> {
     let _ = media::set_current_thread_eco_qos(false);
 
     let app_title = EditorApp::app_display_title();
-    let os_is_dark = detect_system_is_dark();
     let mut preloaded_settings = settings_file_path().map(preload_startup_settings);
-    let initial_dark = preloaded_settings
+    let (os_is_dark, initial_dark) = match preloaded_settings
         .as_ref()
         .and_then(|pre| pre.loaded.as_ref())
-        .map_or(os_is_dark, |s| match s.appearance.theme_mode {
-            settings::ThemeMode::Dark | settings::ThemeMode::EyeComfortDark => true,
-            settings::ThemeMode::Light | settings::ThemeMode::EyeComfortLight => false,
-            settings::ThemeMode::System => os_is_dark,
-        });
+        .map(|s| s.appearance.theme_mode)
+    {
+        Some(settings::ThemeMode::Dark | settings::ThemeMode::EyeComfortDark) => (true, true),
+        Some(settings::ThemeMode::Light | settings::ThemeMode::EyeComfortLight) => (false, false),
+        Some(settings::ThemeMode::System) | None => {
+            let sys_dark = detect_system_is_dark();
+            (sys_dark, sys_dark)
+        }
+    };
 
     let work_area = win32_window::primary_work_area();
     let (normal_rect, initial_maximized) =

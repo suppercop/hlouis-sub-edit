@@ -60,7 +60,16 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
         .as_deref()
         .and_then(Path::file_name)
         .and_then(|s| s.to_str())
-        .map_or_else(|| "Loaded Video".to_owned(), str::to_owned);
+        .map_or_else(
+            || {
+                if app.video.needs_host_subtitle_compositing() {
+                    format!("Dummy ({w}x{h})")
+                } else {
+                    "Loaded Video".to_owned()
+                }
+            },
+            str::to_owned,
+        );
     let matrix = VideoDetailsInfo::infer_matrix_from_dimensions(w, h);
     app.shell.video_details = VideoDetailsInfo {
         source_name,

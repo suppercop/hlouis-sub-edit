@@ -109,8 +109,145 @@ impl Default for TranslationAssistantState {
     }
 }
 
-/// Renders compact non-resizable Find (`is_replace == false`) or Replace (`is_replace == true`)
-/// matching Aegisub 3.5.1's dual-pane layout with recent-history dropdowns and group boxes.
+fn paint_combo_arrow_cell(
+    ui: &Ui,
+    arrow_rect: egui::Rect,
+    hovered_or_open: bool,
+    sep_col: Color32,
+    hover_fill: Color32,
+    text_col: Color32,
+) {
+    if !ui.is_rect_visible(arrow_rect) {
+        return;
+    }
+    let sep_x = arrow_rect.left();
+    ui.painter().line_segment(
+        [
+            egui::pos2(sep_x, arrow_rect.top() + 3.0),
+            egui::pos2(sep_x, arrow_rect.bottom() - 3.0),
+        ],
+        egui::Stroke::new(1.0, sep_col),
+    );
+    if hovered_or_open {
+        ui.painter().rect_filled(
+            arrow_rect.shrink2(Vec2::new(1.0, 1.0)),
+            egui::CornerRadius::same(1),
+            hover_fill,
+        );
+    }
+    let c = arrow_rect.center();
+    let stroke = egui::Stroke::new(1.3, text_col);
+    ui.painter().line_segment(
+        [egui::pos2(c.x - 4.0, c.y - 1.5), egui::pos2(c.x, c.y + 2.5)],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [egui::pos2(c.x, c.y + 2.5), egui::pos2(c.x + 4.0, c.y - 1.5)],
+        stroke,
+    );
+}
+
+fn unified_history_combo(
+    ui: &mut Ui,
+    id_salt: &str,
+    text: &mut String,
+    history: &[String],
+    empty_lbl: &str,
+    total_w: f32,
+) -> egui::Response {
+    let combo_h = 23.0_f32;
+    let arrow_w = 22.0_f32;
+    let edit_w = (total_w - arrow_w - 8.0).max(60.0);
+    let popup_id = ui.make_persistent_id(("find_combo_popup", id_salt));
+    let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+
+    let focus_id = ui.make_persistent_id(("find_combo_focus", id_salt));
+    let has_focus = ui.ctx().memory(|m| m.focused() == Some(focus_id));
+    let (
+        extreme_bg_color,
+        hyperlink_color,
+        inactive_stroke_col,
+        noninteractive_stroke_col,
+        hovered_weak_fill,
+        text_col,
+    ) = {
+        let visuals = ui.visuals();
+        (
+            visuals.extreme_bg_color,
+            visuals.hyperlink_color,
+            visuals.widgets.inactive.bg_stroke.color,
+            visuals.widgets.noninteractive.bg_stroke.color,
+            visuals.widgets.hovered.weak_bg_fill,
+            visuals.text_color(),
+        )
+    };
+    let border_col = if has_focus || popup_open {
+        hyperlink_color
+    } else {
+        inactive_stroke_col
+    };
+
+    let mut te_resp_opt: Option<egui::Response> = None;
+    let mut arrow_resp_opt: Option<egui::Response> = None;
+
+    egui::Frame::NONE
+        .fill(extreme_bg_color)
+        .stroke(egui::Stroke::new(1.0, border_col))
+        .corner_radius(egui::CornerRadius::same(2))
+        .inner_margin(egui::Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_min_size(Vec2::new(total_w, combo_h));
+            ui.set_max_size(Vec2::new(total_w, combo_h));
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal(|ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(4, 3))
+                    .show(ui, |ui| {
+                        let resp = ui.add_sized(
+                            Vec2::new(edit_w, combo_h - 6.0),
+                            TextEdit::singleline(text)
+                                .id(focus_id)
+                                .frame(egui::Frame::NONE),
+                        );
+                        te_resp_opt = Some(resp);
+                    });
+
+                let (arrow_rect, arrow_resp) =
+                    ui.allocate_exact_size(Vec2::new(arrow_w, combo_h), egui::Sense::click());
+                paint_combo_arrow_cell(
+                    ui,
+                    arrow_rect,
+                    arrow_resp.hovered() || popup_open,
+                    noninteractive_stroke_col,
+                    hovered_weak_fill,
+                    text_col,
+                );
+                arrow_resp_opt = Some(arrow_resp);
+            });
+        });
+
+    if let Some(arrow_resp) = arrow_resp_opt {
+        egui::Popup::menu(&arrow_resp)
+            .id(popup_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(total_w);
+                if history.is_empty() {
+                    ui.label(empty_lbl);
+                } else {
+                    for entry in history {
+                        if ui.selectable_label(*text == *entry, entry).clicked() {
+                            entry.clone_into(text);
+                            ui.close();
+                        }
+                    }
+                }
+            });
+    }
+
+    te_resp_opt.unwrap_or_else(|| ui.label(""))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn show_find_or_replace_dialog(
     ui: &mut Ui,
@@ -127,72 +264,53 @@ pub(crate) fn show_find_or_replace_dialog(
         ActiveDialog::Find
     };
     let valid = d.validate().is_ok();
+    let empty_lbl = catalog.get("dlg-find-no-history").unwrap_or("(empty)");
 
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(274.0);
-            let lbl_w = 88.0_f32;
-            let box_w = 152.0_f32;
+            let lbl_w = 90.0_f32;
+            let combo_w = 252.0_f32;
+            ui.set_width(lbl_w + 6.0 + combo_w);
 
             ui.horizontal(|ui| {
                 ui.add_sized(
-                    Vec2::new(lbl_w, 20.0),
+                    Vec2::new(lbl_w, 23.0),
                     egui::Label::new(catalog.get("dlg-find-what-colon").unwrap_or("Find what:")),
                 );
-                let resp = ui.add_sized(Vec2::new(box_w, 20.0), TextEdit::singleline(&mut d.query));
-                focus_first_on_open(ui, active_dlg, &resp);
-                egui::ComboBox::from_id_salt(if is_replace {
-                    "replace_find_hist"
-                } else {
-                    "find_only_hist"
-                })
-                .width(18.0)
-                .selected_text("")
-                .show_ui(ui, |ui| {
-                    if d.search_history.is_empty() {
-                        ui.label(catalog.get("dlg-find-no-history").unwrap_or("(empty)"));
+                let resp = unified_history_combo(
+                    ui,
+                    if is_replace {
+                        "replace_find_hist"
                     } else {
-                        for entry in d.search_history.clone() {
-                            if ui.selectable_label(d.query == entry, &entry).clicked() {
-                                d.query = entry;
-                            }
-                        }
-                    }
-                });
+                        "find_only_hist"
+                    },
+                    &mut d.query,
+                    &d.search_history,
+                    empty_lbl,
+                    combo_w,
+                );
+                focus_first_on_open(ui, active_dlg, &resp);
             });
 
             if is_replace {
-                ui.add_space(2.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add_sized(
-                        Vec2::new(lbl_w, 20.0),
+                        Vec2::new(lbl_w, 23.0),
                         egui::Label::new(
                             catalog
                                 .get("dlg-find-replace-with-colon")
                                 .unwrap_or("Replace with:"),
                         ),
                     );
-                    let _ = ui.add_sized(
-                        Vec2::new(box_w, 20.0),
-                        TextEdit::singleline(&mut d.replacement),
+                    let _ = unified_history_combo(
+                        ui,
+                        "replace_with_hist",
+                        &mut d.replacement,
+                        &d.replace_history,
+                        empty_lbl,
+                        combo_w,
                     );
-                    egui::ComboBox::from_id_salt("replace_with_hist")
-                        .width(18.0)
-                        .selected_text("")
-                        .show_ui(ui, |ui| {
-                            if d.replace_history.is_empty() {
-                                ui.label(catalog.get("dlg-find-no-history").unwrap_or("(empty)"));
-                            } else {
-                                for entry in d.replace_history.clone() {
-                                    if ui
-                                        .selectable_label(d.replacement == entry, &entry)
-                                        .clicked()
-                                    {
-                                        d.replacement = entry;
-                                    }
-                                }
-                            }
-                        });
                 });
             }
 
@@ -221,9 +339,9 @@ pub(crate) fn show_find_or_replace_dialog(
             );
         });
 
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.vertical(|ui| {
-            let btn_w = 98.0_f32;
+            let btn_w = 96.0_f32;
             let btn_h = 24.0_f32;
             let btn_size = Vec2::new(btn_w, btn_h);
             let next_lbl = catalog.get("dlg-find-next").unwrap_or("Find next");
@@ -266,74 +384,78 @@ pub(crate) fn show_find_or_replace_dialog(
     });
 
     ui.add_space(6.0);
-    ui.columns(2, |cols| {
-        cols[0].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(catalog.get("dlg-find-in-field").unwrap_or("In Field"))
-                    .small()
-                    .strong(),
+    let total_w = ui.available_width().max(400.0);
+    let left_w = (total_w * 0.56).round();
+    let right_w = (total_w - left_w - 8.0).max(160.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui(Vec2::new(left_w, 44.0), |ui| {
+            ui_theme::titled_group_box(
+                ui,
+                catalog.get("dlg-find-in-field").unwrap_or("In Field"),
+                |ui| {
+                    ui.set_min_width((left_w - 16.0).max(100.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.radio_value(
+                            &mut d.field,
+                            DialogFieldKind::Text,
+                            catalog.get("dlg-field-text").unwrap_or("Text"),
+                        );
+                        ui.radio_value(
+                            &mut d.field,
+                            DialogFieldKind::Style,
+                            catalog.get("dlg-field-style").unwrap_or("Style"),
+                        );
+                        ui.radio_value(
+                            &mut d.field,
+                            DialogFieldKind::Actor,
+                            catalog.get("dlg-field-actor").unwrap_or("Actor"),
+                        );
+                        ui.radio_value(
+                            &mut d.field,
+                            DialogFieldKind::Effect,
+                            catalog.get("dlg-field-effect").unwrap_or("Effect"),
+                        );
+                    });
+                },
             );
-            ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut d.field,
-                    DialogFieldKind::Text,
-                    catalog.get("dlg-field-text").unwrap_or("Text"),
-                );
-                ui.radio_value(
-                    &mut d.field,
-                    DialogFieldKind::Style,
-                    catalog.get("dlg-field-style").unwrap_or("Style"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut d.field,
-                    DialogFieldKind::Actor,
-                    catalog.get("dlg-field-actor").unwrap_or("Actor"),
-                );
-                ui.radio_value(
-                    &mut d.field,
-                    DialogFieldKind::Effect,
-                    catalog.get("dlg-field-effect").unwrap_or("Effect"),
-                );
-            });
         });
-
-        cols[1].group(|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(
-                RichText::new(catalog.get("dlg-find-limit-to").unwrap_or("Limit to"))
-                    .small()
-                    .strong(),
-            );
-            ui.radio_value(
-                &mut d.selected_only,
-                false,
-                catalog.get("dlg-find-all-rows").unwrap_or("All rows"),
-            );
-            ui.radio_value(
-                &mut d.selected_only,
-                true,
-                catalog
-                    .get("dlg-find-selected-rows")
-                    .unwrap_or("Selected rows"),
+        ui.add_space(8.0);
+        ui.allocate_ui(Vec2::new(right_w, 44.0), |ui| {
+            ui_theme::titled_group_box(
+                ui,
+                catalog.get("dlg-find-limit-to").unwrap_or("Limit to"),
+                |ui| {
+                    ui.set_min_width((right_w - 16.0).max(100.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.radio_value(
+                            &mut d.selected_only,
+                            false,
+                            catalog.get("dlg-find-all-rows").unwrap_or("All rows"),
+                        );
+                        ui.radio_value(
+                            &mut d.selected_only,
+                            true,
+                            catalog
+                                .get("dlg-find-selected-rows")
+                                .unwrap_or("Selected rows"),
+                        );
+                    });
+                },
             );
         });
     });
 
-    reserved_status_slot(ui, 18.0, |ui| {
-        if let Some(ref msg) = host.find_status_msg {
-            ui.colored_label(rgba(palette.text_secondary), msg);
-        } else if !valid {
-            ui.colored_label(
-                rgba(palette.text_secondary),
-                catalog
-                    .get("dlg-find-enter-hint")
-                    .unwrap_or("Enter search text to find."),
-            );
-        }
-    });
+    if let Some(ref msg) = host.find_status_msg {
+        ui.add_space(3.0);
+        ui.colored_label(rgba(palette.text_secondary), msg);
+    } else if !d.query.is_empty()
+        && let Err(err) = d.validate()
+    {
+        ui.add_space(3.0);
+        ui.colored_label(rgba(palette.error), err.to_string());
+    }
 
     out
 }

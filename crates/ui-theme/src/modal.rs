@@ -597,3 +597,72 @@ pub fn sunken_list_frame(ui: &Ui) -> Frame {
         .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::same(4))
 }
+
+/// Renders a classic Win32-style group box with a 1-px rounded border and title label
+/// interrupting the top border line using current theme visuals.
+pub fn titled_group_box<R>(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let text_col = ui.visuals().text_color();
+    let galley =
+        ui.painter()
+            .layout_no_wrap(title.to_owned(), egui::FontId::proportional(11.5), text_col);
+    let title_w = galley.size().x;
+    let title_h = galley.size().y.clamp(12.0, 32.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let top_margin = (title_h + 4.0).ceil() as i8;
+
+    let inner = Frame::NONE
+        .inner_margin(Margin {
+            left: 8,
+            right: 8,
+            top: top_margin,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            let min_w = title_w + 16.0;
+            if ui.available_width() >= min_w {
+                ui.set_min_width(min_w);
+            }
+            add_contents(ui)
+        });
+
+    let outer = inner.response.rect;
+    let border_top = outer.top() + (title_h * 0.5).round();
+    let border_rect = Rect::from_min_max(Pos2::new(outer.left(), border_top), outer.max);
+    if ui.is_rect_visible(outer) {
+        let v = ui.visuals();
+        ui.painter().rect_stroke(
+            border_rect,
+            CornerRadius::same(3),
+            v.widgets.noninteractive.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        if !title.is_empty() {
+            let max_title_w = (border_rect.width() - 18.0).max(0.0);
+            let draw_w = title_w.min(max_title_w);
+            let title_x = border_rect.left() + 10.0;
+            let title_y = border_top - (title_h * 0.5);
+            let bg_rect = Rect::from_min_max(
+                Pos2::new(title_x - 3.0, border_top - 2.0),
+                Pos2::new(title_x + draw_w + 3.0, border_top + 2.0),
+            );
+            ui.painter()
+                .rect_filled(bg_rect, CornerRadius::ZERO, v.window_fill);
+            let title_clip = Rect::from_min_max(
+                Pos2::new(title_x - 1.0, border_top - title_h),
+                Pos2::new(title_x + draw_w + 1.0, border_top + title_h),
+            );
+            ui.painter()
+                .with_clip_rect(ui.painter().clip_rect().intersect(title_clip))
+                .galley(Pos2::new(title_x, title_y), galley, text_col);
+            let title_a11y_rect =
+                Rect::from_min_size(Pos2::new(title_x, title_y), Vec2::new(draw_w, title_h));
+            ui.interact(
+                title_a11y_rect,
+                ui.scope_id().with(("titled_group_box", title)),
+                egui::Sense::hover(),
+            )
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+        }
+    }
+    inner.inner
+}

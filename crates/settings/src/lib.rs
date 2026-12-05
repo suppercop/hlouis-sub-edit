@@ -269,6 +269,41 @@ impl Default for AudioPrefs {
     }
 }
 
+/// HDR display tone-mapping / passthrough preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HdrDisplayMode {
+    #[default]
+    Auto,
+    HdrPassthrough,
+    ToneMapSdr,
+}
+
+impl HdrDisplayMode {
+    #[inline]
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+/// Video deinterlacing field-order mode preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DeinterlaceMode {
+    #[default]
+    Auto,
+    TopFieldFirst,
+    BottomFieldFirst,
+    Off,
+}
+
+impl DeinterlaceMode {
+    #[inline]
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
 /// Video preference page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -291,6 +326,12 @@ pub struct VideoPrefs {
     pub scene_detection: bool,
     /// In-memory decoded video frame cache budget in MiB (default 256).
     pub frame_cache_max_mb: u64,
+    /// HDR display handling mode (`Auto` by default).
+    #[serde(default, skip_serializing_if = "HdrDisplayMode::is_auto")]
+    pub hdr_mode: HdrDisplayMode,
+    /// Deinterlacing mode (`Auto` by default).
+    #[serde(default, skip_serializing_if = "DeinterlaceMode::is_auto")]
+    pub deinterlace_mode: DeinterlaceMode,
 }
 
 impl Default for VideoPrefs {
@@ -310,6 +351,8 @@ impl Default for VideoPrefs {
             index_cache_max_mb: 2048,
             scene_detection: false,
             frame_cache_max_mb: 256,
+            hdr_mode: HdrDisplayMode::Auto,
+            deinterlace_mode: DeinterlaceMode::Auto,
         }
     }
 }
@@ -1683,6 +1726,8 @@ mod tests {
         full.video.index_cache_max_mb = 4096;
         full.video.scene_detection = true;
         full.video.frame_cache_max_mb = 512;
+        full.video.hdr_mode = HdrDisplayMode::ToneMapSdr;
+        full.video.deinterlace_mode = DeinterlaceMode::TopFieldFirst;
         full.timing.default_duration_ms = 3500;
         full.timing.enable_lead_in = false;
         full.timing.enable_lead_out = false;
@@ -1952,5 +1997,37 @@ mod tests {
         .expect("neg clamp");
         assert_eq!(neg.timing.adjacent_threshold_ms, 0);
         assert_eq!(neg.timing.key_start_before, 0);
+    }
+
+    #[test]
+    fn hdr_and_deinterlace_settings_roundtrip_and_backward_compat() {
+        // Older settings files omitting hdr_mode/deinterlace_mode default both to Auto.
+        let legacy = AppSettings::load_json(r#"{"video":{"provider":"BestSource"}}"#)
+            .expect("legacy video settings");
+        assert_eq!(legacy.video.hdr_mode, HdrDisplayMode::Auto);
+        assert_eq!(legacy.video.deinterlace_mode, DeinterlaceMode::Auto);
+
+        for hdr in [
+            HdrDisplayMode::Auto,
+            HdrDisplayMode::HdrPassthrough,
+            HdrDisplayMode::ToneMapSdr,
+        ] {
+            for deint in [
+                DeinterlaceMode::Auto,
+                DeinterlaceMode::TopFieldFirst,
+                DeinterlaceMode::BottomFieldFirst,
+                DeinterlaceMode::Off,
+            ] {
+                let mut s = AppSettings::default();
+                s.video.hdr_mode = hdr;
+                s.video.deinterlace_mode = deint;
+                let fast = s.save_json().expect("fast save");
+                let serde_pretty = serde_json::to_string_pretty(&s).expect("serde pretty");
+                assert_eq!(fast, serde_pretty);
+                let back = AppSettings::load_json(&fast).expect("reload");
+                assert_eq!(back.video.hdr_mode, hdr);
+                assert_eq!(back.video.deinterlace_mode, deint);
+            }
+        }
     }
 }

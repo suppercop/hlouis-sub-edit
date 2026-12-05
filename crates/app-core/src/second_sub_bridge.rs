@@ -471,9 +471,10 @@ pub(crate) fn discover_second_sub_recoveries(app: &EditorApp) -> Vec<autosave::R
 
 impl EditorApp {
     /// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file (Mode A default).
-    pub fn open_second_subtitle(&mut self, path: &Path) -> Result<(), AppError> {
-        let mut ctrl =
-            SecondSubController::open_path(path).map_err(|e| AppError::Document(e.to_string()))?;
+    fn attach_second_sub_ctrl(&mut self, mut ctrl: SecondSubController) {
+        if self.shell.second_sub_ui.editable {
+            ctrl.set_mode(SecondSubMode::Editable);
+        }
         ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
         ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
         self.second_sub = Some(ctrl);
@@ -481,50 +482,53 @@ impl EditorApp {
         self.second_sub_range_sync_key = None;
         self.shell.second_sub_ui.panel_state.cache.clear();
         save_per_file_prefs(self);
+    }
+
+    /// Opens a second subtitle file (honoring pre-selected Mode A/B in `second_sub_ui.editable`).
+    ///
+    /// # Errors
+    /// Returns [`AppError::Document`] if reading or parsing `path` fails.
+    pub fn open_second_subtitle(&mut self, path: &Path) -> Result<(), AppError> {
+        let ctrl =
+            SecondSubController::open_path(path).map_err(|e| AppError::Document(e.to_string()))?;
+        self.attach_second_sub_ctrl(ctrl);
         self.notify_status(format!("Opened second subtitle: {}", path.display()));
         Ok(())
     }
 
-    /// Opens a second subtitle from an in-memory [`ass_core::ScriptFile`] (Mode A default).
+    /// Opens a second subtitle from an in-memory [`ass_core::ScriptFile`] (honoring `editable`).
     pub fn open_second_subtitle_script(
         &mut self,
         script: ass_core::ScriptFile,
         path: Option<PathBuf>,
         format: SecondSubFormat,
     ) {
-        let mut ctrl = SecondSubController::from_script_classified(script, path, format);
-        ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
-        ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
-        self.second_sub = Some(ctrl);
-        self.second_sub_close_prompt_open = false;
-        self.second_sub_range_sync_key = None;
-        self.shell.second_sub_ui.panel_state.cache.clear();
-        save_per_file_prefs(self);
+        let ctrl = SecondSubController::from_script_classified(script, path, format);
+        self.attach_second_sub_ctrl(ctrl);
     }
 
     /// Opens a subtitle track from an MKV container into the second subtitle (reuses `mkv-import`).
+    ///
+    /// # Errors
+    /// Returns [`AppError::Mkv`] if extracting or parsing the track fails.
     pub fn open_second_subtitle_from_mkv(
         &mut self,
         mkv_path: &Path,
         track_number: u64,
     ) -> Result<(), AppError> {
-        let mut ctrl = SecondSubController::open_mkv_track(mkv_path, track_number)
+        let ctrl = SecondSubController::open_mkv_track(mkv_path, track_number)
             .map_err(|e| AppError::Mkv(e.to_string()))?;
-        ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
-        ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
-        self.second_sub = Some(ctrl);
-        self.second_sub_close_prompt_open = false;
-        self.second_sub_range_sync_key = None;
-        self.shell.second_sub_ui.panel_state.cache.clear();
-        save_per_file_prefs(self);
+        self.attach_second_sub_ctrl(ctrl);
         self.notify_status(format!(
             "Opened second subtitle from MKV track {track_number}"
         ));
         Ok(())
     }
 
-    /// Switches the open second subtitle between Mode A (`ReferenceOnly`) and Mode B (`Editable`).
+    /// Switches the second subtitle between Mode A (`ReferenceOnly`) and Mode B (`Editable`).
+    /// Updates `shell.second_sub_ui.editable` even before a second subtitle file is opened.
     pub fn set_second_subtitle_mode(&mut self, mode: SecondSubMode) {
+        self.shell.second_sub_ui.editable = mode == SecondSubMode::Editable;
         let was_video_second = video_target_is_second(self);
         if let Some(ref mut sec) = self.second_sub {
             sec.set_mode(mode);

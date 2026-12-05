@@ -5,8 +5,8 @@
 use crate::{
     AdvancedPrefs, AppSettings, AppearancePrefs, AudioEqProfile, AudioPrefs, AutosavePrefs,
     CURRENT_SCHEMA_VERSION, DEFAULT_SETTINGS_JSON, DEFAULT_UI_STATE_JSON, DEFAULT_WAVE2_TAIL_JSON,
-    GeneralPrefs, HiddenTagMarker, InterfacePrefs, PathsPrefs, SpellcheckPrefs, ThemeMode,
-    TimingPrefs, UiStatePrefs, VideoPrefs,
+    DeinterlaceMode, GeneralPrefs, HdrDisplayMode, HiddenTagMarker, InterfacePrefs, PathsPrefs,
+    SpellcheckPrefs, ThemeMode, TimingPrefs, UiStatePrefs, VideoPrefs,
 };
 use serde_json::Map;
 use std::collections::BTreeMap;
@@ -782,6 +782,25 @@ fn parse_video(sc: &mut Scanner<'_>, dst: &mut VideoPrefs) -> Option<()> {
                 mark_seen(&mut seen, 13)?;
                 dst.frame_cache_max_mb = s.u64_val()?;
             }
+            "hdr_mode" => {
+                mark_seen(&mut seen, 14)?;
+                dst.hdr_mode = match s.str_slice()? {
+                    "Auto" => HdrDisplayMode::Auto,
+                    "HdrPassthrough" => HdrDisplayMode::HdrPassthrough,
+                    "ToneMapSdr" => HdrDisplayMode::ToneMapSdr,
+                    _ => return None,
+                };
+            }
+            "deinterlace_mode" => {
+                mark_seen(&mut seen, 15)?;
+                dst.deinterlace_mode = match s.str_slice()? {
+                    "Auto" => DeinterlaceMode::Auto,
+                    "TopFieldFirst" => DeinterlaceMode::TopFieldFirst,
+                    "BottomFieldFirst" => DeinterlaceMode::BottomFieldFirst,
+                    "Off" => DeinterlaceMode::Off,
+                    _ => return None,
+                };
+            }
             _ => return None,
         }
         Some(())
@@ -1190,6 +1209,8 @@ fn empty_strings_default() -> AppSettings {
             index_cache_max_mb: 2048,
             scene_detection: false,
             frame_cache_max_mb: 256,
+            hdr_mode: HdrDisplayMode::Auto,
+            deinterlace_mode: DeinterlaceMode::Auto,
         },
         timing: TimingPrefs::default(),
         autosave: AutosavePrefs::default(),

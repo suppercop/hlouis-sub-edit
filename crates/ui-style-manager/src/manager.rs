@@ -3,9 +3,10 @@
 //! [`style_editor`] (duplicate, delete with in-use warning, sort, reorder top/up/down/bottom).
 
 use ass_core::{AssStyle, EditCommand, ScriptFile};
-use egui::{Color32, Pos2, RichText, Role, ScrollArea, Sense, Stroke, Ui, Vec2, WidgetInfo};
+use egui::{
+    Color32, Key, Modifiers, Pos2, RichText, Role, ScrollArea, Sense, Stroke, Ui, Vec2, WidgetInfo,
+};
 use i18n_catalog::Catalog;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,7 @@ pub struct ScriptImportPanel {
 
 /// Full state for the Styles Manager dialog, owning loaded `.sty` catalogs and optional disk dir.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct StyleManagerState {
     /// Directory where `<catalog>.sty` files are persisted (`None` = in-memory only).
     pub storage_dir: Option<PathBuf>,
@@ -68,6 +70,8 @@ pub struct StyleManagerState {
     pub active_catalog: String,
     /// Input buffer for creating a new catalog.
     pub new_catalog_name: String,
+    /// Whether the "New storage name" prompt sub-panel is currently open.
+    pub new_catalog_prompt_open: bool,
     /// Selected index in the active storage catalog.
     pub selected_storage: Option<usize>,
     /// Selected index in the active script's `[V4+ Styles]`.
@@ -118,6 +122,7 @@ impl StyleManagerState {
             catalogs: vec![default_cat],
             active_catalog: "Default".to_owned(),
             new_catalog_name: String::new(),
+            new_catalog_prompt_open: false,
             selected_storage: Some(0),
             selected_script: Some(0),
             conflict_policy: ConflictPolicy::RenameWithSuffix,
@@ -358,20 +363,137 @@ pub fn move_script_style(script: &ScriptFile, from: usize, to: usize) -> Option<
 
 #[derive(Clone, Copy)]
 enum MoveIcon {
-    Top,
     Up,
     Down,
+    Top,
     Bottom,
+    SortAlpha,
 }
 
-/// Compact 18x18 vector-painted reorder button (zero Unicode glyphs).
+fn paint_sort_alpha_icon(p: &egui::Painter, c: Pos2, fg: Color32, stroke: Stroke) {
+    let ax = c.x - 4.2;
+    p.line_segment([Pos2::new(ax, c.y - 5.5), Pos2::new(ax, c.y + 5.0)], stroke);
+    p.line_segment(
+        [Pos2::new(ax - 2.4, c.y + 2.2), Pos2::new(ax, c.y + 5.2)],
+        stroke,
+    );
+    p.line_segment(
+        [Pos2::new(ax + 2.4, c.y + 2.2), Pos2::new(ax, c.y + 5.2)],
+        stroke,
+    );
+    let lx = c.x + 2.6;
+    let thin = Stroke::new(1.2, fg);
+    p.line_segment(
+        [Pos2::new(lx - 2.3, c.y - 1.0), Pos2::new(lx, c.y - 6.0)],
+        thin,
+    );
+    p.line_segment(
+        [Pos2::new(lx, c.y - 6.0), Pos2::new(lx + 2.3, c.y - 1.0)],
+        thin,
+    );
+    p.line_segment(
+        [
+            Pos2::new(lx - 1.4, c.y - 2.7),
+            Pos2::new(lx + 1.4, c.y - 2.7),
+        ],
+        thin,
+    );
+    p.line_segment(
+        [
+            Pos2::new(lx - 2.2, c.y + 1.2),
+            Pos2::new(lx + 2.2, c.y + 1.2),
+        ],
+        thin,
+    );
+    p.line_segment(
+        [
+            Pos2::new(lx + 2.2, c.y + 1.2),
+            Pos2::new(lx - 2.2, c.y + 5.8),
+        ],
+        thin,
+    );
+    p.line_segment(
+        [
+            Pos2::new(lx - 2.2, c.y + 5.8),
+            Pos2::new(lx + 2.2, c.y + 5.8),
+        ],
+        thin,
+    );
+}
+
+fn paint_move_icon(p: &egui::Painter, c: Pos2, icon: MoveIcon, fg: Color32) {
+    let stroke = Stroke::new(1.4, fg);
+    match icon {
+        MoveIcon::Top => {
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 5.0, c.y - 5.0),
+                    Pos2::new(c.x + 5.0, c.y - 5.0),
+                ],
+                stroke,
+            );
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x, c.y - 2.5),
+                    Pos2::new(c.x - 4.8, c.y + 4.5),
+                    Pos2::new(c.x + 4.8, c.y + 4.5),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        MoveIcon::Up => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x, c.y - 4.2),
+                    Pos2::new(c.x - 5.0, c.y + 3.8),
+                    Pos2::new(c.x + 5.0, c.y + 3.8),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        MoveIcon::Down => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x, c.y + 4.2),
+                    Pos2::new(c.x - 5.0, c.y - 3.8),
+                    Pos2::new(c.x + 5.0, c.y - 3.8),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        MoveIcon::Bottom => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    Pos2::new(c.x, c.y + 2.5),
+                    Pos2::new(c.x - 4.8, c.y - 4.5),
+                    Pos2::new(c.x + 4.8, c.y - 4.5),
+                ],
+                fg,
+                Stroke::NONE,
+            ));
+            p.line_segment(
+                [
+                    Pos2::new(c.x - 5.0, c.y + 5.0),
+                    Pos2::new(c.x + 5.0, c.y + 5.0),
+                ],
+                stroke,
+            );
+        }
+        MoveIcon::SortAlpha => paint_sort_alpha_icon(p, c, fg, stroke),
+    }
+}
+
+/// Square 28x28 vector-painted reorder/sort button (zero Unicode glyphs).
 fn move_icon_button(ui: &mut Ui, icon: MoveIcon, enabled: bool, tooltip: &str) -> bool {
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
     let visuals = if enabled {
         ui.style().interact(&resp)
@@ -392,79 +514,8 @@ fn move_icon_button(ui: &mut Ui, icon: MoveIcon, enabled: bool, tooltip: &str) -
             96,
         )
     };
-    let c = rect.center();
-    let stroke = Stroke::new(1.4, fg);
-    match icon {
-        MoveIcon::Top => {
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 4.5, c.y - 4.5),
-                    Pos2::new(c.x + 4.5, c.y - 4.5),
-                ],
-                stroke,
-            );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x, c.y - 2.2),
-                    Pos2::new(c.x - 4.2, c.y + 3.8),
-                    Pos2::new(c.x + 4.2, c.y + 3.8),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
-        }
-        MoveIcon::Up => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x, c.y - 3.6),
-                    Pos2::new(c.x - 4.4, c.y + 3.2),
-                    Pos2::new(c.x + 4.4, c.y + 3.2),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
-        }
-        MoveIcon::Down => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x, c.y + 3.6),
-                    Pos2::new(c.x - 4.4, c.y - 3.2),
-                    Pos2::new(c.x + 4.4, c.y - 3.2),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
-        }
-        MoveIcon::Bottom => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x, c.y + 2.2),
-                    Pos2::new(c.x - 4.2, c.y - 3.8),
-                    Pos2::new(c.x + 4.2, c.y - 3.8),
-                ],
-                fg,
-                Stroke::NONE,
-            ));
-            p.line_segment(
-                [
-                    Pos2::new(c.x - 4.5, c.y + 4.5),
-                    Pos2::new(c.x + 4.5, c.y + 4.5),
-                ],
-                stroke,
-            );
-        }
-    }
+    paint_move_icon(p, rect.center(), icon, fg);
     resp.on_hover_text(tooltip).clicked() && enabled
-}
-
-/// Counts dialogue/comment event references per style name borrowing directly from `script`
-/// (zero per-event heap allocations).
-fn build_style_usage_map(script: &ScriptFile) -> HashMap<&str, usize> {
-    let mut map: HashMap<&str, usize> = HashMap::new();
-    for ev in script.events() {
-        *map.entry(ev.style()).or_insert(0) += 1;
-    }
-    map
 }
 
 fn next_unique_style_name<'a, I>(base: &str, existing: I) -> String
@@ -485,26 +536,768 @@ where
     }
 }
 
-fn conflict_policy_label(policy: ConflictPolicy, catalog: &Catalog) -> &'static str {
-    match policy {
-        ConflictPolicy::Overwrite => catalog
-            .get("dlg-styles-conflict-overwrite")
-            .unwrap_or("Overwrite"),
-        ConflictPolicy::RenameWithSuffix => catalog
-            .get("dlg-styles-conflict-rename")
-            .unwrap_or("Rename (suffix)"),
-        ConflictPolicy::Skip => catalog
-            .get("dlg-styles-conflict-skip")
-            .unwrap_or("Skip existing"),
-    }
-}
-
 fn clamp_selection(sel: &mut Option<usize>, len: usize) {
     if let Some(idx) = *sel
         && idx >= len
     {
         *sel = if len == 0 { None } else { Some(len - 1) };
     }
+}
+
+fn create_catalog_from_input(state: &mut StyleManagerState, catalog: &Catalog) {
+    let name = if state.new_catalog_name.trim().is_empty() {
+        let mut num_buf = String::new();
+        let _ = write!(num_buf, "{}", state.catalogs.len() + 1);
+        let mut gen_name = String::new();
+        if !catalog.format_into(
+            "dlg-styles-catalog-prefix",
+            &[("num", &num_buf)],
+            &mut gen_name,
+        ) {
+            let _ = write!(gen_name, "Catalog {num_buf}");
+        }
+        gen_name
+    } else {
+        state.new_catalog_name.trim().to_owned()
+    };
+    if state.create_catalog(&name) {
+        state.new_catalog_name.clear();
+        state.new_catalog_prompt_open = false;
+    }
+}
+
+fn render_new_catalog_prompt(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Catalog) {
+    ui.add_space(4.0);
+    ui.group(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-styles-new-catalog-title")
+                    .unwrap_or("New storage name"),
+            )
+            .strong(),
+        );
+        ui.small(
+            catalog
+                .get("dlg-styles-new-catalog-prompt")
+                .unwrap_or("Enter name for the new style storage:"),
+        );
+        ui.horizontal(|ui| {
+            let prompt_id = ui.make_persistent_id("hlouis_new_catalog_name_input");
+            let te_resp = ui.add(
+                egui::TextEdit::singleline(&mut state.new_catalog_name)
+                    .id(prompt_id)
+                    .hint_text(
+                        catalog
+                            .get("dlg-styles-new-catalog-hint")
+                            .unwrap_or("New catalog..."),
+                    )
+                    .desired_width(240.0),
+            );
+            if !te_resp.has_focus() && ui.ctx().memory(|m| m.focused().is_none()) {
+                te_resp.request_focus();
+            }
+            let enter_ok =
+                te_resp.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            let esc_cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() || enter_ok {
+                create_catalog_from_input(state, catalog);
+            }
+            if ui
+                .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+                .clicked()
+                || esc_cancel
+            {
+                state.new_catalog_name.clear();
+                state.new_catalog_prompt_open = false;
+            }
+        });
+    });
+}
+
+fn render_catalog_group(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Catalog) {
+    let grp_title = catalog
+        .get("dlg-styles-catalog-group")
+        .unwrap_or("Catalog of available storages");
+    ui_theme::titled_group_box(ui, grp_title, |ui| {
+        let avail_w = ui.available_width().max(260.0);
+        ui.set_min_width(avail_w);
+        let btn_w = 84.0_f32;
+        let btn_h = 24.0_f32;
+        let combo_w = (avail_w - btn_w * 2.0 - 14.0).max(120.0);
+        ui.horizontal(|ui| {
+            let mut switched_catalog: Option<String> = None;
+            egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
+                .width(combo_w)
+                .selected_text(&state.active_catalog)
+                .show_ui(ui, |ui| {
+                    for cat in &state.catalogs {
+                        let selected = state.active_catalog == cat.name;
+                        if ui.selectable_label(selected, &cat.name).clicked() && !selected {
+                            switched_catalog = Some(cat.name.clone());
+                        }
+                    }
+                });
+            if let Some(new_active) = switched_catalog {
+                state.active_catalog = new_active;
+                state.selected_storage = state
+                    .active_catalog_ref()
+                    .and_then(|c| if c.styles.is_empty() { None } else { Some(0) });
+            }
+
+            if ui
+                .add_sized(
+                    Vec2::new(btn_w, btn_h),
+                    egui::Button::new(catalog.get("btn-new").unwrap_or("New")),
+                )
+                .clicked()
+            {
+                state.new_catalog_name.clear();
+                state.new_catalog_prompt_open = true;
+            }
+            if ui
+                .add_enabled_ui(!state.catalogs.is_empty(), |ui| {
+                    ui.add_sized(
+                        Vec2::new(btn_w, btn_h),
+                        egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                let _ = state.delete_active_catalog();
+            }
+        });
+
+        if state.new_catalog_prompt_open {
+            render_new_catalog_prompt(ui, state, catalog);
+        }
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_storage_group(
+    ui: &mut Ui,
+    state: &mut StyleManagerState,
+    script: &ScriptFile,
+    catalog: &Catalog,
+    action: &mut StyleManagerUiAction,
+) {
+    let storage_title = catalog.get("dlg-styles-storage-plain").unwrap_or("Storage");
+    ui_theme::titled_group_box(ui, storage_title, |ui| {
+        let pane_w = ui.available_width().max(180.0);
+        ui.set_min_width(pane_w);
+        let storage_len = state.active_catalog_ref().map_or(0, |c| c.styles.len());
+        let icon_col_w = 28.0_f32;
+        let list_w = (pane_w - icon_col_w - 6.0).max(110.0);
+
+        let mut clicked_storage: Option<usize> = None;
+        let mut double_clicked_storage: Option<usize> = None;
+
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(Vec2::new(list_w, 246.0), |ui| {
+                ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), 236.0));
+                    ScrollArea::vertical()
+                        .id_salt("hlouis_style_mgr_storage_scroll")
+                        .min_scrolled_height(236.0)
+                        .max_height(236.0)
+                        .show(ui, |ui| {
+                            if let Some(cat) = state.active_catalog_ref() {
+                                for (i, st) in cat.styles.iter().enumerate() {
+                                    let sel = state.selected_storage == Some(i);
+                                    let mut resp = ui.selectable_label(sel, st.name());
+                                    if resp.hovered() {
+                                        resp = resp.on_hover_text(format!(
+                                            "{} {:.0}pt",
+                                            st.fontname(),
+                                            st.fontsize()
+                                        ));
+                                    }
+                                    if resp.clicked() {
+                                        clicked_storage = Some(i);
+                                    }
+                                    if resp.double_clicked() {
+                                        double_clicked_storage = Some(i);
+                                    }
+                                }
+                            }
+                        });
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let can_up = state.selected_storage.is_some_and(|i| i > 0);
+                let can_down = state.selected_storage.is_some_and(|i| i + 1 < storage_len);
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Up,
+                    can_up,
+                    catalog.get("dlg-styles-move-up").unwrap_or("Move Up"),
+                ) && let Some(i) = state.selected_storage
+                {
+                    let _ = state.move_storage_style(i, i - 1);
+                }
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Down,
+                    can_down,
+                    catalog.get("dlg-styles-move-down").unwrap_or("Move Down"),
+                ) && let Some(i) = state.selected_storage
+                {
+                    let _ = state.move_storage_style(i, i + 1);
+                }
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Top,
+                    can_up,
+                    catalog.get("dlg-styles-move-top").unwrap_or("Move to Top"),
+                ) && let Some(i) = state.selected_storage
+                {
+                    let _ = state.move_storage_style(i, 0);
+                }
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Bottom,
+                    can_down,
+                    catalog
+                        .get("dlg-styles-move-bottom")
+                        .unwrap_or("Move to Bottom"),
+                ) && let Some(i) = state.selected_storage
+                    && storage_len > 0
+                {
+                    let _ = state.move_storage_style(i, storage_len - 1);
+                }
+                if move_icon_button(
+                    ui,
+                    MoveIcon::SortAlpha,
+                    storage_len > 1,
+                    catalog
+                        .get("dlg-styles-sort-alpha")
+                        .unwrap_or("Sort styles alphabetically"),
+                ) && let Some(cat) = state.active_catalog_mut()
+                {
+                    cat.styles.sort_by_key(|a| a.name().to_lowercase());
+                    state.persist_active_catalog();
+                }
+            });
+        });
+
+        if let Some(i) = clicked_storage {
+            state.selected_storage = Some(i);
+        }
+        if let Some(i) = double_clicked_storage {
+            state.selected_storage = Some(i);
+            if let Some(cat) = state.active_catalog_ref()
+                && let Some(st) = cat.styles.get(i).cloned()
+            {
+                *action = StyleManagerUiAction::OpenStorageStyleEditor {
+                    catalog_name: cat.name.clone(),
+                    index: i,
+                    style: st,
+                };
+            }
+        }
+
+        let has_storage_sel = state.selected_storage.is_some_and(|i| i < storage_len);
+        ui.add_space(6.0);
+        if ui
+            .add_enabled(
+                has_storage_sel,
+                egui::Button::new(
+                    catalog
+                        .get("dlg-styles-copy-to-script-arrow")
+                        .unwrap_or("Copy to current script ->"),
+                )
+                .min_size(Vec2::new(pane_w, 24.0)),
+            )
+            .clicked()
+            && let Some(i) = state.selected_storage
+            && let Some(st) = state
+                .active_catalog_ref()
+                .and_then(|c| c.styles.get(i))
+                .cloned()
+        {
+            match import_styles(script, std::slice::from_ref(&st), state.conflict_policy) {
+                Ok(command) => {
+                    state.status_message =
+                        Some(format!("Copied '{}' to current script.", st.name()));
+                    *action = StyleManagerUiAction::CommitScriptEdit {
+                        description: format!("copy style '{}' to script", st.name()),
+                        command,
+                    };
+                }
+                Err(err) => state.status_message = Some(err.to_string()),
+            }
+        }
+
+        ui.add_space(4.0);
+        let btn_w = ((pane_w - 18.0) / 4.0).max(52.0);
+        let btn_size = Vec2::new(btn_w, 24.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(catalog.get("btn-new").unwrap_or("New")).min_size(btn_size))
+                .clicked()
+                && let Some(cat) = state.active_catalog_mut()
+            {
+                let new_name =
+                    next_unique_style_name("StorageStyle", cat.styles.iter().map(AssStyle::name));
+                let mut st = AssStyle::default();
+                st.set_name(new_name);
+                let idx = cat.styles.len();
+                cat.styles.push(st.clone());
+                let cat_name = cat.name.clone();
+                state.selected_storage = Some(idx);
+                state.persist_active_catalog();
+                *action = StyleManagerUiAction::OpenStorageStyleEditor {
+                    catalog_name: cat_name,
+                    index: idx,
+                    style: st,
+                };
+            }
+            if ui
+                .add_enabled(
+                    has_storage_sel,
+                    egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")).min_size(btn_size),
+                )
+                .clicked()
+                && let Some(i) = state.selected_storage
+                && let Some(cat) = state.active_catalog_ref()
+                && let Some(st) = cat.styles.get(i).cloned()
+            {
+                *action = StyleManagerUiAction::OpenStorageStyleEditor {
+                    catalog_name: cat.name.clone(),
+                    index: i,
+                    style: st,
+                };
+            }
+            if ui
+                .add_enabled(
+                    has_storage_sel,
+                    egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")).min_size(btn_size),
+                )
+                .clicked()
+                && let Some(i) = state.selected_storage
+                && let Some(cat) = state.active_catalog_mut()
+                && let Some(src) = cat.styles.get(i).cloned()
+            {
+                let base = format!("Copy of {}", src.name());
+                let new_name = next_unique_style_name(&base, cat.styles.iter().map(AssStyle::name));
+                let mut cloned = src;
+                cloned.set_name(new_name);
+                cat.styles.push(cloned);
+                state.selected_storage = Some(cat.styles.len() - 1);
+                state.persist_active_catalog();
+            }
+            if ui
+                .add_enabled(
+                    has_storage_sel,
+                    egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete"))
+                        .min_size(btn_size),
+                )
+                .clicked()
+                && let Some(i) = state.selected_storage
+                && let Some(cat) = state.active_catalog_mut()
+                && i < cat.styles.len()
+            {
+                cat.styles.remove(i);
+                state.selected_storage = if cat.styles.is_empty() {
+                    None
+                } else {
+                    Some(i.min(cat.styles.len() - 1))
+                };
+                state.persist_active_catalog();
+            }
+        });
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_script_group(
+    ui: &mut Ui,
+    state: &mut StyleManagerState,
+    script: &ScriptFile,
+    script_styles: &[&AssStyle],
+    catalog: &Catalog,
+    action: &mut StyleManagerUiAction,
+) {
+    let script_title = catalog
+        .get("dlg-styles-script-plain")
+        .unwrap_or("Current script");
+    ui_theme::titled_group_box(ui, script_title, |ui| {
+        let pane_w = ui.available_width().max(180.0);
+        ui.set_min_width(pane_w);
+
+        if state.second_sub_available {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        !state.target_second_sub,
+                        catalog.get("dlg-styles-main-target").unwrap_or("Main"),
+                    )
+                    .clicked()
+                    && state.target_second_sub
+                {
+                    state.target_second_sub = false;
+                    state.selected_script = None;
+                }
+                if ui
+                    .selectable_label(
+                        state.target_second_sub,
+                        catalog.get("dlg-styles-second-target").unwrap_or("Second"),
+                    )
+                    .clicked()
+                    && !state.target_second_sub
+                {
+                    state.target_second_sub = true;
+                    state.selected_script = None;
+                }
+            });
+        }
+
+        let icon_col_w = 28.0_f32;
+        let list_w = (pane_w - icon_col_w - 6.0).max(110.0);
+        let list_h = if state.second_sub_available {
+            222.0
+        } else {
+            246.0
+        };
+        let mut tip_buf = String::new();
+        let mut size_buf = String::new();
+        let mut count_buf = String::new();
+
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(Vec2::new(list_w, list_h), |ui| {
+                ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new((list_w - 10.0).max(80.0), list_h - 10.0));
+                    ScrollArea::vertical()
+                        .id_salt("hlouis_style_mgr_script_scroll")
+                        .min_scrolled_height(list_h - 10.0)
+                        .max_height(list_h - 10.0)
+                        .show(ui, |ui| {
+                            for (i, st) in script_styles.iter().enumerate() {
+                                let sel = state.selected_script == Some(i);
+                                let resp = ui.selectable_label(sel, st.name());
+                                if resp.hovered() {
+                                    let used = script
+                                        .events()
+                                        .filter(|ev| ev.style() == st.name())
+                                        .count();
+                                    size_buf.clear();
+                                    let _ = write!(size_buf, "{:.0}", st.fontsize());
+                                    tip_buf.clear();
+                                    if used == 0 {
+                                        if !catalog.format_into(
+                                            "dlg-styles-row-unused",
+                                            &[
+                                                ("name", st.name()),
+                                                ("font", st.fontname()),
+                                                ("size", &size_buf),
+                                            ],
+                                            &mut tip_buf,
+                                        ) {
+                                            let _ = write!(
+                                                tip_buf,
+                                                "{}  ({} {}pt, unused)",
+                                                st.name(),
+                                                st.fontname(),
+                                                size_buf
+                                            );
+                                        }
+                                    } else {
+                                        count_buf.clear();
+                                        let _ = write!(count_buf, "{used}");
+                                        if !catalog.format_into(
+                                            "dlg-styles-row-used",
+                                            &[
+                                                ("name", st.name()),
+                                                ("font", st.fontname()),
+                                                ("size", &size_buf),
+                                                ("count", &count_buf),
+                                            ],
+                                            &mut tip_buf,
+                                        ) {
+                                            let _ = write!(
+                                                tip_buf,
+                                                "{}  ({} {}pt, {used} lines)",
+                                                st.name(),
+                                                st.fontname(),
+                                                size_buf
+                                            );
+                                        }
+                                    }
+                                    let _ = resp.clone().on_hover_text(tip_buf.as_str());
+                                }
+                                if resp.clicked() {
+                                    state.selected_script = Some(i);
+                                }
+                                if resp.double_clicked() {
+                                    state.selected_script = Some(i);
+                                    *action = StyleManagerUiAction::OpenScriptStyleEditor(
+                                        st.name().to_owned(),
+                                    );
+                                }
+                            }
+                        });
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                let script_len = script_styles.len();
+                let can_up = state.selected_script.is_some_and(|i| i > 0);
+                let can_down = state.selected_script.is_some_and(|i| i + 1 < script_len);
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Up,
+                    can_up,
+                    catalog.get("dlg-styles-move-up").unwrap_or("Move Up"),
+                ) && let Some(i) = state.selected_script
+                    && let Some(command) = move_script_style(script, i, i - 1)
+                {
+                    state.selected_script = Some(i - 1);
+                    *action = StyleManagerUiAction::CommitScriptEdit {
+                        description: "move style up".to_owned(),
+                        command,
+                    };
+                }
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Down,
+                    can_down,
+                    catalog.get("dlg-styles-move-down").unwrap_or("Move Down"),
+                ) && let Some(i) = state.selected_script
+                    && let Some(command) = move_script_style(script, i, i + 1)
+                {
+                    state.selected_script = Some(i + 1);
+                    *action = StyleManagerUiAction::CommitScriptEdit {
+                        description: "move style down".to_owned(),
+                        command,
+                    };
+                }
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Top,
+                    can_up,
+                    catalog.get("dlg-styles-move-top").unwrap_or("Move to Top"),
+                ) && let Some(i) = state.selected_script
+                    && let Some(command) = move_script_style(script, i, 0)
+                {
+                    state.selected_script = Some(0);
+                    *action = StyleManagerUiAction::CommitScriptEdit {
+                        description: "move style to top".to_owned(),
+                        command,
+                    };
+                }
+                if move_icon_button(
+                    ui,
+                    MoveIcon::Bottom,
+                    can_down,
+                    catalog
+                        .get("dlg-styles-move-bottom")
+                        .unwrap_or("Move to Bottom"),
+                ) && let Some(i) = state.selected_script
+                    && script_len > 0
+                    && let Some(command) = move_script_style(script, i, script_len - 1)
+                {
+                    state.selected_script = Some(script_len - 1);
+                    *action = StyleManagerUiAction::CommitScriptEdit {
+                        description: "move style to bottom".to_owned(),
+                        command,
+                    };
+                }
+                if move_icon_button(
+                    ui,
+                    MoveIcon::SortAlpha,
+                    script_len > 1,
+                    catalog
+                        .get("dlg-styles-sort-alpha")
+                        .unwrap_or("Sort styles alphabetically"),
+                ) {
+                    match sort_styles(script) {
+                        Ok(command) => {
+                            state.status_message = Some("Sorted script styles.".to_owned());
+                            *action = StyleManagerUiAction::CommitScriptEdit {
+                                description: "sort styles".to_owned(),
+                                command,
+                            };
+                        }
+                        Err(err) => state.status_message = Some(err.to_string()),
+                    }
+                }
+            });
+        });
+
+        let has_script_sel = state
+            .selected_script
+            .is_some_and(|i| i < script_styles.len());
+        ui.add_space(6.0);
+        let half_w = ((pane_w - 6.0) * 0.5).max(80.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    has_script_sel,
+                    egui::Button::new(
+                        catalog
+                            .get("dlg-styles-copy-to-storage-arrow")
+                            .unwrap_or("<- Copy to storage"),
+                    )
+                    .min_size(Vec2::new(half_w, 24.0)),
+                )
+                .clicked()
+                && let Some(i) = state.selected_script
+                && let Some(st) = script_styles.get(i)
+            {
+                let name = st.name().to_owned();
+                let policy = state.conflict_policy;
+                if let Some(cat) = state.active_catalog_mut() {
+                    let copied = cat.copy_from_script(script, Some(&[name.as_str()]), policy);
+                    if copied > 0 {
+                        state.persist_active_catalog();
+                        state.status_message = Some(format!("Copied '{name}' to storage."));
+                    } else {
+                        state.status_message =
+                            Some(format!("Skipped '{name}' (already in storage)."));
+                    }
+                }
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        catalog
+                            .get("dlg-styles-import-script-btn")
+                            .unwrap_or("Import from script..."),
+                    )
+                    .min_size(Vec2::new(half_w, 24.0)),
+                )
+                .clicked()
+            {
+                if state.headless_import_fallback {
+                    state.import_panel.open = !state.import_panel.open;
+                } else if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import Styles from Script")
+                    .add_filter("ASS Subtitles", &["ass"])
+                    .pick_file()
+                {
+                    match state.load_import_script_file(&path) {
+                        Ok(_) => state.import_panel.open = true,
+                        Err(err) => state.status_message = Some(err),
+                    }
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        let btn_w = ((pane_w - 18.0) / 4.0).max(52.0);
+        let btn_size = Vec2::new(btn_w, 24.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new(catalog.get("btn-new").unwrap_or("New")).min_size(btn_size))
+                .clicked()
+            {
+                let new_name =
+                    next_unique_style_name("New Style", script_styles.iter().map(|s| s.name()));
+                let mut st = AssStyle::default();
+                st.set_name(new_name.clone());
+                let cmd = EditCommand::InsertStyle {
+                    index: script_styles.len(),
+                    style: Box::new(st),
+                };
+                state.selected_script = Some(script_styles.len());
+                *action = StyleManagerUiAction::CommitScriptEdit {
+                    description: format!("new style '{new_name}'"),
+                    command: cmd,
+                };
+            }
+            if ui
+                .add_enabled(
+                    has_script_sel,
+                    egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")).min_size(btn_size),
+                )
+                .clicked()
+                && let Some(i) = state.selected_script
+                && let Some(st) = script_styles.get(i)
+            {
+                *action = StyleManagerUiAction::OpenScriptStyleEditor(st.name().to_owned());
+            }
+            if ui
+                .add_enabled(
+                    has_script_sel,
+                    egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")).min_size(btn_size),
+                )
+                .clicked()
+                && let Some(i) = state.selected_script
+                && let Some(st) = script_styles.get(i)
+            {
+                match duplicate_style(script, st.name()) {
+                    Ok(command) => {
+                        state.status_message = Some(format!("Duplicated '{}'.", st.name()));
+                        *action = StyleManagerUiAction::CommitScriptEdit {
+                            description: format!("duplicate style '{}'", st.name()),
+                            command,
+                        };
+                    }
+                    Err(err) => state.status_message = Some(err.to_string()),
+                }
+            }
+            if ui
+                .add_enabled(
+                    has_script_sel,
+                    egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete"))
+                        .min_size(btn_size),
+                )
+                .clicked()
+                && let Some(i) = state.selected_script
+                && let Some(st) = script_styles.get(i)
+            {
+                match prepare_delete_style(script, st.name()) {
+                    Ok(plan) if plan.in_use_event_count > 0 => {
+                        state.pending_delete = Some(PendingDeleteConfirm {
+                            style_name: st.name().to_owned(),
+                            in_use_count: plan.in_use_event_count,
+                        });
+                    }
+                    Ok(plan) => {
+                        state.status_message = Some(format!("Deleted '{}'.", st.name()));
+                        *action = StyleManagerUiAction::CommitScriptEdit {
+                            description: format!("delete style '{}'", st.name()),
+                            command: plan.command,
+                        };
+                    }
+                    Err(err) => state.status_message = Some(err.to_string()),
+                }
+            }
+        });
+
+        if state.second_sub_available {
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(
+                    has_script_sel,
+                    egui::Button::new(
+                        catalog
+                            .get("dlg-styles-copy-other")
+                            .unwrap_or("Copy style to the other subtitle"),
+                    ),
+                )
+                .clicked()
+                && let Some(i) = state.selected_script
+                && let Some(st) = script_styles.get(i)
+            {
+                let to_second = !state.target_second_sub;
+                let dest = if to_second { "second" } else { "main" };
+                state.status_message = Some(format!("Copied '{}' to {dest} subtitle.", st.name()));
+                *action = StyleManagerUiAction::CopyStyleToOther {
+                    style: (*st).clone(),
+                    to_second,
+                };
+            }
+        }
+    });
 }
 
 /// Renders the Styles Manager dialog into `ui`.
@@ -521,112 +1314,12 @@ pub fn show_styles_manager(
         state.target_second_sub = false;
     }
 
-    // 1. Catalog selector & Conflict policy bar
-    ui.horizontal_wrapped(|ui| {
-        let cat_lbl = ui.label(
-            catalog
-                .get("dlg-styles-catalog-label")
-                .unwrap_or("Catalog:"),
-        );
-        let mut switched_catalog: Option<String> = None;
-        let cat_cb = egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
-            .selected_text(&state.active_catalog)
-            .show_ui(ui, |ui| {
-                for cat in &state.catalogs {
-                    let selected = state.active_catalog == cat.name;
-                    if ui.selectable_label(selected, &cat.name).clicked() && !selected {
-                        switched_catalog = Some(cat.name.clone());
-                    }
-                }
-            });
-        cat_cb.response.labelled_by(cat_lbl.id);
-        if let Some(new_active) = switched_catalog {
-            state.active_catalog = new_active;
-            state.selected_storage = state
-                .active_catalog_ref()
-                .and_then(|c| if c.styles.is_empty() { None } else { Some(0) });
-        }
-
-        let new_cat_a11y = catalog
-            .get("dlg-styles-new-catalog-a11y")
-            .unwrap_or("New catalog name");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.new_catalog_name)
-                .hint_text(
-                    catalog
-                        .get("dlg-styles-new-catalog-hint")
-                        .unwrap_or("New catalog..."),
-                )
-                .desired_width(110.0),
-        )
-        .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, new_cat_a11y));
-        if ui
-            .button(
-                catalog
-                    .get("dlg-styles-new-catalog-btn")
-                    .unwrap_or("New Catalog"),
-            )
-            .clicked()
-        {
-            let name = if state.new_catalog_name.trim().is_empty() {
-                let mut num_buf = String::new();
-                let _ = write!(num_buf, "{}", state.catalogs.len() + 1);
-                let mut gen_name = String::new();
-                if !catalog.format_into(
-                    "dlg-styles-catalog-prefix",
-                    &[("num", &num_buf)],
-                    &mut gen_name,
-                ) {
-                    let _ = write!(gen_name, "Catalog {num_buf}");
-                }
-                gen_name
-            } else {
-                state.new_catalog_name.trim().to_owned()
-            };
-            if state.create_catalog(&name) {
-                state.new_catalog_name.clear();
-            }
-        }
-        if ui
-            .button(
-                catalog
-                    .get("dlg-styles-delete-catalog-btn")
-                    .unwrap_or("Delete Catalog"),
-            )
-            .clicked()
-        {
-            let _ = state.delete_active_catalog();
-        }
-        ui.separator();
-        let conflict_lbl = ui.label(
-            catalog
-                .get("dlg-styles-on-conflict")
-                .unwrap_or("On conflict:"),
-        );
-        let cur_conflict_lbl = conflict_policy_label(state.conflict_policy, catalog);
-        let conflict_cb = egui::ComboBox::from_id_salt("hlouis_style_mgr_conflict")
-            .selected_text(cur_conflict_lbl)
-            .width(120.0)
-            .show_ui(ui, |ui| {
-                for p in [
-                    ConflictPolicy::RenameWithSuffix,
-                    ConflictPolicy::Overwrite,
-                    ConflictPolicy::Skip,
-                ] {
-                    ui.selectable_value(
-                        &mut state.conflict_policy,
-                        p,
-                        conflict_policy_label(p, catalog),
-                    );
-                }
-            });
-        conflict_cb.response.labelled_by(conflict_lbl.id);
-    });
-
-    ui.separator();
+    // 1. Catalog of available storages top bar
+    render_catalog_group(ui, state, catalog);
 
     // 2. Pending in-use delete warning banner
     if let Some(pending) = state.pending_delete.clone() {
+        ui.add_space(4.0);
         let mut count_buf = String::new();
         let _ = write!(count_buf, "{}", pending.in_use_count);
         let mut warn_msg = String::new();
@@ -680,9 +1373,9 @@ pub fn show_styles_manager(
         });
     }
 
-    // 3. Import-from-script checklist panel (shown after native rfd pick, or with inline path
-    //    fallback when `headless_import_fallback` is enabled for headless/test sessions).
+    // 3. Import-from-script checklist panel
     if state.import_panel.open {
+        ui.add_space(4.0);
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -776,589 +1469,35 @@ pub fn show_styles_manager(
                 ui.small(msg);
             }
         });
-        ui.separator();
     }
 
-    // 4. Two side-by-side panels: Storage (Catalog) vs Current Script
+    // 4. Two equal side-by-side panels: Storage vs Current script
     let script_styles: Vec<&AssStyle> = script.styles().collect();
-    let usage = build_style_usage_map(script);
     let storage_len = state.active_catalog_ref().map_or(0, |c| c.styles.len());
     clamp_selection(&mut state.selected_storage, storage_len);
     clamp_selection(&mut state.selected_script, script_styles.len());
 
+    ui.add_space(6.0);
     ui.columns(2, |cols| {
-        let mut count_buf = String::with_capacity(16);
-        let mut hdr_buf = String::with_capacity(48);
-        let mut row_buf = String::with_capacity(64);
-        let mut size_buf = String::with_capacity(16);
-        // Left column: Storage
-        cols[0].group(|ui| {
-            let _ = write!(count_buf, "{storage_len}");
-            if !catalog.format_into(
-                "dlg-styles-storage-heading",
-                &[("count", &count_buf)],
-                &mut hdr_buf,
-            ) {
-                hdr_buf.clear();
-                let _ = write!(hdr_buf, "Storage ({storage_len})");
-            }
-            ui.label(RichText::new(hdr_buf.as_str()).strong());
-            let mut clicked_storage: Option<usize> = None;
-            let mut double_clicked_storage: Option<usize> = None;
-            ScrollArea::vertical()
-                .id_salt("hlouis_style_mgr_storage_scroll")
-                .max_height(210.0)
-                .show(ui, |ui| {
-                    if let Some(cat) = state.active_catalog_ref() {
-                        for (i, st) in cat.styles.iter().enumerate() {
-                            let sel = state.selected_storage == Some(i);
-                            row_buf.clear();
-                            let _ = write!(
-                                row_buf,
-                                "{}  ({} {:.0}pt)",
-                                st.name(),
-                                st.fontname(),
-                                st.fontsize()
-                            );
-                            let resp = ui.selectable_label(sel, row_buf.as_str());
-                            if resp.clicked() {
-                                clicked_storage = Some(i);
-                            }
-                            if resp.double_clicked() {
-                                double_clicked_storage = Some(i);
-                            }
-                        }
-                    }
-                });
-            if let Some(i) = clicked_storage {
-                state.selected_storage = Some(i);
-            }
-            if let Some(i) = double_clicked_storage {
-                state.selected_storage = Some(i);
-                if let Some(cat) = state.active_catalog_ref()
-                    && let Some(st) = cat.styles.get(i).cloned()
-                {
-                    action = StyleManagerUiAction::OpenStorageStyleEditor {
-                        catalog_name: cat.name.clone(),
-                        index: i,
-                        style: st,
-                    };
-                }
-            }
-
-            let has_storage_sel = state.selected_storage.is_some_and(|i| i < storage_len);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        has_storage_sel,
-                        egui::Button::new(
-                            catalog
-                                .get("dlg-styles-copy-script-btn")
-                                .unwrap_or("Copy to Script >>"),
-                        ),
-                    )
-                    .clicked()
-                    && let Some(i) = state.selected_storage
-                    && let Some(st) = state
-                        .active_catalog_ref()
-                        .and_then(|c| c.styles.get(i))
-                        .cloned()
-                {
-                    match import_styles(script, std::slice::from_ref(&st), state.conflict_policy) {
-                        Ok(command) => {
-                            state.status_message =
-                                Some(format!("Copied '{}' to current script.", st.name()));
-                            action = StyleManagerUiAction::CommitScriptEdit {
-                                description: format!("copy style '{}' to script", st.name()),
-                                command,
-                            };
-                        }
-                        Err(err) => {
-                            state.status_message = Some(err.to_string());
-                        }
-                    }
-                }
-                if ui.button(catalog.get("btn-new").unwrap_or("New")).clicked()
-                    && let Some(cat) = state.active_catalog_mut()
-                {
-                    let new_name = next_unique_style_name(
-                        "StorageStyle",
-                        cat.styles.iter().map(AssStyle::name),
-                    );
-                    let mut st = AssStyle::default();
-                    st.set_name(new_name);
-                    let idx = cat.styles.len();
-                    cat.styles.push(st.clone());
-                    let cat_name = cat.name.clone();
-                    state.selected_storage = Some(idx);
-                    state.persist_active_catalog();
-                    action = StyleManagerUiAction::OpenStorageStyleEditor {
-                        catalog_name: cat_name,
-                        index: idx,
-                        style: st,
-                    };
-                }
-                if ui
-                    .add_enabled(
-                        has_storage_sel,
-                        egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
-                    )
-                    .clicked()
-                    && let Some(i) = state.selected_storage
-                    && let Some(cat) = state.active_catalog_ref()
-                    && let Some(st) = cat.styles.get(i).cloned()
-                {
-                    action = StyleManagerUiAction::OpenStorageStyleEditor {
-                        catalog_name: cat.name.clone(),
-                        index: i,
-                        style: st,
-                    };
-                }
-                if ui
-                    .add_enabled(
-                        has_storage_sel,
-                        egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")),
-                    )
-                    .clicked()
-                    && let Some(i) = state.selected_storage
-                    && let Some(cat) = state.active_catalog_mut()
-                    && let Some(src) = cat.styles.get(i).cloned()
-                {
-                    let base = format!("Copy of {}", src.name());
-                    let new_name =
-                        next_unique_style_name(&base, cat.styles.iter().map(AssStyle::name));
-                    let mut cloned = src;
-                    cloned.set_name(new_name);
-                    cat.styles.push(cloned);
-                    state.selected_storage = Some(cat.styles.len() - 1);
-                    state.persist_active_catalog();
-                }
-                if ui
-                    .add_enabled(
-                        has_storage_sel,
-                        egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
-                    )
-                    .clicked()
-                    && let Some(i) = state.selected_storage
-                    && let Some(cat) = state.active_catalog_mut()
-                    && i < cat.styles.len()
-                {
-                    cat.styles.remove(i);
-                    state.selected_storage = if cat.styles.is_empty() {
-                        None
-                    } else {
-                        Some(i.min(cat.styles.len() - 1))
-                    };
-                    state.persist_active_catalog();
-                }
-            });
-
-            // Compact reorder icon bar (Top / Up / Down / Bottom + Sort)
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let storage_len_now = state.active_catalog_ref().map_or(0, |c| c.styles.len());
-                let can_up = state.selected_storage.is_some_and(|i| i > 0);
-                let can_down = state
-                    .selected_storage
-                    .is_some_and(|i| i + 1 < storage_len_now);
-                if move_icon_button(
-                    ui,
-                    MoveIcon::Top,
-                    can_up,
-                    catalog.get("dlg-styles-move-top").unwrap_or("Move to Top"),
-                ) && let Some(i) = state.selected_storage
-                {
-                    let _ = state.move_storage_style(i, 0);
-                }
-                if move_icon_button(
-                    ui,
-                    MoveIcon::Up,
-                    can_up,
-                    catalog.get("dlg-styles-move-up").unwrap_or("Move Up"),
-                ) && let Some(i) = state.selected_storage
-                {
-                    let _ = state.move_storage_style(i, i - 1);
-                }
-                if move_icon_button(
-                    ui,
-                    MoveIcon::Down,
-                    can_down,
-                    catalog.get("dlg-styles-move-down").unwrap_or("Move Down"),
-                ) && let Some(i) = state.selected_storage
-                {
-                    let _ = state.move_storage_style(i, i + 1);
-                }
-                if move_icon_button(
-                    ui,
-                    MoveIcon::Bottom,
-                    can_down,
-                    catalog
-                        .get("dlg-styles-move-bottom")
-                        .unwrap_or("Move to Bottom"),
-                ) && let Some(i) = state.selected_storage
-                    && storage_len_now > 0
-                {
-                    let _ = state.move_storage_style(i, storage_len_now - 1);
-                }
-                ui.add_space(4.0);
-                if ui
-                    .button(catalog.get("dlg-styles-sort").unwrap_or("Sort"))
-                    .clicked()
-                    && let Some(cat) = state.active_catalog_mut()
-                {
-                    cat.styles.sort_by_key(|a| a.name().to_lowercase());
-                    state.persist_active_catalog();
-                }
-            });
-        });
-
-        // Right column: Current Script
-        cols[1].group(|ui| {
-            count_buf.clear();
-            let _ = write!(count_buf, "{}", script_styles.len());
-            if !catalog.format_into(
-                "dlg-styles-script-heading",
-                &[("count", &count_buf)],
-                &mut hdr_buf,
-            ) {
-                hdr_buf.clear();
-                let _ = write!(hdr_buf, "Current Script ({})", script_styles.len());
-            }
-            if state.second_sub_available {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(hdr_buf.as_str()).strong());
-                    ui.separator();
-                    if ui
-                        .selectable_label(
-                            !state.target_second_sub,
-                            catalog.get("dlg-styles-main-target").unwrap_or("Main"),
-                        )
-                        .clicked()
-                        && state.target_second_sub
-                    {
-                        state.target_second_sub = false;
-                        state.selected_script = None;
-                    }
-                    if ui
-                        .selectable_label(
-                            state.target_second_sub,
-                            catalog.get("dlg-styles-second-target").unwrap_or("Second"),
-                        )
-                        .clicked()
-                        && !state.target_second_sub
-                    {
-                        state.target_second_sub = true;
-                        state.selected_script = None;
-                    }
-                });
-            } else {
-                ui.label(RichText::new(hdr_buf.as_str()).strong());
-            }
-            ScrollArea::vertical()
-                .id_salt("hlouis_style_mgr_script_scroll")
-                .max_height(210.0)
-                .show(ui, |ui| {
-                    for (i, st) in script_styles.iter().enumerate() {
-                        let sel = state.selected_script == Some(i);
-                        let used = usage.get(st.name()).copied().unwrap_or(0);
-                        size_buf.clear();
-                        let _ = write!(size_buf, "{:.0}", st.fontsize());
-                        if used == 0 {
-                            if !catalog.format_into(
-                                "dlg-styles-row-unused",
-                                &[
-                                    ("name", st.name()),
-                                    ("font", st.fontname()),
-                                    ("size", &size_buf),
-                                ],
-                                &mut row_buf,
-                            ) {
-                                row_buf.clear();
-                                let _ = write!(
-                                    row_buf,
-                                    "{}  ({} {}pt, unused)",
-                                    st.name(),
-                                    st.fontname(),
-                                    size_buf
-                                );
-                            }
-                        } else {
-                            count_buf.clear();
-                            let _ = write!(count_buf, "{used}");
-                            if !catalog.format_into(
-                                "dlg-styles-row-used",
-                                &[
-                                    ("name", st.name()),
-                                    ("font", st.fontname()),
-                                    ("size", &size_buf),
-                                    ("count", &count_buf),
-                                ],
-                                &mut row_buf,
-                            ) {
-                                row_buf.clear();
-                                let _ = write!(
-                                    row_buf,
-                                    "{}  ({} {}pt, {used} lines)",
-                                    st.name(),
-                                    st.fontname(),
-                                    size_buf
-                                );
-                            }
-                        }
-                        let resp = ui.selectable_label(sel, row_buf.as_str());
-                        if resp.clicked() {
-                            state.selected_script = Some(i);
-                        }
-                        if resp.double_clicked() {
-                            state.selected_script = Some(i);
-                            action =
-                                StyleManagerUiAction::OpenScriptStyleEditor(st.name().to_owned());
-                        }
-                    }
-                });
-
-            let has_script_sel = state
-                .selected_script
-                .is_some_and(|i| i < script_styles.len());
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        has_script_sel,
-                        egui::Button::new(
-                            catalog
-                                .get("dlg-styles-copy-storage-btn")
-                                .unwrap_or("<< Copy to Storage"),
-                        ),
-                    )
-                    .clicked()
-                    && let Some(i) = state.selected_script
-                    && let Some(st) = script_styles.get(i)
-                {
-                    let name = st.name().to_owned();
-                    let policy = state.conflict_policy;
-                    if let Some(cat) = state.active_catalog_mut() {
-                        let copied = cat.copy_from_script(script, Some(&[name.as_str()]), policy);
-                        if copied > 0 {
-                            state.persist_active_catalog();
-                            state.status_message = Some(format!("Copied '{name}' to storage."));
-                        } else {
-                            state.status_message =
-                                Some(format!("Skipped '{name}' (already in storage)."));
-                        }
-                    }
-                }
-                if ui.button(catalog.get("btn-new").unwrap_or("New")).clicked() {
-                    let new_name =
-                        next_unique_style_name("New Style", script_styles.iter().map(|s| s.name()));
-                    let mut st = AssStyle::default();
-                    st.set_name(new_name.clone());
-                    let cmd = EditCommand::InsertStyle {
-                        index: script_styles.len(),
-                        style: Box::new(st),
-                    };
-                    state.selected_script = Some(script_styles.len());
-                    action = StyleManagerUiAction::CommitScriptEdit {
-                        description: format!("new style '{new_name}'"),
-                        command: cmd,
-                    };
-                }
-                if ui
-                    .add_enabled(
-                        has_script_sel,
-                        egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
-                    )
-                    .clicked()
-                    && let Some(i) = state.selected_script
-                    && let Some(st) = script_styles.get(i)
-                {
-                    action = StyleManagerUiAction::OpenScriptStyleEditor(st.name().to_owned());
-                }
-                if ui
-                    .add_enabled(
-                        has_script_sel,
-                        egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")),
-                    )
-                    .clicked()
-                    && let Some(i) = state.selected_script
-                    && let Some(st) = script_styles.get(i)
-                {
-                    match duplicate_style(script, st.name()) {
-                        Ok(command) => {
-                            state.status_message = Some(format!("Duplicated '{}'.", st.name()));
-                            action = StyleManagerUiAction::CommitScriptEdit {
-                                description: format!("duplicate style '{}'", st.name()),
-                                command,
-                            };
-                        }
-                        Err(err) => state.status_message = Some(err.to_string()),
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        has_script_sel,
-                        egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
-                    )
-                    .clicked()
-                    && let Some(i) = state.selected_script
-                    && let Some(st) = script_styles.get(i)
-                {
-                    match prepare_delete_style(script, st.name()) {
-                        Ok(plan) if plan.in_use_event_count > 0 => {
-                            state.pending_delete = Some(PendingDeleteConfirm {
-                                style_name: st.name().to_owned(),
-                                in_use_count: plan.in_use_event_count,
-                            });
-                        }
-                        Ok(plan) => {
-                            state.status_message = Some(format!("Deleted '{}'.", st.name()));
-                            action = StyleManagerUiAction::CommitScriptEdit {
-                                description: format!("delete style '{}'", st.name()),
-                                command: plan.command,
-                            };
-                        }
-                        Err(err) => state.status_message = Some(err.to_string()),
-                    }
-                }
-                if state.second_sub_available
-                    && ui
-                        .add_enabled(
-                            has_script_sel,
-                            egui::Button::new(
-                                catalog
-                                    .get("dlg-styles-copy-other")
-                                    .unwrap_or("Copy style to the other subtitle"),
-                            ),
-                        )
-                        .clicked()
-                    && let Some(i) = state.selected_script
-                    && let Some(st) = script_styles.get(i)
-                {
-                    let to_second = !state.target_second_sub;
-                    let dest = if to_second { "second" } else { "main" };
-                    state.status_message =
-                        Some(format!("Copied '{}' to {dest} subtitle.", st.name()));
-                    action = StyleManagerUiAction::CopyStyleToOther {
-                        style: (*st).clone(),
-                        to_second,
-                    };
-                }
-            });
-
-            // Compact reorder icon bar (Top / Up / Down / Bottom + Sort + Import from Script...)
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let script_len = script_styles.len();
-                let can_up = state.selected_script.is_some_and(|i| i > 0);
-                let can_down = state.selected_script.is_some_and(|i| i + 1 < script_len);
-                if move_icon_button(
-                    ui,
-                    MoveIcon::Top,
-                    can_up,
-                    catalog.get("dlg-styles-move-top").unwrap_or("Move to Top"),
-                ) && let Some(i) = state.selected_script
-                    && let Some(command) = move_script_style(script, i, 0)
-                {
-                    state.selected_script = Some(0);
-                    action = StyleManagerUiAction::CommitScriptEdit {
-                        description: "move style to top".to_owned(),
-                        command,
-                    };
-                }
-                if move_icon_button(
-                    ui,
-                    MoveIcon::Up,
-                    can_up,
-                    catalog.get("dlg-styles-move-up").unwrap_or("Move Up"),
-                ) && let Some(i) = state.selected_script
-                    && let Some(command) = move_script_style(script, i, i - 1)
-                {
-                    state.selected_script = Some(i - 1);
-                    action = StyleManagerUiAction::CommitScriptEdit {
-                        description: "move style up".to_owned(),
-                        command,
-                    };
-                }
-                if move_icon_button(
-                    ui,
-                    MoveIcon::Down,
-                    can_down,
-                    catalog.get("dlg-styles-move-down").unwrap_or("Move Down"),
-                ) && let Some(i) = state.selected_script
-                    && let Some(command) = move_script_style(script, i, i + 1)
-                {
-                    state.selected_script = Some(i + 1);
-                    action = StyleManagerUiAction::CommitScriptEdit {
-                        description: "move style down".to_owned(),
-                        command,
-                    };
-                }
-                if move_icon_button(
-                    ui,
-                    MoveIcon::Bottom,
-                    can_down,
-                    catalog
-                        .get("dlg-styles-move-bottom")
-                        .unwrap_or("Move to Bottom"),
-                ) && let Some(i) = state.selected_script
-                    && script_len > 0
-                    && let Some(command) = move_script_style(script, i, script_len - 1)
-                {
-                    state.selected_script = Some(script_len - 1);
-                    action = StyleManagerUiAction::CommitScriptEdit {
-                        description: "move style to bottom".to_owned(),
-                        command,
-                    };
-                }
-                ui.add_space(4.0);
-                if ui
-                    .button(catalog.get("dlg-styles-sort").unwrap_or("Sort"))
-                    .clicked()
-                {
-                    match sort_styles(script) {
-                        Ok(command) => {
-                            state.status_message = Some("Sorted script styles.".to_owned());
-                            action = StyleManagerUiAction::CommitScriptEdit {
-                                description: "sort styles".to_owned(),
-                                command,
-                            };
-                        }
-                        Err(err) => state.status_message = Some(err.to_string()),
-                    }
-                }
-                ui.add_space(4.0);
-                if ui
-                    .button(
-                        catalog
-                            .get("dlg-styles-import-script")
-                            .unwrap_or("Import from Script..."),
-                    )
-                    .clicked()
-                {
-                    if state.headless_import_fallback {
-                        state.import_panel.open = !state.import_panel.open;
-                    } else if let Some(path) = rfd::FileDialog::new()
-                        .set_title("Import Styles from Script")
-                        .add_filter("ASS Subtitles", &["ass"])
-                        .pick_file()
-                    {
-                        match state.load_import_script_file(&path) {
-                            Ok(_) => state.import_panel.open = true,
-                            Err(err) => state.status_message = Some(err),
-                        }
-                    }
-                }
-            });
-        });
+        render_storage_group(&mut cols[0], state, script, catalog, &mut action);
+        render_script_group(
+            &mut cols[1],
+            state,
+            script,
+            &script_styles,
+            catalog,
+            &mut action,
+        );
     });
 
     if let Some(ref msg) = state.status_message {
-        ui.add_space(4.0);
+        ui.add_space(3.0);
         ui.small(msg);
     }
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
     let help_lbl = catalog.get("btn-help").unwrap_or("Help");
-    let [help_c, close_c] =
-        ui_theme::dialog_footer_buttons(ui, [(help_lbl, true, false), (close_lbl, true, true)]);
+    let [close_c, help_c] =
+        ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true), (help_lbl, true, false)]);
     if help_c {
         action = StyleManagerUiAction::Help;
     } else if close_c {
@@ -1419,35 +1558,28 @@ mod tests {
         harness.run();
 
         for expected in [
-            "Bộ sưu tập:",
-            "Tạo bộ mới",
-            "Xóa bộ",
-            "Khi trùng tên:",
-            "Chép sang kịch bản >>",
-            "<< Chép vào thư viện",
-            "Sắp xếp",
+            "Danh mục bộ lưu trữ hiện có",
+            "Thư viện lưu trữ",
+            "Kịch bản hiện tại",
+            "Chép sang kịch bản ->",
+            "<- Chép vào thư viện",
+            "Nhập từ kịch bản...",
+            "Đóng",
+            "Trợ giúp",
         ] {
             assert!(
                 harness.query_all_by_label(expected).next().is_some(),
                 "missing Vietnamese label {expected:?} in Styles Manager"
             );
         }
-        assert!(
-            harness
-                .query_all_by_value("Đổi tên (thêm hậu tố)")
-                .next()
-                .is_some(),
-            "missing Vietnamese conflict policy value in Styles Manager"
-        );
         for leaked in [
-            "Catalog:",
-            "New Catalog",
-            "Delete Catalog",
-            "On conflict:",
-            "Rename (suffix)",
-            "Copy to Script >>",
-            "<< Copy to Storage",
-            "Sort",
+            "Catalog of available storages",
+            "Current script",
+            "Copy to current script ->",
+            "<- Copy to storage",
+            "Import from script...",
+            "Close",
+            "Help",
         ] {
             assert!(
                 harness.query_all_by_label(leaked).next().is_none()
@@ -1455,6 +1587,77 @@ mod tests {
                 "found English leak {leaked:?} in Vietnamese Styles Manager"
             );
         }
+    }
+
+    #[test]
+    fn styles_manager_new_catalog_prompt_and_five_vertical_reorder_buttons() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use i18n_catalog::Locale;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Zeta,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: Alpha,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let state = Rc::new(RefCell::new(StyleManagerState::new_in_memory()));
+        let state_ui = state.clone();
+        let emitted: Rc<RefCell<Vec<StyleManagerUiAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let emitted_ui = emitted.clone();
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(690.0, 475.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut st = state_ui.borrow_mut();
+                let act = show_styles_manager(ui, &mut st, &script, &cat);
+                if !matches!(act, StyleManagerUiAction::None) {
+                    emitted_ui.borrow_mut().push(act);
+                }
+            });
+        harness.run();
+
+        // Storage & Current script clean style names without inline font suffixes.
+        assert!(harness.query_all_by_label("Alpha").next().is_some());
+        assert!(harness.query_all_by_label("Zeta").next().is_some());
+        assert_eq!(
+            harness
+                .query_all_by_label("Sort styles alphabetically")
+                .count(),
+            2
+        );
+
+        // Clicking Catalog's New opens the "New storage name" prompt.
+        harness
+            .query_all_by_label("New")
+            .next()
+            .expect("catalog New")
+            .click();
+        harness.run();
+        assert!(state.borrow().new_catalog_prompt_open);
+        assert!(harness.query_by_label("New storage name").is_some());
+        state.borrow_mut().new_catalog_name = "AnimeInsert".to_owned();
+        harness.get_by_label("OK").click();
+        harness.run();
+        assert!(!state.borrow().new_catalog_prompt_open);
+        assert_eq!(state.borrow().active_catalog, "AnimeInsert");
+
+        // Second Sort alphabetically button sorts Current script styles.
+        harness
+            .query_all_by_label("Sort styles alphabetically")
+            .nth(1)
+            .expect("script sort button")
+            .click();
+        harness.run();
+        assert!(
+            emitted
+                .borrow()
+                .iter()
+                .any(|a| matches!(a, StyleManagerUiAction::CommitScriptEdit { description, .. } if description == "sort styles"))
+        );
     }
 
     #[test]

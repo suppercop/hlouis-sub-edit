@@ -2025,6 +2025,32 @@ impl EditorApp {
             "audio/timing/revert" => {
                 self.revert_audio_timing_drag();
             }
+            "video/close" => {
+                self.close_video();
+            }
+            "video/hdr_mode/auto" => {
+                self.shell.settings.video.hdr_mode = settings::HdrDisplayMode::Auto;
+            }
+            "video/hdr_mode/passthrough" => {
+                self.shell.settings.video.hdr_mode = settings::HdrDisplayMode::HdrPassthrough;
+            }
+            "video/hdr_mode/tone_map" => {
+                self.shell.settings.video.hdr_mode = settings::HdrDisplayMode::ToneMapSdr;
+            }
+            "video/deinterlace/auto" => {
+                self.shell.settings.video.deinterlace_mode = settings::DeinterlaceMode::Auto;
+            }
+            "video/deinterlace/tff" => {
+                self.shell.settings.video.deinterlace_mode =
+                    settings::DeinterlaceMode::TopFieldFirst;
+            }
+            "video/deinterlace/bff" => {
+                self.shell.settings.video.deinterlace_mode =
+                    settings::DeinterlaceMode::BottomFieldFirst;
+            }
+            "video/deinterlace/off" => {
+                self.shell.settings.video.deinterlace_mode = settings::DeinterlaceMode::Off;
+            }
             _ => {
                 if !dialogs_exec::try_run_dialog_command(self, cmd_id)?
                     && !second_sub_bridge::try_run_second_sub_command(self, cmd_id)?

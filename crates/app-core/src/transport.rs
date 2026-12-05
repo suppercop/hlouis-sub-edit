@@ -6,7 +6,9 @@
 //! [`AudioProvider`], [`MediaFactory`] and [`FileDialogs`] traits, so the pure-Rust fallbacks and the
 //! native Windows providers behave identically.
 
-use crate::media::{MediaEvent, PickKind, VideoMeta};
+use crate::media::{
+    ConfiguredDummyVideoProvider, MediaEvent, PickKind, VideoMeta, VideoProvider as _,
+};
 use crate::{AppError, EditorApp};
 use ass_core::{AssTime, serialize_ass};
 use audio_view::TimelineMarkerIndex;
@@ -17,16 +19,19 @@ use timing_controller::{
     DialogueTimingController, PlayRangeKind, TimeRangeMs, TimingControllerConfig,
 };
 use ui_audio::AudioPanelAction;
-use ui_video::VideoPanelAction;
+use ui_video::{VideoPanelAction, ZoomMode};
+use video_geometry::{AspectRatioMode, Rotation};
 
 /// File extensions opened as video.
 pub const VIDEO_EXTENSIONS: &[&str] = &[
-    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "wmv", "flv", "ogv", "mpg",
-    "mpeg", "vob",
+    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "m2t", "wmv", "flv", "ogv",
+    "mpg", "mpeg", "vob", "rmvb", "rm", "mxf", "3gp", "3g2", "f4v", "asf", "divx", "ivf", "y4m",
+    "nut", "dv",
 ];
 /// File extensions opened as audio-only sources.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
-    "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "wma", "mka", "ac3", "dts", "eac3",
+    "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "wma", "mka", "ac3", "dts", "eac3", "aif",
+    "aiff", "ape", "wv", "tta", "amr", "caf",
 ];
 
 /// Minimum interval between foreground-activity notifications to the background verifier (100 ms).
@@ -44,6 +49,7 @@ struct ActiveLinePlayback {
 
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TransportState {
     last_commit: Option<u64>,
     last_marker_rev: Option<u64>,
@@ -69,6 +75,24 @@ pub struct TransportState {
     pending_audio: Option<TimeRangeMs>,
     pub audio_only_end_ms: Option<i64>,
     active_line_play: Option<ActiveLinePlayback>,
+    /// True once the user manually chooses display rotation for the active video.
+    pub(crate) manual_rotation_override: bool,
+    /// Last `(frame, subtitle_epoch, using_second)` composited onto a host-composited provider.
+    pub(crate) last_composited_key: Option<(u32, u64, bool)>,
+    /// Display prefs & frame index to restore once a switched video track emits `VideoReady`.
+    pub(crate) pending_track_restore: Option<PendingVideoTrackRestore>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingVideoTrackRestore {
+    zoom_mode: ZoomMode,
+    zoom_tenths: u16,
+    aspect_mode: AspectRatioMode,
+    flip_h: bool,
+    flip_v: bool,
+    pan_x: f64,
+    pan_y: f64,
+    frame: u32,
 }
 
 impl TransportState {
@@ -82,6 +106,17 @@ impl TransportState {
         self.snippet_cache_rev = None;
         self.requested_frame = None;
         self.active_line_play = None;
+        self.last_composited_key = None;
+    }
+}
+
+#[must_use]
+const fn deg_to_rotation(deg: i32) -> Rotation {
+    match deg.rem_euclid(360) {
+        45..=134 => Rotation::Deg90,
+        135..=224 => Rotation::Deg180,
+        225..=314 => Rotation::Deg270,
+        _ => Rotation::Deg0,
     }
 }
 
@@ -169,9 +204,12 @@ impl EditorApp {
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
         self.pending_reconcile = None;
+        self.transport.manual_rotation_override = false;
+        self.transport.pending_track_restore = None;
         self.shell.detach_video();
         self.transport.invalidate();
         self.ensure_default_untitled_line();
+        self.sync_or_defer_video_tracks(path);
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             self.notify_status(format!("Opening video {name} ..."));
         }
@@ -213,6 +251,209 @@ impl EditorApp {
                 "no native audio backend is available in this build".to_owned(),
             ))
         }
+    }
+
+    fn sync_or_defer_video_tracks(&mut self, path: &Path) {
+        if self
+            .factory
+            .as_ref()
+            .is_some_and(|f| f.populates_video_tracks_async())
+        {
+            return;
+        }
+        self.populate_video_tracks(path);
+    }
+
+    fn populate_video_tracks(&mut self, path: &Path) {
+        let Ok(tracks) = self
+            .factory
+            .as_ref()
+            .map(|f| f.list_video_tracks(path))
+            .transpose()
+        else {
+            return;
+        };
+        if let Some(entries) = tracks {
+            self.shell.active_video_track = entries
+                .iter()
+                .find(|entry| entry.is_default)
+                .or_else(|| entries.first())
+                .map(|entry| entry.stream_index);
+            self.shell.video_tracks = entries
+                .into_iter()
+                .map(|entry| (entry.stream_index, entry.label))
+                .collect();
+        }
+    }
+
+    /// Switches the active container video track to `stream_index`, preserving video zoom,
+    /// aspect ratio override, flip, pan, and current frame index.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Media`] if no video source is open or no backend factory is attached.
+    pub fn select_video_track(
+        &mut self,
+        stream_index: i32,
+        ctx: &egui::Context,
+    ) -> Result<(), AppError> {
+        let path = self
+            .video_path
+            .clone()
+            .ok_or_else(|| AppError::Media("no video source is open".to_owned()))?;
+        let ass_text = self.render_ass_text();
+        let Some(factory) = self.factory.as_mut() else {
+            return Err(AppError::Media(
+                "no native video backend is available in this build".to_owned(),
+            ));
+        };
+        let video = factory
+            .open_video_track(&path, stream_index, ctx, ass_text)
+            .map_err(AppError::Media)?;
+        let restore = PendingVideoTrackRestore {
+            zoom_mode: self.shell.video.zoom_mode,
+            zoom_tenths: self.shell.video.zoom_tenths,
+            aspect_mode: self.shell.video.display.aspect_mode,
+            flip_h: self.shell.video.display.flip_h,
+            flip_v: self.shell.video.display.flip_v,
+            pan_x: self.shell.video.display.pan.x,
+            pan_y: self.shell.video.display.pan.y,
+            frame: self
+                .shell
+                .playback
+                .as_ref()
+                .map_or(0, playback::PlaybackController::current_frame),
+        };
+        let tracks = std::mem::take(&mut self.shell.video_tracks);
+        self.stop_playback();
+        self.frame_cache.clear();
+        self.scene_detect.cancel();
+        self.video = video;
+        self.shell.video_indexing_progress = None;
+        self.stage1_tracker.clear();
+        self.stage1_timeline = None;
+        self.pending_reconcile = None;
+        self.transport.manual_rotation_override = false;
+        self.shell.detach_video();
+        self.shell.video_tracks = tracks;
+        self.shell.active_video_track = Some(stream_index);
+        self.transport.pending_track_restore = Some(restore);
+        self.transport.invalidate();
+        let label = self
+            .shell
+            .video_tracks
+            .iter()
+            .find(|(idx, _)| *idx == stream_index)
+            .map_or_else(|| format!("#{stream_index}"), |(_, l)| l.clone());
+        self.notify_status(format!("Switched video track to {label}"));
+        Ok(())
+    }
+
+    /// Opens an editable Dummy Video canvas matching Aegisub's solid/checkerboard configuration
+    /// and immediately composites any active subtitles over frame `0`.
+    pub fn open_dummy_video(&mut self, config: ui_dialogs_extra::DummyVideoConfig) {
+        let cfg = config.clamped();
+        let provider = ConfiguredDummyVideoProvider::new(cfg);
+        let tc = provider.timecodes().clone();
+        let frame_count = provider.frame_count();
+        let kf = provider.keyframes().to_vec();
+        let w = provider.width();
+        let h = provider.height();
+
+        self.stop_playback();
+        self.frame_cache.clear();
+        self.scene_detect.cancel();
+        self.video = Box::new(provider);
+        self.video_path = None;
+        self.shell.video_indexing_progress = None;
+        self.stage1_tracker.clear();
+        self.stage1_timeline = None;
+        self.pending_reconcile = None;
+        self.transport.manual_rotation_override = false;
+        self.transport.pending_track_restore = None;
+        self.shell.detach_video();
+        self.shell
+            .attach_video(tc.clone(), frame_count, kf.clone(), w, h);
+        self.shell.set_video_sar(1, 1);
+        self.transport.invalidate();
+        self.ensure_default_untitled_line();
+        self.refresh_markers(&kf, &tc);
+        crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
+        crate::file_menu::on_video_attached(self);
+
+        let epoch = self.transport.subtitle_epoch.wrapping_add(1).max(1);
+        self.transport.subtitle_epoch = epoch;
+        let ass_text = self.render_ass_text();
+        self.video.set_subtitles_with_epoch(ass_text, epoch);
+        let _ = self.composite_dummy_video_if_needed();
+        let pattern = if cfg.checkerboard {
+            "checkerboard"
+        } else {
+            "solid"
+        };
+        self.notify_status(format!(
+            "Dummy video: {w}x{h}, {:.3} fps, {frame_count} frames ({pattern})",
+            cfg.fps
+        ));
+    }
+
+    /// Applies stream Display Matrix rotation (`0`/`90`/`180`/`270` degrees clockwise) unless
+    /// the user has manually overridden rotation for the active video.
+    pub fn apply_auto_display_rotation(&mut self, deg: i32) {
+        if self.transport.manual_rotation_override {
+            return;
+        }
+        self.shell.video.display.rotation = deg_to_rotation(deg);
+    }
+
+    /// Sets manual display rotation and blocks automatic Display Matrix updates until the next
+    /// video open/close.
+    pub fn set_manual_video_rotation(&mut self, rotation: Rotation) {
+        self.transport.manual_rotation_override = true;
+        self.shell.video.display.rotation = rotation;
+    }
+
+    pub(crate) fn composite_dummy_video_if_needed(&mut self) -> bool {
+        if !self.video.needs_host_subtitle_compositing() {
+            return false;
+        }
+        let frame = self
+            .shell
+            .playback
+            .as_ref()
+            .map_or(0, playback::PlaybackController::current_frame);
+        let epoch = self.video.last_subtitle_epoch();
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
+        let key = (frame, epoch, using_second);
+        if self.transport.last_composited_key == Some(key) {
+            return false;
+        }
+        let doc = if using_second && let Some(sec) = self.second_sub.as_ref() {
+            &sec.doc
+        } else {
+            &self.shell.doc
+        };
+        if let Some((amended_idx, effective)) = doc.amended_text_line()
+            && doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(amended_idx))
+                .is_some_and(|ev| ev.text() != effective)
+        {
+            let mut patched = doc.script().clone();
+            if let Some(ev) = patched
+                .events_section_mut()
+                .and_then(|s| s.get_event_mut(amended_idx))
+            {
+                ev.set_text(effective.to_owned());
+            }
+            self.video
+                .composite_subtitles_with(frame, &patched, &*self.renderer);
+        } else {
+            self.video
+                .composite_subtitles_with(frame, doc.script(), &*self.renderer);
+        }
+        self.transport.last_composited_key = Some(key);
+        true
     }
 
     fn sync_or_defer_audio_tracks(&mut self, path: &Path) {
@@ -508,16 +749,32 @@ impl EditorApp {
                 meta.height,
             );
             self.transport.invalidate();
+            self.shell.set_video_sar(meta.sar.0, meta.sar.1);
+            let restored_track = self.transport.pending_track_restore.take();
+            if let Some(restore) = restored_track {
+                self.shell.video.zoom_mode = restore.zoom_mode;
+                self.shell.video.zoom_tenths = restore.zoom_tenths;
+                self.shell.video.display.aspect_mode = restore.aspect_mode;
+                self.shell.video.display.flip_h = restore.flip_h;
+                self.shell.video.display.flip_v = restore.flip_v;
+                self.shell.video.display.pan.x = restore.pan_x;
+                self.shell.video.display.pan.y = restore.pan_y;
+                if restore.frame > 0
+                    && let Some(pb) = self.shell.playback.as_mut()
+                {
+                    pb.seek_frame(restore.frame.min(meta.frame_count.saturating_sub(1)));
+                }
+            }
+            self.refresh_markers(&meta.keyframes, &meta.timecodes);
+            crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
+            if !refined && restored_track.is_none() {
+                crate::file_menu::on_video_attached(self);
+            }
+            if self.shell.settings.video.scene_detection {
+                self.maybe_start_scene_detection();
+            }
         }
-        self.shell.set_video_sar(meta.sar.0, meta.sar.1);
-        self.refresh_markers(&meta.keyframes, &meta.timecodes);
-        crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
-        if !refined {
-            crate::file_menu::on_video_attached(self);
-        }
-        if self.shell.settings.video.scene_detection {
-            self.maybe_start_scene_detection();
-        }
+        self.apply_auto_display_rotation(self.video.display_rotation_deg());
     }
 
     fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
@@ -673,19 +930,60 @@ impl EditorApp {
         self.apply_meta(meta, resolved_pos, true);
     }
 
+    fn handle_video_ready_event(&mut self, meta: &VideoMeta) {
+        // Keep video_indexing_progress if exact background indexing is still in progress;
+        // only clear if no percentage was reported yet.
+        self.shell.video_indexing_progress = None;
+        let was_track_switch = self.transport.pending_track_restore.is_some();
+        self.apply_meta(meta, None, false);
+        if was_track_switch
+            && let Some(active_idx) = self.shell.active_video_track
+            && let Some((_, label)) = self
+                .shell
+                .video_tracks
+                .iter()
+                .find(|(idx, _)| *idx == active_idx)
+        {
+            self.notify_status(format!(
+                "Switched video track to {label} ({}x{}, {} frames)",
+                meta.width, meta.height, meta.frame_count
+            ));
+        } else {
+            self.notify_status(format!(
+                "Video ready: {}x{}, {} frames",
+                meta.width, meta.height, meta.frame_count
+            ));
+        }
+    }
+
+    fn handle_media_status_message(&mut self, s: String) {
+        let lower = s.to_ascii_lowercase();
+        let is_progress = lower.contains('%')
+            || lower.contains("indexing")
+            || lower.contains("pre-indexing")
+            || lower.contains("decoding");
+        if is_progress {
+            if lower.contains("audio") || lower.contains("decod") {
+                self.shell.audio_indexing_progress = Some(s.clone());
+            } else {
+                self.shell.video_indexing_progress = Some(s.clone());
+            }
+        } else if lower.contains("audio") {
+            self.shell.audio_indexing_progress = None;
+        } else if lower.contains("video")
+            || lower.contains("opened")
+            || lower.contains("ready")
+            || lower.contains("cancelled")
+        {
+            self.shell.video_indexing_progress = None;
+        }
+        self.notify_status(s);
+    }
+
     /// Processes a media event delivered by a background video/audio provider.
     pub fn handle_media_event(&mut self, ev: MediaEvent) {
         match ev {
-            MediaEvent::VideoReady(meta) => {
-                // Keep video_indexing_progress if exact background indexing is still in progress;
-                // only clear if no percentage was reported yet.
-                self.shell.video_indexing_progress = None;
-                self.apply_meta(&meta, None, false);
-                self.notify_status(format!(
-                    "Video ready: {}x{}, {} frames",
-                    meta.width, meta.height, meta.frame_count
-                ));
-            }
+            MediaEvent::VideoReady(meta) => self.handle_video_ready_event(&meta),
 
             MediaEvent::VideoRefined {
                 meta,
@@ -718,6 +1016,24 @@ impl EditorApp {
                         .unwrap_or("status-video-frame-numbers-changed"),
                 );
             }
+            MediaEvent::VideoTracks {
+                entries,
+                active_stream_index,
+            } => {
+                let default_idx = entries
+                    .iter()
+                    .find(|entry| entry.is_default)
+                    .or_else(|| entries.first())
+                    .map(|entry| entry.stream_index);
+                self.shell.video_tracks = entries
+                    .into_iter()
+                    .map(|entry| (entry.stream_index, entry.label))
+                    .collect();
+                self.shell.active_video_track = active_stream_index.or(default_idx);
+            }
+            MediaEvent::VideoDisplayRotation(deg) => {
+                self.apply_auto_display_rotation(deg);
+            }
             MediaEvent::AudioReady { duration_ms } => self.handle_audio_ready(duration_ms),
             MediaEvent::AudioTracks {
                 entries,
@@ -746,29 +1062,7 @@ impl EditorApp {
                     self.notify_status(reason);
                 }
             }
-            MediaEvent::Status(s) => {
-                let lower = s.to_ascii_lowercase();
-                let is_progress = lower.contains('%')
-                    || lower.contains("indexing")
-                    || lower.contains("pre-indexing")
-                    || lower.contains("decoding");
-                if is_progress {
-                    if lower.contains("audio") || lower.contains("decod") {
-                        self.shell.audio_indexing_progress = Some(s.clone());
-                    } else {
-                        self.shell.video_indexing_progress = Some(s.clone());
-                    }
-                } else if lower.contains("audio") {
-                    self.shell.audio_indexing_progress = None;
-                } else if lower.contains("video")
-                    || lower.contains("opened")
-                    || lower.contains("ready")
-                    || lower.contains("cancelled")
-                {
-                    self.shell.video_indexing_progress = None;
-                }
-                self.notify_status(s);
-            }
+            MediaEvent::Status(s) => self.handle_media_status_message(s),
             MediaEvent::Error(e) => {
                 self.shell.video_indexing_progress = None;
                 self.shell.audio_indexing_progress = None;
@@ -816,6 +1110,7 @@ impl EditorApp {
         {
             pb.update_audio_clock(pos, clock.now_ns());
         }
+        let _ = self.composite_dummy_video_if_needed();
     }
 
     fn arm_active_line_play(&mut self, line_index: usize, start_ms: i64, end_ms: i64) {
@@ -1247,6 +1542,25 @@ impl EditorApp {
         }
     }
 
+    /// Detaches any loaded video/dummy provider and resets display rotation/tracking state.
+    pub fn close_video(&mut self) {
+        self.stop_playback();
+        self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
+        self.frame_cache.clear();
+        self.scene_detect.cancel();
+        self.shell.detach_video();
+        self.shell.video_indexing_progress = None;
+        self.stage1_tracker.clear();
+        self.stage1_timeline = None;
+        self.pending_reconcile = None;
+        self.video_path = None;
+        self.keyframe_ms.clear();
+        self.transport.manual_rotation_override = false;
+        self.transport.pending_track_restore = None;
+        self.transport.invalidate();
+        self.rebuild_markers();
+    }
+
     #[allow(clippy::too_many_lines)]
     fn run_host_command(
         &mut self,
@@ -1335,19 +1649,7 @@ impl EditorApp {
                 self.transport.invalidate();
             }
             "video/close" => {
-                self.stop_playback();
-                self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
-                self.frame_cache.clear();
-                self.scene_detect.cancel();
-                self.shell.detach_video();
-                self.shell.video_indexing_progress = None;
-                self.stage1_tracker.clear();
-                self.stage1_timeline = None;
-                self.pending_reconcile = None;
-                self.video_path = None;
-                self.keyframe_ms.clear();
-                self.transport.invalidate();
-                self.rebuild_markers();
+                self.close_video();
             }
             "audio/close" => {
                 self.stop_playback();
@@ -1568,19 +1870,22 @@ impl EditorApp {
         }
     }
 
-    pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
-        self.note_verify_activity(ctx, clock);
-        self.record_editbox_time_edit();
-        if !self.shell.doc.can_redo() {
-            self.stage1_tracker.clear_redo();
-        }
+    fn dispatch_shell_pending_actions(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         self.handle_pending_commands(ctx, clock);
         if let Some(track_idx) = self.shell.pending_audio_track_select.take()
             && let Err(e) = self.select_audio_track(track_idx, ctx)
         {
             self.notify_error(format!("Audio track: {e}"));
         }
-
+        if let Some(dummy_cfg) = self.shell.pending_dummy_video.take() {
+            self.open_dummy_video(dummy_cfg);
+            ctx.request_repaint();
+        }
+        if let Some(track_idx) = self.shell.pending_video_track_select.take()
+            && let Err(e) = self.select_video_track(track_idx, ctx)
+        {
+            self.notify_error(format!("Video track: {e}"));
+        }
         if let Some(act) = self.shell.last_video_action.take() {
             self.handle_video_action(act, clock);
         }
@@ -1593,8 +1898,16 @@ impl EditorApp {
             if !already_applied {
                 self.handle_audio_action(act, clock);
             }
-            // handled above
         }
+    }
+
+    pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
+        self.note_verify_activity(ctx, clock);
+        self.record_editbox_time_edit();
+        if !self.shell.doc.can_redo() {
+            self.stage1_tracker.clear_redo();
+        }
+        self.dispatch_shell_pending_actions(ctx, clock);
 
         // Playback ended (range finished or user paused): silence the audio.
         let playing = self
@@ -1676,6 +1989,9 @@ impl EditorApp {
             } else {
                 self.video.request_frame(f);
             }
+        }
+        if self.composite_dummy_video_if_needed() {
+            ctx.request_repaint();
         }
     }
 
@@ -2824,5 +3140,295 @@ mod debounce_tests {
         assert_eq!(app.shell.audio_tracks[0].0, 1);
         assert_eq!(app.shell.audio_tracks[1].0, 3);
         assert_eq!(app.shell.active_audio_track, Some(3));
+    }
+
+    #[test]
+    fn dummy_video_open_and_live_subtitle_compositing() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.shell.doc.set_selection(Some(0), &[0]);
+        let ctx = egui::Context::default();
+        let clock = ManualClock(AtomicU64::new(1_000_000));
+
+        let cfg = ui_dialogs_extra::DummyVideoConfig {
+            width: 320,
+            height: 180,
+            fps: 24.0,
+            frame_count: 100,
+            color_rgb: [20, 40, 80],
+            checkerboard: true,
+        };
+        app.shell.pending_dummy_video = Some(cfg);
+        app.media_post_show(&ctx, &clock);
+
+        assert_eq!(app.video.width(), 320);
+        assert_eq!(app.video.height(), 180);
+        assert!(app.video.needs_host_subtitle_compositing());
+        assert_eq!(app.shell.video_details.source_name, "Dummy (320x180)");
+
+        let rgba0 = app
+            .video
+            .frame_rgba(0)
+            .expect("dummy frame 0 RGBA")
+            .to_vec();
+        // Top-left checkerboard corner uses base color `[20, 40, 80, 255]`.
+        assert_eq!(&rgba0[0..4], &[20, 40, 80, 255]);
+        // Adjacent 8x8 tile at x=8 has a shifted checkerboard color (not identical to base).
+        assert_ne!(&rgba0[8 * 4..8 * 4 + 4], &[20, 40, 80, 255]);
+
+        // PlainTextBoxRenderer renders an opaque/translucent bar on bottom rows for active line 0.
+        let mut has_subtitle_bar = false;
+        for y in 150..180 {
+            let off = (y * 320 + 160) * 4;
+            if rgba0[off..off + 3] != [20, 40, 80] {
+                has_subtitle_bar = true;
+                break;
+            }
+        }
+        assert!(
+            has_subtitle_bar,
+            "dummy video frame 0 must composite active subtitle pixels"
+        );
+
+        // Switching subtitle line visibility (frame beyond line 0 end) updates revision and pixels.
+        let rev_before = app.video.revision(0);
+        app.execute_command("edit/line/comment/toggle")
+            .expect("comment toggle");
+        app.media_post_show(&ctx, &clock);
+        assert_ne!(
+            app.video.revision(0),
+            rev_before,
+            "commenting active subtitle must invalidate dummy video frame revision"
+        );
+    }
+
+    struct MultiVideoTrackFactory {
+        opened_tracks: Arc<Mutex<Vec<i32>>>,
+    }
+    impl crate::media::MediaFactory for MultiVideoTrackFactory {
+        fn open_video(
+            &mut self,
+            path: &Path,
+            ctx: &egui::Context,
+            ass_text: String,
+        ) -> Result<Box<dyn VideoProvider>, String> {
+            self.open_video_track(path, 0, ctx, ass_text)
+        }
+        fn open_audio(
+            &mut self,
+            _path: &Path,
+            _ctx: &egui::Context,
+        ) -> Result<Box<dyn crate::media::AudioProvider>, String> {
+            Ok(Box::new(crate::media::WavAudioProvider::synthetic(
+                4_000, 48_000,
+            )))
+        }
+        fn list_video_tracks(
+            &self,
+            _path: &Path,
+        ) -> Result<Vec<crate::media::VideoTrackInfo>, String> {
+            Ok(vec![
+                crate::media::VideoTrackInfo {
+                    stream_index: 0,
+                    label: "#0: Main 1080p (hevc)".to_owned(),
+                    codec: "hevc".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                    is_default: true,
+                },
+                crate::media::VideoTrackInfo {
+                    stream_index: 2,
+                    label: "#1: Angle 2 720p (h264)".to_owned(),
+                    codec: "h264".to_owned(),
+                    width: 1280,
+                    height: 720,
+                    is_default: false,
+                },
+            ])
+        }
+        fn open_video_track(
+            &mut self,
+            _path: &Path,
+            track: i32,
+            _ctx: &egui::Context,
+            _ass_text: String,
+        ) -> Result<Box<dyn VideoProvider>, String> {
+            self.opened_tracks.lock().expect("lock").push(track);
+            let (w, h) = if track == 2 {
+                (1280, 720)
+            } else {
+                (1920, 1080)
+            };
+            Ok(Box::new(DummyVideoProvider::new(w, h, 24_000, 1)))
+        }
+    }
+
+    #[test]
+    fn video_track_switch_preserves_zoom_and_updates_status() {
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.factory = Some(Box::new(MultiVideoTrackFactory {
+            opened_tracks: Arc::clone(&opened),
+        }));
+        let ctx = egui::Context::default();
+        app.open_video(Path::new("dual_angle.mkv"), &ctx)
+            .expect("open video");
+        app.handle_media_event(MediaEvent::VideoReady(VideoMeta {
+            width: 1920,
+            height: 1080,
+            frame_count: 120,
+            timecodes: Timecodes::from_cfr(24_000, 1_001).expect("cfr"),
+            keyframes: vec![0, 24],
+            sar: (1, 1),
+        }));
+
+        app.shell.video.zoom_mode = ZoomMode::Fixed;
+        app.shell.video.zoom_tenths = 2000;
+        app.shell.video.display.flip_h = true;
+        if let Some(pb) = app.shell.playback.as_mut() {
+            pb.seek_frame(15);
+        }
+
+        app.shell.pending_video_track_select = Some(2);
+        app.media_post_show(&ctx, &ManualClock(AtomicU64::new(0)));
+        app.handle_media_event(MediaEvent::VideoReady(VideoMeta {
+            width: 1280,
+            height: 720,
+            frame_count: 120,
+            timecodes: Timecodes::from_cfr(24_000, 1_001).expect("cfr"),
+            keyframes: vec![0, 24],
+            sar: (1, 1),
+        }));
+
+        assert_eq!(*opened.lock().expect("lock"), vec![0, 2]);
+        assert_eq!(app.shell.active_video_track, Some(2));
+        assert_eq!(app.shell.video.zoom_mode, ZoomMode::Fixed);
+        assert_eq!(app.shell.video.zoom_tenths, 2000);
+        assert!(app.shell.video.display.flip_h);
+        assert_eq!(
+            app.shell
+                .playback
+                .as_ref()
+                .map(playback::PlaybackController::current_frame),
+            Some(15)
+        );
+        assert!(app.shell.status_message.contains("Angle 2 720p"));
+    }
+
+    #[test]
+    fn auto_display_matrix_rotation_respects_manual_override() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        assert_eq!(app.shell.video.display.rotation, Rotation::Deg0);
+
+        app.handle_media_event(MediaEvent::VideoDisplayRotation(90));
+        assert_eq!(app.shell.video.display.rotation, Rotation::Deg90);
+
+        // Manual override blocks automatic Display Matrix changes until video close.
+        app.set_manual_video_rotation(Rotation::Deg180);
+        app.handle_media_event(MediaEvent::VideoDisplayRotation(270));
+        assert_eq!(app.shell.video.display.rotation, Rotation::Deg180);
+
+        app.execute_command("video/close").expect("close video");
+        assert_eq!(app.shell.video.display.rotation, Rotation::Deg0);
+        app.handle_media_event(MediaEvent::VideoDisplayRotation(270));
+        assert_eq!(app.shell.video.display.rotation, Rotation::Deg270);
+    }
+
+    #[test]
+    fn new_window_snapshot_persists_live_theme_lang_and_layout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.apply_preloaded_settings(&settings_path, settings::AppSettings::default());
+        app.shell.set_theme(theme::ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 65,
+        });
+        app.shell.set_locale(i18n_catalog::Locale::Vi);
+        app.shell.layout_state.top_height_ratio = 0.42;
+        app.shell.layout_state.video_width_ratio = 0.37;
+        app.shell.grid.column_widths[0] = 44.0;
+        app.execute_command("video/hdr_mode/tone_map")
+            .expect("hdr mode");
+        app.execute_command("video/deinterlace/tff")
+            .expect("deinterlace mode");
+
+        let (path_opt, base, live) = app.prepare_new_window_settings_snapshot();
+        let saved_path = path_opt.expect("bound settings path");
+        settings::merge_settings_file(&saved_path, &base, &live).expect("merge live snapshot");
+
+        let raw = std::fs::read_to_string(&saved_path).expect("read persisted settings");
+        let reloaded = settings::AppSettings::load_json(&raw).expect("parse persisted settings");
+        let mut child = EditorApp::new_without_demo_media(build_demo_script(1));
+        child.apply_preloaded_settings(&saved_path, reloaded);
+
+        assert_eq!(
+            child.shell.settings.appearance.theme_mode,
+            settings::ThemeMode::EyeComfortDark
+        );
+        assert_eq!(child.shell.settings.appearance.eye_comfort_strength, 65);
+        assert_eq!(child.shell.catalog.locale(), i18n_catalog::Locale::Vi);
+        assert!((child.shell.layout_state.top_height_ratio - 0.42).abs() < 1e-4);
+        assert!((child.shell.layout_state.video_width_ratio - 0.37).abs() < 1e-4);
+        assert!((child.shell.grid.column_widths[0] - 44.0).abs() < 1e-4);
+        assert_eq!(
+            child.shell.settings.video.hdr_mode,
+            settings::HdrDisplayMode::ToneMapSdr
+        );
+        assert_eq!(
+            child.shell.settings.video.deinterlace_mode,
+            settings::DeinterlaceMode::TopFieldFirst
+        );
+    }
+
+    #[test]
+    fn second_subtitle_mode_switch_persists_before_and_after_open() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+        app.execute_command("subtitle/second/mode_editable")
+            .expect("switch mode before open");
+        assert!(app.shell.second_sub_ui.editable);
+        assert_eq!(app.shell.pending_commands, Vec::<String>::new());
+
+        app.open_second_subtitle_script(
+            build_demo_script(2),
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+        assert_eq!(
+            app.second_sub.as_ref().map(|s| s.mode),
+            Some(second_sub::SecondSubMode::Editable)
+        );
+        assert!(app.shell.second_sub_ui.editable);
+
+        app.execute_command("subtitle/second/mode_reference")
+            .expect("switch back to reference");
+        assert_eq!(
+            app.second_sub.as_ref().map(|s| s.mode),
+            Some(second_sub::SecondSubMode::ReferenceOnly)
+        );
+        assert!(!app.shell.second_sub_ui.editable);
+    }
+
+    #[test]
+    fn expanded_media_extensions_recognized() {
+        for ext in [
+            "mkv", "mp4", "m2t", "rmvb", "rm", "mxf", "3gp", "3g2", "f4v", "asf", "divx", "ivf",
+            "y4m", "nut", "dv",
+        ] {
+            assert!(
+                is_video_path(Path::new(&format!("sample.{ext}"))),
+                "expected {ext} to be recognized as video"
+            );
+        }
+        for ext in [
+            "wav", "flac", "aif", "aiff", "ape", "wv", "tta", "amr", "caf",
+        ] {
+            assert!(
+                is_audio_path(Path::new(&format!("track.{ext}"))),
+                "expected {ext} to be recognized as audio"
+            );
+        }
+        assert!(!is_video_path(Path::new("subs.ass")));
+        assert!(!is_audio_path(Path::new("frame.png")));
     }
 }

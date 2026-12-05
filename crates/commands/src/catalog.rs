@@ -1424,4 +1424,46 @@ pub const COMMANDS: &[CommandMeta] = &[
         "cmd-subtitle-sort-sel-layer-help",
         "command/subtitle.cpp",
     ),
+    cmd(
+        "video/hdr_mode/auto",
+        "cmd-video-hdr-auto",
+        "cmd-video-hdr-auto-help",
+        "hlouis/video",
+    ),
+    cmd(
+        "video/hdr_mode/passthrough",
+        "cmd-video-hdr-passthrough",
+        "cmd-video-hdr-passthrough-help",
+        "hlouis/video",
+    ),
+    cmd(
+        "video/hdr_mode/tone_map",
+        "cmd-video-hdr-tonemap",
+        "cmd-video-hdr-tonemap-help",
+        "hlouis/video",
+    ),
+    cmd(
+        "video/deinterlace/auto",
+        "cmd-video-deint-auto",
+        "cmd-video-deint-auto-help",
+        "hlouis/video",
+    ),
+    cmd(
+        "video/deinterlace/tff",
+        "cmd-video-deint-tff",
+        "cmd-video-deint-tff-help",
+        "hlouis/video",
+    ),
+    cmd(
+        "video/deinterlace/bff",
+        "cmd-video-deint-bff",
+        "cmd-video-deint-bff-help",
+        "hlouis/video",
+    ),
+    cmd(
+        "video/deinterlace/off",
+        "cmd-video-deint-off",
+        "cmd-video-deint-off-help",
+        "hlouis/video",
+    ),
 ];
