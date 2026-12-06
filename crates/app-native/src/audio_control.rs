@@ -3,8 +3,9 @@
 //! [`audio_out::AudioOutput`] stream.
 
 use audio_eq::BAND_COUNT;
+use audio_out::SpatialMode;
 use playback::{DEFAULT_PLAYBACK_SPEED, snap_playback_speed};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -81,14 +82,28 @@ struct Inner {
     volume_bits: AtomicU32,
     eq_version: AtomicU64,
     eq: Mutex<EqSnapshot>,
-    spatial_audio: AtomicBool,
+    spatial_mode: AtomicU8,
+    spatial_version: AtomicU64,
     fast_play: Mutex<FastPlayState>,
     next_owner_id: AtomicU64,
 }
 
-/// Thread-safe handle shared between [`crate::NativeFactory`], [`crate::NativeAudio`], and the
-/// application shell so live changes to playback speed, equalizer settings, volume, and spatial
-/// audio preference take effect on the WASAPI output stream.
+/// Converts a persisted [`settings::SpatialSoundMode`] setting to the [`audio_out::SpatialMode`]
+/// engine mode (`Auto -> Auto`, `System -> System`, `HLouis -> HLouis`, `Off -> Off`).
+#[inline]
+#[must_use]
+pub const fn spatial_mode_to_audio_out(mode: settings::SpatialSoundMode) -> SpatialMode {
+    match mode {
+        settings::SpatialSoundMode::Auto => SpatialMode::Auto,
+        settings::SpatialSoundMode::System => SpatialMode::System,
+        settings::SpatialSoundMode::HLouis => SpatialMode::HLouis,
+        settings::SpatialSoundMode::Off => SpatialMode::Off,
+    }
+}
+
+/// Shared control bridge for playback speed, 10-band graphic EQ, volume, and spatial
+/// audio between the app shell (`crates/app`) and the active [`crate::NativeAudio`] /
+/// [`audio_out::AudioOutput`] stream.
 #[derive(Clone)]
 pub struct NativeAudioControl {
     inner: Arc<Inner>,
@@ -105,6 +120,7 @@ impl std::fmt::Debug for NativeAudioControl {
         f.debug_struct("NativeAudioControl")
             .field("speed", &self.playback_speed())
             .field("volume", &self.volume())
+            .field("spatial_mode", &self.spatial_mode())
             .field("spatial_audio", &self.spatial_audio())
             .finish_non_exhaustive()
     }
@@ -126,7 +142,8 @@ impl NativeAudioControl {
                 volume_bits: AtomicU32::new(1.0f32.to_bits()),
                 eq_version: AtomicU64::new(0),
                 eq: Mutex::new(EqSnapshot::default()),
-                spatial_audio: AtomicBool::new(true),
+                spatial_mode: AtomicU8::new(SpatialMode::Auto.as_u8()),
+                spatial_version: AtomicU64::new(0),
                 fast_play: Mutex::new(FastPlayState::default()),
                 next_owner_id: AtomicU64::new(1),
             }),
@@ -165,16 +182,39 @@ impl NativeAudioControl {
         f32::from_bits(self.inner.volume_bits.load(Ordering::Relaxed))
     }
 
-    /// Enables or disables Windows Spatial Audio (`ISpatialAudioClient`) for newly opened
-    /// surround streams (default: `true`).
-    pub fn set_spatial_audio(&self, enabled: bool) {
-        self.inner.spatial_audio.store(enabled, Ordering::Relaxed);
+    /// Sets the active spatial audio rendering mode (`Auto`, `System`, `HLouis`, or `Off`),
+    /// incrementing `spatial_version` only when the mode changes so live hot-swap skips no-op writes.
+    pub fn set_spatial_mode(&self, mode: SpatialMode) {
+        let next = mode.as_u8();
+        let prev = self.inner.spatial_mode.swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.inner.spatial_version.fetch_add(1, Ordering::Release);
+        }
     }
 
-    /// Whether Windows Spatial Audio is enabled for surround playback.
+    /// Current spatial audio rendering engine mode.
+    #[must_use]
+    pub fn spatial_mode(&self) -> SpatialMode {
+        SpatialMode::from_u8(self.inner.spatial_mode.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn spatial_version(&self) -> u64 {
+        self.inner.spatial_version.load(Ordering::Acquire)
+    }
+
+    /// Legacy toggle mapping `true -> SpatialMode::Auto` and `false -> SpatialMode::Off`.
+    pub fn set_spatial_audio(&self, enabled: bool) {
+        self.set_spatial_mode(if enabled {
+            SpatialMode::Auto
+        } else {
+            SpatialMode::Off
+        });
+    }
+
+    /// Whether spatial audio rendering is active (`spatial_mode() != SpatialMode::Off`).
     #[must_use]
     pub fn spatial_audio(&self) -> bool {
-        self.inner.spatial_audio.load(Ordering::Relaxed)
+        !matches!(self.spatial_mode(), SpatialMode::Off)
     }
 
     /// Updates the 10-band graphic EQ state (only bumps the version when changed).
@@ -394,5 +434,36 @@ mod tests {
         assert!(ctrl.try_fast_play_ms(450, 650));
         ctrl.clear_fast_play_target(owner2);
         assert!(!ctrl.try_fast_play_ms(100, 300));
+    }
+
+    #[test]
+    fn spatial_mode_updates_bump_version_only_on_change_and_preserve_legacy_bool() {
+        let ctrl = NativeAudioControl::new();
+        assert_eq!(ctrl.spatial_mode(), SpatialMode::Auto);
+        assert!(ctrl.spatial_audio());
+        assert_eq!(ctrl.spatial_version(), 0);
+
+        // No-op store keeps version unchanged.
+        ctrl.set_spatial_mode(SpatialMode::Auto);
+        assert_eq!(ctrl.spatial_version(), 0);
+
+        ctrl.set_spatial_mode(SpatialMode::HLouis);
+        assert_eq!(ctrl.spatial_mode(), SpatialMode::HLouis);
+        assert!(ctrl.spatial_audio());
+        assert_eq!(ctrl.spatial_version(), 1);
+
+        // Idempotent repeat stays at version 1.
+        ctrl.set_spatial_mode(SpatialMode::HLouis);
+        assert_eq!(ctrl.spatial_version(), 1);
+
+        ctrl.set_spatial_audio(false);
+        assert_eq!(ctrl.spatial_mode(), SpatialMode::Off);
+        assert!(!ctrl.spatial_audio());
+        assert_eq!(ctrl.spatial_version(), 2);
+
+        ctrl.set_spatial_audio(true);
+        assert_eq!(ctrl.spatial_mode(), SpatialMode::Auto);
+        assert!(ctrl.spatial_audio());
+        assert_eq!(ctrl.spatial_version(), 3);
     }
 }

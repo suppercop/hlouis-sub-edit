@@ -20,11 +20,13 @@
 mod engine;
 #[allow(unsafe_code)]
 mod ffi;
+pub mod hlouis_spatial;
 mod layout;
 mod source;
 
 pub use audio_eq::BAND_COUNT as EQ_BAND_COUNT;
 pub use ffi::{cycles_per_second, process_cpu_cycles, process_cpu_time};
+pub use hlouis_spatial::HLouisSpatialSource;
 pub use layout::{
     CH_BACK_CENTER, CH_BACK_LEFT, CH_BACK_RIGHT, CH_BOTTOM_FRONT_CENTER, CH_BOTTOM_FRONT_LEFT,
     CH_BOTTOM_FRONT_RIGHT, CH_FRONT_CENTER, CH_FRONT_LEFT, CH_FRONT_LEFT_OF_CENTER, CH_FRONT_RIGHT,
@@ -71,19 +73,77 @@ pub enum AudioOutError {
     Stream(String),
 }
 
+/// Spatial audio rendering engine mode for [`AudioOutput`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum SpatialMode {
+    /// Automatically uses Windows Spatial Audio (`ISpatialAudioClient`: Dolby Atmos / Windows Sonic)
+    /// when active in Windows Sound settings, and transparently engages pure-Rust 6-stage
+    /// `HLouis` Spatial Sound when Windows Spatial Sound is off or unavailable.
+    #[default]
+    Auto = 0,
+    /// Forces Windows OS Spatial Audio (`ISpatialAudioClient`), falling back to standard
+    /// calibrated WASAPI stereo/surround downmix when unavailable.
+    System = 1,
+    /// Always renders `>= 2` channel audio through pure-Rust 6-stage [`HLouisSpatialSource`]
+    /// over standard WASAPI/CPAL.
+    HLouis = 2,
+    /// Disables spatial audio rendering (`CalibratedSurroundDownmixSource` for `> 2` channels,
+    /// `1.0` unity pass-through for `<= 2` channels).
+    Off = 3,
+}
+
+impl SpatialMode {
+    /// Encodes the mode into its stable `u8` representation for atomic storage.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes a `u8` produced by [`Self::as_u8`], clamping unknown values to [`Self::Off`].
+    #[must_use]
+    pub const fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Auto,
+            1 => Self::System,
+            2 => Self::HLouis,
+            _ => Self::Off,
+        }
+    }
+}
+
 /// Options controlling how [`AudioOutput`] opens the output device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputOptions {
-    /// Use Windows Spatial Audio (`ISpatialAudioClient` — Windows Sonic / Dolby Atmos) for
-    /// surround sources when enabled in Windows Sound settings, falling back gracefully to
-    /// standard WASAPI pass-through or layout-aware downmix when unavailable.
+    /// Legacy boolean flag kept for compatibility (`false` overrides `spatial_mode` to [`SpatialMode::Off`]).
     pub spatial_audio: bool,
+    /// Selected spatial audio engine mode.
+    pub spatial_mode: SpatialMode,
 }
 
 impl Default for OutputOptions {
     fn default() -> Self {
+        Self::from_mode(SpatialMode::Auto)
+    }
+}
+
+impl OutputOptions {
+    /// Constructs [`OutputOptions`] configured for `mode`.
+    #[must_use]
+    pub const fn from_mode(mode: SpatialMode) -> Self {
         Self {
-            spatial_audio: true,
+            spatial_audio: !matches!(mode, SpatialMode::Off),
+            spatial_mode: mode,
+        }
+    }
+
+    /// Effective [`SpatialMode`], treating legacy `spatial_audio: false` as [`SpatialMode::Off`].
+    #[must_use]
+    pub const fn effective_spatial_mode(self) -> SpatialMode {
+        if self.spatial_audio {
+            self.spatial_mode
+        } else {
+            SpatialMode::Off
         }
     }
 }
@@ -103,7 +163,7 @@ pub struct OutputInfo {
     pub source_rate: u32,
     /// `true` when `rubato` converts the source rate to the device rate.
     pub resampling: bool,
-    /// `true` when rendering through Windows Spatial Audio (`ISpatialAudioClient`).
+    /// `true` when rendering through Windows Spatial Audio (`ISpatialAudioClient`) or `HLouis` Spatial Sound.
     pub spatial_audio: bool,
 }
 
@@ -256,7 +316,11 @@ const SPATIAL_STEREO_BED_GAIN: f32 = 1.22;
 
 #[inline]
 const fn should_use_spatial_audio(options: OutputOptions, channels: u16) -> bool {
-    options.spatial_audio && channels >= 2
+    channels >= 2
+        && matches!(
+            options.effective_spatial_mode(),
+            SpatialMode::Auto | SpatialMode::System
+        )
 }
 
 #[inline]
@@ -538,18 +602,59 @@ impl PcmSource for SpatialStereoSource {
     }
 }
 
+pub(crate) fn select_wasapi_fallback_source_with_kind(
+    source: Arc<dyn PcmSource>,
+    options: OutputOptions,
+    spatial_enabled: impl FnOnce() -> bool,
+) -> (Arc<dyn PcmSource>, bool) {
+    let ch = source.channels();
+    if ch < 2 {
+        return (source, false);
+    }
+    match options.effective_spatial_mode() {
+        SpatialMode::Off => {
+            let wrapped = if ch > 2 {
+                CalibratedSurroundDownmixSource::wrap(source, SURROUND_WASAPI_TRIM)
+            } else {
+                source
+            };
+            (wrapped, false)
+        }
+        SpatialMode::System => {
+            let wrapped = if ch > 2 {
+                CalibratedSurroundDownmixSource::wrap(source, SURROUND_WASAPI_TRIM)
+            } else if spatial_enabled() {
+                WasapiSpatialStereoSource::wrap(source)
+            } else {
+                source
+            };
+            (wrapped, false)
+        }
+        SpatialMode::HLouis => (
+            HLouisSpatialSource::wrap_with_endpoint_spatial(source, spatial_enabled()),
+            true,
+        ),
+        SpatialMode::Auto => {
+            if spatial_enabled() {
+                let wrapped = if ch > 2 {
+                    CalibratedSurroundDownmixSource::wrap(source, SURROUND_WASAPI_TRIM)
+                } else {
+                    WasapiSpatialStereoSource::wrap(source)
+                };
+                (wrapped, false)
+            } else {
+                (HLouisSpatialSource::wrap(source), true)
+            }
+        }
+    }
+}
+
 pub(crate) fn select_wasapi_fallback_source(
     source: Arc<dyn PcmSource>,
     options: OutputOptions,
     spatial_enabled: impl FnOnce() -> bool,
 ) -> Arc<dyn PcmSource> {
-    if source.channels() > 2 {
-        CalibratedSurroundDownmixSource::wrap(source, SURROUND_WASAPI_TRIM)
-    } else if options.spatial_audio && source.channels() == 2 && spatial_enabled() {
-        WasapiSpatialStereoSource::wrap(source)
-    } else {
-        source
-    }
+    select_wasapi_fallback_source_with_kind(source, options, spatial_enabled).0
 }
 
 impl AudioOutput {
@@ -565,12 +670,15 @@ impl AudioOutput {
 
     /// Opens the default output device with explicit [`OutputOptions`].
     ///
-    /// When `options.spatial_audio` is `true` and `source.channels() >= 2`, attempts Windows Spatial
-    /// Audio (`ISpatialAudioClient`) first (`SpatialStereoSource` for `2`-ch stereo or
-    /// `CalibratedSurroundDownmixSource` for `> 2`-ch surround) and falls back transparently to
-    /// `WasapiLowLatencyStream` / `cpal` when spatial audio is disabled or unavailable (`1.0` unity
-    /// when Spatial Sound is Off or mono; `WasapiSpatialStereoSource` for `2`-ch fallback when
-    /// Spatial Sound is active).
+    /// - [`SpatialMode::Auto`]: attempts Windows Spatial Audio (`ISpatialAudioClient`) when
+    ///   available, transparently upgrading fallback rendering to pure-Rust 6-stage
+    ///   [`HLouisSpatialSource`] when Windows Spatial Sound is off or unsupported.
+    /// - [`SpatialMode::System`]: forces Windows Spatial Audio (`ISpatialAudioClient`) with
+    ///   calibrated WASAPI downmix / stereo fallback.
+    /// - [`SpatialMode::HLouis`]: routes `>= 2` channel audio directly through
+    ///   [`HLouisSpatialSource`] over standard WASAPI/CPAL.
+    /// - [`SpatialMode::Off`]: disables spatialization (`CalibratedSurroundDownmixSource` for
+    ///   surround, `1.0` unity pass-through for stereo/mono).
     ///
     /// # Errors
     /// See [`AudioOutput::open_default`].
@@ -633,7 +741,7 @@ impl AudioOutput {
                 sample_format: "f32".to_owned(),
                 source_rate: src_rate,
                 resampling: src_rate != linfo.device_rate,
-                spatial_audio: false,
+                spatial_audio: linfo.hlouis_spatial,
             };
             return Ok(Self {
                 backend: OutputBackend::LowLatency(low_lat),
@@ -645,15 +753,16 @@ impl AudioOutput {
             });
         }
 
-        let wasapi_source =
-            select_wasapi_fallback_source(source, options, ffi::is_spatial_audio_enabled);
+        let (wasapi_source, hlouis_spatial) =
+            select_wasapi_fallback_source_with_kind(source, options, ffi::is_spatial_audio_enabled);
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .ok_or(AudioOutError::NoDevice)?;
         let dev_mask = ffi::default_device_channel_mask();
-        let (stream, info) =
+        let (stream, mut info) =
             open_cpal_stream_with_shared(&device, wasapi_source, dev_mask, Arc::clone(&shared))?;
+        info.spatial_audio = hlouis_spatial;
         let dev_rate = info.device_rate;
         Ok(Self {
             backend: OutputBackend::Cpal(stream),
@@ -1515,20 +1624,29 @@ mod tests {
 
     #[test]
     fn spatial_audio_routing_applies_to_stereo_and_surround_and_skips_mono() {
-        let on = OutputOptions {
-            spatial_audio: true,
-        };
-        let off = OutputOptions {
+        let auto = OutputOptions::from_mode(SpatialMode::Auto);
+        let system = OutputOptions::from_mode(SpatialMode::System);
+        let hlouis = OutputOptions::from_mode(SpatialMode::HLouis);
+        let off = OutputOptions::from_mode(SpatialMode::Off);
+        let legacy_off = OutputOptions {
             spatial_audio: false,
+            spatial_mode: SpatialMode::Auto,
         };
-        assert!(!should_use_spatial_audio(on, 0));
-        assert!(!should_use_spatial_audio(on, 1));
-        assert!(should_use_spatial_audio(on, 2));
-        assert!(should_use_spatial_audio(on, 6));
-        assert!(should_use_spatial_audio(on, 8));
-        assert!(!should_use_spatial_audio(off, 1));
-        assert!(!should_use_spatial_audio(off, 2));
-        assert!(!should_use_spatial_audio(off, 6));
+
+        for mode in [auto, system] {
+            assert!(!should_use_spatial_audio(mode, 0));
+            assert!(!should_use_spatial_audio(mode, 1));
+            assert!(should_use_spatial_audio(mode, 2));
+            assert!(should_use_spatial_audio(mode, 6));
+            assert!(should_use_spatial_audio(mode, 8));
+        }
+
+        // HLouis skips OS ISpatialAudioClient (uses pure-Rust HLouisSpatialSource on WASAPI/CPAL).
+        for mode in [hlouis, off, legacy_off] {
+            assert!(!should_use_spatial_audio(mode, 1));
+            assert!(!should_use_spatial_audio(mode, 2));
+            assert!(!should_use_spatial_audio(mode, 6));
+        }
     }
 
     #[test]
@@ -1547,32 +1665,142 @@ mod tests {
             Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo))
         };
 
-        let on = OutputOptions {
-            spatial_audio: true,
-        };
-        let off = OutputOptions {
+        let system = OutputOptions::from_mode(SpatialMode::System);
+        let off = OutputOptions::from_mode(SpatialMode::Off);
+        let legacy_off = OutputOptions {
             spatial_audio: false,
+            spatial_mode: SpatialMode::HLouis,
         };
 
         // Spatial Sound ON -> 2-ch WASAPI fallback uses WasapiSpatialStereoSource (0.832 trim).
-        let fb_on = select_wasapi_fallback_source(make_stereo(), on, || true);
+        let fb_on = select_wasapi_fallback_source(make_stereo(), system, || true);
         let mut out_on = [0.0f32; 2];
         assert_eq!(fb_on.read_f32(0, &mut out_on), 1);
         assert!((out_on[0] - (10_000.0 / 32_768.0) * WASAPI_SPATIAL_STEREO_TRIM).abs() < 1e-6);
 
-        // Spatial Sound OFF -> 2-ch WASAPI passes through at 1.0 unity.
-        let fb_off = select_wasapi_fallback_source(make_stereo(), on, || false);
+        // System mode + Spatial Sound OFF -> 2-ch WASAPI passes through at 1.0 unity.
+        let fb_off = select_wasapi_fallback_source(make_stereo(), system, || false);
         let mut out_off = [0.0f32; 2];
         assert_eq!(fb_off.read_f32(0, &mut out_off), 1);
         assert!((out_off[0] - (10_000.0 / 32_768.0)).abs() < 1e-6);
 
-        // Option spatial_audio=false -> never invokes spatial probe, stays at 1.0 unity.
-        let fb_opt_off = select_wasapi_fallback_source(make_stereo(), off, || {
-            panic!("spatial probe must not run when options.spatial_audio is false")
-        });
-        let mut out_opt_off = [0.0f32; 2];
-        assert_eq!(fb_opt_off.read_f32(0, &mut out_opt_off), 1);
-        assert!((out_opt_off[0] - (10_000.0 / 32_768.0)).abs() < 1e-6);
+        // Option Off or spatial_audio=false -> never invokes spatial probe, stays at 1.0 unity.
+        for opt in [off, legacy_off] {
+            let fb_opt_off = select_wasapi_fallback_source(make_stereo(), opt, || {
+                panic!("spatial probe must not run when spatial audio is disabled")
+            });
+            let mut out_opt_off = [0.0f32; 2];
+            assert_eq!(fb_opt_off.read_f32(0, &mut out_opt_off), 1);
+            assert!((out_opt_off[0] - (10_000.0 / 32_768.0)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn spatial_mode_routing_covers_all_four_modes_across_mono_stereo_surround() {
+        const SR: u32 = 48_000;
+        const FRAMES: usize = 64;
+
+        let make_mono = || -> Arc<dyn PcmSource> {
+            let cache =
+                AudioCache::<i16>::new(AudioCacheConfig::new(SR, 1, FRAMES as u64, 1 << 20))
+                    .unwrap();
+            let mut block = vec![0i16; 65_536];
+            block[0] = 12_000;
+            cache.put_block(0, block.into_boxed_slice()).unwrap();
+            Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Mono))
+        };
+        let make_stereo = || -> Arc<dyn PcmSource> {
+            let cache =
+                AudioCache::<i16>::new(AudioCacheConfig::new(SR, 2, FRAMES as u64, 1 << 20))
+                    .unwrap();
+            let mut block = vec![0i16; 65_536 * 2];
+            block[0] = 12_000;
+            block[1] = 8_000;
+            cache.put_block(0, block.into_boxed_slice()).unwrap();
+            Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo))
+        };
+        let make_51 = || -> Arc<dyn PcmSource> {
+            let cache =
+                AudioCache::<i16>::new(AudioCacheConfig::new(SR, 6, FRAMES as u64, 1 << 20))
+                    .unwrap();
+            let mut block = vec![0i16; 65_536 * 6];
+            block[4] = 12_000; // SL
+            cache.put_block(0, block.into_boxed_slice()).unwrap();
+            Arc::new(LayoutPcmSource::new(
+                cache,
+                ChannelLayout::Layout5Point1Side,
+            ))
+        };
+
+        // Mono always stays raw 1-channel regardless of mode.
+        for mode in [
+            SpatialMode::Auto,
+            SpatialMode::System,
+            SpatialMode::HLouis,
+            SpatialMode::Off,
+        ] {
+            let raw = make_mono();
+            let (chosen, hlouis_active) = select_wasapi_fallback_source_with_kind(
+                Arc::clone(&raw),
+                OutputOptions::from_mode(mode),
+                || false,
+            );
+            assert!(!hlouis_active);
+            assert_eq!(chosen.channels(), 1);
+            assert!(Arc::ptr_eq(&chosen, &raw));
+        }
+
+        // Auto + OS off -> activates HLouisSpatialSource for stereo and surround.
+        let (auto_st, auto_st_hl) = select_wasapi_fallback_source_with_kind(
+            make_stereo(),
+            OutputOptions::from_mode(SpatialMode::Auto),
+            || false,
+        );
+        assert!(auto_st_hl);
+        assert_eq!(auto_st.channels(), 2);
+
+        let (auto_51, auto_51_hl) = select_wasapi_fallback_source_with_kind(
+            make_51(),
+            OutputOptions::from_mode(SpatialMode::Auto),
+            || false,
+        );
+        assert!(auto_51_hl);
+        assert_eq!(auto_51.channels(), 2);
+
+        // Auto + OS on -> avoids double HRTF by using OS calibration / downmix.
+        let (_auto_on_st, auto_on_hl) = select_wasapi_fallback_source_with_kind(
+            make_stereo(),
+            OutputOptions::from_mode(SpatialMode::Auto),
+            || true,
+        );
+        assert!(!auto_on_hl);
+
+        // HLouis always wraps >= 2 ch and applies -1 dB guard when OS spatial endpoint is active.
+        let (hl_no_os, hl1) = select_wasapi_fallback_source_with_kind(
+            make_stereo(),
+            OutputOptions::from_mode(SpatialMode::HLouis),
+            || false,
+        );
+        let (hl_with_os, hl2) = select_wasapi_fallback_source_with_kind(
+            make_stereo(),
+            OutputOptions::from_mode(SpatialMode::HLouis),
+            || true,
+        );
+        assert!(hl1 && hl2);
+        let mut buf_no_os = [0.0f32; 2];
+        let mut buf_with_os = [0.0f32; 2];
+        assert_eq!(hl_no_os.read_f32(0, &mut buf_no_os), 1);
+        assert_eq!(hl_with_os.read_f32(0, &mut buf_with_os), 1);
+        assert!(buf_with_os[0].abs() < buf_no_os[0].abs());
+
+        // Off on 5.1 produces CalibratedSurroundDownmixSource without HLouis.
+        let (off_51, off_51_hl) = select_wasapi_fallback_source_with_kind(
+            make_51(),
+            OutputOptions::from_mode(SpatialMode::Off),
+            || panic!("probe must not run in SpatialMode::Off"),
+        );
+        assert!(!off_51_hl);
+        assert_eq!(off_51.channels(), 2);
     }
 
     #[test]

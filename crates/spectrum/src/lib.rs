@@ -172,33 +172,24 @@ fn green_color(t: f32) -> Rgba8 {
 }
 
 /// Modern, theme-harmonious high-contrast spectrum ramp for speech timing:
-/// deep slate silence rising quickly through cerulean-teal into bright amber-gold formants and
-/// crisp ivory peaks so syllable onsets/ends stand out cleanly in both Light and Dark themes.
+/// derives smoothly from `palette.spectrum_stops` (dark acoustic silence floor rising through
+/// cerulean-teal into bright amber-gold formants and crisp ivory peaks across Light, Dark, and
+/// `EyeComfort` palettes).
 fn perceptual_color(t: f32, palette: &Palette) -> Rgba8 {
-    let is_light =
-        u16::from(palette.grid_bg.r) + u16::from(palette.grid_bg.g) + u16::from(palette.grid_bg.b)
-            > 384;
-    let stops: [(f32, Rgba8); 6] = if is_light {
-        // High-contrast light-paper perceptual ramp (soft off-white silence -> slate -> cobalt ->
-        // crimson speech formants -> deep plum peaks) so speech pops cleanly on Light theme.
-        [
-            (0.00, Rgba8::rgb(246, 248, 252)),
-            (0.18, Rgba8::rgb(214, 224, 238)),
-            (0.40, Rgba8::rgb(88, 138, 198)),
-            (0.64, Rgba8::rgb(34, 72, 162)),
-            (0.84, Rgba8::rgb(176, 28, 76)),
-            (1.00, Rgba8::rgb(64, 8, 28)),
-        ]
-    } else {
-        [
-            (0.00, Rgba8::rgb(13, 17, 23)),
-            (0.16, Rgba8::rgb(23, 42, 74)),
-            (0.38, Rgba8::rgb(27, 132, 164)),
-            (0.64, Rgba8::rgb(240, 168, 60)),
-            (0.86, Rgba8::rgb(252, 226, 156)),
-            (1.00, Rgba8::rgb(255, 248, 224)),
-        ]
-    };
+    let s = &palette.spectrum_stops;
+    let peak = Rgba8::rgb(
+        s[4].r.saturating_add(11),
+        s[4].g.saturating_add(10),
+        s[4].b.saturating_add(14),
+    );
+    let stops: [(f32, Rgba8); 6] = [
+        (0.00, s[0]),
+        (0.18, s[1]),
+        (0.40, s[2]),
+        (0.66, s[3]),
+        (0.88, s[4]),
+        (1.00, peak),
+    ];
     sample_color_stops(&stops, t)
 }
 
@@ -1561,8 +1552,13 @@ mod tests {
         let bg_luma = (u16::from(bg.r) + u16::from(bg.g) + u16::from(bg.b)) / 3;
         let peak_luma = (u16::from(peak.r) + u16::from(peak.g) + u16::from(peak.b)) / 3;
         assert!(
-            bg_luma >= 230 && peak_luma <= 110,
-            "light spectrum must have bright silence ({bg_luma}) and dark peaks ({peak_luma})"
+            bg_luma <= 36 && peak_luma >= 195,
+            "light spectrum must use dark acoustic silence ({bg_luma}) and bright peaks ({peak_luma})"
+        );
+        let play_cursor_contrast = theme::contrast(light_pal.audio_play_cursor, bg);
+        assert!(
+            play_cursor_contrast >= 10.0,
+            "play cursor contrast on light spectrum silence {play_cursor_contrast:.2} < 10.0"
         );
 
         let sr = 48_000u32;
@@ -1587,8 +1583,6 @@ mod tests {
             })
             .collect();
 
-        let dark_pal = theme::palette(ThemeSpec::Dark);
-        let dark_lut = ColorLut::build(SpectrumColorScheme::Perceptual, &dark_pal);
         let mut renderer = RealtimeSpectrumRenderer::new(512);
         let spec = SpectrumViewportSpec {
             width_px: 100,
@@ -1603,7 +1597,7 @@ mod tests {
         renderer.render_columns_range_with(
             spec,
             0..spec.width_px,
-            &dark_lut,
+            &light_lut,
             |s0, count, buf| {
                 buf.clear();
                 let s1 = (s0 + count).min(pcm.len());

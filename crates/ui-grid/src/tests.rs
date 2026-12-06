@@ -1070,7 +1070,7 @@ fn column_header_edge_drag_resizes_start_column_and_persists_in_settings() {
     );
 
     // Default CentralPanel inner margin is 8.0 px on each side.
-    // Visible columns on sample_script: LineNumber (38.0), Start (74.0), End (74.0), Cps (38.0), Style (82.8), Text.
+    // Visible columns on sample_script: LineNumber (38.0), Start (74.0), End (74.0), Cps (38.0), Style (78.66), Text.
     let start_edge_x = 8.0 + ln_w + initial_start_w;
     let header_mid_y = 8.0 + state.row_height * 0.5;
 
@@ -1447,7 +1447,7 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
         ascii_runs <= 8,
         "overflowing ASCII cells fragmented painter into {ascii_runs} clip runs (expected O(1) <= 8)"
     );
-    let text_col_right = 8.0 + 38.0 + 74.0 + 74.0 + 38.0 + 82.8 + 480.0;
+    let text_col_right = 8.0 + 38.0 + 74.0 + 74.0 + 38.0 + 78.66 + 480.0;
     let mut checked_ascii_glyphs = 0usize;
     visit_texts(&out_ascii.shapes, &mut |_clip, ts| {
         if ts.pos.y > 30.0 && ts.pos.x > 312.0 {
@@ -1516,7 +1516,7 @@ fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
 }
 
 #[test]
-fn all_column_headers_are_left_aligned_at_hx_plus_6() {
+fn all_column_headers_are_left_aligned_at_hx_plus_4() {
     let mut script = ScriptFile::new_default();
     let mut ev = AssEvent::dialogue(
         AssTime::from_cs(100),
@@ -1581,10 +1581,10 @@ fn all_column_headers_are_left_aligned_at_hx_plus_6() {
                 || panic!("missing header text for column {col:?} ({lbl:?})"),
                 |(_, x)| *x,
             );
-        let expected_x = header_left + x_rel + 6.0;
+        let expected_x = header_left + x_rel + 4.0;
         assert!(
             (found_x - expected_x).abs() < 0.1,
-            "column {col:?} ({lbl}) header not left-aligned: got x={found_x}, expected hx+6={expected_x}"
+            "column {col:?} ({lbl}) header not left-aligned: got x={found_x}, expected hx+4={expected_x}"
         );
     }
 }
@@ -1595,9 +1595,13 @@ fn default_column_widths_match_w9_specs() {
     let ln = state.column_widths[SubtitleGridState::column_index(GridColumn::LineNumber)];
     let cps = state.column_widths[SubtitleGridState::column_index(GridColumn::Cps)];
     let style = state.column_widths[SubtitleGridState::column_index(GridColumn::Style)];
+    let actor = state.column_widths[SubtitleGridState::column_index(GridColumn::Actor)];
+    let effect = state.column_widths[SubtitleGridState::column_index(GridColumn::Effect)];
     assert!((ln - 38.0).abs() < f32::EPSILON, "LineNumber={ln}");
     assert!((cps - 38.0).abs() < f32::EPSILON, "Cps={cps}");
-    assert!((style - 82.8).abs() < f32::EPSILON, "Style={style}");
+    assert!((style - 78.66).abs() < f32::EPSILON, "Style={style}");
+    assert!((actor - 78.66).abs() < f32::EPSILON, "Actor={actor}");
+    assert!((effect - 78.66).abs() < f32::EPSILON, "Effect={effect}");
 }
 
 #[test]
@@ -1702,4 +1706,363 @@ fn quick_filter_and_context_menu_localize_vi_and_sync_row_text_only_skips_overla
             "missing VI grid context item {vi_ins:?}"
         );
     }
+}
+
+#[test]
+fn typing_and_clearing_actor_or_effect_immediately_auto_hides_columns() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), "Line 1"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "Line 2"),
+    );
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    assert!(!state.is_column_shown(GridColumn::Actor));
+    assert!(!state.is_column_shown(GridColumn::Effect));
+    assert!(!state.is_column_shown(GridColumn::Layer));
+    assert!(!state.is_column_shown(GridColumn::MarginL));
+
+    // Type Actor on row 0 -> Actor appears immediately; Effect stays hidden.
+    let mut ev0 = script.events().next().expect("ev0").clone();
+    ev0.set_name("Alice".to_owned());
+    state.sync_row(0, &ev0);
+    assert!(state.is_column_shown(GridColumn::Actor));
+    assert!(!state.is_column_shown(GridColumn::Effect));
+
+    // Add Actor + Effect + Layer + MarginL on row 1 (Actor count 1 -> 2).
+    let mut ev1 = script.events().nth(1).expect("ev1").clone();
+    ev1.set_name("Bob".to_owned());
+    ev1.set_effect("fx".to_owned());
+    ev1.set_layer(3);
+    ev1.set_margin_l(24);
+    state.sync_row(1, &ev1);
+    assert!(state.is_column_shown(GridColumn::Actor));
+    assert!(state.is_column_shown(GridColumn::Effect));
+    assert!(state.is_column_shown(GridColumn::Layer));
+    assert!(state.is_column_shown(GridColumn::MarginL));
+
+    // Clear Actor on row 0 (count 2 -> 1): Actor stays visible while row 1 still has "Bob".
+    ev0.set_name(String::new());
+    state.sync_row(0, &ev0);
+    assert!(state.is_column_shown(GridColumn::Actor));
+
+    // Clear Actor on row 1 (count 1 -> 0): Actor auto-hides immediately!
+    ev1.set_name(String::new());
+    state.sync_row(1, &ev1);
+    assert!(!state.is_column_shown(GridColumn::Actor));
+    assert!(state.is_column_shown(GridColumn::Effect));
+
+    // Clear Effect / Layer / MarginL on row 1 (count 1 -> 0): each auto-hides immediately.
+    ev1.set_effect(String::new());
+    ev1.set_layer(0);
+    ev1.set_margin_l(0);
+    state.sync_row(1, &ev1);
+    assert!(!state.is_column_shown(GridColumn::Effect));
+    assert!(!state.is_column_shown(GridColumn::Layer));
+    assert!(!state.is_column_shown(GridColumn::MarginL));
+}
+
+fn collect_grid_text_positions(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Pos2)> {
+    fn walk(shape: &Shape, out: &mut Vec<(String, Pos2)>) {
+        match shape {
+            Shape::Text(ts) => out.push((ts.galley.job.text.clone(), ts.pos)),
+            Shape::Vec(v) => {
+                for s in v {
+                    walk(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for cs in shapes {
+        walk(&cs.shape, &mut out);
+    }
+    out
+}
+
+#[test]
+fn actor_and_effect_headers_and_cells_left_align_flush_at_78_66_width() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..90u32 {
+        let mut ev = AssEvent::dialogue(
+            AssTime::from_cs(i * 100),
+            AssTime::from_cs(i * 100 + 80),
+            format!("line body {i}"),
+        );
+        ev.set_name("Zebra".to_owned());
+        ev.set_effect("Quartz".to_owned());
+        sec.insert_event(i as usize, ev);
+    }
+
+    let mut state = SubtitleGridState {
+        row_height: 22.0,
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    assert!(
+        (state.column_widths[SubtitleGridState::column_index(GridColumn::Style)] - 78.66).abs()
+            < f32::EPSILON
+    );
+    assert!(
+        (state.column_widths[SubtitleGridState::column_index(GridColumn::Actor)] - 78.66).abs()
+            < f32::EPSILON
+    );
+    assert!(
+        (state.column_widths[SubtitleGridState::column_index(GridColumn::Effect)] - 78.66).abs()
+            < f32::EPSILON
+    );
+
+    let mut vis = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
+    let n = crate::render::compute_vis_cols_for_test(&state, 1280.0 - 16.0, false, &mut vis);
+    let (_, _, actor_x_rel, actor_w) = vis[..n]
+        .iter()
+        .copied()
+        .find(|c| c.0 == GridColumn::Actor)
+        .expect("Actor column visible");
+    let (_, _, effect_x_rel, effect_w) = vis[..n]
+        .iter()
+        .copied()
+        .find(|c| c.0 == GridColumn::Effect)
+        .expect("Effect column visible");
+    assert!((actor_w - 78.66).abs() < 1e-4);
+    assert!((effect_w - 78.66).abs() < 1e-4);
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 320.0));
+
+    // Frame 1: warm shaped Galley cells match header left edge identically (+4.0).
+    let (out_warm, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let warm_texts = collect_grid_text_positions(&out_warm.shapes);
+    let header_max_y = 8.0 + state.row_height;
+    let find_x = |texts: &[(String, Pos2)], header: bool, needle: &str| -> f32 {
+        texts
+            .iter()
+            .find(|(t, p)| {
+                (if header {
+                    p.y < header_max_y
+                } else {
+                    p.y >= header_max_y
+                }) && t == needle
+            })
+            .unwrap_or_else(|| panic!("missing text {needle:?} (header={header})"))
+            .1
+            .x
+    };
+    let actor_hdr_x = find_x(
+        &warm_texts,
+        true,
+        cat.get("grid-col-actor").unwrap_or("Actor"),
+    );
+    let effect_hdr_x = find_x(
+        &warm_texts,
+        true,
+        cat.get("grid-col-effect").unwrap_or("Effect"),
+    );
+    let actor_cell_x = find_x(&warm_texts, false, "Zebra");
+    let effect_cell_x = find_x(&warm_texts, false, "Quartz");
+    assert!((actor_hdr_x - (8.0 + actor_x_rel + 4.0)).abs() < 0.1);
+    assert!((effect_hdr_x - (8.0 + effect_x_rel + 4.0)).abs() < 0.1);
+    assert!((actor_cell_x - actor_hdr_x).abs() < 0.1);
+    assert!((effect_cell_x - effect_hdr_x).abs() < 0.1);
+
+    // Frame 2: cold scroll jump via Key::End exercises `fast_ascii::push_plain_ascii` at exact +4.0.
+    let end_key = vec![egui::Event::Key {
+        key: Key::End,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let (out_cold, _) =
+        run_grid_frame(&ctx, screen, end_key, &script, &mut state, None, &pal, &cat);
+    let cold_texts = collect_grid_text_positions(&out_cold.shapes);
+    assert!((find_x(&cold_texts, false, "Z") - actor_hdr_x).abs() < 0.1);
+    assert!((find_x(&cold_texts, false, "Q") - effect_hdr_x).abs() < 0.1);
+}
+
+#[test]
+fn selected_row_has_zero_gap_below_header_and_fills_edge_to_edge() {
+    let script = sample_script(5);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+
+    let collect_rects = |shapes: &[egui::epaint::ClippedShape]| -> Vec<egui::epaint::RectShape> {
+        fn walk(shape: &Shape, out: &mut Vec<egui::epaint::RectShape>) {
+            match shape {
+                Shape::Rect(r) => out.push(r.clone()),
+                Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    };
+
+    for ppp in [1.0_f32, 1.25_f32] {
+        let mut state = SubtitleGridState::default();
+        state.sync_from_script(&script);
+        state.model.click(0);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        ctx.set_pixels_per_point(ppp);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 260.0));
+        // Uses CentralPanel::default() (with default non-zero item_spacing) so show_subtitle_grid
+        // itself guarantees 0.0 gap below header.
+        let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        let rects = collect_rects(&out.shapes);
+
+        let header = rects
+            .iter()
+            .find(|r| r.fill == Color32::from_rgb(165, 207, 231))
+            .expect("header bg")
+            .rect;
+        let row0 = rects
+            .iter()
+            .find(|r| r.fill == Color32::from_rgb(206, 255, 231))
+            .expect("selected row 0 bg")
+            .rect;
+        let row1 = rects
+            .iter()
+            .find(|r| r.fill == Color32::WHITE)
+            .expect("row 1 bg")
+            .rect;
+        let num_sel = rects
+            .iter()
+            .find(|r| r.fill == Color32::from_rgb(156, 226, 180))
+            .expect("selected LineNumber bg")
+            .rect;
+        let focus = rects
+            .iter()
+            .find(|r| {
+                r.fill == Color32::TRANSPARENT
+                    && r.stroke.color == Color32::from_rgb(51, 130, 224)
+                    && r.stroke.width > 0.0
+            })
+            .expect("active focus border");
+
+        assert!(
+            (row0.top() - snap_px(header.bottom(), ppp)).abs() < 1e-4,
+            "ppp={ppp}: row0 top {} separated from header bottom divider {}",
+            row0.top(),
+            snap_px(header.bottom(), ppp)
+        );
+        assert!(
+            (row1.top() - row0.bottom()).abs() < 1e-4,
+            "ppp={ppp}: seam between row0 bottom {} and row1 top {}",
+            row0.bottom(),
+            row1.top()
+        );
+        assert!((row0.left() - header.left()).abs() < 1e-4);
+        assert!((row0.right() - header.right()).abs() < 1e-4);
+        assert!((num_sel.top() - row0.top()).abs() < 1e-4);
+        assert!((num_sel.bottom() - row0.bottom()).abs() < 1e-4);
+        assert_eq!(focus.stroke_kind, egui::StrokeKind::Middle);
+        assert!((focus.stroke.width - (1.0 / ppp)).abs() < 1e-5);
+        assert!((focus.rect.top() - snap_px(row0.top(), ppp)).abs() < 1e-4);
+        assert!((focus.rect.bottom() - snap_px(row0.bottom(), ppp)).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn dark_comment_rows_meet_high_contrast_on_comment_bg() {
+    for spec in [
+        ThemeSpec::Dark,
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 100,
+        },
+    ] {
+        let pal = theme::palette(spec);
+        let comment_fg = crate::render::dark_comment_text_color(&pal);
+        let comment_rgba = theme::Rgba8::rgb(comment_fg.r(), comment_fg.g(), comment_fg.b());
+        let ratio = theme::contrast(comment_rgba, pal.grid_comment_bg);
+        let min_ratio = if matches!(spec, ThemeSpec::Dark) {
+            7.5
+        } else {
+            6.5
+        };
+        assert!(
+            ratio >= min_ratio,
+            "{spec:?}: dark comment contrast {ratio:.2} < {min_ratio}"
+        );
+        assert_ne!(
+            comment_fg,
+            rgba(pal.text_primary),
+            "{spec:?}: comment text must stay visually distinct from Dialogue text_primary"
+        );
+    }
+
+    // Verify rendered Comment row paints `grid_comment_bg` and `dark_comment_text_color`.
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), "Dialogue line"),
+    );
+    let mut comment_ev = AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(200),
+        "Comment template line",
+    );
+    comment_ev.set_kind(EventKind::Comment);
+    sec.insert_event(1, comment_ev);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    state.model.click(0);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut has_bg = false;
+    let mut has_text = false;
+    let expected_bg = rgba(pal.grid_comment_bg);
+    let expected_text = crate::render::dark_comment_text_color(&pal);
+    let mut stack: Vec<&Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
+    while let Some(s) = stack.pop() {
+        match s {
+            Shape::Rect(r) if r.fill == expected_bg => has_bg = true,
+            Shape::Text(ts)
+                if ts.galley.job.text == "Comment template line"
+                    && ts.fallback_color == expected_text =>
+            {
+                has_text = true;
+            }
+            Shape::Vec(v) => stack.extend(v.iter()),
+            _ => {}
+        }
+    }
+    assert!(has_bg, "Dark comment row bg must be painted");
+    assert!(
+        has_text,
+        "Dark comment row must render with dark_comment_text_color"
+    );
 }

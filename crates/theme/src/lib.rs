@@ -412,7 +412,7 @@ const fn base_dark() -> Palette {
 
         grid_bg: Rgba8::rgb(30, 32, 36),
         grid_zebra_bg: Rgba8::rgb(37, 39, 44),
-        grid_comment_bg: Rgba8::rgb(42, 46, 62),
+        grid_comment_bg: Rgba8::rgb(44, 48, 68),
         grid_selected_bg: Rgba8::rgb(42, 74, 64),
         grid_active_bg: Rgba8::rgb(44, 56, 72),
 

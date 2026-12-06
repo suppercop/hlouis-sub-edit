@@ -220,6 +220,31 @@ impl Default for InterfacePrefs {
     }
 }
 
+/// Spatial audio rendering engine preference for multi-channel (`>= 2` ch) playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpatialSoundMode {
+    /// Uses Windows Spatial Audio (`ISpatialAudioClient`: Dolby Atmos / Windows Sonic) when
+    /// active in Windows settings, and transparently engages pure-Rust `HLouis` Spatial Sound
+    /// when Windows Spatial Sound is off or unavailable.
+    #[default]
+    Auto,
+    /// Forces Windows OS Spatial Audio (`ISpatialAudioClient`) with calibrated WASAPI fallback.
+    System,
+    /// Always renders through pure-Rust 6-stage `HLouis` Spatial Sound binaural DSP.
+    HLouis,
+    /// Disables spatial sound rendering (`CalibratedSurroundDownmix` for surround, `1.0` unity
+    /// pass-through for stereo/mono).
+    Off,
+}
+
+impl SpatialSoundMode {
+    /// Returns `true` when `mode` is [`Self::Auto`] (used with `serde(skip_serializing_if)`).
+    #[must_use]
+    pub const fn is_auto(mode: &Self) -> bool {
+        matches!(mode, Self::Auto)
+    }
+}
+
 /// Audio preference page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -244,6 +269,28 @@ pub struct AudioPrefs {
     pub smart_timing: bool,
     /// Enable Windows spatial audio (Windows Sonic / Dolby Atmos) for surround tracks when available.
     pub spatial_audio: bool,
+    /// Preferred spatial audio rendering engine mode (`Auto`, `System`, `HLouis`, or `Off`).
+    #[serde(default, skip_serializing_if = "SpatialSoundMode::is_auto")]
+    pub spatial_mode: SpatialSoundMode,
+}
+
+impl AudioPrefs {
+    /// Returns the effective [`SpatialSoundMode`], treating legacy `spatial_audio: false` with
+    /// default `Auto` as [`SpatialSoundMode::Off`].
+    #[must_use]
+    pub const fn effective_spatial_mode(&self) -> SpatialSoundMode {
+        if !self.spatial_audio && matches!(self.spatial_mode, SpatialSoundMode::Auto) {
+            SpatialSoundMode::Off
+        } else {
+            self.spatial_mode
+        }
+    }
+
+    /// Updates `spatial_mode` and synchronizes the legacy `spatial_audio` boolean toggle.
+    pub const fn set_spatial_mode(&mut self, mode: SpatialSoundMode) {
+        self.spatial_mode = mode;
+        self.spatial_audio = !matches!(mode, SpatialSoundMode::Off);
+    }
 }
 
 impl Default for AudioPrefs {
@@ -265,6 +312,7 @@ impl Default for AudioPrefs {
             snap_distance_px: 10,
             smart_timing: true,
             spatial_audio: true,
+            spatial_mode: SpatialSoundMode::Auto,
         }
     }
 }
@@ -2180,5 +2228,33 @@ mod tests {
         assert_eq!(fast_parsed, custom);
         let loaded = AppSettings::load_json(&saved).expect("load_json");
         assert_eq!(loaded, custom);
+    }
+
+    #[test]
+    fn spatial_sound_mode_defaults_legacy_compat_and_serde_roundtrip() {
+        let mut prefs = AudioPrefs::default();
+        assert_eq!(prefs.spatial_mode, SpatialSoundMode::Auto);
+        assert_eq!(prefs.effective_spatial_mode(), SpatialSoundMode::Auto);
+
+        // Legacy spatial_audio=false with default spatial_mode maps to Off cleanly.
+        prefs.spatial_audio = false;
+        assert_eq!(prefs.effective_spatial_mode(), SpatialSoundMode::Off);
+
+        for mode in [
+            SpatialSoundMode::Auto,
+            SpatialSoundMode::System,
+            SpatialSoundMode::HLouis,
+            SpatialSoundMode::Off,
+        ] {
+            prefs.set_spatial_mode(mode);
+            assert_eq!(prefs.spatial_mode, mode);
+            assert_eq!(prefs.effective_spatial_mode(), mode);
+            assert_eq!(prefs.spatial_audio, !matches!(mode, SpatialSoundMode::Off));
+
+            let json = serde_json::to_string(&prefs).expect("serialize AudioPrefs");
+            let back: AudioPrefs = serde_json::from_str(&json).expect("deserialize AudioPrefs");
+            assert_eq!(back, prefs);
+            assert_eq!(back.effective_spatial_mode(), mode);
+        }
     }
 }

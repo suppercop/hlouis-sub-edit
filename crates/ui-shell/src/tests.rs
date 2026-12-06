@@ -1726,6 +1726,7 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
         "Open 2h30 Noise Audio",
         "Save Selected Line Audio...",
         "Audio Equalizer...",
+        "Spatial Sound",
         "Playback Speed Up",
         "Playback Speed Down",
         "Reset Playback Speed",
@@ -2828,6 +2829,7 @@ fn w12_audio_menu_three_groups_width_enablement_and_removed_items() {
         "Open 2h30 Noise Audio",
         "Save Selected Line Audio...",
         "Audio Equalizer...",
+        "Spatial Sound",
         "Playback Speed Up",
         "Playback Speed Down",
         "Reset Playback Speed",
@@ -3033,4 +3035,73 @@ fn w13_automation_menu_5_groups_gating_no_bundled_leak_and_manager_layout() {
         third_rc.borrow().dialogs.open,
         Some(ActiveDialog::Help(ui_dialogs::HelpTopic::Automation))
     );
+}
+
+#[test]
+fn audio_menu_places_audio_track_below_recent_and_spatial_sound_below_equalizer() {
+    let (shell, _dir) = build_w8_w9_menu_test_shell();
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+
+    harness.get_by_label("Audio").click();
+    harness.run();
+
+    let close_rect = harness.get_by_label("Close Audio").rect();
+    let recent_rect = harness.get_by_label("Recent").rect();
+    let audio_track_rect = harness.get_by_label("Audio Track").rect();
+    let blank_rect = harness.get_by_label("Open 2h30 Blank Audio").rect();
+
+    assert!(
+        close_rect.max.y <= recent_rect.min.y + 1.0,
+        "Recent must sit below Close Audio"
+    );
+    assert!(
+        recent_rect.max.y <= audio_track_rect.min.y + 1.0,
+        "Audio Track must sit at bottom of Group 1 below Recent"
+    );
+    assert!(
+        audio_track_rect.max.y < blank_rect.min.y,
+        "Audio Track must remain above Group 1/Group 2 separator"
+    );
+
+    let eq_rect = harness.get_by_label("Audio Equalizer...").rect();
+    let spatial_rect = harness.get_by_label("Spatial Sound").rect();
+    let speed_up_rect = harness.get_by_label("Playback Speed Up").rect();
+    assert!(
+        eq_rect.max.y <= spatial_rect.min.y + 1.0,
+        "Spatial Sound must sit immediately below Audio Equalizer..."
+    );
+    assert!(
+        spatial_rect.max.y <= speed_up_rect.min.y + 1.0,
+        "Spatial Sound must sit above Playback Speed Up"
+    );
+
+    for (label, expected_mode) in [
+        ("HLouis Spatial Sound", settings::SpatialSoundMode::HLouis),
+        ("System Spatial Sound", settings::SpatialSoundMode::System),
+        ("Off (Standard Stereo)", settings::SpatialSoundMode::Off),
+        ("Auto", settings::SpatialSoundMode::Auto),
+    ] {
+        if harness.query_by_label("Spatial Sound").is_none() {
+            harness.get_by_label("Audio").click();
+            harness.run();
+        }
+        harness.get_by_label("Spatial Sound").hover();
+        harness.run();
+        for sub_lbl in [
+            "Auto",
+            "System Spatial Sound",
+            "HLouis Spatial Sound",
+            "Off (Standard Stereo)",
+        ] {
+            assert!(
+                harness.query_all_by_label(sub_lbl).next().is_some(),
+                "missing Spatial Sound submenu option {sub_lbl:?}"
+            );
+        }
+        harness.get_by_label(label).click();
+        harness.run();
+        let guard = shell_rc.borrow();
+        assert_eq!(guard.settings.audio.spatial_mode, expected_mode);
+        assert_eq!(guard.pending_spatial_mode, Some(expected_mode));
+    }
 }

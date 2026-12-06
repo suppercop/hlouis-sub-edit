@@ -3140,6 +3140,15 @@ impl EditorApp {
         }
     }
 
+    /// Drains any pending `Audio -> Spatial Sound` selection from the shell and ensures it is
+    /// synchronized with `shell.settings.audio` for the native audio controller.
+    #[inline]
+    pub fn take_pending_spatial_mode(&mut self) -> Option<settings::SpatialSoundMode> {
+        let mode = self.shell.pending_spatial_mode.take()?;
+        self.shell.settings.audio.set_spatial_mode(mode);
+        Some(mode)
+    }
+
     /// Applies the pending Stage-2 reconciliation proposal as one undo step and updates
     /// affected grid rows incrementally (overlap + CPS).
     pub fn accept_reconciliation(

@@ -1339,6 +1339,7 @@ fn query_supported_f32_object_formats(client: *mut ISpatialAudioClient) -> Vec<O
 pub(crate) struct LowLatencyStreamInfo {
     pub device_rate: u32,
     pub device_channels: u16,
+    pub hlouis_spatial: bool,
 }
 
 pub(crate) struct WasapiLowLatencyStream {
@@ -1735,18 +1736,25 @@ fn try_activate_low_latency(source: &Arc<dyn PcmSource>) -> Option<ActivatedLowL
     })
 }
 
-fn select_low_latency_source(
+fn select_low_latency_source_with_kind(
     raw_source: &Arc<dyn PcmSource>,
     options: Option<crate::OutputOptions>,
-) -> Arc<dyn PcmSource> {
+) -> (Arc<dyn PcmSource>, bool) {
     match options {
-        Some(opts) => crate::select_wasapi_fallback_source(
+        Some(opts) => crate::select_wasapi_fallback_source_with_kind(
             Arc::clone(raw_source),
             opts,
             is_spatial_audio_enabled,
         ),
-        None => Arc::clone(raw_source),
+        None => (Arc::clone(raw_source), false),
     }
+}
+
+fn select_low_latency_source(
+    raw_source: &Arc<dyn PcmSource>,
+    options: Option<crate::OutputOptions>,
+) -> Arc<dyn PcmSource> {
+    select_low_latency_source_with_kind(raw_source, options).0
 }
 
 fn recover_low_latency_stream(
@@ -1905,7 +1913,8 @@ fn run_low_latency_thread(
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
 
-    let initial_source = select_low_latency_source(&raw_source, options);
+    let (initial_source, hlouis_spatial) =
+        select_low_latency_source_with_kind(&raw_source, options);
     let Some(mut act) = try_activate_low_latency(&initial_source) else {
         let _ = init_tx.send(None);
         return;
@@ -1915,6 +1924,7 @@ fn run_low_latency_thread(
     let info = LowLatencyStreamInfo {
         device_rate: act.dev_rate,
         device_channels: act.dev_channels,
+        hlouis_spatial,
     };
     if init_tx.send(Some(info)).is_err() {
         // SAFETY: caller dropped before receiving; release cleanly.
@@ -2221,12 +2231,15 @@ mod tests {
         let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
         let raw: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo));
 
-        let opts = crate::OutputOptions {
-            spatial_audio: true,
-        };
-        let on = crate::select_wasapi_fallback_source(Arc::clone(&raw), opts, || true);
-        let off = crate::select_wasapi_fallback_source(Arc::clone(&raw), opts, || false);
+        let sys_opts = crate::OutputOptions::from_mode(crate::SpatialMode::System);
+        let on = crate::select_wasapi_fallback_source(Arc::clone(&raw), sys_opts, || true);
+        let off = crate::select_wasapi_fallback_source(Arc::clone(&raw), sys_opts, || false);
         assert!(Arc::ptr_eq(&off, &raw));
         assert!(!Arc::ptr_eq(&on, &raw));
+
+        let auto_opts = crate::OutputOptions::from_mode(crate::SpatialMode::Auto);
+        let auto_hlouis =
+            crate::select_wasapi_fallback_source(Arc::clone(&raw), auto_opts, || false);
+        assert!(!Arc::ptr_eq(&auto_hlouis, &raw));
     }
 }

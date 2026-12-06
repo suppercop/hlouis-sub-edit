@@ -6,7 +6,8 @@ use crate::{
     AdvancedPrefs, AppSettings, AppearancePrefs, AudioEqProfile, AudioPrefs, AutomationPrefs,
     AutosavePrefs, CURRENT_SCHEMA_VERSION, DEFAULT_SETTINGS_JSON, DEFAULT_UI_STATE_JSON,
     DEFAULT_WAVE2_TAIL_JSON, DeinterlaceMode, GeneralPrefs, HdrDisplayMode, HiddenTagMarker,
-    InterfacePrefs, PathsPrefs, SpellcheckPrefs, ThemeMode, TimingPrefs, UiStatePrefs, VideoPrefs,
+    InterfacePrefs, PathsPrefs, SpatialSoundMode, SpellcheckPrefs, ThemeMode, TimingPrefs,
+    UiStatePrefs, VideoPrefs,
 };
 use serde_json::Map;
 use std::collections::BTreeMap;
@@ -524,6 +525,17 @@ fn parse_deinterlace_mode(s: &str) -> Option<DeinterlaceMode> {
     }
 }
 
+#[inline]
+fn parse_spatial_mode(s: &str) -> Option<SpatialSoundMode> {
+    match s {
+        "Auto" => Some(SpatialSoundMode::Auto),
+        "System" => Some(SpatialSoundMode::System),
+        "HLouis" => Some(SpatialSoundMode::HLouis),
+        "Off" => Some(SpatialSoundMode::Off),
+        _ => None,
+    }
+}
+
 fn parse_general(sc: &mut Scanner<'_>, dst: &mut GeneralPrefs) -> Option<()> {
     let mut seen = 0u32;
     let mut has_lang = false;
@@ -769,6 +781,10 @@ fn parse_audio(sc: &mut Scanner<'_>, dst: &mut AudioPrefs) -> Option<()> {
             "spatial_audio" => {
                 mark_seen(&mut seen, 15)?;
                 dst.spatial_audio = s.bool_val()?;
+            }
+            "spatial_mode" => {
+                mark_seen(&mut seen, 16)?;
+                dst.spatial_mode = parse_spatial_mode(s.str_slice()?)?;
             }
             _ => return None,
         }
@@ -1316,6 +1332,7 @@ fn empty_strings_default() -> AppSettings {
             snap_distance_px: 10,
             smart_timing: true,
             spatial_audio: true,
+            spatial_mode: SpatialSoundMode::Auto,
         },
         video: VideoPrefs {
             provider: String::new(),
@@ -1625,6 +1642,12 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     out.audio.spatial_audio = s.bool_val()?;
+    let pos_before_spatial_mode = s.pos;
+    if s.comma_key_colon(br#""spatial_mode""#) {
+        out.audio.spatial_mode = parse_spatial_mode(s.str_slice()?)?;
+    } else {
+        s.pos = pos_before_spatial_mode;
+    }
     if !s.eat(b'}') {
         return None;
     }
@@ -2233,4 +2256,41 @@ pub fn try_parse(json: &str) -> Option<AppSettings> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_load_and_fast_save_match_serde_across_all_spatial_sound_modes() {
+        for mode in [
+            SpatialSoundMode::Auto,
+            SpatialSoundMode::System,
+            SpatialSoundMode::HLouis,
+            SpatialSoundMode::Off,
+        ] {
+            let mut s = AppSettings::default();
+            s.audio.set_spatial_mode(mode);
+
+            let saved = crate::fast_save::save_json(&s).expect("fast_save");
+            let serde_pretty = serde_json::to_string_pretty(&s).expect("serde_pretty");
+            assert_eq!(saved, serde_pretty, "mode={mode:?}: fast_save != serde");
+
+            if matches!(mode, SpatialSoundMode::Auto) {
+                assert!(!saved.contains("\"spatial_mode\""));
+            } else {
+                assert!(saved.contains("\"spatial_mode\""));
+            }
+
+            let canonical = try_parse(&saved).expect("canonical fast_load");
+            let serde_back: AppSettings = serde_json::from_str(&saved).expect("serde load");
+            assert_eq!(canonical, serde_back, "mode={mode:?}: canonical != serde");
+            assert_eq!(canonical.audio.spatial_mode, mode);
+
+            let compact = serde_json::to_string(&s).expect("compact serde");
+            let general = try_parse(&compact).expect("general fast_load");
+            assert_eq!(general, serde_back, "mode={mode:?}: general != serde");
+        }
+    }
 }

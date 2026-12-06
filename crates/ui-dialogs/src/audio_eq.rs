@@ -2,7 +2,9 @@
 //! built-in presets, user profile management, and zero per-frame scratch allocations).
 
 use crate::DialogAction;
-use dialogs_model::{AUDIO_EQ_FREQUENCIES_HZ, AudioEqDialog, AudioEqPreset, ValidationError};
+use dialogs_model::{
+    AUDIO_EQ_FREQUENCIES_HZ, AudioEqCategory, AudioEqDialog, AudioEqPreset, ValidationError,
+};
 use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use i18n_catalog::Catalog;
 use settings::{AUDIO_EQ_MAX_DB, AUDIO_EQ_MIN_DB, AppSettings};
@@ -434,13 +436,35 @@ pub fn show_audio_eq_dialog(
         let mut picked_preset: Option<AudioEqPreset> = None;
         let mut picked_profile: Option<String> = None;
         egui::ComboBox::from_id_salt("audio_eq_preset_picker")
+            .height(420.0)
             .selected_text(active_label)
             .show_ui(ui, |ui| {
-                for preset in AudioEqPreset::ALL {
-                    let lbl = catalog.get(preset.ftl_key()).unwrap_or(preset.id());
-                    let is_sel = eq.active_preset == preset.id();
-                    if ui.selectable_label(is_sel, lbl).clicked() {
-                        picked_preset = Some(preset);
+                for (cat_idx, cat) in AudioEqCategory::ALL.into_iter().enumerate() {
+                    if cat_idx > 0 {
+                        ui.separator();
+                    }
+                    let cat_lbl = catalog.get(cat.ftl_key()).unwrap_or("");
+                    if !cat_lbl.is_empty() {
+                        ui.label(
+                            RichText::new(cat_lbl)
+                                .small()
+                                .strong()
+                                .color(rgba(palette.text_secondary)),
+                        );
+                    }
+                    for preset in AudioEqPreset::ALL {
+                        if preset.category() != cat {
+                            continue;
+                        }
+                        let lbl = catalog.get(preset.ftl_key()).unwrap_or(preset.id());
+                        let is_sel = AudioEqPreset::from_id(&eq.active_preset) == Some(preset);
+                        let mut resp = ui.selectable_label(is_sel, lbl);
+                        if let Some(desc) = catalog.get(preset.description_ftl_key()) {
+                            resp = resp.on_hover_text(desc);
+                        }
+                        if resp.clicked() {
+                            picked_preset = Some(preset);
+                        }
                     }
                 }
                 if !eq.profiles.is_empty() {
@@ -504,6 +528,16 @@ pub fn show_audio_eq_dialog(
         };
         ui.colored_label(headroom_col, ui_state.label_buf.as_str());
     });
+
+    if let Some(desc) =
+        AudioEqPreset::from_id(&eq.active_preset).and_then(|p| catalog.get(p.description_ftl_key()))
+    {
+        ui.label(
+            RichText::new(desc)
+                .small()
+                .color(rgba(palette.text_secondary)),
+        );
+    }
 
     ui.add_space(4.0);
 
@@ -891,5 +925,147 @@ mod tests {
         assert!((fresh_host.models.audio_eq.bands_db[6] - 5.0).abs() < f32::EPSILON);
         assert_eq!(fresh_host.models.audio_eq.profiles.len(), 1);
         assert_eq!(fresh_host.models.audio_eq.profiles[0].name, "Late Night");
+    }
+
+    #[test]
+    fn audio_eq_12_presets_and_4_categories_localized_en_vi() {
+        assert_eq!(AudioEqCategory::ALL.len(), 4);
+        assert_eq!(AudioEqPreset::ALL.len(), 12);
+
+        for loc in [Locale::En, Locale::Vi] {
+            let cat = Catalog::for_locale(loc);
+            for category in AudioEqCategory::ALL {
+                let lbl = cat
+                    .get(category.ftl_key())
+                    .unwrap_or_else(|| panic!("{loc:?}: missing category {}", category.ftl_key()));
+                assert!(
+                    !lbl.is_empty(),
+                    "{loc:?}: empty category {}",
+                    category.ftl_key()
+                );
+            }
+            for preset in AudioEqPreset::ALL {
+                let name = cat
+                    .get(preset.ftl_key())
+                    .unwrap_or_else(|| panic!("{loc:?}: missing preset {}", preset.ftl_key()));
+                let desc = cat.get(preset.description_ftl_key()).unwrap_or_else(|| {
+                    panic!("{loc:?}: missing desc {}", preset.description_ftl_key())
+                });
+                assert!(
+                    !name.is_empty(),
+                    "{loc:?}: empty preset {}",
+                    preset.ftl_key()
+                );
+                assert!(
+                    !desc.is_empty(),
+                    "{loc:?}: empty desc {}",
+                    preset.description_ftl_key()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audio_eq_12_presets_and_4_categories_render_cleanly_across_themes() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat_en = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        for spec in [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::EyeComfort {
+                base: theme::BaseTheme::Dark,
+                strength: 80,
+            },
+        ] {
+            let state = Rc::new(RefCell::new((
+                DialogHostState::new(),
+                AppSettings::default(),
+                Vec::<DialogAction>::new(),
+            )));
+            state.borrow_mut().0.open = Some(ActiveDialog::AudioEqualizer);
+
+            let cmds = CommandRegistry::new_default();
+            let pal = theme::palette(spec);
+            let cat_c = cat_en.clone();
+            let fonts_c = fonts.clone();
+            let state_ui = Rc::clone(&state);
+            let mut inited = false;
+
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(760.0, 480.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts_c.clone());
+                        inited = true;
+                    }
+                    let mut guard = state_ui.borrow_mut();
+                    let (ref mut host, ref mut settings, ref mut actions) = *guard;
+                    if let Some(act) =
+                        show_active_dialog(ui, host, settings, &cmds, None, &pal, &cat_c)
+                    {
+                        actions.push(act);
+                    }
+                });
+            harness.run();
+
+            if matches!(spec, ThemeSpec::Dark) {
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Preset:")
+                    .click();
+                harness.run();
+
+                for category in AudioEqCategory::ALL {
+                    let lbl = cat_en.get(category.ftl_key()).expect("cat label");
+                    assert!(
+                        harness.query_all_by_label(lbl).next().is_some(),
+                        "missing EQ category header {lbl:?}"
+                    );
+                }
+                for preset in AudioEqPreset::ALL {
+                    let lbl = cat_en.get(preset.ftl_key()).expect("preset label");
+                    assert!(
+                        harness.query_all_by_label(lbl).next().is_some(),
+                        "missing EQ preset {lbl:?}"
+                    );
+                }
+
+                let thx_lbl = cat_en
+                    .get(AudioEqPreset::ThxCinema.ftl_key())
+                    .expect("thx label");
+                harness.get_by_label(thx_lbl).click();
+                harness.run();
+                assert_eq!(
+                    state.borrow().0.models.audio_eq.active_preset,
+                    AudioEqPreset::ThxCinema.id()
+                );
+                assert_eq!(state.borrow().2.last(), Some(&DialogAction::AudioEqChanged));
+
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Preset:")
+                    .click();
+                harness.run();
+                let late_lbl = cat_en
+                    .get(AudioEqPreset::LateNightIso226.ftl_key())
+                    .expect("late night label");
+                harness.get_by_label(late_lbl).click();
+                harness.run();
+                assert_eq!(
+                    state.borrow().0.models.audio_eq.active_preset,
+                    AudioEqPreset::LateNightIso226.id()
+                );
+                assert_eq!(
+                    state.borrow().1.audio_eq_active_preset,
+                    AudioEqPreset::LateNightIso226.id()
+                );
+            }
+
+            harness.get_by_label("Close").click();
+            harness.run();
+            assert_eq!(state.borrow().0.open, None);
+        }
     }
 }

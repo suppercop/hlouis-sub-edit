@@ -72,30 +72,64 @@ pub trait AudioEqProcessor: Send {
     fn process(&mut self, samples: &mut [f32], channels: usize, sample_rate: u32);
 }
 
-/// Curated 10-band graphic EQ presets (all gains strictly within `[-12.0, +12.0]` dB).
+/// Curated 10-band graphic EQ studio-reference presets (all gains strictly within `[-12.0, +12.0]` dB).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EqPreset {
     /// All bands at `0.0 dB` (exact bit-identical bypass when settled).
     Flat,
-    /// Action / dramatic: punchy sub-bass & impact, slight mid scoop, crisp high-frequency detail.
-    ActionDramatic,
-    /// Drama / romance: warm lower mids, intimate vocal presence, smooth gentle highs.
-    DramaRomance,
-    /// Chill / soft: fatigue-free listening with gentle warmth and rolled-off upper-mid/treble.
-    ChillSoft,
-    /// Dialogue clarity: reduces low rumble & background music bed while boosting 1–4 kHz
-    /// vocal intelligibility and consonant clarity — tailored for subtitle timing.
+    /// Harman AE (Over-Ear 2018 target): tight sub-bass shelf, neutral midrange, smooth upper-mid presence.
+    HarmanAe,
+    /// Studio diffuse-field broadcast reference: clean low-end and neutral upper-mid intelligibility.
+    DiffuseField,
+    /// Hi-Fi acoustic warmth: natural low-mid body, vocal intimacy, and silky treble roll-off.
+    HiFiWarmth,
+    /// Subtitle & dialogue clarity: attenuates low-end rumble and music bed while lifting 1-4 kHz
+    /// vocal intelligibility without harsh sibilance (`+3.5 dB` peak).
     DialogueClarity,
+    /// Whisper & ASMR timing isolation: steep sub-bass/hum rejection with crisp consonant extraction.
+    WhisperIsolation,
+    /// De-Esser / smooth sibilance: tames 4-8 kHz vocal hiss while preserving warm presence.
+    DeEsser,
+    /// THX Cinema reference: visceral theatrical sub-bass extension, recessed lower-mid mud, clear air.
+    ThxCinema,
+    /// Anime / J-Pop mastering: tight kick punch, clear lead vocal presence, bright synth shimmer.
+    AnimeJpop,
+    /// Orchestral concert soundstage: warm cello/timpani weight with airy string detail.
+    OrchestralStage,
+    /// Late-night ISO-226 equal-loudness compensation for low-volume listening.
+    LateNightIso226,
+    /// Laptop / small driver compensation: protects tiny cones from sub-bass excursion while boosting punch.
+    LaptopSpeaker,
 }
 
 impl EqPreset {
-    /// All available presets in display order.
-    pub const ALL: [Self; 5] = [
+    /// Deprecated alias retained for legacy tests/callers; maps to [`Self::ThxCinema`].
+    #[doc(hidden)]
+    #[allow(non_upper_case_globals)]
+    pub const ActionDramatic: Self = Self::ThxCinema;
+    /// Deprecated alias retained for legacy tests/callers; maps to [`Self::HiFiWarmth`].
+    #[doc(hidden)]
+    #[allow(non_upper_case_globals)]
+    pub const DramaRomance: Self = Self::HiFiWarmth;
+    /// Deprecated alias retained for legacy tests/callers; maps to [`Self::DeEsser`].
+    #[doc(hidden)]
+    #[allow(non_upper_case_globals)]
+    pub const ChillSoft: Self = Self::DeEsser;
+
+    /// All 12 built-in studio-reference presets grouped by studio role.
+    pub const ALL: [Self; 12] = [
         Self::Flat,
+        Self::HarmanAe,
+        Self::DiffuseField,
+        Self::HiFiWarmth,
         Self::DialogueClarity,
-        Self::ActionDramatic,
-        Self::DramaRomance,
-        Self::ChillSoft,
+        Self::WhisperIsolation,
+        Self::DeEsser,
+        Self::ThxCinema,
+        Self::AnimeJpop,
+        Self::OrchestralStage,
+        Self::LateNightIso226,
+        Self::LaptopSpeaker,
     ];
 
     /// Returns the 10-band gain values in dB (`[31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k] Hz`).
@@ -103,10 +137,17 @@ impl EqPreset {
     pub const fn gains_db(self) -> [f32; BAND_COUNT] {
         match self {
             Self::Flat => [0.0; BAND_COUNT],
-            Self::ActionDramatic => [4.5, 4.0, 2.0, 0.0, -1.5, -1.0, 1.5, 3.0, 3.5, 2.5],
-            Self::DramaRomance => [1.0, 1.5, 2.0, 2.0, 1.0, 1.5, 2.0, 1.0, -0.5, -1.0],
-            Self::ChillSoft => [1.5, 2.0, 1.5, 0.5, 0.0, -0.5, -1.5, -2.5, -3.5, -4.0],
-            Self::DialogueClarity => [-6.0, -5.0, -3.5, -2.0, -0.5, 2.5, 4.5, 4.0, -1.0, -3.0],
+            Self::HarmanAe => [3.5, 2.5, 1.0, 0.0, -0.5, 0.0, 1.5, 2.0, 0.5, -0.5],
+            Self::DiffuseField => [-1.5, -1.0, -0.5, 0.0, 0.0, 0.5, 1.5, 2.0, 1.5, 1.0],
+            Self::HiFiWarmth => [1.5, 2.0, 2.0, 1.5, 0.5, 1.0, 1.5, 0.5, -0.5, -1.0],
+            Self::DialogueClarity => [-6.0, -5.0, -3.5, -2.0, -0.5, 2.0, 3.5, 3.0, -1.5, -3.0],
+            Self::WhisperIsolation => [-9.0, -8.0, -6.5, -4.0, -1.0, 2.0, 4.0, 4.5, 2.5, -1.5],
+            Self::DeEsser => [0.5, 1.0, 0.5, 0.0, 0.5, 1.0, 0.0, -3.5, -4.5, -3.0],
+            Self::ThxCinema => [4.5, 4.0, 2.0, 0.0, -1.5, -0.5, 1.5, 2.5, 3.0, 2.0],
+            Self::AnimeJpop => [3.0, 3.5, 1.5, 0.0, -1.0, 1.0, 2.5, 2.0, 3.0, 2.5],
+            Self::OrchestralStage => [2.0, 2.5, 1.5, 0.5, 0.0, 0.5, 1.0, 1.5, 2.5, 2.0],
+            Self::LateNightIso226 => [3.0, 4.0, 3.0, 1.0, 0.0, 0.5, 2.0, 2.5, 1.0, 0.0],
+            Self::LaptopSpeaker => [-7.0, -4.0, 3.5, 3.0, 1.0, 1.5, 2.0, 2.5, 1.5, -1.0],
         }
     }
 
@@ -115,10 +156,17 @@ impl EqPreset {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Flat => "Flat",
-            Self::ActionDramatic => "Action / Dramatic",
-            Self::DramaRomance => "Drama / Romance",
-            Self::ChillSoft => "Chill / Soft",
+            Self::HarmanAe => "Harman AE (Over-Ear)",
+            Self::DiffuseField => "Studio Diffuse-Field",
+            Self::HiFiWarmth => "Hi-Fi Acoustic Warmth",
             Self::DialogueClarity => "Dialogue Clarity",
+            Self::WhisperIsolation => "Whisper & ASMR Timing",
+            Self::DeEsser => "De-Esser / Smooth Sibilance",
+            Self::ThxCinema => "THX Cinema",
+            Self::AnimeJpop => "Anime / J-Pop",
+            Self::OrchestralStage => "Orchestral Soundstage",
+            Self::LateNightIso226 => "Late-Night ISO-226",
+            Self::LaptopSpeaker => "Laptop / Small Driver",
         }
     }
 }
@@ -1073,6 +1121,7 @@ mod tests {
         let dlg = EqPreset::DialogueClarity.gains_db();
         assert!(dlg[0] < 0.0 && dlg[1] < 0.0 && dlg[2] < 0.0);
         assert!(dlg[5] > 0.0 && dlg[6] > 0.0 && dlg[7] > 0.0);
+        assert_eq!(EqPreset::ALL.len(), 12);
     }
 
     #[test]
@@ -1141,7 +1190,7 @@ mod tests {
         // 8 kHz sample rate: bands 4000, 8000, 16000 Hz hit Nyquist guard cleanly without NaN/Inf.
         let mut eq = GraphicEq::new(8_000, 6);
         eq.set_enabled(true);
-        eq.apply_preset(EqPreset::ActionDramatic);
+        eq.apply_preset(EqPreset::ThxCinema);
         eq.snap_smoothing();
 
         let mut buf: Vec<f32> = (0..480 * 6)
@@ -1215,7 +1264,7 @@ mod tests {
     fn prepare_growing_channels_resets_strided_states_cleanly() {
         let mut eq = GraphicEq::new(48_000, DEFAULT_MAX_CHANNELS);
         eq.set_enabled(true);
-        eq.apply_preset(EqPreset::ActionDramatic);
+        eq.apply_preset(EqPreset::ThxCinema);
         eq.snap_smoothing();
         let mut buf8 = vec![0.5f32; 64 * 8];
         eq.process(&mut buf8, 8, 48_000);
@@ -1312,7 +1361,7 @@ mod tests {
         }
 
         // Ramping path must also sanitize states after NaN/Inf input and handle 0-len / 0-ch safely.
-        eq.apply_preset(EqPreset::ActionDramatic);
+        eq.apply_preset(EqPreset::ThxCinema);
         let mut bad = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
         eq.process(&mut bad, 2, sr);
         assert!(bad.iter().all(|s| s.is_finite() && s.abs() <= 1.0));

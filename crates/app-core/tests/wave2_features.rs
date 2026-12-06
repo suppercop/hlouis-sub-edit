@@ -69,7 +69,7 @@ fn audio_equalizer_command_presets_profiles_and_i18n() {
     let eq = &mut app.shell.dialogs.models.audio_eq;
     eq.set_enabled(true);
     eq.apply_builtin_preset(AudioEqPreset::DialogueClarity);
-    assert!((eq.headroom_db() - (-4.5)).abs() < f32::EPSILON);
+    assert!((eq.headroom_db() - (-3.5)).abs() < f32::EPSILON);
     eq.save_profile("Subtitling Voice").expect("save profile");
 
     app.shell

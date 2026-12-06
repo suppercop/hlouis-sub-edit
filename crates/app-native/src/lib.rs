@@ -14,7 +14,8 @@ mod video;
 pub mod video_player;
 
 pub use audio::NativeAudio;
-pub use audio_control::NativeAudioControl;
+pub use audio_control::{NativeAudioControl, spatial_mode_to_audio_out};
+pub use audio_out::SpatialMode;
 pub use factory::{NativeFactory, NativeFileDialogs};
 pub use fonts::{LibassRenderer, NativeFontProvider};
 pub use video::{AudioGate, GateState, NativeVideo};

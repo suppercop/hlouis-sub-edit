@@ -2701,7 +2701,7 @@ impl AppShell {
                 .rect,
             );
 
-            // 6. AUDIO MENU (Exact 3 groups / 12 top-level items matching File/Edit/Subtitle/Video width)
+            // 6. AUDIO MENU (Exact 3 groups matching Video menu layout + live Spatial Sound submenu)
             self.menu_bar_btn_rects[5] = Some(
                 ui.menu_button(self.cached_menu_labels.title(5), |ui| {
                     ui.set_min_width(audio_inner_w);
@@ -2715,7 +2715,7 @@ impl AppShell {
                         .get("menu-file-recent-empty")
                         .unwrap_or("(No recent files)");
 
-                    // Group 1: Open Audio File..., Open Audio from Video, Close Audio, Recent >
+                    // Group 1: Open Audio File..., Open Audio from Video, Close Audio, Recent >, Audio Track >
                     let aopen_lbl = self
                         .catalog
                         .get("menu-aud-open")
@@ -2790,10 +2790,6 @@ impl AppShell {
                             }
                         },
                     );
-
-                    ui.separator();
-
-                    // Group 2: Audio Track >, Open 2h30 Blank Audio, Open 2h30 Noise Audio, Save Selected Line Audio...
                     let track_menu_lbl =
                         self.catalog.get("menu-aud-track").unwrap_or("Audio Track");
                     styled_submenu_button_w(
@@ -2828,6 +2824,10 @@ impl AppShell {
                             }
                         },
                     );
+
+                    ui.separator();
+
+                    // Group 2: Open 2h30 Blank Audio, Open 2h30 Noise Audio, Save Selected Line Audio...
                     let ablank_lbl = self
                         .catalog
                         .get("menu-aud-open-blank")
@@ -2885,7 +2885,7 @@ impl AppShell {
 
                     ui.separator();
 
-                    // Group 3: Audio Equalizer..., Playback Speed Up, Playback Speed Down, Reset Playback Speed
+                    // Group 3: Audio Equalizer..., Spatial Sound >, Playback Speed Up, Playback Speed Down, Reset Playback Speed
                     let eq_lbl = self
                         .catalog
                         .get("menu-audio-equalizer")
@@ -2904,6 +2904,68 @@ impl AppShell {
                         cmd_to_run = Some("audio/equalizer");
                         ui.close();
                     }
+                    let spatial_menu_lbl = self
+                        .catalog
+                        .get("menu-aud-spatial-sound")
+                        .unwrap_or("Spatial Sound");
+                    let cur_spatial = self.settings.audio.effective_spatial_mode();
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::SpatialSound),
+                        spatial_menu_lbl,
+                        true,
+                        Some(audio_inner_w),
+                        |ui| {
+                            let lbl_auto = self
+                                .catalog
+                                .get("menu-aud-spatial-auto")
+                                .unwrap_or("Auto");
+                            let lbl_system = self
+                                .catalog
+                                .get("menu-aud-spatial-system")
+                                .unwrap_or("System Spatial Sound");
+                            let lbl_hlouis = self
+                                .catalog
+                                .get("menu-aud-spatial-hlouis")
+                                .unwrap_or("HLouis Spatial Sound");
+                            let lbl_off = self
+                                .catalog
+                                .get("menu-aud-spatial-off")
+                                .unwrap_or("Off (Standard Stereo)");
+                            let sub_w = tight_submenu_inner_w(
+                                ui,
+                                &[lbl_auto, lbl_system, lbl_hlouis, lbl_off],
+                                true,
+                            );
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (mode, lbl) in [
+                                (settings::SpatialSoundMode::Auto, lbl_auto),
+                                (settings::SpatialSoundMode::System, lbl_system),
+                                (settings::SpatialSoundMode::HLouis, lbl_hlouis),
+                                (settings::SpatialSoundMode::Off, lbl_off),
+                            ] {
+                                let mut checked = cur_spatial == mode;
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut checked,
+                                    lbl,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
+                                {
+                                    self.settings.audio.set_spatial_mode(mode);
+                                    self.pending_spatial_mode = Some(mode);
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
                     let up_lbl = self
                         .catalog
                         .get("menu-playback-speed-up")

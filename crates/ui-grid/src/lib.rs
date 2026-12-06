@@ -39,6 +39,9 @@ use syntax_highlight::{GridDisplayConfig, TagDisplayMode};
 use theme::Palette;
 use ui_theme::{one_px_stroke, rgba, snap_px};
 
+/// Shared horizontal left padding (px) for all left-aligned column headers and body cells.
+pub(crate) const CELL_LEFT_PAD: f32 = 4.0;
+
 /// Stores up to 4 UTF-8 byte offsets inline without heap allocation, spilling to `Vec<u16>` only
 /// when a line has more than 4 hidden-tag markers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -566,6 +569,11 @@ pub struct SubtitleGridState {
     /// Bitmask of optional columns that contain at least one non-default value across the script
     /// (bit 0 = Layer, 1 = Effect, 2 = `MarginL`, 3 = `MarginR`, 4 = `MarginV`, 5 = Actor).
     non_default_cols: u8,
+    /// Per-column row counts matching the 6 optional bits in `non_default_cols`, enabling O(1)
+    /// auto-hide updates on `sync_row_inner` without rescanning the entire script.
+    non_default_counts: [u32; 6],
+    /// Compact 1-byte-per-row snapshot of `event_non_default_bits` for delta tracking.
+    row_non_default_bits: Vec<u8>,
     grid_rev: u64,
     comment_rows: u32,
     /// Sparse index table (`u32::MAX` = unhydrated) into `hydrated_rows`: 0.8 MB for 200k rows
@@ -642,9 +650,9 @@ impl Default for SubtitleGridState {
                 74.0,  // Start
                 74.0,  // End
                 38.0,  // Cps
-                82.8,  // Style
-                84.0,  // Actor (hidden by default)
-                84.0,  // Effect (hidden by default)
+                78.66, // Style (-5% from 82.8)
+                78.66, // Actor (hidden by default)
+                78.66, // Effect (hidden by default)
                 38.0,  // MarginL (hidden by default)
                 38.0,  // MarginR (hidden by default)
                 38.0,  // MarginV (hidden by default)
@@ -660,6 +668,8 @@ impl Default for SubtitleGridState {
                 ..GridSpell::default()
             },
             non_default_cols: 0,
+            non_default_counts: [0; 6],
+            row_non_default_bits: Vec::new(),
             grid_rev: 1,
             comment_rows: 0,
             row_cache_idx: Vec::new(),
@@ -833,6 +843,9 @@ impl SubtitleGridState {
         self.hydrated_rows.clear();
         self.hydrated_indices.clear();
         self.hydrated_rows.reserve(count.min(64));
+        self.row_non_default_bits.clear();
+        self.row_non_default_bits.reserve(count);
+        let mut counts = [0u32; 6];
         let mut non_default_cols = 0u8;
         let mut comment_rows = 0u32;
         self.last_vis_start = usize::MAX;
@@ -841,7 +854,14 @@ impl SubtitleGridState {
             if entries.len() == count {
                 for entry in entries {
                     if let EventEntry::Event(ev) = entry {
-                        non_default_cols |= Self::event_non_default_bits(ev);
+                        let bits = Self::event_non_default_bits(ev);
+                        self.row_non_default_bits.push(bits);
+                        if bits != 0 {
+                            non_default_cols |= bits;
+                            for (bit, slot) in counts.iter_mut().enumerate() {
+                                *slot += u32::from((bits >> bit) & 1);
+                            }
+                        }
                         let is_comment = ev.kind() == EventKind::Comment;
                         comment_rows += u32::from(is_comment);
                         rows.push(RowTiming {
@@ -858,7 +878,14 @@ impl SubtitleGridState {
                 }
             } else {
                 for (idx, ev) in sec.events().enumerate() {
-                    non_default_cols |= Self::event_non_default_bits(ev);
+                    let bits = Self::event_non_default_bits(ev);
+                    self.row_non_default_bits.push(bits);
+                    if bits != 0 {
+                        non_default_cols |= bits;
+                        for (bit, slot) in counts.iter_mut().enumerate() {
+                            *slot += u32::from((bits >> bit) & 1);
+                        }
+                    }
                     let is_comment = ev.kind() == EventKind::Comment;
                     comment_rows += u32::from(is_comment);
                     rows.push(RowTiming {
@@ -872,6 +899,7 @@ impl SubtitleGridState {
                 }
             }
         }
+        self.non_default_counts = counts;
         self.non_default_cols = non_default_cols;
         self.comment_rows = comment_rows;
         if build_line_class {
@@ -1034,6 +1062,41 @@ impl SubtitleGridState {
         self.sync_row_inner(row_idx, ev, effective_text, true);
     }
 
+    fn update_row_non_default_cols(&mut self, row_idx: usize, ev: &AssEvent) {
+        let new_bits = Self::event_non_default_bits(ev);
+        let Some(old_slot) = self.row_non_default_bits.get_mut(row_idx) else {
+            self.non_default_cols |= new_bits;
+            return;
+        };
+        let old_bits = *old_slot;
+        if old_bits == new_bits {
+            return;
+        }
+        *old_slot = new_bits;
+        let added = new_bits & !old_bits;
+        let removed = old_bits & !new_bits;
+        let mut mask = 0u8;
+        for (bit, count) in self.non_default_counts.iter_mut().enumerate() {
+            let bit_mask = 1u8 << bit;
+            if added & bit_mask != 0 {
+                *count = count.saturating_add(1);
+            } else if removed & bit_mask != 0 {
+                *count = count.saturating_sub(1);
+            }
+            if *count > 0 {
+                mask |= bit_mask;
+            }
+        }
+        self.non_default_cols = mask;
+    }
+
+    fn invalidate_row_spell(&mut self, row_idx: usize) {
+        self.spell.rows.remove(&row_idx);
+        if !self.spell.dirty_rows.contains(&row_idx) {
+            self.spell.dirty_rows.push(row_idx);
+        }
+    }
+
     fn sync_row_inner(
         &mut self,
         row_idx: usize,
@@ -1043,7 +1106,7 @@ impl SubtitleGridState {
     ) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
         if update_timing_and_meta {
-            self.non_default_cols |= Self::event_non_default_bits(ev);
+            self.update_row_non_default_cols(row_idx, ev);
         }
         let rev = self.grid_rev;
         let is_comment = ev.kind() == EventKind::Comment;
@@ -1067,10 +1130,7 @@ impl SubtitleGridState {
         };
         if slot_u32 == u32::MAX {
             self.hydrate_row_with_text(row_idx, ev, effective_text, rev);
-            self.spell.rows.remove(&row_idx);
-            if !self.spell.dirty_rows.contains(&row_idx) {
-                self.spell.dirty_rows.push(row_idx);
-            }
+            self.invalidate_row_spell(row_idx);
             return;
         }
         if let Some(slot) = self.hydrated_rows.get_mut(slot_u32 as usize) {
@@ -1131,10 +1191,7 @@ impl SubtitleGridState {
             // Offsets of the old text are meaningless once the text changed: drop them until
             // re-checked (an identical re-sync keeps the underlines).
             if self.old_text_buf != slot.display_text {
-                self.spell.rows.remove(&row_idx);
-                if !self.spell.dirty_rows.contains(&row_idx) {
-                    self.spell.dirty_rows.push(row_idx);
-                }
+                self.invalidate_row_spell(row_idx);
             }
         }
     }
