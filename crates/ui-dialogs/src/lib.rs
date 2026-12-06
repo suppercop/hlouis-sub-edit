@@ -20,6 +20,7 @@
 
 pub mod assistants;
 pub mod audio_eq;
+pub mod automation;
 pub mod kanji_timer;
 pub mod properties_help;
 pub mod tools_dialogs;
@@ -32,6 +33,7 @@ pub use audio_eq::{
     AudioEqUiState, CURVE_SAMPLES, curve_frequency_hz, evaluate_response_curve,
     show_audio_eq_dialog,
 };
+pub use automation::{AutomationManagerUiState, LuaDialogUiState};
 pub use kanji_timer::{
     KanjiTimerInputLine, KanjiTimerLineEdit, KanjiTimerState, KanjiTimerUiResult, KaraokeSyllable,
 };
@@ -481,6 +483,8 @@ pub enum ActiveDialog {
     UpdateChecker,
     Help(HelpTopic),
     UnsavedChangesPrompt,
+    AutomationManager,
+    AutomationLuaDialog,
 }
 
 impl ActiveDialog {
@@ -560,6 +564,8 @@ impl ActiveDialog {
                 ("dlg-help-kara-title", "Help · Karaoke Templater")
             }
             Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
+            Self::AutomationManager => ("dlg-auto-mgr-title", "Automation Manager"),
+            Self::AutomationLuaDialog => ("dlg-auto-lua-title", "Automation Macro"),
         };
         catalog.get(key).unwrap_or(fallback).to_owned()
     }
@@ -586,6 +592,8 @@ impl ActiveDialog {
             | Self::AudioEqualizer
             | Self::FrameCheck
             | Self::UpdateChecker
+            | Self::AutomationManager
+            | Self::AutomationLuaDialog
             | Self::Help(_) => true,
             Self::UnsavedChangesPrompt
             | Self::MismatchPrompt
@@ -640,10 +648,12 @@ impl ActiveDialog {
             Self::JumpTo => Vec2::new(340.0, 175.0),
             Self::ShiftTimes
             | Self::TemplateDoctor
+            | Self::AutomationManager
             | Self::Hotkeys
             | Self::LogWindow
             | Self::KaraokeTemplater
             | Self::Attachments => Vec2::new(640.0, 360.0),
+            Self::AutomationLuaDialog => Vec2::new(460.0, 290.0),
             _ => Vec2::new(480.0, 270.0),
         }
     }
@@ -718,6 +728,12 @@ pub enum DialogAction {
     UnsavedSave,
     UnsavedDontSave,
     UnsavedCancel,
+    AutomationAddScript,
+    AutomationRemoveScript(String),
+    AutomationReloadScript(String),
+    AutomationReloadAll,
+    AutomationLuaSubmit(Option<String>),
+    AutomationLuaCancel,
 }
 
 /// Full editable fields for the Style Editor dialog (mirrors Aegisub `src/dialog_style_editor.cpp`).
@@ -838,6 +854,8 @@ pub struct DialogHostState {
     pub transform_fps: TransformFramerateDialogState,
     pub frame_check: FrameCheckDialogState,
     pub update_checker: UpdateCheckerUiState,
+    pub automation_mgr: AutomationManagerUiState,
+    pub lua_dialog: LuaDialogUiState,
     // Jump To live Frame <-> h:mm:ss.cc state
     pub jump_to_fps: f64,
     jump_to_frame_text: String,
@@ -922,6 +940,8 @@ impl DialogHostState {
             transform_fps: TransformFramerateDialogState::default(),
             frame_check: FrameCheckDialogState::default(),
             update_checker: UpdateCheckerUiState::default(),
+            automation_mgr: AutomationManagerUiState::default(),
+            lua_dialog: LuaDialogUiState::default(),
             jump_to_fps: 24_000.0 / 1_001.0,
             jump_to_frame_text: "0".to_owned(),
             jump_to_time_text: "0:00:00.00".to_owned(),
@@ -3672,6 +3692,13 @@ pub fn show_active_dialog(
                 catalog,
             );
         }
+        ActiveDialog::AutomationManager => {
+            out =
+                automation::show_automation_manager(ui, &mut host.automation_mgr, palette, catalog);
+        }
+        ActiveDialog::AutomationLuaDialog => {
+            out = automation::show_lua_dialog(ui, &mut host.lua_dialog, catalog);
+        }
     }
 
     if esc_or_enter {
@@ -3744,11 +3771,30 @@ pub fn show_active_dialog(
                     }
                     ActiveDialog::KaraokeTemplater => Some(DialogAction::RunKaraokeTemplater),
                     ActiveDialog::UnsavedChangesPrompt => Some(DialogAction::UnsavedSave),
+                    ActiveDialog::AutomationLuaDialog => host
+                        .lua_dialog
+                        .spec
+                        .buttons
+                        .iter()
+                        .find(|b| b.is_default)
+                        .map_or_else(
+                            || Some(DialogAction::AutomationLuaSubmit(Some("OK".to_owned()))),
+                            |b| {
+                                if b.is_cancel {
+                                    Some(DialogAction::AutomationLuaCancel)
+                                } else {
+                                    Some(DialogAction::AutomationLuaSubmit(Some(
+                                        b.raw_label.clone(),
+                                    )))
+                                }
+                            },
+                        ),
                     ActiveDialog::About
                     | ActiveDialog::LogWindow
                     | ActiveDialog::Hotkeys
                     | ActiveDialog::StyleManager
                     | ActiveDialog::TemplateDoctor
+                    | ActiveDialog::AutomationManager
                     | ActiveDialog::Help(_) => Some(DialogAction::Close),
                     ActiveDialog::MismatchPrompt
                     | ActiveDialog::Preferences
@@ -3772,16 +3818,19 @@ pub fn show_active_dialog(
             } else if esc_pressed
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
-                out = Some(if active == ActiveDialog::UnsavedChangesPrompt {
-                    DialogAction::UnsavedCancel
-                } else {
-                    DialogAction::Close
+                out = Some(match active {
+                    ActiveDialog::UnsavedChangesPrompt => DialogAction::UnsavedCancel,
+                    ActiveDialog::AutomationLuaDialog => DialogAction::AutomationLuaCancel,
+                    _ => DialogAction::Close,
                 });
             }
         }
     }
 
-    if matches!(out, Some(DialogAction::Close | DialogAction::UnsavedCancel)) {
+    if matches!(
+        out,
+        Some(DialogAction::Close | DialogAction::UnsavedCancel | DialogAction::AutomationLuaCancel)
+    ) {
         host.open = None;
         let id = ui.make_persistent_id("hlouis_dialog_last_open");
         ui.data_mut(|d| d.remove::<(ActiveDialog, u64)>(id));
@@ -3898,6 +3947,8 @@ mod tests {
             ActiveDialog::Help(HelpTopic::SelectLines),
             ActiveDialog::Help(HelpTopic::KaraokeTemplater),
             ActiveDialog::UnsavedChangesPrompt,
+            ActiveDialog::AutomationManager,
+            ActiveDialog::AutomationLuaDialog,
         ];
         let themes = [
             ThemeSpec::Light,

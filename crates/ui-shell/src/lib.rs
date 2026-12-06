@@ -261,6 +261,25 @@ pub struct AppShell {
     pub pending_mkv_preview_track: Option<u64>,
     /// Most recently focused workspace pane for `HotkeyContext` routing (`E-06`).
     pub focused_pane: HotkeyContext,
+    /// Dynamically registered Automation 4 `.lua` macro menu entries.
+    pub automation_macros: Vec<AutomationMenuEntry>,
+    /// Selected Automation 4 macro ID queued by clicking an entry in the Automation menu.
+    pub pending_automation_macro_id: Option<String>,
+    /// Pressed Lua dialog button label queued for coroutine resumption (`dialog/automation_lua/submit`).
+    pub pending_automation_lua_submit: Option<String>,
+    /// Script ID targeted by Automation Manager Reload/Remove actions.
+    pub automation_script_action_id: Option<String>,
+    /// True strictly on frames when the Automation dropdown menu is open (drives lazy load/validation).
+    pub automation_menu_opened_this_frame: bool,
+}
+
+/// Discovered Automation 4 Lua macro entry displayed dynamically in the Automation menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomationMenuEntry {
+    pub macro_id: String,
+    pub menu_path: String,
+    pub description: String,
+    pub enabled: bool,
 }
 
 struct ShellInitParts {
@@ -412,6 +431,11 @@ impl AppShell {
             cached_menu_labels: p.cached_menu_labels,
             menu_bar_btn_rects: [None; 9],
             default_video_pane_right_x: None,
+            automation_macros: Vec::new(),
+            pending_automation_macro_id: None,
+            pending_automation_lua_submit: None,
+            automation_script_action_id: None,
+            automation_menu_opened_this_frame: false,
             cached_layout: None,
             cached_active_timing: None,
             active_timing_lookups: 0,
@@ -1607,6 +1631,30 @@ impl AppShell {
             }
             "app/about" => self.dialogs.open = Some(ActiveDialog::About),
             "app/log" => self.dialogs.open = Some(ActiveDialog::LogWindow),
+            "automation/manager" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push("automation/manager".to_owned());
+                } else {
+                    self.dialogs.open = Some(ActiveDialog::AutomationManager);
+                }
+            }
+            "automation/reload" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push("automation/reload".to_owned());
+                } else {
+                    self.status_message = self
+                        .catalog
+                        .get("menu-auto-reload")
+                        .unwrap_or("Reload Autoload Scripts")
+                        .to_owned();
+                }
+            }
+            "automation/run_macro" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands
+                        .push("automation/run_macro".to_owned());
+                }
+            }
             "automation/kara_templater" => {
                 let (tpl_cnt, code_cnt) =
                     dialogs_dispatch::count_karaoke_templates(self.doc.script());
@@ -2793,7 +2841,13 @@ impl AppShell {
             let popup_was_open = egui::Popup::is_any_open(ui.ctx());
             let was_capturing_hotkey = active_dlg == ActiveDialog::Preferences
                 && self.prefs_dialog.hotkey_editor.capturing;
-            let title = active_dlg.title(&self.catalog).clone();
+            let title = if active_dlg == ActiveDialog::AutomationLuaDialog
+                && !self.dialogs.lua_dialog.spec.title.is_empty()
+            {
+                self.dialogs.lua_dialog.spec.title.clone()
+            } else {
+                active_dlg.title(&self.catalog)
+            };
             let close_label = self
                 .catalog
                 .get("dlg-close-window")
@@ -2985,6 +3039,11 @@ impl AppShell {
                 match active_dlg {
                     ActiveDialog::UnsavedChangesPrompt => {
                         self.file_menu.pending_unsaved_action = None;
+                    }
+                    ActiveDialog::AutomationLuaDialog => {
+                        self.pending_automation_lua_submit = None;
+                        self.pending_commands
+                            .push("dialog/automation_lua/cancel".to_owned());
                     }
                     ActiveDialog::Preferences => {
                         self.rollback_preferences_session();
@@ -3195,6 +3254,12 @@ impl AppShell {
                     }
                     ActiveDialog::UnsavedChangesPrompt => {
                         self.file_menu.pending_unsaved_action = None;
+                        self.dialogs.open = None;
+                    }
+                    ActiveDialog::AutomationLuaDialog => {
+                        self.pending_automation_lua_submit = None;
+                        self.pending_commands
+                            .push("dialog/automation_lua/cancel".to_owned());
                         self.dialogs.open = None;
                     }
                     ActiveDialog::StyleEditor | ActiveDialog::StyleManager => {

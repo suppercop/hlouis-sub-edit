@@ -1,0 +1,701 @@
+//! Bridge between [`crate::EditorApp`], [`automation4::AutomationHost`],
+//! [`ui_shell::AutomationMenuEntry`], and [`ui_dialogs::ActiveDialog`].
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ass_core::{EditCommand, EventsSection, KeyValueEntry, ScriptFile};
+use automation4::{
+    AutomationHost, AutomationPathContext, AutomationSandboxPolicy, AutomationScriptInfo,
+    AutomationVideoContext, MacroLogEntry, MacroLogLevel, MacroOutcome, MacroRunContext,
+    MacroSession, MacroStep, default_exe_automation_dir, default_user_automation_dir,
+};
+use document::CommitType;
+use log_window::{LogLevel, LogRecord, RingLogBuffer};
+use settings::AutomationPrefs;
+use ui_dialogs::ActiveDialog;
+use ui_shell::AutomationMenuEntry;
+
+use crate::media::PickKind;
+use crate::{AppError, EditorApp, text_extents};
+
+/// Lazy-initialized Automation 4 runtime & coroutine session owned by [`EditorApp`].
+#[derive(Default)]
+pub struct AutomationState {
+    pub host: AutomationHost,
+    pub initialized: bool,
+    pub active_session: Option<MacroSession>,
+    pub last_validation_key: Option<(u64, Option<usize>, u64)>,
+    config_fingerprint: Option<(Vec<String>, Vec<String>)>,
+}
+
+impl AutomationState {
+    /// Applies updated sandbox/autoload settings without forcing eager Lua startup on app boot.
+    pub(crate) fn sync_settings(&mut self, prefs: &AutomationPrefs) {
+        self.host.set_policy(AutomationSandboxPolicy {
+            trace_level: prefs.trace_level,
+            safe_sandbox: prefs.safe_sandbox,
+            ..AutomationSandboxPolicy::default()
+        });
+        let fp = (prefs.autoload_dirs.clone(), prefs.extra_scripts.clone());
+        if self.config_fingerprint.as_ref() != Some(&fp) {
+            self.initialized = false;
+            self.last_validation_key = None;
+        }
+    }
+}
+
+fn path_context_for_app(
+    current_path: Option<&PathBuf>,
+    video_path: Option<&PathBuf>,
+    audio_path: Option<&PathBuf>,
+) -> AutomationPathContext {
+    let data_dir = default_exe_automation_dir().and_then(|p| p.parent().map(Path::to_path_buf));
+    let user_dir = crate::app_user_data_dir().or_else(default_user_automation_dir);
+    AutomationPathContext {
+        data_dir,
+        user_dir: user_dir.clone(),
+        temp_dir: Some(std::env::temp_dir()),
+        local_dir: user_dir,
+        script_path: current_path.cloned(),
+        video_path: video_path.cloned(),
+        audio_path: audio_path.cloned(),
+    }
+}
+
+fn configure_host_paths_and_policy(app: &mut EditorApp) {
+    let prefs = &app.shell.settings.automation;
+    app.automation.host.set_policy(AutomationSandboxPolicy {
+        trace_level: prefs.trace_level,
+        safe_sandbox: prefs.safe_sandbox,
+        ..AutomationSandboxPolicy::default()
+    });
+
+    let pctx = path_context_for_app(
+        app.current_path.as_ref(),
+        app.video_path.as_ref(),
+        app.audio_path.as_ref(),
+    );
+
+    let extras: Vec<PathBuf> = prefs
+        .extra_scripts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| PathBuf::from(pctx.decode_path(s)))
+        .collect();
+
+    if prefs.autoload_dirs.is_empty() {
+        app.automation
+            .host
+            .configure_paths(Vec::new(), Vec::new(), extras);
+    } else {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut incs: Vec<PathBuf> = Vec::new();
+        for raw in &prefs.autoload_dirs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let decoded = PathBuf::from(pctx.decode_path(trimmed));
+            if !dirs.contains(&decoded) {
+                if let Some(parent) = decoded.parent() {
+                    let inc = parent.join("include");
+                    if !incs.contains(&inc) {
+                        incs.push(inc);
+                    }
+                }
+                dirs.push(decoded);
+            }
+        }
+        app.automation.host.set_isolated_dirs(dirs, incs, extras);
+    }
+
+    app.automation.config_fingerprint =
+        Some((prefs.autoload_dirs.clone(), prefs.extra_scripts.clone()));
+}
+
+/// Ensures bundled/autoload/extra `.lua` scripts have been loaded cleanly at least once.
+pub fn ensure_loaded(app: &mut EditorApp) {
+    if app.automation.initialized {
+        return;
+    }
+    configure_host_paths_and_policy(app);
+    if let Err(err) = app.automation.host.reload_all() {
+        app.shell.ring_log.push(LogRecord {
+            timestamp_ms: now_millis(),
+            level: LogLevel::Error,
+            target: "automation".to_owned(),
+            message: err.to_string(),
+        });
+    }
+    log_script_load_errors(&app.shell.ring_log, &app.automation.host.scripts());
+    sync_ui_state(app);
+    app.automation.initialized = true;
+    app.automation.last_validation_key = None;
+}
+
+/// Synchronizes `ui-shell`'s dynamic Automation menu entries and Manager dialog tables.
+pub fn sync_ui_state(app: &mut EditorApp) {
+    let scripts: Vec<AutomationScriptInfo> =
+        app.automation.host.scripts().into_iter().cloned().collect();
+    let macros = app.automation.host.macros().to_vec();
+    let dirs = app
+        .automation
+        .host
+        .autoload_dirs()
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+
+    app.shell
+        .dialogs
+        .automation_mgr
+        .sync(scripts, macros.clone(), dirs);
+
+    app.shell.automation_macros = macros
+        .into_iter()
+        .map(|m| AutomationMenuEntry {
+            macro_id: m.macro_id,
+            menu_path: m.name,
+            description: m.description,
+            enabled: true,
+        })
+        .collect();
+}
+
+/// Called strictly on frames where the Automation menu popup is open (`lazy init + cached validation`).
+pub fn on_automation_menu_open(app: &mut EditorApp) {
+    ensure_loaded(app);
+    let key = (
+        app.shell.doc.commit_id(),
+        app.shell.doc.active_line(),
+        hash_selection(app.shell.doc.selection()),
+    );
+    if app.automation.last_validation_key == Some(key) {
+        return;
+    }
+    let flags = app.automation.host.validate_all_macros(
+        app.shell.doc.script(),
+        app.shell.doc.selection(),
+        app.shell.doc.active_line(),
+    );
+    for entry in &mut app.shell.automation_macros {
+        entry.enabled = flags.get(&entry.macro_id).copied().unwrap_or(true);
+    }
+    app.automation.last_validation_key = Some(key);
+}
+
+/// Handles Automation host/dialog commands (`Ok(true)` if handled).
+pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool, AppError> {
+    match cmd_id {
+        "automation/manager" => {
+            ensure_loaded(app);
+            sync_ui_state(app);
+            app.shell.dialogs.automation_mgr.status_msg = None;
+            app.shell.dialogs.open = Some(ActiveDialog::AutomationManager);
+            app.last_open_dialog = app.shell.dialogs.open;
+            Ok(true)
+        }
+        "automation/reload" => {
+            app.automation.initialized = false;
+            ensure_loaded(app);
+            let count_s = app.automation.host.scripts().len().to_string();
+            let mut msg = String::new();
+            if !app.shell.catalog.format_into(
+                "status-auto-reloaded",
+                &[("count", &count_s)],
+                &mut msg,
+            ) {
+                msg = format!("Reloaded {count_s} Automation script(s)");
+            }
+            app.shell.dialogs.automation_mgr.status_msg = Some(msg.clone());
+            app.notify_status(msg);
+            Ok(true)
+        }
+        "dialog/automation/add" => {
+            let title = app
+                .shell
+                .catalog
+                .get("dlg-auto-mgr-add")
+                .unwrap_or("Add Automation Script")
+                .to_owned();
+            if let Some(path) = app.file_dialogs.as_mut().and_then(|d| {
+                d.pick_file_with_filters(PickKind::Subtitles, &title, &[("Lua scripts", &["lua"])])
+            }) {
+                add_script_path(app, &path)?;
+            }
+            Ok(true)
+        }
+        "dialog/automation/remove" => {
+            ensure_loaded(app);
+            if let Some(script_id) = app.shell.automation_script_action_id.take() {
+                remove_script_by_id(app, &script_id);
+            }
+            Ok(true)
+        }
+        "dialog/automation/reload_one" => {
+            ensure_loaded(app);
+            if let Some(script_id) = app.shell.automation_script_action_id.take() {
+                app.automation
+                    .host
+                    .reload_script(&script_id)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                log_script_load_errors(&app.shell.ring_log, &app.automation.host.scripts());
+                sync_ui_state(app);
+                app.automation.last_validation_key = None;
+            }
+            Ok(true)
+        }
+        "automation/run_macro" => {
+            ensure_loaded(app);
+            if let Some(macro_id) = app.shell.pending_automation_macro_id.take() {
+                start_macro_by_id(app, &macro_id)?;
+            }
+            Ok(true)
+        }
+        "dialog/automation_lua/submit" => {
+            let pressed = app.shell.pending_automation_lua_submit.take();
+            if let Some(session) = app.automation.active_session.take() {
+                let res = app.shell.dialogs.lua_dialog.to_result(pressed);
+                let (next_session, step) = session
+                    .resume_dialog(Some(&res))
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                handle_macro_step(app, next_session, step)?;
+            }
+            Ok(true)
+        }
+        "dialog/automation_lua/cancel" => {
+            app.shell.pending_automation_lua_submit = None;
+            if let Some(session) = app.automation.active_session.take() {
+                let (next_session, step) = session
+                    .resume_dialog(None)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                handle_macro_step(app, next_session, step)?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Adds an external `.lua` file to [`AutomationHost`], refreshes UI state, and persists settings.
+pub fn add_script_path(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
+    ensure_loaded(app);
+    let stored = fs_canonical_or_display(path);
+    let _info = app
+        .automation
+        .host
+        .load_script(path)
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+    if !app
+        .shell
+        .settings
+        .automation
+        .extra_scripts
+        .iter()
+        .any(|existing| existing == &stored)
+    {
+        app.shell.settings.automation.extra_scripts.push(stored);
+        app.automation.config_fingerprint = Some((
+            app.shell.settings.automation.autoload_dirs.clone(),
+            app.shell.settings.automation.extra_scripts.clone(),
+        ));
+        persist_automation_prefs(app);
+    }
+    log_script_load_errors(&app.shell.ring_log, &app.automation.host.scripts());
+    sync_ui_state(app);
+    app.automation.last_validation_key = None;
+    Ok(())
+}
+
+/// Removes a manual script by ID and persists `settings.automation.extra_scripts`.
+pub fn remove_script_by_id(app: &mut EditorApp, script_id: &str) {
+    let target_path = app
+        .automation
+        .host
+        .scripts()
+        .into_iter()
+        .find(|s| s.script_id == script_id)
+        .and_then(|s| s.path.clone());
+    let removed = app.automation.host.remove_script(script_id);
+    if removed {
+        if let Some(ref p) = target_path {
+            let p_str = p.to_string_lossy();
+            let p_canon = fs_canonical_or_display(p);
+            app.shell.settings.automation.extra_scripts.retain(|entry| {
+                entry != p_str.as_ref() && entry != &p_canon && Path::new(entry) != p.as_path()
+            });
+            app.automation.config_fingerprint = Some((
+                app.shell.settings.automation.autoload_dirs.clone(),
+                app.shell.settings.automation.extra_scripts.clone(),
+            ));
+            persist_automation_prefs(app);
+        }
+        sync_ui_state(app);
+        app.automation.last_validation_key = None;
+    }
+}
+
+/// Starts running macro `macro_id`, opening `AutomationLuaDialog` or committing atomically.
+pub fn start_macro_by_id(app: &mut EditorApp, macro_id: &str) -> Result<(), AppError> {
+    ensure_loaded(app);
+    let video_ctx = build_video_context(app);
+    let paths = path_context_for_app(
+        app.current_path.as_ref(),
+        app.video_path.as_ref(),
+        app.audio_path.as_ref(),
+    );
+    let text_extents = Rc::new(text_extents::app_text_extents(app.shell.doc.script()));
+    let ctx = MacroRunContext {
+        video: video_ctx.as_ref(),
+        text_extents: Some(text_extents),
+        paths: Some(paths),
+        cancel_flag: None,
+    };
+
+    let session = app
+        .automation
+        .host
+        .start_macro(
+            macro_id,
+            app.shell.doc.script(),
+            app.shell.doc.selection(),
+            app.shell.doc.active_line(),
+            ctx,
+        )
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+    let (next_session, step) = session
+        .step_initial()
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+    handle_macro_step(app, next_session, step)
+}
+
+fn handle_macro_step(
+    app: &mut EditorApp,
+    session: Option<MacroSession>,
+    step: MacroStep,
+) -> Result<(), AppError> {
+    match step {
+        MacroStep::ShowDialog(spec) => {
+            app.automation.active_session = session;
+            app.shell.dialogs.lua_dialog.open(spec);
+            app.shell.dialogs.open = Some(ActiveDialog::AutomationLuaDialog);
+            app.last_open_dialog = app.shell.dialogs.open;
+            Ok(())
+        }
+        MacroStep::Finished(outcome) => apply_macro_outcome(app, *outcome),
+        MacroStep::Cancelled { logs } => {
+            app.automation.active_session = None;
+            emit_logs(&app.shell.ring_log, "automation", &logs);
+            let msg = app
+                .shell
+                .catalog
+                .get("status-auto-cancelled")
+                .unwrap_or("Automation macro cancelled")
+                .to_owned();
+            app.notify_status(msg);
+            Ok(())
+        }
+    }
+}
+
+fn apply_macro_outcome(app: &mut EditorApp, outcome: MacroOutcome) -> Result<(), AppError> {
+    app.automation.active_session = None;
+    let log_target = format!("automation/{}", outcome.macro_name);
+    emit_logs(&app.shell.ring_log, &log_target, &outcome.logs);
+
+    let before = app.shell.doc.script();
+    if let Some((cmd, commit_type)) = diff_script_to_edit_command(before, &outcome.script) {
+        let desc = format!("Automation: {}", outcome.macro_name);
+        app.commit_and_sync(&desc, cmd, commit_type)?;
+    }
+
+    if outcome.selected_events.is_some() || outcome.active_event.is_some() {
+        let count = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .map_or(0, EventsSection::event_count);
+        let sel: Vec<usize> = outcome
+            .selected_events
+            .unwrap_or_else(|| app.shell.doc.selection().to_vec())
+            .into_iter()
+            .filter(|&idx| idx < count)
+            .collect();
+        let active = outcome
+            .active_event
+            .filter(|&idx| idx < count)
+            .or_else(|| sel.first().copied());
+        app.shell.doc.set_selection(active, &sel);
+        app.shell.grid.model.set_selection(active, &sel);
+        app.sync_ui_from_doc();
+        app.shell.grid.scroll_to_active();
+    }
+
+    app.automation.last_validation_key = None;
+    let mut msg = String::new();
+    if !app.shell.catalog.format_into(
+        "status-auto-completed",
+        &[("name", &outcome.macro_name)],
+        &mut msg,
+    ) {
+        msg = format!("Completed {}", outcome.macro_name);
+    }
+    app.notify_status(msg);
+    Ok(())
+}
+
+/// Diffs `before` and `after` [`ScriptFile`] sections into one atomic reversible [`EditCommand`].
+#[must_use]
+pub fn diff_script_to_edit_command(
+    before: &ScriptFile,
+    after: &ScriptFile,
+) -> Option<(EditCommand, CommitType)> {
+    let mut cmds: Vec<EditCommand> = Vec::new();
+    let mut commit_type = CommitType::NONE;
+
+    diff_script_info(before, after, &mut cmds, &mut commit_type);
+    diff_styles(before, after, &mut cmds, &mut commit_type);
+    diff_events(before, after, &mut cmds, &mut commit_type);
+
+    if cmds.is_empty() {
+        None
+    } else if cmds.len() == 1 {
+        Some((cmds.remove(0), commit_type))
+    } else {
+        Some((EditCommand::Batch(cmds), commit_type))
+    }
+}
+
+fn diff_script_info(
+    before: &ScriptFile,
+    after: &ScriptFile,
+    cmds: &mut Vec<EditCommand>,
+    commit_type: &mut CommitType,
+) {
+    let before_map = collect_info_map(before);
+    let after_map = collect_info_map(after);
+
+    for (k, old_v) in &before_map {
+        if !after_map.contains_key(k) {
+            cmds.push(EditCommand::SetScriptInfo {
+                key: k.clone(),
+                before: Some(old_v.clone()),
+                after: None,
+            });
+            *commit_type = commit_type.union(CommitType::SCRIPT_INFO);
+        }
+    }
+    for (k, new_v) in &after_map {
+        let old_opt = before_map.get(k);
+        if old_opt != Some(new_v) {
+            cmds.push(EditCommand::SetScriptInfo {
+                key: k.clone(),
+                before: old_opt.cloned(),
+                after: Some(new_v.clone()),
+            });
+            *commit_type = commit_type.union(CommitType::SCRIPT_INFO);
+        }
+    }
+}
+
+fn collect_info_map(script: &ScriptFile) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Some(sec) = script.script_info() {
+        for entry in &sec.entries {
+            if let KeyValueEntry::KeyValue { key, value, .. } = entry {
+                map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    map
+}
+
+fn diff_styles(
+    before: &ScriptFile,
+    after: &ScriptFile,
+    cmds: &mut Vec<EditCommand>,
+    commit_type: &mut CommitType,
+) {
+    let b_styles: Vec<_> = before.styles().collect();
+    let a_styles: Vec<_> = after.styles().collect();
+    let common = b_styles.len().min(a_styles.len());
+
+    for i in 0..common {
+        if b_styles[i] != a_styles[i] {
+            cmds.push(EditCommand::ModifyStyle {
+                index: i,
+                before: Box::new(b_styles[i].clone()),
+                after: Box::new(a_styles[i].clone()),
+            });
+            *commit_type = commit_type.union(CommitType::STYLES);
+        }
+    }
+    if a_styles.len() < b_styles.len() {
+        for i in (a_styles.len()..b_styles.len()).rev() {
+            cmds.push(EditCommand::DeleteStyle {
+                index: i,
+                style: Box::new(b_styles[i].clone()),
+            });
+            *commit_type = commit_type.union(CommitType::STYLES);
+        }
+    } else if a_styles.len() > b_styles.len() {
+        for (i, st) in a_styles.iter().enumerate().skip(b_styles.len()) {
+            cmds.push(EditCommand::InsertStyle {
+                index: i,
+                style: Box::new((*st).clone()),
+            });
+            *commit_type = commit_type.union(CommitType::STYLES);
+        }
+    }
+}
+
+fn diff_events(
+    before: &ScriptFile,
+    after: &ScriptFile,
+    cmds: &mut Vec<EditCommand>,
+    commit_type: &mut CommitType,
+) {
+    let b_events: Vec<_> = before.events().collect();
+    let a_events: Vec<_> = after.events().collect();
+    let common = b_events.len().min(a_events.len());
+
+    for i in 0..common {
+        let old = b_events[i];
+        let new = a_events[i];
+        if old != new {
+            if old.start() != new.start() || old.end() != new.end() {
+                *commit_type = commit_type.union(CommitType::TIMES);
+            }
+            if old.text() != new.text()
+                || old.style() != new.style()
+                || old.name() != new.name()
+                || old.effect() != new.effect()
+                || old.kind() != new.kind()
+                || old.layer() != new.layer()
+                || old.margin_l() != new.margin_l()
+                || old.margin_r() != new.margin_r()
+                || old.margin_v() != new.margin_v()
+            {
+                *commit_type = commit_type.union(CommitType::TEXT);
+            }
+            if commit_type.is_empty() {
+                *commit_type = commit_type.union(CommitType::TEXT);
+            }
+            cmds.push(EditCommand::ModifyEvent {
+                index: i,
+                before: Box::new(old.clone()),
+                after: Box::new(new.clone()),
+            });
+        }
+    }
+    if a_events.len() < b_events.len() {
+        let items: Vec<_> = (a_events.len()..b_events.len())
+            .map(|i| (i, b_events[i].clone()))
+            .collect();
+        cmds.push(EditCommand::DeleteEvents(items));
+        *commit_type = commit_type.union(CommitType::ORDER);
+    } else if a_events.len() > b_events.len() {
+        for (i, ev) in a_events.iter().enumerate().skip(b_events.len()) {
+            cmds.push(EditCommand::InsertEvent {
+                index: i,
+                event: (*ev).clone(),
+            });
+            *commit_type = commit_type.union(CommitType::ORDER);
+        }
+    }
+}
+
+fn build_video_context(app: &EditorApp) -> Option<AutomationVideoContext> {
+    app.shell.playback.as_ref()?;
+    let width = app.video.width().max(1);
+    let height = app.video.height().max(1);
+    let tc = app.active_video_timecodes();
+    let (fps_num_u64, fps_den_u64) = tc.cfr_rational().unwrap_or((24_000, 1_001));
+    let fps_num = u32::try_from(fps_num_u64).unwrap_or(24_000);
+    let fps_den = u32::try_from(fps_den_u64).unwrap_or(1_001);
+    let keyframes = app
+        .shell
+        .loaded_keyframes
+        .iter()
+        .map(|&f| i64::from(f))
+        .collect();
+    Some(AutomationVideoContext {
+        width,
+        height,
+        aspect_ratio: f64::from(width) / f64::from(height),
+        aspect_ratio_type: 0,
+        fps_num,
+        fps_den,
+        frame_times_ms: Vec::new(),
+        keyframes,
+    })
+}
+
+fn emit_logs(ring: &RingLogBuffer, target: &str, entries: &[MacroLogEntry]) {
+    let ts = now_millis();
+    for entry in entries {
+        ring.push(LogRecord {
+            timestamp_ms: ts,
+            level: match entry.level {
+                MacroLogLevel::Trace => LogLevel::Trace,
+                MacroLogLevel::Debug => LogLevel::Debug,
+                MacroLogLevel::Info => LogLevel::Info,
+                MacroLogLevel::Warn => LogLevel::Warn,
+                MacroLogLevel::Error => LogLevel::Error,
+            },
+            target: target.to_owned(),
+            message: entry.message.clone(),
+        });
+    }
+}
+
+fn log_script_load_errors(ring: &RingLogBuffer, scripts: &[&AutomationScriptInfo]) {
+    let ts = now_millis();
+    for script in scripts {
+        if let Some(err) = &script.load_error {
+            ring.push(LogRecord {
+                timestamp_ms: ts,
+                level: LogLevel::Error,
+                target: format!("automation/{}", script.filename),
+                message: err.clone(),
+            });
+        }
+    }
+}
+
+fn persist_automation_prefs(app: &mut EditorApp) {
+    if let Some(path) = app.settings_path.clone()
+        && let Err(err) = app.save_settings(&path)
+    {
+        app.notify_error(format!("Settings save error: {err}"));
+    }
+}
+
+fn fs_canonical_or_display(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[inline]
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[inline]
+fn hash_selection(sel: &[usize]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &idx in sel {
+        h ^= u64::try_from(idx).unwrap_or(0);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}

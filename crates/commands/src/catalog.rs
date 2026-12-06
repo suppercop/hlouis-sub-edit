@@ -1502,4 +1502,28 @@ pub const COMMANDS: &[CommandMeta] = &[
         "cmd-video-deint-off-help",
         "hlouis/video",
     ),
+    cmd(
+        "automation/manager",
+        "cmd-auto-manager",
+        "cmd-auto-manager-help",
+        "command/automation.cpp",
+    ),
+    cmd(
+        "automation/reload",
+        "cmd-auto-reload",
+        "cmd-auto-reload-help",
+        "command/automation.cpp",
+    ),
+    cmd(
+        "automation/kara_templater",
+        "cmd-auto-kara-templater",
+        "cmd-auto-kara-templater-help",
+        "hlouis/automation",
+    ),
+    cmd(
+        "automation/template_doctor",
+        "cmd-auto-doctor",
+        "cmd-auto-doctor-help",
+        "hlouis/automation",
+    ),
 ];
