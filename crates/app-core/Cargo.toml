@@ -18,6 +18,7 @@ ass-core = { path = "../ass-core" }
 ass-tools = { path = "../ass-tools" }
 audio-peaks = { path = "../audio-peaks" }
 audio-view = { path = "../audio-view" }
+automation4 = { path = "../automation4" }
 autosave = { path = "../autosave" }
 commands = { path = "../commands" }
 dialogs-model = { path = "../dialogs-model" }
@@ -37,6 +38,7 @@ kara-templater = { path = "../kara-templater" }
 karaskel = { path = "../karaskel" }
 keyframes = { path = "../keyframes" }
 layout = { path = "../layout" }
+log-window = { path = "../log-window" }
 mkv-import = { path = "../mkv-import" }
 mkv-subs = { path = "../mkv-subs" }
 perf-metrics = { path = "../perf-metrics" }

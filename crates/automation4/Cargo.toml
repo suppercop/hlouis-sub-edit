@@ -1,0 +1,29 @@
+[package]
+name = "automation4"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["lua51"]
+lua51 = ["mlua/lua51"]
+# Enable `--no-default-features --features luajit` when building with an MSVC dev shell or Linux.
+luajit = ["mlua/luajit"]
+
+[dependencies]
+ass-core = { path = "../ass-core" }
+karaskel = { path = "../karaskel" }
+mlua = { version = "0.12", default-features = false, features = ["vendored"] }
+regex = "1"
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile = "3"
+
+[[bench]]
+name = "automation4"
+harness = false
+
+[lints]
+workspace = true

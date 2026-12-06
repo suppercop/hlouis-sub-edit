@@ -711,6 +711,30 @@ impl AppShell {
                 self.file_menu.pending_unsaved_action = None;
                 self.dialogs.open = None;
             }
+            DialogAction::AutomationAddScript => {
+                self.forward_dialog_command("dialog/automation/add", false);
+            }
+            DialogAction::AutomationRemoveScript(script_id) => {
+                self.automation_script_action_id = Some(script_id.clone());
+                self.forward_dialog_command("dialog/automation/remove", false);
+            }
+            DialogAction::AutomationReloadScript(script_id) => {
+                self.automation_script_action_id = Some(script_id.clone());
+                self.forward_dialog_command("dialog/automation/reload_one", false);
+            }
+            DialogAction::AutomationReloadAll => {
+                self.forward_dialog_command("automation/reload", false);
+            }
+            DialogAction::AutomationLuaSubmit(btn) => {
+                self.pending_automation_lua_submit.clone_from(btn);
+                self.dialogs.open = None;
+                self.forward_dialog_command("dialog/automation_lua/submit", false);
+            }
+            DialogAction::AutomationLuaCancel => {
+                self.pending_automation_lua_submit = None;
+                self.dialogs.open = None;
+                self.forward_dialog_command("dialog/automation_lua/cancel", false);
+            }
         }
     }
 }

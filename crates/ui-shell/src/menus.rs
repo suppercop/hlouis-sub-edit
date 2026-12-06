@@ -616,12 +616,15 @@ impl AppShell {
     ) {
         self.cached_menu_labels.sync(&self.catalog);
         self.cached_menu_labels.ensure_galleys(ui, theme_rev);
+        self.automation_menu_opened_this_frame = false;
 
         // Match Aegisub 3.5.1 menu bar horizontal spacing between top-level menu titles.
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
         egui::MenuBar::new().ui(ui, |ui| {
             let mut cmd_to_run: Option<&'static str> = None;
+            let mut chosen_auto_macro: Option<String> = None;
+            let mut auto_menu_open = false;
             let mut recent_clicked: Option<(PathBuf, bool)> = None;
             let mut next_help: Option<HelpTopic> = None;
             let btn_rects = self.menu_bar_btn_rects;
@@ -2568,28 +2571,61 @@ impl AppShell {
             // 7. AUTOMATION MENU (Uniform airy spacing)
             self.menu_bar_btn_rects[6] = Some(
                 ui.menu_button(self.cached_menu_labels.title(6), |ui| {
-                ui.set_min_width(240.0);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                let kt_lbl = self
-                    .catalog
-                    .get("menu-auto-kara-templater")
-                    .unwrap_or("Apply Karaoke Template...");
-                if styled_menu_item(ui, None, None, kt_lbl, "", true).clicked() {
-                    cmd_to_run = Some("automation/kara_templater");
-                    ui.close();
-                }
-                let td_lbl = self
-                    .catalog
-                    .get("menu-auto-doctor")
-                    .unwrap_or("Template Doctor...");
-                if styled_menu_item(ui, None, None, td_lbl, "", true).clicked() {
-                    cmd_to_run = Some("automation/template_doctor");
-                    ui.close();
-                }
-            })
-            .response
-            .rect,
-        );
+                    auto_menu_open = true;
+                    ui.set_min_width(240.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let mgr_lbl = self
+                        .catalog
+                        .get("menu-auto-manager")
+                        .unwrap_or("Automation...");
+                    if styled_menu_item(ui, None, None, mgr_lbl, "", true).clicked() {
+                        cmd_to_run = Some("automation/manager");
+                        ui.close();
+                    }
+                    let rel_lbl = self
+                        .catalog
+                        .get("menu-auto-reload")
+                        .unwrap_or("Reload Autoload Scripts");
+                    if styled_menu_item(ui, None, None, rel_lbl, "", true).clicked() {
+                        cmd_to_run = Some("automation/reload");
+                        ui.close();
+                    }
+                    ui.separator();
+                    let kt_lbl = self
+                        .catalog
+                        .get("menu-auto-kara-templater")
+                        .unwrap_or("Apply Karaoke Template...");
+                    if styled_menu_item(ui, None, None, kt_lbl, "", true).clicked() {
+                        cmd_to_run = Some("automation/kara_templater");
+                        ui.close();
+                    }
+                    let td_lbl = self
+                        .catalog
+                        .get("menu-auto-doctor")
+                        .unwrap_or("Template Doctor...");
+                    if styled_menu_item(ui, None, None, td_lbl, "", true).clicked() {
+                        cmd_to_run = Some("automation/template_doctor");
+                        ui.close();
+                    }
+                    ui.separator();
+                    if self.automation_macros.is_empty() {
+                        let empty_lbl = self
+                            .catalog
+                            .get("menu-auto-no-macros")
+                            .unwrap_or("(No macros loaded)");
+                        let _ = styled_menu_item(ui, None, None, empty_lbl, "", false);
+                    } else {
+                        render_automation_macro_menu_tree(
+                            ui,
+                            &self.automation_macros,
+                            &mut chosen_auto_macro,
+                        );
+                    }
+                })
+                .response
+                .rect,
+            );
+            self.automation_menu_opened_this_frame = auto_menu_open;
 
             // 8. VIEW MENU
             let mut next_theme: Option<ThemeSpec> = None;
@@ -2996,6 +3032,97 @@ impl AppShell {
             {
                 self.execute_command(cmd);
             }
+            if let Some(macro_id) = chosen_auto_macro {
+                self.pending_automation_macro_id = Some(macro_id);
+                self.execute_command("automation/run_macro");
+            }
         });
     }
+}
+
+enum AutoMenuNode<'a> {
+    Submenu {
+        label: &'a str,
+        children: Vec<AutoMenuNode<'a>>,
+    },
+    Leaf {
+        label: &'a str,
+        entry: &'a crate::AutomationMenuEntry,
+    },
+}
+
+fn insert_auto_menu_path<'a>(
+    nodes: &mut Vec<AutoMenuNode<'a>>,
+    segments: &[&'a str],
+    entry: &'a crate::AutomationMenuEntry,
+) {
+    let Some((&head, rest)) = segments.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        nodes.push(AutoMenuNode::Leaf { label: head, entry });
+        return;
+    }
+    if let Some(pos) = nodes
+        .iter()
+        .position(|n| matches!(n, AutoMenuNode::Submenu { label, .. } if *label == head))
+        && let AutoMenuNode::Submenu { children, .. } = &mut nodes[pos]
+    {
+        insert_auto_menu_path(children, rest, entry);
+        return;
+    }
+    let mut children = Vec::new();
+    insert_auto_menu_path(&mut children, rest, entry);
+    nodes.push(AutoMenuNode::Submenu {
+        label: head,
+        children,
+    });
+}
+
+fn render_auto_menu_nodes(ui: &mut Ui, nodes: &[AutoMenuNode<'_>], chosen: &mut Option<String>) {
+    for node in nodes {
+        match node {
+            AutoMenuNode::Submenu { label, children } => {
+                styled_submenu_button(ui, None, None, label, true, |ui| {
+                    ui.set_min_width(210.0);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    render_auto_menu_nodes(ui, children, chosen);
+                });
+            }
+            AutoMenuNode::Leaf { label, entry } => {
+                let mut resp = styled_menu_item(ui, None, None, label, "", entry.enabled);
+                if !entry.description.is_empty() {
+                    resp = resp.on_hover_text(&entry.description);
+                }
+                if resp.clicked() {
+                    *chosen = Some(entry.macro_id.clone());
+                    ui.close();
+                }
+            }
+        }
+    }
+}
+
+fn render_automation_macro_menu_tree(
+    ui: &mut Ui,
+    entries: &[crate::AutomationMenuEntry],
+    chosen: &mut Option<String>,
+) {
+    let mut roots = Vec::with_capacity(entries.len());
+    let mut segs: Vec<&str> = Vec::with_capacity(6);
+    for entry in entries {
+        segs.clear();
+        segs.extend(
+            entry
+                .menu_path
+                .split('/')
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        );
+        if segs.is_empty() {
+            segs.push(entry.menu_path.as_str());
+        }
+        insert_auto_menu_path(&mut roots, &segs, entry);
+    }
+    render_auto_menu_nodes(ui, &roots, chosen);
 }

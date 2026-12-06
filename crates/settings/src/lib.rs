@@ -480,6 +480,43 @@ impl Default for SpellcheckPrefs {
     }
 }
 
+/// Automation 4 `.lua` macro and autoload script settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomationPrefs {
+    /// Additional directories scanned for `.lua` autoload scripts.
+    pub autoload_dirs: Vec<String>,
+    /// Explicit `.lua` script paths loaded by user in Automation Manager.
+    pub extra_scripts: Vec<String>,
+    /// Minimum log level (`0..=5`, default `3`).
+    pub trace_level: u8,
+    /// Restrict dangerous stdlib APIs (`os.execute`, `io`, off-sandbox `include`).
+    pub safe_sandbox: bool,
+}
+
+impl Default for AutomationPrefs {
+    fn default() -> Self {
+        Self {
+            autoload_dirs: Vec::new(),
+            extra_scripts: Vec::new(),
+            trace_level: 3,
+            safe_sandbox: true,
+        }
+    }
+}
+
+impl AutomationPrefs {
+    /// Returns true if all fields match defaults (zero serialization overhead when unused).
+    #[inline]
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.autoload_dirs.is_empty()
+            && self.extra_scripts.is_empty()
+            && self.trace_level == 3
+            && self.safe_sandbox
+    }
+}
+
 /// Advanced preference page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -661,6 +698,8 @@ pub struct AppSettings {
     pub audio_eq_bands_db: [f32; 10],
     /// User-saved audio equalizer profiles (default empty).
     pub audio_eq_profiles: Vec<AudioEqProfile>,
+    /// Automation 4 `.lua` script paths & sandbox settings.
+    pub automation: AutomationPrefs,
 }
 
 impl<'de> Deserialize<'de> for AppSettings {
@@ -695,6 +734,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                 let mut audio_eq_active_preset: Option<String> = None;
                 let mut audio_eq_bands_db: Option<[f32; 10]> = None;
                 let mut audio_eq_profiles: Option<Vec<AudioEqProfile>> = None;
+                let mut automation: Option<AutomationPrefs> = None;
                 let mut unknown = Map::new();
 
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
@@ -718,6 +758,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                         }
                         "audio_eq_bands_db" => audio_eq_bands_db = Some(map.next_value()?),
                         "audio_eq_profiles" => audio_eq_profiles = Some(map.next_value()?),
+                        "automation" => automation = Some(map.next_value()?),
                         _ => {
                             let val: Value = map.next_value()?;
                             unknown.insert(key.into_owned(), val);
@@ -744,6 +785,7 @@ impl<'de> Deserialize<'de> for AppSettings {
                         .unwrap_or_else(|| "flat".to_owned()),
                     audio_eq_bands_db: audio_eq_bands_db.unwrap_or([0.0; 10]),
                     audio_eq_profiles: audio_eq_profiles.unwrap_or_default(),
+                    automation: automation.unwrap_or_default(),
                 })
             }
         }
@@ -755,7 +797,8 @@ impl<'de> Deserialize<'de> for AppSettings {
 impl Serialize for AppSettings {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
-        let mut map = serializer.serialize_map(Some(17 + self.unknown.len()))?;
+        let extra = usize::from(!self.automation.is_default());
+        let mut map = serializer.serialize_map(Some(17 + extra + self.unknown.len()))?;
         map.serialize_entry("schema_version", &self.schema_version)?;
         map.serialize_entry("general", &self.general)?;
         map.serialize_entry("appearance", &self.appearance)?;
@@ -773,6 +816,9 @@ impl Serialize for AppSettings {
         map.serialize_entry("audio_eq_active_preset", &self.audio_eq_active_preset)?;
         map.serialize_entry("audio_eq_bands_db", &self.audio_eq_bands_db)?;
         map.serialize_entry("audio_eq_profiles", &self.audio_eq_profiles)?;
+        if !self.automation.is_default() {
+            map.serialize_entry("automation", &self.automation)?;
+        }
         for (k, v) in &self.unknown {
             map.serialize_entry(k, v)?;
         }
@@ -801,6 +847,7 @@ impl Default for AppSettings {
             audio_eq_active_preset: "flat".to_owned(),
             audio_eq_bands_db: [0.0; 10],
             audio_eq_profiles: Vec::new(),
+            automation: AutomationPrefs::default(),
         }
     }
 }
@@ -1159,6 +1206,7 @@ impl AppSettings {
         self.autosave.keep_count = self.autosave.keep_count.clamp(1, 200);
         self.autosave.max_age_days = self.autosave.max_age_days.min(3650);
         self.advanced.log_max_entries = self.advanced.log_max_entries.clamp(100, 500_000);
+        self.automation.trace_level = self.automation.trace_level.min(5);
         let clamp_f64 = |v: f64, lo: f64, hi: f64, fallback: f64| {
             if v.is_finite() {
                 v.clamp(lo, hi)
@@ -2051,5 +2099,31 @@ mod tests {
             "general fast_load path with all 6 Wave 5-9 non-default fields must hit fast_load",
         );
         assert_eq!(parsed_compact, s);
+    }
+
+    #[test]
+    fn automation_settings_roundtrip_and_default_fast_path() {
+        let def = AppSettings::default();
+        let def_json = def.save_json().expect("default save");
+        assert!(!def_json.contains("\"automation\""));
+
+        let mut custom = def;
+        custom
+            .automation
+            .autoload_dirs
+            .push("macros/autoload".to_owned());
+        custom
+            .automation
+            .extra_scripts
+            .push("custom/fade.lua".to_owned());
+        custom.automation.trace_level = 4;
+        custom.automation.safe_sandbox = false;
+        let saved = custom.save_json().expect("save custom");
+        let serde_pretty = serde_json::to_string_pretty(&custom).expect("serde pretty");
+        assert_eq!(saved, serde_pretty);
+        let fast_parsed = fast_load::try_parse(&saved).expect("fast_load automation");
+        assert_eq!(fast_parsed, custom);
+        let loaded = AppSettings::load_json(&saved).expect("load_json");
+        assert_eq!(loaded, custom);
     }
 }

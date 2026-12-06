@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+automation4 = { path = "../automation4" }
 commands = { path = "../commands" }
 dialogs-model = { path = "../dialogs-model" }
 egui = { workspace = true, features = ["default_fonts"] }

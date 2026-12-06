@@ -3,10 +3,10 @@
 //! back to `serde_json::from_str` with 100% identical semantics and error reporting.
 
 use crate::{
-    AdvancedPrefs, AppSettings, AppearancePrefs, AudioEqProfile, AudioPrefs, AutosavePrefs,
-    CURRENT_SCHEMA_VERSION, DEFAULT_SETTINGS_JSON, DEFAULT_UI_STATE_JSON, DEFAULT_WAVE2_TAIL_JSON,
-    DeinterlaceMode, GeneralPrefs, HdrDisplayMode, HiddenTagMarker, InterfacePrefs, PathsPrefs,
-    SpellcheckPrefs, ThemeMode, TimingPrefs, UiStatePrefs, VideoPrefs,
+    AdvancedPrefs, AppSettings, AppearancePrefs, AudioEqProfile, AudioPrefs, AutomationPrefs,
+    AutosavePrefs, CURRENT_SCHEMA_VERSION, DEFAULT_SETTINGS_JSON, DEFAULT_UI_STATE_JSON,
+    DEFAULT_WAVE2_TAIL_JSON, DeinterlaceMode, GeneralPrefs, HdrDisplayMode, HiddenTagMarker,
+    InterfacePrefs, PathsPrefs, SpellcheckPrefs, ThemeMode, TimingPrefs, UiStatePrefs, VideoPrefs,
 };
 use serde_json::Map;
 use std::collections::BTreeMap;
@@ -1029,6 +1029,43 @@ fn parse_spellcheck(sc: &mut Scanner<'_>, dst: &mut SpellcheckPrefs) -> Option<(
     Some(())
 }
 
+fn parse_automation(sc: &mut Scanner<'_>, dst: &mut AutomationPrefs) -> Option<()> {
+    let mut seen = 0u32;
+    let mut trace_set = false;
+    let mut sandbox_set = false;
+    sc.object(|k, s| {
+        match k {
+            "autoload_dirs" => {
+                mark_seen(&mut seen, 0)?;
+                s.parse_string_vec(&mut dst.autoload_dirs)?;
+            }
+            "extra_scripts" => {
+                mark_seen(&mut seen, 1)?;
+                s.parse_string_vec(&mut dst.extra_scripts)?;
+            }
+            "trace_level" => {
+                mark_seen(&mut seen, 2)?;
+                dst.trace_level = u8::try_from(s.u64_val()?).ok()?;
+                trace_set = true;
+            }
+            "safe_sandbox" => {
+                mark_seen(&mut seen, 3)?;
+                dst.safe_sandbox = s.bool_val()?;
+                sandbox_set = true;
+            }
+            _ => return None,
+        }
+        Some(())
+    })?;
+    if !trace_set {
+        dst.trace_level = 3;
+    }
+    if !sandbox_set {
+        dst.safe_sandbox = true;
+    }
+    Some(())
+}
+
 fn parse_advanced(sc: &mut Scanner<'_>, dst: &mut AdvancedPrefs) -> Option<()> {
     let mut seen = 0u32;
     sc.object(|k, s| {
@@ -1340,6 +1377,7 @@ fn empty_strings_default() -> AppSettings {
         audio_eq_active_preset: String::new(),
         audio_eq_bands_db: [0.0; 10],
         audio_eq_profiles: Vec::new(),
+        automation: AutomationPrefs::default(),
     }
 }
 
@@ -1962,6 +2000,12 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
     {
         s.pos += DEFAULT_WAVE2_TAIL_JSON.len();
         "flat".clone_into(&mut out.audio_eq_active_preset);
+        let pos_before_auto = s.pos;
+        if s.comma_key_colon(br#""automation""#) {
+            parse_automation(&mut s, &mut out.automation)?;
+        } else {
+            s.pos = pos_before_auto;
+        }
         if !s.eat(b'}') || s.peek().is_some() {
             return None;
         }
@@ -1997,6 +2041,13 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     s.parse_eq_profiles(&mut out.audio_eq_profiles)?;
+
+    let pos_before_auto = s.pos;
+    if s.comma_key_colon(br#""automation""#) {
+        parse_automation(&mut s, &mut out.automation)?;
+    } else {
+        s.pos = pos_before_auto;
+    }
 
     if !s.eat(b'}') || s.peek().is_some() {
         return None;
@@ -2091,6 +2142,10 @@ pub fn try_parse(json: &str) -> Option<AppSettings> {
             "audio_eq_profiles" => {
                 mark_seen(&mut seen_top, 16)?;
                 s.parse_eq_profiles(&mut out.audio_eq_profiles)?;
+            }
+            "automation" => {
+                mark_seen(&mut seen_top, 17)?;
+                parse_automation(s, &mut out.automation)?;
             }
             _ => return None,
         }

@@ -333,6 +333,14 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             apply_translation_assistant_delete(app)?;
             Ok(true)
         }
+        "automation/manager"
+        | "automation/reload"
+        | "automation/run_macro"
+        | "dialog/automation/add"
+        | "dialog/automation/remove"
+        | "dialog/automation/reload_one"
+        | "dialog/automation_lua/submit"
+        | "dialog/automation_lua/cancel" => crate::automation_bridge::try_run_command(app, cmd_id),
         _ => {
             if let Some(rest) = cmd_id.strip_prefix("dialog/template_doctor/fix_one/") {
                 let idx = rest.parse::<usize>().map_err(|_| {
