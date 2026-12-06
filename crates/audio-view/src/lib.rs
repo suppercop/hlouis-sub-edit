@@ -462,6 +462,29 @@ impl TimelineMarkerIndex {
         }
         best.map(|(_, val, is_kf)| (val, is_kf))
     }
+
+    /// Returns the sorted keyframe ordinal index closest to `time_ms` in O(log N) with zero
+    /// allocations, or `None` when `keyframes_ms` is empty.
+    #[inline]
+    #[must_use]
+    pub fn keyframe_index_for_ms(&self, time_ms: i64) -> Option<usize> {
+        let len = self.keyframes_ms.len();
+        if len == 0 {
+            return None;
+        }
+        let pos = self.keyframes_ms.partition_point(|&t| t < time_ms);
+        if pos == 0 {
+            Some(0)
+        } else if pos >= len {
+            Some(len - 1)
+        } else if self.keyframes_ms[pos].abs_diff(time_ms)
+            <= self.keyframes_ms[pos - 1].abs_diff(time_ms)
+        {
+            Some(pos)
+        } else {
+            Some(pos - 1)
+        }
+    }
 }
 
 #[inline]
@@ -1295,6 +1318,19 @@ mod tests {
         assert_eq!(
             layout.hit_test(ex + 7.0, 50.0, 6.0, &vp, sel, &[]),
             HitTarget::Timeline
+        );
+    }
+
+    #[test]
+    fn keyframe_index_for_ms_finds_exact_and_nearest_sorted_index() {
+        let idx = TimelineMarkerIndex::new(vec![0, 500, 1250, 3000], vec![]);
+        assert_eq!(idx.keyframe_index_for_ms(0), Some(0));
+        assert_eq!(idx.keyframe_index_for_ms(1250), Some(2));
+        assert_eq!(idx.keyframe_index_for_ms(1260), Some(2));
+        assert_eq!(idx.keyframe_index_for_ms(2990), Some(3));
+        assert_eq!(
+            TimelineMarkerIndex::default().keyframe_index_for_ms(0),
+            None
         );
     }
 }

@@ -162,7 +162,8 @@ impl KaraokeTimingController {
     /// Updates the dragged syllable boundary in O(1) with optional snapping against sorted
     /// `snap_targets_ms` (e.g. keyframes). Zero heap allocations.
     ///
-    /// Returns the new clamped boundary timestamp in ms.
+    /// Preserves the combined duration of the two adjacent syllables (`left + right`). For shifting
+    /// all subsequent syllables together (`Shift`-drag), use [`Self::update_drag_boundary_shift`].
     #[inline]
     pub fn update_drag_boundary(
         &mut self,
@@ -182,37 +183,14 @@ impl KaraokeTimingController {
         } else {
             self.boundaries_ms[b + 1]
         };
-        if min_ms > max_ms {
-            return None;
-        }
-
-        let mut candidate = pointer_ms.clamp(min_ms, max_ms);
-        if !disable_snap && snap_threshold_ms > 0 && !snap_targets_ms.is_empty() {
-            let max_d = snap_threshold_ms.cast_unsigned();
-            let pos = self.find_snap_pos(snap_targets_ms, candidate);
-            let mut best_dist = max_d.saturating_add(1);
-            let mut best_val = candidate;
-            if pos < snap_targets_ms.len() {
-                let r = snap_targets_ms[pos];
-                let d = r.abs_diff(candidate);
-                if d <= max_d && d < best_dist && r >= min_ms && r <= max_ms {
-                    best_dist = d;
-                    best_val = r;
-                }
-            }
-            if pos > 0 {
-                let l = snap_targets_ms[pos - 1];
-                let d = candidate.abs_diff(l);
-                if d <= max_d && d < best_dist && l >= min_ms && l <= max_ms {
-                    best_val = l;
-                }
-            }
-            candidate = best_val;
-        }
-
-        // Quantize to centiseconds (10 ms) as Aegisub karaoke markers do on drag.
-        let quant_ms = ((candidate.saturating_add(5)) / 10) * 10;
-        let final_ms = quant_ms.clamp(min_ms, max_ms);
+        let final_ms = self.snap_and_quantize(
+            pointer_ms,
+            min_ms,
+            max_ms,
+            snap_targets_ms,
+            snap_threshold_ms,
+            disable_snap,
+        )?;
 
         self.boundaries_ms[b] = final_ms;
         if is_last_end {
@@ -273,6 +251,122 @@ impl KaraokeTimingController {
 
         self.dirty = true;
         Some(final_ms)
+    }
+
+    /// Updates the dragged syllable boundary with optional subsequent-syllable rippling
+    /// (`shift_subsequent = true`, matching `Shift`-drag in Aegisub karaoke timing).
+    ///
+    /// When `shift_subsequent` is `false`, behaves identically to [`Self::update_drag_boundary`]
+    /// (preserving combined duration of the two neighbor syllables). When `true`, adjusts syllable
+    /// `b - 1` cleanly and shifts all subsequent boundaries `b + 1..=syllable_count()` by the same
+    /// delta while preserving each subsequent syllable's duration. Zero heap allocations.
+    #[inline]
+    pub fn update_drag_boundary_shift(
+        &mut self,
+        pointer_ms: i64,
+        snap_targets_ms: &[i64],
+        snap_threshold_ms: i64,
+        disable_snap: bool,
+        shift_subsequent: bool,
+    ) -> Option<i64> {
+        if !shift_subsequent {
+            return self.update_drag_boundary(
+                pointer_ms,
+                snap_targets_ms,
+                snap_threshold_ms,
+                disable_snap,
+            );
+        }
+        let b = self.dragging_boundary?;
+        let syl_len = self.syllables.len();
+        debug_assert!(b >= 1 && b <= syl_len);
+
+        let min_ms = self.boundaries_ms[b - 1];
+        let max_ms = self
+            .line_end_ms
+            .max(self.boundaries_ms[syl_len])
+            .saturating_add(600_000);
+        let final_ms = self.snap_and_quantize(
+            pointer_ms,
+            min_ms,
+            max_ms,
+            snap_targets_ms,
+            snap_threshold_ms,
+            disable_snap,
+        )?;
+        let old_ms = self.boundaries_ms[b];
+        let delta_ms = final_ms - old_ms;
+
+        self.boundaries_ms[b] = final_ms;
+        let left = &mut self.syllables[b - 1];
+        match left.kind {
+            Some(KaraokeKind::Kt) => {
+                left.set_duration_cs(ms_diff_to_cs(final_ms - self.line_start_ms));
+            }
+            None => {
+                let left_cs = ms_diff_to_cs(final_ms - min_ms);
+                if left_cs > 0 {
+                    left.kind = Some(KaraokeKind::K);
+                }
+                left.set_duration_cs(left_cs);
+            }
+            Some(_) => {
+                left.set_duration_cs(ms_diff_to_cs(final_ms - min_ms));
+            }
+        }
+
+        if delta_ms != 0 {
+            for j in (b + 1)..=syl_len {
+                let next_ms = self.boundaries_ms[j].saturating_add(delta_ms);
+                self.boundaries_ms[j] = next_ms;
+                if self.syllables[j - 1].kind == Some(KaraokeKind::Kt) {
+                    let abs_cs = ms_diff_to_cs(next_ms - self.line_start_ms);
+                    self.syllables[j - 1].set_duration_cs(abs_cs);
+                }
+            }
+        }
+        self.dirty = true;
+        Some(final_ms)
+    }
+
+    #[inline]
+    fn snap_and_quantize(
+        &mut self,
+        pointer_ms: i64,
+        min_ms: i64,
+        max_ms: i64,
+        snap_targets_ms: &[i64],
+        snap_threshold_ms: i64,
+        disable_snap: bool,
+    ) -> Option<i64> {
+        if min_ms > max_ms {
+            return None;
+        }
+        let mut candidate = pointer_ms.clamp(min_ms, max_ms);
+        if !disable_snap && snap_threshold_ms > 0 && !snap_targets_ms.is_empty() {
+            let max_d = snap_threshold_ms.cast_unsigned();
+            let pos = self.find_snap_pos(snap_targets_ms, candidate);
+            let mut best_dist = max_d.saturating_add(1);
+            let mut best_val = candidate;
+            if pos < snap_targets_ms.len() {
+                let r = snap_targets_ms[pos];
+                let d = r.abs_diff(candidate);
+                if d <= max_d && d < best_dist && r >= min_ms && r <= max_ms {
+                    best_dist = d;
+                    best_val = r;
+                }
+            }
+            if pos > 0 {
+                let l = snap_targets_ms[pos - 1];
+                let d = candidate.abs_diff(l);
+                if d <= max_d && d < best_dist && l >= min_ms && l <= max_ms {
+                    best_val = l;
+                }
+            }
+            candidate = best_val;
+        }
+        let quant_ms = ((candidate.saturating_add(5)) / 10) * 10;
+        Some(quant_ms.clamp(min_ms, max_ms))
     }
 
     #[inline]
@@ -810,5 +904,40 @@ mod tests {
         assert_eq!(ctrl_huge.syllable(0).expect("s0").duration_cs, 450_000_000);
         assert_eq!(ctrl_huge.syllable(1).expect("s1").duration_cs, 550_000_000);
         assert_matches_full_rebuild(&ctrl_huge);
+    }
+
+    #[test]
+    fn shift_drag_ripples_subsequent_syllables_and_preserves_durations() {
+        let ev = AssEvent::dialogue(
+            AssTime::from_cs(100), // 1000 ms
+            AssTime::from_cs(250), // 2500 ms
+            r"{\k30}a{\k40}b{\k50}c",
+        );
+        let mut ctrl = KaraokeTimingController::from_event(0, &ev);
+        assert_eq!(ctrl.boundaries_ms(), &[1000, 1300, 1700, 2200]);
+
+        // Default drag (shift_subsequent=false) preserves neighbor sum (30 + 40 = 70 cs).
+        ctrl.begin_drag_boundary(1).expect("begin");
+        assert_eq!(
+            ctrl.update_drag_boundary_shift(1500, &[], 0, true, false),
+            Some(1500)
+        );
+        assert_eq!(ctrl.boundaries_ms(), &[1000, 1500, 1700, 2200]);
+        assert_eq!(ctrl.syllable(0).expect("s0").duration_cs, 50);
+        assert_eq!(ctrl.syllable(1).expect("s1").duration_cs, 20);
+        assert_eq!(ctrl.syllable(2).expect("s2").duration_cs, 50);
+        assert_matches_full_rebuild(&ctrl);
+
+        // Shift drag (shift_subsequent=true) ripples boundary 2 & 3 by +200 ms, preserving s1=20 cs & s2=50 cs!
+        assert_eq!(
+            ctrl.update_drag_boundary_shift(1700, &[], 0, true, true),
+            Some(1700)
+        );
+        assert_eq!(ctrl.boundaries_ms(), &[1000, 1700, 1900, 2400]);
+        assert_eq!(ctrl.syllable(0).expect("s0").duration_cs, 70);
+        assert_eq!(ctrl.syllable(1).expect("s1").duration_cs, 20);
+        assert_eq!(ctrl.syllable(2).expect("s2").duration_cs, 50);
+        assert_matches_full_rebuild(&ctrl);
+        ctrl.end_drag_boundary();
     }
 }

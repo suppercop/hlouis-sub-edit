@@ -266,15 +266,136 @@ impl VectorClipPath {
     /// Moves vertex `index` to `new_pos` in O(1) with zero heap allocations.
     #[inline]
     pub fn drag_vertex(&mut self, index: usize, new_pos: Vec2) {
+        self.drag_vertex_with_mods(index, new_pos, false);
+    }
+
+    /// Moves vertex `index` to `new_pos` in O(1) with zero heap allocations.
+    ///
+    /// When `mirror_tangent` is true and `index` is a cubic Bezier control handle
+    /// (`BezierCtrl1` or `BezierCtrl2`), the paired opposite tangent handle sharing the same
+    /// anchor is smoothly mirrored collinearly across the anchor (preserving the opposite
+    /// handle's arm length). Pass `mirror_tangent = false` (e.g. `Alt` held) to break the tangent
+    /// into a sharp corner.
+    #[inline]
+    pub fn drag_vertex_with_mods(&mut self, index: usize, new_pos: Vec2, mirror_tangent: bool) {
         if !new_pos.x.is_finite() || !new_pos.y.is_finite() {
             return;
         }
-        if let Some(v) = self.vertices.get_mut(index) {
-            if v.kind == VectorVertexKind::SplineClose {
-                return;
+        let Some(kind) = self.vertices.get(index).map(|v| v.kind) else {
+            return;
+        };
+        if kind == VectorVertexKind::SplineClose {
+            return;
+        }
+        self.vertices[index].pos = new_pos;
+        if mirror_tangent {
+            self.mirror_opposite_bezier_handle(index, kind, new_pos);
+        }
+        self.raw_original = None;
+    }
+
+    #[inline]
+    fn mirror_opposite_bezier_handle(
+        &mut self,
+        index: usize,
+        kind: VectorVertexKind,
+        new_pos: Vec2,
+    ) {
+        let len = self.vertices.len();
+        let (anchor_idx, opp_idx) = match kind {
+            VectorVertexKind::BezierCtrl1 if index >= 1 => {
+                let a = index - 1;
+                let a_kind = self.vertices[a].kind;
+                if a_kind == VectorVertexKind::BezierEnd
+                    && a >= 1
+                    && self.vertices[a - 1].kind == VectorVertexKind::BezierCtrl2
+                {
+                    (a, a - 1)
+                } else if a_kind == VectorVertexKind::Move {
+                    if let Some((ce, ctrl2)) = self.find_closed_contour_bezier_tail(a) {
+                        let _ = ce;
+                        (a, ctrl2)
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
             }
-            v.pos = new_pos;
-            self.raw_original = None;
+            VectorVertexKind::BezierCtrl2 if index + 1 < len => {
+                let a = index + 1;
+                let a_kind = self.vertices[a].kind;
+                if a_kind == VectorVertexKind::BezierEnd {
+                    if a + 1 < len && self.vertices[a + 1].kind == VectorVertexKind::BezierCtrl1 {
+                        (a, a + 1)
+                    } else if let Some(ctrl1) = self.find_closed_contour_move_ctrl1(a) {
+                        (a, ctrl1)
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+
+        let anchor = self.vertices[anchor_idx].pos;
+        let vx = new_pos.x - anchor.x;
+        let vy = new_pos.y - anchor.y;
+        let v_len = vx.hypot(vy);
+        if v_len <= 1e-6 || !v_len.is_finite() {
+            return;
+        }
+        let opp_pos = self.vertices[opp_idx].pos;
+        let opp_len = (opp_pos.x - anchor.x).hypot(opp_pos.y - anchor.y);
+        if opp_len <= 1e-6 || !opp_len.is_finite() {
+            return;
+        }
+        let ux = vx / v_len;
+        let uy = vy / v_len;
+        let mirrored = Vec2::new(anchor.x - ux * opp_len, anchor.y - uy * opp_len);
+        if mirrored.x.is_finite() && mirrored.y.is_finite() {
+            self.vertices[opp_idx].pos = mirrored;
+        }
+    }
+
+    fn find_closed_contour_bezier_tail(&self, move_idx: usize) -> Option<(usize, usize)> {
+        let mpos = self.vertices.get(move_idx)?.pos;
+        let mut end = move_idx + 1;
+        while end < self.vertices.len() && self.vertices[end].kind != VectorVertexKind::Move {
+            end += 1;
+        }
+        let ce = end.checked_sub(1)?;
+        if ce >= move_idx + 3
+            && self.vertices[ce].kind == VectorVertexKind::BezierEnd
+            && self.vertices[ce - 1].kind == VectorVertexKind::BezierCtrl2
+            && self.vertices[ce].pos.dist_sq(mpos) <= 1e-4
+        {
+            Some((ce, ce - 1))
+        } else {
+            None
+        }
+    }
+
+    fn find_closed_contour_move_ctrl1(&self, end_idx: usize) -> Option<usize> {
+        let epos = self.vertices.get(end_idx)?.pos;
+        let is_contour_end = end_idx + 1 >= self.vertices.len()
+            || self.vertices[end_idx + 1].kind == VectorVertexKind::Move;
+        if !is_contour_end {
+            return None;
+        }
+        let mut cs = end_idx;
+        while cs > 0 && self.vertices[cs].kind != VectorVertexKind::Move {
+            cs -= 1;
+        }
+        if self.vertices.get(cs)?.kind == VectorVertexKind::Move
+            && self.vertices.get(cs + 1)?.kind == VectorVertexKind::BezierCtrl1
+            && self.vertices[cs].pos.dist_sq(epos) <= 1e-4
+        {
+            Some(cs + 1)
+        } else {
+            None
         }
     }
 
@@ -1445,5 +1566,42 @@ mod tests {
             write_tag_into_reference(&path, &mut want);
             assert_eq!(got, want, "pad_lines={pad_lines}");
         }
+    }
+
+    #[test]
+    fn bezier_tangent_mirroring_smooth_vs_alt_break() {
+        let mut path = VectorClipPath::parse("m 0 0 b 20 0 80 0 100 0 b 130 0 180 0 200 0", false);
+        // Indices: 0:Move(0,0), 1:Ctrl1, 2:Ctrl2(80,0), 3:End(100,0), 4:Ctrl1(130,0), 5:Ctrl2, 6:End(200,0)
+        // Dragging index 4 (Ctrl1 after End at 3) upward to (100, 40) with mirror_tangent=true
+        // must mirror index 2 (Ctrl2 before End at 3) downward to (100, -20) preserving arm len 20!
+        path.drag_vertex_with_mods(4, Vec2::new(100.0, 40.0), true);
+        let opp = path.vertices[2].pos;
+        assert!(
+            (opp.x - 100.0).abs() < 1e-6,
+            "expected opp.x=100, got {}",
+            opp.x
+        );
+        assert!(
+            (opp.y - (-20.0)).abs() < 1e-6,
+            "expected opp.y=-20, got {}",
+            opp.y
+        );
+
+        // Dragging index 2 (Ctrl2) to (80, 0) with mirror_tangent=false (Alt held) breaks tangent:
+        // index 4 must remain undisturbed at (100, 40).
+        path.drag_vertex_with_mods(2, Vec2::new(80.0, 0.0), false);
+        assert!((path.vertices[4].pos.x - 100.0).abs() < 1e-6);
+        assert!((path.vertices[4].pos.y - 40.0).abs() < 1e-6);
+
+        // Closed contour wrap-around across Move: last BezierEnd equals Move(100,100).
+        let mut closed = VectorClipPath::parse(
+            "m 100 100 b 120 100 180 100 200 100 b 180 140 80 100 100 100",
+            false,
+        );
+        // Index 1 is Ctrl1 after Move(100,100); Index 5 is Ctrl2 before final BezierEnd(100,100)
+        closed.drag_vertex_with_mods(1, Vec2::new(100.0, 70.0), true);
+        let wrapped_opp = closed.vertices[5].pos;
+        assert!((wrapped_opp.x - 100.0).abs() < 1e-6);
+        assert!((wrapped_opp.y - 120.0).abs() < 1e-6);
     }
 }

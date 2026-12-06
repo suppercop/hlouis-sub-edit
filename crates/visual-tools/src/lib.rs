@@ -9,9 +9,16 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod perspective;
 pub mod vector_clip;
 
 use ass_core::{AssEvent, EditCommand};
+pub use perspective::{
+    PerspectiveTags, PlanarHomography, apply_perspective_tags_into,
+    constrain_perspective_corner_drag, decompose_homography_to_ass, is_valid_perspective_quad,
+    libass_screen_z, project_perspective_point, rotate_quad_around_center, solve_perspective_quad,
+    solve_planar_homography,
+};
 use std::fmt::Write as _;
 pub use vector_clip::{VectorClipMode, VectorClipPath, VectorVertex, VectorVertexKind};
 
@@ -600,6 +607,45 @@ pub fn parse_move_tag(text: &str) -> Option<MoveTag> {
     parse_move_tag_with_span(text).map(|(_, _, mv)| mv)
 }
 
+/// Evaluates the frame-accurate interpolated `\move` position at `rel_ms` (`video_time_ms -
+/// line_start_ms`) within a dialogue event spanning `line_dur_ms` (`line_end_ms - line_start_ms`),
+/// matching libass / `VSFilter`.
+#[inline]
+#[must_use]
+pub fn interpolate_move_pos(mv: &MoveTag, rel_ms: i64, line_dur_ms: i64) -> Vec2 {
+    let dur = line_dur_ms.max(1);
+    let t1 = mv.t1.unwrap_or(0);
+    let t2 = mv.t2.unwrap_or(dur);
+    let frac = if rel_ms <= t1 {
+        0.0
+    } else if rel_ms >= t2 || t2 <= t1 {
+        1.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            (rel_ms - t1) as f64 / (t2 - t1) as f64
+        }
+    };
+    Vec2::new(
+        mv.p1.x + (mv.p2.x - mv.p1.x) * frac,
+        mv.p1.y + (mv.p2.y - mv.p1.y) * frac,
+    )
+}
+
+/// Formats `mv` as `\move(x1,y1,x2,y2[,t1,t2])` directly into `out`, reusing its allocation.
+pub fn format_move_tag_into(mv: &MoveTag, out: &mut String) {
+    out.clear();
+    let x1 = round_2dec(mv.p1.x);
+    let y1 = round_2dec(mv.p1.y);
+    let x2 = round_2dec(mv.p2.x);
+    let y2 = round_2dec(mv.p2.y);
+    if let (Some(t1), Some(t2)) = (mv.t1, mv.t2) {
+        let _ = write!(out, "\\move({x1},{y1},{x2},{y2},{t1},{t2})");
+    } else {
+        let _ = write!(out, "\\move({x1},{y1},{x2},{y2})");
+    }
+}
+
 /// Updates a line's `\move` tag during drag (Shift = drag second point `p2`, otherwise drag
 /// `p1` by `delta`, matching Aegisub `VisualToolDrag::UpdateDrag`).
 #[must_use]
@@ -1065,5 +1111,50 @@ mod tests {
             upsert_leading_tag(r"{\rnd10}Hi", "r", r"\rAlt"),
             r"{\rnd10\rAlt}Hi"
         );
+    }
+
+    #[test]
+    fn move_interpolation_and_formatting_with_and_without_times() {
+        let mv_full = MoveTag {
+            p1: Vec2::new(100.0, 200.0),
+            p2: Vec2::new(500.0, 600.0),
+            t1: None,
+            t2: None,
+        };
+        assert_eq!(
+            interpolate_move_pos(&mv_full, 0, 2000),
+            Vec2::new(100.0, 200.0)
+        );
+        assert_eq!(
+            interpolate_move_pos(&mv_full, 1000, 2000),
+            Vec2::new(300.0, 400.0)
+        );
+        assert_eq!(
+            interpolate_move_pos(&mv_full, 2000, 2000),
+            Vec2::new(500.0, 600.0)
+        );
+
+        let mv_timed = MoveTag {
+            p1: Vec2::new(100.0, 100.0),
+            p2: Vec2::new(300.0, 100.0),
+            t1: Some(250),
+            t2: Some(750),
+        };
+        assert_eq!(
+            interpolate_move_pos(&mv_timed, 100, 2000),
+            Vec2::new(100.0, 100.0)
+        );
+        assert_eq!(
+            interpolate_move_pos(&mv_timed, 500, 2000),
+            Vec2::new(200.0, 100.0)
+        );
+        assert_eq!(
+            interpolate_move_pos(&mv_timed, 900, 2000),
+            Vec2::new(300.0, 100.0)
+        );
+
+        let mut buf = String::new();
+        format_move_tag_into(&mv_timed, &mut buf);
+        assert_eq!(buf, r"\move(100,100,300,100,250,750)");
     }
 }

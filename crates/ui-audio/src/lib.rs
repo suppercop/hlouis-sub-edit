@@ -28,6 +28,7 @@ use egui::{
 use i18n_catalog::Catalog;
 pub use karaoke_timing::KaraokeTimingController;
 pub use spectrum::TilePcmReader;
+use std::fmt::Write as _;
 pub mod gpu_spectrum;
 mod ruler;
 mod spectrum_worker;
@@ -189,6 +190,7 @@ pub struct AudioPanelState {
     pub v_zoom: f32,
     pub volume: f32,
     pub link_zoom_volume: bool,
+    prev_link_zoom_volume: bool,
     pub play_cursor_ms: Option<i64>,
     pub user_scrolled_during_playback: bool,
     pub video_marker_ms: Option<i64>,
@@ -270,11 +272,20 @@ pub struct AudioPanelState {
     freq_scale_galley_key: (Color32, u64),
     snap_badge_galleys: [Option<Arc<Galley>>; 2],
     snap_badge_galley_key: (Color32, u64),
+    snap_kf_galley: Option<Arc<Galley>>,
+    snap_kf_key: Option<(Option<usize>, bool, Color32, u64)>,
+    snap_kf_buf: String,
+    pub last_snap_badge_text: String,
     kara_divider_xs: Vec<(usize, f32)>,
     kara_syl_rects: Vec<(usize, Rect)>,
     kara_syl_galleys: Vec<(String, Arc<Galley>)>,
     kara_btn_galleys: [Option<Arc<Galley>>; 2],
+    kara_join_btn_galley: Option<Arc<Galley>>,
     kara_galley_key: (Color32, Color32, Color32, u64),
+    kara_hover_key: Option<(usize, u32, Color32, u64)>,
+    kara_hover_buf: String,
+    kara_hover_galley: Option<Arc<Galley>>,
+    pub last_kara_hover_badge: String,
 }
 
 impl Default for AudioPanelState {
@@ -356,6 +367,46 @@ fn snap_hint_from_result(snap: SnapResult) -> Option<SnapHint> {
     })
 }
 
+/// Maps `v_zoom` (`0.25..=4.0` logarithmic) to normalized slider position (`0.0..=1.0`, `1.0x -> 0.5`).
+#[inline]
+#[must_use]
+pub fn v_zoom_to_slider_norm(v_zoom: f32) -> f32 {
+    if !v_zoom.is_finite() {
+        return 0.5;
+    }
+    ((v_zoom.clamp(0.25, 4.0).log2() + 2.0) / 4.0).clamp(0.0, 1.0)
+}
+
+/// Maps normalized slider position (`0.0..=1.0`) back to `v_zoom` (`0.25..=4.0`, `0.5 -> 1.0x`).
+#[inline]
+#[must_use]
+pub fn slider_norm_to_v_zoom(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 1.0;
+    }
+    2.0_f32.powf(t.clamp(0.0, 1.0) * 4.0 - 2.0).clamp(0.25, 4.0)
+}
+
+/// Maps `volume` (`0.0..=2.0` linear) to normalized slider position (`0.0..=1.0`, `1.0 -> 0.5`).
+#[inline]
+#[must_use]
+pub fn volume_to_slider_norm(volume: f32) -> f32 {
+    if !volume.is_finite() {
+        return 0.5;
+    }
+    (volume / 2.0).clamp(0.0, 1.0)
+}
+
+/// Maps normalized slider position (`0.0..=1.0`) back to `volume` (`0.0..=2.0`, `0.5 -> 1.0`).
+#[inline]
+#[must_use]
+pub fn slider_norm_to_volume(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 1.0;
+    }
+    (t.clamp(0.0, 1.0) * 2.0).clamp(0.0, 2.0)
+}
+
 const PEAK_TILE_COLS: usize = 128;
 const PEAK_TILE_COLS_I64: i64 = 128;
 const MAX_PEAK_TILES: usize = 64;
@@ -431,7 +482,7 @@ fn plan_gpu_tile_draws(
     let (fl, cl) = state
         .spectrum_renderer
         .as_ref()
-        .map_or((-84.0, -16.0), RealtimeSpectrumRenderer::auto_db_range);
+        .map_or((-62.0, -14.0), RealtimeSpectrumRenderer::auto_db_range);
     let vis_s0 = vis.start_ms as f64;
     let vis_s1 = vis.end_ms as f64;
 
@@ -776,6 +827,7 @@ impl AudioPanelState {
 
     /// Creates an audio panel state initialized for `duration_ms`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn new(duration_ms: i64) -> Self {
         Self {
             viewport: AudioViewport::new(800.0, 140.0, duration_ms.max(1_000)),
@@ -791,9 +843,10 @@ impl AudioPanelState {
             snap_distance_px: 10.0,
             // Matches the viewport default of 10 ms/px through `ms_per_px = 12 / h_zoom`.
             h_zoom: 3.2,
-            v_zoom: 1.4,
-            volume: 1.2,
+            v_zoom: 1.0,
+            volume: 1.0,
             link_zoom_volume: true,
+            prev_link_zoom_volume: true,
             play_cursor_ms: None,
             user_scrolled_during_playback: false,
             video_marker_ms: None,
@@ -863,16 +916,25 @@ impl AudioPanelState {
             freq_scale_galley_key: (Color32::TRANSPARENT, 0),
             snap_badge_galleys: [None, None],
             snap_badge_galley_key: (Color32::TRANSPARENT, 0),
+            snap_kf_galley: None,
+            snap_kf_key: None,
+            snap_kf_buf: String::with_capacity(24),
+            last_snap_badge_text: String::with_capacity(24),
             kara_divider_xs: Vec::new(),
             kara_syl_rects: Vec::new(),
             kara_syl_galleys: Vec::new(),
             kara_btn_galleys: [None, None],
+            kara_join_btn_galley: None,
             kara_galley_key: (
                 Color32::TRANSPARENT,
                 Color32::TRANSPARENT,
                 Color32::TRANSPARENT,
                 0,
             ),
+            kara_hover_key: None,
+            kara_hover_buf: String::with_capacity(64),
+            kara_hover_galley: None,
+            last_kara_hover_badge: String::with_capacity(64),
         }
     }
 
@@ -1994,7 +2056,6 @@ pub fn show_audio_panel_with_snap(
                     disp.spectrum_mode == key.spectrum_mode
                         && disp.freq_scale == key.freq_scale
                         && disp.cutoff_hz_bits == key.cutoff_hz_bits
-                        && disp.v_zoom_bits == key.v_zoom_bits
                         && disp.ms_per_px_bits == key.ms_per_px_bits
                         && disp.palette_rev == key.palette_rev
                 });
@@ -2201,11 +2262,11 @@ pub fn show_audio_panel_with_snap(
                     let base_v = if state.v_zoom.is_finite() {
                         state.v_zoom
                     } else {
-                        1.4
+                        1.0
                     };
                     state.v_zoom = (base_v * factor).clamp(0.25, 4.0);
                     if state.link_zoom_volume {
-                        state.volume = (state.v_zoom / 2.0).clamp(0.0, 2.0);
+                        state.volume = slider_norm_to_volume(v_zoom_to_slider_norm(state.v_zoom));
                     }
                 } else {
                     let combined = if wheel_x.abs() > 0.1 {
@@ -2465,17 +2526,36 @@ pub fn show_audio_panel_with_snap(
                     .as_deref()
                     .is_some_and(DialogueTimingController::is_dirty);
             let interact_pos = resp.interact_pointer_pos();
-            let (esc_pressed, shift_held, ctrl_held) = if can_escape || interact_pos.is_some() {
+            let (esc_pressed, shift_held, ctrl_held, alt_held) = if can_escape
+                || interact_pos.is_some()
+                || state.karaoke_dragging_boundary.is_some()
+            {
                 let wants_kb = can_escape && ui.ctx().egui_wants_keyboard_input();
                 ui.input(|i| {
+                    let mut sh = i.modifiers.shift;
+                    let mut ct = i.modifiers.ctrl;
+                    let mut al = i.modifiers.alt;
+                    for ev in &i.events {
+                        if let egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            modifiers,
+                            ..
+                        } = ev
+                        {
+                            sh |= modifiers.shift;
+                            ct |= modifiers.ctrl;
+                            al |= modifiers.alt;
+                        }
+                    }
                     (
                         can_escape && !wants_kb && i.key_pressed(egui::Key::Escape),
-                        i.modifiers.shift,
-                        i.modifiers.ctrl,
+                        sh,
+                        ct,
+                        al,
                     )
                 })
             } else {
-                (false, false, false)
+                (false, false, false, false)
             };
             if esc_pressed {
                 let press_origin_id = resp.id.with("primary_press_origin");
@@ -2977,6 +3057,7 @@ pub fn show_audio_panel_with_snap(
                                 raw_ms,
                                 threshold_ms,
                                 shift_held,
+                                alt_held,
                             },
                         )
                     {
@@ -3005,7 +3086,7 @@ pub fn show_audio_panel_with_snap(
                         ui.data(|d| d.get_temp::<Pos2>(press_origin_id)).is_some();
                     let marker_or_kara_active =
                         state.dragging.is_some() || state.karaoke_dragging_boundary.is_some();
-                    let (primary_down, primary_released, latest_pos, release_shift) =
+                    let (primary_down, primary_released, latest_pos, release_shift, release_alt) =
                         if has_primary_press || marker_or_kara_active {
                             ui.input(|i| {
                                 (
@@ -3013,10 +3094,11 @@ pub fn show_audio_panel_with_snap(
                                     i.pointer.primary_released(),
                                     i.pointer.latest_pos(),
                                     i.modifiers.shift,
+                                    i.modifiers.alt,
                                 )
                             })
                         } else {
-                            (false, false, None, false)
+                            (false, false, None, false, false)
                         };
                     let sub6_released =
                         marker_or_kara_active && has_primary_press && primary_released;
@@ -3038,6 +3120,7 @@ pub fn show_audio_panel_with_snap(
                                 raw_ms,
                                 threshold_ms,
                                 shift_held: shift_held || release_shift,
+                                alt_held: alt_held || release_alt,
                             },
                         ) {
                             action = Some(act);
@@ -3105,6 +3188,9 @@ pub fn show_audio_panel_with_snap(
                 if state.kara_galley_key != (text_col, err_col, ok_col, generation) {
                     state.kara_syl_galleys.clear();
                     state.kara_btn_galleys = [None, None];
+                    state.kara_join_btn_galley = None;
+                    state.kara_hover_key = None;
+                    state.kara_hover_galley = None;
                     state.kara_galley_key = (text_col, err_col, ok_col, generation);
                 }
                 let btn_font = FontId::proportional(11.0);
@@ -3135,7 +3221,7 @@ pub fn show_audio_panel_with_snap(
                 } else {
                     let g = ui
                         .ctx()
-                        .fonts_mut(|f| f.layout_no_wrap("✓".to_owned(), btn_font, ok_col));
+                        .fonts_mut(|f| f.layout_no_wrap("✓".to_owned(), btn_font.clone(), ok_col));
                     state.kara_btn_galleys[1] = Some(Arc::clone(&g));
                     g
                 };
@@ -3146,24 +3232,67 @@ pub fn show_audio_panel_with_snap(
                     accept_galley,
                     ok_col,
                 );
+                let active_syl = k.active_syllable();
+                let syl_count = k.syllable_count();
+                let join_r = (syl_count >= 2).then(|| {
+                    Rect::from_min_size(
+                        Pos2::new(accept_r.right() + 2.0, kbar_rect.top() + 2.0),
+                        Vec2::new(18.0, (kara_bar_h - 4.0).max(12.0)),
+                    )
+                });
+                if let Some(jr) = join_r {
+                    kp.rect_stroke(
+                        jr,
+                        2.0,
+                        Stroke::new(1.0, bar_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let join_galley = if let Some(ref g) = state.kara_join_btn_galley {
+                        Arc::clone(g)
+                    } else {
+                        let g = ui
+                            .ctx()
+                            .fonts_mut(|f| f.layout_no_wrap("⋈".to_owned(), btn_font, text_col));
+                        state.kara_join_btn_galley = Some(Arc::clone(&g));
+                        g
+                    };
+                    kp.galley(
+                        Align2::CENTER_CENTER
+                            .anchor_size(jr.center(), join_galley.size())
+                            .min,
+                        join_galley,
+                        text_col,
+                    );
+                }
+                let mut handled_btn_click = false;
                 if kbar_resp.clicked()
                     && let Some(cp) = kbar_resp.interact_pointer_pos()
                 {
                     if cancel_r.contains(cp) {
                         state.pending_karaoke_play = None;
                         action = Some(AudioPanelAction::KaraokeCancel);
+                        handled_btn_click = true;
                     } else if accept_r.contains(cp) {
                         state.pending_karaoke_play = None;
                         action = Some(AudioPanelAction::KaraokeCommit);
+                        handled_btn_click = true;
+                    } else if let Some(jr) = join_r
+                        && jr.contains(cp)
+                        && syl_count >= 2
+                    {
+                        let left = active_syl.min(syl_count - 2);
+                        if k.join_range(left, left + 1).is_ok() {
+                            action = Some(AudioPanelAction::KaraokeCommit);
+                        }
+                        handled_btn_click = true;
                     }
                 }
+                let text_area_left = join_r.map_or(accept_r.right(), |jr| jr.right()) + 4.0;
                 let text_area = Rect::from_min_max(
-                    Pos2::new(accept_r.right() + 4.0, kbar_rect.top() + 1.0),
+                    Pos2::new(text_area_left, kbar_rect.top() + 1.0),
                     Pos2::new(kbar_rect.right() - 2.0, kbar_rect.bottom() - 1.0),
                 );
-                let active_syl = k.active_syllable();
-                let syl_count = k.syllable_count();
-                let click_pos = if kbar_resp.clicked() {
+                let click_pos = if kbar_resp.clicked() && !handled_btn_click {
                     kbar_resp.interact_pointer_pos()
                 } else {
                     None
@@ -3176,6 +3305,7 @@ pub fn show_audio_panel_with_snap(
                 state.kara_divider_xs.clear();
                 state.kara_syl_rects.clear();
                 state.kara_syl_galleys.truncate(syl_count);
+                let mut clicked_syl_char: Option<(usize, usize)> = None;
 
                 for idx in 0..syl_count {
                     let Some(syl) = k.syllable(idx) else {
@@ -3210,6 +3340,16 @@ pub fn show_audio_panel_with_snap(
                     if idx == active_syl {
                         kp_text.rect_filled(srect, 0.0, active_fill);
                     }
+                    if let Some(cp) = click_pos
+                        && text_area.contains(cp)
+                        && srect.contains(cp)
+                    {
+                        let rel_x = (cp.x - (srect.left() + 4.0)).max(0.0);
+                        let c_idx = galley
+                            .cursor_from_pos(Vec2::new(rel_x, galley.size().y * 0.5))
+                            .index;
+                        clicked_syl_char = Some((idx, c_idx.into()));
+                    }
                     kp_text.galley(
                         Pos2::new(srect.left() + 4.0, srect.center().y - galley.size().y * 0.5),
                         galley,
@@ -3242,22 +3382,14 @@ pub fn show_audio_panel_with_snap(
                         if k.join_range(join_idx, join_idx + 1).is_ok() {
                             action = Some(AudioPanelAction::KaraokeCommit);
                         }
-                    } else if let Some((idx, srect)) = state
-                        .kara_syl_rects
-                        .iter()
-                        .copied()
-                        .find(|&(_, r)| r.contains(cp))
+                    } else if let Some((idx, glyph_char)) = clicked_syl_char
                         && let Some(syl) = k.syllable(idx)
                     {
                         let chars = syl.text.chars().count();
-                        let inner_w = (srect.width() - 8.0).max(1.0);
-                        let frac = ((cp.x - (srect.left() + 4.0)) / inner_w).clamp(0.0, 1.0);
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let split_char = (frac * chars as f32).round() as usize;
                         if chars >= 2
-                            && split_char >= 1
-                            && split_char < chars
-                            && k.split_at(idx, split_char).is_ok()
+                            && glyph_char >= 1
+                            && glyph_char < chars
+                            && k.split_at(idx, glyph_char).is_ok()
                         {
                             if let Some((ns, ne)) = k.play_syllable_range(idx) {
                                 state.active_selection = TimeRangeMs {
@@ -3283,15 +3415,84 @@ pub fn show_audio_panel_with_snap(
                         }
                     }
                 }
+
+                // Hover badge on karaoke syllable strip ("ka · 35 cs (350 ms)"), zero-alloc steady state.
+                if let Some(hp) = kbar_resp.hover_pos()
+                    && text_area.contains(hp)
+                    && let Some(&(hidx, hsrect)) =
+                        state.kara_syl_rects.iter().find(|&&(_, r)| r.contains(hp))
+                    && let Some(syl) = k.syllable(hidx)
+                {
+                    let span_ms = (syl.end_ms - syl.start_ms).max(0);
+                    let dur_cs = syl.duration_cs;
+                    let hkey = (hidx, dur_cs, text_col, generation);
+                    let galley = if state.kara_hover_key == Some(hkey)
+                        && state.kara_hover_buf.starts_with(syl.text)
+                        && let Some(ref g) = state.kara_hover_galley
+                    {
+                        Arc::clone(g)
+                    } else {
+                        state.kara_hover_buf.clear();
+                        let _ = write!(
+                            state.kara_hover_buf,
+                            "{} \u{00B7} {dur_cs} cs ({span_ms} ms)",
+                            syl.text
+                        );
+                        state
+                            .last_kara_hover_badge
+                            .clone_from(&state.kara_hover_buf);
+                        let g = ui.ctx().fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                state.kara_hover_buf.clone(),
+                                FontId::proportional(10.5),
+                                text_col,
+                            )
+                        });
+                        state.kara_hover_key = Some(hkey);
+                        state.kara_hover_galley = Some(Arc::clone(&g));
+                        g
+                    };
+                    let tip_pad = Vec2::new(6.0, 2.0);
+                    let tip_size = galley.size() + tip_pad * 2.0;
+                    let tx = (hsrect.center().x - tip_size.x * 0.5).clamp(
+                        kbar_rect.left() + 2.0,
+                        (kbar_rect.right() - tip_size.x - 2.0).max(kbar_rect.left() + 2.0),
+                    );
+                    let ty = (kbar_rect.top() - tip_size.y - 3.0).max(2.0);
+                    let tip_rect = Rect::from_min_size(Pos2::new(tx, ty), tip_size);
+                    let tip_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        kbar_resp.id.with("kara_syl_hover"),
+                    ));
+                    tip_painter.rect_filled(
+                        tip_rect,
+                        3.0,
+                        with_alpha(rgba(palette.window_bg), 240),
+                    );
+                    tip_painter.rect_stroke(
+                        tip_rect,
+                        3.0,
+                        Stroke::new(1.0, divider_col),
+                        egui::StrokeKind::Inside,
+                    );
+                    tip_painter.galley(tip_rect.min + tip_pad, galley, text_col);
+                }
+
                 if !ui.ctx().egui_wants_keyboard_input() && syl_count > 0 {
-                    let (prev_k, next_k) = ui.input(|i| {
+                    let (prev_k, next_k, join_k) = ui.input(|i| {
                         let no_mod = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
                         (
                             no_mod && i.key_pressed(egui::Key::ArrowLeft),
                             no_mod && i.key_pressed(egui::Key::ArrowRight),
+                            no_mod && i.key_pressed(egui::Key::J),
                         )
                     });
-                    if prev_k && active_syl > 0 {
+                    if join_k && syl_count >= 2 {
+                        let left = active_syl.min(syl_count - 2);
+                        if k.join_range(left, left + 1).is_ok() {
+                            action = Some(AudioPanelAction::KaraokeCommit);
+                        }
+                    } else if prev_k && active_syl > 0 {
                         let nidx = active_syl - 1;
                         k.set_active_syllable(nidx);
                         if let Some((s, e)) = k.play_syllable_range(nidx) {
@@ -3313,8 +3514,8 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // Snap halo + "KF" badge ONLY while actively dragging (never in the static view).
-            if state.dragging.is_some()
+            // Magnetic snap accent glow + "KF #<idx>" pill ONLY while actively dragging.
+            if (state.dragging.is_some() || state.karaoke_dragging_boundary.is_some())
                 && let Some(hint) = state.active_snap_hint
             {
                 let hx = snap_px(rect.left() + state.viewport.ms_to_x(hint.time_ms), ppp);
@@ -3324,31 +3525,62 @@ pub fn show_audio_panel_with_snap(
                     } else {
                         rgba(palette.focus_ring)
                     };
-                    let halo_col = with_alpha(badge_bg, 68);
-                    let badge_rect = Rect::from_min_size(
-                        Pos2::new((hx + 3.0).min(rect.right() - 22.0), rect.top() + 3.0),
-                        Vec2::new(20.0, 13.0),
-                    );
+                    let outer_halo = with_alpha(badge_bg, 45);
+                    let inner_halo = with_alpha(badge_bg, 120);
                     let badge_text_col = rgba(palette.text_inverse);
                     if state.snap_badge_galley_key != (badge_text_col, generation) {
                         state.snap_badge_galleys = [None, None];
                         state.snap_badge_galley_key = (badge_text_col, generation);
                     }
-                    let bidx = usize::from(hint.is_keyframe);
-                    let galley = if let Some(ref existing) = state.snap_badge_galleys[bidx] {
+                    let galley = if hint.is_keyframe {
+                        let kf_idx = markers.keyframe_index_for_ms(hint.time_ms);
+                        let key = (kf_idx, true, badge_text_col, generation);
+                        if state.snap_kf_key == Some(key)
+                            && let Some(ref existing) = state.snap_kf_galley
+                        {
+                            Arc::clone(existing)
+                        } else {
+                            state.snap_kf_buf.clear();
+                            if let Some(idx) = kf_idx {
+                                let _ = write!(state.snap_kf_buf, "KF #{idx}");
+                            } else {
+                                state.snap_kf_buf.push_str("KF");
+                            }
+                            state.last_snap_badge_text.clone_from(&state.snap_kf_buf);
+                            let built = ui.fonts_mut(|f| {
+                                f.layout_no_wrap(
+                                    state.snap_kf_buf.clone(),
+                                    FontId::proportional(9.0),
+                                    badge_text_col,
+                                )
+                            });
+                            state.snap_kf_key = Some(key);
+                            state.snap_kf_galley = Some(Arc::clone(&built));
+                            built
+                        }
+                    } else if let Some(ref existing) = state.snap_badge_galleys[0] {
                         Arc::clone(existing)
                     } else {
-                        let label = if hint.is_keyframe { "KF" } else { "LN" };
+                        state.last_snap_badge_text.clear();
+                        state.last_snap_badge_text.push_str("LN");
                         let built = ui.fonts_mut(|f| {
                             f.layout_no_wrap(
-                                label.to_owned(),
+                                "LN".to_owned(),
                                 FontId::proportional(8.5),
                                 badge_text_col,
                             )
                         });
-                        state.snap_badge_galleys[bidx] = Some(Arc::clone(&built));
+                        state.snap_badge_galleys[0] = Some(Arc::clone(&built));
                         built
                     };
+                    let pill_w = (galley.size().x + 10.0).max(22.0);
+                    let pill_h = 14.0;
+                    let pill_x =
+                        (hx + 4.0).min((rect.right() - pill_w - 2.0).max(rect.left() + 2.0));
+                    let badge_rect = Rect::from_min_size(
+                        Pos2::new(pill_x, rect.top() + 3.0),
+                        Vec2::new(pill_w, pill_h),
+                    );
                     let gpos = Align2::CENTER_CENTER
                         .anchor_size(badge_rect.center(), galley.size())
                         .min;
@@ -3356,12 +3588,24 @@ pub fn show_audio_panel_with_snap(
                         Shape::rect_filled(
                             Rect::from_center_size(
                                 Pos2::new(hx, rect.center().y),
-                                Vec2::new(7.0, rect.height()),
+                                Vec2::new(11.0, rect.height()),
                             ),
                             0.0,
-                            halo_col,
+                            outer_halo,
                         ),
-                        Shape::rect_filled(badge_rect, 2.0, badge_bg),
+                        Shape::rect_filled(
+                            Rect::from_center_size(
+                                Pos2::new(hx, rect.center().y),
+                                Vec2::new(5.0, rect.height()),
+                            ),
+                            0.0,
+                            inner_halo,
+                        ),
+                        Shape::line_segment(
+                            [Pos2::new(hx, rect.top()), Pos2::new(hx, rect.bottom())],
+                            Stroke::new(2.0 * (1.0 / ppp.max(0.5)), badge_bg),
+                        ),
+                        Shape::rect_filled(badge_rect, pill_h * 0.5, badge_bg),
                         Shape::galley(gpos, galley, badge_text_col),
                     ]);
                 }
@@ -3444,31 +3688,49 @@ pub fn show_audio_panel_with_snap(
                 ) {
                     state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
                 }
-                let prev_v = state.v_zoom;
-                vertical_blue_slider(
+                if !state.v_zoom.is_finite() {
+                    state.v_zoom = 1.0;
+                }
+                if !state.volume.is_finite() {
+                    state.volume = 1.0;
+                }
+                if state.link_zoom_volume && !state.prev_link_zoom_volume {
+                    state.volume = slider_norm_to_volume(v_zoom_to_slider_norm(state.v_zoom));
+                }
+                state.prev_link_zoom_volume = state.link_zoom_volume;
+                let mut v_norm = v_zoom_to_slider_norm(state.v_zoom);
+                let prev_v_norm = v_norm;
+                if vertical_blue_slider(
                     ui,
                     &mut state.shapes_buf,
-                    &mut state.v_zoom,
-                    0.25..=4.0,
+                    &mut v_norm,
+                    0.0..=1.0,
                     slider_h,
                     &scols,
                     "Vertical zoom",
-                );
-                if state.link_zoom_volume && (state.v_zoom - prev_v).abs() > f32::EPSILON {
-                    state.volume = (state.v_zoom / 2.0).clamp(0.0, 2.0);
+                ) && (v_norm - prev_v_norm).abs() > f32::EPSILON
+                {
+                    state.v_zoom = slider_norm_to_v_zoom(v_norm);
+                    if state.link_zoom_volume {
+                        state.volume = slider_norm_to_volume(v_norm);
+                    }
                 }
-                let prev_vol = state.volume;
-                vertical_blue_slider(
+                let mut vol_norm = volume_to_slider_norm(state.volume);
+                let prev_vol_norm = vol_norm;
+                if vertical_blue_slider(
                     ui,
                     &mut state.shapes_buf,
-                    &mut state.volume,
-                    0.0..=2.0,
+                    &mut vol_norm,
+                    0.0..=1.0,
                     slider_h,
                     &scols,
-                    "Volume",
-                );
-                if state.link_zoom_volume && (state.volume - prev_vol).abs() > f32::EPSILON {
-                    state.v_zoom = (state.volume * 2.0).clamp(0.25, 4.0);
+                    "Audio Volume",
+                ) && (vol_norm - prev_vol_norm).abs() > f32::EPSILON
+                {
+                    state.volume = slider_norm_to_volume(vol_norm);
+                    if state.link_zoom_volume {
+                        state.v_zoom = slider_norm_to_v_zoom(vol_norm);
+                    }
                 }
             });
 
@@ -3535,6 +3797,10 @@ pub fn show_audio_panel_with_snap(
             ui.painter().extend(state.shapes_buf.drain(..));
             if lresp.clicked() {
                 state.link_zoom_volume = !state.link_zoom_volume;
+                if state.link_zoom_volume {
+                    state.volume = slider_norm_to_volume(v_zoom_to_slider_norm(state.v_zoom));
+                }
+                state.prev_link_zoom_volume = state.link_zoom_volume;
             }
             if lresp.hovered() {
                 let _ = lresp.on_hover_text("Link vertical zoom and volume");
@@ -3873,6 +4139,7 @@ struct AudioDragSample {
     raw_ms: i64,
     threshold_ms: i64,
     shift_held: bool,
+    alt_held: bool,
 }
 
 fn start_marker_or_boundary_drag(
@@ -3954,16 +4221,32 @@ fn update_active_audio_drag(
     if state.karaoke_dragging_boundary.is_some()
         && let Some(k) = karaoke
     {
-        let _ = k.update_drag_boundary(
+        let thresh = if state.auto_snap_keyframes {
+            sample.threshold_ms
+        } else {
+            0
+        };
+        let snapped_ms = k.update_drag_boundary_shift(
             sample.raw_ms,
             &markers.keyframes_ms,
-            if state.auto_snap_keyframes {
-                sample.threshold_ms
-            } else {
-                0
-            },
+            thresh,
+            sample.alt_held,
             sample.shift_held,
         );
+        state.active_snap_hint = if !sample.alt_held
+            && state.auto_snap_keyframes
+            && let Some(ms) = snapped_ms
+            && markers
+                .snap_target(ms, thresh.max(1), true, false)
+                .is_some_and(|(km, is_kf)| is_kf && km == ms)
+        {
+            Some(SnapHint {
+                time_ms: ms,
+                is_keyframe: true,
+            })
+        } else {
+            None
+        };
         return None;
     }
     let target = state.dragging?;
