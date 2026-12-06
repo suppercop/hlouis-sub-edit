@@ -1108,13 +1108,17 @@ fn assert_subtitle_and_video_menu_w8_structure(harness: &mut Harness<'_>) {
     harness.key_press(Key::Escape);
     harness.run();
 
-    // Video menu zoom entries include Fit..100% plus 200% (no 150%).
+    // Video menu: clean 6-group layout without removed Zoom/Snapshot/Autoscroll entries.
     harness.get_by_label("Video").click();
     harness.run();
-    assert!(harness.query_by_label("Zoom Fit").is_some());
-    assert!(harness.query_by_label("Zoom 100%").is_some());
+    assert!(harness.query_by_label("Open Video...").is_some());
+    assert!(harness.query_by_label("Show Video Details").is_some());
+    assert!(harness.query_by_label("Reset Video Pan").is_some());
+    assert!(harness.query_by_label("Deinterlaced").is_some());
+    assert!(harness.query_by_label("Zoom Fit").is_none());
+    assert!(harness.query_by_label("Zoom 100%").is_none());
     assert!(harness.query_by_label("Zoom 150%").is_none());
-    assert!(harness.query_by_label("Zoom 200%").is_some());
+    assert!(harness.query_by_label("Zoom 200%").is_none());
     harness.key_press(Key::Escape);
     harness.run();
 }
@@ -1508,8 +1512,14 @@ fn video_menu_dummy_video_track_hdr_and_deinterlace_controls() {
 
     harness.get_by_label("Video").click();
     harness.run();
-    harness.get_by_label("Deinterlace").hover();
+    harness.get_by_label("Deinterlaced").hover();
     harness.run();
+    let off_r = harness.get_by_label("Off").rect();
+    let tff_r = harness.get_by_label("Top Field First (TFF)").rect();
+    assert!(
+        off_r.min.y < tff_r.min.y,
+        "Off must appear first in Deinterlaced"
+    );
     harness.get_by_label("Top Field First (TFF)").click();
     harness.run();
     assert_eq!(
@@ -1689,8 +1699,11 @@ fn w9_p3_timing_and_video_menus() {
     assert!(shell_rc.borrow().video.show_overscan);
     harness.get_by_label("Video").click();
     harness.run();
-    harness.get_by_label("Zoom 200%").click();
+    assert!(harness.query_by_label("Zoom 200%").is_none());
+    harness.get_by_label("Reset Video Pan").click();
     harness.run();
+    assert_eq!(shell_rc.borrow().video.zoom_mode, ui_video::ZoomMode::Fit);
+    shell_rc.borrow_mut().execute_command("video/zoom/200");
     assert_eq!(shell_rc.borrow().video.zoom_tenths, 2000);
 }
 
@@ -1698,29 +1711,29 @@ fn w9_p3_timing_and_video_menus() {
 fn w9_p3_audio_view_help_menus_and_vi_parity() {
     let (shell_rc, mut harness) = build_harness_for_w9_p3_menus();
 
-    // Audio menu: Blank/Noise/Save Clip, 4 checkboxes, Playback Speed presets
+    // Audio menu: 3 groups (12 items), Blank/Noise/Save Selected Line Audio, Speed Up/Down/Reset
     harness.get_by_label("Audio").click();
     harness.run();
     for lbl in [
+        "Open Audio File...",
         "Open Audio from Video",
-        "Open 2h30m Blank Audio",
-        "Open 2h30m Noise Audio",
-        "Save Audio Clip...",
-        "Auto-Commit Timing Changes",
-        "Next Line on Commit",
-        "Auto-Scroll Audio",
-        "Vertical Zoom/Volume Link",
+        "Close Audio",
+        "Open 2h30 Blank Audio",
+        "Open 2h30 Noise Audio",
+        "Save Selected Line Audio...",
+        "Audio Equalizer...",
+        "Playback Speed Up",
+        "Playback Speed Down",
+        "Reset Playback Speed",
     ] {
         assert!(
             harness.query_by_label(lbl).is_some(),
             "missing Audio `{lbl}`"
         );
     }
-    harness.get_by_label("Playback Speed").hover();
+    harness.get_by_label("Playback Speed Up").click();
     harness.run();
-    harness.get_by_label("4.0x").click();
-    harness.run();
-    assert!((shell_rc.borrow().settings.playback_speed - 4.0).abs() < 1e-6);
+    assert!((shell_rc.borrow().settings.playback_speed - 1.25).abs() < 1e-6);
 
     // View menu: Tags Display Mode, Show Main Toolbar, Command Palette
     harness.get_by_label("View").click();
@@ -2446,4 +2459,449 @@ fn automation_menu_submenus_commands_and_lua_dialog_cancel() {
                 .any(|c| c == "dialog/automation_lua/cancel")
         );
     }
+}
+
+fn build_w12_harness(
+    shell: AppShell,
+) -> (std::rc::Rc<std::cell::RefCell<AppShell>>, Harness<'static>) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1920.0, 1080.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    harness.run_steps(2);
+    (shell_rc, harness)
+}
+
+#[test]
+fn w12_video_menu_six_groups_width_enablement_and_removed_items() {
+    let (mut shell, _dir) = build_w8_w9_menu_test_shell();
+    assert_eq!(
+        shell.settings.video.deinterlace_mode,
+        settings::DeinterlaceMode::Off
+    );
+    shell.record_recent_video(std::path::PathBuf::from(
+        "?dummy:23.976:100:1920:1080:0:0:0:",
+    ));
+    assert_eq!(shell.file_menu.recent_videos, [] as [std::path::PathBuf; 0]);
+
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+
+    harness.get_by_label("File").click();
+    harness.run();
+    let file_item_w = harness.get_by_label("Save Subtitles").rect().width();
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    let open_vid_rect = harness.get_by_label("Open Video...").rect();
+    assert!(
+        (open_vid_rect.width() - file_item_w).abs() <= 1.0,
+        "Video menu width ({}) must equal File menu width ({file_item_w})",
+        open_vid_rect.width()
+    );
+
+    for excluded in [
+        "Auto-Scroll Video",
+        "Save Snapshot...",
+        "Save Raw Frame...",
+        "Zoom Fit",
+        "Zoom 100%",
+    ] {
+        assert!(
+            harness.query_by_label(excluded).is_none(),
+            "excluded item {excluded:?} must not be in Video menu"
+        );
+    }
+    for present in [
+        "Open Video...",
+        "Close Video",
+        "Recent",
+        "Use Dummy Video...",
+        "Show Video Details",
+        "Video Track",
+        "Jump to...",
+        "Jump Video to Start",
+        "Jump Video to End",
+        "Timecodes",
+        "Keyframes",
+        "Check Frame Accuracy...",
+        "Check YCbCr Matrix...",
+        "Detach Video",
+        "Override Aspect Ratio",
+        "Show Overscan Mask",
+        "Reset Video Pan",
+        "HDR Mode",
+        "Deinterlaced",
+        "Background Scene Detection",
+        "Align Subtitle to Video",
+    ] {
+        assert!(
+            harness.query_by_label(present).is_some(),
+            "missing expected Video menu item {present:?}"
+        );
+    }
+
+    harness.get_by_label("Show Video Details").click();
+    harness.run();
+    assert_eq!(shell_rc.borrow().dialogs.open, None);
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    // Backend zoom command removed from menu still functions programmatically.
+    shell_rc.borrow_mut().execute_command("video/zoom/200");
+    assert_eq!(shell_rc.borrow().video.zoom_tenths, 2000);
+}
+
+#[test]
+fn w12_video_menu_recent_submenus_align_and_load() {
+    let (mut shell, dir) = build_w8_w9_menu_test_shell();
+    let vid_file = dir
+        .path()
+        .join("very_long_sample_video_episode_name_remux_1080p.mkv");
+    std::fs::write(&vid_file, b"v").expect("write dummy video");
+    let tc_file = dir
+        .path()
+        .join("very_long_sample_timecodes_v2_chapter_file.txt");
+    std::fs::write(&tc_file, "# timecode format v2\n0\n42\n").expect("write tc");
+    let kf_file = dir
+        .path()
+        .join("very_long_sample_keyframes_v1_scene_file.txt");
+    std::fs::write(&kf_file, "# keyframe format v1\nfps 23.976\n0\n").expect("write kf");
+
+    shell.record_recent_video(vid_file);
+    shell.open_timecodes_from_path(&tc_file).expect("open tc");
+    shell.open_keyframes_from_path(&kf_file).expect("open kf");
+    shell.close_timecodes();
+    shell.close_keyframes();
+
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+    let (def_vid_right_x, comment_right_x) = {
+        let s = shell_rc.borrow();
+        (
+            s.default_video_pane_right_x.expect("def_vid_right_x"),
+            s.editbox
+                .comment_label_right_x
+                .expect("comment_label_right_x"),
+        )
+    };
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Recent").hover();
+    harness.run();
+    let recent_vid_rect = harness
+        .get_by_label_contains("very_long_sample_video")
+        .rect();
+    assert!(
+        recent_vid_rect.right() <= def_vid_right_x + 4.0,
+        "Video -> Recent right ({}) exceeded default video right ({def_vid_right_x})",
+        recent_vid_rect.right()
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Timecodes").hover();
+    harness.run();
+    harness
+        .query_all_by_label("Recent")
+        .nth(1)
+        .expect("Timecodes Recent")
+        .hover();
+    harness.run();
+    let recent_tc_rect = harness
+        .get_by_label_contains("very_long_sample_timecodes")
+        .rect();
+    assert!(
+        recent_tc_rect.right() <= comment_right_x + 6.0,
+        "Timecodes -> Recent right ({}) exceeded editbox comment right ({comment_right_x})",
+        recent_tc_rect.right()
+    );
+    harness
+        .get_by_label_contains("very_long_sample_timecodes")
+        .click();
+    harness.run();
+    assert!(shell_rc.borrow().loaded_timecodes.is_some());
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Keyframes").hover();
+    harness.run();
+    harness
+        .query_all_by_label("Recent")
+        .nth(1)
+        .expect("Keyframes Recent")
+        .hover();
+    harness.run();
+    let recent_kf_rect = harness
+        .get_by_label_contains("very_long_sample_keyframes")
+        .rect();
+    assert!(
+        recent_kf_rect.right() <= comment_right_x + 6.0,
+        "Keyframes -> Recent right ({}) exceeded editbox comment right ({comment_right_x})",
+        recent_kf_rect.right()
+    );
+    harness
+        .get_by_label_contains("very_long_sample_keyframes")
+        .click();
+    harness.run();
+    assert_ne!(shell_rc.borrow().loaded_keyframes, [] as [u32; 0]);
+}
+
+#[test]
+fn w12_video_menu_pan_reset_and_custom_aspect_ratio() {
+    let (shell, _dir) = build_w8_w9_menu_test_shell();
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+
+    {
+        let mut s = shell_rc.borrow_mut();
+        let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        s.attach_video(tc, 1000, vec![0], 1920, 1080);
+        s.video.display.pan.x = 45.0;
+        s.video.display.pan.y = -32.0;
+        s.video.zoom_mode = ui_video::ZoomMode::Fixed;
+        s.video_split = crate::VideoSplit::Manual;
+    }
+    harness.run();
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Reset Video Pan").click();
+    harness.run();
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(s.video.display.pan.x, 0.0);
+        assert_eq!(s.video.display.pan.y, 0.0);
+        assert_eq!(s.video.zoom_mode, ui_video::ZoomMode::Fit);
+        assert_eq!(s.video_split, crate::VideoSplit::Auto);
+    }
+
+    harness.get_by_label("Video").click();
+    harness.run();
+    harness.get_by_label("Override Aspect Ratio").hover();
+    harness.run();
+    harness.get_by_label("Custom...").click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ui_dialogs::ActiveDialog::CustomAspectRatio)
+    );
+    shell_rc.borrow_mut().dialogs.custom_ar_input = "2.39".to_owned();
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert_eq!(shell_rc.borrow().dialogs.open, None);
+    match shell_rc.borrow().video.display.aspect_mode {
+        ui_video::AspectRatioMode::Custom(r) => assert!((r - 2.39).abs() < 1e-6),
+        other => panic!("expected Custom(2.39), got {other:?}"),
+    }
+}
+
+#[test]
+fn w12_choose_audio_track_modal_x_cancel_detaches_audio_preserving_video() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    shell.attach_video(tc, 240, vec![0], 1920, 1080);
+    shell.attach_audio(10_000, TimelineMarkerIndex::new(Vec::new(), Vec::new()));
+    shell.audio_tracks = vec![
+        (1, "Track 01: eac3 - [jpn]".to_owned()),
+        (2, "Track 02: eac3 - [eng]".to_owned()),
+    ];
+    shell.active_audio_track = Some(1);
+    shell.dialogs.choose_audio_track = ui_dialogs::ChooseAudioTrackState {
+        tracks: vec![
+            ui_dialogs::ChooseAudioTrackItem {
+                stream_index: 1,
+                codec: "eac3".to_owned(),
+                language: "jpn".to_owned(),
+                title: String::new(),
+                fallback_label: String::new(),
+            },
+            ui_dialogs::ChooseAudioTrackItem {
+                stream_index: 2,
+                codec: "eac3".to_owned(),
+                language: "eng".to_owned(),
+                title: String::new(),
+                fallback_label: String::new(),
+            },
+        ],
+        selected_idx: 0,
+    };
+    shell.dialogs.open = Some(ui_dialogs::ActiveDialog::ChooseAudioTrack);
+
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+    harness.get_by_label("Close window").click();
+    harness.run();
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(s.dialogs.open, None);
+        assert!(s.has_loaded_video());
+        assert_eq!(s.audio_tracks, [] as [(i32, String); 0]);
+        assert_eq!(s.active_audio_track, None);
+        assert!(
+            s.pending_commands
+                .iter()
+                .any(|c| c == "dialog/choose_audio/cancel")
+        );
+    }
+}
+
+#[test]
+fn w12_audio_menu_three_groups_width_enablement_and_removed_items() {
+    let (shell, _dir) = build_w8_w9_menu_test_shell();
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+
+    harness.get_by_label("File").click();
+    harness.run();
+    let file_item_w = harness.get_by_label("Save Subtitles").rect().width();
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness.get_by_label("Audio").click();
+    harness.run();
+    let open_aud_rect = harness.get_by_label("Open Audio File...").rect();
+    assert!(
+        (open_aud_rect.width() - file_item_w).abs() <= 1.0,
+        "Audio menu width ({}) must equal File menu width ({file_item_w})",
+        open_aud_rect.width()
+    );
+
+    for excluded in [
+        "Waveform Mode",
+        "Spectrum Mode",
+        "Toggle Karaoke Mode",
+        "Auto-Commit Timing Changes",
+        "Next Line on Commit",
+        "Auto-Scroll Audio",
+        "Vertical Zoom/Volume Link",
+        "Playback Speed",
+    ] {
+        assert!(
+            harness.query_by_label(excluded).is_none(),
+            "excluded item {excluded:?} must not appear in redesigned Audio menu"
+        );
+    }
+    for present in [
+        "Open Audio File...",
+        "Open Audio from Video",
+        "Close Audio",
+        "Recent",
+        "Audio Track",
+        "Open 2h30 Blank Audio",
+        "Open 2h30 Noise Audio",
+        "Save Selected Line Audio...",
+        "Audio Equalizer...",
+        "Playback Speed Up",
+        "Playback Speed Down",
+        "Reset Playback Speed",
+    ] {
+        assert!(
+            harness.query_by_label(present).is_some(),
+            "missing expected Audio menu item {present:?}"
+        );
+    }
+
+    // Without audio loaded, Close Audio and Save Selected Line Audio... must be disabled.
+    harness.get_by_label("Close Audio").click();
+    harness.run();
+    assert_eq!(shell_rc.borrow().pending_commands, [] as [String; 0]);
+
+    if harness
+        .query_by_label("Save Selected Line Audio...")
+        .is_none()
+    {
+        harness.get_by_label("Audio").click();
+        harness.run();
+    }
+    harness.get_by_label("Save Selected Line Audio...").click();
+    harness.run();
+    assert_eq!(shell_rc.borrow().pending_commands, [] as [String; 0]);
+
+    // Removed backend commands remain callable directly.
+    shell_rc.borrow_mut().execute_command("audio/opt/spectrum");
+    assert!(shell_rc.borrow().audio.spectrum_mode);
+}
+
+#[test]
+fn w12_audio_menu_recent_and_audio_track_flush_to_comment_right() {
+    let (mut shell, dir) = build_w8_w9_menu_test_shell();
+    let aud_file = dir
+        .path()
+        .join("very_long_sample_audio_dialogue_track_remux_48khz.ogg");
+    std::fs::write(&aud_file, b"OggS").expect("write dummy ogg marker");
+    shell.record_recent_audio(aud_file.clone());
+    shell.attach_audio(12_000, TimelineMarkerIndex::new(Vec::new(), Vec::new()));
+    shell.audio_tracks = vec![
+        (1, "Track 01: vorbis - [jpn]".to_owned()),
+        (2, "Track 02: opus - [eng]".to_owned()),
+    ];
+    shell.active_audio_track = Some(1);
+
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+    let comment_right_x = shell_rc
+        .borrow()
+        .editbox
+        .comment_label_right_x
+        .expect("comment_label_right_x");
+
+    harness.get_by_label("Audio").click();
+    harness.run();
+    harness.get_by_label("Recent").hover();
+    harness.run();
+    let recent_aud_rect = harness
+        .get_by_label_contains("very_long_sample_audio")
+        .rect();
+    assert!(
+        recent_aud_rect.right() <= comment_right_x + 6.0,
+        "Audio -> Recent right ({}) exceeded editbox comment right ({comment_right_x})",
+        recent_aud_rect.right()
+    );
+    assert!(
+        recent_aud_rect.width() >= 200.0,
+        "Audio -> Recent submenu should be wide enough to align cleanly: {}",
+        recent_aud_rect.width()
+    );
+    harness
+        .get_by_label_contains("very_long_sample_audio")
+        .click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().file_menu.pending_recent_audio_open,
+        Some(aud_file)
+    );
+    assert!(
+        shell_rc
+            .borrow()
+            .pending_commands
+            .iter()
+            .any(|c| c == "audio/open/recent")
+    );
+
+    harness.get_by_label("Audio").click();
+    harness.run();
+    harness.get_by_label("Audio Track").hover();
+    harness.run();
+    let track2_rect = harness.get_by_label("Track 02: opus - [eng]").rect();
+    assert!(
+        track2_rect.right() <= comment_right_x + 6.0,
+        "Audio -> Audio Track right ({}) exceeded editbox comment right ({comment_right_x})",
+        track2_rect.right()
+    );
+    harness.get_by_label("Track 02: opus - [eng]").click();
+    harness.run();
+    assert_eq!(shell_rc.borrow().pending_audio_track_select, Some(2));
 }

@@ -290,17 +290,17 @@ impl HdrDisplayMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum DeinterlaceMode {
     #[default]
-    Auto,
+    Off,
     TopFieldFirst,
     BottomFieldFirst,
-    Off,
+    Auto,
 }
 
 impl DeinterlaceMode {
     #[inline]
     #[must_use]
-    pub const fn is_auto(&self) -> bool {
-        matches!(self, Self::Auto)
+    pub const fn is_off(&self) -> bool {
+        matches!(self, Self::Off)
     }
 }
 
@@ -329,8 +329,8 @@ pub struct VideoPrefs {
     /// HDR display handling mode (`Auto` by default).
     #[serde(default, skip_serializing_if = "HdrDisplayMode::is_auto")]
     pub hdr_mode: HdrDisplayMode,
-    /// Deinterlacing mode (`Auto` by default).
-    #[serde(default, skip_serializing_if = "DeinterlaceMode::is_auto")]
+    /// Deinterlacing mode (`Off` by default).
+    #[serde(default, skip_serializing_if = "DeinterlaceMode::is_off")]
     pub deinterlace_mode: DeinterlaceMode,
 }
 
@@ -352,7 +352,7 @@ impl Default for VideoPrefs {
             scene_detection: false,
             frame_cache_max_mb: 256,
             hdr_mode: HdrDisplayMode::Auto,
-            deinterlace_mode: DeinterlaceMode::Auto,
+            deinterlace_mode: DeinterlaceMode::Off,
         }
     }
 }
@@ -587,6 +587,18 @@ pub struct UiStatePrefs {
     /// Persisted layout view mode (`"Full"`, `"VideoAndSubs"`, `"AudioAndSubs"`, `"SubsOnly"`, or `""` for default `"Full"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub layout_view_mode: String,
+    /// Most recently opened video files (MRU, max 10, newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_videos: Vec<String>,
+    /// Most recently opened external timecodes files (MRU, max 10, newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_timecodes: Vec<String>,
+    /// Most recently opened external keyframes files (MRU, max 10, newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_keyframes: Vec<String>,
+    /// Most recently opened audio files (MRU, max 10, newest first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_audios: Vec<String>,
 }
 
 #[inline]
@@ -626,7 +638,32 @@ impl UiStatePrefs {
         ) {
             self.layout_view_mode.clear();
         }
+        for recent in [
+            &mut self.recent_videos,
+            &mut self.recent_timecodes,
+            &mut self.recent_keyframes,
+            &mut self.recent_audios,
+        ] {
+            sanitize_recent_mru(recent);
+        }
     }
+}
+
+fn sanitize_recent_mru(list: &mut Vec<String>) {
+    if list.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(list.len().min(10));
+    for item in list.drain(..) {
+        if item.is_empty() || out.contains(&item) {
+            continue;
+        }
+        out.push(item);
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    *list = out;
 }
 
 impl Default for UiStatePrefs {
@@ -667,6 +704,10 @@ impl Default for UiStatePrefs {
             audio_link_zoom_volume: true,
             grid_column_widths: None,
             layout_view_mode: String::new(),
+            recent_videos: Vec::new(),
+            recent_timecodes: Vec::new(),
+            recent_keyframes: Vec::new(),
+            recent_audios: Vec::new(),
         }
     }
 }
@@ -1592,6 +1633,10 @@ mod tests {
                 36.0, 42.0, 88.0, 88.0, 62.0, 92.0, 74.0, 74.0, 44.0, 44.0, 44.0, 420.0,
             ]),
             layout_view_mode: "VideoAndSubs".to_owned(),
+            recent_videos: vec!["sample_video.mkv".to_owned()],
+            recent_timecodes: vec!["sample_timecodes.txt".to_owned()],
+            recent_keyframes: vec!["sample_keyframes.txt".to_owned()],
+            recent_audios: vec!["sample_audio.flac".to_owned()],
         };
         let nondef_json = s.save_json().expect("save non-default");
         assert_eq!(
@@ -2046,11 +2091,11 @@ mod tests {
 
     #[test]
     fn hdr_and_deinterlace_settings_roundtrip_and_backward_compat() {
-        // Older settings files omitting hdr_mode/deinterlace_mode default both to Auto.
+        // Older settings files omitting hdr_mode/deinterlace_mode default to Auto and Off.
         let legacy = AppSettings::load_json(r#"{"video":{"provider":"BestSource"}}"#)
             .expect("legacy video settings");
         assert_eq!(legacy.video.hdr_mode, HdrDisplayMode::Auto);
-        assert_eq!(legacy.video.deinterlace_mode, DeinterlaceMode::Auto);
+        assert_eq!(legacy.video.deinterlace_mode, DeinterlaceMode::Off);
 
         for hdr in [
             HdrDisplayMode::Auto,
@@ -2087,6 +2132,10 @@ mod tests {
             32.0, 72.0, 72.0, 96.0, 96.0, 96.0, 48.0, 48.0, 48.0, 44.0, 320.0, 80.0,
         ]);
         s.ui_state.layout_view_mode = "VideoAndSubs".to_owned();
+        s.ui_state.recent_videos = vec!["clip_a.mkv".to_owned(), "clip_b.mkv".to_owned()];
+        s.ui_state.recent_timecodes = vec!["tc_v2.txt".to_owned()];
+        s.ui_state.recent_keyframes = vec!["kf_v1.txt".to_owned()];
+        s.ui_state.recent_audios = vec!["audio_a.ogg".to_owned(), "audio_b.wav".to_owned()];
 
         let saved = s.save_json().expect("save");
         let parsed = fast_load::try_parse(&saved).expect(
@@ -2099,6 +2148,12 @@ mod tests {
             "general fast_load path with all 6 Wave 5-9 non-default fields must hit fast_load",
         );
         assert_eq!(parsed_compact, s);
+
+        let mut dup = AppSettings::default();
+        dup.ui_state.recent_videos = (0..15).map(|i| format!("v{}.mkv", i % 12)).collect();
+        dup.validate_and_clamp();
+        assert_eq!(dup.ui_state.recent_videos.len(), 10);
+        assert_eq!(dup.ui_state.recent_videos[0], "v0.mkv");
     }
 
     #[test]

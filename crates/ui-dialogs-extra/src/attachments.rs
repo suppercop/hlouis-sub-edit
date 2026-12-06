@@ -989,12 +989,8 @@ pub fn show_attachments_manager(
         let left_w = sg.left_w;
         let right_w = sg.right_w;
         ui.horizontal(|ui| {
-            if fast_button(
-                ui,
-                true,
-                &sg.btn_attach_font,
-                just_opened && cache.entries.is_empty(),
-            ) && !state.headless_no_rfd
+            if fast_button(ui, true, &sg.btn_attach_font, false)
+                && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title(
                         catalog
@@ -1138,7 +1134,7 @@ pub fn show_attachments_manager(
                 action = AttachmentsAction::Help;
             }
 
-            if ui_theme::fast_dialog_button(ui, true, &sg.btn_close, true).clicked() {
+            if ui_theme::fast_dialog_button(ui, true, &sg.btn_close, false).clicked() {
                 action = AttachmentsAction::Close;
             }
         });
@@ -1259,5 +1255,96 @@ mod tests {
         harness.run();
         assert!(harness.query_by_label("Attach Font").is_none());
         assert!(harness.query_by_label("Đính kèm phông").is_some());
+    }
+
+    fn button_bg_fill_at(out: &egui::FullOutput, center: egui::Pos2) -> Option<egui::Color32> {
+        let mut found = None;
+        for clipped in &out.shapes {
+            if let Shape::Rect(rs) = &clipped.shape
+                && rs.rect.contains(center)
+                && rs.rect.width() < 240.0
+                && rs.rect.height() < 60.0
+                && rs.fill != egui::Color32::TRANSPARENT
+            {
+                found = Some(rs.fill);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn attach_font_and_close_use_neutral_fills_even_when_empty() {
+        let script = ScriptFile::new_default();
+        let state = AttachmentsDialogState {
+            headless_no_rfd: true,
+            ..AttachmentsDialogState::default()
+        };
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let theme_ctrl =
+            ui_theme::ThemeController::new(theme::ThemeSpec::Dark, ui_theme::FontConfig::default());
+        theme_ctrl.apply_style(&ctx);
+
+        let st_rc = Rc::new(RefCell::new(state));
+        let st_ui = Rc::clone(&st_rc);
+        let script_rc = Rc::new(script);
+        let script_ui = Rc::clone(&script_rc);
+        let cat_ui = cat.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(620.0, 380.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    ui_theme::ThemeController::new(
+                        theme::ThemeSpec::Dark,
+                        ui_theme::FontConfig::default(),
+                    )
+                    .apply_style(ui.ctx());
+                    inited = true;
+                }
+                let mut st = st_ui.borrow_mut();
+                let _ = show_attachments_manager(ui, &mut st, &script_ui, &cat_ui);
+            });
+        harness.run();
+        let font_center = harness.get_by_label("Attach Font").rect().center();
+        let pic_center = harness.get_by_label("Attach Graphics").rect().center();
+        let help_center = harness.get_by_label("Help").rect().center();
+        let close_center = harness.get_by_label("Close").rect().center();
+
+        // Render one fresh frame on empty script and check that Attach Font and Close
+        // share the same neutral fill as Attach Graphics / Help rather than primary accent.
+        let mut fresh_state = AttachmentsDialogState {
+            headless_no_rfd: true,
+            ..AttachmentsDialogState::default()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(620.0, 380.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_attachments_manager(ui, &mut fresh_state, &script_rc, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        let accent = ui_theme::rgba(pal.selection_bg);
+        let font_fill = button_bg_fill_at(&out, font_center).expect("Attach Font bg fill");
+        let pic_fill = button_bg_fill_at(&out, pic_center).expect("Attach Picture bg fill");
+        let help_fill = button_bg_fill_at(&out, help_center).expect("Help bg fill");
+        let close_fill = button_bg_fill_at(&out, close_center).expect("Close bg fill");
+        assert_ne!(font_fill, accent, "Attach Font must not use primary accent");
+        assert_ne!(close_fill, accent, "Close must not use primary accent");
+        assert_eq!(font_fill, pic_fill);
+        assert_eq!(close_fill, help_fill);
     }
 }

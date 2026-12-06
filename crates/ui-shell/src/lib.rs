@@ -189,6 +189,7 @@ pub struct AppShell {
     pub keyframes_path: Option<PathBuf>,
     pub timecodes_path: Option<PathBuf>,
     loaded_video_frames: u32,
+    loaded_audio_duration_ms: i64,
     pub layout_presets: layout_presets::LayoutPresetManager,
     pub headless_no_rfd: bool,
     pub clipboard_preview_lines: usize,
@@ -397,6 +398,7 @@ impl AppShell {
             keyframes_path: None,
             timecodes_path: None,
             loaded_video_frames: 0,
+            loaded_audio_duration_ms: 0,
             layout_presets: layout_presets::LayoutPresetManager::default(),
             headless_no_rfd: false,
             clipboard_preview_lines: 0,
@@ -783,6 +785,8 @@ impl AppShell {
         let prev_vert_zoom = self.audio.v_zoom;
         let prev_volume = self.audio.volume;
         let prev_spectrum = self.audio.spectrum_mode;
+        let prev_gpu_spectrum = self.audio.use_gpu_spectrum;
+        let prev_gpu_target_format = self.audio.gpu_target_format;
         let prev_auto_commit = self.audio.auto_commit;
         let prev_auto_next = self.audio.auto_next;
         let prev_auto_scroll = self.audio.auto_scroll;
@@ -792,12 +796,15 @@ impl AppShell {
         let prev_snap_lines = self.audio.snap_to_lines;
         let prev_snap_px = self.audio.snap_distance_px;
         let dur = duration_ms.max(0);
+        self.loaded_audio_duration_ms = dur;
         self.audio = AudioPanelState::new(dur);
         self.audio.viewport.ms_per_px = prev_ms_per_px;
         self.audio.h_zoom = prev_horiz_zoom;
         self.audio.v_zoom = prev_vert_zoom;
         self.audio.volume = prev_volume;
         self.audio.spectrum_mode = prev_spectrum;
+        self.audio.use_gpu_spectrum = prev_gpu_spectrum;
+        self.audio.gpu_target_format = prev_gpu_target_format;
         self.audio.auto_commit = prev_auto_commit;
         self.audio.auto_next = prev_auto_next;
         self.audio.auto_scroll = prev_auto_scroll;
@@ -855,6 +862,7 @@ impl AppShell {
         self.audio_markers = TimelineMarkerIndex::new(kf_ms, bounds);
         self.loaded_keyframes = kfs;
         self.keyframes_path = Some(path.to_path_buf());
+        self.record_recent_keyframes(path.to_path_buf());
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.pending_error = None;
         self.status_message = format!("Loaded {count} keyframe(s) from {}", path.display());
@@ -902,6 +910,7 @@ impl AppShell {
             keyframes::parse_timecodes(&raw).map_err(|e| format!("parse timecodes failed: {e}"))?;
         self.loaded_timecodes = Some(tc);
         self.timecodes_path = Some(path.to_path_buf());
+        self.record_recent_timecodes(path.to_path_buf());
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.last_video_marker_key = None;
         self.status_message = format!("Loaded timecodes from {}", path.display());
@@ -940,7 +949,12 @@ impl AppShell {
 
     /// Detaches the active audio source and clears timeline markers.
     pub fn detach_audio(&mut self) {
+        self.loaded_audio_duration_ms = 0;
+        let prev_gpu_spectrum = self.audio.use_gpu_spectrum;
+        let prev_gpu_target_format = self.audio.gpu_target_format;
         self.audio = AudioPanelState::new(0);
+        self.audio.use_gpu_spectrum = prev_gpu_spectrum;
+        self.audio.gpu_target_format = prev_gpu_target_format;
         self.audio_markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
         self.audio_tracks.clear();
         self.active_audio_track = None;
@@ -1209,6 +1223,19 @@ impl AppShell {
                     msg = format!("Aspect ratio override: {mode_lbl}");
                 }
                 self.status_message = msg;
+            }
+            "video/opt/ar/custom" => {
+                if let ui_video::AspectRatioMode::Custom(r) = self.video.display.aspect_mode {
+                    self.dialogs.custom_ar_input = format!("{r:.3}");
+                }
+                self.dialogs.custom_ar_error = None;
+                self.dialogs.open = Some(ActiveDialog::CustomAspectRatio);
+            }
+            "video/pan/reset" => {
+                self.video.display.pan.x = 0.0;
+                self.video.display.pan.y = 0.0;
+                self.video.zoom_mode = ui_video::ZoomMode::Fit;
+                self.video_split = VideoSplit::Auto;
             }
             "timing/jump_to_next_speech" => {
                 if self.audio.vad_segments.is_empty() {
@@ -2978,6 +3005,13 @@ impl AppShell {
                         ActiveDialog::VideoDetails => {
                             video_details_close =
                                 show_video_details(ui, &self.video_details, &self.catalog);
+                            if !video_details_close
+                                && ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                                })
+                            {
+                                video_details_close = true;
+                            }
                         }
                         ActiveDialog::DummyVideo => {
                             dummy_video_action = show_dummy_video_dialog(
@@ -3050,6 +3084,9 @@ impl AppShell {
                     }
                     ActiveDialog::StyleManager | ActiveDialog::StyleEditor => {
                         self.second_sub_ui.style_editor_targets_second = false;
+                    }
+                    ActiveDialog::ChooseAudioTrack => {
+                        dialog_action = Some(DialogAction::CancelAudioTrack);
                     }
                     _ => {}
                 }

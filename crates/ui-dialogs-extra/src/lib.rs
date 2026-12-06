@@ -558,8 +558,8 @@ mod tests {
         use egui_kittest::kittest::Queryable as _;
 
         let mut state = DummyVideoDialogState::default();
-        assert_eq!(state.config.width, 1280);
-        assert_eq!(state.config.height, 720);
+        assert_eq!(state.config.width, 1920);
+        assert_eq!(state.config.height, 1080);
         assert!(state.config.checkerboard);
         assert_eq!(state.config.resulting_hms(), "0:02:46.83");
 

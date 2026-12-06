@@ -196,6 +196,44 @@ fn create_unique_temp_wav(path: &Path) -> Result<(std::path::PathBuf, File), App
     )))
 }
 
+/// Writes a WAV file atomically using a unique sibling temporary file, `sync_all`, and rename.
+pub(crate) fn write_wav_atomic<F>(
+    path: &Path,
+    spec: hound::WavSpec,
+    write_body: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(&mut hound::WavWriter<&mut BufWriter<File>>) -> Result<(), String>,
+{
+    let (tmp_path, tmp_file) = create_unique_temp_wav(path)?;
+    let write_res = (|| -> Result<(), AppError> {
+        let mut bw = BufWriter::new(tmp_file);
+        {
+            let mut writer = hound::WavWriter::new(&mut bw, spec)
+                .map_err(|e| AppError::Audio(format!("WAV create error: {e}")))?;
+            write_body(&mut writer).map_err(AppError::Audio)?;
+            writer
+                .finalize()
+                .map_err(|e| AppError::Audio(format!("WAV finalize error: {e}")))?;
+        }
+        let file = bw
+            .into_inner()
+            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 /// Writes `[start_ms..end_ms]` mono PCM samples from `audio` into a 16-bit WAV file atomically.
 pub fn write_audio_clip_wav(
     path: &Path,
@@ -225,60 +263,208 @@ pub fn write_audio_clip_wav(
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let (tmp_path, tmp_file) = create_unique_temp_wav(path)?;
-
-    let write_res = (|| -> Result<(), AppError> {
-        let mut bw = BufWriter::new(tmp_file);
-        {
-            let mut writer = hound::WavWriter::new(&mut bw, spec)
-                .map_err(|e| AppError::Audio(format!("WAV create error: {e}")))?;
-            let mut buf = Vec::with_capacity(16_384);
-            let mut offset = 0usize;
-            while offset < total {
-                let chunk = (total - offset).min(16_384);
-                audio.read_mono_i16(start_sample.saturating_add(offset), chunk, &mut buf);
-                if buf.is_empty() {
-                    for _ in 0..chunk {
+    write_wav_atomic(path, spec, |writer| {
+        let mut buf = Vec::with_capacity(16_384);
+        let mut offset = 0usize;
+        while offset < total {
+            let chunk = (total - offset).min(16_384);
+            audio.read_mono_i16(start_sample.saturating_add(offset), chunk, &mut buf);
+            if buf.is_empty() {
+                for _ in 0..chunk {
+                    writer
+                        .write_sample(0i16)
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+            } else {
+                for &s in &buf {
+                    writer
+                        .write_sample(s)
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+                if buf.len() < chunk {
+                    for _ in buf.len()..chunk {
                         writer
                             .write_sample(0i16)
-                            .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
-                    }
-                } else {
-                    for &s in &buf {
-                        writer
-                            .write_sample(s)
-                            .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
-                    }
-                    if buf.len() < chunk {
-                        for _ in buf.len()..chunk {
-                            writer
-                                .write_sample(0i16)
-                                .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
-                        }
+                            .map_err(|e| format!("WAV write error: {e}"))?;
                     }
                 }
-                offset = offset.saturating_add(chunk);
             }
-            writer
-                .finalize()
-                .map_err(|e| AppError::Audio(format!("WAV finalize error: {e}")))?;
+            offset = offset.saturating_add(chunk);
         }
-        let file = bw
-            .into_inner()
-            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-        file.sync_all()?;
         Ok(())
-    })();
+    })
+}
 
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
+fn write_native_samples_to_wav(
+    writer: &mut hound::WavWriter<&mut BufWriter<File>>,
+    bytes: &[u8],
+    spec: crate::media::ClipSourceSpec,
+) -> Result<(), String> {
+    let bps = spec.bytes_per_sample as usize;
+    if spec.is_float || bps == 8 {
+        match bps {
+            4 => {
+                for &c in bytes.as_chunks::<4>().0 {
+                    let f = f32::from_le_bytes(c);
+                    let safe = if f.is_finite() { f } else { 0.0 };
+                    writer
+                        .write_sample(safe)
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+            }
+            8 => {
+                for &c in bytes.as_chunks::<8>().0 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let f = if spec.is_float {
+                        f64::from_le_bytes(c) as f32
+                    } else {
+                        (i64::from_le_bytes(c) as f64 / (i64::MAX as f64)) as f32
+                    };
+                    let safe = if f.is_finite() { f } else { 0.0 };
+                    writer
+                        .write_sample(safe)
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+            }
+            _ => return Err(format!("unsupported float sample byte width: {bps}")),
+        }
+        return Ok(());
     }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
+    if spec.bits_per_sample <= 16 {
+        match bps {
+            1 => {
+                for &b in bytes {
+                    let v = (i16::from(b) - 128) << 8;
+                    writer
+                        .write_sample(v)
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+            }
+            2 => {
+                for &c in bytes.as_chunks::<2>().0 {
+                    writer
+                        .write_sample(i16::from_le_bytes(c))
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+            }
+            _ => return Err(format!("unsupported 16-bit integer byte width: {bps}")),
+        }
+    } else if spec.bits_per_sample <= 24 {
+        match bps {
+            3 => {
+                for &c in bytes.as_chunks::<3>().0 {
+                    let v = i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8;
+                    writer
+                        .write_sample(v)
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+            }
+            4 => {
+                for &c in bytes.as_chunks::<4>().0 {
+                    let v = i32::from_le_bytes(c) >> 8;
+                    writer
+                        .write_sample(v)
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+            }
+            _ => return Err(format!("unsupported 24-bit integer byte width: {bps}")),
+        }
+    } else {
+        match bps {
+            4 => {
+                for &c in bytes.as_chunks::<4>().0 {
+                    writer
+                        .write_sample(i32::from_le_bytes(c))
+                        .map_err(|e| format!("WAV write error: {e}"))?;
+                }
+            }
+            _ => return Err(format!("unsupported 32-bit integer byte width: {bps}")),
+        }
     }
     Ok(())
+}
+
+fn write_clip_reader_wav(
+    path: &Path,
+    reader: &mut dyn crate::media::ClipFrameReader,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<(), AppError> {
+    let src = reader.spec();
+    let sr = src.sample_rate.max(1);
+    let ch = src.channels.max(1);
+    let total_src = src.num_samples;
+    if total_src == 0 {
+        return Err(AppError::Audio("audio source has zero samples".to_owned()));
+    }
+    let dur_ms = i64::try_from(total_src.saturating_mul(1_000) / u64::from(sr)).unwrap_or(i64::MAX);
+    if dur_ms <= 0 || start_ms >= dur_ms {
+        return Err(AppError::Audio(format!(
+            "audio clip start ({start_ms} ms) is outside audio duration ({dur_ms} ms)"
+        )));
+    }
+    let clamped_start = start_ms.clamp(0, dur_ms - 1);
+    let clamped_end = end_ms.clamp(clamped_start.saturating_add(1), dur_ms);
+    let start_sample =
+        u64::try_from((u128::try_from(clamped_start).unwrap_or(0) * u128::from(sr)) / 1_000)
+            .unwrap_or(0)
+            .min(total_src.saturating_sub(1));
+    let end_sample =
+        u64::try_from((u128::try_from(clamped_end).unwrap_or(0) * u128::from(sr)) / 1_000)
+            .unwrap_or(total_src)
+            .clamp(start_sample.saturating_add(1), total_src);
+    let total = end_sample.saturating_sub(start_sample).max(1);
+
+    let (bits_per_sample, sample_format) = if src.is_float || src.bytes_per_sample == 8 {
+        (32, hound::SampleFormat::Float)
+    } else if src.bits_per_sample <= 16 {
+        (16, hound::SampleFormat::Int)
+    } else if src.bits_per_sample <= 24 {
+        (24, hound::SampleFormat::Int)
+    } else {
+        (32, hound::SampleFormat::Int)
+    };
+    let wav_spec = hound::WavSpec {
+        channels: ch,
+        sample_rate: sr,
+        bits_per_sample,
+        sample_format,
+    };
+    reader.seek(start_sample).map_err(AppError::Audio)?;
+    write_wav_atomic(path, wav_spec, |writer| {
+        let mut raw = Vec::new();
+        let mut remaining = total;
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(16_384)).unwrap_or(16_384);
+            let got = reader.read_frames(chunk, &mut raw)?;
+            if got == 0 {
+                break;
+            }
+            let frame_bytes = usize::from(ch) * src.bytes_per_sample as usize;
+            let usable_bytes = got.saturating_mul(frame_bytes).min(raw.len());
+            write_native_samples_to_wav(writer, &raw[..usable_bytes], src)?;
+            remaining = remaining.saturating_sub(got as u64);
+        }
+        Ok(())
+    })
+}
+
+/// Exports `[start_ms..end_ms]` from `audio` to `dest` with full source fidelity when available,
+/// falling back to mono 16-bit PCM WAV for procedural audio providers.
+pub fn export_audio_clip_to_wav(
+    dest: &Path,
+    audio: &dyn AudioProvider,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<(), AppError> {
+    if let Some(res) = audio.export_wav_clip(dest, start_ms, end_ms) {
+        return res.map_err(AppError::Audio);
+    }
+    if let Some(res) = audio.open_clip_reader() {
+        let mut reader = res.map_err(AppError::Audio)?;
+        return write_clip_reader_wav(dest, &mut *reader, start_ms, end_ms);
+    }
+    write_audio_clip_wav(dest, audio, start_ms, end_ms)
 }
 
 fn color_image_to_rgba(img: &egui::ColorImage) -> Vec<u8> {
@@ -374,14 +560,36 @@ pub(crate) fn save_audio_clip_dialog(app: &mut EditorApp) -> Result<(), AppError
     if app.audio.is_none() {
         return Err(AppError::Audio("no audio source is loaded".to_owned()));
     }
-    let sel = app.shell.audio.active_selection;
-    let start_ms = sel.start_ms.max(0);
-    let end_ms = sel.end_ms.max(start_ms.saturating_add(1));
+    let selected = app.shell.grid.model.selected_indices();
+    let (start_ms, end_ms) = if selected.len() >= 2
+        && let Some(sec) = app.shell.doc.script().events_section()
+    {
+        let mut min_start = i64::MAX;
+        let mut max_end = i64::MIN;
+        for idx in selected {
+            if let Some(ev) = sec.get_event(idx) {
+                min_start = min_start.min(i64::from(ev.start().as_cs()) * 10);
+                max_end = max_end.max(i64::from(ev.end().as_cs()) * 10);
+            }
+        }
+        if min_start <= max_end {
+            let s = min_start.max(0);
+            (s, max_end.max(s.saturating_add(1)))
+        } else {
+            let sel = app.shell.audio.active_selection;
+            let s = sel.start_ms.max(0);
+            (s, sel.end_ms.max(s.saturating_add(1)))
+        }
+    } else {
+        let sel = app.shell.audio.active_selection;
+        let s = sel.start_ms.max(0);
+        (s, sel.end_ms.max(s.saturating_add(1)))
+    };
     let title = app
         .shell
         .catalog
         .get("menu-aud-save-clip")
-        .unwrap_or("Save Audio Clip")
+        .unwrap_or("Save Selected Line Audio")
         .trim_end_matches("...")
         .to_owned();
     let Some(dest) = app
@@ -395,7 +603,7 @@ pub(crate) fn save_audio_clip_dialog(app: &mut EditorApp) -> Result<(), AppError
         .audio
         .as_deref()
         .ok_or_else(|| AppError::Audio("no audio source is loaded".to_owned()))?;
-    write_audio_clip_wav(&dest, audio, start_ms, end_ms)?;
+    export_audio_clip_to_wav(&dest, audio, start_ms, end_ms)?;
     let path_str = dest.display().to_string();
     let mut msg = String::new();
     if !app

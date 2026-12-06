@@ -4,7 +4,7 @@
 use crate::gpu_preview::GpuPreview;
 use crate::hdr_surface::HdrSurface;
 use crate::video_player::{PlaybackDrive, PlayerCmd, PlayerEvent, ReadyFrame, VideoPlayerHandle};
-use app_core::media::{MediaEvent, VideoMeta, VideoProvider};
+use app_core::media::{MediaEvent, VideoMeta, VideoProvider, VideoTechDetails};
 use app_core::transport::timecodes_for;
 use keyframes::Timecodes;
 use media::{IndexPhase, VideoInfo};
@@ -539,6 +539,53 @@ impl VideoProvider for NativeVideo {
             self.deinterlace_mode = mode;
             let _ = self.handle.send(PlayerCmd::SetDeinterlaceMode(mode));
         }
+    }
+    fn technical_details(&self) -> Option<VideoTechDetails> {
+        let mut details = VideoTechDetails {
+            decoder_name: "BestSource",
+            codec_name: String::new(),
+            pixel_format: "RGBA8 (Software)".to_owned(),
+            actual_color_matrix: String::new(),
+            actual_color_range: "Limited".to_owned(),
+            color_primaries_transfer: String::new(),
+        };
+        if let Some(frame) = self.latest.as_ref()
+            && let Some(yuv) = frame.yuv.as_ref()
+        {
+            details.pixel_format = if yuv.depth >= 10 {
+                "yuv420p10le (P010)".to_owned()
+            } else {
+                "yuv420p (NV12)".to_owned()
+            };
+            details.actual_color_range = if yuv.color.full_range {
+                "Full".to_owned()
+            } else {
+                "Limited".to_owned()
+            };
+            match yuv.props.colorspace {
+                1 => "BT.709",
+                5 | 6 => "BT.601",
+                9 | 10 => "BT.2020",
+                15 => "Dolby Vision IPT-C2",
+                _ => "",
+            }
+            .clone_into(&mut details.actual_color_matrix);
+            let prim = match yuv.props.primaries {
+                1 => "BT.709",
+                5 | 6 => "BT.601",
+                9 => "BT.2020",
+                _ => "Unspecified",
+            };
+            let trc = match yuv.props.transfer {
+                1 | 6 => "BT.709",
+                13 => "sRGB",
+                16 => "PQ (ST.2084)",
+                18 => "HLG",
+                _ => "Unspecified",
+            };
+            details.color_primaries_transfer = format!("{prim} / {trc}");
+        }
+        Some(details)
     }
     fn sync_hdr_surface(
         &mut self,

@@ -100,11 +100,27 @@ impl MenuIconAtlasCache {
     }
 }
 
-/// Shell-side state for the Aegisub 3.5.1 + owner File menu rework.
+/// Shell-side state for the Aegisub 3.5.1 + owner File & Video menu reworks.
 #[allow(clippy::struct_excessive_bools)]
 pub struct FileMenuState {
     /// Most recently opened subtitle files, newest first, capped at [`MAX_RECENT_FILES`] (10).
     pub recent_files: Vec<PathBuf>,
+    /// Most recently opened real video files (never `?dummy:`), newest first, capped at 10.
+    pub recent_videos: Vec<PathBuf>,
+    /// Most recently opened timecode files, newest first, capped at 10.
+    pub recent_timecodes: Vec<PathBuf>,
+    /// Most recently opened keyframe files, newest first, capped at 10.
+    pub recent_keyframes: Vec<PathBuf>,
+    /// Most recently opened real audio files (never procedural blank/noise), newest first, capped at 10.
+    pub recent_audios: Vec<PathBuf>,
+    /// Recent video path chosen from `Video -> Recent >`, drained by `app-core`.
+    pub pending_recent_video_open: Option<PathBuf>,
+    /// Recent audio path chosen from `Audio -> Recent >`, drained by `app-core`.
+    pub pending_recent_audio_open: Option<PathBuf>,
+    /// Recent timecodes path chosen from `Video -> Timecodes -> Recent >`, drained/handled.
+    pub pending_recent_timecodes_open: Option<PathBuf>,
+    /// Recent keyframes path chosen from `Video -> Keyframes -> Recent >`, drained/handled.
+    pub pending_recent_keyframes_open: Option<PathBuf>,
     /// Whether the currently loaded video container exposes at least one subtitle stream.
     pub video_has_subtitles: bool,
     /// Whether a real video file path is currently open (enables `Audio -> Open Audio from Video`).
@@ -148,6 +164,14 @@ impl Default for FileMenuState {
     fn default() -> Self {
         Self {
             recent_files: Vec::new(),
+            recent_videos: Vec::new(),
+            recent_timecodes: Vec::new(),
+            recent_keyframes: Vec::new(),
+            recent_audios: Vec::new(),
+            pending_recent_video_open: None,
+            pending_recent_audio_open: None,
+            pending_recent_timecodes_open: None,
+            pending_recent_keyframes_open: None,
             video_has_subtitles: false,
             video_path_loaded: false,
             second_sub_dirty: false,
@@ -171,38 +195,116 @@ impl Default for FileMenuState {
     }
 }
 
+fn record_mru_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    list.retain(|p| p != &path);
+    list.insert(0, path);
+    list.truncate(MAX_RECENT_FILES);
+}
+
+fn remove_mru_path(list: &mut Vec<PathBuf>, path: &Path) {
+    list.retain(|p| p.as_path() != path);
+}
+
+fn build_mru_entries(list: &[PathBuf]) -> Vec<RecentMenuEntry> {
+    let mut out = Vec::with_capacity(list.len().min(MAX_RECENT_FILES));
+    for (idx, path) in list.iter().take(MAX_RECENT_FILES).enumerate() {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned);
+        let num = idx + 1;
+        out.push(RecentMenuEntry {
+            label: format!("{num}. {name}"),
+            path: path.clone(),
+            exists: path.exists(),
+        });
+    }
+    out
+}
+
 impl FileMenuState {
     /// Records `path` as the most recently opened subtitle file (deduplicated, newest first,
     /// capped at [`MAX_RECENT_FILES`] = 10).
     pub fn record_recent(&mut self, path: PathBuf) {
-        self.recent_files.retain(|p| p != &path);
-        self.recent_files.insert(0, path);
-        self.recent_files.truncate(MAX_RECENT_FILES);
+        record_mru_path(&mut self.recent_files, path);
     }
 
-    /// Removes `path` from the Recent list (e.g. when a missing file is clicked).
+    /// Removes `path` from the subtitle Recent list (e.g. when a missing file is clicked).
     pub fn remove_recent(&mut self, path: &Path) {
-        self.recent_files.retain(|p| p.as_path() != path);
+        remove_mru_path(&mut self.recent_files, path);
     }
 
-    /// Builds up to [`MAX_RECENT_FILES`] Recent submenu entries with display labels and existence
-    /// flags (newest first).
+    /// Builds up to [`MAX_RECENT_FILES`] Recent subtitle submenu entries.
     #[must_use]
     pub fn build_recent_entries(&self) -> Vec<RecentMenuEntry> {
-        let mut out = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));
-        for (idx, path) in self.recent_files.iter().take(MAX_RECENT_FILES).enumerate() {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned);
-            let num = idx + 1;
-            out.push(RecentMenuEntry {
-                label: format!("{num}. {name}"),
-                path: path.clone(),
-                exists: path.exists(),
-            });
+        build_mru_entries(&self.recent_files)
+    }
+
+    /// Records `path` in `Video -> Recent >` (ignoring synthetic `?dummy:` URIs).
+    pub fn record_recent_video(&mut self, path: PathBuf) {
+        if path.to_string_lossy().starts_with("?dummy:") {
+            return;
         }
-        out
+        record_mru_path(&mut self.recent_videos, path);
+    }
+
+    /// Removes `path` from `Video -> Recent >`.
+    pub fn remove_recent_video(&mut self, path: &Path) {
+        remove_mru_path(&mut self.recent_videos, path);
+    }
+
+    /// Builds up to [`MAX_RECENT_FILES`] Recent video entries.
+    #[must_use]
+    pub fn build_recent_video_entries(&self) -> Vec<RecentMenuEntry> {
+        build_mru_entries(&self.recent_videos)
+    }
+
+    /// Records `path` in `Video -> Timecodes -> Recent >`.
+    pub fn record_recent_timecodes(&mut self, path: PathBuf) {
+        record_mru_path(&mut self.recent_timecodes, path);
+    }
+
+    /// Removes `path` from `Video -> Timecodes -> Recent >`.
+    pub fn remove_recent_timecodes(&mut self, path: &Path) {
+        remove_mru_path(&mut self.recent_timecodes, path);
+    }
+
+    /// Builds up to [`MAX_RECENT_FILES`] Recent timecode entries.
+    #[must_use]
+    pub fn build_recent_timecodes_entries(&self) -> Vec<RecentMenuEntry> {
+        build_mru_entries(&self.recent_timecodes)
+    }
+
+    /// Records `path` in `Video -> Keyframes -> Recent >`.
+    pub fn record_recent_keyframes(&mut self, path: PathBuf) {
+        record_mru_path(&mut self.recent_keyframes, path);
+    }
+
+    /// Removes `path` from `Video -> Keyframes -> Recent >`.
+    pub fn remove_recent_keyframes(&mut self, path: &Path) {
+        remove_mru_path(&mut self.recent_keyframes, path);
+    }
+
+    /// Builds up to [`MAX_RECENT_FILES`] Recent keyframe entries.
+    #[must_use]
+    pub fn build_recent_keyframes_entries(&self) -> Vec<RecentMenuEntry> {
+        build_mru_entries(&self.recent_keyframes)
+    }
+
+    /// Records `path` in `Audio -> Recent >`.
+    pub fn record_recent_audio(&mut self, path: PathBuf) {
+        record_mru_path(&mut self.recent_audios, path);
+    }
+
+    /// Removes `path` from `Audio -> Recent >`.
+    pub fn remove_recent_audio(&mut self, path: &Path) {
+        remove_mru_path(&mut self.recent_audios, path);
+    }
+
+    /// Builds up to [`MAX_RECENT_FILES`] Recent audio entries.
+    #[must_use]
+    pub fn build_recent_audio_entries(&self) -> Vec<RecentMenuEntry> {
+        build_mru_entries(&self.recent_audios)
     }
 
     /// Lazily ensures the unified File/Edit/Subtitle Cyber-HUD icon atlas is uploaded for the
@@ -231,6 +333,12 @@ impl AppShell {
         self.loaded_video_frames > 0
     }
 
+    /// Returns `true` when audio is currently attached to the shell.
+    #[must_use]
+    pub const fn has_loaded_audio(&self) -> bool {
+        self.loaded_audio_duration_ms > 0
+    }
+
     /// Returns `true` when `File -> Save Subtitles` should be enabled.
     ///
     /// Greyed out for an Untitled document with no edits and for a saved document with no changes;
@@ -248,9 +356,29 @@ impl AppShell {
         self.loaded_video_frames > 0 && self.file_menu.video_has_subtitles
     }
 
-    /// Records `path` into the 10-entry MRU Recent menu (newest first).
+    /// Records `path` into the 10-entry MRU Recent subtitle menu (newest first).
     pub fn record_recent_file(&mut self, path: PathBuf) {
         self.file_menu.record_recent(path);
+    }
+
+    /// Records `path` into `Video -> Recent >` (ignoring synthetic `?dummy:` URIs).
+    pub fn record_recent_video(&mut self, path: PathBuf) {
+        self.file_menu.record_recent_video(path);
+    }
+
+    /// Records `path` into `Video -> Timecodes -> Recent >`.
+    pub fn record_recent_timecodes(&mut self, path: PathBuf) {
+        self.file_menu.record_recent_timecodes(path);
+    }
+
+    /// Records `path` into `Video -> Keyframes -> Recent >`.
+    pub fn record_recent_keyframes(&mut self, path: PathBuf) {
+        self.file_menu.record_recent_keyframes(path);
+    }
+
+    /// Records `path` into `Audio -> Recent >`.
+    pub fn record_recent_audio(&mut self, path: PathBuf) {
+        self.file_menu.record_recent_audio(path);
     }
 
     /// Loads all Aegisub 3.5.1 Script Properties fields (all 8 Script metadata fields, `PlayRes`,

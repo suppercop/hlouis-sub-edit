@@ -1146,6 +1146,7 @@ impl EditorApp {
         self.shell.audio.link_zoom_volume = prev_link;
         self.audio = Some(Box::new(wav));
         self.audio_path = Some(wav_path.to_path_buf());
+        self.shell.record_recent_audio(wav_path.to_path_buf());
         self.rebuild_markers();
         self.sync_audio_selection_after_attach();
         self.vad_cache.clear();
@@ -1269,6 +1270,10 @@ impl EditorApp {
         }
         self.restore_ui_state_from_settings();
         self.sync_frame_cache_budget();
+        self.video
+            .set_hdr_display_mode(self.shell.settings.video.hdr_mode);
+        self.video
+            .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         if self.shell.settings.video.scene_detection {
             self.maybe_start_scene_detection();
         } else if self.scene_detect.is_active() {
@@ -2240,25 +2245,40 @@ impl EditorApp {
             "video/close" => {
                 self.close_video();
             }
+            "audio/close" => {
+                self.close_audio();
+            }
             "video/hdr_mode/auto" => {
                 self.shell.settings.video.hdr_mode = settings::HdrDisplayMode::Auto;
+                self.video
+                    .set_hdr_display_mode(settings::HdrDisplayMode::Auto);
             }
             "video/hdr_mode/passthrough" => {
                 self.shell.settings.video.hdr_mode = settings::HdrDisplayMode::HdrPassthrough;
+                self.video
+                    .set_hdr_display_mode(settings::HdrDisplayMode::HdrPassthrough);
             }
             "video/hdr_mode/tone_map" => {
                 self.shell.settings.video.hdr_mode = settings::HdrDisplayMode::ToneMapSdr;
+                self.video
+                    .set_hdr_display_mode(settings::HdrDisplayMode::ToneMapSdr);
             }
             "video/deinterlace/auto" => {
                 self.shell.settings.video.deinterlace_mode = settings::DeinterlaceMode::Auto;
+                self.video
+                    .set_deinterlace_mode(settings::DeinterlaceMode::Auto);
             }
             "video/deinterlace/tff" => {
                 self.shell.settings.video.deinterlace_mode =
                     settings::DeinterlaceMode::TopFieldFirst;
+                self.video
+                    .set_deinterlace_mode(settings::DeinterlaceMode::TopFieldFirst);
             }
             "video/deinterlace/bff" => {
                 self.shell.settings.video.deinterlace_mode =
                     settings::DeinterlaceMode::BottomFieldFirst;
+                self.video
+                    .set_deinterlace_mode(settings::DeinterlaceMode::BottomFieldFirst);
             }
             "edit/style/bold"
             | "edit/style/italic"
@@ -2371,6 +2391,8 @@ impl EditorApp {
             }
             "video/deinterlace/off" => {
                 self.shell.settings.video.deinterlace_mode = settings::DeinterlaceMode::Off;
+                self.video
+                    .set_deinterlace_mode(settings::DeinterlaceMode::Off);
             }
             _ => {
                 if !dialogs_exec::try_run_dialog_command(self, cmd_id)?

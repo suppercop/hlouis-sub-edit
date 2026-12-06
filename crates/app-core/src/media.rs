@@ -88,6 +88,17 @@ pub struct VideoTrackInfo {
     pub is_default: bool,
 }
 
+/// Optional technical metadata surfaced to `Video -> Show Video Details`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VideoTechDetails {
+    pub decoder_name: &'static str,
+    pub codec_name: String,
+    pub pixel_format: String,
+    pub actual_color_matrix: String,
+    pub actual_color_range: String,
+    pub color_primaries_transfer: String,
+}
+
 pub trait VideoProvider {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
@@ -223,6 +234,11 @@ pub trait VideoProvider {
     /// Updates live deinterlacing mode (`Auto` / `TopFieldFirst` / `BottomFieldFirst` / `Off`).
     fn set_deinterlace_mode(&mut self, _mode: settings::DeinterlaceMode) {}
 
+    /// Optional stream technical metadata for `Video -> Show Video Details`.
+    fn technical_details(&self) -> Option<VideoTechDetails> {
+        None
+    }
+
     /// Synchronizes an optional native Windows HDR child surface overlay with the current layout
     /// and visibility blockers (menus, modals, popups, visual tools, minimized, or `ToneMapSdr`).
     fn sync_hdr_surface(
@@ -235,6 +251,26 @@ pub trait VideoProvider {
         _hdr_mode: settings::HdrDisplayMode,
     ) {
     }
+}
+
+/// Native-format audio stream specification for lossless WAV export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipSourceSpec {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u32,
+    pub bytes_per_sample: u32,
+    pub is_float: bool,
+    pub num_samples: u64,
+}
+
+/// Streaming raw-frame reader for lossless source-fidelity WAV export.
+pub trait ClipFrameReader {
+    fn spec(&self) -> ClipSourceSpec;
+    /// Seeks to sample frame `start_frame` on the source timeline.
+    fn seek(&mut self, start_frame: u64) -> Result<(), String>;
+    /// Reads up to `frames` interleaved native sample frames into `out`, returning frames read.
+    fn read_frames(&mut self, frames: usize, out: &mut Vec<u8>) -> Result<usize, String>;
 }
 
 /// Trait supplying PCM audio samples and waveform peak columns.
@@ -295,6 +331,20 @@ pub trait AudioProvider {
     /// full-track VAD scans defer until decoding completes).
     fn is_decoding(&self) -> bool {
         false
+    }
+    /// Exports `[start_ms..end_ms]` directly as a lossless WAV preserving source channels,
+    /// sample rate, and bit depth/format when supported (`None` delegates to clip reader / fallback).
+    fn export_wav_clip(
+        &self,
+        _path: &Path,
+        _start_ms: i64,
+        _end_ms: i64,
+    ) -> Option<Result<(), String>> {
+        None
+    }
+    /// Opens a streaming native-format sample reader for lossless WAV clip export (`None` if unsupported).
+    fn open_clip_reader(&self) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
+        None
     }
 }
 
@@ -597,6 +647,16 @@ impl VideoProvider for DummyVideoProvider {
         self.prefetch_frame(clamped);
         self.presented_frame = Some(clamped);
     }
+    fn technical_details(&self) -> Option<VideoTechDetails> {
+        Some(VideoTechDetails {
+            decoder_name: "Dummy Video",
+            codec_name: "RGBA8".to_owned(),
+            pixel_format: "rgba".to_owned(),
+            actual_color_matrix: "BT.709".to_owned(),
+            actual_color_range: "Limited".to_owned(),
+            color_primaries_transfer: "sRGB".to_owned(),
+        })
+    }
     fn set_subtitles(&mut self, ass_text: String) {
         self.last_subtitles = ass_text;
         self.subtitle_epoch = self.subtitle_epoch.wrapping_add(1);
@@ -784,6 +844,17 @@ impl VideoProvider for ConfiguredDummyVideoProvider {
         self.presented_frame == Some(frame)
     }
 
+    fn technical_details(&self) -> Option<VideoTechDetails> {
+        Some(VideoTechDetails {
+            decoder_name: "Dummy Video",
+            codec_name: "RGBA8".to_owned(),
+            pixel_format: "rgba".to_owned(),
+            actual_color_matrix: "BT.709".to_owned(),
+            actual_color_range: "Limited".to_owned(),
+            color_primaries_transfer: "sRGB".to_owned(),
+        })
+    }
+
     fn revision(&self, frame: u32) -> u64 {
         let comp = if self.composited_key == Some((frame, self.subtitle_epoch)) {
             self.composite_epoch
@@ -891,11 +962,157 @@ impl VideoFrameSupplier for VideoSupplierAdapter<'_> {
     }
 }
 
+enum WavSourceSamples {
+    Int16(Vec<i16>),
+    Int24(Vec<i32>),
+    Int32(Vec<i32>),
+    Float32(Vec<f32>),
+}
+
+struct WavSourcePcm {
+    channels: u16,
+    sample_rate: u32,
+    samples: WavSourceSamples,
+}
+
+impl WavSourcePcm {
+    fn total_frames(&self) -> usize {
+        let ch = usize::from(self.channels.max(1));
+        match &self.samples {
+            WavSourceSamples::Int16(v) => v.len() / ch,
+            WavSourceSamples::Int24(v) | WavSourceSamples::Int32(v) => v.len() / ch,
+            WavSourceSamples::Float32(v) => v.len() / ch,
+        }
+    }
+
+    fn export_wav(&self, path: &Path, start_ms: i64, end_ms: i64) -> Result<(), String> {
+        let sr = self.sample_rate.max(1);
+        let total_frames = self.total_frames();
+        let dur_ms =
+            i64::try_from(total_frames as u128 * 1_000 / u128::from(sr)).unwrap_or(i64::MAX);
+        if total_frames == 0 || dur_ms <= 0 || start_ms >= dur_ms {
+            return Err(format!(
+                "audio clip start ({start_ms} ms) is outside audio duration ({dur_ms} ms)"
+            ));
+        }
+        let clamped_start = start_ms.clamp(0, dur_ms - 1);
+        let clamped_end = end_ms.clamp(clamped_start.saturating_add(1), dur_ms);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let start_frame =
+            ((u128::try_from(clamped_start).unwrap_or(0) * u128::from(sr)) / 1_000) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let end_frame =
+            ((u128::try_from(clamped_end).unwrap_or(0) * u128::from(sr)) / 1_000) as usize;
+        let start_f = start_frame.min(total_frames.saturating_sub(1));
+        let end_f = end_frame.clamp(start_f.saturating_add(1), total_frames);
+        let ch = usize::from(self.channels.max(1));
+        let s_idx = start_f.saturating_mul(ch);
+        let e_idx = end_f.saturating_mul(ch);
+        let (bits_per_sample, sample_format) = match &self.samples {
+            WavSourceSamples::Int16(_) => (16, hound::SampleFormat::Int),
+            WavSourceSamples::Int24(_) => (24, hound::SampleFormat::Int),
+            WavSourceSamples::Int32(_) => (32, hound::SampleFormat::Int),
+            WavSourceSamples::Float32(_) => (32, hound::SampleFormat::Float),
+        };
+        let spec = hound::WavSpec {
+            channels: self.channels.max(1),
+            sample_rate: sr,
+            bits_per_sample,
+            sample_format,
+        };
+        crate::tools_host::write_wav_atomic(path, spec, |writer| {
+            match &self.samples {
+                WavSourceSamples::Int16(v) => {
+                    for &s in &v[s_idx..e_idx.min(v.len())] {
+                        writer
+                            .write_sample(s)
+                            .map_err(|e| format!("WAV write error: {e}"))?;
+                    }
+                }
+                WavSourceSamples::Int24(v) | WavSourceSamples::Int32(v) => {
+                    for &s in &v[s_idx..e_idx.min(v.len())] {
+                        writer
+                            .write_sample(s)
+                            .map_err(|e| format!("WAV write error: {e}"))?;
+                    }
+                }
+                WavSourceSamples::Float32(v) => {
+                    for &s in &v[s_idx..e_idx.min(v.len())] {
+                        let safe = if s.is_finite() { s } else { 0.0 };
+                        writer
+                            .write_sample(safe)
+                            .map_err(|e| format!("WAV write error: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// Pure-Rust WAV audio provider backed by [`hound::WavReader`].
 pub struct WavAudioProvider {
     sample_rate: u32,
     channels: u16,
     mono_samples: std::sync::Arc<Vec<i16>>,
+    source_pcm: Option<std::sync::Arc<WavSourcePcm>>,
+}
+
+fn parse_wav_int_samples<R: std::io::Read>(
+    reader: &mut hound::WavReader<R>,
+    spec: hound::WavSpec,
+) -> Result<(Vec<i16>, WavSourceSamples), String> {
+    if spec.bits_per_sample == 0 || spec.bits_per_sample > 32 {
+        return Err(format!(
+            "unsupported WAV integer bit depth: {}",
+            spec.bits_per_sample
+        ));
+    }
+    let ch = spec.channels.max(1) as usize;
+    let mut mono = Vec::new();
+    let mut acc = 0i64;
+    let mut cnt = 0usize;
+    let mut push_mono = |scaled: i64| {
+        acc = acc.saturating_add(scaled);
+        cnt += 1;
+        if cnt == ch {
+            #[allow(clippy::cast_possible_truncation)]
+            let avg = (acc / i64::from(spec.channels.max(1)))
+                .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            mono.push(avg);
+            acc = 0;
+            cnt = 0;
+        }
+    };
+    let samples = if spec.bits_per_sample <= 16 {
+        let mut raw = Vec::new();
+        for s in reader.samples::<i32>() {
+            let v = s.map_err(|e| format!("WAV sample error: {e}"))?;
+            let scaled = i64::from(v) << (16 - spec.bits_per_sample);
+            #[allow(clippy::cast_possible_truncation)]
+            raw.push(scaled.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
+            push_mono(scaled);
+        }
+        WavSourceSamples::Int16(raw)
+    } else if spec.bits_per_sample <= 24 {
+        let mut raw = Vec::new();
+        for s in reader.samples::<i32>() {
+            let v = s.map_err(|e| format!("WAV sample error: {e}"))?;
+            raw.push(v << (24 - spec.bits_per_sample));
+            push_mono(i64::from(v) >> (spec.bits_per_sample - 16));
+        }
+        WavSourceSamples::Int24(raw)
+    } else {
+        let mut raw = Vec::new();
+        for s in reader.samples::<i32>() {
+            let v = s.map_err(|e| format!("WAV sample error: {e}"))?;
+            raw.push(v);
+            push_mono(i64::from(v) >> (spec.bits_per_sample - 16));
+        }
+        WavSourceSamples::Int32(raw)
+    };
+    Ok((mono, samples))
 }
 
 impl WavAudioProvider {
@@ -911,42 +1128,16 @@ impl WavAudioProvider {
             .map_err(|e| format!("invalid WAV header: {e}"))?;
         let spec = reader.spec();
         let ch = spec.channels.max(1) as usize;
-        let mut mono = Vec::new();
-        match spec.sample_format {
-            hound::SampleFormat::Int => {
-                if spec.bits_per_sample == 0 || spec.bits_per_sample > 32 {
-                    return Err(format!(
-                        "unsupported WAV integer bit depth: {}",
-                        spec.bits_per_sample
-                    ));
-                }
-                let mut acc = 0i64;
-                let mut cnt = 0usize;
-                for s in reader.samples::<i32>() {
-                    let v = s.map_err(|e| format!("WAV sample error: {e}"))?;
-                    let scaled = if spec.bits_per_sample > 16 {
-                        i64::from(v) >> (spec.bits_per_sample - 16)
-                    } else {
-                        i64::from(v) << (16 - spec.bits_per_sample)
-                    };
-                    acc = acc.saturating_add(scaled);
-                    cnt += 1;
-                    if cnt == ch {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let avg = (acc / i64::from(spec.channels.max(1)))
-                            .clamp(i64::from(i16::MIN), i64::from(i16::MAX))
-                            as i16;
-                        mono.push(avg);
-                        acc = 0;
-                        cnt = 0;
-                    }
-                }
-            }
+        let (mono, src_samples) = match spec.sample_format {
+            hound::SampleFormat::Int => parse_wav_int_samples(&mut reader, spec)?,
             hound::SampleFormat::Float => {
+                let mut mono = Vec::new();
+                let mut raw = Vec::new();
                 let mut acc = 0.0f32;
                 let mut cnt = 0usize;
                 for s in reader.samples::<f32>() {
                     let v = s.map_err(|e| format!("WAV float sample error: {e}"))?;
+                    raw.push(v);
                     acc += v;
                     cnt += 1;
                     if cnt == ch {
@@ -957,12 +1148,20 @@ impl WavAudioProvider {
                         cnt = 0;
                     }
                 }
+                (mono, WavSourceSamples::Float32(raw))
             }
-        }
+        };
+        let sr = spec.sample_rate.max(1);
+        let channels = spec.channels.max(1);
         Ok(Self {
-            sample_rate: spec.sample_rate.max(1),
-            channels: spec.channels.max(1),
+            sample_rate: sr,
+            channels,
             mono_samples: std::sync::Arc::new(mono),
+            source_pcm: Some(std::sync::Arc::new(WavSourcePcm {
+                channels,
+                sample_rate: sr,
+                samples: src_samples,
+            })),
         })
     }
 
@@ -1072,6 +1271,7 @@ impl WavAudioProvider {
             sample_rate: sr,
             channels: 1,
             mono_samples: std::sync::Arc::new(mono),
+            source_pcm: None,
         }
     }
 }
@@ -1109,6 +1309,16 @@ impl AudioProvider for WavAudioProvider {
             .saturating_add(count)
             .min(self.mono_samples.len());
         out.extend_from_slice(&self.mono_samples[start_sample..end]);
+    }
+    fn export_wav_clip(
+        &self,
+        path: &Path,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<Result<(), String>> {
+        self.source_pcm
+            .as_ref()
+            .map(|src| src.export_wav(path, start_ms, end_ms))
     }
     fn query_peaks_into(
         &self,

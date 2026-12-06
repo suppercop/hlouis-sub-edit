@@ -441,6 +441,83 @@ pub trait StylePreviewRenderer {
     fn preview_label(&self, style_name: &str, sample_text: &str) -> String;
 }
 
+/// One detected audio track displayed inside [`ActiveDialog::ChooseAudioTrack`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChooseAudioTrackItem {
+    pub stream_index: i32,
+    pub codec: String,
+    pub language: String,
+    pub title: String,
+    pub fallback_label: String,
+}
+
+impl ChooseAudioTrackItem {
+    /// Formats a row using Aegisub's `Track 01: codec - [lang]` pattern (with optional `- title`),
+    /// falling back to `fallback_label` when codec and language metadata are absent.
+    #[must_use]
+    pub fn format_label(&self, index: usize) -> String {
+        use std::fmt::Write as _;
+        if self.codec.is_empty() && self.language.is_empty() && !self.fallback_label.is_empty() {
+            return self.fallback_label.clone();
+        }
+        let codec = if self.codec.is_empty() {
+            "audio"
+        } else {
+            self.codec.as_str()
+        };
+        let lang = if self.language.is_empty() {
+            "und"
+        } else {
+            self.language.as_str()
+        };
+        let mut out = String::with_capacity(32);
+        let _ = write!(out, "Track {:02}: {codec} - [{lang}]", index + 1);
+        if !self.title.is_empty() {
+            let _ = write!(out, " - {}", self.title);
+        }
+        out
+    }
+}
+
+/// Host-populated state backing [`ActiveDialog::ChooseAudioTrack`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChooseAudioTrackState {
+    pub tracks: Vec<ChooseAudioTrackItem>,
+    pub selected_idx: usize,
+}
+
+impl ChooseAudioTrackState {
+    /// Returns the currently highlighted track's FFmpeg/BestSource stream index, if any.
+    #[must_use]
+    pub fn selected_stream_index(&self) -> Option<i32> {
+        self.tracks
+            .get(self.selected_idx)
+            .or_else(|| self.tracks.first())
+            .map(|t| t.stream_index)
+    }
+}
+
+/// Parses a custom aspect ratio string such as `"2.39"`, `"16:9"`, or `"16/9"` into `width / height`.
+#[must_use]
+pub fn parse_custom_aspect_ratio(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ratio =
+        if let Some((w_str, h_str)) = trimmed.split_once(':').or_else(|| trimmed.split_once('/')) {
+            let w = w_str.trim().parse::<f64>().ok()?;
+            let h = h_str.trim().parse::<f64>().ok()?;
+            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                return None;
+            }
+            w / h
+        } else {
+            trimmed.parse::<f64>().ok()?
+        };
+    (ratio.is_finite() && (0.1..=20.0).contains(&ratio)).then_some(ratio)
+}
+
 /// Which dialog (if any) is currently open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActiveDialog {
@@ -485,6 +562,8 @@ pub enum ActiveDialog {
     UnsavedChangesPrompt,
     AutomationManager,
     AutomationLuaDialog,
+    ChooseAudioTrack,
+    CustomAspectRatio,
 }
 
 impl ActiveDialog {
@@ -566,6 +645,8 @@ impl ActiveDialog {
             Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
             Self::AutomationManager => ("dlg-auto-mgr-title", "Automation Manager"),
             Self::AutomationLuaDialog => ("dlg-auto-lua-title", "Automation Macro"),
+            Self::ChooseAudioTrack => ("dlg-choose-audio-title", "Choose audio track"),
+            Self::CustomAspectRatio => ("dlg-custom-ar-title", "Custom Aspect Ratio"),
         };
         catalog.get(key).unwrap_or(fallback).to_owned()
     }
@@ -614,7 +695,9 @@ impl ActiveDialog {
             | Self::TimingPostProcessor
             | Self::KanjiTimer
             | Self::TransformFramerate
-            | Self::SelectLines => false,
+            | Self::SelectLines
+            | Self::ChooseAudioTrack
+            | Self::CustomAspectRatio => false,
         }
     }
 
@@ -645,7 +728,10 @@ impl ActiveDialog {
             Self::TranslationAssistant => Vec2::new(500.0, 440.0),
             Self::FontsCheck => Vec2::new(560.0, 475.0),
             Self::ChooseEncoding => Vec2::new(420.0, 440.0),
-            Self::JumpTo => Vec2::new(340.0, 175.0),
+            Self::JumpTo => Vec2::new(340.0, 170.0),
+            Self::ChooseAudioTrack => Vec2::new(440.0, 215.0),
+            Self::CustomAspectRatio => Vec2::new(340.0, 145.0),
+            Self::VideoDetails => Vec2::new(520.0, 500.0),
             Self::ShiftTimes
             | Self::TemplateDoctor
             | Self::AutomationManager
@@ -674,7 +760,7 @@ pub enum PrefsPage {
 }
 
 /// Outcome emitted when the user confirms a dialog button.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DialogAction {
     Close,
     ApplyShiftTimes,
@@ -734,6 +820,9 @@ pub enum DialogAction {
     AutomationReloadAll,
     AutomationLuaSubmit(Option<String>),
     AutomationLuaCancel,
+    ConfirmAudioTrack(i32),
+    CancelAudioTrack,
+    ApplyCustomAspectRatio(f64),
 }
 
 /// Full editable fields for the Style Editor dialog (mirrors Aegisub `src/dialog_style_editor.cpp`).
@@ -862,6 +951,9 @@ pub struct DialogHostState {
     jump_to_time_text: String,
     jump_to_synced_frame: u32,
     jump_to_synced_ms: i64,
+    pub choose_audio_track: ChooseAudioTrackState,
+    pub custom_ar_input: String,
+    pub custom_ar_error: Option<String>,
 }
 
 impl Default for DialogHostState {
@@ -947,6 +1039,9 @@ impl DialogHostState {
             jump_to_time_text: "0:00:00.00".to_owned(),
             jump_to_synced_frame: 0,
             jump_to_synced_ms: 0,
+            choose_audio_track: ChooseAudioTrackState::default(),
+            custom_ar_input: "16:9".to_owned(),
+            custom_ar_error: None,
         }
     }
 }
@@ -3289,7 +3384,7 @@ pub fn show_active_dialog(
                     let fr_resp = ui
                         .add(
                             egui::TextEdit::singleline(&mut host.jump_to_frame_text)
-                                .desired_width(140.0),
+                                .desired_width(150.0),
                         )
                         .labelled_by(fr_lbl.id);
                     focus_first_on_open(ui, ActiveDialog::JumpTo, &fr_resp);
@@ -3312,7 +3407,7 @@ pub fn show_active_dialog(
                     let tm_resp = show_ass_time_overwrite_edit(
                         ui,
                         &mut host.jump_to_time_text,
-                        140.0,
+                        150.0,
                         "jump_to_time_input",
                         true,
                         Some(tm_lbl.id),
@@ -3344,9 +3439,22 @@ pub fn show_active_dialog(
             } else {
                 d.validate().err().map(|e| e.to_string())
             };
+            let max_frame_opt = (d.total_frames > 0).then(|| d.total_frames.saturating_sub(1));
             reserved_status_slot(ui, 40.0, |ui| {
                 if let Some(msg) = err_msg {
                     ui.colored_label(rgba(palette.error), msg);
+                } else if let Some(max_frame) = max_frame_opt {
+                    let max_s = max_frame.to_string();
+                    let mut hint = String::new();
+                    if !catalog.format_into(
+                        "dlg-jump-range-hint",
+                        &[("max_frame", max_s.as_str())],
+                        &mut hint,
+                    ) {
+                        use std::fmt::Write as _;
+                        let _ = write!(hint, "Range: 0 \u{2013} {max_frame}");
+                    }
+                    ui.colored_label(rgba(palette.text_secondary), hint);
                 }
             });
             let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
@@ -3699,6 +3807,107 @@ pub fn show_active_dialog(
         ActiveDialog::AutomationLuaDialog => {
             out = automation::show_lua_dialog(ui, &mut host.lua_dialog, catalog);
         }
+        ActiveDialog::ChooseAudioTrack => {
+            ui.set_min_width(400.0);
+            let st = &mut host.choose_audio_track;
+            if !st.tracks.is_empty() {
+                if st.selected_idx >= st.tracks.len() {
+                    st.selected_idx = 0;
+                }
+                if !ui.ctx().egui_wants_keyboard_input() {
+                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                        st.selected_idx = st.selected_idx.saturating_sub(1);
+                    } else if ui
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                    {
+                        st.selected_idx = (st.selected_idx + 1).min(st.tracks.len() - 1);
+                    }
+                }
+            }
+            ui.add(
+                egui::Label::new(catalog.get("dlg-choose-audio-prompt").unwrap_or(
+                    "Multiple audio tracks detected, please choose the one you wish to load:",
+                ))
+                .wrap(),
+            );
+            ui.add_space(6.0);
+            ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                ui.set_min_size(Vec2::new(ui.available_width(), 92.0));
+                ScrollArea::vertical()
+                    .id_salt("choose_audio_track_scroll")
+                    .max_height(92.0)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            for (i, item) in st.tracks.iter().enumerate() {
+                                let label = item.format_label(i);
+                                let selected = st.selected_idx == i;
+                                let resp = ui.selectable_label(selected, label);
+                                if resp.clicked() {
+                                    st.selected_idx = i;
+                                }
+                                if resp.double_clicked() {
+                                    st.selected_idx = i;
+                                    out = Some(DialogAction::ConfirmAudioTrack(item.stream_index));
+                                }
+                            }
+                        });
+                    });
+            });
+            ui.add_space(6.0);
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let selected_stream = st.selected_stream_index();
+            let [ok_c, cancel_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [
+                    (ok_lbl, selected_stream.is_some(), true),
+                    (cancel_lbl, true, false),
+                ],
+            );
+            if ok_c && let Some(idx) = selected_stream {
+                out = Some(DialogAction::ConfirmAudioTrack(idx));
+            } else if cancel_c {
+                out = Some(DialogAction::CancelAudioTrack);
+            }
+        }
+        ActiveDialog::CustomAspectRatio => {
+            ui.set_min_width(300.0);
+            let prompt_lbl = ui.label(
+                catalog
+                    .get("dlg-custom-ar-prompt")
+                    .unwrap_or("Aspect ratio (e.g. 2.39 or 16:9):"),
+            );
+            ui.add_space(4.0);
+            let ar_resp = ui
+                .add(
+                    egui::TextEdit::singleline(&mut host.custom_ar_input)
+                        .desired_width(ui.available_width()),
+                )
+                .labelled_by(prompt_lbl.id);
+            focus_first_on_open(ui, ActiveDialog::CustomAspectRatio, &ar_resp);
+            let parsed = parse_custom_aspect_ratio(&host.custom_ar_input);
+            reserved_status_slot(ui, 22.0, |ui| {
+                if parsed.is_none() {
+                    ui.colored_label(
+                        rgba(palette.error),
+                        catalog
+                            .get("dlg-custom-ar-invalid")
+                            .unwrap_or("Enter a positive ratio like 2.39 or 16:9."),
+                    );
+                }
+            });
+            let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let [ok_c, cancel_c] = ui_theme::dialog_footer_buttons(
+                ui,
+                [(ok_lbl, parsed.is_some(), true), (cancel_lbl, true, false)],
+            );
+            if ok_c && let Some(ratio) = parsed {
+                out = Some(DialogAction::ApplyCustomAspectRatio(ratio));
+            } else if cancel_c {
+                out = Some(DialogAction::Close);
+            }
+        }
     }
 
     if esc_or_enter {
@@ -3789,12 +3998,21 @@ pub fn show_active_dialog(
                                 }
                             },
                         ),
+                    ActiveDialog::ChooseAudioTrack => host
+                        .choose_audio_track
+                        .selected_stream_index()
+                        .map(DialogAction::ConfirmAudioTrack),
+                    ActiveDialog::CustomAspectRatio => {
+                        parse_custom_aspect_ratio(&host.custom_ar_input)
+                            .map(DialogAction::ApplyCustomAspectRatio)
+                    }
                     ActiveDialog::About
                     | ActiveDialog::LogWindow
                     | ActiveDialog::Hotkeys
                     | ActiveDialog::StyleManager
                     | ActiveDialog::TemplateDoctor
                     | ActiveDialog::AutomationManager
+                    | ActiveDialog::VideoDetails
                     | ActiveDialog::Help(_) => Some(DialogAction::Close),
                     ActiveDialog::MismatchPrompt
                     | ActiveDialog::Preferences
@@ -3804,7 +4022,6 @@ pub fn show_active_dialog(
                     | ActiveDialog::ChooseEncoding
                     | ActiveDialog::PasteOver
                     | ActiveDialog::SortLines
-                    | ActiveDialog::VideoDetails
                     | ActiveDialog::DummyVideo
                     | ActiveDialog::FrameCheck
                     | ActiveDialog::Export
@@ -3821,6 +4038,7 @@ pub fn show_active_dialog(
                 out = Some(match active {
                     ActiveDialog::UnsavedChangesPrompt => DialogAction::UnsavedCancel,
                     ActiveDialog::AutomationLuaDialog => DialogAction::AutomationLuaCancel,
+                    ActiveDialog::ChooseAudioTrack => DialogAction::CancelAudioTrack,
                     _ => DialogAction::Close,
                 });
             }
@@ -3829,7 +4047,14 @@ pub fn show_active_dialog(
 
     if matches!(
         out,
-        Some(DialogAction::Close | DialogAction::UnsavedCancel | DialogAction::AutomationLuaCancel)
+        Some(
+            DialogAction::Close
+                | DialogAction::CancelAudioTrack
+                | DialogAction::ConfirmAudioTrack(_)
+                | DialogAction::ApplyCustomAspectRatio(_)
+                | DialogAction::UnsavedCancel
+                | DialogAction::AutomationLuaCancel
+        )
     ) {
         host.open = None;
         let id = ui.make_persistent_id("hlouis_dialog_last_open");
@@ -5280,5 +5505,112 @@ mod tests {
                 "Enter on focused Cancel button must emit Close, not TranslationCommitNext"
             );
         }
+    }
+
+    #[test]
+    fn choose_audio_track_dialog_formats_tracks_supports_arrow_keys_double_click_ok_cancel_and_esc()
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::ChooseAudioTrack);
+        host.choose_audio_track = ChooseAudioTrackState {
+            tracks: vec![
+                ChooseAudioTrackItem {
+                    stream_index: 1,
+                    codec: "eac3".to_owned(),
+                    language: "jpn".to_owned(),
+                    title: String::new(),
+                    fallback_label: String::new(),
+                },
+                ChooseAudioTrackItem {
+                    stream_index: 2,
+                    codec: "eac3".to_owned(),
+                    language: "eng".to_owned(),
+                    title: "Commentary".to_owned(),
+                    fallback_label: String::new(),
+                },
+                ChooseAudioTrackItem {
+                    stream_index: 3,
+                    codec: String::new(),
+                    language: String::new(),
+                    title: String::new(),
+                    fallback_label: "Fallback Track Label".to_owned(),
+                },
+            ],
+            selected_idx: 0,
+        };
+
+        let st = Rc::new(RefCell::new((
+            host,
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        let st_ui = Rc::clone(&st);
+        let cat_c = cat.clone();
+        let pal_c = pal.clone();
+        let cmds_c = CommandRegistry::new_default();
+        let fonts_c = fonts.clone();
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(460.0, 240.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts_c.clone());
+                    inited = true;
+                }
+                let mut g = st_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last) = *g;
+                if let Some(act) = show_active_dialog(ui, h, s, &cmds_c, None, &pal_c, &cat_c) {
+                    *last = Some(act);
+                }
+            });
+        harness.run();
+        assert!(harness.query_by_label("Track 01: eac3 - [jpn]").is_some());
+        assert!(
+            harness
+                .query_by_label("Track 02: eac3 - [eng] - Commentary")
+                .is_some()
+        );
+        assert!(harness.query_by_label("Fallback Track Label").is_some());
+
+        // ArrowDown + Enter confirms Track 02 (stream_index 2).
+        harness.key_press(egui::Key::ArrowDown);
+        harness.run();
+        assert_eq!(st.borrow().0.choose_audio_track.selected_idx, 1);
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(st.borrow().2, Some(DialogAction::ConfirmAudioTrack(2)));
+        assert_eq!(st.borrow().0.open, None);
+
+        // Esc emits CancelAudioTrack and closes dialog.
+        {
+            let mut g = st.borrow_mut();
+            g.0.open = Some(ActiveDialog::ChooseAudioTrack);
+            g.0.choose_audio_track.selected_idx = 0;
+            g.2 = None;
+        }
+        harness.run();
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert_eq!(st.borrow().2, Some(DialogAction::CancelAudioTrack));
+        assert_eq!(st.borrow().0.open, None);
+    }
+
+    #[test]
+    fn custom_aspect_ratio_parses_decimals_and_ratios_and_rejects_invalid_values() {
+        assert!((parse_custom_aspect_ratio("2.39").expect("2.39") - 2.39).abs() < 1e-6);
+        assert!((parse_custom_aspect_ratio("16:9").expect("16:9") - (16.0 / 9.0)).abs() < 1e-6);
+        assert!((parse_custom_aspect_ratio("21/9").expect("21/9") - (21.0 / 9.0)).abs() < 1e-6);
+        assert_eq!(parse_custom_aspect_ratio("0"), None);
+        assert_eq!(parse_custom_aspect_ratio("-16:9"), None);
+        assert_eq!(parse_custom_aspect_ratio("abc"), None);
+        assert_eq!(parse_custom_aspect_ratio("16:0"), None);
     }
 }

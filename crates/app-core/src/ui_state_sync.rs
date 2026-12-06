@@ -259,6 +259,15 @@ fn hash_str(mut h: u64, s: &str) -> u64 {
     hash_u64(h, 0xFF)
 }
 
+#[inline]
+fn hash_path_list(mut h: u64, paths: &[std::path::PathBuf]) -> u64 {
+    h = hash_u64(h, paths.len() as u64);
+    for p in paths {
+        h = hash_str(h, &p.to_string_lossy());
+    }
+    h
+}
+
 fn hash_json_value(mut h: u64, val: &serde_json::Value) -> u64 {
     match val {
         serde_json::Value::Null => hash_u64(h, 0),
@@ -345,6 +354,7 @@ impl EditorApp {
         let prev_link = self.shell.audio.link_zoom_volume;
         let prev_spectrum = self.shell.audio.spectrum_mode;
         let prev_gpu_spectrum = self.shell.audio.use_gpu_spectrum;
+        let prev_gpu_target_format = self.shell.audio.gpu_target_format;
         let prev_auto_commit = self.shell.audio.auto_commit;
         let prev_auto_snap = self.shell.audio.auto_snap_keyframes;
         let prev_snap_lines = self.shell.audio.snap_to_lines;
@@ -357,6 +367,7 @@ impl EditorApp {
         self.shell.audio.link_zoom_volume = prev_link;
         self.shell.audio.spectrum_mode = prev_spectrum;
         self.shell.audio.use_gpu_spectrum = prev_gpu_spectrum;
+        self.shell.audio.gpu_target_format = prev_gpu_target_format;
         self.shell.audio.auto_commit = prev_auto_commit;
         self.shell.audio.auto_snap_keyframes = prev_auto_snap;
         self.shell.audio.snap_to_lines = prev_snap_lines;
@@ -466,6 +477,10 @@ impl EditorApp {
         for p in &self.shell.file_menu.recent_files {
             h = hash_str(h, &p.to_string_lossy());
         }
+        h = hash_path_list(h, &self.shell.file_menu.recent_videos);
+        h = hash_path_list(h, &self.shell.file_menu.recent_timecodes);
+        h = hash_path_list(h, &self.shell.file_menu.recent_keyframes);
+        h = hash_path_list(h, &self.shell.file_menu.recent_audios);
         h = hash_str(h, &self.shell.settings.general.language);
         h = hash_u64(h, u64::from(app_s.general.undo_levels));
         h = hash_u64(h, u64::from(app_s.general.undo_memory_mb));
@@ -600,7 +615,40 @@ impl EditorApp {
         self.shell.sort_dialog.reverse = u.sort_reverse;
         self.shell.sort_dialog.selected_only = u.sort_selected_only;
 
+        self.restore_recent_and_hotkey_overrides();
         self.restore_export_options();
+
+        self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
+        self.ui_state_persist.dirty_since = None;
+    }
+
+    fn restore_recent_and_hotkey_overrides(&mut self) {
+        let u = &self.shell.settings.ui_state;
+        self.shell.file_menu.recent_videos = u
+            .recent_videos
+            .iter()
+            .filter(|s| !s.starts_with("?dummy:"))
+            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .map(PathBuf::from)
+            .collect();
+        self.shell.file_menu.recent_timecodes = u
+            .recent_timecodes
+            .iter()
+            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .map(PathBuf::from)
+            .collect();
+        self.shell.file_menu.recent_keyframes = u
+            .recent_keyframes
+            .iter()
+            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .map(PathBuf::from)
+            .collect();
+        self.shell.file_menu.recent_audios = u
+            .recent_audios
+            .iter()
+            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .map(PathBuf::from)
+            .collect();
         if let Some(arr) = self
             .shell
             .settings
@@ -637,9 +685,6 @@ impl EditorApp {
         } else {
             self.shell.commands.reset_to_defaults();
         }
-
-        self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
-        self.ui_state_persist.dirty_since = None;
     }
 
     /// Snapshots live UI state into `self.shell.settings.ui_state`.
@@ -707,6 +752,37 @@ impl EditorApp {
         u.export_strip_extra_info = ex.clean_info.strip_extra_info_keys;
         u.export_strip_unused_styles = ex.clean_info.strip_unused_styles;
         u.export_strip_comments = ex.clean_info.strip_comments;
+        self.snapshot_recent_and_hotkey_overrides();
+    }
+
+    fn snapshot_recent_and_hotkey_overrides(&mut self) {
+        let fm = &self.shell.file_menu;
+        let u = &mut self.shell.settings.ui_state;
+        u.recent_videos = fm
+            .recent_videos
+            .iter()
+            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.starts_with("?dummy:"))
+            .collect();
+        u.recent_timecodes = fm
+            .recent_timecodes
+            .iter()
+            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        u.recent_keyframes = fm
+            .recent_keyframes
+            .iter()
+            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        u.recent_audios = fm
+            .recent_audios
+            .iter()
+            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         if self.shell.file_menu.recent_files.is_empty() {
             self.shell.settings.unknown.remove("file_menu_recent_files");
         } else {

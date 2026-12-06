@@ -19,8 +19,8 @@ pub struct DummyVideoConfig {
 impl Default for DummyVideoConfig {
     fn default() -> Self {
         Self {
-            width: 1280,
-            height: 720,
+            width: 1920,
+            height: 1080,
             fps: 24_000.0 / 1_001.0,
             frame_count: 4_000,
             color_rgb: [47, 165, 254],
@@ -113,9 +113,73 @@ pub enum DummyVideoAction {
 }
 
 const RES_PRESETS: &[(u32, u32, &str, &str)] = &[
-    (1280, 720, "dlg-dummy-preset-720p", "720p (1280x720)"),
-    (1920, 1080, "dlg-dummy-preset-1080p", "1080p (1920x1080)"),
-    (3840, 2160, "dlg-dummy-preset-4k", "4K (3840x2160)"),
+    (
+        640,
+        480,
+        "dlg-dummy-preset-sd-full",
+        "640×480 (SD fullscreen)",
+    ),
+    (
+        704,
+        480,
+        "dlg-dummy-preset-sd-ana",
+        "704×480 (SD anamorphic)",
+    ),
+    (
+        640,
+        360,
+        "dlg-dummy-preset-sd-wide360",
+        "640×360 (SD widescreen)",
+    ),
+    (
+        704,
+        396,
+        "dlg-dummy-preset-sd-wide396",
+        "704×396 (SD widescreen)",
+    ),
+    (
+        640,
+        352,
+        "dlg-dummy-preset-sd-mod352",
+        "640×352 (SD widescreen MOD16)",
+    ),
+    (
+        704,
+        400,
+        "dlg-dummy-preset-sd-mod400",
+        "704×400 (SD widescreen MOD16)",
+    ),
+    (
+        1024,
+        576,
+        "dlg-dummy-preset-superpal",
+        "1024×576 (SuperPAL widescreen)",
+    ),
+    (1280, 720, "dlg-dummy-preset-720p", "1280×720 (HD 720p)"),
+    (
+        1920,
+        1080,
+        "dlg-dummy-preset-1080p",
+        "1920×1080 (FHD 1080p)",
+    ),
+    (
+        2560,
+        1440,
+        "dlg-dummy-preset-1440p",
+        "2560×1440 (QHD 1440p)",
+    ),
+    (
+        3840,
+        2160,
+        "dlg-dummy-preset-4k",
+        "3840×2160 (4K UHD 2160p)",
+    ),
+    (
+        1080,
+        1920,
+        "dlg-dummy-preset-vertical",
+        "1080×1920 (FHD vertical)",
+    ),
 ];
 
 const FPS_PRESETS: &[(f64, &str)] = &[
@@ -208,7 +272,7 @@ fn render_dummy_res_and_fps(ui: &mut Ui, state: &mut DummyVideoDialogState, cata
     }
     ui.horizontal(|ui| {
         ComboBox::from_id_salt("dummy_res_preset")
-            .width(134.0)
+            .width(245.0)
             .selected_text(state.res_label_buf.as_str())
             .show_ui(ui, |ui| {
                 for &(w, h, key, fallback) in RES_PRESETS {
@@ -426,5 +490,26 @@ mod tests {
         assert_ne!(state.fps_label_buf, "");
         assert_ne!(state.dur_msg_buf, "");
         assert_eq!(state, reference);
+    }
+
+    #[test]
+    fn dummy_video_defaults_to_1080p_and_exposes_all_12_aegisub_presets() {
+        let cfg = DummyVideoConfig::default();
+        assert_eq!((cfg.width, cfg.height), (1920, 1080));
+        assert_eq!(RES_PRESETS.len(), 12);
+        assert_eq!((RES_PRESETS[0].0, RES_PRESETS[0].1), (640, 480));
+        assert_eq!((RES_PRESETS[11].0, RES_PRESETS[11].1), (1080, 1920));
+
+        let catalog = i18n_catalog::Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut buf = String::new();
+        for &(w, h, key, fallback) in RES_PRESETS {
+            let dummy = DummyVideoConfig {
+                width: w,
+                height: h,
+                ..DummyVideoConfig::default()
+            };
+            fill_res_preset_label(dummy, &catalog, &mut buf);
+            assert_eq!(buf, catalog.get(key).unwrap_or(fallback));
+        }
     }
 }

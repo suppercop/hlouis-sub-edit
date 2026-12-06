@@ -706,25 +706,27 @@ fn render_storage_group(
                         .min_scrolled_height(236.0)
                         .max_height(236.0)
                         .show(ui, |ui| {
-                            if let Some(cat) = state.active_catalog_ref() {
-                                for (i, st) in cat.styles.iter().enumerate() {
-                                    let sel = state.selected_storage == Some(i);
-                                    let mut resp = ui.selectable_label(sel, st.name());
-                                    if resp.hovered() {
-                                        resp = resp.on_hover_text(format!(
-                                            "{} {:.0}pt",
-                                            st.fontname(),
-                                            st.fontsize()
-                                        ));
-                                    }
-                                    if resp.clicked() {
-                                        clicked_storage = Some(i);
-                                    }
-                                    if resp.double_clicked() {
-                                        double_clicked_storage = Some(i);
+                            ui.vertical(|ui| {
+                                if let Some(cat) = state.active_catalog_ref() {
+                                    for (i, st) in cat.styles.iter().enumerate() {
+                                        let sel = state.selected_storage == Some(i);
+                                        let mut resp = ui.selectable_label(sel, st.name());
+                                        if resp.hovered() {
+                                            resp = resp.on_hover_text(format!(
+                                                "{} {:.0}pt",
+                                                st.fontname(),
+                                                st.fontsize()
+                                            ));
+                                        }
+                                        if resp.clicked() {
+                                            clicked_storage = Some(i);
+                                        }
+                                        if resp.double_clicked() {
+                                            double_clicked_storage = Some(i);
+                                        }
                                     }
                                 }
-                            }
+                            });
                         });
                 });
             });
@@ -985,69 +987,71 @@ fn render_script_group(
                         .min_scrolled_height(list_h - 10.0)
                         .max_height(list_h - 10.0)
                         .show(ui, |ui| {
-                            for (i, st) in script_styles.iter().enumerate() {
-                                let sel = state.selected_script == Some(i);
-                                let resp = ui.selectable_label(sel, st.name());
-                                if resp.hovered() {
-                                    let used = script
-                                        .events()
-                                        .filter(|ev| ev.style() == st.name())
-                                        .count();
-                                    size_buf.clear();
-                                    let _ = write!(size_buf, "{:.0}", st.fontsize());
-                                    tip_buf.clear();
-                                    if used == 0 {
-                                        if !catalog.format_into(
-                                            "dlg-styles-row-unused",
-                                            &[
-                                                ("name", st.name()),
-                                                ("font", st.fontname()),
-                                                ("size", &size_buf),
-                                            ],
-                                            &mut tip_buf,
-                                        ) {
-                                            let _ = write!(
-                                                tip_buf,
-                                                "{}  ({} {}pt, unused)",
-                                                st.name(),
-                                                st.fontname(),
-                                                size_buf
-                                            );
+                            ui.vertical(|ui| {
+                                for (i, st) in script_styles.iter().enumerate() {
+                                    let sel = state.selected_script == Some(i);
+                                    let resp = ui.selectable_label(sel, st.name());
+                                    if resp.hovered() {
+                                        let used = script
+                                            .events()
+                                            .filter(|ev| ev.style() == st.name())
+                                            .count();
+                                        size_buf.clear();
+                                        let _ = write!(size_buf, "{:.0}", st.fontsize());
+                                        tip_buf.clear();
+                                        if used == 0 {
+                                            if !catalog.format_into(
+                                                "dlg-styles-row-unused",
+                                                &[
+                                                    ("name", st.name()),
+                                                    ("font", st.fontname()),
+                                                    ("size", &size_buf),
+                                                ],
+                                                &mut tip_buf,
+                                            ) {
+                                                let _ = write!(
+                                                    tip_buf,
+                                                    "{}  ({} {}pt, unused)",
+                                                    st.name(),
+                                                    st.fontname(),
+                                                    size_buf
+                                                );
+                                            }
+                                        } else {
+                                            count_buf.clear();
+                                            let _ = write!(count_buf, "{used}");
+                                            if !catalog.format_into(
+                                                "dlg-styles-row-used",
+                                                &[
+                                                    ("name", st.name()),
+                                                    ("font", st.fontname()),
+                                                    ("size", &size_buf),
+                                                    ("count", &count_buf),
+                                                ],
+                                                &mut tip_buf,
+                                            ) {
+                                                let _ = write!(
+                                                    tip_buf,
+                                                    "{}  ({} {}pt, {used} lines)",
+                                                    st.name(),
+                                                    st.fontname(),
+                                                    size_buf
+                                                );
+                                            }
                                         }
-                                    } else {
-                                        count_buf.clear();
-                                        let _ = write!(count_buf, "{used}");
-                                        if !catalog.format_into(
-                                            "dlg-styles-row-used",
-                                            &[
-                                                ("name", st.name()),
-                                                ("font", st.fontname()),
-                                                ("size", &size_buf),
-                                                ("count", &count_buf),
-                                            ],
-                                            &mut tip_buf,
-                                        ) {
-                                            let _ = write!(
-                                                tip_buf,
-                                                "{}  ({} {}pt, {used} lines)",
-                                                st.name(),
-                                                st.fontname(),
-                                                size_buf
-                                            );
-                                        }
+                                        let _ = resp.clone().on_hover_text(tip_buf.as_str());
                                     }
-                                    let _ = resp.clone().on_hover_text(tip_buf.as_str());
+                                    if resp.clicked() {
+                                        state.selected_script = Some(i);
+                                    }
+                                    if resp.double_clicked() {
+                                        state.selected_script = Some(i);
+                                        *action = StyleManagerUiAction::OpenScriptStyleEditor(
+                                            st.name().to_owned(),
+                                        );
+                                    }
                                 }
-                                if resp.clicked() {
-                                    state.selected_script = Some(i);
-                                }
-                                if resp.double_clicked() {
-                                    state.selected_script = Some(i);
-                                    *action = StyleManagerUiAction::OpenScriptStyleEditor(
-                                        st.name().to_owned(),
-                                    );
-                                }
-                            }
+                            });
                         });
                 });
             });
@@ -1550,7 +1554,7 @@ pub fn show_styles_manager(
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
     let help_lbl = catalog.get("btn-help").unwrap_or("Help");
     let [close_c, help_c] =
-        ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true), (help_lbl, true, false)]);
+        ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, false), (help_lbl, true, false)]);
     if help_c {
         action = StyleManagerUiAction::Help;
     } else if close_c {
@@ -1759,5 +1763,54 @@ mod tests {
             *emitted.borrow(),
             Some(StyleManagerUiAction::Help)
         ));
+    }
+
+    #[test]
+    fn styles_manager_lists_stack_vertically_and_close_is_neutral() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use i18n_catalog::Locale;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: ScriptA,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: ScriptB,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let mut state = StyleManagerState::new_in_memory();
+        let template_style = script.styles().next().cloned().expect("script style");
+        let mut st1 = template_style.clone();
+        st1.set_name("StoreA");
+        let mut st2 = template_style;
+        st2.set_name("StoreB");
+        if let Some(c) = state.active_catalog_mut() {
+            c.styles = vec![st1, st2];
+        }
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(720.0, 475.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_styles_manager(ui, &mut state, &script, &cat);
+            });
+        harness.run();
+
+        let store_a = harness.get_by_label("StoreA").rect();
+        let store_b = harness.get_by_label("StoreB").rect();
+        assert!(
+            (store_a.min.x - store_b.min.x).abs() < 1.0 && store_b.min.y > store_a.min.y,
+            "storage styles must stack vertically: StoreA={store_a:?} StoreB={store_b:?}"
+        );
+        let script_a = harness.get_by_label("ScriptA").rect();
+        let script_b = harness.get_by_label("ScriptB").rect();
+        assert!(
+            (script_a.min.x - script_b.min.x).abs() < 1.0 && script_b.min.y > script_a.min.y,
+            "script styles must stack vertically: ScriptA={script_a:?} ScriptB={script_b:?}"
+        );
+
+        let close_rect = harness.get_by_label("Close").rect();
+        let help_rect = harness.get_by_label("Help").rect();
+        assert!(close_rect.is_positive() && help_rect.is_positive());
+        assert!(close_rect.max.x < help_rect.min.x);
     }
 }

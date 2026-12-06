@@ -52,6 +52,10 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && u.audio_link_zoom_volume
         && u.grid_column_widths.is_none()
         && u.layout_view_mode.is_empty()
+        && u.recent_videos.is_empty()
+        && u.recent_timecodes.is_empty()
+        && u.recent_keyframes.is_empty()
+        && u.recent_audios.is_empty()
         && u.sort_key.as_bytes() == b"Start"
         && u.export_format.as_bytes() == b"Ass"
         && u.export_fps_mode.as_bytes() == b"CfrToCfr"
@@ -149,7 +153,7 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && !s.video.idle_preindex_siblings
         && !s.video.scene_detection
         && s.video.hdr_mode.is_auto()
-        && s.video.deinterlace_mode.is_auto()
+        && s.video.deinterlace_mode.is_off()
         && s.timing.enable_lead_in
         && s.timing.enable_lead_out
         && s.timing.enable_adjacent
@@ -169,6 +173,23 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && is_default_wave2_tail(s)
         && is_default_ui_state(&s.ui_state)
         && is_default_strings_and_automation(s)
+}
+
+fn push_ui_recent_array(out: &mut String, name: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str(",\n    \"");
+    out.push_str(name);
+    out.push_str("\": [\n");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(",\n");
+        }
+        out.push_str("      ");
+        push_str_json(out, item);
+    }
+    out.push_str("\n    ]");
 }
 
 #[inline]
@@ -507,7 +528,7 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
         });
         out.push('"');
     }
-    if !s.video.deinterlace_mode.is_auto() {
+    if !s.video.deinterlace_mode.is_off() {
         out.push_str(",\n    \"deinterlace_mode\": \"");
         out.push_str(match s.video.deinterlace_mode {
             DeinterlaceMode::Auto => "Auto",
@@ -700,6 +721,10 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
             out.push_str(",\n    \"layout_view_mode\": ");
             push_str_json(&mut out, &s.ui_state.layout_view_mode);
         }
+        push_ui_recent_array(&mut out, "recent_videos", &s.ui_state.recent_videos);
+        push_ui_recent_array(&mut out, "recent_timecodes", &s.ui_state.recent_timecodes);
+        push_ui_recent_array(&mut out, "recent_keyframes", &s.ui_state.recent_keyframes);
+        push_ui_recent_array(&mut out, "recent_audios", &s.ui_state.recent_audios);
         out.push_str("\n  }");
     }
 

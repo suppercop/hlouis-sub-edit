@@ -1799,24 +1799,19 @@ pub fn show_video_panel(
             state.auto_scroll_video = !state.auto_scroll_video;
         }
 
-        let speed_w = 52.0;
-        let second_sub_w = if state.second_sub_switch_visible {
-            40.0
+        let gap = ui.spacing().item_spacing.x;
+        let combo_w = 62.0_f32;
+        let second_sub_w = 40.0_f32;
+        let right_controls_w = if state.second_sub_switch_visible {
+            second_sub_w + gap
         } else {
             0.0
-        };
-        let zoom_w = 58.0;
-        // Keep time and offset readouts compact (time ~124px, offset ~114px) on wide panels
-        // and shrink proportionally on very narrow panes so Speed & Zoom never get clipped.
-        let avail_boxes = (ui.available_width() - zoom_w - speed_w - second_sub_w - 16.0).max(88.0);
-        let (time_w, offset_w, trailing_gap) = if avail_boxes >= 244.0 {
-            let tw = 124.0_f32;
-            let ow = 114.0_f32;
-            (tw, ow, (avail_boxes - tw - ow).max(0.0))
-        } else {
-            let tw = (avail_boxes * 0.52).max(44.0);
-            (tw, (avail_boxes - tw).max(44.0), 0.0)
-        };
+        } + combo_w
+            + gap
+            + combo_w;
+        let boxes_total_w = (ui.available_width() - right_controls_w - gap).max(88.0);
+        let each_box_w = ((boxes_total_w - gap) * 0.5).floor().max(44.0);
+        let box_h = ui.spacing().interact_size.y.max(18.0);
 
         let can_seek = supplier.total_frames() > 1;
         let cur_ms = pb.current_time_ms();
@@ -1852,13 +1847,21 @@ pub fn show_video_panel(
             let _ = write!(state.offset_buf, "{from_start:+}ms; {to_end:+}ms");
             state.last_readout_key = Some(rkey);
         }
-        let tf_resp = ui.add_enabled(
-            can_seek,
-            egui::TextEdit::singleline(&mut state.frame_time_buf)
-                .id(time_box_id)
-                .font(FontId::proportional(11.0))
-                .desired_width(time_w),
-        );
+        let tf_resp = ui
+            .allocate_ui_with_layout(
+                Vec2::new(each_box_w, box_h),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add_enabled(
+                        can_seek,
+                        egui::TextEdit::singleline(&mut state.frame_time_buf)
+                            .id(time_box_id)
+                            .font(FontId::proportional(11.0))
+                            .desired_width(f32::INFINITY),
+                    )
+                },
+            )
+            .inner;
         tf_resp
             .widget_info(|| WidgetInfo::labeled(Role::TextInput, can_seek, "Video time and frame"));
         let tf_resp = if state.is_approximate() {
@@ -1882,12 +1885,19 @@ pub fn show_video_panel(
             state.last_readout_key = None;
         }
 
-        ui.add_enabled(
-            false,
-            egui::TextEdit::singleline(&mut state.offset_buf)
-                .font(FontId::proportional(11.0))
-                .desired_width(offset_w),
+        ui.allocate_ui_with_layout(
+            Vec2::new(each_box_w, box_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.add_enabled(
+                    false,
+                    egui::TextEdit::singleline(&mut state.offset_buf)
+                        .font(FontId::proportional(11.0))
+                        .desired_width(f32::INFINITY),
+                )
+            },
         )
+        .inner
         .on_hover_text("Offset from active line start / end")
         .widget_info(|| {
             WidgetInfo::labeled(
@@ -1896,10 +1906,6 @@ pub fn show_video_panel(
                 "Offset from active line start / end",
             )
         });
-
-        if trailing_gap > 0.0 {
-            ui.add_space(trailing_gap);
-        }
 
         if state.second_sub_switch_visible {
             let active = state.show_second_sub_on_video;
@@ -1922,7 +1928,7 @@ pub fn show_video_panel(
             let btn = egui::Button::new(RichText::new(label).size(10.5).color(text_col))
                 .fill(bg)
                 .stroke(Stroke::new(1.0, border_col))
-                .min_size(Vec2::new(second_sub_w - 4.0, 18.0));
+                .min_size(Vec2::new(second_sub_w, 18.0));
             if ui
                 .add(btn)
                 .on_hover_text("Switch video subtitle preview (Main / 2nd)")
@@ -1936,7 +1942,7 @@ pub fn show_video_panel(
 
         let speed_text = format_speed_combo(state.playback_speed, &mut state.speed_buf);
         let speed_combo = egui::ComboBox::from_id_salt("video_playback_speed_combo")
-            .width(speed_w)
+            .width(combo_w)
             .selected_text(RichText::new(speed_text).small())
             .show_ui(ui, |ui| {
                 for &(spd, lbl) in PLAYBACK_SPEED_PRESETS {
@@ -1980,8 +1986,9 @@ pub fn show_video_panel(
         } else {
             format_zoom_tenths(state.zoom_tenths)
         };
-        egui::ComboBox::from_id_salt("video_zoom_combo")
-            .width(zoom_w)
+        let zoom_a11y_val = zoom_text.clone();
+        let zoom_combo = egui::ComboBox::from_id_salt("video_zoom_combo")
+            .width(combo_w)
             .selected_text(RichText::new(zoom_text).small())
             .show_ui(ui, |ui| {
                 if ui
@@ -2004,6 +2011,13 @@ pub fn show_video_panel(
                     }
                 }
             });
+        if ui.ctx().has_accesskit_node(egui::accesskit_root_id()) {
+            ui.ctx()
+                .accesskit_node_builder(zoom_combo.response.id, |node| {
+                    node.set_label("Zoom");
+                    node.set_value(zoom_a11y_val.as_ref());
+                });
+        }
     });
 
     action
@@ -3317,5 +3331,60 @@ mod tests {
             (w / h - (400.0 / 120.0)).abs() < 0.05,
             "Ctrl drag must keep quad aspect ratio: w={w}, h={h}"
         );
+    }
+
+    #[test]
+    fn w12_bottom_row_equal_readouts_equal_combos_and_zero_dead_gap() {
+        use egui_kittest::kittest::Queryable as _;
+
+        for panel_w in [900.0_f32, 420.0_f32] {
+            let mut state = VideoPanelState::new(1280, 720);
+            let sup = DummySupplier::new();
+            let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+            let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+            let pal = theme::palette(ThemeSpec::Dark);
+            let cat = Catalog::for_locale(Locale::En);
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(panel_w, 420.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                });
+            harness.run_steps(2);
+
+            let time_rect = harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, "Video time and frame")
+                .rect();
+            let offset_rect = harness
+                .get_by_role_and_label(
+                    egui::accesskit::Role::TextInput,
+                    "Offset from active line start / end",
+                )
+                .rect();
+            let speed_rect = harness
+                .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Playback Speed")
+                .rect();
+            let zoom_rect = harness
+                .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Zoom")
+                .rect();
+
+            assert!(
+                (speed_rect.width() - zoom_rect.width()).abs() <= 0.5,
+                "panel_w={panel_w}: speed width ({}) != zoom width ({})",
+                speed_rect.width(),
+                zoom_rect.width()
+            );
+            assert!(
+                (time_rect.width() - offset_rect.width()).abs() <= 1.0,
+                "panel_w={panel_w}: time width ({}) != offset width ({})",
+                time_rect.width(),
+                offset_rect.width()
+            );
+            assert!(
+                speed_rect.left() - offset_rect.right() <= 6.0,
+                "panel_w={panel_w}: dead gap too large ({})",
+                speed_rect.left() - offset_rect.right()
+            );
+        }
     }
 }

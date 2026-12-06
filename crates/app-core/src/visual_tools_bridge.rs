@@ -8,10 +8,11 @@ use document::CommitType;
 use edit_ops::visual::{
     MoveDragTarget, Point2, RectClipSpec, ScriptCoords, VisualEditOp, apply_perspective_tags_into,
     apply_vector_clip_tag_into, apply_visual_op_into, build_visual_edit_command,
-    evaluate_visual_state_with_text, solve_perspective_quad,
+    evaluate_visual_state_with_text, solve_perspective_quad, upsert_tag_replacing_into,
 };
 use ui_video::{
-    ActiveVisualTool, OverlayMoveTarget, VectorClipMode, VectorClipPath, VisualOverlayEvent,
+    ActiveVisualTool, EyedropperTarget, OverlayMoveTarget, VectorClipMode, VectorClipPath,
+    VisualOverlayEvent,
 };
 
 type FastOverlayKey = (Option<usize>, u64, u32, u64, u64, u64);
@@ -352,6 +353,7 @@ pub fn sync_video_overlay_from_doc(app: &mut EditorApp) {
 /// Performs zero work and zero allocations on frames with no pending visual overlay events.
 #[allow(clippy::too_many_lines)]
 pub fn process_pending_visual_events(app: &mut EditorApp) {
+    process_eyedropper_pick(app);
     if app.shell.video.overlay.pending_events.is_empty() {
         return;
     }
@@ -536,6 +538,66 @@ pub fn process_pending_visual_events(app: &mut EditorApp) {
     let mut reused = events;
     reused.clear();
     app.shell.video.overlay.pending_events = reused;
+}
+
+fn process_eyedropper_pick(app: &mut EditorApp) {
+    let Some(pick) = app.shell.video.last_eyedropper_pick.take() else {
+        return;
+    };
+    if pick.target == EyedropperTarget::Clipboard {
+        app.clipboard.clone_from(&pick.ass_bgr);
+        app.shell.pending_copy_text = Some(pick.ass_bgr.clone());
+        app.notify_status(format!(
+            "Copied eyedropper color {} ({})",
+            pick.ass_bgr, pick.hex_rgb
+        ));
+        return;
+    }
+
+    let (tag_name, also_remove, desc) = match pick.target {
+        EyedropperTarget::Primary => (r"\c", Some(r"\1c"), "eyedropper primary color"),
+        EyedropperTarget::Outline => (r"\3c", None, "eyedropper outline color"),
+        EyedropperTarget::Shadow => (r"\4c", None, "eyedropper shadow color"),
+        EyedropperTarget::Clipboard => unreachable!(),
+    };
+    let mut tag_val = String::with_capacity(tag_name.len() + pick.ass_bgr.len() + 1);
+    tag_val.push_str(tag_name);
+    tag_val.push_str(&pick.ass_bgr);
+
+    if let Err(err) = app.shell.doc.flush_amend() {
+        app.notify_error(format!("Eyedropper edit flush failed: {err}"));
+        return;
+    }
+    let mut baselines = Vec::new();
+    let _ = collect_target_baselines(app, &mut baselines);
+    let mut edits = Vec::with_capacity(baselines.len());
+    let mut scratch = String::with_capacity(128);
+    for (idx, before) in &baselines {
+        upsert_tag_replacing_into(before, tag_name, also_remove, &tag_val, None, &mut scratch);
+        if scratch != *before {
+            edits.push(ass_core::EditCommand::ModifyEventText {
+                index: *idx,
+                before: before.clone(),
+                after: scratch.clone(),
+            });
+        }
+    }
+    if !edits.is_empty() {
+        let cmd = if edits.len() == 1 {
+            edits.swap_remove(0)
+        } else {
+            ass_core::EditCommand::Batch(edits)
+        };
+        if let Err(err) = app.commit_and_sync(desc, cmd, CommitType::TEXT) {
+            app.notify_error(format!("Eyedropper edit failed: {err}"));
+            return;
+        }
+        app.visual_drag.last_fast_key = None;
+        app.visual_drag.last_synced_key = None;
+    }
+    app.clipboard.clone_from(&pick.hex_rgb);
+    app.shell.pending_copy_text = Some(pick.hex_rgb.clone());
+    app.notify_status(format!("Picked {} ({})", pick.hex_rgb, tag_val));
 }
 
 fn collect_target_baselines(app: &EditorApp, out: &mut Vec<(usize, String)>) -> Option<usize> {
