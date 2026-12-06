@@ -168,6 +168,12 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && s.spellcheck.user_dictionary.is_empty()
         && is_default_wave2_tail(s)
         && is_default_ui_state(&s.ui_state)
+        && is_default_strings_and_automation(s)
+}
+
+#[inline]
+fn is_default_strings_and_automation(s: &AppSettings) -> bool {
+    s.automation.is_default()
         && s.general.language.as_bytes() == b"en_US"
         && s.appearance.grid_font_face.as_bytes() == b"Tahoma"
         && s.appearance.edit_box_font_face.as_bytes() == b"Consolas"
@@ -737,6 +743,42 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
             }
             out.push_str("\n  ]");
         }
+    }
+
+    if !s.automation.is_default() {
+        out.push_str(",\n  \"automation\": {\n    \"autoload_dirs\": ");
+        if s.automation.autoload_dirs.is_empty() {
+            out.push_str("[]");
+        } else {
+            out.push_str("[\n");
+            for (idx, d) in s.automation.autoload_dirs.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str("      ");
+                push_str_json(&mut out, d);
+            }
+            out.push_str("\n    ]");
+        }
+        out.push_str(",\n    \"extra_scripts\": ");
+        if s.automation.extra_scripts.is_empty() {
+            out.push_str("[]");
+        } else {
+            out.push_str("[\n");
+            for (idx, p) in s.automation.extra_scripts.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str("      ");
+                push_str_json(&mut out, p);
+            }
+            out.push_str("\n    ]");
+        }
+        out.push_str(",\n    \"trace_level\": ");
+        push_u64(&mut out, u64::from(s.automation.trace_level));
+        out.push_str(",\n    \"safe_sandbox\": ");
+        push_bool(&mut out, s.automation.safe_sandbox);
+        out.push_str("\n  }");
     }
 
     for (k, v) in &s.unknown {

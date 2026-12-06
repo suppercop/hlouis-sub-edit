@@ -7,6 +7,7 @@
 #![allow(clippy::cast_precision_loss, clippy::missing_errors_doc)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod automation_bridge;
 pub mod bench_scenarios;
 mod dialogs_exec;
 pub mod dialogs_extra_bridge;
@@ -207,6 +208,7 @@ pub struct EditorApp {
     pub(crate) second_sub_range_sync_key: Option<(Option<usize>, u64, u64)>,
     pub(crate) last_open_dialog: Option<ActiveDialog>,
     pub(crate) pending_post_open: Option<PendingPostOpen>,
+    pub automation: automation_bridge::AutomationState,
 }
 
 impl EditorApp {
@@ -286,6 +288,7 @@ impl EditorApp {
             second_sub_range_sync_key: None,
             last_open_dialog: None,
             pending_post_open: None,
+            automation: automation_bridge::AutomationState::default(),
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -358,6 +361,7 @@ impl EditorApp {
             second_sub_range_sync_key: None,
             last_open_dialog: None,
             pending_post_open: None,
+            automation: automation_bridge::AutomationState::default(),
         };
         dialogs_exec::sync_properties_from_script(&mut app);
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
@@ -1270,6 +1274,8 @@ impl EditorApp {
         } else if self.scene_detect.is_active() {
             self.set_scene_detection_enabled(false);
         }
+        self.automation
+            .sync_settings(&self.shell.settings.automation);
     }
 
     /// Re-synchronizes grid, edit box, and style manager lists from `shell.doc`.
@@ -3070,6 +3076,9 @@ impl EditorApp {
         second_sub_bridge::process_post_show(self);
         visual_tools_bridge::process_pending_visual_events(self);
         dialogs_extra_bridge::process_pending_extra_actions(self);
+        if self.shell.automation_menu_opened_this_frame {
+            automation_bridge::on_automation_menu_open(self);
+        }
         self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
         if self.shell.dialogs.open != Some(ActiveDialog::Preferences) {
             self.poll_persist_ui_state(frame_now_ns);

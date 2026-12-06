@@ -273,6 +273,7 @@ dependencies = [
  "ass-tools",
  "audio-peaks",
  "audio-view",
+ "automation4",
  "autosave",
  "commands",
  "criterion",
@@ -294,6 +295,7 @@ dependencies = [
  "karaskel",
  "keyframes",
  "layout",
+ "log-window",
  "mkv-import",
  "mkv-subs",
  "perf-metrics",
@@ -701,6 +703,19 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "automation4"
+version = "0.1.0"
+dependencies = [
+ "ass-core",
+ "criterion",
+ "karaskel",
+ "mlua",
+ "regex",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "autosave"
@@ -5143,6 +5158,7 @@ name = "ui-dialogs"
 version = "0.1.0"
 dependencies = [
  "ass-core",
+ "automation4",
  "commands",
  "criterion",
  "dialogs-model",

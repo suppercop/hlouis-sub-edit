@@ -78,6 +78,7 @@ members = [
     "crates/second-sub",
     "crates/line-class",
     "crates/subtitle-formats",
+    "crates/automation4",
 ]
 
 [workspace.package]

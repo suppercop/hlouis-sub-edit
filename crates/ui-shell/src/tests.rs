@@ -2361,3 +2361,89 @@ fn modal_dialogs_keep_compact_width_on_1920x1080_and_style_manager_resizes() {
         );
     }
 }
+
+#[test]
+fn automation_menu_submenus_commands_and_lua_dialog_cancel() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. Standalone vs hosted command routing.
+    let mut standalone = AppShell::new(ScriptFile::new_default());
+    standalone.execute_command("automation/manager");
+    assert_eq!(
+        standalone.dialogs.open,
+        Some(ui_dialogs::ActiveDialog::AutomationManager)
+    );
+
+    let shell = Rc::new(RefCell::new(AppShell::new(ScriptFile::new_default())));
+    {
+        let mut s = shell.borrow_mut();
+        s.hosted_by_app_core = true;
+        s.automation_macros = vec![
+            AutomationMenuEntry {
+                macro_id: "m1".to_owned(),
+                menu_path: "Tools/Case/Disabled Item".to_owned(),
+                description: "Disabled".to_owned(),
+                enabled: false,
+            },
+            AutomationMenuEntry {
+                macro_id: "m2".to_owned(),
+                menu_path: "Tools/Case/Upper Title".to_owned(),
+                description: "Convert title".to_owned(),
+                enabled: true,
+            },
+        ];
+    }
+
+    let shell_ui = Rc::clone(&shell);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1120.0, 640.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+    assert!(!shell.borrow().automation_menu_opened_this_frame);
+
+    h.get_by_label("Automation").click();
+    h.run();
+    assert!(shell.borrow().automation_menu_opened_this_frame);
+    assert!(h.query_by_label("Automation...").is_some());
+    assert!(h.query_by_label("Template Doctor...").is_some());
+
+    h.get_by_label("Tools").hover();
+    h.run();
+    h.get_by_label("Case").hover();
+    h.run();
+    h.get_by_label("Upper Title").click();
+    h.run();
+
+    {
+        let s = shell.borrow();
+        assert_eq!(s.pending_automation_macro_id.as_deref(), Some("m2"));
+        assert!(
+            s.pending_commands
+                .iter()
+                .any(|c| c == "automation/run_macro")
+        );
+    }
+
+    // 2. Escape on AutomationLuaDialog emits dialog/automation_lua/cancel.
+    {
+        let mut s = shell.borrow_mut();
+        s.pending_commands.clear();
+        s.dialogs.open = Some(ui_dialogs::ActiveDialog::AutomationLuaDialog);
+    }
+    h.run();
+    h.key_press(egui::Key::Escape);
+    h.run();
+    {
+        let s = shell.borrow();
+        assert_eq!(s.dialogs.open, None);
+        assert!(
+            s.pending_commands
+                .iter()
+                .any(|c| c == "dialog/automation_lua/cancel")
+        );
+    }
+}
