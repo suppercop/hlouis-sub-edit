@@ -1053,11 +1053,6 @@ impl HybridVideo {
         self.audio.as_ref()
     }
 
-    /// Mutably borrow the exact `BestSourceAudio` provider once audio indexing has completed.
-    pub fn audio_mut(&mut self) -> Option<&mut BestSourceAudio> {
-        self.audio.as_mut()
-    }
-
     /// Take ownership of the exact `BestSourceAudio` provider once audio indexing has completed.
     pub fn take_audio(&mut self) -> Option<BestSourceAudio> {
         self.audio.take()

@@ -418,17 +418,6 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn bs_quick_get_props(q: *const bs_quick, out: *mut bs_quick_props);
     pub fn bs_quick_get_frame_props(q: *const bs_quick, out: *mut bs_frame_props);
-    pub fn bs_quick_get_frame_rgba(
-        q: *mut bs_quick,
-        n: i64,
-        dst: *mut u8,
-        stride: isize,
-        width: c_int,
-        height: c_int,
-        pts_out: *mut i64,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
     pub fn bs_quick_get_frame_rgba_opt(
         q: *mut bs_quick,
         n: i64,
@@ -497,13 +486,6 @@ unsafe extern "C" {
     pub fn bs_partial_index_strictly_increasing(index: *const bs_partial_index) -> c_int;
     pub fn bs_quick_enable_keyframe_preview(q: *mut bs_quick) -> c_int;
     pub fn bs_quick_last_exact(q: *const bs_quick, frame: i64) -> c_int;
-    pub fn bs_stream_audio_open(
-        path: *const c_char,
-        out: *mut *mut bs_stream_audio,
-        props: *mut bs_audio_props,
-        err: *mut c_char,
-        err_len: usize,
-    ) -> c_int;
     pub fn bs_stream_audio_open_track(
         path: *const c_char,
         track: c_int,

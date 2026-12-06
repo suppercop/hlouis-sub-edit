@@ -734,10 +734,16 @@ fn parse_content_encodings<R: Read + Seek>(
     end: u64,
     out: &mut Vec<ContentEncodingInfo>,
 ) -> Result<bool, MkvError> {
+    const MAX_CONTENT_ENCODINGS: usize = 32;
     let mut is_encrypted = false;
     while let Some(hdr) = reader.read_header(end)? {
         let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
         if hdr.id == id::CONTENT_ENCODING {
+            if out.len() >= MAX_CONTENT_ENCODINGS {
+                return Err(MkvError::InvalidFormat(format!(
+                    "track ContentEncodings count exceeds safety limit ({MAX_CONTENT_ENCODINGS})"
+                )));
+            }
             let mut order = 0u64;
             let mut scope = 1u64; // Default scope = 1 (all frame contents).
             let mut enc_type = 0u64; // Default type = 0 (compression).
@@ -807,6 +813,12 @@ fn parse_content_compression<R: Read + Seek>(
             }
             id::CONTENT_COMP_SETTINGS => {
                 if let Some(sz) = hdr.size {
+                    const MAX_COMP_SETTINGS_BYTES: u64 = 1024 * 1024;
+                    if sz > MAX_COMP_SETTINGS_BYTES {
+                        return Err(MkvError::InvalidFormat(format!(
+                            "ContentCompSettings size {sz} exceeds safety limit ({MAX_COMP_SETTINGS_BYTES})"
+                        )));
+                    }
                     settings = reader.read_bytes(sz)?;
                 }
             }

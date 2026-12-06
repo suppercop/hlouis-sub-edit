@@ -20,6 +20,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
@@ -430,6 +433,198 @@ class RgbaConverter {
         return lut[idx] + (lut[idx + 1] - lut[idx]) * frac;
     }
 
+    static uint16_t ReadU16Le(const uint8_t *p) noexcept {
+        uint16_t v = 0;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+
+    static float FastSqrt1(float x) noexcept {
+        const float v = x > 0.0f ? x : 0.0f;
+#if defined(_M_X64) || defined(__SSE2__)
+        return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(v)));
+#else
+        return std::sqrt(v);
+#endif
+    }
+
+    static void FastSqrt3(float r, float g, float b, float out[3]) noexcept {
+#if defined(_M_X64) || defined(__SSE2__)
+        alignas(16) float tmp[4];
+        const __m128 v = _mm_max_ps(_mm_set_ps(0.0f, b, g, r), _mm_setzero_ps());
+        _mm_store_ps(tmp, _mm_sqrt_ps(v));
+        out[0] = tmp[0];
+        out[1] = tmp[1];
+        out[2] = tmp[2];
+#else
+        out[0] = std::sqrt(std::max(0.0f, r));
+        out[1] = std::sqrt(std::max(0.0f, g));
+        out[2] = std::sqrt(std::max(0.0f, b));
+#endif
+    }
+
+    enum class HdrSrcFormat { Yuv420P8, Nv12, Yuv420P10, Yuv444P16, P010 };
+
+    struct HdrLutParams {
+        const AVFrame *Src;
+        uint8_t *Dst;
+        ptrdiff_t Stride;
+        int Width;
+        int lsb_shift;
+        bool is_dovi5;
+        bool is_hlg;
+        bool use_2020_pri;
+        float inv_max_code;
+        float y_off;
+        float y_scale;
+        float uv_off;
+        float uv_scale;
+        float kr;
+        float kg;
+        float kb;
+        float cr_to_r;
+        float cb_to_b;
+        float cr_to_g;
+        float cb_to_g;
+        float inv_peak;
+    };
+
+    template <HdrSrcFormat FmtKind>
+    void ConvertHdrLutRows(const HdrLutParams &P, int y_begin, int y_end) const noexcept {
+        const AVFrame *Src = P.Src;
+        constexpr bool is_444 = (FmtKind == HdrSrcFormat::Yuv444P16);
+        for (int y = y_begin; y < y_end; ++y) {
+            const int cy = is_444 ? y : (y >> 1);
+            const uint8_t *py = Src->data[0] + static_cast<ptrdiff_t>(y) * Src->linesize[0];
+            const uint8_t *p1 = Src->data[1] + static_cast<ptrdiff_t>(cy) * Src->linesize[1];
+            const uint8_t *p2 =
+                (FmtKind == HdrSrcFormat::Yuv420P8 || FmtKind == HdrSrcFormat::Yuv420P10 || is_444)
+                    ? (Src->data[2] + static_cast<ptrdiff_t>(cy) * Src->linesize[2])
+                    : nullptr;
+            uint8_t *row_out = P.Dst + static_cast<ptrdiff_t>(y) * P.Stride;
+
+            for (int x = 0; x < P.Width; ++x) {
+                const int cx = is_444 ? x : (x >> 1);
+                float ny = 0.0f, ncb = 0.0f, ncr = 0.0f;
+                if constexpr (FmtKind == HdrSrcFormat::Yuv420P8) {
+                    ny = static_cast<float>(py[x]) * P.inv_max_code;
+                    ncb = static_cast<float>(p1[cx]) * P.inv_max_code;
+                    ncr = static_cast<float>(p2[cx]) * P.inv_max_code;
+                } else if constexpr (FmtKind == HdrSrcFormat::Nv12) {
+                    ny = static_cast<float>(py[x]) * P.inv_max_code;
+                    const size_t uv_off_b = static_cast<size_t>(cx) * 2;
+                    ncb = static_cast<float>(p1[uv_off_b]) * P.inv_max_code;
+                    ncr = static_cast<float>(p1[uv_off_b + 1]) * P.inv_max_code;
+                } else if constexpr (FmtKind == HdrSrcFormat::Yuv420P10 || FmtKind == HdrSrcFormat::Yuv444P16) {
+                    ny = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2)) * P.inv_max_code;
+                    ncb = static_cast<float>(ReadU16Le(p1 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                    ncr = static_cast<float>(ReadU16Le(p2 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                } else {
+                    ny = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2) >> P.lsb_shift) * P.inv_max_code;
+                    const size_t uv_off_b = static_cast<size_t>(cx) * 4;
+                    ncb = static_cast<float>(ReadU16Le(p1 + uv_off_b) >> P.lsb_shift) * P.inv_max_code;
+                    ncr = static_cast<float>(ReadU16Le(p1 + uv_off_b + 2) >> P.lsb_shift) * P.inv_max_code;
+                }
+
+                const float y_l = (ny - P.y_off) * P.y_scale;
+                const float cb_l = (ncb - P.uv_off) * P.uv_scale;
+                const float cr_l = (ncr - P.uv_off) * P.uv_scale;
+
+                float r_nits = 0.0f, g_nits = 0.0f, b_nits = 0.0f;
+                if (P.is_dovi5) {
+                    const float i_v = std::clamp(y_l, 0.0f, 1.0f);
+                    const float lp = std::clamp(i_v + 0.097569f * cb_l + 0.205226f * cr_l, 0.0f, 1.0f);
+                    const float mp = std::clamp(i_v - 0.113876f * cb_l + 0.133217f * cr_l, 0.0f, 1.0f);
+                    const float sp = std::clamp(i_v + 0.032615f * cb_l - 0.676887f * cr_l, 0.0f, 1.0f);
+                    const float l = LookupLinear(EotfLut, lp);
+                    const float m = LookupLinear(EotfLut, mp);
+                    const float s = LookupLinear(EotfLut, sp);
+                    r_nits = std::max(0.0f, 3.4366067f * l - 2.5064521f * m + 0.0698454f * s);
+                    g_nits = std::max(0.0f, -0.7913296f * l + 1.9836005f * m - 0.1922709f * s);
+                    b_nits = std::max(0.0f, -0.0259499f * l - 0.0989137f * m + 1.1248636f * s);
+                } else {
+                    const float rp = std::clamp(y_l + P.cr_to_r * cr_l, 0.0f, 1.0f);
+                    const float gp = std::clamp(y_l + P.cb_to_g * cb_l + P.cr_to_g * cr_l, 0.0f, 1.0f);
+                    const float bp = std::clamp(y_l + P.cb_to_b * cb_l, 0.0f, 1.0f);
+                    r_nits = LookupLinear(EotfLut, rp);
+                    g_nits = LookupLinear(EotfLut, gp);
+                    b_nits = LookupLinear(EotfLut, bp);
+                    if (P.is_hlg) {
+                        const float ys = std::clamp(P.kr * r_nits + P.kg * g_nits + P.kb * b_nits, 0.0f, 1.0f);
+                        const float gain = LookupLinear(HlgGainLut, FastSqrt1(ys));
+                        r_nits *= gain;
+                        g_nits *= gain;
+                        b_nits *= gain;
+                    }
+                }
+
+                const float lum = std::max(0.2627f * r_nits + 0.6780f * g_nits + 0.0593f * b_nits, 1e-6f);
+                const float tm_key = FastSqrt1(FastSqrt1(std::min(lum * P.inv_peak, 1.0f)));
+                const float sdr_lum = LookupLinear(ToneNitsLut, tm_key);
+                const float scale = sdr_lum / lum;
+                float rl = r_nits * scale;
+                float gl = g_nits * scale;
+                float bl = b_nits * scale;
+
+                if (P.use_2020_pri) {
+                    const float r7 = 1.6604910f * rl - 0.5876411f * gl - 0.0728499f * bl;
+                    const float g7 = -0.1245505f * rl + 1.1328999f * gl - 0.0083494f * bl;
+                    const float b7 = -0.0181508f * rl - 0.1005789f * gl + 1.1187297f * bl;
+                    rl = r7;
+                    gl = g7;
+                    bl = b7;
+                }
+
+                const float l7 = std::clamp(0.2126f * rl + 0.7152f * gl + 0.0722f * bl, 0.0f, 1.0f);
+                const float min_c = std::min({rl, gl, bl});
+                if (min_c < 0.0f) {
+                    const float desat = std::clamp(l7 / std::max(l7 - min_c, 1e-6f), 0.0f, 1.0f);
+                    rl = l7 + (rl - l7) * desat;
+                    gl = l7 + (gl - l7) * desat;
+                    bl = l7 + (bl - l7) * desat;
+                }
+                const float max_c = std::max({rl, gl, bl});
+                if (max_c > 1.0f) {
+                    const float comp = std::clamp((1.0f - l7) / std::max(max_c - l7, 1e-6f), 0.0f, 1.0f);
+                    rl = l7 + (rl - l7) * comp;
+                    gl = l7 + (gl - l7) * comp;
+                    bl = l7 + (bl - l7) * comp;
+                }
+
+                float s_idx[3];
+                FastSqrt3(std::min(rl, 1.0f), std::min(gl, 1.0f), std::min(bl, 1.0f), s_idx);
+                constexpr float kLutScale = static_cast<float>(kLutSize - 1);
+                row_out[4 * x] = SrgbLut[std::min(static_cast<size_t>(s_idx[0] * kLutScale + 0.5f), kLutSize - 1)];
+                row_out[4 * x + 1] = SrgbLut[std::min(static_cast<size_t>(s_idx[1] * kLutScale + 0.5f), kLutSize - 1)];
+                row_out[4 * x + 2] = SrgbLut[std::min(static_cast<size_t>(s_idx[2] * kLutScale + 0.5f), kLutSize - 1)];
+                row_out[4 * x + 3] = 255;
+            }
+        }
+    }
+
+    template <HdrSrcFormat FmtKind>
+    void RunConvertHdrLutRows(const HdrLutParams &P, int Height) const {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int workers =
+            (Height >= 128 && static_cast<int64_t>(P.Width) * Height >= 65536 && hw > 1)
+                ? static_cast<int>(std::min<unsigned>(hw, 4))
+                : 1;
+        if (workers <= 1) {
+            ConvertHdrLutRows<FmtKind>(P, 0, Height);
+            return;
+        }
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<size_t>(workers - 1));
+        for (int t = 1; t < workers; ++t) {
+            const int y0 = (Height * t) / workers;
+            const int y1 = (Height * (t + 1)) / workers;
+            threads.emplace_back([this, &P, y0, y1]() { ConvertHdrLutRows<FmtKind>(P, y0, y1); });
+        }
+        ConvertHdrLutRows<FmtKind>(P, 0, Height / workers);
+        for (auto &th : threads)
+            th.join();
+    }
+
     void ConvertHdrLut(const AVFrame *F, const bs_frame_props *Meta, int Width, int Height,
                        uint8_t *Dst, ptrdiff_t Stride) {
         const bs_frame_props Props = PopulateFrameProps(F, Meta, nullptr);
@@ -513,107 +708,22 @@ class RgbaConverter {
         const float inv_max_code = 1.0f / max_code;
         const float inv_peak = 1.0f / LutPeakNits;
 
-        for (int y = 0; y < Height; ++y) {
-            const int cy = direct_444p16 ? y : (y >> 1);
-            uint8_t *row_out = Dst + static_cast<ptrdiff_t>(y) * Stride;
-            for (int x = 0; x < Width; ++x) {
-                float ny = 0.0f, ncb = 0.0f, ncr = 0.0f;
-                const int cx = direct_444p16 ? x : (x >> 1);
-                if (direct_420p8) {
-                    ny = static_cast<float>(Src->data[0][y * Src->linesize[0] + x]) * inv_max_code;
-                    ncb = static_cast<float>(Src->data[1][cy * Src->linesize[1] + cx]) * inv_max_code;
-                    ncr = static_cast<float>(Src->data[2][cy * Src->linesize[2] + cx]) * inv_max_code;
-                } else if (direct_nv12) {
-                    ny = static_cast<float>(Src->data[0][y * Src->linesize[0] + x]) * inv_max_code;
-                    const uint8_t *uvp = Src->data[1] + cy * Src->linesize[1] + cx * 2;
-                    ncb = static_cast<float>(uvp[0]) * inv_max_code;
-                    ncr = static_cast<float>(uvp[1]) * inv_max_code;
-                } else if (direct_420p10 || direct_444p16) {
-                    const auto *py = reinterpret_cast<const uint16_t *>(Src->data[0] + y * Src->linesize[0]);
-                    const auto *pu = reinterpret_cast<const uint16_t *>(Src->data[1] + cy * Src->linesize[1]);
-                    const auto *pv = reinterpret_cast<const uint16_t *>(Src->data[2] + cy * Src->linesize[2]);
-                    ny = static_cast<float>(py[x]) * inv_max_code;
-                    ncb = static_cast<float>(pu[cx]) * inv_max_code;
-                    ncr = static_cast<float>(pv[cx]) * inv_max_code;
-                } else {
-                    const auto *py = reinterpret_cast<const uint16_t *>(Src->data[0] + y * Src->linesize[0]);
-                    const auto *puv = reinterpret_cast<const uint16_t *>(Src->data[1] + cy * Src->linesize[1]);
-                    ny = static_cast<float>(py[x] >> lsb_shift) * inv_max_code;
-                    ncb = static_cast<float>(puv[cx * 2] >> lsb_shift) * inv_max_code;
-                    ncr = static_cast<float>(puv[cx * 2 + 1] >> lsb_shift) * inv_max_code;
-                }
-
-                const float y_l = (ny - y_off) * y_scale;
-                const float cb_l = (ncb - uv_off) * uv_scale;
-                const float cr_l = (ncr - uv_off) * uv_scale;
-
-                float r_nits = 0.0f, g_nits = 0.0f, b_nits = 0.0f;
-                if (is_dovi5) {
-                    const float i_v = std::clamp(y_l, 0.0f, 1.0f);
-                    const float lp = std::clamp(i_v + 0.097569f * cb_l + 0.205226f * cr_l, 0.0f, 1.0f);
-                    const float mp = std::clamp(i_v - 0.113876f * cb_l + 0.133217f * cr_l, 0.0f, 1.0f);
-                    const float sp = std::clamp(i_v + 0.032615f * cb_l - 0.676887f * cr_l, 0.0f, 1.0f);
-                    const float l = LookupLinear(EotfLut, lp);
-                    const float m = LookupLinear(EotfLut, mp);
-                    const float s = LookupLinear(EotfLut, sp);
-                    r_nits = std::max(0.0f, 3.4366067f * l - 2.5064521f * m + 0.0698454f * s);
-                    g_nits = std::max(0.0f, -0.7913296f * l + 1.9836005f * m - 0.1922709f * s);
-                    b_nits = std::max(0.0f, -0.0259499f * l - 0.0989137f * m + 1.1248636f * s);
-                } else {
-                    const float rp = std::clamp(y_l + cr_to_r * cr_l, 0.0f, 1.0f);
-                    const float gp = std::clamp(y_l + cb_to_g * cb_l + cr_to_g * cr_l, 0.0f, 1.0f);
-                    const float bp = std::clamp(y_l + cb_to_b * cb_l, 0.0f, 1.0f);
-                    r_nits = LookupLinear(EotfLut, rp);
-                    g_nits = LookupLinear(EotfLut, gp);
-                    b_nits = LookupLinear(EotfLut, bp);
-                    if (is_hlg) {
-                        const float ys = std::clamp(kr * r_nits + kg * g_nits + kb * b_nits, 0.0f, 1.0f);
-                        const float gain = LookupLinear(HlgGainLut, std::sqrt(ys));
-                        r_nits *= gain;
-                        g_nits *= gain;
-                        b_nits *= gain;
-                    }
-                }
-
-                const float lum = std::max(0.2627f * r_nits + 0.6780f * g_nits + 0.0593f * b_nits, 1e-6f);
-                const float tm_key = std::sqrt(std::sqrt(std::min(lum * inv_peak, 1.0f)));
-                const float sdr_lum = LookupLinear(ToneNitsLut, tm_key);
-                const float scale = (sdr_lum * 203.0f) / lum;
-                float rl = r_nits * scale / 203.0f;
-                float gl = g_nits * scale / 203.0f;
-                float bl = b_nits * scale / 203.0f;
-
-                if (use_2020_pri) {
-                    const float r7 = 1.6604910f * rl - 0.5876411f * gl - 0.0728499f * bl;
-                    const float g7 = -0.1245505f * rl + 1.1328999f * gl - 0.0083494f * bl;
-                    const float b7 = -0.0181508f * rl - 0.1005789f * gl + 1.1187297f * bl;
-                    rl = r7;
-                    gl = g7;
-                    bl = b7;
-                }
-
-                const float l7 = std::clamp(0.2126f * rl + 0.7152f * gl + 0.0722f * bl, 0.0f, 1.0f);
-                const float min_c = std::min({rl, gl, bl});
-                if (min_c < 0.0f) {
-                    const float desat = std::clamp(l7 / std::max(l7 - min_c, 1e-6f), 0.0f, 1.0f);
-                    rl = l7 + (rl - l7) * desat;
-                    gl = l7 + (gl - l7) * desat;
-                    bl = l7 + (bl - l7) * desat;
-                }
-                const float max_c = std::max({rl, gl, bl});
-                if (max_c > 1.0f) {
-                    const float comp = std::clamp((1.0f - l7) / std::max(max_c - l7, 1e-6f), 0.0f, 1.0f);
-                    rl = l7 + (rl - l7) * comp;
-                    gl = l7 + (gl - l7) * comp;
-                    bl = l7 + (bl - l7) * comp;
-                }
-
-                row_out[4 * x] = SrgbLut[std::min(static_cast<size_t>(std::sqrt(std::clamp(rl, 0.0f, 1.0f)) * static_cast<float>(kLutSize - 1) + 0.5f), kLutSize - 1)];
-                row_out[4 * x + 1] = SrgbLut[std::min(static_cast<size_t>(std::sqrt(std::clamp(gl, 0.0f, 1.0f)) * static_cast<float>(kLutSize - 1) + 0.5f), kLutSize - 1)];
-                row_out[4 * x + 2] = SrgbLut[std::min(static_cast<size_t>(std::sqrt(std::clamp(bl, 0.0f, 1.0f)) * static_cast<float>(kLutSize - 1) + 0.5f), kLutSize - 1)];
-                row_out[4 * x + 3] = 255;
-            }
-        }
+        const HdrLutParams Params{
+            Src,      Dst,     Stride,      Width,      lsb_shift, is_dovi5, is_hlg,
+            use_2020_pri, inv_max_code, y_off,      y_scale,   uv_off,    uv_scale,
+            kr,       kg,      kb,          cr_to_r,    cb_to_b,   cr_to_g,   cb_to_g,
+            inv_peak,
+        };
+        if (direct_420p8)
+            RunConvertHdrLutRows<HdrSrcFormat::Yuv420P8>(Params, Height);
+        else if (direct_nv12)
+            RunConvertHdrLutRows<HdrSrcFormat::Nv12>(Params, Height);
+        else if (direct_420p10)
+            RunConvertHdrLutRows<HdrSrcFormat::Yuv420P10>(Params, Height);
+        else if (direct_444p16)
+            RunConvertHdrLutRows<HdrSrcFormat::Yuv444P16>(Params, Height);
+        else
+            RunConvertHdrLutRows<HdrSrcFormat::P010>(Params, Height);
     }
 
 public:
@@ -770,6 +880,8 @@ public:
             StageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             if (FAILED(D3D11->device->CreateTexture2D(&StageDesc, nullptr, &Staging[Slot]))) {
                 Reset();
+                if (D3D11->device->GetDeviceRemovedReason() != S_OK)
+                    return AVERROR(ENODEV);
                 return av_hwframe_transfer_data(Dst, HWFrame, 0);
             }
             Width[Slot] = SrcDesc.Width;
@@ -794,11 +906,19 @@ public:
         const HRESULT Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, 0, &Mapped);
         if (FAILED(Hr)) {
             av_frame_unref(Dst);
-            return AVERROR(EIO);
+            Reset();
+            return (D3D11->device->GetDeviceRemovedReason() != S_OK) ? AVERROR(ENODEV) : AVERROR(EIO);
         }
         const auto *SrcBase = static_cast<const uint8_t *>(Mapped.pData);
         const size_t RowBytes = static_cast<size_t>(HWFrame->width) * Bpp;
         const size_t SrcPitch = static_cast<size_t>(Mapped.RowPitch);
+        if (!SrcBase || Mapped.RowPitch == 0 || SrcPitch < RowBytes || Dst->linesize[0] < 0 ||
+            static_cast<size_t>(Dst->linesize[0]) < RowBytes || Dst->linesize[1] < 0 ||
+            static_cast<size_t>(Dst->linesize[1]) < RowBytes) {
+            D3D11->device_context->Unmap(Staging[Slot].Get(), 0);
+            av_frame_unref(Dst);
+            return AVERROR(EIO);
+        }
         if (Dst->linesize[0] > 0 && static_cast<size_t>(Dst->linesize[0]) == SrcPitch && RowBytes == SrcPitch) {
             std::memcpy(Dst->data[0], SrcBase, static_cast<size_t>(HWFrame->height) * RowBytes);
         } else {
@@ -870,13 +990,46 @@ struct ScopedPooledStaging {
     }
 };
 
+bool IsD3D11DeviceHealthy(const AVBufferRef *Device) noexcept {
+    if (!Device || !Device->data)
+        return false;
+    const auto *Context = reinterpret_cast<const AVHWDeviceContext *>(Device->data);
+    const auto *D3D11 = Context ? static_cast<const AVD3D11VADeviceContext *>(Context->hwctx) : nullptr;
+    return D3D11 && D3D11->device && SUCCEEDED(D3D11->device->GetDeviceRemovedReason());
+}
+
+void ResetSharedD3D11Locked() noexcept {
+    if (g_shared_adapter3) {
+        g_shared_adapter3->Release();
+        g_shared_adapter3 = nullptr;
+    }
+    av_buffer_unref(&g_shared_d3d11);
+    g_shared_luid_valid = false;
+    g_shared_luid_high = 0;
+    g_shared_luid_low = 0;
+}
+
+void InvalidateSharedD3D11IfRemoved(const AVBufferRef *Device) noexcept {
+    std::lock_guard<std::mutex> Lock(g_shared_d3d11_mu);
+    if (!g_shared_d3d11)
+        return;
+    if (Device && Device->data != g_shared_d3d11->data && IsD3D11DeviceHealthy(g_shared_d3d11))
+        return;
+    if (!IsD3D11DeviceHealthy(g_shared_d3d11) || (Device && !IsD3D11DeviceHealthy(Device)))
+        ResetSharedD3D11Locked();
+}
+
 bool HasSharedD3D11Device() noexcept {
     std::lock_guard<std::mutex> Lock(g_shared_d3d11_mu);
+    if (g_shared_d3d11 && !IsD3D11DeviceHealthy(g_shared_d3d11))
+        ResetSharedD3D11Locked();
     return g_shared_d3d11 != nullptr;
 }
 
 AVBufferRef *GetOrCreateSharedD3D11Device() noexcept {
     std::lock_guard<std::mutex> Lock(g_shared_d3d11_mu);
+    if (g_shared_d3d11 && !IsD3D11DeviceHealthy(g_shared_d3d11))
+        ResetSharedD3D11Locked();
     if (!g_shared_d3d11) {
         if (av_hwdevice_ctx_create(&g_shared_d3d11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
             return nullptr;
@@ -1034,6 +1187,7 @@ struct QuickProbeMeta {
     std::vector<AVRational> AvgFrameRate;
     std::vector<AVRational> RFrameRate;
     std::vector<bs_frame_props> StreamVideoMeta;
+    std::vector<int> StreamCodecId;
     bool HasIndexedFrameMeta = false;
     bs_frame_props IndexedFrameMeta{};
 };
@@ -1055,10 +1209,13 @@ void CaptureQuickProbeMeta(const AVFormatContext *Format) {
     g_quick_probe_meta.AvgFrameRate.resize(Format->nb_streams);
     g_quick_probe_meta.RFrameRate.resize(Format->nb_streams);
     g_quick_probe_meta.StreamVideoMeta.resize(Format->nb_streams);
+    g_quick_probe_meta.StreamCodecId.resize(Format->nb_streams, AV_CODEC_ID_NONE);
     for (unsigned i = 0; i < Format->nb_streams; ++i) {
         g_quick_probe_meta.AvgFrameRate[i] = Format->streams[i]->avg_frame_rate;
         g_quick_probe_meta.RFrameRate[i] = Format->streams[i]->r_frame_rate;
         g_quick_probe_meta.StreamVideoMeta[i] = ExtractStreamVideoMeta(Format->streams[i]);
+        g_quick_probe_meta.StreamCodecId[i] =
+            Format->streams[i]->codecpar ? Format->streams[i]->codecpar->codec_id : AV_CODEC_ID_NONE;
     }
 }
 
@@ -1256,17 +1413,25 @@ int ProbeStreamInfo(AVFormatContext *Format) {
         Format->duration > 0 &&
         (!strcmp(Format->iformat->name, "matroska,webm") ||
          !strcmp(Format->iformat->name, "mov,mp4,m4a,3gp,3g2,mj2"))) {
+        bool saw_video = false;
+        bool all_video_ready = true;
         for (unsigned i = 0; i < Format->nb_streams; ++i) {
             const AVStream *St = Format->streams[i];
-            const AVCodecParameters *Par = St->codecpar;
-            if (Par && Par->codec_type == AVMEDIA_TYPE_VIDEO &&
-                !(St->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
-                Par->codec_id != AV_CODEC_ID_NONE && Par->width > 0 && Par->height > 0 &&
-                St->time_base.den > 0) {
-                CaptureQuickProbeMeta(Format);
-                g_stream_probe = Previous;
-                return 0;
+            const AVCodecParameters *Par = St ? St->codecpar : nullptr;
+            if (!Par || Par->codec_type != AVMEDIA_TYPE_VIDEO ||
+                (St->disposition & AV_DISPOSITION_ATTACHED_PIC))
+                continue;
+            saw_video = true;
+            if (Par->codec_id == AV_CODEC_ID_NONE || Par->width <= 0 || Par->height <= 0 ||
+                St->time_base.den <= 0) {
+                all_video_ready = false;
+                break;
             }
+        }
+        if (saw_video && all_video_ready) {
+            CaptureQuickProbeMeta(Format);
+            g_stream_probe = Previous;
+            return 0;
         }
     }
     // When opening a cached video index, avoid probing audio/subtitle/attachment streams
@@ -1385,6 +1550,16 @@ bool ShouldAbortOnCacheMiss() noexcept {
 }
 } // namespace bs_shim_hooks
 
+// Allow MPEG-TS/M2TS demuxing to resync across leading zero padding (>= 400 KiB)
+// instead of failing at FFmpeg's 64 KiB default resync_size.
+static int OpenInputWithMpegtsResync(AVFormatContext **ctx, const char *path_utf8) noexcept {
+    AVDictionary *opts = nullptr;
+    av_dict_set(&opts, "resync_size", "4194304", 0);
+    const int rc = avformat_open_input(ctx, path_utf8, nullptr, &opts);
+    av_dict_free(&opts);
+    return rc;
+}
+
 struct bs_partial_index {
     std::shared_ptr<PartialIndexData> Data;
 };
@@ -1405,6 +1580,7 @@ struct bs_video {
     std::unique_ptr<BestVideoFrame> DisplayFrame;
     bs_frame_props StreamMeta{};
     bs_frame_props LastFrameProps{};
+    int CodecId = AV_CODEC_ID_NONE;
     bs_cancel_cb CancelCb = nullptr;
     void *CancelUser = nullptr;
 
@@ -1415,11 +1591,16 @@ struct bs_video {
         const BSVideoProperties &P = Src->GetVideoProperties();
         if (Track >= 0 && static_cast<size_t>(Track) < g_quick_probe_meta.StreamVideoMeta.size()) {
             StreamMeta = g_quick_probe_meta.StreamVideoMeta[static_cast<size_t>(Track)];
+            if (static_cast<size_t>(Track) < g_quick_probe_meta.StreamCodecId.size())
+                CodecId = g_quick_probe_meta.StreamCodecId[static_cast<size_t>(Track)];
         } else if (path_utf8) {
             AVFormatContext *raw = nullptr;
-            if (avformat_open_input(&raw, path_utf8, nullptr, nullptr) == 0 && raw) {
-                if (Track >= 0 && Track < static_cast<int>(raw->nb_streams))
+            if (OpenInputWithMpegtsResync(&raw, path_utf8) == 0 && raw) {
+                if (Track >= 0 && Track < static_cast<int>(raw->nb_streams)) {
                     StreamMeta = ExtractStreamVideoMeta(raw->streams[Track]);
+                    if (raw->streams[Track]->codecpar)
+                        CodecId = raw->streams[Track]->codecpar->codec_id;
+                }
                 avformat_close_input(&raw);
             }
         }
@@ -1728,12 +1909,12 @@ extern "C" int bs_audio_track_list(const char *path_utf8, bs_audio_track_info *o
     }
     return Guard(err, err_len, [&]() -> int {
         AVFormatContext *raw = nullptr;
-        if (avformat_open_input(&raw, path_utf8, nullptr, nullptr) < 0 || !raw)
+        if (OpenInputWithMpegtsResync(&raw, path_utf8) < 0 || !raw)
             throw BestSourceException("cannot open file to inspect audio tracks");
         const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
         const std::unique_ptr<AVFormatContext, decltype(close)> ctx(raw, close);
 
-        bool needs_probe = false;
+        bool needs_probe = (raw->nb_streams == 0);
         for (unsigned i = 0; i < raw->nb_streams; ++i) {
             const AVCodecParameters *par = raw->streams[i]->codecpar;
             if (par && par->codec_type == AVMEDIA_TYPE_AUDIO &&
@@ -1779,12 +1960,12 @@ extern "C" int bs_video_track_list(const char *path_utf8, bs_video_track_info *o
     }
     return Guard(err, err_len, [&]() -> int {
         AVFormatContext *raw = nullptr;
-        if (avformat_open_input(&raw, path_utf8, nullptr, nullptr) < 0 || !raw)
+        if (OpenInputWithMpegtsResync(&raw, path_utf8) < 0 || !raw)
             throw BestSourceException("cannot open file to inspect video tracks");
         const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
         const std::unique_ptr<AVFormatContext, decltype(close)> ctx(raw, close);
 
-        bool needs_probe = false;
+        bool needs_probe = (raw->nb_streams == 0);
         for (unsigned i = 0; i < raw->nb_streams; ++i) {
             const AVStream *st = raw->streams[i];
             const AVCodecParameters *par = st->codecpar;
@@ -2047,6 +2228,13 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
     return bs_video_get_frame_rgba_opt(v, n, dst, stride, width, height, 0, pts_out, err, err_len);
 }
 
+static void ThrowIfD3D11ProfileUnsupported(const BSVideoFormat &VF, int CodecId) {
+    if ((CodecId == AV_CODEC_ID_H264 && VF.Bits > 8) || VF.Bits > 10 ||
+        VF.ColorFamily != 3 || VF.SubSamplingW != 1 || VF.SubSamplingH != 1) {
+        throw BestSourceHWDecoderException("codec profile does not support device type d3d11va");
+    }
+}
+
 static void WriteDisplayFrame(const AVFrame *F, const bs_frame_props &Props, uint64_t Budget, bs_display_frame *out) {
     *out = {{F->data[0], F->data[1]}, {F->linesize[0], F->linesize[1]},
             F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8,
@@ -2069,6 +2257,11 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
     }
     const int rc = Guard(err, err_len, [&]() -> int {
         ScopedVideoCacheProbe VideoProbe;
+        ThrowIfD3D11ProfileUnsupported(v->Src->GetVideoProperties().VF, v->CodecId);
+        if (v->D3D11 && !IsD3D11DeviceHealthy(v->D3D11)) {
+            InvalidateSharedD3D11IfRemoved(v->D3D11);
+            v->CloseDisplay();
+        }
         const bool ActivatingD3D11 = !v->ActiveDecoderIsD3D11;
         if (!v->D3D11) {
             if (v->D3D11DeviceInitFailed)
@@ -2116,8 +2309,13 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         return BS_OK;
     });
     if (rc != BS_OK && rc != BS_CANCELLED && v && v->D3D11) {
-        // Keep D3D11 device and staging texture alive so later seeks/playback stay on hardware.
-        v->ResetHardwareRequestState();
+        if (!IsD3D11DeviceHealthy(v->D3D11)) {
+            InvalidateSharedD3D11IfRemoved(v->D3D11);
+            v->CloseDisplay();
+        } else {
+            // Keep D3D11 device and staging texture alive so later seeks/playback stay on hardware.
+            v->ResetHardwareRequestState();
+        }
     }
     return rc;
 }
@@ -2130,11 +2328,23 @@ extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const 
     }
     return Guard(err, err_len, [&]() -> int {
         v->SwitchToSoftwareBackend();
+        const BSVideoProperties &P = v->Src->GetVideoProperties();
+        if (P.VF.Bits <= 0 || P.VF.Bits > 64)
+            throw BestSourceException("unsupported planar bit depth");
+        const int bps = (P.VF.Bits <= 8) ? 1 : (P.VF.Bits <= 16) ? 2 : (P.VF.Bits <= 32) ? 4 : 8;
+        const ptrdiff_t need_y = static_cast<ptrdiff_t>(P.SSModWidth) * bps;
+        if (stride[0] < need_y)
+            throw BestSourceException("planar Y stride too small");
+        if (P.VF.ColorFamily != 1) {
+            const int cw = P.SSModWidth >> std::clamp(P.VF.SubSamplingW, 0, 4);
+            const ptrdiff_t need_uv = static_cast<ptrdiff_t>(cw) * bps;
+            if (!dst[1] || !dst[2] || stride[1] < need_uv || stride[2] < need_uv)
+                throw BestSourceException("planar chroma buffer or stride invalid");
+        }
         ScopedDisplayDecoder Scope(nullptr, v->ResetDecoder);
         std::unique_ptr<BestVideoFrame> Frame(v->Src->GetFrame(n));
         if (!Frame)
             throw BestSourceException("failed to decode frame " + std::to_string(n));
-        const BSVideoProperties &P = v->Src->GetVideoProperties();
         v->LastFrameProps = PopulateFrameProps(Frame->GetAVFrame(), &v->StreamMeta, &P);
         uint8_t *D[3] = {dst[0], dst[1] ? dst[1] : dst[0], dst[2] ? dst[2] : dst[0]};
         ptrdiff_t S[3] = {stride[0], stride[1], stride[2]};
@@ -2263,10 +2473,15 @@ extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, voi
             input->pb = io.Pb;
             input->flags |= AVFMT_FLAG_CUSTOM_IO;
         }
-        if (avformat_open_input(&input, path, nullptr, nullptr) < 0)
+        if (OpenInputWithMpegtsResync(&input, path) < 0)
             throw BestSourceException("cannot open the container for packet indexing");
         const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
         const std::unique_ptr<AVFormatContext, decltype(close)> context(input, close);
+        if (input->nb_streams == 0 || track >= static_cast<int>(input->nb_streams) ||
+            (track >= 0 && (!input->streams[track]->codecpar || input->streams[track]->codecpar->width <= 0))) {
+            ScopedVideoCacheProbe VideoProbe;
+            bs_shim_hooks::ProbeStreamInfo(input);
+        }
         if (track < 0 || static_cast<unsigned>(track) >= input->nb_streams)
             throw BestSourceException("no video stream for packet indexing");
         const AVStream *stream = input->streams[track];
@@ -2326,7 +2541,7 @@ extern "C" int bs_verify_video_meta(const char *path, int track, int *width, int
     }
     return Guard(err, err_len, [&]() -> int {
         AVFormatContext *input = nullptr;
-        if (avformat_open_input(&input, path, nullptr, nullptr) < 0)
+        if (OpenInputWithMpegtsResync(&input, path) < 0)
             throw BestSourceException("cannot open the container for video verification");
         const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
         const std::unique_ptr<AVFormatContext, decltype(close)> context(input, close);
@@ -2416,6 +2631,8 @@ extern "C" int bs_partial_index_strictly_increasing(const bs_partial_index *inde
 
 struct bs_stream_audio {
     std::unique_ptr<LWAudioDecoder> decoder;
+    std::filesystem::path source_path;
+    int track_arg = -1;
     AVFrame *frame = nullptr;
     AVFrame *next_frame = nullptr;
     AVSampleFormat format = AV_SAMPLE_FMT_NONE;
@@ -2430,7 +2647,111 @@ struct bs_stream_audio {
     int packet_samples = 0;
     int64_t packet_pts_offset = 0;
     int64_t cur_sample = 0;
+    int64_t total_samples = 0;
     bool pos_known = false;
+    bool seek_unsupported = false;
+
+    LWAudioProperties OpenAndPrimeDecoder() {
+        av_frame_free(&frame);
+        av_frame_free(&next_frame);
+        offset = 0;
+        const std::map<std::string, std::string> options;
+        decoder = std::make_unique<LWAudioDecoder>(source_path, track_arg, 2, options, 0.0);
+        LWAudioProperties stream = {};
+        decoder->GetAudioProperties(stream);
+        if (stream.TimeBase.Num <= 0 || stream.TimeBase.Den <= 0)
+            throw BestSourceException("invalid audio time base");
+        frame = decoder->GetNextFrame();
+        const AVFrame *f = frame;
+        if (!f || f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0)
+            throw BestSourceException("audio stream has no usable first frame");
+        format = static_cast<AVSampleFormat>(f->format);
+        channels = f->ch_layout.nb_channels;
+        sample_rate = f->sample_rate;
+        const auto packed = av_get_packed_sample_fmt(format);
+        if (packed != AV_SAMPLE_FMT_U8 && packed != AV_SAMPLE_FMT_S16 &&
+            packed != AV_SAMPLE_FMT_S32 && packed != AV_SAMPLE_FMT_FLT && packed != AV_SAMPLE_FMT_DBL)
+            throw BestSourceException("unsupported streaming audio sample format");
+        time_base = AVRational{stream.TimeBase.Num, stream.TimeBase.Den};
+        const int64_t raw_first = FrameSample(f);
+        if (raw_first == AV_NOPTS_VALUE)
+            throw BestSourceException("first audio presentation timestamp is unavailable");
+        first_sample = raw_first;
+        seek_floor = raw_first;
+        preroll = raw_first;
+        packet_anchor = raw_first + f->nb_samples;
+        while (AVFrame *peek = SafeNextFrame()) {
+            if (MatchesStreamFormat(peek)) {
+                next_frame = peek;
+                break;
+            }
+            av_frame_free(&peek);
+        }
+        if (next_frame) {
+            const auto second = FrameSample(next_frame);
+            const auto tick = av_rescale_q(1, time_base, AVRational{1, sample_rate});
+            if (raw_first < 0 && f->nb_samples < next_frame->nb_samples &&
+                -raw_first <= (next_frame->nb_samples - f->nb_samples) + std::max<int64_t>(tick, 0)) {
+                // Muxed Opus/AAC codec priming sets a negative initial PTS even though the decoder
+                // already trimmed priming samples; anchor sample 0 at `f[0]` to match `ffmpeg`!
+                first_sample = 0;
+                preroll = 0;
+                packet_anchor = f->nb_samples;
+            }
+            if (second != AV_NOPTS_VALUE) {
+                // Codec priming may shorten the first decoded frame while its
+                // PTS still describes the full packet. Keep sample zero on the
+                // sequential decoder's origin when seeking to later packets.
+                packet_pts_offset = second - packet_anchor;
+                packet_samples = next_frame->nb_samples;
+            }
+        }
+        cur_sample = 0;
+        total_samples = stream.NumSamples;
+        pos_known = true;
+        return stream;
+    }
+
+    void AdvanceSamplesTo(int64_t target) {
+        if (target <= cur_sample) {
+            pos_known = true;
+            return;
+        }
+        int64_t delta = target - cur_sample;
+        pos_known = false;
+        if (preroll > 0) {
+            const int64_t skip_zeros = std::min(delta, preroll);
+            preroll -= skip_zeros;
+            delta -= skip_zeros;
+        }
+        while (delta > 0 && frame) {
+            const AVFrame *f = frame;
+            if (!MatchesStreamFormat(f) || f->nb_samples <= offset) {
+                AdvanceFrame();
+                continue;
+            }
+            if (preroll < 0) {
+                const auto skip_pre =
+                    std::min<int64_t>(f->nb_samples - offset, -preroll);
+                offset += static_cast<int>(skip_pre);
+                preroll += skip_pre;
+                if (offset >= f->nb_samples) {
+                    AdvanceFrame();
+                    continue;
+                }
+            }
+            const int64_t avail = static_cast<int64_t>(f->nb_samples - offset);
+            const int64_t take = std::min(delta, avail);
+            offset += static_cast<int>(take);
+            delta -= take;
+            if (offset == f->nb_samples)
+                AdvanceFrame();
+        }
+        if (frame || delta == 0) {
+            cur_sample = target;
+            pos_known = true;
+        }
+    }
 
     int64_t FrameSample(const AVFrame *f) const {
         const auto pts = f->pts == AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
@@ -2504,59 +2825,13 @@ extern "C" int bs_stream_audio_open_track(const char *path, int track, bs_stream
     return Guard(err, err_len, [&]() -> int {
         ScopedAudioProbe probe;
         auto audio = std::make_unique<bs_stream_audio>();
-        const std::map<std::string, std::string> options;
-        audio->decoder = std::make_unique<LWAudioDecoder>(CreateProbablyUTF8Path(path), track, 2, options, 0.0);
-        LWAudioProperties stream = {};
-        audio->decoder->GetAudioProperties(stream);
-        if (stream.TimeBase.Num <= 0 || stream.TimeBase.Den <= 0)
-            throw BestSourceException("invalid audio time base");
-        audio->frame = audio->decoder->GetNextFrame();
-        const AVFrame *f = audio->frame;
-        if (!f || f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0)
-            throw BestSourceException("audio stream has no usable first frame");
-        audio->format = static_cast<AVSampleFormat>(f->format);
-        audio->channels = f->ch_layout.nb_channels;
-        audio->sample_rate = f->sample_rate;
-        const auto packed = av_get_packed_sample_fmt(audio->format);
-        if (packed != AV_SAMPLE_FMT_U8 && packed != AV_SAMPLE_FMT_S16 &&
-            packed != AV_SAMPLE_FMT_S32 && packed != AV_SAMPLE_FMT_FLT && packed != AV_SAMPLE_FMT_DBL)
-            throw BestSourceException("unsupported streaming audio sample format");
-        audio->time_base = AVRational{stream.TimeBase.Num, stream.TimeBase.Den};
-        const int64_t raw_first = audio->FrameSample(f);
-        if (raw_first == AV_NOPTS_VALUE)
-            throw BestSourceException("first audio presentation timestamp is unavailable");
-        audio->first_sample = raw_first;
-        audio->seek_floor = raw_first;
-        audio->preroll = raw_first;
-        audio->packet_anchor = raw_first + f->nb_samples;
-        while (AVFrame *peek = audio->SafeNextFrame()) {
-            if (audio->MatchesStreamFormat(peek)) {
-                audio->next_frame = peek;
-                break;
-            }
-            av_frame_free(&peek);
-        }
-        if (audio->next_frame) {
-            const auto second = audio->FrameSample(audio->next_frame);
-            const auto tick = av_rescale_q(1, audio->time_base, AVRational{1, audio->sample_rate});
-            if (raw_first < 0 && f->nb_samples < audio->next_frame->nb_samples &&
-                -raw_first <= (audio->next_frame->nb_samples - f->nb_samples) + std::max<int64_t>(tick, 0)) {
-                // Muxed Opus/AAC codec priming sets a negative initial PTS even though the decoder
-                // already trimmed priming samples; anchor sample 0 at `f[0]` to match `ffmpeg`!
-                audio->first_sample = 0;
-                audio->preroll = 0;
-                audio->packet_anchor = f->nb_samples;
-            }
-            if (second != AV_NOPTS_VALUE) {
-                // Codec priming may shorten the first decoded frame while its
-                // PTS still describes the full packet. Keep sample zero on the
-                // sequential decoder's origin when seeking to later packets.
-                audio->packet_pts_offset = second - audio->packet_anchor;
-                audio->packet_samples = audio->next_frame->nb_samples;
-            }
-        }
+        audio->source_path = CreateProbablyUTF8Path(path);
+        audio->track_arg = track;
+        const LWAudioProperties stream = audio->OpenAndPrimeDecoder();
         if (stream.NumSamples <= 0)
             throw BestSourceException("audio stream duration is unavailable");
+        const AVFrame *f = audio->frame;
+        const auto packed = av_get_packed_sample_fmt(audio->format);
         *props = {};
         props->track = audio->decoder->GetTrack();
         props->sample_rate = f->sample_rate;
@@ -2568,16 +2843,9 @@ extern "C" int bs_stream_audio_open_track(const char *path, int track, bs_stream
         props->channel_layout = (f->ch_layout.order == AV_CHANNEL_ORDER_NATIVE) ? f->ch_layout.u.mask : 0;
         ExtractDownmixInfo(f, &props->has_downmix_info, &props->center_mix_level,
                            &props->surround_mix_level, &props->lfe_mix_level);
-        audio->cur_sample = 0;
-        audio->pos_known = true;
         *out = audio.release();
         return BS_OK;
     });
-}
-
-extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props,
-                                    char *err, size_t err_len) {
-    return bs_stream_audio_open_track(path, -1, out, props, err, err_len);
 }
 
 extern "C" void bs_stream_audio_close(bs_stream_audio *audio) { delete audio; }
@@ -2588,42 +2856,26 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
         return BS_ERR;
     }
     return Guard(err, err_len, [&]() -> int {
-        if (audio->pos_known && target >= 0 && target == audio->cur_sample)
+        if (target < 0)
+            target = 0;
+        if (audio->pos_known && target == audio->cur_sample)
             return BS_OK;
 
         const int64_t forward_limit = std::max<int64_t>(1, audio->sample_rate / 4);
-        if (audio->pos_known && target > audio->cur_sample &&
-            target - audio->cur_sample <= forward_limit && audio->frame) {
-            int64_t delta = target - audio->cur_sample;
-            audio->pos_known = false;
-            if (audio->preroll > 0) {
-                const int64_t skip_zeros = std::min(delta, audio->preroll);
-                audio->preroll -= skip_zeros;
-                delta -= skip_zeros;
-            }
-            while (delta > 0 && audio->frame) {
-                const AVFrame *f = audio->frame;
-                if (!audio->MatchesStreamFormat(f) || f->nb_samples <= audio->offset) {
-                    audio->AdvanceFrame();
-                    continue;
-                }
-                if (audio->preroll < 0) {
-                    const auto skip_pre =
-                        std::min<int64_t>(f->nb_samples - audio->offset, -audio->preroll);
-                    audio->offset += static_cast<int>(skip_pre);
-                    audio->preroll += skip_pre;
-                }
-                const int64_t avail = static_cast<int64_t>(f->nb_samples - audio->offset);
-                const int64_t take = std::min(delta, avail);
-                audio->offset += static_cast<int>(take);
-                delta -= take;
-                if (audio->offset == f->nb_samples)
-                    audio->AdvanceFrame();
-            }
-            if (audio->frame || delta == 0) {
-                audio->cur_sample = target;
-                audio->pos_known = true;
-            }
+        if (audio->pos_known && target > audio->cur_sample && audio->frame &&
+            (audio->seek_unsupported || target - audio->cur_sample <= forward_limit)) {
+            audio->AdvanceSamplesTo(target);
+            return BS_OK;
+        }
+
+        auto reopen_and_advance = [&]() {
+            ScopedAudioProbe probe;
+            audio->OpenAndPrimeDecoder();
+            audio->AdvanceSamplesTo(target);
+        };
+
+        if (audio->seek_unsupported) {
+            reopen_and_advance();
             return BS_OK;
         }
 
@@ -2658,20 +2910,31 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
             return out_start == AV_NOPTS_VALUE ? SeekOutcome::MissingPts : SeekOutcome::Ok;
         };
 
+        auto is_overshoot = [&](SeekOutcome outcome, int64_t s) {
+            return outcome == SeekOutcome::Ok && s > target && s > audio->seek_floor;
+        };
+
         // Seek the audio track directly first to avoid multi-second video-GOP overshoot on Matroska;
-        // fall back to video cues only when audio seek fails, misses frames, or lands strictly after target.
+        // fall back to video cues or linear decode from start when seek fails or overshoots.
         int64_t start = AV_NOPTS_VALUE;
         SeekOutcome res = seek_once(false, start);
-        if (res != SeekOutcome::Ok || (start > target && start > audio->seek_floor)) {
+        if (res != SeekOutcome::Ok || is_overshoot(res, start)) {
             int64_t fallback_start = AV_NOPTS_VALUE;
             const SeekOutcome fb = seek_once(true, fallback_start);
-            if (fb == SeekOutcome::Ok) {
+            if (fb == SeekOutcome::Ok && !is_overshoot(fb, fallback_start)) {
                 start = fallback_start;
                 res = SeekOutcome::Ok;
-            } else if (fb == SeekOutcome::PastEnd) {
+            } else if (fb == SeekOutcome::PastEnd && target >= audio->total_samples) {
                 return BS_OK;
-            } else if (res == SeekOutcome::SeekFailed || fb == SeekOutcome::SeekFailed) {
-                throw BestSourceException("cannot seek the audio stream");
+            } else if (res == SeekOutcome::SeekFailed || fb == SeekOutcome::SeekFailed ||
+                       is_overshoot(res, start) || is_overshoot(fb, fallback_start) ||
+                       res == SeekOutcome::MissingPts || fb == SeekOutcome::MissingPts ||
+                       ((res == SeekOutcome::PastEnd || fb == SeekOutcome::PastEnd) &&
+                        target < audio->total_samples)) {
+                if (res == SeekOutcome::SeekFailed && fb == SeekOutcome::SeekFailed)
+                    audio->seek_unsupported = true;
+                reopen_and_advance();
+                return BS_OK;
             } else {
                 res = fb;
             }
@@ -2766,6 +3029,8 @@ struct bs_quick {
     DisplayMemoryBudget DisplayBudget;
     bs_frame_props StreamMeta{};
     bs_frame_props LastFrameProps{};
+    int CodecId = AV_CODEC_ID_NONE;
+    BSVideoFormat VF{};
     ~bs_quick() {
         Display.reset();
         av_buffer_unref(&D3D11);
@@ -2824,27 +3089,33 @@ struct bs_quick {
                 }
             }
         } else {
+            auto read_u16 = [](const uint8_t *p) noexcept -> uint16_t {
+                uint16_t v = 0;
+                std::memcpy(&v, p, sizeof(v));
+                return v;
+            };
+            auto write_u16 = [](uint8_t *p, uint16_t v) noexcept {
+                std::memcpy(p, &v, sizeof(v));
+            };
             for (int y = 0; y < H; ++y) {
-                const auto *Sy = reinterpret_cast<const uint16_t *>(
-                    Src->data[0] + static_cast<ptrdiff_t>(y) * Src->linesize[0]);
-                auto *Dy = reinterpret_cast<uint16_t *>(
-                    FallbackDisplayFrame->data[0] +
-                    static_cast<ptrdiff_t>(y) * FallbackDisplayFrame->linesize[0]);
+                const uint8_t *Sy = Src->data[0] + static_cast<ptrdiff_t>(y) * Src->linesize[0];
+                uint8_t *Dy = FallbackDisplayFrame->data[0] +
+                              static_cast<ptrdiff_t>(y) * FallbackDisplayFrame->linesize[0];
                 for (int x = 0; x < W; ++x) {
-                    Dy[x] = static_cast<uint16_t>((Sy[x] & 0x3FFu) << 6);
+                    const uint16_t val = static_cast<uint16_t>((read_u16(Sy + static_cast<size_t>(x) * 2) & 0x3FFu) << 6);
+                    write_u16(Dy + static_cast<size_t>(x) * 2, val);
                 }
             }
             for (int y = 0; y < CH; ++y) {
-                const auto *Su = reinterpret_cast<const uint16_t *>(
-                    Src->data[1] + static_cast<ptrdiff_t>(y) * Src->linesize[1]);
-                const auto *Sv = reinterpret_cast<const uint16_t *>(
-                    Src->data[2] + static_cast<ptrdiff_t>(y) * Src->linesize[2]);
-                auto *Duv = reinterpret_cast<uint16_t *>(
-                    FallbackDisplayFrame->data[1] +
-                    static_cast<ptrdiff_t>(y) * FallbackDisplayFrame->linesize[1]);
+                const uint8_t *Su = Src->data[1] + static_cast<ptrdiff_t>(y) * Src->linesize[1];
+                const uint8_t *Sv = Src->data[2] + static_cast<ptrdiff_t>(y) * Src->linesize[2];
+                uint8_t *Duv = FallbackDisplayFrame->data[1] +
+                               static_cast<ptrdiff_t>(y) * FallbackDisplayFrame->linesize[1];
                 for (int x = 0; x < CW; ++x) {
-                    Duv[2 * x] = static_cast<uint16_t>((Su[x] & 0x3FFu) << 6);
-                    Duv[2 * x + 1] = static_cast<uint16_t>((Sv[x] & 0x3FFu) << 6);
+                    const uint16_t vu = static_cast<uint16_t>((read_u16(Su + static_cast<size_t>(x) * 2) & 0x3FFu) << 6);
+                    const uint16_t vv = static_cast<uint16_t>((read_u16(Sv + static_cast<size_t>(x) * 2) & 0x3FFu) << 6);
+                    write_u16(Duv + static_cast<size_t>(x) * 4, vu);
+                    write_u16(Duv + static_cast<size_t>(x) * 4 + 2, vv);
                 }
             }
         }
@@ -3213,10 +3484,12 @@ extern "C" int bs_quick_open(const char *path_utf8, int track, int threads, bs_q
                                               AVRational{Q->VP.TimeBase.Num, Q->VP.TimeBase.Den});
             if (static_cast<size_t>(Q->Track) < g_quick_probe_meta.StreamVideoMeta.size())
                 Q->StreamMeta = g_quick_probe_meta.StreamVideoMeta[static_cast<size_t>(Q->Track)];
+            if (static_cast<size_t>(Q->Track) < g_quick_probe_meta.StreamCodecId.size())
+                Q->CodecId = g_quick_probe_meta.StreamCodecId[static_cast<size_t>(Q->Track)];
         } else {
             /* Fallback container header open only if LWVideoDecoder bypassed ProbeStreamInfo. */
             AVFormatContext *Ctx = nullptr;
-            if (avformat_open_input(&Ctx, path_utf8, nullptr, nullptr) == 0) {
+            if (OpenInputWithMpegtsResync(&Ctx, path_utf8) == 0) {
                 if (Q->Track >= 0 && Q->Track < static_cast<int>(Ctx->nb_streams)) {
                     const AVStream *St = Ctx->streams[Q->Track];
                     AVRational R = St->avg_frame_rate.num > 0 && St->avg_frame_rate.den > 0 ? St->avg_frame_rate
@@ -3226,6 +3499,8 @@ extern "C" int bs_quick_open(const char *path_utf8, int track, int threads, bs_q
                         Q->VP.FPS.Den = R.den;
                     }
                     Q->StreamMeta = ExtractStreamVideoMeta(St);
+                    if (St->codecpar)
+                        Q->CodecId = St->codecpar->codec_id;
                 }
                 if (Q->VP.Duration <= 0 && Ctx->duration > 0)
                     Q->VP.Duration = av_rescale_q(Ctx->duration, AV_TIME_BASE_Q,
@@ -3244,6 +3519,8 @@ extern "C" int bs_quick_open(const char *path_utf8, int track, int threads, bs_q
             throw BestSourceException("could not decode the first frame");
         Q->Width = F->width;
         Q->Height = F->height;
+        if (const AVPixFmtDescriptor *Desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(F->format)))
+            Q->VF.Set(Desc);
         Q->FirstPTS = bs_quick::PtsOf(F);
         if (Q->FirstPTS == AV_NOPTS_VALUE)
             Q->FirstPTS = 0;
@@ -3341,17 +3618,19 @@ extern "C" int bs_quick_get_frame_rgba_opt(bs_quick *q, int64_t n, uint8_t *dst,
     });
 }
 
-extern "C" int bs_quick_get_frame_rgba(bs_quick *q, int64_t n, uint8_t *dst, ptrdiff_t stride, int width, int height,
-                                       int64_t *pts_out, char *err, size_t err_len) {
-    return bs_quick_get_frame_rgba_opt(q, n, dst, stride, width, height, 0, pts_out, err, err_len);
-}
-
 extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame *out,
                                        char *err, size_t err_len) {
     const int rc = Guard(err, err_len, [&]() -> int {
         if (!q || !out)
             throw BestSourceException("null D3D11VA argument");
         *out = {};
+        ThrowIfD3D11ProfileUnsupported(q->VF, q->CodecId);
+        if (q->D3D11 && !IsD3D11DeviceHealthy(q->D3D11)) {
+            InvalidateSharedD3D11IfRemoved(q->D3D11);
+            q->Display.reset();
+            av_buffer_unref(&q->D3D11);
+            q->DisplayBudget.Reset();
+        }
         if (n == 0 && !q->Display && q->Last && q->Last->data[0] && q->LastN == 0 &&
             q->Last->width == q->Width && q->Last->height == q->Height) {
             const auto Timing = q->SnapshotPartial(0);
@@ -3376,6 +3655,8 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
             Display->TrackArg = q->Track;
             Display->VP = q->VP;
             Display->StreamMeta = q->StreamMeta;
+            Display->CodecId = q->CodecId;
+            Display->VF = q->VF;
             Display->KeyframePreview = true;
             Display->FirstPTS = q->FirstPTS;
             Display->Partial = q->Partial;
@@ -3412,6 +3693,8 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         return BS_OK;
     });
     if (rc != BS_OK && q) {
+        if (q->D3D11)
+            InvalidateSharedD3D11IfRemoved(q->D3D11);
         q->Display.reset();
         av_buffer_unref(&q->D3D11);
         q->DisplayBudget.Reset();

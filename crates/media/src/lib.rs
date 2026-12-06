@@ -204,12 +204,6 @@ impl VideoFrameProps {
             || self.colorspace == bestsource_sys::AVCOL_SPC_IPT_C2
     }
 
-    /// Returns `true` for Dolby Vision Profile 5 (`AVCOL_SPC_IPT_C2`).
-    #[must_use]
-    pub const fn is_dovi_profile5(&self) -> bool {
-        self.colorspace == bestsource_sys::AVCOL_SPC_IPT_C2
-    }
-
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn from_raw(p: &bestsource_sys::bs_frame_props) -> Self {

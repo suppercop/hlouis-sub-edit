@@ -364,7 +364,7 @@ impl BestSourceProvider {
         let duration_ms =
             compute_bestsource_duration_ms(first, last, p.duration, tb_num, tb_den, fps);
         let pts_first = pts[0];
-        let planar = planar_format(&p, width, height);
+        let planar = planar_format(&p, width, height)?;
         let stream_meta = VideoStreamMetadata::from_video_props(&p);
         let time_map_keyframes = keyframes.clone();
         Ok(Self {
@@ -515,7 +515,21 @@ impl BestSourceProvider {
     }
 }
 
-fn planar_format(p: &bestsource_sys::bs_video_props, width: u32, height: u32) -> PlanarFormat {
+fn planar_bytes_per_sample(bits: i32) -> Result<usize, MediaError> {
+    match bits {
+        1..=8 => Ok(1),
+        9..=16 => Ok(2),
+        17..=32 => Ok(4),
+        33..=64 => Ok(8),
+        _ => Err(MediaError::InvalidMetadata),
+    }
+}
+
+fn planar_format(
+    p: &bestsource_sys::bs_video_props,
+    width: u32,
+    height: u32,
+) -> Result<PlanarFormat, MediaError> {
     let ssw = u32::try_from(p.sub_sampling_w.clamp(0, 4)).unwrap_or(0);
     let ssh = u32::try_from(p.sub_sampling_h.clamp(0, 4)).unwrap_or(0);
     // ExportAsPlanar writes SSMod dimensions (largest multiple of the subsampling).
@@ -526,14 +540,15 @@ fn planar_format(p: &bestsource_sys::bs_video_props, width: u32, height: u32) ->
     } else {
         (w >> ssw, h >> ssh)
     };
-    PlanarFormat {
+    let bytes_per_sample = planar_bytes_per_sample(p.bits)?;
+    Ok(PlanarFormat {
         color_family: p.color_family,
         bits: p.bits,
-        bytes_per_sample: if p.bits > 8 { 2 } else { 1 },
+        bytes_per_sample,
         sub_sampling_w: ssw,
         sub_sampling_h: ssh,
         plane_dims: [(w, h), chroma, chroma],
-    }
+    })
 }
 
 impl VideoProvider for BestSourceProvider {
@@ -733,6 +748,35 @@ mod tests {
         assert_eq!(ok.1, [3840 * 1080, 1920 * 540, 1920 * 540]);
         assert!(matches!(
             compute_planar_layout([(u32::MAX, u32::MAX), (0, 0), (0, 0)], usize::MAX),
+            Err(MediaError::InvalidMetadata)
+        ));
+    }
+
+    #[test]
+    fn planar_format_sizes_high_bit_depth_and_float_samples_without_overflow() {
+        let mut props = bestsource_sys::bs_video_props {
+            color_family: 2,
+            bits: 32,
+            ..Default::default()
+        };
+        let fmt32 = planar_format(&props, 64, 32).expect("32-bit planar must succeed");
+        assert_eq!(fmt32.bytes_per_sample, 4);
+        let (strides, lens) =
+            compute_planar_layout(fmt32.plane_dims, fmt32.bytes_per_sample).unwrap();
+        assert_eq!(strides, [256, 256, 256]);
+        assert_eq!(lens, [256 * 32; 3]);
+
+        props.bits = 64;
+        assert_eq!(planar_format(&props, 16, 16).unwrap().bytes_per_sample, 8);
+
+        props.bits = 0;
+        assert!(matches!(
+            planar_format(&props, 16, 16),
+            Err(MediaError::InvalidMetadata)
+        ));
+        props.bits = 65;
+        assert!(matches!(
+            planar_format(&props, 16, 16),
             Err(MediaError::InvalidMetadata)
         ));
     }

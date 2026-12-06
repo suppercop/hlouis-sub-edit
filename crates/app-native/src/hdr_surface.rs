@@ -50,6 +50,34 @@ pub const fn should_show_hdr_overlay(input: &HdrVisibilityInput) -> bool {
     allow_overlay
 }
 
+#[must_use]
+pub(crate) fn clamp_hdr_surface_extent(rect_px: [i32; 4], max_dim: u32) -> (u32, u32) {
+    let cap = max_dim.max(1);
+    let w = u32::try_from(rect_px[2].saturating_sub(rect_px[0]))
+        .unwrap_or(1)
+        .clamp(1, cap);
+    let h = u32::try_from(rect_px[3].saturating_sub(rect_px[1]))
+        .unwrap_or(1)
+        .clamp(1, cap);
+    (w, h)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentResult {
+    Presented,
+    TransientKeepVisible,
+    FatalHide,
+}
+
+#[must_use]
+const fn should_hide_on_present_result(res: PresentResult, already_visible: bool) -> bool {
+    match res {
+        PresentResult::Presented => false,
+        PresentResult::TransientKeepVisible => !already_visible,
+        PresentResult::FatalHide => true,
+    }
+}
+
 const BLIT_SHADER: &str = r"
 struct BlitUniforms {
     uv_rect: vec4<f32>,
@@ -128,6 +156,8 @@ struct PresentKey {
 pub struct HdrSurface {
     render: RenderState,
     video_texture: Option<VideoTexture>,
+    cached_src_view: Option<wgpu::TextureView>,
+    cached_bind_group: Option<wgpu::BindGroup>,
     pipeline: Option<wgpu::RenderPipeline>,
     bind_group_layout: Option<wgpu::BindGroupLayout>,
     sampler: Option<wgpu::Sampler>,
@@ -165,6 +195,8 @@ impl HdrSurface {
         Self {
             render,
             video_texture: None,
+            cached_src_view: None,
+            cached_bind_group: None,
             pipeline: None,
             bind_group_layout: None,
             sampler: None,
@@ -252,12 +284,8 @@ impl HdrSurface {
             self.hide();
             return;
         }
-        let w = u32::try_from(rect_px[2].saturating_sub(rect_px[0]))
-            .unwrap_or(1)
-            .max(1);
-        let h = u32::try_from(rect_px[3].saturating_sub(rect_px[1]))
-            .unwrap_or(1)
-            .max(1);
+        let max_dim = self.render.device.limits().max_texture_dimension_2d;
+        let (w, h) = clamp_hdr_surface_extent(rect_px, max_dim);
 
         let mon_bits = MonitorBits::from_info(monitor);
         let present_key = PresentKey {
@@ -268,13 +296,34 @@ impl HdrSurface {
             mon_bits,
         };
         let bounds_or_vis_changed = !self.visible || self.last_rect_px != Some(rect_px);
+        if self.visible && self.last_rect_px != Some(rect_px) {
+            if let Some(hwnd) = &self.hwnd {
+                hwnd.set_bounds_and_visibility(rect_px, true);
+            }
+            self.last_rect_px = Some(rect_px);
+        }
 
         if self.last_presented_key != Some(present_key) {
-            if !self.upload_and_present(frame_seq, frame, uv_subrect, rotation_flags, monitor) {
-                self.hide();
-                return;
+            let outcome = self.upload_and_present(
+                rect_px,
+                frame_seq,
+                frame,
+                uv_subrect,
+                rotation_flags,
+                monitor,
+            );
+            match outcome {
+                PresentResult::Presented => {
+                    self.last_presented_key = Some(present_key);
+                }
+                PresentResult::TransientKeepVisible | PresentResult::FatalHide => {
+                    self.last_presented_key = None;
+                    if should_hide_on_present_result(outcome, self.visible) {
+                        self.hide();
+                    }
+                    return;
+                }
             }
-            self.last_presented_key = Some(present_key);
         }
 
         if bounds_or_vis_changed {
@@ -291,6 +340,8 @@ impl HdrSurface {
         // Drop `surface` strictly before `hwnd`.
         self.surface = None;
         self.hwnd = None;
+        self.cached_src_view = None;
+        self.cached_bind_group = None;
         self.configured_size = (0, 0);
         self.last_rect_px = None;
         self.last_presented_key = None;
@@ -301,12 +352,8 @@ impl HdrSurface {
             self.unsupported_or_failed = true;
             return false;
         }
-        let w = u32::try_from(rect_px[2].saturating_sub(rect_px[0]))
-            .unwrap_or(1)
-            .max(1);
-        let h = u32::try_from(rect_px[3].saturating_sub(rect_px[1]))
-            .unwrap_or(1)
-            .max(1);
+        let max_dim = self.render.device.limits().max_texture_dimension_2d;
+        let (w, h) = clamp_hdr_surface_extent(rect_px, max_dim);
         if self.surface.is_none() || self.hwnd.is_none() {
             let Some(hwnd) = HdrChildHwnd::create(parent_hwnd, rect_px) else {
                 return false;
@@ -494,6 +541,8 @@ impl HdrSurface {
                 yuv.depth,
                 wgpu::TextureFormat::Rgba16Float,
             ));
+            self.cached_src_view = None;
+            self.cached_bind_group = None;
             self.last_uploaded_key = None;
         }
         if self.last_uploaded_key != Some(upload_key)
@@ -525,70 +574,106 @@ impl HdrSurface {
         true
     }
 
+    fn acquire_frame_texture(
+        &mut self,
+        rect_px: [i32; 4],
+    ) -> Result<wgpu::SurfaceTexture, PresentResult> {
+        let first_attempt = self
+            .surface
+            .as_ref()
+            .map(wgpu::Surface::get_current_texture);
+        match first_attempt {
+            Some(
+                wgpu::CurrentSurfaceTexture::Success(t)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(t),
+            ) => Ok(t),
+            Some(wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated) => {
+                self.configured_size = (0, 0);
+                if !self.ensure_surface_ready(self.parent_hwnd, rect_px) {
+                    return Err(PresentResult::TransientKeepVisible);
+                }
+                match self
+                    .surface
+                    .as_ref()
+                    .map(wgpu::Surface::get_current_texture)
+                {
+                    Some(
+                        wgpu::CurrentSurfaceTexture::Success(t)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(t),
+                    ) => Ok(t),
+                    _ => Err(PresentResult::TransientKeepVisible),
+                }
+            }
+            Some(wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded) => {
+                Err(PresentResult::TransientKeepVisible)
+            }
+            _ => Err(PresentResult::FatalHide),
+        }
+    }
+
     fn upload_and_present(
         &mut self,
+        rect_px: [i32; 4],
         frame_seq: u64,
         frame: &ReadyFrame,
         uv_subrect: [f32; 4],
         rotation_flags: u8,
         monitor: MonitorHdrInfo,
-    ) -> bool {
+    ) -> PresentResult {
         if !self.ensure_video_texture_uploaded(frame_seq, frame, monitor) {
-            return false;
+            return PresentResult::FatalHide;
         }
         self.ensure_pipeline();
-        let (Some(surface), Some(tex), Some(bgl), Some(pipeline), Some(sampler), Some(uniform_buf)) = (
-            self.surface.as_ref(),
+
+        let frame_tex = match self.acquire_frame_texture(rect_px) {
+            Ok(t) => t,
+            Err(res) => return res,
+        };
+
+        let (Some(tex), Some(bgl), Some(pipeline), Some(sampler), Some(uniform_buf)) = (
             self.video_texture.as_ref(),
             self.bind_group_layout.as_ref(),
             self.pipeline.as_ref(),
             self.sampler.as_ref(),
             self.uniform_buf.as_ref(),
         ) else {
-            return false;
+            return PresentResult::FatalHide;
         };
 
-        let frame_tex = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                self.configured_size = (0, 0);
-                return false;
-            }
-            _ => return false,
-        };
         let target_view = frame_tex
             .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let src_view = tex
-            .output()
             .create_view(&wgpu::TextureViewDescriptor::default());
         self.render.queue.write_buffer(
             uniform_buf,
             0,
             &encode_blit_uniforms(uv_subrect, rotation_flags),
         );
-        let bg = self
-            .render
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hdr_child_blit_bg"),
-                layout: bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: uniform_buf.as_entire_binding(),
-                    },
-                ],
-            });
+        let src_view = self.cached_src_view.get_or_insert_with(|| {
+            tex.output()
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        });
+        let bg = self.cached_bind_group.get_or_insert_with(|| {
+            self.render
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("hdr_child_blit_bg"),
+                    layout: bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: uniform_buf.as_entire_binding(),
+                        },
+                    ],
+                })
+        });
         let mut encoder =
             self.render
                 .device
@@ -613,12 +698,12 @@ impl HdrSurface {
                 multiview_mask: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &*bg, &[]);
             pass.draw(0..3, 0..1);
         }
         self.render.queue.submit([encoder.finish()]);
         self.render.queue.present(frame_tex);
-        true
+        PresentResult::Presented
     }
 }
 
@@ -705,5 +790,39 @@ mod tests {
             has_gpu_yuv_frame: false,
             ..ok
         }));
+    }
+
+    #[test]
+    fn hdr_surface_extent_clamps_oversized_and_zero_dimensions() {
+        assert_eq!(clamp_hdr_surface_extent([0, 0, 0, 0], 16384), (1, 1));
+        assert_eq!(clamp_hdr_surface_extent([100, 100, 50, 40], 16384), (1, 1));
+        assert_eq!(
+            clamp_hdr_surface_extent([0, 0, 32768, 20000], 16384),
+            (16384, 16384)
+        );
+        assert_eq!(
+            clamp_hdr_surface_extent([10, 20, 1930, 1100], 16384),
+            (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn hdr_surface_transient_lost_does_not_hide_visible_overlay() {
+        assert!(!should_hide_on_present_result(
+            PresentResult::TransientKeepVisible,
+            true
+        ));
+        assert!(should_hide_on_present_result(
+            PresentResult::TransientKeepVisible,
+            false
+        ));
+        assert!(should_hide_on_present_result(
+            PresentResult::FatalHide,
+            true
+        ));
+        assert!(!should_hide_on_present_result(
+            PresentResult::Presented,
+            true
+        ));
     }
 }

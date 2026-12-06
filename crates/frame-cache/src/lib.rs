@@ -70,18 +70,6 @@ pub struct CacheStats {
     pub pooled_buffers: usize,
 }
 
-impl CacheStats {
-    /// Returns hit rate in `[0.0, 1.0]` (`0.0` when no lookups have occurred).
-    #[must_use]
-    pub fn hit_rate(&self) -> f64 {
-        let total = self.hits.saturating_add(self.misses);
-        if total == 0 {
-            return 0.0;
-        }
-        (self.hits as f64) / (total as f64)
-    }
-}
-
 #[derive(Debug)]
 struct Slot {
     frame_number: u32,

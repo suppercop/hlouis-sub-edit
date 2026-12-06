@@ -293,11 +293,6 @@ impl PartialBatchAccumulator {
         let key_start = self.keys.partition_point(|&key| key < start_key);
         partial.append(start, &self.pts[start..], &self.keys[key_start..])
     }
-
-    /// Publishes the accumulated prefix into a native [`crate::PartialIndex`].
-    pub fn flush_into(&self, partial: &crate::PartialIndex) -> Result<(), crate::MediaError> {
-        partial.replace(&self.pts, &self.keys)
-    }
 }
 
 #[cfg(test)]

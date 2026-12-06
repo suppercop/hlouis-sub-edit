@@ -314,29 +314,6 @@ impl TrackPickerModel {
         false
     }
 
-    /// Selects only `track_number`, clearing other selections (0 allocations).
-    pub fn select_only(&mut self, track_number: u64) -> bool {
-        let can_select = self
-            .rows
-            .iter()
-            .find(|r| r.track_number == track_number)
-            .is_some_and(|r| r.selectable);
-        if !can_select {
-            return false;
-        }
-        for row in &mut self.rows {
-            row.selected = row.track_number == track_number;
-        }
-        true
-    }
-
-    /// Selects all supported text subtitle tracks (0 allocations).
-    pub fn select_all_supported(&mut self) {
-        for row in &mut self.rows {
-            row.selected = row.selectable;
-        }
-    }
-
     /// Writes currently selected track numbers into `out` (0 allocations).
     pub fn selected_track_numbers_into(&self, out: &mut Vec<u64>) {
         out.clear();

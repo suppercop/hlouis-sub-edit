@@ -143,9 +143,19 @@ fn patch_stream_probe(text: &mut String, include: &str) {
     );
 }
 
+fn patch_mpegts_resync(text: &mut String, label: &str) {
+    patch_once(
+        text,
+        "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);",
+        "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);\n    av_dict_set(&Dict, \"resync_size\", \"4194304\", AV_DICT_DONT_OVERWRITE);",
+        label,
+    );
+}
+
 fn patch_tracklist(src_path: &Path, out_dir: &Path) -> PathBuf {
     println!("cargo:rerun-if-changed={}", src_path.display());
     let mut text = std::fs::read_to_string(src_path).expect("read tracklist.cpp");
+    patch_mpegts_resync(&mut text, "tracklist mpegts resync_size");
     patch_stream_probe(&mut text, "#include \"tracklist.h\"");
     let out = out_dir.join("tracklist.cpp");
     std::fs::write(&out, text).expect("write patched tracklist.cpp");
@@ -205,7 +215,20 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "void BestVideoSource::Cache::CacheFrame(int64_t FrameNumber, AVFrame *Frame) {\n    if (!Frame)\n        return;\n    if ((!Frame->data[0] || !Frame->buf[0]) && !Frame->hw_frames_ctx) {\n        av_frame_free(&Frame);\n        return;\n    }\n    assert(FrameNumber >= 0);",
         "videosource reject null/hollow frames from FrameCache",
     );
+    patch_once(
+        &mut text,
+        "    while (true) {\n        int Ret = avcodec_receive_frame(CodecContext, HWMode ? HWFrame : DecodeFrame);",
+        "    bool SentEof = false;\n    int ConsecutiveErrors = 0;\n    while (true) {\n        int Ret = avcodec_receive_frame(CodecContext, HWMode ? HWFrame : DecodeFrame);\n        if (Ret == 0)\n            ConsecutiveErrors = 0;",
+        "videosource DecodeNextFrame EOF/error state",
+    );
+    patch_once(
+        &mut text,
+        "        } else if (Ret == AVERROR(EAGAIN) || Ret == AVERROR_INPUT_CHANGED) { // AVERROR_INPUT_CHANGED is only used for two things inside FFmpeg and the other one can't happen, therefore we don't need to care about whether or not variable format is allowed\n            if (ReadPacket()) {\n                if (PacketDTSLog)\n                    PacketDTSLog->push_back(Packet->dts);\n                avcodec_send_packet(CodecContext, Packet);\n                av_packet_unref(Packet);\n            } else {\n                avcodec_send_packet(CodecContext, nullptr);\n            }\n        } else {\n            break; // Probably EOF or some unrecoverable error so stop here\n        }",
+        "        } else if (Ret == AVERROR(EAGAIN) || Ret == AVERROR_INPUT_CHANGED) {\n            ConsecutiveErrors = 0;\n            if (!SentEof && ReadPacket()) {\n                if (PacketDTSLog)\n                    PacketDTSLog->push_back(Packet->dts);\n                const int SendRet = avcodec_send_packet(CodecContext, Packet);\n                av_packet_unref(Packet);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL))\n                    break;\n            } else if (!SentEof) {\n                SentEof = true;\n                const int SendRet = avcodec_send_packet(CodecContext, nullptr);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL))\n                    break;\n            } else {\n                break;\n            }\n        } else if (Ret == AVERROR_EOF || Ret == AVERROR(ENOMEM) || Ret == AVERROR(EINVAL)) {\n            break;\n        } else if (++ConsecutiveErrors > 64) {\n            break;\n        }",
+        "videosource DecodeNextFrame tolerate transient decode errors",
+    );
     patch_d3d11(&mut text);
+    patch_mpegts_resync(&mut text, "videosource mpegts resync_size");
     patch_stream_probe(&mut text, "#include \"version.h\"");
 
     let out = out_dir.join("videosource.cpp");
@@ -428,6 +451,7 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "        int DictSize = ReadInt(F);\n        if (DictSize < 0 || DictSize > 0xFF)\n            return false;",
         "audiosource dict size check",
     );
+    patch_mpegts_resync(&mut text, "audiosource mpegts resync_size");
     patch_stream_probe(&mut text, "#include \"version.h\"");
     patch_once(
         &mut text,
@@ -446,6 +470,12 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "bool LWAudioDecoder::Seek(int64_t PTS)",
         "bool LWAudioDecoder::Seek(int64_t PTS, bool UseVideoAnchors)",
         "audiosource streaming seek implementation",
+    );
+    patch_once(
+        &mut text,
+        "    while (true) {\n        int Ret = avcodec_receive_frame(CodecContext, DecodeFrame);\n        if (Ret == 0) {\n            return true;\n        } else if (Ret == AVERROR(EAGAIN) || Ret == AVERROR_INPUT_CHANGED) { // AVERROR_INPUT_CHANGED is only used for two things inside FFmpeg and the other one can't happen, therefore we don't need to care about whether or not variable format is allowed\n            if (ReadPacket()) {\n                avcodec_send_packet(CodecContext, Packet);\n                av_packet_unref(Packet);\n            } else {\n                avcodec_send_packet(CodecContext, nullptr);\n            }\n        } else {\n            break; // Probably EOF or some unrecoverable error so stop here\n        }\n    }",
+        "    bool SentEof = false;\n    int ConsecutiveErrors = 0;\n    while (true) {\n        int Ret = avcodec_receive_frame(CodecContext, DecodeFrame);\n        if (Ret == 0) {\n            return true;\n        } else if (Ret == AVERROR(EAGAIN) || Ret == AVERROR_INPUT_CHANGED) {\n            ConsecutiveErrors = 0;\n            if (!SentEof && ReadPacket()) {\n                const int SendRet = avcodec_send_packet(CodecContext, Packet);\n                av_packet_unref(Packet);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL))\n                    break;\n            } else if (!SentEof) {\n                SentEof = true;\n                const int SendRet = avcodec_send_packet(CodecContext, nullptr);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL))\n                    break;\n            } else {\n                break;\n            }\n        } else if (Ret == AVERROR_EOF || Ret == AVERROR(ENOMEM) || Ret == AVERROR(EINVAL)) {\n            break;\n        } else if (++ConsecutiveErrors > 64) {\n            break;\n        }\n    }",
+        "audiosource DecodeNextFrame tolerate transient decode errors",
     );
     patch_once(
         &mut text,

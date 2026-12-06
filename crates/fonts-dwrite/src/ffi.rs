@@ -274,35 +274,9 @@ fn file_key_from_face(face: &IDWriteFontFace) -> Option<(String, u32)> {
     }
 }
 
-fn unicode_ranges_from_face(face: &IDWriteFontFace) -> Option<Vec<(u32, u32)>> {
-    let face1 = face.cast::<IDWriteFontFace1>().ok()?;
+fn retry_dwrite_transient<T>(mut op: impl FnMut() -> Option<T>) -> Option<T> {
     for attempt in 0..DWRITE_TRANSIENT_RETRIES {
-        // SAFETY: live interface; first call queries the count (expecting `Ok(())` or
-        // `E_NOT_SUFFICIENT_BUFFER`), the second fills a buffer of that exact size.
-        let result = unsafe {
-            let mut count = 0u32;
-            match face1.GetUnicodeRanges(None, &raw mut count) {
-                Ok(()) => {}
-                Err(e) if e.code() == E_NOT_SUFFICIENT_BUFFER => {}
-                Err(_) => return None,
-            }
-            if count == 0 {
-                None
-            } else {
-                let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); count as usize];
-                match face1.GetUnicodeRanges(Some(&mut ranges), &raw mut count) {
-                    Ok(()) => {
-                        ranges.truncate(count as usize);
-                        let mut out: Vec<(u32, u32)> =
-                            ranges.iter().map(|r| (r.first, r.last)).collect();
-                        out.sort_unstable();
-                        Some(out)
-                    }
-                    Err(_) => None,
-                }
-            }
-        };
-        if let Some(out) = result {
+        if let Some(out) = op() {
             return Some(out);
         }
         if attempt + 1 < DWRITE_TRANSIENT_RETRIES {
@@ -310,6 +284,36 @@ fn unicode_ranges_from_face(face: &IDWriteFontFace) -> Option<Vec<(u32, u32)>> {
         }
     }
     None
+}
+
+fn unicode_ranges_from_face(face: &IDWriteFontFace) -> Option<Vec<(u32, u32)>> {
+    let face1 = face.cast::<IDWriteFontFace1>().ok()?;
+    retry_dwrite_transient(|| {
+        // SAFETY: live interface; first call queries the count (expecting `Ok(())` or
+        // `E_NOT_SUFFICIENT_BUFFER`), the second fills a buffer of that exact size.
+        unsafe {
+            let mut count = 0u32;
+            match face1.GetUnicodeRanges(None, &raw mut count) {
+                Ok(()) => {}
+                Err(e) if e.code() == E_NOT_SUFFICIENT_BUFFER => {}
+                Err(_) => return None,
+            }
+            if count == 0 {
+                return None;
+            }
+            let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); count as usize];
+            match face1.GetUnicodeRanges(Some(&mut ranges), &raw mut count) {
+                Ok(()) => {
+                    ranges.truncate(count as usize);
+                    let mut out: Vec<(u32, u32)> =
+                        ranges.iter().map(|r| (r.first, r.last)).collect();
+                    out.sort_unstable();
+                    Some(out)
+                }
+                Err(_) => None,
+            }
+        }
+    })
 }
 
 impl Font {
@@ -353,5 +357,32 @@ impl Font {
     /// Reads Unicode ranges from an already-created `IDWriteFontFace`.
     pub fn unicode_ranges_for_face(face: &IDWriteFontFace) -> Option<Vec<(u32, u32)>> {
         unicode_ranges_from_face(face)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_ranges_retry_recovers_from_transient_count_query_errors() {
+        let mut attempts = 0usize;
+        let recovered = retry_dwrite_transient(|| {
+            attempts += 1;
+            if attempts < DWRITE_TRANSIENT_RETRIES {
+                return None;
+            }
+            Some(vec![(0x0020u32, 0x007Eu32)])
+        });
+        assert_eq!(attempts, DWRITE_TRANSIENT_RETRIES);
+        assert_eq!(recovered, Some(vec![(0x0020, 0x007E)]));
+
+        let mut fail_attempts = 0usize;
+        let exhausted = retry_dwrite_transient(|| -> Option<Vec<(u32, u32)>> {
+            fail_attempts += 1;
+            None
+        });
+        assert_eq!(fail_attempts, DWRITE_TRANSIENT_RETRIES);
+        assert!(exhausted.is_none());
     }
 }
