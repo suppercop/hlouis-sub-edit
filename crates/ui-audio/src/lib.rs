@@ -1440,7 +1440,7 @@ pub fn show_audio_panel_with_snap(
     mut karaoke: Option<&mut KaraokeTimingController>,
     palette: &Palette,
     palette_rev: u64,
-    catalog: &Catalog,
+    _catalog: &Catalog,
 ) -> Option<AudioPanelAction> {
     state.play_selection_rect = None;
     let mut action: Option<AudioPanelAction> = None;
@@ -3724,7 +3724,7 @@ pub fn show_audio_panel_with_snap(
                     0.0..=1.0,
                     slider_h,
                     &scols,
-                    catalog.get("panel-aud-volume").unwrap_or("Audio Volume"),
+                    "Audio Volume",
                 ) && (vol_norm - prev_vol_norm).abs() > f32::EPSILON
                 {
                     state.volume = slider_norm_to_volume(vol_norm);
