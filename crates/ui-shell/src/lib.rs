@@ -151,6 +151,8 @@ pub struct AppShell {
     pub active_audio_track: Option<i32>,
     /// Deferred audio track switch selected from the `Audio -> Audio Track` menu.
     pub pending_audio_track_select: Option<i32>,
+    /// Deferred spatial audio mode switch selected from `Audio -> Spatial Sound` (`app` drains every frame).
+    pub pending_spatial_mode: Option<settings::SpatialSoundMode>,
     /// Available video tracks `(stream_index, display_label)` discovered on the open video container.
     pub video_tracks: Vec<(i32, String)>,
     /// Active video `stream_index` currently playing/displayed (`None` when single/untracked).
@@ -370,6 +372,7 @@ impl AppShell {
             audio_tracks: Vec::new(),
             active_audio_track: None,
             pending_audio_track_select: None,
+            pending_spatial_mode: None,
             video_tracks: Vec::new(),
             active_video_track: None,
             pending_video_track_select: None,

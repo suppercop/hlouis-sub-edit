@@ -3,7 +3,7 @@
 use crate::{
     AppSettings, CURRENT_SCHEMA_VERSION, DEFAULT_SETTINGS_JSON, DEFAULT_UI_STATE_JSON,
     DEFAULT_WAVE2_TAIL_JSON, DeinterlaceMode, HdrDisplayMode, HiddenTagMarker, SettingsError,
-    ThemeMode, UiStatePrefs,
+    SpatialSoundMode, ThemeMode, UiStatePrefs,
 };
 use std::fmt::Write as _;
 
@@ -149,6 +149,7 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && s.audio.snap_to_lines
         && s.audio.smart_timing
         && s.audio.spatial_audio
+        && SpatialSoundMode::is_auto(&s.audio.spatial_mode)
         && !s.video.detached_video
         && !s.video.idle_preindex_siblings
         && !s.video.scene_detection
@@ -491,6 +492,16 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_bool(&mut out, s.audio.smart_timing);
     out.push_str(",\n    \"spatial_audio\": ");
     push_bool(&mut out, s.audio.spatial_audio);
+    if !SpatialSoundMode::is_auto(&s.audio.spatial_mode) {
+        out.push_str(",\n    \"spatial_mode\": \"");
+        out.push_str(match s.audio.spatial_mode {
+            SpatialSoundMode::Auto => "Auto",
+            SpatialSoundMode::System => "System",
+            SpatialSoundMode::HLouis => "HLouis",
+            SpatialSoundMode::Off => "Off",
+        });
+        out.push('"');
+    }
     out.push_str("\n  },\n  \"video\": {\n    \"provider\": ");
     push_str_json(&mut out, &s.video.provider);
     out.push_str(",\n    \"subtitle_provider\": ");

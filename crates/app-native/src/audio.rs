@@ -10,6 +10,7 @@ use audio_cache::{
 };
 use audio_out::{
     AudioOutput, ChannelLayout, DownmixLevels, LayoutPcmSource, OutputOptions, PcmSource,
+    SpatialMode,
 };
 use audio_peaks::{PeakBucket, WaveformPyramid};
 use media::StreamingAudio;
@@ -123,6 +124,8 @@ enum Msg {
         pyramid_pub: Arc<PyramidPublisher>,
         sample_rate: u32,
         channels: u16,
+        src_layout: ChannelLayout,
+        downmix: DownmixLevels,
         total_frames: u64,
         priority: Option<Arc<PriorityDecode>>,
     },
@@ -147,6 +150,8 @@ struct Loaded {
     pyramid_pub: Arc<PyramidPublisher>,
     pyramid_generation: u64,
     sample_rate: u32,
+    src_layout: ChannelLayout,
+    downmix: DownmixLevels,
     total_frames: u64,
     priority: Option<Arc<PriorityDecode>>,
 }
@@ -421,8 +426,10 @@ pub struct NativeAudio {
     applied_speed_bits: u64,
     applied_volume_bits: u32,
     applied_eq_version: u64,
+    applied_spatial_version: u64,
     ctx: egui::Context,
     pending_play: Option<PendingPlay>,
+    active_play_end: u64,
     reported_duration_ms: i64,
     fast_play_owner: u64,
 }
@@ -894,7 +901,7 @@ struct DecodeProgress<'a> {
     cancel: &'a AtomicBool,
     tx: &'a Sender<Msg>,
     ctx: &'a egui::Context,
-    spatial_audio: bool,
+    spatial_mode: SpatialMode,
     notifier: DataNotifier,
 }
 
@@ -1123,6 +1130,8 @@ fn emit_loaded(
     decode: &DecodeProgress<'_>,
 ) -> Result<bool, String> {
     let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
+    let src_layout = ChannelLayout::from_ffmpeg_mask(info.channel_layout, channels);
+    let downmix = downmix_levels_from_info(info);
     let initial_pyramid = blocks.snapshot_pyramid();
     if decode
         .tx
@@ -1132,6 +1141,8 @@ fn emit_loaded(
             pyramid_pub: Arc::clone(&blocks.pyramid_pub),
             sample_rate: info.sample_rate,
             channels,
+            src_layout,
+            downmix,
             total_frames: blocks.cache.total_frames(),
             priority: priority.cloned(),
         })
@@ -1164,9 +1175,7 @@ fn spawn_audio_output_init(
         src_layout,
         downmix,
     ));
-    let out_opts = OutputOptions {
-        spatial_audio: decode.spatial_audio,
-    };
+    let out_opts = OutputOptions::from_mode(decode.spatial_mode);
     let out_tx = decode.tx.clone();
     let out_ctx = decode.ctx.clone();
     if let Err(err) = std::thread::Builder::new()
@@ -1366,7 +1375,8 @@ impl NativeAudio {
         let c = Arc::clone(&cancel);
         let priority_thread = priority_handle.clone();
         let ctx2 = ctx.clone();
-        let spatial_audio = control.spatial_audio();
+        let spatial_mode = control.spatial_mode();
+        let init_spatial_version = control.spatial_version();
         let thread = std::thread::Builder::new()
             .name("hlouis-audio-decode".to_owned())
             .spawn(move || {
@@ -1374,7 +1384,7 @@ impl NativeAudio {
                     cancel: &c,
                     tx: &tx,
                     ctx: &ctx2,
-                    spatial_audio,
+                    spatial_mode,
                     notifier: DataNotifier::new(),
                 };
                 if let Err(e) = decode_thread(
@@ -1417,8 +1427,10 @@ impl NativeAudio {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: volume.to_bits(),
             applied_eq_version: u64::MAX,
+            applied_spatial_version: init_spatial_version,
             ctx: ctx.clone(),
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner,
         })
@@ -1439,7 +1451,72 @@ impl NativeAudio {
         }
     }
 
+    fn hotswap_spatial_output(&mut self) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let spatial_ver = self.control.spatial_version();
+        self.applied_spatial_version = spatial_ver;
+
+        // Release old output stream cleanly before opening replacement WASAPI/CPAL stream so
+        // spatial handles never contend, preserving cached PCM blocks and playhead position.
+        let (was_playing, resume_pos, resume_end) = match self.out.take() {
+            Some(old_out) => {
+                let playing = old_out.is_playing();
+                let pos = old_out.position().min(loaded.total_frames);
+                let end = if self.active_play_end > pos {
+                    self.active_play_end.min(loaded.total_frames)
+                } else {
+                    loaded.total_frames
+                };
+                drop(old_out);
+                (playing, pos, end)
+            }
+            None => (false, 0, 0),
+        };
+        self.control.clear_fast_play_target(self.fast_play_owner);
+
+        let out_source: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::with_downmix(
+            Arc::clone(&loaded.cache),
+            loaded.src_layout,
+            loaded.downmix,
+        ));
+        let opts = OutputOptions::from_mode(self.control.spatial_mode());
+        let Ok(new_out) = AudioOutput::open_default_with_options(out_source, opts) else {
+            return;
+        };
+
+        let speed = self.control.playback_speed();
+        let vol = self.control.volume();
+        let eq = self.control.eq_snapshot();
+        new_out.set_playback_speed(speed);
+        new_out.set_volume(vol);
+        new_out.set_eq(eq.enabled, eq.bands_db);
+        self.applied_speed_bits = speed.to_bits();
+        self.volume = vol;
+        self.applied_volume_bits = vol.to_bits();
+        self.applied_eq_version = self.control.eq_version();
+
+        if let (Some(pending), Some(priority)) = (&mut self.pending_play, &loaded.priority) {
+            let block = usize::try_from(pending.start / BLOCK_FRAMES as u64).unwrap_or(0);
+            pending.id = priority.arm_play(block, pending.start, pending.end, new_out.trigger());
+        } else if was_playing && resume_pos < resume_end {
+            new_out.play(resume_pos, resume_end);
+            self.active_play_end = resume_end;
+        }
+        self.out = Some(new_out);
+        self.sync_fast_play_target();
+    }
+
     fn sync_control_to_output(&mut self, force: bool) {
+        if self.out.is_none() {
+            return;
+        }
+        let spatial_ver = self.control.spatial_version();
+        if spatial_ver != self.applied_spatial_version && self.loaded.is_some() {
+            self.hotswap_spatial_output();
+            return;
+        }
         let Some(output) = &self.out else {
             return;
         };
@@ -1517,6 +1594,7 @@ impl NativeAudio {
                 priority.disarm_play();
             }
             output.play(pending.start, pending.end);
+            self.active_play_end = pending.end;
             self.pending_play = None;
         } else {
             let seek_active = loaded
@@ -1548,6 +1626,8 @@ impl NativeAudio {
             pyramid_pub,
             sample_rate,
             channels,
+            src_layout,
+            downmix,
             total_frames,
             priority,
         } = msg
@@ -1582,6 +1662,8 @@ impl NativeAudio {
             pyramid_pub,
             pyramid_generation: 0,
             sample_rate,
+            src_layout,
+            downmix,
             total_frames,
             priority,
         });
@@ -1916,6 +1998,7 @@ impl AudioProvider for NativeAudio {
             .frames_for_ms(end_ms)
             .max(s + 1)
             .min(loaded.total_frames);
+        self.active_play_end = e;
         self.pending_play = None;
         if let Some(priority) = &loaded.priority {
             priority.disarm_play();
@@ -1975,6 +2058,7 @@ impl AudioProvider for NativeAudio {
     }
     fn stop(&mut self) {
         self.pending_play = None;
+        self.active_play_end = 0;
         self.control.clear_recent_fast_play();
         if let Some(loaded) = &self.loaded
             && let Some(priority) = &loaded.priority
@@ -1997,11 +2081,13 @@ impl AudioProvider for NativeAudio {
                 && !priority.update_play_end(pending.id, new_end)
                 && let Some(output) = &self.out
             {
+                self.active_play_end = new_end;
                 output.set_end(new_end);
                 self.pending_play = None;
             }
             return;
         }
+        self.active_play_end = e;
         if let Some(output) = &self.out {
             output.set_end(e);
         }
@@ -2499,6 +2585,8 @@ mod tests {
                 pyramid_pub: Arc::new(PyramidPublisher::new()),
                 pyramid_generation: 0,
                 sample_rate,
+                src_layout: ChannelLayout::Stereo,
+                downmix: DownmixLevels::default(),
                 total_frames,
                 priority: None,
             }),
@@ -2518,8 +2606,10 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
+            applied_spatial_version: 0,
             ctx,
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
         }
@@ -2790,6 +2880,8 @@ mod tests {
                 pyramid_pub: Arc::new(PyramidPublisher::new()),
                 pyramid_generation: 0,
                 sample_rate: 48_000,
+                src_layout: ChannelLayout::Mono,
+                downmix: DownmixLevels::default(),
                 total_frames: TOTAL as u64,
                 priority: None,
             }),
@@ -2809,8 +2901,10 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
+            applied_spatial_version: 0,
             ctx,
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
             source_path: PathBuf::new(),
@@ -2925,6 +3019,8 @@ mod tests {
                 pyramid_pub: Arc::new(PyramidPublisher::new()),
                 pyramid_generation: 0,
                 sample_rate: SR,
+                src_layout: ChannelLayout::Stereo,
+                downmix: DownmixLevels::default(),
                 total_frames: u64::from(SR),
                 priority: None,
             }),
@@ -2944,8 +3040,10 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
+            applied_spatial_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
             source_path: PathBuf::new(),
@@ -2982,6 +3080,8 @@ mod tests {
                 pyramid_pub: Arc::new(PyramidPublisher::new()),
                 pyramid_generation: 0,
                 sample_rate: SR,
+                src_layout: ChannelLayout::Stereo,
+                downmix: DownmixLevels::default(),
                 total_frames: u64::from(SR),
                 priority: None,
             }),
@@ -3001,8 +3101,10 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
+            applied_spatial_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
             source_path: PathBuf::new(),
@@ -3040,7 +3142,7 @@ mod tests {
                 cancel: &cancel,
                 tx: &tx,
                 ctx: &ctx,
-                spatial_audio: false,
+                spatial_mode: SpatialMode::Off,
                 notifier: DataNotifier::new(),
             };
             let mut call_idx = 0usize;
@@ -3193,7 +3295,7 @@ mod tests {
                 cancel: &cancel,
                 tx: &tx,
                 ctx: &ctx,
-                spatial_audio: false,
+                spatial_mode: SpatialMode::Off,
                 notifier: DataNotifier::new(),
             };
             fill(
@@ -3256,6 +3358,8 @@ mod tests {
                 pyramid_pub: Arc::new(PyramidPublisher::new()),
                 pyramid_generation: 0,
                 sample_rate: SR,
+                src_layout: ChannelLayout::Mono,
+                downmix: DownmixLevels::default(),
                 total_frames: total,
                 priority: Some(Arc::clone(&priority)),
             }),
@@ -3275,8 +3379,10 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
+            applied_spatial_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
             source_path: PathBuf::new(),
@@ -3344,7 +3450,7 @@ mod tests {
             cancel: &cancel,
             tx: &tx,
             ctx: &ctx,
-            spatial_audio: false,
+            spatial_mode: SpatialMode::Off,
             notifier: DataNotifier::new(),
         };
 
@@ -3439,6 +3545,8 @@ mod tests {
                     pyramid_pub: Arc::new(PyramidPublisher::new()),
                     pyramid_generation: 0,
                     sample_rate: SR,
+                    src_layout: ChannelLayout::Stereo,
+                    downmix: DownmixLevels::default(),
                     total_frames: total,
                     priority: None,
                 }),
@@ -3458,8 +3566,10 @@ mod tests {
                 applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
                 applied_volume_bits: 1.0f32.to_bits(),
                 applied_eq_version: 0,
+                applied_spatial_version: 0,
                 ctx: egui::Context::default(),
                 pending_play: None,
+                active_play_end: 0,
                 reported_duration_ms: 0,
                 fast_play_owner: owner_id,
             };
@@ -3541,7 +3651,7 @@ mod tests {
             cancel: &cancel,
             tx: &tx,
             ctx: &ctx,
-            spatial_audio: false,
+            spatial_mode: SpatialMode::Off,
             notifier: DataNotifier::new(),
         };
         let total = info.num_samples;
@@ -3670,6 +3780,8 @@ mod tests {
             pyramid_pub: Arc::new(PyramidPublisher::new()),
             pyramid_generation: 0,
             sample_rate: SR,
+            src_layout: ChannelLayout::Mono,
+            downmix: DownmixLevels::default(),
             total_frames: total,
             priority: Some(Arc::clone(&priority)),
         };
@@ -3737,8 +3849,10 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
+            applied_spatial_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
             source_path: PathBuf::new(),
@@ -3785,8 +3899,10 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
+            applied_spatial_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
             source_path: PathBuf::new(),
@@ -3799,6 +3915,8 @@ mod tests {
             pyramid_pub: Arc::new(PyramidPublisher::new()),
             sample_rate: SR,
             channels: 1,
+            src_layout: ChannelLayout::Mono,
+            downmix: DownmixLevels::default(),
             total_frames: BLOCK_FRAMES as u64,
             priority: Some(priority),
         })
@@ -3856,7 +3974,7 @@ mod tests {
                 cancel: &cancel_worker,
                 tx: &tx_worker,
                 ctx: &ctx_worker,
-                spatial_audio: false,
+                spatial_mode: SpatialMode::Off,
                 notifier: DataNotifier::new(),
             };
             fill_priority(
@@ -3891,8 +4009,10 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
+            applied_spatial_version: 0,
             ctx,
             pending_play: None,
+            active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
             source_path: PathBuf::new(),
@@ -3914,5 +4034,104 @@ mod tests {
         }
         flag_watch.store(true, Ordering::Release);
         assert!(finished_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn native_audio_spatial_mode_hotswap_preserves_cache_layout_and_resumes_playhead() {
+        const SR: u32 = 48_000;
+        let total = u64::from(SR) * 2;
+        let mut cfg = AudioCacheConfig::new(SR, 6, total, 4 * 1024 * 1024);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        for blk in 0..2 {
+            cache
+                .put_block(blk, vec![500i16; BLOCK_FRAMES * 6].into_boxed_slice())
+                .expect("seed cache block");
+        }
+        let custom_downmix = DownmixLevels {
+            center_mix_level: 0.5,
+            ..DownmixLevels::default()
+        };
+        let ((_tx, rx), (spec_tx, spec_rx)) = (mpsc::channel(), mpsc::channel());
+        let ctrl = NativeAudioControl::new();
+        let owner_id = ctrl.alloc_fast_play_owner();
+        let src: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::with_downmix(
+            Arc::clone(&cache),
+            ChannelLayout::Layout5Point1Side,
+            custom_downmix,
+        ));
+        let maybe_out = AudioOutput::open_default_with_options(
+            src,
+            OutputOptions::from_mode(SpatialMode::Auto),
+        );
+        let mut audio = NativeAudio {
+            source_path: PathBuf::new(),
+            source_track: -1,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
+            thread: None,
+            loaded: Some(Loaded {
+                cache: Arc::clone(&cache),
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 6).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                src_layout: ChannelLayout::Layout5Point1Side,
+                downmix: custom_downmix,
+                total_frames: total,
+                priority: None,
+            }),
+            out: maybe_out.ok(),
+            channels: 6,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 0.75,
+            control: ctrl.clone(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 0.75f32.to_bits(),
+            applied_eq_version: 0,
+            applied_spatial_version: ctrl.spatial_version(),
+            ctx: egui::Context::default(),
+            pending_play: None,
+            active_play_end: 0,
+            reported_duration_ms: 0,
+            fast_play_owner: owner_id,
+        };
+        ctrl.set_volume(0.75);
+        ctrl.set_playback_speed(1.25);
+
+        if audio.out.is_some() {
+            audio.sync_fast_play_target();
+            audio.play(100, 1_500);
+            assert_eq!(audio.active_play_end, audio.frames_for_ms(1_500));
+            ctrl.set_spatial_mode(SpatialMode::HLouis);
+            audio.sync_control_to_output(false);
+            assert_eq!(audio.applied_spatial_version, ctrl.spatial_version());
+            let out = audio.out.as_ref().expect("hotswapped HLouis output");
+            assert!(out.info().spatial_audio && (out.volume() - 0.75).abs() < 1e-5);
+            assert!((out.playback_speed() - 1.25).abs() < 1e-6);
+            ctrl.set_spatial_mode(SpatialMode::Off);
+            audio.sync_control_to_output(false);
+            assert!(!audio.out.as_ref().expect("Off output").info().spatial_audio);
+            audio.stop();
+            assert_eq!(audio.active_play_end, 0);
+        } else {
+            ctrl.set_spatial_mode(SpatialMode::HLouis);
+            audio.sync_control_to_output(false);
+            let loaded = audio.loaded.as_ref().expect("loaded");
+            assert_eq!(loaded.src_layout, ChannelLayout::Layout5Point1Side);
+        }
     }
 }

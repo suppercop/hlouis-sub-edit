@@ -12,9 +12,9 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use theme::Palette;
 
 /// Number of icons in [`MenuIcon`].
-pub const MENU_ICON_COUNT: usize = 92;
+pub const MENU_ICON_COUNT: usize = 93;
 
-/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), `Audio` (72..81), and `Automation` (81..92).
+/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), `Audio` (72..81, 92), and `Automation` (81..92).
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenuIcon {
@@ -95,7 +95,7 @@ pub enum MenuIcon {
     HdrMode = 69,
     Deinterlaced = 70,
     AlignSubtitleToVideo = 71,
-    // Audio (9)
+    // Audio (10)
     OpenAudio = 72,
     OpenAudioFromVideo = 73,
     CloseAudio = 74,
@@ -117,10 +117,12 @@ pub enum MenuIcon {
     MotionTracker = 89,
     ClipShape = 90,
     SvgImport = 91,
+    // Audio Spatial Sound (tail slot preserving Automation indices 81..=91)
+    SpatialSound = 92,
 }
 
 impl MenuIcon {
-    /// All 92 menu icons in atlas slot order.
+    /// All 93 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,
         Self::OpenSubtitles,
@@ -214,6 +216,7 @@ impl MenuIcon {
         Self::MotionTracker,
         Self::ClipShape,
         Self::SvgImport,
+        Self::SpatialSound,
     ];
 
     /// Atlas slot index (`0..MENU_ICON_COUNT`).
@@ -372,6 +375,7 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::MotionTracker => draw_motion_tracker(slot, &c),
         MenuIcon::ClipShape => draw_clip_shape(slot, &c),
         MenuIcon::SvgImport => draw_svg_import(slot, &c),
+        MenuIcon::SpatialSound => draw_spatial_sound(slot, &c),
         _ => {}
     }
 }
@@ -1231,6 +1235,57 @@ fn draw_svg_import(s: &mut IconSlot<'_>, c: &IconColors) {
     s.fill_rect(11.6, 10.8, 14.0, 13.2, 0.2, c.cyber);
     s.fill_circle(8.0, 4.2, 1.05, c.warn);
     s.fill_circle(8.0, 12.0, 1.05, c.warn);
+}
+
+fn draw_spatial_sound(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Compact Cyber-HUD headphones with symmetric 3D acoustic wave arcs on both sides
+    s.arc(8.0, 8.2, 4.1, 4.6, -PI * 0.96, -PI * 0.04, 1.25, c.fg);
+    s.fill_rect(3.0, 7.4, 5.2, 12.4, 0.9, c.cyber_fill);
+    s.stroke_rect(3.0, 7.4, 5.2, 12.4, 0.9, 1.0, c.fg);
+    s.fill_rect(10.8, 7.4, 13.0, 12.4, 0.9, c.cyber_fill);
+    s.stroke_rect(10.8, 7.4, 13.0, 12.4, 0.9, 1.0, c.fg);
+
+    // Inner & outer 3D spatial wave arcs flanking both earcups
+    s.arc(
+        10.8,
+        9.8,
+        2.2,
+        2.6,
+        -FRAC_PI_4 * 1.15,
+        FRAC_PI_4 * 1.15,
+        0.9,
+        c.cyber,
+    );
+    s.arc(
+        11.4,
+        9.8,
+        3.2,
+        3.8,
+        -FRAC_PI_4 * 1.1,
+        FRAC_PI_4 * 1.1,
+        0.85,
+        c.muted,
+    );
+    s.arc(
+        5.2,
+        9.8,
+        2.2,
+        2.6,
+        PI - FRAC_PI_4 * 1.15,
+        PI + FRAC_PI_4 * 1.15,
+        0.9,
+        c.cyber,
+    );
+    s.arc(
+        4.6,
+        9.8,
+        3.2,
+        3.8,
+        PI - FRAC_PI_4 * 1.1,
+        PI + FRAC_PI_4 * 1.1,
+        0.85,
+        c.muted,
+    );
 }
 
 #[cfg(test)]

@@ -105,6 +105,7 @@ struct EditorShell {
     last_synced_volume_bits: u32,
     last_synced_eq_enabled: bool,
     last_synced_eq_bands: [f32; 10],
+    last_synced_spatial_mode: settings::SpatialSoundMode,
     last_autosave_prefs: (bool, u64, usize, u32),
     win32_hwnd: isize,
     caption_attach_attempts: u8,
@@ -149,6 +150,8 @@ impl EditorShell {
         let volume = app.shell.audio.volume;
         let eq_enabled = app.shell.settings.audio_eq_enabled;
         let eq_bands = app.shell.settings.audio_eq_bands_db;
+        let spatial_mode = app.shell.settings.audio.effective_spatial_mode();
+        app.shell.settings.audio.set_spatial_mode(spatial_mode);
         let last_autosave_prefs = (
             app.shell.settings.autosave.enabled,
             app.shell.settings.autosave.interval_seconds,
@@ -159,6 +162,7 @@ impl EditorShell {
         audio_ctrl.set_playback_speed(speed);
         audio_ctrl.set_volume(volume);
         audio_ctrl.set_eq(eq_enabled, eq_bands);
+        audio_ctrl.set_spatial_mode(app_native::spatial_mode_to_audio_out(spatial_mode));
         Self {
             app,
             audio_ctrl,
@@ -172,6 +176,7 @@ impl EditorShell {
             last_synced_volume_bits: volume.to_bits(),
             last_synced_eq_enabled: eq_enabled,
             last_synced_eq_bands: eq_bands,
+            last_synced_spatial_mode: spatial_mode,
             last_autosave_prefs,
             win32_hwnd: 0,
             caption_attach_attempts: 0,
@@ -235,6 +240,19 @@ impl EditorShell {
             self.last_synced_eq_enabled = eq_enabled;
             self.last_synced_eq_bands = eq_bands;
             self.audio_ctrl.set_eq(eq_enabled, eq_bands);
+        }
+
+        if let Some(mode) = self.app.take_pending_spatial_mode() {
+            self.last_synced_spatial_mode = mode;
+            self.audio_ctrl
+                .set_spatial_mode(app_native::spatial_mode_to_audio_out(mode));
+        } else {
+            let spatial_mode = self.app.shell.settings.audio.effective_spatial_mode();
+            if spatial_mode != self.last_synced_spatial_mode {
+                self.last_synced_spatial_mode = spatial_mode;
+                self.audio_ctrl
+                    .set_spatial_mode(app_native::spatial_mode_to_audio_out(spatial_mode));
+            }
         }
     }
 

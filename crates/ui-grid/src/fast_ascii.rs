@@ -1,7 +1,9 @@
 //! Pre-shaped printable ASCII glyph cache for zero-`HarfRust` cold-row painting during fast
 //! scrolling and jumps (e.g. `Key::End` on 200k-line scripts).
 
-use super::{Color32, FontId, Galley, HiddenTagMarker, Pos2, push_tag_marker_shapes};
+use super::{
+    CELL_LEFT_PAD, Color32, FontId, Galley, HiddenTagMarker, Pos2, push_tag_marker_shapes,
+};
 use egui::Shape;
 use std::sync::Arc;
 
@@ -96,7 +98,7 @@ impl AsciiGalleyCache {
             }
             cx + (col_w - total_w) * 0.5
         } else {
-            cx + 4.0
+            cx + CELL_LEFT_PAD
         };
         for &b in bytes {
             if !(0x20..=0x7E).contains(&b) {
@@ -127,7 +129,7 @@ impl AsciiGalleyCache {
         col_w: f32,
         color: Color32,
     ) {
-        let mut dx = cx + 4.0;
+        let mut dx = cx + CELL_LEFT_PAD;
         let max_x = cx + col_w;
         let dy = cy - self.height * 0.5;
         let marker_col = if offsets.is_empty() {
@@ -202,7 +204,7 @@ impl AsciiGalleyCache {
         col_w: f32,
         color: Color32,
     ) {
-        let mut dx = cx + 4.0;
+        let mut dx = cx + CELL_LEFT_PAD;
         let max_x = cx + col_w;
         let dy = cy - self.height * 0.5;
         for &b in text.as_bytes() {

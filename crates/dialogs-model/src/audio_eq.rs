@@ -9,26 +9,106 @@ use settings::{AUDIO_EQ_MAX_DB, AUDIO_EQ_MIN_DB, AudioEqProfile};
 pub const AUDIO_EQ_FREQUENCIES_HZ: [u32; 10] =
     [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
-/// Built-in 10-band equalizer presets.
+/// Logical studio role grouping for built-in 10-band Audio Equalizer presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AudioEqCategory {
+    /// Reference targets and natural Hi-Fi curves.
+    StudioAudiophile,
+    /// Speech intelligibility, whisper timing, and sibilance control.
+    SubtitleVocal,
+    /// Theatrical, anime/J-Pop, and concert stage mastering curves.
+    CinemaAnime,
+    /// Equal-loudness and physical driver acoustic compensation.
+    AcousticCompensation,
+}
+
+impl AudioEqCategory {
+    /// All preset categories in display order.
+    pub const ALL: [Self; 4] = [
+        Self::StudioAudiophile,
+        Self::SubtitleVocal,
+        Self::CinemaAnime,
+        Self::AcousticCompensation,
+    ];
+
+    /// Fluent catalog key for the localized category heading.
+    #[inline]
+    #[must_use]
+    pub const fn ftl_key(self) -> &'static str {
+        match self {
+            Self::StudioAudiophile => "dlg-eq-cat-studio-audiophile",
+            Self::SubtitleVocal => "dlg-eq-cat-subtitle-vocal",
+            Self::CinemaAnime => "dlg-eq-cat-cinema-anime",
+            Self::AcousticCompensation => "dlg-eq-cat-acoustic-compensation",
+        }
+    }
+}
+
+/// Built-in 10-band studio-reference equalizer presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AudioEqPreset {
     #[default]
     Flat,
-    ActionDramatic,
-    DramaRomance,
-    ChillSoft,
+    HarmanAe,
+    DiffuseField,
+    HiFiWarmth,
     DialogueClarity,
+    WhisperIsolation,
+    DeEsser,
+    ThxCinema,
+    AnimeJpop,
+    OrchestralStage,
+    LateNightIso226,
+    LaptopSpeaker,
 }
 
 impl AudioEqPreset {
-    /// All built-in presets in display order.
-    pub const ALL: [Self; 5] = [
+    /// Deprecated alias retained for legacy tests/callers; maps to [`Self::ThxCinema`].
+    #[doc(hidden)]
+    #[allow(non_upper_case_globals)]
+    pub const ActionDramatic: Self = Self::ThxCinema;
+    /// Deprecated alias retained for legacy tests/callers; maps to [`Self::HiFiWarmth`].
+    #[doc(hidden)]
+    #[allow(non_upper_case_globals)]
+    pub const DramaRomance: Self = Self::HiFiWarmth;
+    /// Deprecated alias retained for legacy tests/callers; maps to [`Self::DeEsser`].
+    #[doc(hidden)]
+    #[allow(non_upper_case_globals)]
+    pub const ChillSoft: Self = Self::DeEsser;
+
+    /// All 12 built-in studio-reference presets in display order.
+    pub const ALL: [Self; 12] = [
         Self::Flat,
-        Self::ActionDramatic,
-        Self::DramaRomance,
-        Self::ChillSoft,
+        Self::HarmanAe,
+        Self::DiffuseField,
+        Self::HiFiWarmth,
         Self::DialogueClarity,
+        Self::WhisperIsolation,
+        Self::DeEsser,
+        Self::ThxCinema,
+        Self::AnimeJpop,
+        Self::OrchestralStage,
+        Self::LateNightIso226,
+        Self::LaptopSpeaker,
     ];
+
+    /// Category for grouped selector presentation.
+    #[inline]
+    #[must_use]
+    pub const fn category(self) -> AudioEqCategory {
+        match self {
+            Self::Flat | Self::HarmanAe | Self::DiffuseField | Self::HiFiWarmth => {
+                AudioEqCategory::StudioAudiophile
+            }
+            Self::DialogueClarity | Self::WhisperIsolation | Self::DeEsser => {
+                AudioEqCategory::SubtitleVocal
+            }
+            Self::ThxCinema | Self::AnimeJpop | Self::OrchestralStage => {
+                AudioEqCategory::CinemaAnime
+            }
+            Self::LateNightIso226 | Self::LaptopSpeaker => AudioEqCategory::AcousticCompensation,
+        }
+    }
 
     /// Stable serialized preset identifier.
     #[inline]
@@ -36,10 +116,17 @@ impl AudioEqPreset {
     pub const fn id(self) -> &'static str {
         match self {
             Self::Flat => "flat",
-            Self::ActionDramatic => "action_dramatic",
-            Self::DramaRomance => "drama_romance",
-            Self::ChillSoft => "chill_soft",
+            Self::HarmanAe => "harman_ae",
+            Self::DiffuseField => "diffuse_field",
+            Self::HiFiWarmth => "hifi_warmth",
             Self::DialogueClarity => "dialogue_clarity",
+            Self::WhisperIsolation => "whisper_isolation",
+            Self::DeEsser => "de_esser",
+            Self::ThxCinema => "thx_cinema",
+            Self::AnimeJpop => "anime_jpop",
+            Self::OrchestralStage => "orchestral_stage",
+            Self::LateNightIso226 => "late_night_iso226",
+            Self::LaptopSpeaker => "laptop_speaker",
         }
     }
 
@@ -49,22 +136,63 @@ impl AudioEqPreset {
     pub const fn ftl_key(self) -> &'static str {
         match self {
             Self::Flat => "dlg-eq-preset-flat",
-            Self::ActionDramatic => "dlg-eq-preset-action-dramatic",
-            Self::DramaRomance => "dlg-eq-preset-drama-romance",
-            Self::ChillSoft => "dlg-eq-preset-chill-soft",
+            Self::HarmanAe => "dlg-eq-preset-harman-ae",
+            Self::DiffuseField => "dlg-eq-preset-diffuse-field",
+            Self::HiFiWarmth => "dlg-eq-preset-hifi-warmth",
             Self::DialogueClarity => "dlg-eq-preset-dialogue-clarity",
+            Self::WhisperIsolation => "dlg-eq-preset-whisper-isolation",
+            Self::DeEsser => "dlg-eq-preset-de-esser",
+            Self::ThxCinema => "dlg-eq-preset-thx-cinema",
+            Self::AnimeJpop => "dlg-eq-preset-anime-jpop",
+            Self::OrchestralStage => "dlg-eq-preset-orchestral-stage",
+            Self::LateNightIso226 => "dlg-eq-preset-late-night-iso226",
+            Self::LaptopSpeaker => "dlg-eq-preset-laptop-speaker",
         }
     }
 
-    /// Parses a stable preset identifier.
+    /// Fluent catalog key for localized one-line description tooltip.
+    #[inline]
+    #[must_use]
+    pub const fn desc_ftl_key(self) -> &'static str {
+        match self {
+            Self::Flat => "dlg-eq-preset-flat-desc",
+            Self::HarmanAe => "dlg-eq-preset-harman-ae-desc",
+            Self::DiffuseField => "dlg-eq-preset-diffuse-field-desc",
+            Self::HiFiWarmth => "dlg-eq-preset-hifi-warmth-desc",
+            Self::DialogueClarity => "dlg-eq-preset-dialogue-clarity-desc",
+            Self::WhisperIsolation => "dlg-eq-preset-whisper-isolation-desc",
+            Self::DeEsser => "dlg-eq-preset-de-esser-desc",
+            Self::ThxCinema => "dlg-eq-preset-thx-cinema-desc",
+            Self::AnimeJpop => "dlg-eq-preset-anime-jpop-desc",
+            Self::OrchestralStage => "dlg-eq-preset-orchestral-stage-desc",
+            Self::LateNightIso226 => "dlg-eq-preset-late-night-iso226-desc",
+            Self::LaptopSpeaker => "dlg-eq-preset-laptop-speaker-desc",
+        }
+    }
+
+    /// Alias for [`Self::desc_ftl_key`].
+    #[inline]
+    #[must_use]
+    pub const fn description_ftl_key(self) -> &'static str {
+        self.desc_ftl_key()
+    }
+
+    /// Parses a stable preset identifier, including backward-compatible legacy Wave 2 IDs.
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "flat" => Some(Self::Flat),
-            "action_dramatic" => Some(Self::ActionDramatic),
-            "drama_romance" => Some(Self::DramaRomance),
-            "chill_soft" => Some(Self::ChillSoft),
+            "harman_ae" => Some(Self::HarmanAe),
+            "diffuse_field" => Some(Self::DiffuseField),
+            "hifi_warmth" | "drama_romance" => Some(Self::HiFiWarmth),
             "dialogue_clarity" => Some(Self::DialogueClarity),
+            "whisper_isolation" => Some(Self::WhisperIsolation),
+            "de_esser" | "chill_soft" => Some(Self::DeEsser),
+            "thx_cinema" | "action_dramatic" => Some(Self::ThxCinema),
+            "anime_jpop" => Some(Self::AnimeJpop),
+            "orchestral_stage" => Some(Self::OrchestralStage),
+            "late_night_iso226" => Some(Self::LateNightIso226),
+            "laptop_speaker" => Some(Self::LaptopSpeaker),
             _ => None,
         }
     }
@@ -76,10 +204,17 @@ impl AudioEqPreset {
     pub const fn bands_db(self) -> [f32; 10] {
         match self {
             Self::Flat => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            Self::ActionDramatic => [4.5, 4.0, 2.0, 0.0, -1.5, -1.0, 1.5, 3.0, 3.5, 2.5],
-            Self::DramaRomance => [1.0, 1.5, 2.0, 2.0, 1.0, 1.5, 2.0, 1.0, -0.5, -1.0],
-            Self::ChillSoft => [1.5, 2.0, 1.5, 0.5, 0.0, -0.5, -1.5, -2.5, -3.5, -4.0],
-            Self::DialogueClarity => [-6.0, -5.0, -3.5, -2.0, -0.5, 2.5, 4.5, 4.0, -1.0, -3.0],
+            Self::HarmanAe => [3.5, 2.5, 1.0, 0.0, -0.5, 0.0, 1.5, 2.0, 0.5, -0.5],
+            Self::DiffuseField => [-1.5, -1.0, -0.5, 0.0, 0.0, 0.5, 1.5, 2.0, 1.5, 1.0],
+            Self::HiFiWarmth => [1.5, 2.0, 2.0, 1.5, 0.5, 1.0, 1.5, 0.5, -0.5, -1.0],
+            Self::DialogueClarity => [-6.0, -5.0, -3.5, -2.0, -0.5, 2.0, 3.5, 3.0, -1.5, -3.0],
+            Self::WhisperIsolation => [-9.0, -8.0, -6.5, -4.0, -1.0, 2.0, 4.0, 4.5, 2.5, -1.5],
+            Self::DeEsser => [0.5, 1.0, 0.5, 0.0, 0.5, 1.0, 0.0, -3.5, -4.5, -3.0],
+            Self::ThxCinema => [4.5, 4.0, 2.0, 0.0, -1.5, -0.5, 1.5, 2.5, 3.0, 2.0],
+            Self::AnimeJpop => [3.0, 3.5, 1.5, 0.0, -1.0, 1.0, 2.5, 2.0, 3.0, 2.5],
+            Self::OrchestralStage => [2.0, 2.5, 1.5, 0.5, 0.0, 0.5, 1.0, 1.5, 2.5, 2.0],
+            Self::LateNightIso226 => [3.0, 4.0, 3.0, 1.0, 0.0, 0.5, 2.0, 2.5, 1.0, 0.0],
+            Self::LaptopSpeaker => [-7.0, -4.0, 3.5, 3.0, 1.0, 1.5, 2.0, 2.5, 1.5, -1.0],
         }
     }
 }
@@ -339,10 +474,25 @@ mod tests {
             assert_eq!(AudioEqPreset::from_id(preset.id()), Some(preset));
             assert!(eq.validate().is_ok());
             assert_ne!(preset.ftl_key(), "");
+            assert_ne!(preset.desc_ftl_key(), "");
+            assert_ne!(preset.category().ftl_key(), "");
         }
+        assert_eq!(AudioEqPreset::ALL.len(), 12);
+        assert_eq!(
+            AudioEqPreset::from_id("action_dramatic"),
+            Some(AudioEqPreset::ThxCinema)
+        );
+        assert_eq!(
+            AudioEqPreset::from_id("drama_romance"),
+            Some(AudioEqPreset::HiFiWarmth)
+        );
+        assert_eq!(
+            AudioEqPreset::from_id("chill_soft"),
+            Some(AudioEqPreset::DeEsser)
+        );
 
         eq.apply_builtin_preset(AudioEqPreset::DialogueClarity);
-        assert!((eq.headroom_db() - (-4.5)).abs() < f32::EPSILON);
+        assert!((eq.headroom_db() - (-3.5)).abs() < f32::EPSILON);
 
         eq.reset_to_flat();
         assert_eq!(eq.active_preset, "flat");
@@ -362,7 +512,7 @@ mod tests {
             Err(ValidationError::EqProfileNotFound)
         );
 
-        eq.apply_builtin_preset(AudioEqPreset::ActionDramatic);
+        eq.apply_builtin_preset(AudioEqPreset::ThxCinema);
         eq.set_band_db(5, 6.0).expect("set band");
         eq.save_profile("  Anime Night  ").expect("save");
         assert_eq!(eq.active_preset, "Anime Night");

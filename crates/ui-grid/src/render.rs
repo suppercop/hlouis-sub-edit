@@ -1,17 +1,35 @@
 //! Virtualised rendering for [`SubtitleGridState`].
 
 use super::{
-    Align, Arc, CachedHeaderGalley, CachedSecondRowGalley, CachedTimeGalley, Catalog,
-    ClippedCellGalley, Color32, FontId, GridAction, GridColumn, HiddenTagMarker, Key, KeyNav,
-    Layout, Palette, Popup, PopupAnchor, PopupKind, Pos2, Rect, SPELL_ERROR_COLOUR, ScriptFile,
-    ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StyleClassOverride, SubtitleGridState, Ui,
-    Vec2, a11y, fast_ascii::is_printable_ascii, fill_spell_underlines, format_ass_time_bytes,
-    format_i32_bytes, format_u32_bytes, is_light_palette, marker_advance, marker_diameter,
-    marker_text_job, one_px_stroke, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
+    Align, Arc, CELL_LEFT_PAD, CachedHeaderGalley, CachedSecondRowGalley, CachedTimeGalley,
+    Catalog, ClippedCellGalley, Color32, FontId, GridAction, GridColumn, HiddenTagMarker, Key,
+    KeyNav, Layout, Palette, Popup, PopupAnchor, PopupKind, Pos2, Rect, SPELL_ERROR_COLOUR,
+    ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StyleClassOverride,
+    SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii, fill_spell_underlines,
+    format_ass_time_bytes, format_i32_bytes, format_u32_bytes, is_light_palette, marker_advance,
+    marker_diameter, marker_text_job, one_px_stroke, populate_marker_xs, push_tag_marker_shapes,
+    rgba, snap_px,
 };
 
 /// Half-width (px) of the hit zone around a column header edge for drag-resize / auto-fit.
 const RESIZE_HIT_HALF_PX: f32 = 5.0;
+
+/// Computes readable, subtly cool-tinted comment text foreground (`82%` `text_primary` + `18%`
+/// `syntax_tag_name`) for Dark / `EyeComfort` Dark grids so Comment rows stay high-contrast yet
+/// visually distinct from Dialogue rows.
+#[inline]
+#[must_use]
+pub(crate) fn dark_comment_text_color(palette: &Palette) -> Color32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let blend = |a: u8, b: u8| -> u8 { ((u16::from(a) * 82 + u16::from(b) * 18 + 50) / 100) as u8 };
+    let fg = palette.text_primary;
+    let accent = palette.syntax_tag_name;
+    Color32::from_rgb(
+        blend(fg.r, accent.r),
+        blend(fg.g, accent.g),
+        blend(fg.b, accent.b),
+    )
+}
 
 /// Renders the virtualised subtitle grid into `ui`, returning any user-triggered [`GridAction`].
 pub fn show_subtitle_grid(
@@ -196,6 +214,10 @@ pub fn show_subtitle_grid_with_second_sub(
     let mut vis_cols = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
     let mut vis_col_count = compute_vis_cols(state, avail_w, show_second_col, &mut vis_cols);
 
+    // Zero vertical item spacing BEFORE allocating header_rect so row 1 meets the header divider
+    // with 0.0 px gap.
+    ui.spacing_mut().item_spacing.y = 0.0;
+
     // 2. Column header row (light blue in classic Light mode, matching Aegisub).
     let header_h = state.row_height;
     let (header_rect, header_resp) =
@@ -326,7 +348,7 @@ pub fn show_subtitle_grid_with_second_sub(
             }
         };
         let gh = hgalley.size().y;
-        let label_x = hx + 6.0;
+        let label_x = hx + CELL_LEFT_PAD;
         header_shapes.push(Shape::galley(
             Pos2::new(label_x, header_rect.center().y - gh * 0.5),
             hgalley,
@@ -389,8 +411,7 @@ pub fn show_subtitle_grid_with_second_sub(
         });
     }
 
-    // 3. Virtualised scrollable row area (zero vertical row gap so selection highlight sits tight).
-    ui.spacing_mut().item_spacing.y = 0.0;
+    // 3. Virtualised scrollable row area (zero vertical row gap set above before header_rect).
     let row_height = state.row_height.max(1.0);
     let row_stride = row_height;
     let body_h = ui.available_height().max(row_stride);
@@ -457,7 +478,7 @@ pub fn show_subtitle_grid_with_second_sub(
     let focus_col = rgba(palette.focus_ring);
     let second_matched_col = rgba(palette.text_secondary);
     let second_unmatched_col = rgba(palette.text_disabled);
-    let active_stroke = Stroke::new(1.0, Color32::from_rgb(51, 130, 224));
+    let active_stroke = Stroke::new(border_stroke.width, Color32::from_rgb(51, 130, 224));
 
     let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
     let mut a11y_grid_id: Option<egui::Id> = None;
@@ -1168,11 +1189,17 @@ pub fn show_subtitle_grid_with_second_sub(
 
             let (row_rect, resp) =
                 ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click());
+            let y_top = snap_px(row_rect.top(), ppp);
+            let y_bot = snap_px(row_rect.bottom(), ppp);
+            let row_fill_rect = Rect::from_min_max(
+                Pos2::new(row_rect.left(), y_top),
+                Pos2::new(row_rect.right(), y_bot),
+            );
             if first_row_top.is_nan() {
-                first_row_top = row_rect.top();
+                first_row_top = y_top;
                 body_left = row_rect.left();
             }
-            last_row_bottom = row_rect.bottom();
+            last_row_bottom = y_bot;
 
             if a11y_enabled {
                 a11y::emit_grid_row(
@@ -1213,7 +1240,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 rgba(palette.grid_bg)
             };
 
-            shapes.push(Shape::rect_filled(row_rect, 0.0, bg));
+            shapes.push(Shape::rect_filled(row_fill_rect, 0.0, bg));
 
             let text_col = if use_classic_light {
                 if is_comment {
@@ -1224,7 +1251,7 @@ pub fn show_subtitle_grid_with_second_sub(
             } else if is_selected || is_active {
                 rgba(palette.selection_text)
             } else if is_comment {
-                rgba(palette.text_secondary)
+                dark_comment_text_color(palette)
             } else {
                 rgba(palette.text_primary)
             };
@@ -1235,10 +1262,8 @@ pub fn show_subtitle_grid_with_second_sub(
 
             for &(col, col_idx, x_rel, col_w) in active_cols {
                 let cx = row_rect.left() + x_rel;
-                let cell_rect = Rect::from_min_size(
-                    Pos2::new(cx, row_rect.top()),
-                    Vec2::new(col_w, row_height),
-                );
+                let cell_rect =
+                    Rect::from_min_max(Pos2::new(cx, y_top), Pos2::new(cx + col_w, y_bot));
 
                 if col == GridColumn::Second {
                     if let Some(sec) = second_sub_active
@@ -1252,8 +1277,8 @@ pub fn show_subtitle_grid_with_second_sub(
                         };
                         if let Some(ref cell_galley) = sec_slot.galley {
                             let gsize = cell_galley.size();
-                            let pos = Pos2::new(cx + 4.0, cy - gsize.y * 0.5);
-                            if gsize.x + 4.0 > col_w {
+                            let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
+                            if gsize.x + CELL_LEFT_PAD > col_w {
                                 clipped_cells.push(ClippedCellGalley {
                                     col_idx,
                                     tall_clip: (gsize.y > row_height).then_some(cell_rect),
@@ -1338,10 +1363,11 @@ pub fn show_subtitle_grid_with_second_sub(
                             ));
                         }
                         GridColumn::Text => {
-                            let gx = cx + 4.0;
+                            let gx = cx + CELL_LEFT_PAD;
                             let gy = cy - gsize.y * 0.5;
                             let text_x = gx + cache_slot.text_x_offset;
-                            let overflows = gsize.x + 4.0 + cache_slot.text_x_offset > col_w;
+                            let overflows =
+                                gsize.x + CELL_LEFT_PAD + cache_slot.text_x_offset > col_w;
                             let tall = gsize.y > row_height;
                             let target_shapes = if overflows {
                                 overflow_text_col = Some((x_rel, col_w));
@@ -1409,8 +1435,8 @@ pub fn show_subtitle_grid_with_second_sub(
                             }
                         }
                         GridColumn::Style | GridColumn::Actor | GridColumn::Effect => {
-                            let pos = Pos2::new(cx + 4.0, cy - gsize.y * 0.5);
-                            if gsize.x + 4.0 > col_w {
+                            let pos = Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5);
+                            if gsize.x + CELL_LEFT_PAD > col_w {
                                 clipped_cells.push(ClippedCellGalley {
                                     col_idx,
                                     tall_clip: (gsize.y > row_height).then_some(cell_rect),
@@ -1428,7 +1454,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         | GridColumn::MarginR
                         | GridColumn::MarginV => {
                             shapes.push(Shape::galley(
-                                Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
                                 text_col,
                             ));
@@ -1527,27 +1553,35 @@ pub fn show_subtitle_grid_with_second_sub(
             // Left indicator bars painted AFTER `LineNumber` `num_bg` so Classic Light fill never
             // overwrites them, and overlap + video-frame indicators render side-by-side when both apply.
             if is_overlap && is_vis_frame {
-                let bar1 = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
+                let bar1 = Rect::from_min_max(
+                    Pos2::new(row_rect.left(), y_top),
+                    Pos2::new(row_rect.left() + 2.5, y_bot),
+                );
                 shapes.push(Shape::rect_filled(bar1, 0.0, overlap_col));
-                let bar2 = Rect::from_min_size(
-                    Pos2::new(row_rect.left() + 2.5, row_rect.top()),
-                    Vec2::new(2.5, row_height),
+                let bar2 = Rect::from_min_max(
+                    Pos2::new(row_rect.left() + 2.5, y_top),
+                    Pos2::new(row_rect.left() + 5.0, y_bot),
                 );
                 shapes.push(Shape::rect_filled(bar2, 0.0, focus_col));
             } else if is_overlap {
-                let bar = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
+                let bar = Rect::from_min_max(
+                    Pos2::new(row_rect.left(), y_top),
+                    Pos2::new(row_rect.left() + 2.5, y_bot),
+                );
                 shapes.push(Shape::rect_filled(bar, 0.0, overlap_col));
             } else if is_vis_frame {
-                let bar = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
+                let bar = Rect::from_min_max(
+                    Pos2::new(row_rect.left(), y_top),
+                    Pos2::new(row_rect.left() + 2.5, y_bot),
+                );
                 shapes.push(Shape::rect_filled(bar, 0.0, focus_col));
             }
 
             // Crisp 1-px row divider (or Aegisub blue focus frame on active row).
-            let ry = snap_px(row_rect.bottom(), ppp);
             shapes.push(Shape::line_segment(
                 [
-                    Pos2::new(row_rect.left(), ry),
-                    Pos2::new(row_rect.right(), ry),
+                    Pos2::new(row_rect.left(), y_bot),
+                    Pos2::new(row_rect.right(), y_bot),
                 ],
                 border_stroke,
             ));
@@ -1643,13 +1677,22 @@ pub fn show_subtitle_grid_with_second_sub(
             }
         }
 
-        // Draw active focus outline and full-height snapped vertical column dividers cleanly on top.
+        // Draw active focus outline directly on snapped row divider boundaries with StrokeKind::Middle
+        // so the 1-physical-px focus border cleanly replaces the divider without shrinking row fill.
         if let Some(ar) = active_row_rect {
+            let half_px = border_stroke.width * 0.5;
+            let focus_rect = Rect::from_min_max(
+                Pos2::new(snap_px(ar.left() + half_px, ppp), snap_px(ar.top(), ppp)),
+                Pos2::new(
+                    snap_px(ar.right() - half_px, ppp),
+                    snap_px(ar.bottom(), ppp),
+                ),
+            );
             shapes.push(Shape::rect_stroke(
-                ar,
+                focus_rect,
                 0.0,
                 active_stroke,
-                egui::StrokeKind::Inside,
+                egui::StrokeKind::Middle,
             ));
         }
         if !first_row_top.is_nan() {

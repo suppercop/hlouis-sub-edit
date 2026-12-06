@@ -19,7 +19,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod audio_eq;
-pub use audio_eq::{AUDIO_EQ_FREQUENCIES_HZ, AudioEqDialog, AudioEqPreset};
+pub use audio_eq::{AUDIO_EQ_FREQUENCIES_HZ, AudioEqCategory, AudioEqDialog, AudioEqPreset};
 
 use ass_tools::{
     AdjacentLinkConfig, AspectRatioMode, FindReplaceOptions, KeyframeSnapConfig, MatchMode,

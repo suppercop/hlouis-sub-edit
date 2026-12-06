@@ -1320,13 +1320,8 @@ fn brighten_color(c: Color32, amount: u8) -> Color32 {
 #[inline]
 fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
     match role {
-        ColorRole::SelectionFill => {
-            if is_light_palette(pal) {
-                Color32::from_rgba_unmultiplied(45, 118, 224, 24)
-            } else {
-                Color32::from_rgba_unmultiplied(96, 68, 198, 102)
-            }
-        }
+        // Waveform/spectrum background is always a dark acoustic canvas in both Light & Dark themes.
+        ColorRole::SelectionFill => Color32::from_rgba_unmultiplied(96, 68, 198, 102),
         ColorRole::VideoFrameArea => rgba(pal.audio_selection),
         ColorRole::InactiveFill => {
             let c = rgba(pal.audio_inactive);

@@ -449,6 +449,8 @@ impl EditorApp {
         let app_s = &self.shell.settings;
         h = hash_u64(h, app_s.appearance.theme_mode as u64);
         h = hash_u64(h, u64::from(app_s.appearance.eye_comfort_strength));
+        h = hash_u64(h, app_s.audio.spatial_mode as u64);
+        h = hash_u64(h, u64::from(app_s.audio.spatial_audio));
         h = hash_u64(h, app_s.video.hdr_mode as u64);
         h = hash_u64(h, app_s.video.deinterlace_mode as u64);
 
@@ -589,13 +591,24 @@ impl EditorApp {
         self.shell.layout_state.audio_height_ratio = u.audio_height_ratio.clamp(0.15, 0.88);
         self.shell.layout_state.mode = view_mode_from_str(&u.layout_view_mode);
         if let Some(widths) = u.grid_column_widths {
-            self.shell.grid.column_widths = widths.map(|w| {
+            let mut sanitized = widths.map(|w| {
                 if w.is_finite() {
                     w.clamp(18.0, 2000.0)
                 } else {
                     80.0
                 }
             });
+            // Migrate untouched legacy [Style, Actor, Effect] = [82.8, 84.0, 84.0] defaults
+            // to [78.66, 78.66, 78.66] while leaving any user-customized column widths intact.
+            if (sanitized[5] - 82.8).abs() < 0.05
+                && (sanitized[6] - 84.0).abs() < 0.05
+                && (sanitized[7] - 84.0).abs() < 0.05
+            {
+                sanitized[5] = 78.66;
+                sanitized[6] = 78.66;
+                sanitized[7] = 78.66;
+            }
+            self.shell.grid.column_widths = sanitized;
         }
 
         self.shell.video.zoom_mode = if u.video_zoom_fit {
@@ -989,5 +1002,40 @@ mod tests {
         assert_eq!(app.shell.settings.ui_state.window_height, Some(720.0));
         assert_eq!(app.shell.settings.ui_state.window_x, Some(100.0));
         assert_eq!(app.shell.settings.ui_state.window_y, Some(80.0));
+    }
+
+    #[test]
+    fn ui_state_sync_migrates_legacy_style_actor_effect_widths_and_tracks_spatial_mode() {
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        let fp0 = app.compute_ui_state_fingerprint();
+        app.shell
+            .settings
+            .audio
+            .set_spatial_mode(settings::SpatialSoundMode::HLouis);
+        let fp_hlouis = app.compute_ui_state_fingerprint();
+        assert_ne!(
+            fp0, fp_hlouis,
+            "changing spatial_mode must dirty ui_state fingerprint for settings persistence"
+        );
+
+        // Untouched legacy defaults [82.8, 84.0, 84.0] migrate cleanly to [78.66, 78.66, 78.66].
+        let mut legacy = ui_grid::SubtitleGridState::default().column_widths;
+        legacy[5] = 82.8;
+        legacy[6] = 84.0;
+        legacy[7] = 84.0;
+        app.shell.settings.ui_state.grid_column_widths = Some(legacy);
+        app.restore_ui_state_from_settings();
+        assert!((app.shell.grid.column_widths[5] - 78.66).abs() < 1e-4);
+        assert!((app.shell.grid.column_widths[6] - 78.66).abs() < 1e-4);
+        assert!((app.shell.grid.column_widths[7] - 78.66).abs() < 1e-4);
+
+        // User-customized widths (e.g. Style dragged to 112.0) stay strictly preserved.
+        let mut custom = legacy;
+        custom[5] = 112.0;
+        app.shell.settings.ui_state.grid_column_widths = Some(custom);
+        app.restore_ui_state_from_settings();
+        assert!((app.shell.grid.column_widths[5] - 112.0).abs() < 1e-4);
+        assert!((app.shell.grid.column_widths[6] - 84.0).abs() < 1e-4);
+        assert!((app.shell.grid.column_widths[7] - 84.0).abs() < 1e-4);
     }
 }
