@@ -147,7 +147,7 @@ fn patch_mpegts_resync(text: &mut String, label: &str) {
     patch_once(
         text,
         "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);",
-        "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);\n    av_dict_set(&Dict, \"resync_size\", \"4194304\", AV_DICT_DONT_OVERWRITE);",
+        "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);\n    av_dict_set(&Dict, \"resync_size\", \"67108864\", AV_DICT_DONT_OVERWRITE);",
         label,
     );
 }

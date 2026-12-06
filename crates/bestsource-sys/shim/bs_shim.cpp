@@ -1460,44 +1460,87 @@ int ProbeStreamInfo(AVFormatContext *Format) {
     return Result;
 }
 
-int ProbeAudioStreamInfo(AVFormatContext *Format, int Track) {
-    int Selected = -1;
-    if (g_stream_audio && Format) {
-        int Rel = Track;
-        for (unsigned i = 0; i < Format->nb_streams; ++i) {
-            const auto *p = Format->streams[i]->codecpar;
-            if (!p || p->codec_type != AVMEDIA_TYPE_AUDIO)
-                continue;
-            if (Rel < 0 ? ++Rel != 0 : i != static_cast<unsigned>(Track))
-                continue;
-            Selected = static_cast<int>(i);
-            break;
-        }
-        // Container headers for indexed/framed formats already carry the audio PCM layout and codec initialization.
-        // Skip probing unrelated streams when opening the independent decoder.
-        if (Selected >= 0 && Format->iformat && Format->iformat->name && Format->duration > 0 &&
-            (!strcmp(Format->iformat->name, "matroska,webm") ||
-             !strcmp(Format->iformat->name, "mov,mp4,m4a,3gp,3g2,mj2") ||
-             !strcmp(Format->iformat->name, "ogg") ||
-             !strcmp(Format->iformat->name, "flac") ||
-             !strcmp(Format->iformat->name, "wav"))) {
-            const auto *p = Format->streams[Selected]->codecpar;
-            if (p && p->codec_id != AV_CODEC_ID_NONE && p->sample_rate > 0 &&
-                p->ch_layout.nb_channels > 0)
-                return 0;
+static int ResolveSelectedAudioStream(const AVFormatContext *Format, int Track) noexcept {
+    if (!Format)
+        return -1;
+    int Rel = Track;
+    for (unsigned i = 0; i < Format->nb_streams; ++i) {
+        const auto *p = Format->streams[i] ? Format->streams[i]->codecpar : nullptr;
+        if (!p || p->codec_type != AVMEDIA_TYPE_AUDIO)
+            continue;
+        if (Rel < 0 ? ++Rel != 0 : i != static_cast<unsigned>(Track))
+            continue;
+        return static_cast<int>(i);
+    }
+    return -1;
+}
+
+static bool AudioStreamNeedsCodecParams(const AVFormatContext *Format, int Selected) noexcept {
+    if (!Format || Format->nb_streams == 0)
+        return true;
+    for (unsigned i = 0; i < Format->nb_streams; ++i) {
+        const AVStream *St = Format->streams[i];
+        const AVCodecParameters *p = St ? St->codecpar : nullptr;
+        if (!p || p->codec_type != AVMEDIA_TYPE_AUDIO)
+            continue;
+        if (Selected >= 0 && static_cast<int>(i) != Selected)
+            continue;
+        if (p->codec_id == AV_CODEC_ID_NONE || p->sample_rate <= 0 ||
+            p->ch_layout.nb_channels <= 0) {
+            return true;
         }
     }
-    // Avoid probing video, font attachments, or unrelated audio tracks on selected streaming audio open.
+    return false;
+}
+
+int ProbeAudioStreamInfo(AVFormatContext *Format, int Track) {
+    const int Selected = g_stream_audio ? ResolveSelectedAudioStream(Format, Track) : -1;
+    if (g_stream_audio && Selected >= 0 && Format && Format->iformat && Format->iformat->name &&
+        Format->duration > 0 &&
+        (!strcmp(Format->iformat->name, "matroska,webm") ||
+         !strcmp(Format->iformat->name, "mov,mp4,m4a,3gp,3g2,mj2") ||
+         !strcmp(Format->iformat->name, "ogg") ||
+         !strcmp(Format->iformat->name, "flac") ||
+         !strcmp(Format->iformat->name, "wav"))) {
+        const auto *p = Format->streams[Selected]->codecpar;
+        if (p && p->codec_id != AV_CODEC_ID_NONE && p->sample_rate > 0 &&
+            p->ch_layout.nb_channels > 0)
+            return 0;
+    }
+    // Avoid probing unrelated streams during audio open / audio track listing.
     std::vector<AVDiscard> PrevDiscard;
-    if (g_stream_audio && Format && Selected >= 0 && Format->nb_streams > 0) {
+    if (Format && Format->nb_streams > 0 && ((g_stream_audio && Selected >= 0) || !g_stream_audio)) {
         PrevDiscard.resize(Format->nb_streams);
         for (unsigned i = 0; i < Format->nb_streams; ++i) {
-            PrevDiscard[i] = Format->streams[i]->discard;
-            if (static_cast<int>(i) != Selected)
-                Format->streams[i]->discard = AVDISCARD_ALL;
+            AVStream *St = Format->streams[i];
+            PrevDiscard[i] = St->discard;
+            if (g_stream_audio) {
+                if (static_cast<int>(i) != Selected)
+                    St->discard = AVDISCARD_ALL;
+            } else if (!St->codecpar || St->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
+                St->discard = AVDISCARD_ALL;
+            }
         }
     }
+    int64_t PrevProbeSize = 0;
+    int64_t PrevAnalyzeDur = 0;
+    bool BumpedMpegtsProbe = false;
+    if (Format && Format->iformat && Format->iformat->name &&
+        !strcmp(Format->iformat->name, "mpegts") &&
+        AudioStreamNeedsCodecParams(Format, Selected)) {
+        // Allow FFmpeg stream info probing to reach pcm_bluray/audio packets past early zero gaps.
+        PrevProbeSize = Format->probesize;
+        PrevAnalyzeDur = Format->max_analyze_duration;
+        Format->probesize = std::max<int64_t>(Format->probesize, 64LL * 1024 * 1024);
+        Format->max_analyze_duration =
+            std::max<int64_t>(Format->max_analyze_duration, 60LL * 1000 * 1000);
+        BumpedMpegtsProbe = true;
+    }
     const int Result = ProbeStreamInfo(Format);
+    if (BumpedMpegtsProbe && Format) {
+        Format->probesize = PrevProbeSize;
+        Format->max_analyze_duration = PrevAnalyzeDur;
+    }
     if (!PrevDiscard.empty() && Format) {
         for (unsigned i = 0; i < Format->nb_streams && i < PrevDiscard.size(); ++i)
             Format->streams[i]->discard = PrevDiscard[i];
@@ -1550,11 +1593,11 @@ bool ShouldAbortOnCacheMiss() noexcept {
 }
 } // namespace bs_shim_hooks
 
-// Allow MPEG-TS/M2TS demuxing to resync across leading zero padding (>= 400 KiB)
+// Allow MPEG-TS/M2TS demuxing to resync across large damaged zero-filled gaps (up to 64 MiB)
 // instead of failing at FFmpeg's 64 KiB default resync_size.
 static int OpenInputWithMpegtsResync(AVFormatContext **ctx, const char *path_utf8) noexcept {
     AVDictionary *opts = nullptr;
-    av_dict_set(&opts, "resync_size", "4194304", 0);
+    av_dict_set(&opts, "resync_size", "67108864", 0);
     const int rc = avformat_open_input(ctx, path_utf8, nullptr, &opts);
     av_dict_free(&opts);
     return rc;
@@ -2509,18 +2552,38 @@ extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, voi
             throw BestSourceException("cannot allocate the packet index reader");
         int64_t last_video_pts = AV_NOPTS_VALUE;
         int64_t last_video_duration = 0;
-        int rc;
-        while ((rc = av_read_frame(input, packet.get())) >= 0) {
-            const bool video = packet->stream_index == track;
-            if (video && packet->pts != AV_NOPTS_VALUE && packet->pts >= last_video_pts) {
-                last_video_pts = packet->pts;
-                last_video_duration = packet->duration;
+        int rc = 0;
+        int read_errors = 0;
+        for (;;) {
+            const int64_t prev_pos = input->pb ? avio_tell(input->pb) : -1;
+            rc = av_read_frame(input, packet.get());
+            if (rc >= 0) {
+                read_errors = 0;
+                const bool video = packet->stream_index == track;
+                if (video && packet->pts != AV_NOPTS_VALUE && packet->pts >= last_video_pts) {
+                    last_video_pts = packet->pts;
+                    last_video_duration = packet->duration;
+                }
+                if (video && (packet->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)))
+                    *trusted = 0;
+                if (cb(user, packet->pts, packet->dts, packet->pos,
+                       video ? !!(packet->flags & AV_PKT_FLAG_KEY) : -1))
+                    return BS_CANCELLED;
+                av_packet_unref(packet.get());
+                continue;
             }
-            if (video && (packet->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)))
-                *trusted = 0;
-            if (cb(user, packet->pts, packet->dts, packet->pos,
-                   video ? !!(packet->flags & AV_PKT_FLAG_KEY) : -1))
-                return BS_CANCELLED;
+            if (rc == AVERROR_EOF)
+                break;
+            const int64_t cur_pos = input->pb ? avio_tell(input->pb) : -1;
+            const bool can_retry = input->pb && !input->pb->error && !avio_feof(input->pb) &&
+                                   read_errors < 16 &&
+                                   (rc == AVERROR(EAGAIN) ||
+                                    (container == "mpegts" && rc == AVERROR_INVALIDDATA &&
+                                     cur_pos > prev_pos));
+            if (!can_retry)
+                break;
+            ++read_errors;
+            *trusted = 0;
             av_packet_unref(packet.get());
         }
         if (last_video_pts != AV_NOPTS_VALUE && last_video_duration > 0 &&
@@ -2641,6 +2704,7 @@ struct bs_stream_audio {
     int offset = 0;
     int64_t preroll = 0;
     AVRational time_base = {};
+    int64_t pts_origin = 0;
     int64_t first_sample = 0;
     int64_t seek_floor = 0;
     int64_t packet_anchor = 0;
@@ -2665,6 +2729,11 @@ struct bs_stream_audio {
         const AVFrame *f = frame;
         if (!f || f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0)
             throw BestSourceException("audio stream has no usable first frame");
+        if (stream.NumSamples <= 0 && stream.Duration > 0) {
+            stream.NumSamples = av_rescale_q(stream.Duration,
+                                             AVRational{stream.TimeBase.Num, stream.TimeBase.Den},
+                                             AVRational{1, f->sample_rate});
+        }
         format = static_cast<AVSampleFormat>(f->format);
         channels = f->ch_layout.nb_channels;
         sample_rate = f->sample_rate;
@@ -2673,9 +2742,21 @@ struct bs_stream_audio {
             packed != AV_SAMPLE_FMT_S32 && packed != AV_SAMPLE_FMT_FLT && packed != AV_SAMPLE_FMT_DBL)
             throw BestSourceException("unsupported streaming audio sample format");
         time_base = AVRational{stream.TimeBase.Num, stream.TimeBase.Den};
-        const int64_t raw_first = FrameSample(f);
+        pts_origin = 0;
+        if (stream.FileStartTime != AV_NOPTS_VALUE && stream.FileStartTime > 0 &&
+            stream.FileTimeBase.Num > 0 && stream.FileTimeBase.Den > 0) {
+            pts_origin = av_rescale_q(stream.FileStartTime,
+                                      AVRational{stream.FileTimeBase.Num, stream.FileTimeBase.Den},
+                                      AVRational{1, sample_rate});
+        }
+        int64_t raw_first = FrameSample(f);
         if (raw_first == AV_NOPTS_VALUE)
             throw BestSourceException("first audio presentation timestamp is unavailable");
+        if (pts_origin > 0 && raw_first < 0 && raw_first >= -4) {
+            // Absorb sub-tick rounding between container start_time (AV_TIME_BASE) and stream time_base.
+            pts_origin += raw_first;
+            raw_first = 0;
+        }
         first_sample = raw_first;
         seek_floor = raw_first;
         preroll = raw_first;
@@ -2753,9 +2834,14 @@ struct bs_stream_audio {
         }
     }
 
-    int64_t FrameSample(const AVFrame *f) const {
+    int64_t RawFrameSample(const AVFrame *f) const {
         const auto pts = f->pts == AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
         return pts == AV_NOPTS_VALUE ? pts : av_rescale_q(pts, time_base, AVRational{1, sample_rate});
+    }
+
+    int64_t FrameSample(const AVFrame *f) const {
+        const int64_t raw = RawFrameSample(f);
+        return raw == AV_NOPTS_VALUE ? raw : raw - pts_origin;
     }
 
     int64_t NormalizedSeekStart(const AVFrame *f) const {
@@ -2886,7 +2972,7 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
             codec_preroll > 0 ? std::max(codec_preroll, audio->sample_rate / 12)
                               : audio->sample_rate / 16;
         const int64_t seek = std::max(audio->seek_floor, target - preroll);
-        const int64_t seek_pts = av_rescale_q(seek, samples, audio->time_base);
+        const int64_t seek_pts = av_rescale_q(seek + audio->pts_origin, samples, audio->time_base);
 
         enum class SeekOutcome { Ok, PastEnd, SeekFailed, MissingPts };
         auto seek_once = [&](bool use_video_anchors, int64_t &out_start) -> SeekOutcome {

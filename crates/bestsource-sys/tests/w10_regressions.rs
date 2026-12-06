@@ -972,3 +972,268 @@ fn multi_video_track_list_probes_all_video_tracks() {
     );
     assert!(pkts >= 1);
 }
+
+fn build_9mib_gap_m2ts(dir: &Path, ffmpeg: &Path) -> PathBuf {
+    let raw_m2ts = dir.join("raw_9mib_src.m2ts");
+    let gapped_m2ts = dir.join("damaged_9mib_gap.m2ts");
+    let status = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x72:rate=24:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=48000:d=2",
+            "-c:v",
+            "libopenh264",
+            "-g",
+            "12",
+            "-c:a",
+            "pcm_bluray",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-f",
+            "mpegts",
+            "-mpegts_m2ts_mode",
+            "1",
+        ])
+        .arg(&raw_m2ts)
+        .status()
+        .expect("run ffmpeg m2ts");
+    assert!(status.success(), "ffmpeg failed synthesizing 9MiB-gap M2TS");
+
+    let raw = std::fs::read(&raw_m2ts).expect("read raw m2ts");
+    assert_eq!(raw.len() % 192, 0, "expected 192-byte M2TS packets");
+    let pkts = raw.as_chunks::<192>().0;
+    let split_idx = pkts.len() / 2;
+
+    // 400 KiB leading zero gap + first half + 9 MiB mid-stream zero gap (> 4 MiB, < 64 MiB)
+    // + 1 corrupted packet at gap exit + second half of packets.
+    let mut modified = Vec::with_capacity(400 * 1024 + 9 * 1024 * 1024 + raw.len());
+    modified.resize(400 * 1024, 0);
+    for pkt in &pkts[..split_idx] {
+        modified.extend_from_slice(pkt);
+    }
+    modified.resize(modified.len() + 9 * 1024 * 1024, 0);
+    let mut corrupted_after_gap = false;
+    for pkt in &pkts[split_idx..] {
+        let pid = (u16::from(pkt[5] & 0x1F) << 8) | u16::from(pkt[6]);
+        if !corrupted_after_gap && pid == 0x1011 {
+            corrupted_after_gap = true;
+            let mut bad = *pkt;
+            bad[16..].fill(0xAA);
+            modified.extend_from_slice(&bad);
+            continue;
+        }
+        modified.extend_from_slice(pkt);
+    }
+    std::fs::write(&gapped_m2ts, &modified).expect("write damaged_9mib_gap.m2ts");
+    gapped_m2ts
+}
+
+fn verify_m2ts_pcm_bluray_stream(cp: &CString, file_path: &Path) {
+    let mut atracks = vec![bestsource_sys::bs_audio_track_info::default(); 8];
+    let mut err = [0 as c_char; 512];
+    // SAFETY: Valid C path and slice buffer.
+    let acount = unsafe {
+        bestsource_sys::bs_audio_track_list(
+            cp.as_ptr(),
+            atracks.as_mut_ptr(),
+            atracks.len() as c_int,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert!(
+        acount >= 1,
+        "bs_audio_track_list failed on 9 MiB gap M2TS: {}",
+        c_str_buf(&err)
+    );
+    assert_eq!(atracks[0].channels, 2);
+    assert_eq!(atracks[0].sample_rate, 48_000);
+
+    let mut stream: *mut bestsource_sys::bs_stream_audio = std::ptr::null_mut();
+    let mut sprops = bestsource_sys::bs_audio_props::default();
+    err = [0; 512];
+    // SAFETY: Valid C path and out pointers.
+    let s_rc = unsafe {
+        bestsource_sys::bs_stream_audio_open_track(
+            cp.as_ptr(),
+            -1,
+            &raw mut stream,
+            &raw mut sprops,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert_eq!(
+        s_rc,
+        bestsource_sys::BS_OK,
+        "bs_stream_audio_open_track failed on 9 MiB gap M2TS: {}",
+        c_str_buf(&err)
+    );
+    let stream_guard = StreamAudioGuard(stream);
+    err = [0; 512];
+    // SAFETY: Valid `bs_stream_audio*`.
+    let seek_rc = unsafe {
+        bestsource_sys::bs_stream_audio_seek(stream_guard.0, 60_000, err.as_mut_ptr(), err.len())
+    };
+    assert_eq!(
+        seek_rc,
+        bestsource_sys::BS_OK,
+        "bs_stream_audio_seek across 9 MiB gap failed: {}",
+        c_str_buf(&err)
+    );
+    let frames = 2048usize;
+    let stride = (sprops.channels as usize) * (sprops.bytes_per_sample as usize);
+    let mut pcm = vec![0u8; frames * stride];
+    let mut written = 0usize;
+    err = [0; 512];
+    // SAFETY: Valid `bs_stream_audio*` and buffer.
+    let read_rc = unsafe {
+        bestsource_sys::bs_stream_audio_read(
+            stream_guard.0,
+            pcm.as_mut_ptr(),
+            frames,
+            &raw mut written,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert_eq!(
+        read_rc,
+        bestsource_sys::BS_OK,
+        "bs_stream_audio_read failed: {}",
+        c_str_buf(&err)
+    );
+    assert!(written > 0, "expected decoded pcm_bluray samples past gap");
+    assert!(
+        pcm[..written * stride].iter().any(|&b| b != 0),
+        "pcm_bluray audio past 9 MiB gap must not be silent"
+    );
+
+    let mut ahandle: *mut bestsource_sys::bs_audio = std::ptr::null_mut();
+    err = [0; 512];
+    // SAFETY: Valid C path and out pointers.
+    let a_rc = unsafe {
+        bestsource_sys::bs_audio_open(
+            cp.as_ptr(),
+            -1,
+            1,
+            bestsource_sys::BS_CACHE_DISABLE,
+            std::ptr::null(),
+            None,
+            std::ptr::null_mut(),
+            &raw mut ahandle,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert_eq!(
+        a_rc,
+        bestsource_sys::BS_OK,
+        "bs_audio_open failed on {}: {}",
+        file_path.display(),
+        c_str_buf(&err)
+    );
+    let _aguard = AudioGuard(ahandle);
+}
+
+#[test]
+fn m2ts_large_midstream_zero_gap_recovers_packets_video_and_pcm_bluray() {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return;
+    };
+    let scratch = TempScratch::new("bs_w10_m2ts_9mib");
+    let gapped = build_9mib_gap_m2ts(&scratch.dir, &ffmpeg);
+    let cp = c_path(&gapped);
+
+    let mut vtracks = vec![bestsource_sys::bs_video_track_info::default(); 8];
+    let mut err = [0 as c_char; 512];
+    // SAFETY: Valid C path and slice buffer.
+    let vcount = unsafe {
+        bestsource_sys::bs_video_track_list(
+            cp.as_ptr(),
+            vtracks.as_mut_ptr(),
+            vtracks.len() as c_int,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert!(
+        vcount >= 1,
+        "bs_video_track_list failed: {}",
+        c_str_buf(&err)
+    );
+
+    let mut scanned = 0usize;
+    let (mut tnum, mut tden, mut dur, mut trusted) = (0, 0, 0i64, 0);
+    err = [0; 512];
+    // SAFETY: Valid pointers and synchronous callback.
+    let scan_rc = unsafe {
+        bestsource_sys::bs_scan_packets(
+            cp.as_ptr(),
+            vtracks[0].stream_index,
+            count_video_packets_cb,
+            (&raw mut scanned).cast(),
+            &raw mut tnum,
+            &raw mut tden,
+            &raw mut dur,
+            &raw mut trusted,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    assert_eq!(
+        scan_rc,
+        bestsource_sys::BS_OK,
+        "bs_scan_packets failed on 9 MiB gap M2TS: {}",
+        c_str_buf(&err)
+    );
+    assert!(
+        scanned >= 36,
+        "expected >= 36 scanned video packets across 9 MiB gap, got {scanned}"
+    );
+
+    let (vguard, vprops) = open_bs_video_track(&gapped, -1, 1);
+    assert!(
+        vprops.num_frames >= 36,
+        "expected >= 36 video frames past 9 MiB gap, got {}",
+        vprops.num_frames
+    );
+    let mut rgba = vec![0u8; (vprops.width * vprops.height * 4) as usize];
+    let mut vpts = 0i64;
+    for target_frame in [0i64, vprops.num_frames - 1] {
+        err = [0; 512];
+        // SAFETY: `vguard.0` is valid and `rgba` fits `width * height * 4` bytes.
+        let frc = unsafe {
+            bestsource_sys::bs_video_get_frame_rgba_opt(
+                vguard.0,
+                target_frame,
+                rgba.as_mut_ptr(),
+                (vprops.width as isize) * 4,
+                vprops.width,
+                vprops.height,
+                0,
+                &raw mut vpts,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert_eq!(
+            frc,
+            bestsource_sys::BS_OK,
+            "decode failed at frame {target_frame}: {}",
+            c_str_buf(&err)
+        );
+    }
+
+    verify_m2ts_pcm_bluray_stream(&cp, &gapped);
+}
