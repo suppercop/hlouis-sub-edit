@@ -999,11 +999,11 @@ fn ensure_line_ctl_fns(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<()> {
             let mut ctl = ctl_retime.borrow_mut();
             if let Some(m) = RetimeMode::from_str(&mode) {
                 apply_retime_ctl(&mut ctl, m, s_adj.unwrap_or(0.0), e_adj.unwrap_or(0.0));
+                ctl.line_tbl_dirty_from_ctl = true;
                 if let Some(ref line_tbl) = line_for_retime {
                     let _ = line_tbl.raw_set("start_time", ctl.start_ms);
                     let _ = line_tbl.raw_set("end_time", ctl.end_ms);
                     let _ = line_tbl.raw_set("duration", ctl.end_ms.saturating_sub(ctl.start_ms));
-                    ctl.line_tbl_dirty_from_ctl = true;
                 }
             }
             Ok("")
@@ -1016,8 +1016,8 @@ fn ensure_line_ctl_fns(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<()> {
     let relayer_fn = lua.create_function(move |_, layer: i32| {
         let mut ctl = ctl_relayer.borrow_mut();
         ctl.layer = layer;
+        ctl.line_tbl_dirty_from_ctl = true;
         if let Some(ref line_tbl) = line_for_relayer {
-            ctl.line_tbl_dirty_from_ctl = true;
             let _ = line_tbl.raw_set("layer", layer);
         }
         Ok("")
@@ -1027,15 +1027,12 @@ fn ensure_line_ctl_fns(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<()> {
     let ctl_restyle = Rc::clone(&ctx.ctl_state);
     let line_for_restyle = ctx.line_tbl.clone();
     let restyle_fn = lua.create_function(move |_, style: String| {
-        let has_line = if let Some(ref line_tbl) = line_for_restyle {
+        if let Some(ref line_tbl) = line_for_restyle {
             let _ = line_tbl.raw_set("style", style.as_str());
-            true
-        } else {
-            false
-        };
+        }
         let mut ctl = ctl_restyle.borrow_mut();
         ctl.style = style;
-        ctl.line_tbl_dirty_from_ctl = has_line;
+        ctl.line_tbl_dirty_from_ctl = true;
         Ok("")
     })?;
     globals.raw_set("restyle", restyle_fn)?;

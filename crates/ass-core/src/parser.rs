@@ -106,6 +106,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let mut current: Option<Section> = None;
     let mut mixed_endings: Option<Vec<LineEnding>> = None;
     let mut ev_default_fmt = true;
+    let mut events_reserve_budget = (body.len() / 100).saturating_add(8);
     let mut id_batch = EventIdBatch::new();
 
     for (zero_idx, (raw_line, term)) in split_lines_with_endings(body).enumerate() {
@@ -139,10 +140,8 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
                 if let Some(sec) = current.take() {
                     sections.push(sec);
                 }
-                let mut next_sec = start_section(raw_line, trimmed);
-                if let Section::Events(ref mut ev) = next_sec {
-                    let est = (body.len() / 100).saturating_add(8);
-                    ev.reserve_entries(est);
+                let next_sec = start_section(raw_line, trimmed);
+                if matches!(next_sec, Section::Events(_)) {
                     ev_default_fmt = true;
                 }
                 current = Some(next_sec);
@@ -162,6 +161,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
                     line_no,
                     &mut warnings,
                     &mut ev_default_fmt,
+                    &mut events_reserve_budget,
                     &mut id_batch,
                     no_cr_in_file,
                 );
@@ -358,7 +358,7 @@ fn parse_style_line(
     if sec.raw_format_line.is_none()
         && let Some(cols) = parse_format_columns(raw_line)
     {
-        if sec.style_count() == 0 && !sec.entries.is_empty() {
+        if !sec.entries.is_empty() {
             sec.pre_format_entries = std::mem::take(&mut sec.entries);
         }
         sec.format = cols;
@@ -449,12 +449,14 @@ fn apply_style_field(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_event_line(
     sec: &mut EventsSection,
     raw_line: &str,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
     default_fmt: &mut bool,
+    events_reserve_budget: &mut usize,
     id_batch: &mut EventIdBatch,
     no_cr_in_file: bool,
 ) {
@@ -474,7 +476,7 @@ fn parse_event_line(
     } else if sec.raw_format_line.is_none()
         && let Some(cols) = parse_format_columns(raw_line)
     {
-        if sec.event_count() == 0 && sec.entry_count() > 0 {
+        if sec.entry_count() > 0 {
             sec.move_entries_to_pre_format();
         }
         *default_fmt = is_default_event_format(&cols);
@@ -489,6 +491,11 @@ fn parse_event_line(
         sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
         return;
     };
+
+    if *events_reserve_budget > 0 && sec.event_count() == 0 {
+        sec.reserve_entries(*events_reserve_budget);
+        *events_reserve_budget = 0;
+    }
 
     if sec.raw_format_line.is_none() {
         warnings.push(ParseWarning {

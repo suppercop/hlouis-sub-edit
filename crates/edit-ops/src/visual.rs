@@ -501,6 +501,42 @@ pub enum VisualEditOp {
 
 /// Applies `op` to a single baseline event text into `out` (reusing `out` and `tag_scratch`
 /// for zero-allocation single-line drags).
+struct StackTagBuf {
+    buf: [u8; 64],
+    len: usize,
+}
+
+impl StackTagBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 64],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for StackTagBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = self.buf.len().saturating_sub(self.len);
+        let take = bytes.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        self.len += take;
+        if take == bytes.len() {
+            Ok(())
+        } else {
+            Err(std::fmt::Error)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn apply_visual_op_into(
     script: &ScriptFile,
@@ -672,20 +708,19 @@ pub fn apply_visual_op_into(
             } else {
                 round2(eff.fry + delta_y)
             };
-            let mut mid = String::with_capacity(baseline_text.len() + 32);
             tag_scratch.clear();
             let _ = write!(tag_scratch, "\\frx{rx}");
-            upsert_tag_replacing_into(
+            let mut tag2_buf = StackTagBuf::new();
+            let _ = write!(tag2_buf, "\\fry{ry}");
+            upsert_two_tags_replacing_into(
                 baseline_text,
                 "frx",
-                None,
                 tag_scratch,
+                "fry",
+                tag2_buf.as_str(),
                 rel_window,
-                &mut mid,
+                out,
             );
-            tag_scratch.clear();
-            let _ = write!(tag_scratch, "\\fry{ry}");
-            upsert_tag_replacing_into(&mid, "fry", None, tag_scratch, rel_window, out);
         }
         VisualEditOp::Scale {
             scale_x,
@@ -703,20 +738,19 @@ pub fn apply_visual_op_into(
             } else {
                 round2((eff.fscy * ratio_y).max(1.0))
             };
-            let mut mid = String::with_capacity(baseline_text.len() + 32);
             tag_scratch.clear();
             let _ = write!(tag_scratch, "\\fscx{sx}");
-            upsert_tag_replacing_into(
+            let mut tag2_buf = StackTagBuf::new();
+            let _ = write!(tag2_buf, "\\fscy{sy}");
+            upsert_two_tags_replacing_into(
                 baseline_text,
                 "fscx",
-                None,
                 tag_scratch,
+                "fscy",
+                tag2_buf.as_str(),
                 rel_window,
-                &mut mid,
+                out,
             );
-            tag_scratch.clear();
-            let _ = write!(tag_scratch, "\\fscy{sy}");
-            upsert_tag_replacing_into(&mid, "fscy", None, tag_scratch, rel_window, out);
         }
         VisualEditOp::SetRectClip(rc) => {
             let (ax, bx) = if rc.x1 <= rc.x2 {
@@ -876,32 +910,36 @@ pub fn upsert_tag_replacing_into(
             return;
         }
 
-        // Top-level tag replacement (ignoring tags inside `\t(...)`).
-        let mut primary = find_top_level_tag_span(body, tag_name);
-        let alt = also_remove.and_then(|a| find_top_level_tag_span(body, a));
-        if primary.is_none() {
-            primary = alt;
-        }
+        // Top-level tag replacement (ignoring tags inside `\t(...)`), replacing the LAST
+        // matching tag and stripping all earlier duplicates so libass sees the edited value.
+        let mut last_span: Option<(usize, usize)> = None;
+        let mut has_dup = false;
+        scan_last_two_top_level_spans(
+            body,
+            tag_name,
+            also_remove,
+            None,
+            &mut last_span,
+            &mut has_dup,
+            &mut None,
+            &mut false,
+        );
 
         out.push('{');
-        if let Some((s, e)) = primary {
-            if let Some((as_, ae)) = alt.filter(|pair| *pair != (s, e)) {
-                // Replace `primary` and strip `alt`.
-                if as_ < s {
-                    out.push_str(&body[..as_]);
-                    out.push_str(&body[ae..s]);
-                    out.push_str(tag_with_value);
-                    out.push_str(&body[e..]);
-                } else {
-                    out.push_str(&body[..s]);
-                    out.push_str(tag_with_value);
-                    out.push_str(&body[e..as_]);
-                    out.push_str(&body[ae..]);
-                }
+        if let Some((ls, le)) = last_span {
+            if has_dup {
+                emit_body_stripping_earlier_and_replacing(
+                    body,
+                    out,
+                    (tag_name, also_remove),
+                    Some(((ls, le), tag_with_value)),
+                    None,
+                    None,
+                );
             } else {
-                out.push_str(&body[..s]);
+                out.push_str(&body[..ls]);
                 out.push_str(tag_with_value);
-                out.push_str(&body[e..]);
+                out.push_str(&body[le..]);
             }
         } else {
             out.push_str(body);
@@ -916,6 +954,203 @@ pub fn upsert_tag_replacing_into(
     out.push_str(tag_with_value);
     out.push('}');
     out.push_str(after_extradata);
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn upsert_two_tags_replacing_into(
+    text: &str,
+    tag1: &str,
+    tag1_with_value: &str,
+    tag2: &str,
+    tag2_with_value: &str,
+    rel_window: Option<(i64, i64)>,
+    out: &mut String,
+) {
+    out.clear();
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    let (extradata_prefix, after_extradata) = text.split_at(prefix_len);
+    if let Some(rest) = after_extradata.strip_prefix('{')
+        && let Some(close) = rest.find('}')
+    {
+        out.push_str(extradata_prefix);
+        let body = &rest[..close];
+
+        let active_1 = rel_window
+            .and_then(|(rel_ms, _)| find_active_transform_tag_span(body, tag1, None, rel_ms));
+        let active_2 = rel_window
+            .and_then(|(rel_ms, _)| find_active_transform_tag_span(body, tag2, None, rel_ms));
+
+        let mut last1 = None;
+        let mut dup1 = false;
+        let mut last2 = None;
+        let mut dup2 = false;
+        scan_last_two_top_level_spans(
+            body,
+            tag1,
+            None,
+            Some(tag2),
+            &mut last1,
+            &mut dup1,
+            &mut last2,
+            &mut dup2,
+        );
+
+        let rep1 = active_1.or(last1);
+        let rep2 = active_2.or(last2);
+
+        out.push('{');
+        if active_1.is_some() || active_2.is_some() {
+            let mut edits: [((usize, usize), &str); 2] = [((0, 0), ""), ((0, 0), "")];
+            let mut edit_count = 0usize;
+            if let Some(sp1) = rep1 {
+                edits[edit_count] = (sp1, tag1_with_value);
+                edit_count += 1;
+            }
+            if let Some(sp2) = rep2 {
+                edits[edit_count] = (sp2, tag2_with_value);
+                edit_count += 1;
+            }
+            if edit_count == 2 && edits[1].0.0 < edits[0].0.0 {
+                edits.swap(0, 1);
+            }
+            let mut cursor = 0usize;
+            for &(sp, rep) in &edits[..edit_count] {
+                if sp.0 > cursor {
+                    out.push_str(&body[cursor..sp.0]);
+                }
+                out.push_str(rep);
+                cursor = sp.1;
+            }
+            if cursor < body.len() {
+                out.push_str(&body[cursor..]);
+            }
+            if rep1.is_none() {
+                out.push_str(tag1_with_value);
+            }
+            if rep2.is_none() {
+                out.push_str(tag2_with_value);
+            }
+        } else {
+            emit_body_stripping_earlier_and_replacing(
+                body,
+                out,
+                (tag1, None),
+                last1.map(|sp| (sp, tag1_with_value)),
+                Some(tag2),
+                last2.map(|sp| (sp, tag2_with_value)),
+            );
+            if last1.is_none() {
+                out.push_str(tag1_with_value);
+            }
+            if last2.is_none() {
+                out.push_str(tag2_with_value);
+            }
+        }
+        out.push_str(&rest[close..]);
+        return;
+    }
+
+    out.push_str(extradata_prefix);
+    out.push('{');
+    out.push_str(tag1_with_value);
+    out.push_str(tag2_with_value);
+    out.push('}');
+    out.push_str(after_extradata);
+}
+
+#[inline]
+fn tag_raw_matches(raw: &[u8], target: &[u8]) -> bool {
+    raw.starts_with(target)
+        && (raw.len() == target.len() || !raw[target.len()].is_ascii_alphabetic())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_last_two_top_level_spans(
+    body: &str,
+    tag1: &str,
+    also1: Option<&str>,
+    tag2: Option<&str>,
+    last1: &mut Option<(usize, usize)>,
+    dup1: &mut bool,
+    last2: &mut Option<(usize, usize)>,
+    dup2: &mut bool,
+) {
+    let bytes = body.as_bytes();
+    let t1 = tag1.as_bytes();
+    let a1 = also1.map(str::as_bytes);
+    let t2 = tag2.map(str::as_bytes);
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let j = scan_tag_end(bytes, start);
+        let raw = &bytes[start + 1..j];
+        if tag_raw_matches(raw, t1) || a1.is_some_and(|alt| tag_raw_matches(raw, alt)) {
+            if last1.is_some() {
+                *dup1 = true;
+            }
+            *last1 = Some((start, j));
+        } else if t2.is_some_and(|alt| tag_raw_matches(raw, alt)) {
+            if last2.is_some() {
+                *dup2 = true;
+            }
+            *last2 = Some((start, j));
+        }
+        i = j;
+    }
+}
+
+fn emit_body_stripping_earlier_and_replacing(
+    body: &str,
+    out: &mut String,
+    primary_names: (&str, Option<&str>),
+    primary_rep: Option<((usize, usize), &str)>,
+    secondary_name: Option<&str>,
+    secondary_rep: Option<((usize, usize), &str)>,
+) {
+    let bytes = body.as_bytes();
+    let t1 = primary_names.0.as_bytes();
+    let a1 = primary_names.1.map(str::as_bytes);
+    let t2 = secondary_name.map(str::as_bytes);
+    let len = bytes.len();
+    let mut copy_from = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let j = scan_tag_end(bytes, start);
+        let raw = &bytes[start + 1..j];
+        let is_one = tag_raw_matches(raw, t1) || a1.is_some_and(|alt| tag_raw_matches(raw, alt));
+        let is_two = !is_one && t2.is_some_and(|alt| tag_raw_matches(raw, alt));
+        if is_one || is_two {
+            if copy_from < start {
+                out.push_str(&body[copy_from..start]);
+            }
+            if is_one
+                && let Some(((ls, le), rep)) = primary_rep
+                && (start, j) == (ls, le)
+            {
+                out.push_str(rep);
+            } else if is_two
+                && let Some(((ls, le), rep)) = secondary_rep
+                && (start, j) == (ls, le)
+            {
+                out.push_str(rep);
+            }
+            copy_from = j;
+        }
+        i = j;
+    }
+    if copy_from < len {
+        out.push_str(&body[copy_from..len]);
+    }
 }
 
 #[inline]
@@ -946,8 +1181,8 @@ fn find_active_transform_tag_span(
             continue;
         }
         let inner = &body[tb.tags_span.0..tb.tags_span.1];
-        if let Some((s, e)) = find_top_level_tag_span(inner, tag_name)
-            .or_else(|| also_remove.and_then(|a| find_top_level_tag_span(inner, a)))
+        if let Some((s, e)) = find_last_top_level_tag_span(inner, tag_name)
+            .or_else(|| also_remove.and_then(|a| find_last_top_level_tag_span(inner, a)))
         {
             best = Some((tb.tags_span.0 + s, tb.tags_span.0 + e));
         }
@@ -1006,10 +1241,11 @@ fn parse_finite_f64(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-fn find_top_level_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
+fn find_last_top_level_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
     let bytes = body.as_bytes();
     let target = name.as_bytes();
     let len = bytes.len();
+    let mut last = None;
     let mut i = 0usize;
     while i < len {
         if bytes[i] != b'\\' {
@@ -1019,15 +1255,12 @@ fn find_top_level_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
         let start = i;
         let j = scan_tag_end(bytes, start);
         let raw = &bytes[start + 1..j];
-        if raw.starts_with(target) {
-            let rest = &raw[target.len()..];
-            if rest.is_empty() || !rest[0].is_ascii_alphabetic() {
-                return Some((start, j));
-            }
+        if tag_raw_matches(raw, target) {
+            last = Some((start, j));
         }
         i = j;
     }
-    None
+    last
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1737,5 +1970,63 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, r"{\frz10\t(1000,500,\frz45)}Hi");
+    }
+
+    #[test]
+    fn h12_h25_duplicate_top_level_tags_strip_earlier_and_rotate_xy_scale_fused() {
+        let script = ass_core::ScriptFile::new_default();
+        let coords = ScriptCoords::from_script(&script, 1920.0, 1080.0, 16.0 / 9.0);
+        let ev = ass_core::AssEvent::dialogue(
+            ass_core::AssTime::ZERO,
+            ass_core::AssTime::from_cs(200),
+            r"{\frz10\frz20}Hi",
+        );
+        let mut scratch = String::new();
+        let mut out = String::new();
+        apply_visual_op_into(
+            &script,
+            &ev,
+            ev.text(),
+            true,
+            &coords,
+            0,
+            &VisualEditOp::RotateZ {
+                abs_deg: 45.0,
+                delta_deg: 0.0,
+            },
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out, r"{\frz45}Hi");
+        let st = evaluate_visual_state(
+            &script,
+            &ass_core::AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), out.clone()),
+            &coords,
+            0,
+        );
+        assert!((st.frz - 45.0).abs() < 1e-6);
+
+        let dup_scale = ass_core::AssEvent::dialogue(
+            ass_core::AssTime::ZERO,
+            ass_core::AssTime::from_cs(200),
+            r"{\fscx80\fscy80\fscx90}Hi",
+        );
+        apply_visual_op_into(
+            &script,
+            &dup_scale,
+            dup_scale.text(),
+            true,
+            &coords,
+            0,
+            &VisualEditOp::Scale {
+                scale_x: 150.0,
+                scale_y: 120.0,
+                ratio_x: 1.0,
+                ratio_y: 1.0,
+            },
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out, r"{\fscy120\fscx150}Hi");
     }
 }

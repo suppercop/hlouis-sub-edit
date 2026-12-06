@@ -597,7 +597,20 @@ fn tokenize_override_body(
         }
 
         // Starts with `\`: find end of this tag (next `\` or `{`, respecting balanced `(...)`).
+        // Only `\t(...)` may contain nested `\` override tags inside `(...)`.
         let tag_start = pos;
+        let is_transform = {
+            let mut k = pos + 1;
+            if k < len && body[k] == b't' {
+                k += 1;
+                while k < len && body[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                k < len && body[k] == b'('
+            } else {
+                false
+            }
+        };
         let mut scan = pos + 1;
         let mut paren_depth = 0usize;
         while scan < len {
@@ -613,7 +626,7 @@ fn tokenize_override_body(
                 } else {
                     break;
                 }
-            } else {
+            } else if is_transform {
                 let Some(rel) = find_byte2(&body[scan..], b'(', b')') else {
                     scan = len;
                     break;
@@ -625,6 +638,33 @@ fn tokenize_override_body(
                     paren_depth -= 1;
                 }
                 scan += 1;
+            } else {
+                // Non-`\t` tag: stop immediately on `\` or `{` even if `(` is unclosed.
+                let mut found = None;
+                let mut p = scan;
+                while p < len {
+                    if matches!(body[p], b'(' | b')' | b'\\' | b'{') {
+                        found = Some(p);
+                        break;
+                    }
+                    p += 1;
+                }
+                let Some(idx) = found else {
+                    scan = len;
+                    break;
+                };
+                scan = idx;
+                match body[scan] {
+                    b'(' => {
+                        paren_depth += 1;
+                        scan += 1;
+                    }
+                    b')' => {
+                        paren_depth -= 1;
+                        scan += 1;
+                    }
+                    _ => break,
+                }
             }
         }
         let tag_end = scan;
@@ -875,7 +915,27 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, TagSpecial)> {
         }
         b't' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, TagSpecial::Transform)),
         b'q' | b'u' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, TagSpecial::None)),
-        b'r' => Some((1, TokenKind::TagName, TagSpecial::None)), // `\r` takes arbitrary style name
+        b'r' => {
+            // VSFilterMod `\rnd` / `\rndx` / `\rndy` / `\rndz` takes numeric args;
+            // otherwise `\r` resets style (arbitrary style name).
+            let is_rnd = raw.len() >= 3
+                && raw[1..3].eq_ignore_ascii_case(b"nd")
+                && (raw.len() == 3
+                    || matches!(
+                        raw[3],
+                        b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z' | b'0'..=b'9' | b'-' | b'+'
+                    ));
+            let name_len = if is_rnd {
+                if raw.len() >= 4 && matches!(raw[3], b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z') {
+                    4
+                } else {
+                    3
+                }
+            } else {
+                1
+            };
+            Some((name_len, TokenKind::TagName, TagSpecial::None))
+        }
         b's' => {
             if raw.starts_with(b"shad") && boundary_ok(raw, 4) {
                 Some((4, TokenKind::TagName, TagSpecial::None))
@@ -1306,6 +1366,30 @@ mod tests {
             fsc_toks
                 .iter()
                 .any(|t| t.kind == TokenKind::TagName && &fsc_line[t.start..t.end] == r"\fsc")
+        );
+    }
+
+    #[test]
+    fn h10_rnd_disambiguation_and_unclosed_paren_still_highlights_following_tags() {
+        let rnd_line = r"{\rnd10\b1}Hi";
+        let rnd_toks = tokenize(rnd_line);
+        let tag_slices: Vec<&str> = rnd_toks
+            .iter()
+            .filter(|t| t.kind == TokenKind::TagName)
+            .map(|t| &rnd_line[t.start..t.end])
+            .collect();
+        assert_eq!(tag_slices, vec![r"\rnd", r"\b"]);
+
+        let unclosed = r"{\pos(10,20\p1}m 0 0";
+        let toks = tokenize(unclosed);
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::TagName && &unclosed[t.start..t.end] == r"\p")
+        );
+        assert!(
+            toks.iter().any(
+                |t| t.kind == TokenKind::DrawingCommand && &unclosed[t.start..t.end] == "m 0 0"
+            )
         );
     }
 }

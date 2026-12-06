@@ -812,3 +812,235 @@ fn local_encoding_opens_utf8_bom_utf16_and_legacy_ansi_srt_without_error() {
     .expect("Local case-insensitive + legacy windows-1258 bytes must open cleanly");
     assert_eq!(res_ansi.script.events().count(), 1);
 }
+
+#[test]
+fn g03_write_subtitle_bytes_rejects_unmappable_and_supports_utf32_viscii_roundtrip() {
+    let mut vi_script = ScriptFile::new_default();
+    vi_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Tiếng Việt 日本語",
+        ));
+
+    let err = write_subtitle_bytes(
+        &vi_script,
+        SubtitleFormat::Srt,
+        &WriteOptions {
+            encoding: "windows-1252".to_owned(),
+            ..WriteOptions::default()
+        },
+    )
+    .expect_err("unmappable characters must not silently become HTML entities");
+    assert!(matches!(
+        err,
+        SubtitleFormatError::UnmappableCharacters { .. }
+    ));
+
+    // UTF-32LE and UTF-32BE roundtrip symmetrically with detected_encoding label.
+    for enc_label in ["UTF-32LE", "UTF-32BE", "UTF-32"] {
+        let bytes = write_subtitle_bytes(
+            &vi_script,
+            SubtitleFormat::Srt,
+            &WriteOptions {
+                encoding: enc_label.to_owned(),
+                ..WriteOptions::default()
+            },
+        )
+        .expect("write UTF-32");
+        let opened = open_subtitle_bytes(
+            &bytes,
+            "srt",
+            &OpenOptions {
+                encoding: Some(enc_label.to_owned()),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("open UTF-32");
+        assert_eq!(
+            opened.script.events().next().expect("ev").text(),
+            "Tiếng Việt 日本語"
+        );
+    }
+
+    // VISCII roundtrip with Vietnamese characters (no Japanese).
+    let mut viscii_script = ScriptFile::new_default();
+    viscii_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Tiếng Việt",
+        ));
+    let viscii_bytes = write_subtitle_bytes(
+        &viscii_script,
+        SubtitleFormat::Srt,
+        &WriteOptions {
+            encoding: "VISCII".to_owned(),
+            ..WriteOptions::default()
+        },
+    )
+    .expect("write VISCII");
+    let opened_viscii = open_subtitle_bytes(
+        &viscii_bytes,
+        "srt",
+        &OpenOptions {
+            encoding: Some("VISCII".to_owned()),
+            ..OpenOptions::default()
+        },
+    )
+    .expect("open VISCII");
+    assert_eq!(
+        opened_viscii.script.events().next().expect("ev").text(),
+        "Tiếng Việt"
+    );
+}
+
+#[test]
+fn g03_windows1258_ass_vietnamese_roundtrip_and_unmappable_error() {
+    let mut mixed_script = ScriptFile::new_default();
+    mixed_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Tiếng Việt 日本語",
+        ));
+
+    let mut win1258_script = ScriptFile::new_default();
+    win1258_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Tiếng Việt ệ ồ ừ ã ì ỹ",
+        ));
+    let w1258_ass = write_subtitle_bytes(
+        &win1258_script,
+        SubtitleFormat::Ass,
+        &WriteOptions {
+            encoding: "windows-1258".to_owned(),
+            ..WriteOptions::default()
+        },
+    )
+    .expect("write ASS windows-1258");
+    let opened_w1258 = open_subtitle_bytes(
+        &w1258_ass,
+        "ass",
+        &OpenOptions {
+            encoding: Some("windows-1258".to_owned()),
+            ..OpenOptions::default()
+        },
+    )
+    .expect("open ASS windows-1258");
+    assert_eq!(
+        opened_w1258.script.events().next().expect("ev").text(),
+        "Tiếng Việt ệ ồ ừ ã ì ỹ"
+    );
+    let err_w1258 = write_subtitle_bytes(
+        &mixed_script,
+        SubtitleFormat::Ass,
+        &WriteOptions {
+            encoding: "windows-1258".to_owned(),
+            ..WriteOptions::default()
+        },
+    );
+    assert!(matches!(
+        err_w1258,
+        Err(SubtitleFormatError::UnmappableCharacters { .. })
+    ));
+}
+
+#[test]
+fn g04_ssa_uuencoded_brackets_and_outline_vs_tertiary_color() {
+    let raw = "[Script Info]\nScriptType: v4.00\n\n\
+               [V4 Styles]\n\
+               Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, TertiaryColour, BackColour\n\
+               Style: Both,Arial,20,16777215,255,65280,16711680,0\n\n\
+               [V4 Styles]\n\
+               Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour\n\
+               Style: OnlyTert,Arial,20,16777215,255,65280\n\n\
+               [Fonts]\n\
+               fontname: test.ttf\n\
+               [ABC]\n\
+               MDEyMw==\n\n\
+               [Events]\n\
+               Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+               Dialogue: Marked=0,0:00:01.00,0:00:02.00,Both,,0,0,0,,Hi\n";
+    let opened =
+        open_subtitle_text(raw, SubtitleFormat::Ssa, &OpenOptions::default()).expect("ssa");
+    let styles: Vec<_> = opened.script.styles().collect();
+    assert_eq!(styles[0].name(), "Both");
+    assert_eq!(styles[0].outline_colour(), "&H0000FF00");
+    assert_eq!(styles[1].name(), "OnlyTert");
+    assert_eq!(styles[1].outline_colour(), "&H0000FF00");
+    let fonts_sec = opened
+        .script
+        .sections
+        .iter()
+        .find_map(|s| match s {
+            ass_core::Section::Fonts(r) => Some(r),
+            _ => None,
+        })
+        .expect("fonts");
+    assert!(fonts_sec.lines.iter().any(|l| l == "[ABC]"));
+    assert!(fonts_sec.lines.iter().any(|l| l == "MDEyMw=="));
+}
+
+#[test]
+fn g15_microdvd_numeric_first_cue_is_not_swallowed_as_fps_header() {
+    let sub = "{100}{200}2001\n{250}{350}Next\n";
+    assert!(!microdvd::has_fps_header(sub));
+    assert!(matches!(
+        open_subtitle_text(sub, SubtitleFormat::MicroDvd, &OpenOptions::default()),
+        Err(SubtitleFormatError::MicroDvdFpsRequired)
+    ));
+    let opened = open_subtitle_text(
+        sub,
+        SubtitleFormat::MicroDvd,
+        &OpenOptions {
+            microdvd_fps: Some(25.0),
+            ..OpenOptions::default()
+        },
+    )
+    .expect("open with fps override");
+    let texts: Vec<&str> = opened.script.events().map(AssEvent::text).collect();
+    assert_eq!(texts, vec!["2001", "Next"]);
+}
+
+#[test]
+fn g16_srt_merges_font_attrs_and_respects_b400_weight() {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{\fnArial\c&H0000FF&\fs24}Red {\b400}Normal {\b700}Bold",
+        ));
+    let srt = write_subtitle_text(&script, SubtitleFormat::Srt, &WriteOptions::default())
+        .expect("write srt");
+    assert!(
+        srt.contains("<font color=\"#FF0000\" face=\"Arial\" size=\"24\">Red "),
+        "merged <font> attrs missing: {srt}"
+    );
+    assert!(
+        !srt.contains("<b>Normal"),
+        "\\b400 must not emit <b>: {srt}"
+    );
+    assert!(srt.contains("<b>Bold</b>"), "\\b700 must emit <b>: {srt}");
+
+    let srt_vtt_literal =
+        "1\n00:00:01,000 --> 00:00:02,000\n<c>tag</c> <v Name>hi</v> <ruby>A<rt>b</rt></ruby>\n";
+    let opened_srt = open_subtitle_text(
+        srt_vtt_literal,
+        SubtitleFormat::Srt,
+        &OpenOptions::default(),
+    )
+    .expect("open srt");
+    assert_eq!(
+        opened_srt.script.events().next().expect("ev").text(),
+        "<c>tag</c> <v Name>hi</v> <ruby>A<rt>b</rt></ruby>"
+    );
+}

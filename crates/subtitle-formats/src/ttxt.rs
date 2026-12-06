@@ -34,11 +34,16 @@ fn parse_ttxt_time(raw: &str) -> Option<AssTime> {
     let ms: u64 = match frac_opt {
         None => 0,
         Some("") => return None,
-        Some(f) => match f.len() {
-            1 => f.parse::<u64>().ok()? * 100,
-            2 => f.parse::<u64>().ok()? * 10,
-            _ => f[..3].parse::<u64>().ok()?,
-        },
+        Some(f) => {
+            if !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            match f.len() {
+                1 => f.parse::<u64>().ok()? * 100,
+                2 => f.parse::<u64>().ok()? * 10,
+                _ => f[..3].parse::<u64>().ok()?,
+            }
+        }
     };
     let total_sec = h.checked_mul(3600)?.checked_add(m * 60)?.checked_add(sec)?;
     let total_ms = total_sec.checked_mul(1000)?.checked_add(ms)?;
@@ -507,4 +512,20 @@ pub fn write_ttxt(script: &ScriptFile) -> String {
 
     out.push_str("</TextStream>\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn g01_parse_ttxt_time_rejects_multibyte_fraction_without_panic() {
+        assert_eq!(parse_ttxt_time("00:00:01.12é"), None);
+        assert_eq!(parse_ttxt_time("00:00:01.é12"), None);
+        assert_eq!(parse_ttxt_time("00:00:01.5"), Some(AssTime::from_cs(150)));
+        assert_eq!(
+            parse_ttxt_time("00:00:01.2509"),
+            Some(AssTime::from_cs(125))
+        );
+    }
 }

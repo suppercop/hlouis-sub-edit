@@ -378,9 +378,11 @@ pub fn resample_resolution(
 
     // Scale all styles and record style alignments for event MarginV shift.
     let mut style_alignments: HashMap<&str, i32> = HashMap::with_capacity(st_cap);
+    let mut style_alignments_list: Vec<(&str, i32)> = Vec::with_capacity(st_cap);
     if let Some(styles_sec) = script.styles_section() {
         for (idx, st) in styles_sec.styles().enumerate() {
             style_alignments.insert(st.name(), st.alignment());
+            style_alignments_list.push((st.name(), st.alignment()));
             let after = resample_style(st, &state);
             if after != *st {
                 cmds.push(EditCommand::ModifyStyle {
@@ -415,8 +417,12 @@ pub fn resample_resolution(
                     let mv = if ev.margin_v() == 0 {
                         0
                     } else {
-                        let align =
-                            resolve_event_alignment(ev.text(), ev.style(), &style_alignments);
+                        let align = resolve_event_alignment(
+                            ev.text(),
+                            ev.style(),
+                            &style_alignments,
+                            &style_alignments_list,
+                        );
                         let v_shift = vertical_shift_for_alignment(align, &state);
                         scale_margin(ev.margin_v(), state.ry, v_shift)
                     };
@@ -487,6 +493,7 @@ fn resolve_event_alignment(
     text: &str,
     style_name: &str,
     style_alignments: &HashMap<&str, i32>,
+    style_alignments_list: &[(&str, i32)],
 ) -> i32 {
     if text.contains(r"\a") {
         let bytes = text.as_bytes();
@@ -525,7 +532,15 @@ fn resolve_event_alignment(
             }
         }
     }
-    style_alignments.get(style_name).copied().unwrap_or(2)
+    let trimmed = style_name.strip_prefix('*').unwrap_or(style_name);
+    if let Some(&align) = style_alignments.get(trimmed) {
+        return align;
+    }
+    style_alignments_list
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case(trimmed))
+        .map_or(2, |&(_, align)| align)
 }
 
 struct SourceAndLayout {
@@ -1822,6 +1837,61 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(640,360)}Center
         assert_eq!(
             script_c.script_info().unwrap().get("LayoutResX"),
             Some("1920")
+        );
+    }
+
+    #[test]
+    fn h16_case_insensitive_style_alignment_on_marginv_resample() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: TopSign,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,topsign,,0,0,40,,Top with mixed case
+Dialogue: 0,0:00:00.00,0:00:02.00,*TOPSIGN,,0,0,40,,Top with star prefix
+";
+        let mut script_ci = parse_ass(raw).value;
+        let mut script_exact = parse_ass(
+            &raw.replace("topsign", "TopSign")
+                .replace("*TOPSIGN", "TopSign"),
+        )
+        .value;
+        let opts_asym = ResampleOptions {
+            dest_x: 1920,
+            dest_y: 1080,
+            source_override: None,
+            ar_mode: AspectRatioMode::Manual,
+            margin_left: 0,
+            margin_right: 0,
+            margin_top: 100,
+            margin_bottom: 0,
+            ycbcr_matrix: None,
+        };
+        let cmd1 = resample_resolution(&script_ci, &opts_asym).expect("resample asym ci");
+        let cmd2 = resample_resolution(&script_exact, &opts_asym).expect("resample asym exact");
+        cmd1.apply(&mut script_ci).expect("apply1");
+        cmd2.apply(&mut script_exact).expect("apply2");
+        let mv_ci: Vec<i32> = script_ci
+            .events()
+            .map(ass_core::AssEvent::margin_v)
+            .collect();
+        let mv_ex: Vec<i32> = script_exact
+            .events()
+            .map(ass_core::AssEvent::margin_v)
+            .collect();
+        assert_eq!(mv_ci, mv_ex);
+        // Alignment 8 (top) picks up top shift (`margin_top = 100`), whereas fallback alignment 2
+        // would use `margin_bottom = 0` (`40 * 1.5 = 60`).
+        assert_ne!(
+            mv_ci[0], 60,
+            "expected top alignment 8 MarginV shift, got {mv_ci:?}"
         );
     }
 }

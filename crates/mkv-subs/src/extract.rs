@@ -4,8 +4,8 @@
 use crate::MkvError;
 use crate::ebml::{EbmlReader, id, is_segment_top_level_id};
 use crate::tracks::{
-    CompressionAlgo, ContentEncodingInfo, MkvMetadata, SubtitleCodec, TrackInfo, read_metadata,
-    skip_unknown_size_element,
+    CompressionAlgo, ContentEncodingInfo, MkvMetadata, SubtitleCodec, TrackInfo, TrackType,
+    read_metadata, skip_unknown_size_element,
 };
 use ass_core::{AssEvent, AssTime, ScriptFile, parse_ass_bytes};
 use flate2::read::ZlibDecoder;
@@ -38,11 +38,15 @@ struct RawSubPacket {
 ///
 /// Tracks `< 64` use a 1-cycle bitmask + direct `[u16; 64]` index table, avoiding per-block
 /// `HashMap`/`HashSet` hashing on skip-heavy streams; tracks `>= 64` fall back to `HashMap`.
+type ExtraCodecPrivateList = Vec<(SubtitleCodec, Vec<u8>, Vec<ContentEncodingInfo>)>;
+
 struct TrackPacketTable {
     mask: u64,
     fast_idx: [u16; 64],
     overflow: HashMap<u64, usize>,
     tracks: Vec<TrackInfo>,
+    active_encodings: Vec<Vec<ContentEncodingInfo>>,
+    extra_codec_privates: Vec<ExtraCodecPrivateList>,
     default_durations_ns: Vec<Option<u64>>,
     has_frame_encodings: Vec<bool>,
     packets: Vec<Vec<RawSubPacket>>,
@@ -62,12 +66,16 @@ impl TrackPacketTable {
         let mut mask = 0u64;
         let mut fast_idx = [u16::MAX; 64];
         let mut overflow = HashMap::new();
+        let mut active_encodings = Vec::with_capacity(count);
+        let mut extra_codec_privates = Vec::with_capacity(count);
         let mut default_durations_ns = Vec::with_capacity(count);
         let mut has_frame_encodings = Vec::with_capacity(count);
         let mut packets = Vec::with_capacity(count);
 
         for (slot, info) in selected.iter().enumerate() {
             let track_num = info.number;
+            active_encodings.push(info.encodings.clone());
+            extra_codec_privates.push(Vec::new());
             default_durations_ns.push(default_durations.get(&track_num).copied());
             has_frame_encodings.push(info.encodings.iter().any(|e| (e.scope & 1) != 0));
             packets.push(Vec::with_capacity(16));
@@ -87,6 +95,8 @@ impl TrackPacketTable {
             fast_idx,
             overflow,
             tracks: selected,
+            active_encodings,
+            extra_codec_privates,
             default_durations_ns,
             has_frame_encodings,
             packets,
@@ -96,6 +106,72 @@ impl TrackPacketTable {
             total_payload_bytes: vec![0; count],
             global_truncated_blocks: 0,
         }
+    }
+
+    fn set_slot_active(&mut self, track_num: u64, slot: usize, active: bool) {
+        if track_num < 64
+            && let Ok(slot_u16) = u16::try_from(slot)
+        {
+            let idx = usize::try_from(track_num).unwrap_or(0);
+            if active {
+                self.mask |= 1u64 << idx;
+                self.fast_idx[idx] = slot_u16;
+            } else {
+                self.mask &= !(1u64 << idx);
+            }
+        } else if active {
+            self.overflow.insert(track_num, slot);
+        } else {
+            self.overflow.remove(&track_num);
+        }
+    }
+
+    fn switch_segment(
+        &mut self,
+        seg_tracks: &[TrackInfo],
+        seg_encrypted: &HashSet<u64>,
+        seg_default_durations: &HashMap<u64, u64>,
+    ) -> Result<(), MkvError> {
+        if seg_tracks.is_empty() {
+            return Ok(());
+        }
+        for slot in 0..self.tracks.len() {
+            let track_num = self.tracks[slot].number;
+            let Some(st) = seg_tracks.iter().find(|t| t.number == track_num) else {
+                self.set_slot_active(track_num, slot, false);
+                continue;
+            };
+            if st.track_type != TrackType::Subtitle {
+                self.set_slot_active(track_num, slot, false);
+                continue;
+            }
+            if seg_encrypted.contains(&track_num) {
+                return Err(MkvError::InvalidFormat(format!(
+                    "track {track_num} uses Matroska encryption which is not supported"
+                )));
+            }
+            if st.subtitle_codec != self.tracks[slot].subtitle_codec {
+                return Err(MkvError::InvalidFormat(format!(
+                    "track {track_num} collides across chained segments with incompatible codecs (`{}` vs `{}`)",
+                    self.tracks[slot].codec_id, st.codec_id
+                )));
+            }
+            self.set_slot_active(track_num, slot, true);
+            self.active_encodings[slot].clone_from(&st.encodings);
+            self.has_frame_encodings[slot] = st.encodings.iter().any(|e| (e.scope & 1) != 0);
+            self.default_durations_ns[slot] = seg_default_durations.get(&track_num).copied();
+            if let Some(ref priv_bytes) = st.codec_private
+                && self.tracks[slot].codec_private.as_ref() != Some(priv_bytes)
+                && matches!(st.subtitle_codec, SubtitleCodec::Ass | SubtitleCodec::Ssa)
+            {
+                self.extra_codec_privates[slot].push((
+                    st.subtitle_codec.clone(),
+                    priv_bytes.clone(),
+                    st.encodings.clone(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -198,6 +274,12 @@ fn extract_tracks_inner<R: Read + Seek, F: FnMut(&str, &SubtitleCodec, &mut Stri
     let mut table = TrackPacketTable::new(selected, &meta.default_durations_ns);
     let total_len = ebml.len();
 
+    table.switch_segment(
+        &meta.primary_tracks,
+        &meta.encrypted_tracks,
+        &meta.default_durations_ns,
+    )?;
+
     let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
     scan_segment_clusters(
         &mut ebml,
@@ -213,6 +295,11 @@ fn extract_tracks_inner<R: Read + Seek, F: FnMut(&str, &SubtitleCodec, &mut Stri
     )?;
 
     for seg in &meta.extra_segments {
+        table.switch_segment(
+            &seg.tracks,
+            &seg.encrypted_tracks,
+            &seg.default_durations_ns,
+        )?;
         let seg_start = seg.first_cluster_pos.unwrap_or(seg.data_start);
         scan_segment_clusters(
             &mut ebml,
@@ -298,65 +385,40 @@ pub fn preview_track<R: Read + Seek>(
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractedTrack, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let mut meta = read_metadata(&mut ebml, true)?;
+    let mut meta = read_metadata(&mut ebml, false)?;
     let selected = validate_selected_tracks(&mut meta, &[track_number])?;
     let mut table = TrackPacketTable::new(selected, &meta.default_durations_ns);
     let limit = max_events.max(1);
-    let mut visited_clusters = HashSet::new();
-
-    if let Some(cued_clusters) = meta.cue_clusters_by_track.get(&track_number) {
-        for &cluster_pos in cued_clusters {
-            if is_cancelled(cancel) {
-                return Err(MkvError::Cancelled);
-            }
-            if table.all_reached(limit) {
-                break;
-            }
-            if cluster_pos >= meta.segment_end {
-                continue;
-            }
-            ebml.seek_to(cluster_pos)?;
-            if let Some(hdr) = ebml.read_header(meta.segment_end)?
-                && hdr.id == id::CLUSTER
-            {
-                visited_clusters.insert(hdr.header_pos);
-                scan_cluster(
-                    &mut ebml,
-                    hdr.end_pos().map(|e| e.min(meta.segment_end)),
-                    meta.segment_end,
-                    meta.timestamp_scale_ns,
-                    &mut table,
-                    Some(limit),
-                    cancel,
-                )?;
-            }
-        }
-    }
-
-    // Fall back to sequential cluster scan if Cues were absent or yielded fewer than `limit`.
     let total_len = ebml.len();
-    let used_fallback_after_cues = !table.all_reached(limit) && !visited_clusters.is_empty();
-    if !table.all_reached(limit) {
-        let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
-        let skip_ref = (!visited_clusters.is_empty()).then_some(&visited_clusters);
-        scan_segment_clusters(
-            &mut ebml,
-            scan_start,
-            meta.segment_end,
-            meta.timestamp_scale_ns,
-            total_len,
-            &mut table,
-            Some(limit),
-            skip_ref,
-            cancel,
-            &mut |_, _| {},
-        )?;
-    }
+
+    table.switch_segment(
+        &meta.primary_tracks,
+        &meta.encrypted_tracks,
+        &meta.default_durations_ns,
+    )?;
+    let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
+    scan_segment_clusters(
+        &mut ebml,
+        scan_start,
+        meta.segment_end,
+        meta.timestamp_scale_ns,
+        total_len,
+        &mut table,
+        Some(limit),
+        None,
+        cancel,
+        &mut |_, _| {},
+    )?;
 
     for seg in &meta.extra_segments {
         if table.all_reached(limit) {
             break;
         }
+        table.switch_segment(
+            &seg.tracks,
+            &seg.encrypted_tracks,
+            &seg.default_durations_ns,
+        )?;
         let seg_start = seg.first_cluster_pos.unwrap_or(seg.data_start);
         scan_segment_clusters(
             &mut ebml,
@@ -373,11 +435,6 @@ pub fn preview_track<R: Read + Seek>(
     }
 
     if let Some(list) = table.packets.first_mut() {
-        if used_fallback_after_cues {
-            // Preserve chronological order when a Cues jump visited later clusters before the
-            // sequential fallback scanned earlier uncued clusters.
-            list.sort_by_key(|p| p.start_ns);
-        }
         list.truncate(limit);
     }
 
@@ -408,7 +465,12 @@ fn validate_selected_tracks(
             // Duplicate track number in `track_numbers`: already moved into `selected`.
             continue;
         };
-        if meta.encrypted_tracks.contains(&num) {
+        if meta.encrypted_tracks.contains(&num)
+            && meta
+                .primary_tracks
+                .iter()
+                .any(|t| t.number == num && t.track_type == info.track_type)
+        {
             return Err(MkvError::InvalidFormat(format!(
                 "track {num} uses Matroska encryption which is not supported"
             )));
@@ -704,7 +766,7 @@ fn push_block_payload(
 
     let mut block_decoded_bytes = 0u64;
     for (idx, frame) in frames.into_iter().enumerate() {
-        let decoded = apply_content_encodings(track_num, frame, &table.tracks[slot].encodings)?;
+        let decoded = apply_content_encodings(track_num, frame, &table.active_encodings[slot])?;
         block_decoded_bytes = block_decoded_bytes
             .checked_add(decoded.len() as u64)
             .filter(|&n| n <= MAX_DECOMPRESSED_BYTES)
@@ -966,13 +1028,15 @@ fn build_extracted_scripts<F: FnMut(&str, &SubtitleCodec, &mut String)>(
     let global_trunc = table.global_truncated_blocks;
 
     let tracks = std::mem::take(&mut table.tracks);
+    let extra_privs_vec = std::mem::take(&mut table.extra_codec_privates);
     let packets_vec = std::mem::take(&mut table.packets);
     let trunc_vec = std::mem::take(&mut table.truncated_blocks);
     let neg_vec = std::mem::take(&mut table.negative_ts_blocks);
     let ovf_vec = std::mem::take(&mut table.overflow_ts_blocks);
 
-    for ((((info, mut raw_list), trunc), neg), ovf) in tracks
+    for (((((info, extra_privs), mut raw_list), trunc), neg), ovf) in tracks
         .into_iter()
+        .zip(extra_privs_vec)
         .zip(packets_vec)
         .zip(trunc_vec)
         .zip(neg_vec)
@@ -1008,7 +1072,7 @@ fn build_extracted_scripts<F: FnMut(&str, &SubtitleCodec, &mut String)>(
 
         let script = match &info.subtitle_codec {
             SubtitleCodec::Ass | SubtitleCodec::Ssa => {
-                build_ass_script(&info, &raw_list, &mut warnings)
+                build_ass_script(&info, &extra_privs, &raw_list, &mut warnings)
             }
             SubtitleCodec::Srt | SubtitleCodec::WebVtt => build_text_script(
                 raw_list,
@@ -1092,30 +1156,538 @@ fn clean_text_newlines_and_nuls(s: &str) -> String {
     out
 }
 
+const fn ssa_to_ass_alignment(ssa: i32) -> i32 {
+    match ssa {
+        1 => 1,
+        3 => 3,
+        5 => 7,
+        6 => 8,
+        7 => 9,
+        9 => 4,
+        10 => 5,
+        11 => 6,
+        _ => 2,
+    }
+}
+
+fn ssa_color_to_ass(raw: &str, alpha_level: Option<u8>) -> String {
+    let trimmed = raw.trim();
+    let parsed_val: Option<u32> = if let Some(hex) = trimmed
+        .strip_prefix("&H")
+        .or_else(|| trimmed.strip_prefix("&h"))
+    {
+        let hex_clean = hex.trim_end_matches('&');
+        u32::from_str_radix(hex_clean, 16).ok()
+    } else if let Ok(v) = trimmed.parse::<i64>() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(v as u32)
+    } else {
+        None
+    };
+
+    if let Some(val) = parsed_val {
+        let bgr = val & 0x00FF_FFFF;
+        let raw_alpha = (val >> 24) & 0xFF;
+        let alpha = if raw_alpha != 0 {
+            raw_alpha
+        } else if let Some(a) = alpha_level
+            && a != 0
+        {
+            u32::from(a)
+        } else {
+            0
+        };
+        format!("&H{alpha:02X}{bgr:06X}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_codec_private_script(
+    codec: &SubtitleCodec,
+    decoded_priv: &[u8],
+    warnings: &mut Vec<String>,
+) -> ScriptFile {
+    if *codec == SubtitleCodec::Ssa {
+        return parse_ssa_codec_private(decoded_priv, warnings);
+    }
+    let (outcome, _) = parse_ass_bytes(decoded_priv);
+    let real_warnings: Vec<_> = outcome
+        .warnings
+        .iter()
+        .filter(|w| w.message != "missing [Events] section")
+        .collect();
+    if !real_warnings.is_empty() {
+        warnings.push(format!(
+            "the track header (CodecPrivate) had {} problem(s); first: line {}: {}",
+            real_warnings.len(),
+            real_warnings[0].line,
+            real_warnings[0].message
+        ));
+    }
+    outcome.value
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_ssa_codec_private(decoded_priv: &[u8], warnings: &mut Vec<String>) -> ScriptFile {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PrivSec {
+        None,
+        ScriptInfo,
+        Styles,
+        Events,
+        Fonts,
+        Graphics,
+        Other,
+    }
+    let (cow, _) = ass_core::decode_bytes_cow(decoded_priv);
+    let body = cow.strip_prefix('\u{FEFF}').unwrap_or(cow.as_ref());
+    let mut script = ScriptFile::new_default();
+    let mut is_v4_plus = false;
+    let mut parsed_styles: Vec<ass_core::AssStyle> = Vec::new();
+    let mut style_format: Vec<String> = Vec::new();
+    let mut parsed_events: Vec<ass_core::AssEvent> = Vec::new();
+    let mut event_format: Vec<String> = Vec::new();
+
+    let mut sec = PrivSec::None;
+    let mut info_sec = ass_core::KeyValueSection {
+        header: "[Script Info]".to_owned(),
+        entries: Vec::new(),
+    };
+    let mut has_info = false;
+    let mut extra_sections: Vec<ass_core::Section> = Vec::new();
+
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        let in_uuencoded = matches!(sec, PrivSec::Fonts | PrivSec::Graphics);
+        if trimmed.starts_with('[')
+            && trimmed.ends_with(']')
+            && (!in_uuencoded
+                || trimmed.eq_ignore_ascii_case("[Script Info]")
+                || trimmed.eq_ignore_ascii_case("[V4 Styles]")
+                || trimmed.eq_ignore_ascii_case("[V4+ Styles]")
+                || trimmed.eq_ignore_ascii_case("[Events]")
+                || trimmed.eq_ignore_ascii_case("[Fonts]")
+                || trimmed.eq_ignore_ascii_case("[Graphics]")
+                || trimmed.bytes().any(|b| b.is_ascii_lowercase() || b == b' '))
+        {
+            if trimmed.eq_ignore_ascii_case("[Script Info]") {
+                sec = PrivSec::ScriptInfo;
+                has_info = true;
+            } else if trimmed.eq_ignore_ascii_case("[V4 Styles]") {
+                sec = PrivSec::Styles;
+                is_v4_plus = false;
+            } else if trimmed.eq_ignore_ascii_case("[V4+ Styles]") {
+                sec = PrivSec::Styles;
+                is_v4_plus = true;
+            } else if trimmed.eq_ignore_ascii_case("[Events]") {
+                sec = PrivSec::Events;
+            } else if trimmed.eq_ignore_ascii_case("[Fonts]") {
+                sec = PrivSec::Fonts;
+                extra_sections.push(ass_core::Section::Fonts(ass_core::RawSection {
+                    header: "[Fonts]".to_owned(),
+                    lines: Vec::new(),
+                }));
+            } else if trimmed.eq_ignore_ascii_case("[Graphics]") {
+                sec = PrivSec::Graphics;
+                extra_sections.push(ass_core::Section::Graphics(ass_core::RawSection {
+                    header: "[Graphics]".to_owned(),
+                    lines: Vec::new(),
+                }));
+            } else {
+                sec = PrivSec::Other;
+            }
+            continue;
+        }
+
+        match sec {
+            PrivSec::None | PrivSec::Other => {}
+            PrivSec::Fonts => {
+                if let Some(ass_core::Section::Fonts(raw)) = extra_sections.last_mut() {
+                    raw.lines.push(line.to_owned());
+                }
+            }
+            PrivSec::Graphics => {
+                if let Some(ass_core::Section::Graphics(raw)) = extra_sections.last_mut() {
+                    raw.lines.push(line.to_owned());
+                }
+            }
+            PrivSec::ScriptInfo => {
+                if trimmed.is_empty() {
+                    info_sec.entries.push(ass_core::KeyValueEntry::Blank);
+                } else if trimmed.starts_with(';') || trimmed.starts_with("!:") {
+                    info_sec
+                        .entries
+                        .push(ass_core::KeyValueEntry::Comment(line.to_owned()));
+                } else if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    let upgraded = if key.eq_ignore_ascii_case("ScriptType") {
+                        "v4.00+".to_owned()
+                    } else {
+                        val.to_owned()
+                    };
+                    info_sec.entries.push(ass_core::KeyValueEntry::KeyValue {
+                        key: key.to_owned(),
+                        separator: ": ".to_owned(),
+                        value: upgraded,
+                    });
+                } else {
+                    info_sec
+                        .entries
+                        .push(ass_core::KeyValueEntry::Raw(line.to_owned()));
+                }
+            }
+            PrivSec::Styles => {
+                if trimmed.is_empty() || trimmed.starts_with(';') {
+                    continue;
+                }
+                if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("Format:") {
+                    style_format = trimmed[7..]
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                    continue;
+                }
+                if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("Style:") {
+                    let fields: Vec<&str> = trimmed[6..].split(',').map(str::trim).collect();
+                    let st = parse_ssa_style_fields(
+                        &style_format,
+                        &fields,
+                        is_v4_plus,
+                        line_no,
+                        warnings,
+                    );
+                    parsed_styles.push(st);
+                }
+            }
+            PrivSec::Events => {
+                if trimmed.is_empty() || trimmed.starts_with(';') {
+                    continue;
+                }
+                if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("Format:") {
+                    event_format = trimmed[7..]
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                    continue;
+                }
+                let (is_comment, after_prefix) =
+                    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("Dialogue:") {
+                        (false, trimmed[9..].trim_start())
+                    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("Comment:") {
+                        (true, trimmed[8..].trim_start())
+                    } else {
+                        continue;
+                    };
+                let ev = parse_ssa_event_fields(&event_format, is_comment, after_prefix);
+                parsed_events.push(ev);
+            }
+        }
+    }
+
+    if has_info {
+        *script.ensure_script_info_mut() = info_sec;
+    }
+    if !parsed_styles.is_empty() {
+        let styles_sec = script.ensure_styles_section_mut();
+        styles_sec.entries.clear();
+        for (i, st) in parsed_styles.into_iter().enumerate() {
+            styles_sec.insert_style(i, st);
+        }
+    }
+    if !parsed_events.is_empty() {
+        let events_sec = script.ensure_events_section_mut();
+        events_sec.reserve_entries(parsed_events.len());
+        for ev in parsed_events {
+            events_sec.push_event(ev);
+        }
+    }
+    if !extra_sections.is_empty() {
+        script.sections.extend(extra_sections);
+    }
+    script
+}
+
+fn parse_ssa_event_fields(format: &[String], is_comment: bool, after_prefix: &str) -> AssEvent {
+    const DEFAULT_COLS: &[&str] = &[
+        "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text",
+    ];
+    let cols_len = if format.is_empty() {
+        DEFAULT_COLS.len()
+    } else {
+        format.len()
+    };
+    let mut ev = AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, "");
+    if is_comment {
+        ev.set_kind(ass_core::EventKind::Comment);
+    }
+    for (i, val) in after_prefix.splitn(cols_len.max(1), ',').enumerate() {
+        let col = if format.is_empty() {
+            DEFAULT_COLS.get(i).copied()
+        } else {
+            format.get(i).map(String::as_str)
+        };
+        let Some(col) = col else {
+            break;
+        };
+        let t = val.trim();
+        match col {
+            "marked" => {
+                let layer_str = if t.len() >= 7 && t[..7].eq_ignore_ascii_case("marked=") {
+                    t[7..].trim()
+                } else {
+                    t
+                };
+                if let Ok(v) = layer_str.parse::<i32>() {
+                    ev.set_layer(v);
+                }
+            }
+            "layer" => {
+                if let Ok(v) = t.parse::<i32>() {
+                    ev.set_layer(v);
+                }
+            }
+            "start" => {
+                if let Some(ts) = AssTime::parse_ass(t) {
+                    ev.set_start(ts);
+                }
+            }
+            "end" => {
+                if let Some(ts) = AssTime::parse_ass(t) {
+                    ev.set_end(ts);
+                }
+            }
+            "style" => ev.set_style(t),
+            "name" | "actor" => ev.set_name(t),
+            "marginl" => {
+                if let Ok(v) = t.parse::<i32>() {
+                    ev.set_margin_l(v);
+                }
+            }
+            "marginr" => {
+                if let Ok(v) = t.parse::<i32>() {
+                    ev.set_margin_r(v);
+                }
+            }
+            "marginv" => {
+                if let Ok(v) = t.parse::<i32>() {
+                    ev.set_margin_v(v);
+                }
+            }
+            "effect" => ev.set_effect(t),
+            "text" => ev.set_text(val),
+            _ => {}
+        }
+    }
+    ev
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_ssa_style_fields(
+    format: &[String],
+    fields: &[&str],
+    is_v4_plus: bool,
+    line_no: usize,
+    warnings: &mut Vec<String>,
+) -> ass_core::AssStyle {
+    let mut style = ass_core::AssStyle::default();
+    let default_cols: &[&str] = &[
+        "name",
+        "fontname",
+        "fontsize",
+        "primarycolour",
+        "secondarycolour",
+        "tertiarycolour",
+        "backcolour",
+        "bold",
+        "italic",
+        "borderstyle",
+        "outline",
+        "shadow",
+        "alignment",
+        "marginl",
+        "marginr",
+        "marginv",
+        "alphalevel",
+        "encoding",
+    ];
+    let get_col = |i: usize| -> Option<&str> {
+        if format.is_empty() {
+            default_cols.get(i).copied()
+        } else {
+            format.get(i).map(String::as_str)
+        }
+    };
+    let has_outline_col = !format.is_empty() && format.iter().any(|c| c == "outlinecolour");
+    let has_back_col = format.is_empty() || format.iter().any(|c| c == "backcolour");
+
+    let mut alpha_level: Option<u8> = None;
+    for (i, &val) in fields.iter().enumerate() {
+        if get_col(i) == Some("alphalevel")
+            && let Ok(a) = val.parse::<i32>()
+        {
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            {
+                alpha_level = Some(a.clamp(0, 255) as u8);
+            }
+        }
+    }
+
+    let mut saw_nonzero_tertiary = false;
+    for (i, &val) in fields.iter().enumerate() {
+        let Some(col) = get_col(i) else {
+            break;
+        };
+        match col {
+            "name" => style.set_name(val),
+            "fontname" => style.set_fontname(val),
+            "fontsize" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_fontsize(v);
+                } else {
+                    warnings.push(format!(
+                        "SSA CodecPrivate line {line_no}: invalid Fontsize `{val}`"
+                    ));
+                }
+            }
+            "primarycolour" => style.set_primary_colour(ssa_color_to_ass(val, alpha_level)),
+            "secondarycolour" => style.set_secondary_colour(ssa_color_to_ass(val, alpha_level)),
+            "outlinecolour" => style.set_outline_colour(ssa_color_to_ass(val, alpha_level)),
+            "tertiarycolour" => {
+                let converted = ssa_color_to_ass(val, alpha_level);
+                let is_zero = val.trim() == "0" || val.trim().eq_ignore_ascii_case("&H0");
+                if !has_outline_col && (!has_back_col || !is_zero) {
+                    style.set_outline_colour(converted);
+                    if !is_zero {
+                        saw_nonzero_tertiary = true;
+                    }
+                }
+            }
+            "backcolour" => {
+                let converted = ssa_color_to_ass(val, alpha_level);
+                if !has_outline_col && !saw_nonzero_tertiary {
+                    style.set_outline_colour(converted.clone());
+                }
+                style.set_back_colour(converted);
+            }
+            "bold" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_bold(if v == 0 { 0 } else { -1 });
+                }
+            }
+            "italic" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_italic(if v == 0 { 0 } else { -1 });
+                }
+            }
+            "underline" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_underline(if v == 0 { 0 } else { -1 });
+                }
+            }
+            "strikeout" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_strike_out(if v == 0 { 0 } else { -1 });
+                }
+            }
+            "scalex" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_scale_x(v);
+                }
+            }
+            "scaley" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_scale_y(v);
+                }
+            }
+            "spacing" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_spacing(v);
+                }
+            }
+            "angle" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_angle(v);
+                }
+            }
+            "borderstyle" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_border_style(v);
+                }
+            }
+            "outline" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_outline(v);
+                }
+            }
+            "shadow" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
+                    style.set_shadow(v);
+                }
+            }
+            "alignment" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_alignment(if is_v4_plus {
+                        v
+                    } else {
+                        ssa_to_ass_alignment(v)
+                    });
+                }
+            }
+            "marginl" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_margin_l(v);
+                }
+            }
+            "marginr" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_margin_r(v);
+                }
+            }
+            "marginv" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_margin_v(v);
+                }
+            }
+            "encoding" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_encoding(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    style
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_ass_script(
     info: &TrackInfo,
+    extra_privs: &[(SubtitleCodec, Vec<u8>, Vec<ContentEncodingInfo>)],
     packets: &[RawSubPacket],
     warnings: &mut Vec<String>,
 ) -> ScriptFile {
     let mut script = if let Some(ref priv_bytes) = info.codec_private {
         match apply_content_encodings_with_scope(info.number, priv_bytes, &info.encodings, 2) {
             Ok(decoded_priv) => {
-                let (outcome, _) = parse_ass_bytes(&decoded_priv);
-                let real_warnings: Vec<_> = outcome
-                    .warnings
-                    .iter()
-                    .filter(|w| w.message != "missing [Events] section")
-                    .collect();
-                if !real_warnings.is_empty() {
-                    warnings.push(format!(
-                        "the track header (CodecPrivate) had {} problem(s); first: line {}: {}",
-                        real_warnings.len(),
-                        real_warnings[0].line,
-                        real_warnings[0].message
-                    ));
-                }
-                outcome.value
+                parse_codec_private_script(&info.subtitle_codec, &decoded_priv, warnings)
             }
             Err(e) => {
                 warnings.push(format!("could not decode track CodecPrivate: {e}"));
@@ -1129,6 +1701,24 @@ fn build_ass_script(
         );
         ScriptFile::new_default()
     };
+
+    for (seg_codec, priv_bytes, seg_encodings) in extra_privs {
+        if let Ok(decoded) =
+            apply_content_encodings_with_scope(info.number, priv_bytes, seg_encodings, 2)
+        {
+            let seg_script = parse_codec_private_script(seg_codec, &decoded, warnings);
+            for st in seg_script.styles() {
+                let exists = script
+                    .styles()
+                    .any(|cur| cur.name().eq_ignore_ascii_case(st.name()));
+                if !exists {
+                    let styles_sec = script.ensure_styles_section_mut();
+                    let next_idx = styles_sec.style_count();
+                    styles_sec.insert_style(next_idx, st.clone());
+                }
+            }
+        }
+    }
 
     let is_ssa = info.subtitle_codec == SubtitleCodec::Ssa;
 
@@ -1371,7 +1961,7 @@ mod tests {
             pkt(3000, b"3,0,Default,,0,0,0,,bad \xFF utf8"),
         ];
         let mut warnings = Vec::new();
-        let script = build_ass_script(&track(SubtitleCodec::Ass), &packets, &mut warnings);
+        let script = build_ass_script(&track(SubtitleCodec::Ass), &[], &packets, &mut warnings);
         assert_eq!(script.events().count(), 4);
         let joined = warnings.join("\n");
         assert!(joined.contains("no CodecPrivate"), "{joined}");
@@ -1393,7 +1983,12 @@ mod tests {
                 .to_vec(),
         );
         let mut warnings = Vec::new();
-        let _ = build_ass_script(&info, &[pkt(0, b"0,0,Default,,0,0,0,,ok")], &mut warnings);
+        let _ = build_ass_script(
+            &info,
+            &[],
+            &[pkt(0, b"0,0,Default,,0,0,0,,ok")],
+            &mut warnings,
+        );
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
@@ -1465,7 +2060,7 @@ mod tests {
             pkt(1000, b"malformed\r\nline\0here"),
         ];
         let mut warnings = Vec::new();
-        let script = build_ass_script(&info, &packets, &mut warnings);
+        let script = build_ass_script(&info, &[], &packets, &mut warnings);
         let texts: Vec<_> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts, vec![r"hello\Nworld", r"malformed\Nlinehere"]);
     }

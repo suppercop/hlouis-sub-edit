@@ -28,14 +28,43 @@ pub fn parse_srt_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncod
     (outcome, encoding)
 }
 
-fn collect_srt_cue_text<'a>(lines: &[&'a str], mut i: usize) -> (Vec<&'a str>, usize) {
-    let mut text_lines = Vec::new();
+fn split_srt_lines<'a>(body: &'a str, lines: &mut Vec<&'a str>) {
+    lines.clear();
+    let bytes = body.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                lines.push(&body[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                lines.push(&body[start..i]);
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < body.len() {
+        lines.push(&body[start..]);
+    }
+}
+
+fn collect_srt_cue_text(lines: &[&str], mut i: usize) -> (usize, usize, usize) {
+    let start = i;
     while i < lines.len() {
         let cur = lines[i];
         let cur_trim = cur.trim();
         if cur_trim.is_empty() {
+            let end = i;
             i += 1;
-            break;
+            return (start, end, i);
         }
         if parse_srt_timing_line(cur_trim).is_some() {
             break;
@@ -46,15 +75,14 @@ fn collect_srt_cue_text<'a>(lines: &[&'a str], mut i: usize) -> (Vec<&'a str>, u
         {
             break;
         }
-        text_lines.push(cur);
         i += 1;
     }
-    (text_lines, i)
+    (start, i, i)
 }
 
 /// Parses an SRT subtitle string into an ASS [`ScriptFile`].
 ///
-/// Tolerates UTF-8 BOM, CRLF/LF, missing blank lines between cues, and inline HTML formatting
+/// Tolerates UTF-8 BOM, CRLF/LF/CR, missing blank lines between cues, and inline HTML formatting
 /// (`<i>`, `<b>`, `<u>`, `<s>`, `<br>`, `<font color="..." face="..." size="...">`).
 #[must_use]
 pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
@@ -73,16 +101,17 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
         LineEnding::Lf
     };
 
-    let lines: Vec<&str> = body
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect();
+    let mut lines = Vec::new();
+    split_srt_lines(body, &mut lines);
 
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
     script.line_ending = line_ending;
     let mut warnings = Vec::new();
     let mut events = Vec::new();
+    let mut joined_buf = String::new();
+    let mut out_buf = String::new();
+    let mut scratch = SrtHtmlScratch::default();
 
     let mut i = 0usize;
     while i < lines.len() {
@@ -119,14 +148,26 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
             });
         }
 
-        let (text_lines, next_i) = collect_srt_cue_text(&lines, timing_idx + 1);
+        let (text_start, text_end, next_i) = collect_srt_cue_text(&lines, timing_idx + 1);
         i = next_i;
-        let joined = text_lines.join(r"\N");
-        let ass_text = srt_html_to_ass(&joined);
+        joined_buf.clear();
+        for (idx, line) in lines[text_start..text_end].iter().enumerate() {
+            if idx > 0 {
+                joined_buf.push_str(r"\N");
+            }
+            joined_buf.push_str(line);
+        }
+        srt_html_to_ass_into(&joined_buf, &mut out_buf, &mut scratch);
+        let clean_flags = if out_buf.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            CLEAN_CSV_FIELDS
+        } else {
+            CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
+        };
+        let ass_text = out_buf.clone();
         events.push(EventEntry::Event(AssEvent {
             stable_id: crate::model::next_event_id(),
             kind: EventKind::Dialogue,
-            clean_flags: CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS,
+            clean_flags,
             layer: 0,
             start,
             end,
@@ -192,112 +233,166 @@ fn parse_srt_timing_line(line: &str) -> Option<(AssTime, AssTime)> {
     Some((start, end))
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct FontFrame {
-    color: Option<String>,
-    face: Option<String>,
-    size: Option<String>,
+    color: Option<[u8; 6]>,
+    face: Option<(usize, usize)>,
+    size: Option<(usize, usize)>,
 }
 
-fn srt_html_to_ass(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+#[derive(Default)]
+struct SrtHtmlScratch {
+    font_stack: Vec<FontFrame>,
+    tags: String,
+    arena: String,
+}
+
+fn push_arena_slice(arena: &mut String, text: &str, strip_ass_delims: bool) -> (usize, usize) {
+    let start = arena.len();
+    if strip_ass_delims {
+        for ch in text.chars() {
+            if !matches!(ch, '{' | '}' | '\\') {
+                arena.push(ch);
+            }
+        }
+    } else {
+        arena.push_str(text);
+    }
+    (start, arena.len())
+}
+
+fn emit_font_close_tag(out: &mut String, scratch: &mut SrtHtmlScratch) {
+    // Match Aegisub: ignore unmatched `</font>` when the font stack is empty.
+    let Some(popped) = scratch.font_stack.pop() else {
+        return;
+    };
+    scratch.tags.clear();
+    if popped.color.is_some() {
+        if let Some(prev) = scratch.font_stack.iter().rev().find_map(|f| f.color) {
+            scratch.tags.push_str(r"\c&H");
+            if let Ok(hex) = std::str::from_utf8(&prev) {
+                scratch.tags.push_str(hex);
+            }
+            scratch.tags.push('&');
+        } else {
+            scratch.tags.push_str(r"\c");
+        }
+    }
+    if popped.face.is_some() {
+        if let Some((s, e)) = scratch.font_stack.iter().rev().find_map(|f| f.face) {
+            scratch.tags.push_str(r"\fn");
+            scratch.tags.push_str(&scratch.arena[s..e]);
+        } else {
+            scratch.tags.push_str(r"\fn");
+        }
+    }
+    if popped.size.is_some() {
+        if let Some((s, e)) = scratch.font_stack.iter().rev().find_map(|f| f.size) {
+            scratch.tags.push_str(r"\fs");
+            scratch.tags.push_str(&scratch.arena[s..e]);
+        } else {
+            scratch.tags.push_str(r"\fs");
+        }
+    }
+    if !scratch.tags.is_empty() {
+        out.push('{');
+        out.push_str(&scratch.tags);
+        out.push('}');
+    }
+}
+
+fn emit_font_open_tag(tag_content: &str, out: &mut String, scratch: &mut SrtHtmlScratch) {
+    let color = extract_font_color_bgr(tag_content);
+    let face = extract_html_attr(tag_content, "face")
+        .map(|s| push_arena_slice(&mut scratch.arena, s, true))
+        .filter(|(s, e)| s < e);
+    let size = extract_html_attr(tag_content, "size")
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && s.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+        })
+        .map(|s| push_arena_slice(&mut scratch.arena, s, false));
+    scratch.tags.clear();
+    if let Some(bgr) = color {
+        scratch.tags.push_str(r"\c&H");
+        if let Ok(hex) = std::str::from_utf8(&bgr) {
+            scratch.tags.push_str(hex);
+        }
+        scratch.tags.push('&');
+    }
+    if let Some((s, e)) = face {
+        scratch.tags.push_str(r"\fn");
+        scratch.tags.push_str(&scratch.arena[s..e]);
+    }
+    if let Some((s, e)) = size {
+        scratch.tags.push_str(r"\fs");
+        scratch.tags.push_str(&scratch.arena[s..e]);
+    }
+    if !scratch.tags.is_empty() {
+        out.push('{');
+        out.push_str(&scratch.tags);
+        out.push('}');
+    }
+    scratch.font_stack.push(FontFrame { color, face, size });
+}
+
+fn srt_html_to_ass_into(input: &str, out: &mut String, scratch: &mut SrtHtmlScratch) {
+    out.clear();
+    if !input.as_bytes().contains(&b'<') {
+        out.push_str(input);
+        return;
+    }
+    scratch.font_stack.clear();
+    scratch.arena.clear();
     let mut rest = input;
-    let mut font_stack: Vec<FontFrame> = Vec::new();
 
     while let Some(lt) = rest.find('<') {
         out.push_str(&rest[..lt]);
         let after_lt = &rest[lt + 1..];
         let Some(gt) = after_lt.find('>') else {
             out.push_str(&rest[lt..]);
-            return out;
+            return;
         };
         let tag_content = after_lt[..gt].trim();
-        let lower = tag_content.to_ascii_lowercase();
 
-        match lower.as_str() {
-            "i" => out.push_str(r"{\i1}"),
-            "/i" => out.push_str(r"{\i0}"),
-            "b" => out.push_str(r"{\b1}"),
-            "/b" => out.push_str(r"{\b0}"),
-            "u" => out.push_str(r"{\u1}"),
-            "/u" => out.push_str(r"{\u0}"),
-            "s" => out.push_str(r"{\s1}"),
-            "/s" => out.push_str(r"{\s0}"),
-            "br" | "br/" | "br /" => out.push_str(r"\N"),
-            "/font" => {
-                // Match Aegisub: ignore unmatched `</font>` when the font stack is empty.
-                if let Some(popped) = font_stack.pop() {
-                    let mut tags = String::new();
-                    if popped.color.is_some() {
-                        if let Some(prev) = font_stack.iter().rev().find_map(|f| f.color.as_deref())
-                        {
-                            let _ = write!(tags, r"\c&H{prev}&");
-                        } else {
-                            tags.push_str(r"\c");
-                        }
-                    }
-                    if popped.face.is_some() {
-                        if let Some(prev) = font_stack.iter().rev().find_map(|f| f.face.as_deref())
-                        {
-                            let _ = write!(tags, r"\fn{prev}");
-                        } else {
-                            tags.push_str(r"\fn");
-                        }
-                    }
-                    if popped.size.is_some() {
-                        if let Some(prev) = font_stack.iter().rev().find_map(|f| f.size.as_deref())
-                        {
-                            let _ = write!(tags, r"\fs{prev}");
-                        } else {
-                            tags.push_str(r"\fs");
-                        }
-                    }
-                    if !tags.is_empty() {
-                        let _ = write!(out, "{{{tags}}}");
-                    }
-                }
-            }
-            _ if lower == "font"
-                || (lower.starts_with("font")
-                    && lower.as_bytes().get(4).is_some_and(u8::is_ascii_whitespace)) =>
-            {
-                let color = extract_font_color_bgr(tag_content);
-                let face = extract_html_attr(tag_content, "face")
-                    .map(|s| s.replace(['{', '}', '\\'], ""))
-                    .filter(|s| !s.is_empty());
-                let size = extract_html_attr(tag_content, "size")
-                    .map(str::trim)
-                    .filter(|s| {
-                        !s.is_empty()
-                            && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                            && s.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
-                    })
-                    .map(str::to_owned);
-                let mut tags = String::new();
-                if let Some(ref bgr) = color {
-                    let _ = write!(tags, r"\c&H{bgr}&");
-                }
-                if let Some(ref f) = face {
-                    let _ = write!(tags, r"\fn{f}");
-                }
-                if let Some(ref s) = size {
-                    let _ = write!(tags, r"\fs{s}");
-                }
-                if !tags.is_empty() {
-                    let _ = write!(out, "{{{tags}}}");
-                }
-                font_stack.push(FontFrame { color, face, size });
-            }
-            _ => {
-                // Unknown HTML-like tag (or literal `<...>`): keep verbatim.
-                out.push('<');
-                out.push_str(&after_lt[..=gt]);
-            }
+        if tag_content.eq_ignore_ascii_case("i") {
+            out.push_str(r"{\i1}");
+        } else if tag_content.eq_ignore_ascii_case("/i") {
+            out.push_str(r"{\i0}");
+        } else if tag_content.eq_ignore_ascii_case("b") {
+            out.push_str(r"{\b1}");
+        } else if tag_content.eq_ignore_ascii_case("/b") {
+            out.push_str(r"{\b0}");
+        } else if tag_content.eq_ignore_ascii_case("u") {
+            out.push_str(r"{\u1}");
+        } else if tag_content.eq_ignore_ascii_case("/u") {
+            out.push_str(r"{\u0}");
+        } else if tag_content.eq_ignore_ascii_case("s") {
+            out.push_str(r"{\s1}");
+        } else if tag_content.eq_ignore_ascii_case("/s") {
+            out.push_str(r"{\s0}");
+        } else if tag_content.eq_ignore_ascii_case("br")
+            || tag_content.eq_ignore_ascii_case("br/")
+            || tag_content.eq_ignore_ascii_case("br /")
+        {
+            out.push_str(r"\N");
+        } else if tag_content.eq_ignore_ascii_case("/font") {
+            emit_font_close_tag(out, scratch);
+        } else if tag_content.len() >= 4
+            && tag_content[..4].eq_ignore_ascii_case("font")
+            && (tag_content.len() == 4 || tag_content.as_bytes()[4].is_ascii_whitespace())
+        {
+            emit_font_open_tag(tag_content, out, scratch);
+        } else {
+            // Unknown HTML-like tag (or literal `<...>`): keep verbatim.
+            out.push('<');
+            out.push_str(&after_lt[..=gt]);
         }
         rest = &after_lt[gt + 1..];
     }
     out.push_str(rest);
-    out
 }
 
 /// Parses HTML attributes from `tag_content` (e.g. `font color="#F00" face="Arial"`), skipping
@@ -364,41 +459,65 @@ fn extract_html_attr<'a>(tag_content: &'a str, attr: &str) -> Option<&'a str> {
     None
 }
 
-fn extract_font_color_bgr(tag_content: &str) -> Option<String> {
-    let val = extract_html_attr(tag_content, "color")?;
-    let lowered = val.trim().to_ascii_lowercase();
-    let hex = match lowered.as_str() {
-        "white" => "FFFFFF",
-        "black" => "000000",
-        "red" => "FF0000",
-        "green" => "008000",
-        "blue" => "0000FF",
-        "yellow" => "FFFF00",
-        "cyan" | "aqua" => "00FFFF",
-        "magenta" | "fuchsia" => "FF00FF",
-        "orange" => "FFA500",
-        "gray" | "grey" => "808080",
-        "silver" => "C0C0C0",
-        "purple" => "800080",
-        "lime" => "00FF00",
-        "navy" => "000080",
-        "teal" => "008080",
-        "maroon" => "800000",
-        "olive" => "808000",
-        other => other.strip_prefix('#').unwrap_or(other),
+fn extract_font_color_bgr(tag_content: &str) -> Option<[u8; 6]> {
+    let val = extract_html_attr(tag_content, "color")?.trim();
+    let named = if val.eq_ignore_ascii_case("white") {
+        Some(*b"FFFFFF")
+    } else if val.eq_ignore_ascii_case("black") {
+        Some(*b"000000")
+    } else if val.eq_ignore_ascii_case("red") {
+        Some(*b"0000FF")
+    } else if val.eq_ignore_ascii_case("green") {
+        Some(*b"008000")
+    } else if val.eq_ignore_ascii_case("blue") {
+        Some(*b"FF0000")
+    } else if val.eq_ignore_ascii_case("yellow") {
+        Some(*b"00FFFF")
+    } else if val.eq_ignore_ascii_case("cyan") || val.eq_ignore_ascii_case("aqua") {
+        Some(*b"FFFF00")
+    } else if val.eq_ignore_ascii_case("magenta") || val.eq_ignore_ascii_case("fuchsia") {
+        Some(*b"FF00FF")
+    } else if val.eq_ignore_ascii_case("orange") {
+        Some(*b"00A5FF")
+    } else if val.eq_ignore_ascii_case("gray") || val.eq_ignore_ascii_case("grey") {
+        Some(*b"808080")
+    } else if val.eq_ignore_ascii_case("silver") {
+        Some(*b"C0C0C0")
+    } else if val.eq_ignore_ascii_case("purple") {
+        Some(*b"800080")
+    } else if val.eq_ignore_ascii_case("lime") {
+        Some(*b"00FF00")
+    } else if val.eq_ignore_ascii_case("navy") {
+        Some(*b"800000")
+    } else if val.eq_ignore_ascii_case("teal") {
+        Some(*b"808000")
+    } else if val.eq_ignore_ascii_case("maroon") {
+        Some(*b"000080")
+    } else if val.eq_ignore_ascii_case("olive") {
+        Some(*b"008080")
+    } else {
+        None
     };
+    if let Some(bgr) = named {
+        return Some(bgr);
+    }
 
-    if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let r = &hex[0..2];
-        let g = &hex[2..4];
-        let b = &hex[4..6];
-        Some(format!("{b}{g}{r}").to_ascii_uppercase())
-    } else if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let hb = hex.as_bytes();
-        let r = hb[0] as char;
-        let g = hb[1] as char;
-        let b = hb[2] as char;
-        Some(format!("{b}{b}{g}{g}{r}{r}").to_ascii_uppercase())
+    let hex = val.strip_prefix('#').unwrap_or(val);
+    let hb = hex.as_bytes();
+    if hb.len() == 6 && hb.iter().all(u8::is_ascii_hexdigit) {
+        Some([
+            hb[4].to_ascii_uppercase(),
+            hb[5].to_ascii_uppercase(),
+            hb[2].to_ascii_uppercase(),
+            hb[3].to_ascii_uppercase(),
+            hb[0].to_ascii_uppercase(),
+            hb[1].to_ascii_uppercase(),
+        ])
+    } else if hb.len() == 3 && hb.iter().all(u8::is_ascii_hexdigit) {
+        let r = hb[0].to_ascii_uppercase();
+        let g = hb[1].to_ascii_uppercase();
+        let b = hb[2].to_ascii_uppercase();
+        Some([b, b, g, g, r, r])
     } else {
         None
     }

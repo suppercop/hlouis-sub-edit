@@ -169,3 +169,108 @@ fn lazy_event_positions_transitions_cleanly_on_non_event_entry() {
     assert_eq!(sec.entry_index_of_event(10), Some(11));
     assert_eq!(sec.get_event(10).expect("e10").text(), "L10");
 }
+
+#[test]
+fn d05_repeated_events_headers_do_not_trigger_quadratic_reserve() {
+    let mut raw = String::from("[Script Info]\nScriptType: v4.00+\n\n");
+    for _ in 0..20_000 {
+        raw.push_str("[Events]\n");
+    }
+    raw.push_str(
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
+    raw.push_str("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Ok\n");
+
+    let parsed = parse_ass(&raw);
+    assert_eq!(parsed.value.events().count(), 1);
+    assert_eq!(parsed.value.events().next().expect("ev").text(), "Ok");
+}
+
+#[test]
+fn g13_duplicate_sections_target_last_and_pre_format_events_preserve_position() {
+    let dup = "[Script Info]\nTitle: First\n\n\
+               [Script Info]\nTitle: Second\n\n\
+               [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+               Style: FirstStyle,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+               [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+               Style: SecondStyle,Arial,22,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+               [Aegisub Project Garbage]\nActive Line: 1\n\n\
+               [Aegisub Project Garbage]\nActive Line: 9\n";
+    let mut script = parse_ass(dup).value;
+    assert_eq!(
+        script.script_info().and_then(|s| s.get("Title")),
+        Some("Second")
+    );
+    script.ensure_script_info_mut().set("Title", "Edited");
+    assert_eq!(
+        script.script_info().and_then(|s| s.get("Title")),
+        Some("Edited")
+    );
+    assert_eq!(
+        script.aegisub_garbage().and_then(|s| s.get("Active Line")),
+        Some("9")
+    );
+    let style_names: Vec<&str> = script.styles().map(AssStyle::name).collect();
+    assert_eq!(style_names, vec!["SecondStyle"]);
+    assert_eq!(
+        script.styles_section_mut().expect("styles").style_count(),
+        1
+    );
+
+    let pre_fmt = "[Script Info]\nScriptType: v4.00+\n\n\
+                   [V4+ Styles]\n; before style fmt\n\
+                   Style: Pre,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+                   Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                   Style: Post,Arial,22,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+                   [Events]\n; before event fmt\n\
+                   Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Pre\n\
+                   Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Post\n";
+    let pre_parsed = parse_ass(pre_fmt).value;
+    let out = serialize_ass(&pre_parsed);
+    assert_eq!(out, pre_fmt);
+}
+
+#[test]
+fn g05_srt_bare_cr_does_not_bypass_sanitization_and_supports_mac_cr() {
+    let outcome = parse_srt("1\n00:00:01,000 --> 00:00:02,000\nA\rB\n");
+    let ass = serialize_ass(&outcome.value);
+    assert!(
+        !ass.contains("A\rB"),
+        "raw bare CR leaked into ASS: {ass:?}"
+    );
+    assert!(ass.contains(r"A\NB"), "expected A\\NB in ASS: {ass}");
+
+    let mac_cr = "1\r00:00:03,000 --> 00:00:04,500\rHello\rWorld\r";
+    let mac_parsed = parse_srt(mac_cr);
+    assert!(mac_parsed.warnings.is_empty(), "{:?}", mac_parsed.warnings);
+    assert_eq!(
+        mac_parsed.value.events().next().expect("ev").text(),
+        r"Hello\NWorld"
+    );
+}
+
+#[test]
+fn g17_bomless_utf16_cjk_heavy_and_odd_trailing_byte() {
+    let mut text = String::from("; ");
+    for _ in 0..300 {
+        text.push('日');
+    }
+    text.push_str("\n[Script Info]\nTitle: Test\n");
+    let mut le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let (little_decoded, little_charset) = decode_bytes_cow(&le);
+    assert_eq!(little_charset.name, "UTF-16LE");
+    assert_eq!(little_decoded, text);
+
+    let be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let (big_decoded, big_charset) = decode_bytes_cow(&be);
+    assert_eq!(big_charset.name, "UTF-16BE");
+    assert_eq!(big_decoded, text);
+
+    // Odd stray trailing byte still identifies UTF-16LE instead of misdecoding as CP1252.
+    le.push(0x20);
+    let (_dec_odd, enc_odd) = decode_bytes_cow(&le);
+    assert_eq!(enc_odd.name, "UTF-16LE");
+    assert!(enc_odd.had_errors);
+    let _ = be.len();
+}

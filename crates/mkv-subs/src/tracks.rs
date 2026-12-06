@@ -124,6 +124,9 @@ pub(crate) struct SegmentSpan {
     pub end: u64,
     pub timestamp_scale_ns: u64,
     pub first_cluster_pos: Option<u64>,
+    pub tracks: Vec<TrackInfo>,
+    pub encrypted_tracks: HashSet<u64>,
+    pub default_durations_ns: HashMap<u64, u64>,
 }
 
 /// Parsed Matroska container metadata (`Info`, `Tracks`, `Cues`, and Segment layout).
@@ -132,14 +135,18 @@ pub(crate) struct MkvMetadata {
     pub segment_data_start: u64,
     pub segment_end: u64,
     pub timestamp_scale_ns: u64,
+    /// Deduplicated track list exposed to `list_tracks` (prefers subtitle definitions on reused IDs).
     pub tracks: Vec<TrackInfo>,
+    /// Tracks belonging specifically to the primary (first) Segment.
+    pub primary_tracks: Vec<TrackInfo>,
     /// Cluster byte offsets (absolute file offsets) indexed by track number from `Cues`.
+    #[allow(dead_code)]
     pub cue_clusters_by_track: HashMap<u64, Vec<u64>>,
     /// First cluster offset encountered during initial scan, if any.
     pub first_cluster_pos: Option<u64>,
-    /// Track numbers that have `ContentEncodingType == 1` (encryption).
+    /// Track numbers in the primary segment that have `ContentEncodingType == 1` (encryption).
     pub encrypted_tracks: HashSet<u64>,
-    /// `DefaultDuration` in nanoseconds per track number, when specified.
+    /// `DefaultDuration` in nanoseconds per track number in the primary segment, when specified.
     pub default_durations_ns: HashMap<u64, u64>,
     /// Additional chained `Segment`s after the primary segment, if any.
     pub extra_segments: Vec<SegmentSpan>,
@@ -195,7 +202,7 @@ pub(crate) fn read_metadata<R: Read + Seek>(
     let seg = segment_hdr
         .ok_or_else(|| MkvError::InvalidFormat("missing Matroska Segment element".to_owned()))?;
 
-    let mut tracks: Vec<TrackInfo> = Vec::new();
+    let mut primary_tracks: Vec<TrackInfo> = Vec::new();
     let mut cue_clusters_by_track: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut encrypted_tracks: HashSet<u64> = HashSet::new();
     let mut default_durations_ns: HashMap<u64, u64> = HashMap::new();
@@ -206,11 +213,13 @@ pub(crate) fn read_metadata<R: Read + Seek>(
         seg.end_pos().map_or(file_len, |e| e.min(file_len)),
         seg.size.is_none(),
         load_cues,
-        &mut tracks,
+        &mut primary_tracks,
         &mut cue_clusters_by_track,
         &mut encrypted_tracks,
         &mut default_durations_ns,
     )?;
+
+    let mut tracks = primary_tracks.clone();
 
     // Check for chained Segments after the primary Segment.
     let mut extra_segments = Vec::new();
@@ -230,6 +239,9 @@ pub(crate) fn read_metadata<R: Read + Seek>(
         }
         if hdr.id == id::SEGMENT {
             let mut seg_tracks = Vec::new();
+            let mut seg_encrypted = HashSet::new();
+            let mut seg_default_durations = HashMap::new();
+            let mut seg_cues = HashMap::new();
             let span = parse_single_segment_metadata(
                 reader,
                 hdr.data_pos,
@@ -237,13 +249,25 @@ pub(crate) fn read_metadata<R: Read + Seek>(
                 hdr.size.is_none(),
                 load_cues,
                 &mut seg_tracks,
-                &mut cue_clusters_by_track,
-                &mut encrypted_tracks,
-                &mut default_durations_ns,
+                &mut seg_cues,
+                &mut seg_encrypted,
+                &mut seg_default_durations,
             )?;
-            for t in seg_tracks {
-                if !tracks.iter().any(|existing| existing.number == t.number) {
-                    tracks.push(t);
+            for (tnum, list) in seg_cues {
+                cue_clusters_by_track.entry(tnum).or_default().extend(list);
+            }
+            for t in &seg_tracks {
+                if let Some(existing_pos) = tracks
+                    .iter()
+                    .position(|existing| existing.number == t.number)
+                {
+                    if tracks[existing_pos].track_type != TrackType::Subtitle
+                        && t.track_type == TrackType::Subtitle
+                    {
+                        tracks[existing_pos] = t.clone();
+                    }
+                } else {
+                    tracks.push(t.clone());
                 }
             }
             extra_segments.push(SegmentSpan {
@@ -251,6 +275,9 @@ pub(crate) fn read_metadata<R: Read + Seek>(
                 end: span.actual_end,
                 timestamp_scale_ns: span.timestamp_scale_ns,
                 first_cluster_pos: span.first_cluster_pos,
+                tracks: seg_tracks,
+                encrypted_tracks: seg_encrypted,
+                default_durations_ns: seg_default_durations,
             });
             next_pos = span.actual_end;
         } else if let Some(sz) = hdr.size {
@@ -272,6 +299,7 @@ pub(crate) fn read_metadata<R: Read + Seek>(
         segment_end: primary.actual_end,
         timestamp_scale_ns: primary.timestamp_scale_ns,
         tracks,
+        primary_tracks,
         cue_clusters_by_track,
         first_cluster_pos: primary.first_cluster_pos,
         encrypted_tracks,
@@ -378,8 +406,17 @@ fn parse_single_segment_metadata<R: Read + Seek>(
                 }
             }
             id::CLUSTER => {
-                first_cluster_pos = Some(hdr.header_pos);
-                break;
+                if first_cluster_pos.is_none() {
+                    first_cluster_pos = Some(hdr.header_pos);
+                }
+                if !segment_unknown_size {
+                    break;
+                }
+                if let Some(size) = hdr.size {
+                    reader.skip(size)?;
+                } else {
+                    skip_unknown_size_element(reader, segment_end)?;
+                }
             }
             _ => {
                 if let Some(size) = hdr.size {

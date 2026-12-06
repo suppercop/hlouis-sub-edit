@@ -893,12 +893,14 @@ fn scan_override_block<'a>(
         }
         let tag_start = pos;
         // Find end of this tag (next `\` or `}`, respecting balanced `(...)`).
+        // Always terminate at `}` so an unmatched `(` never swallows the rest of the ASS line.
         let mut paren_depth = 0u32;
         while pos < len {
             match bytes[pos] {
+                b'}' => break,
                 b'(' => paren_depth = paren_depth.saturating_add(1),
                 b')' => paren_depth = paren_depth.saturating_sub(1),
-                b'}' | b'\\' if paren_depth == 0 => break,
+                b'\\' if paren_depth == 0 => break,
                 _ => {}
             }
             pos += 1;
@@ -933,7 +935,7 @@ fn scan_override_block<'a>(
                     *active_italic = v != 0;
                 }
             }
-            b'r' if !raw_tag.starts_with("rnd") => {
+            b'r' if !is_vsfiltermod_rnd_tag(raw_tag) => {
                 let val = raw_tag[1..].trim();
                 if val.is_empty() {
                     *current_style = base_spec;
@@ -965,6 +967,19 @@ fn scan_override_block<'a>(
         }
     }
     len
+}
+
+const fn is_vsfiltermod_rnd_tag(raw_tag: &str) -> bool {
+    let b = raw_tag.as_bytes();
+    b.len() >= 3
+        && b[0].eq_ignore_ascii_case(&b'r')
+        && b[1].eq_ignore_ascii_case(&b'n')
+        && b[2].eq_ignore_ascii_case(&b'd')
+        && (b.len() == 3
+            || matches!(
+                b[3],
+                b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z' | b'0'..=b'9' | b'-' | b'+'
+            ))
 }
 
 const fn ass_bold_to_weight(raw: i32) -> u16 {
@@ -1310,6 +1325,28 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi
             })
             .collect();
         assert_eq!(fast_usages, ref_usages);
+    }
+
+    #[test]
+    fn h15_unclosed_paren_in_override_block_stops_at_closing_brace() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\pos(10,20}hi{\\fnMissingFont\\rnd10}there
+";
+        let script = parse_ass(raw).value;
+        let used = collect_used_fonts(&script);
+        assert!(
+            used.iter().any(|u| u.spec.family == "MissingFont"),
+            "MissingFont after unclosed paren must be detected: {used:?}"
+        );
     }
 }
 

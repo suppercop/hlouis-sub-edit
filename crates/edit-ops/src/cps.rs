@@ -280,14 +280,38 @@ pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usi
 fn update_drawing_mode(tag_block: &[u8], in_drawing: &mut bool) {
     let mut i = 0usize;
     let len = tag_block.len();
-    while i + 1 < len {
-        if tag_block[i] == b'\\' {
+    let mut t_parens = 0usize;
+    while i < len {
+        let ch = tag_block[i];
+        if t_parens > 0 {
+            if ch == b'(' {
+                t_parens += 1;
+            } else if ch == b')' {
+                t_parens -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'\\' && i + 1 < len {
             let tag_ch = tag_block[i + 1];
-            if tag_ch == b'p' {
+            if tag_ch == b't' && (i + 2 >= len || !tag_block[i + 2].is_ascii_alphabetic()) {
+                let mut k = i + 2;
+                while k < len && tag_block[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < len && tag_block[k] == b'(' {
+                    t_parens = 1;
+                    i = k + 1;
+                    continue;
+                }
+            } else if tag_ch == b'p' {
                 let next_is_alpha = i + 2 < len && tag_block[i + 2].is_ascii_alphabetic();
                 if !next_is_alpha {
                     let mut j = i + 2;
                     while j < len && tag_block[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < len && tag_block[j] == b'+' {
                         j += 1;
                     }
                     let mut val = 0u32;

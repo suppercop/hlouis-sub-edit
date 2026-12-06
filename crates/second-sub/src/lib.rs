@@ -95,6 +95,7 @@ pub enum VideoSubTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecondSubFormat {
     Ass,
+    Ssa,
     Srt,
     WebVtt,
     MkvTrack { track_number: u64 },
@@ -105,6 +106,8 @@ pub enum SecondSubFormat {
 pub enum SecondSubError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("subtitle format error: {0}")]
+    Format(#[from] subtitle_formats::SubtitleFormatError),
     #[error("second subtitle file contains 0 events: {0}")]
     ZeroEvents(String),
     #[error("unsupported subtitle format for second subtitle: {0}")]
@@ -141,7 +144,8 @@ pub struct LoadedSecondSub {
 pub fn detect_format(path: &Path) -> Option<SecondSubFormat> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     match ext.as_str() {
-        "ass" | "ssa" => Some(SecondSubFormat::Ass),
+        "ass" => Some(SecondSubFormat::Ass),
+        "ssa" => Some(SecondSubFormat::Ssa),
         "srt" => Some(SecondSubFormat::Srt),
         "vtt" => Some(SecondSubFormat::WebVtt),
         _ => None,
@@ -166,6 +170,14 @@ pub fn open_from_path(path: &Path) -> Result<LoadedSecondSub, SecondSubError> {
                 .map(|w| format!("line {}: {}", w.line, w.message))
                 .collect();
             (outcome.value, warns)
+        }
+        SecondSubFormat::Ssa => {
+            let opened = subtitle_formats::open_subtitle_bytes(
+                &bytes,
+                "ssa",
+                &subtitle_formats::OpenOptions::default(),
+            )?;
+            (opened.script, opened.warnings)
         }
         SecondSubFormat::Srt => {
             let (outcome, _enc) = parse_srt_bytes(&bytes);
@@ -249,6 +261,11 @@ pub fn save_script_to_path(script: &ScriptFile, dest: &Path) -> Result<(), Secon
     let bytes = match format {
         SecondSubFormat::Srt => write_srt(script).into_bytes(),
         SecondSubFormat::WebVtt => write_vtt(script).into_bytes(),
+        SecondSubFormat::Ssa => subtitle_formats::write_subtitle_bytes(
+            script,
+            subtitle_formats::SubtitleFormat::Ssa,
+            &subtitle_formats::WriteOptions::default(),
+        )?,
         SecondSubFormat::Ass | SecondSubFormat::MkvTrack { .. } => serialize_ass_bytes(script),
     };
     write_atomic(dest, &bytes)?;
@@ -748,6 +765,9 @@ impl SecondSubController {
         main_ev: &AssEvent,
     ) -> Option<(usize, &str)> {
         let hit = self.best_match_for_main_event(main_row, main_ev)?;
+        if let Some(text) = self.doc.effective_event_text(hit.second_row) {
+            return Some((hit.second_row, text));
+        }
         let ev = script_get_event(self.doc.script(), hit.second_row)?;
         Some((hit.second_row, ev.text()))
     }
@@ -770,13 +790,17 @@ impl SecondSubController {
             }
         };
         let sec_ev = script_get_event(self.doc.script(), sec_row)?;
-        if main_ev.text() == sec_ev.text() {
+        let sec_text = self
+            .doc
+            .effective_event_text(sec_row)
+            .unwrap_or_else(|| sec_ev.text());
+        if main_ev.text() == sec_text {
             return None;
         }
         Some(EditCommand::ModifyEventText {
             index: main_row,
             before: main_ev.text().to_owned(),
-            after: sec_ev.text().to_owned(),
+            after: sec_text.to_owned(),
         })
     }
 
@@ -853,12 +877,16 @@ impl SecondSubController {
         if self.mode != SecondSubMode::Editable {
             return Err(SecondSubError::ReadOnly);
         }
-        // Fast incremental single-row path for single-line text or timing edits.
+        // Fast incremental single-row path for single-line text, event, or timing edits.
         let single_row = match &cmd {
-            EditCommand::ModifyEventText { index, .. } => Some(*index),
+            EditCommand::ModifyEventText { index, .. } | EditCommand::ModifyEvent { index, .. } => {
+                Some(*index)
+            }
+            EditCommand::ModifyEventTime(change) => Some(change.index),
             EditCommand::ModifyEventTimes(changes) if changes.len() == 1 => Some(changes[0].index),
             _ => None,
         };
+        let touches_events_or_meta = cmd_touches_events_or_meta(&cmd);
         let cid = self.doc.commit(description, cmd, commit_type)?;
         if let Some(row) = single_row {
             self.update_second_row(row);
@@ -866,7 +894,8 @@ impl SecondSubController {
             || commit_type.contains(CommitType::ORDER)
             || (self.second_class.is_some()
                 && (commit_type.contains(CommitType::TEXT)
-                    || commit_type.contains(CommitType::STYLES)))
+                    || commit_type.contains(CommitType::STYLES)
+                    || touches_events_or_meta))
         {
             self.sync_index();
         } else {
@@ -954,6 +983,24 @@ impl SecondSubController {
             .commit("Adjust second subtitle timing", cmd, CommitType::TIMES)?;
         self.update_second_row(row);
         Ok(())
+    }
+}
+
+fn cmd_touches_events_or_meta(cmd: &EditCommand) -> bool {
+    match cmd {
+        EditCommand::ModifyEvent { .. }
+        | EditCommand::ModifyEventText { .. }
+        | EditCommand::ModifyEventTime(_)
+        | EditCommand::ModifyEventTimes(_)
+        | EditCommand::InsertEvent { .. }
+        | EditCommand::DeleteEvent { .. }
+        | EditCommand::DeleteEvents(_)
+        | EditCommand::PermuteEvents(_)
+        | EditCommand::InsertStyle { .. }
+        | EditCommand::DeleteStyle { .. }
+        | EditCommand::ModifyStyle { .. } => true,
+        EditCommand::Batch(cmds) => cmds.iter().any(cmd_touches_events_or_meta),
+        _ => false,
     }
 }
 
@@ -1266,6 +1313,71 @@ mod tests {
         assert_eq!(
             ctrl.second_class_index().and_then(|c| c.class_of(0)),
             Some(LineClass::Karaoke)
+        );
+    }
+
+    #[test]
+    fn g10_save_as_ssa_writes_v4_ssa_and_clears_dirty() {
+        let second = sample_script(&[(100, 300, "SsaText")]);
+        let mut ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Ssa);
+        ctrl.set_mode(SecondSubMode::Editable);
+        ctrl.commit_row_timing_ms(0, 150, 350).expect("commit");
+        assert!(ctrl.has_unsaved_changes());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ssa_path = dir.path().join("out.ssa");
+        ctrl.save_as(&ssa_path).expect("save ssa");
+        assert!(!ctrl.has_unsaved_changes());
+        assert_eq!(ctrl.format, SecondSubFormat::Ssa);
+
+        let raw = fs::read_to_string(&ssa_path).expect("read ssa");
+        assert!(raw.contains("[V4 Styles]"), "expected SSA v4 header: {raw}");
+        assert!(raw.contains("ScriptType: v4.00\n") || raw.contains("ScriptType: v4.00\r\n"));
+        assert!(!raw.contains("ScriptType: v4.00+"));
+    }
+
+    #[test]
+    fn g11_amend_text_helpers_and_modify_event_meta_sync_classification() {
+        let main = sample_script(&[(100, 300, "Main")]);
+        let main_ev = script_get_event(&main, 0).unwrap();
+        let second = sample_script(&[(100, 300, "OldText")]);
+        let mut ctrl =
+            SecondSubController::from_script_classified(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(SecondSubMode::Editable);
+
+        // Un-flushed amend_text must be visible to best_match_text_for_main_event and copy command.
+        ctrl.doc
+            .amend_text(0, "edit", "AmendedText")
+            .expect("amend");
+        let (row, text) = ctrl
+            .best_match_text_for_main_event(0, main_ev)
+            .expect("match");
+        assert_eq!(row, 0);
+        assert_eq!(text, "AmendedText");
+        let copy_cmd = ctrl
+            .build_copy_text_to_main_cmd(&main, 0, None)
+            .expect("copy cmd");
+        assert!(matches!(
+            copy_cmd,
+            EditCommand::ModifyEventText { ref after, .. } if after == "AmendedText"
+        ));
+        ctrl.doc.flush_amend().expect("flush");
+
+        // ModifyEvent changing kind/effect to "template" with CommitType::NONE updates second_class.
+        let ev = script_get_event(ctrl.doc.script(), 0).unwrap().clone();
+        let mut after_ev = ev.clone();
+        after_ev.set_kind(EventKind::Comment);
+        after_ev.set_effect("template");
+        let meta_cmd = EditCommand::ModifyEvent {
+            index: 0,
+            before: Box::new(ev),
+            after: Box::new(after_ev),
+        };
+        ctrl.commit_edit(meta_cmd, CommitType::NONE, "mark template")
+            .expect("commit meta");
+        assert_eq!(
+            ctrl.second_class_index().and_then(|c| c.class_of(0)),
+            Some(LineClass::Template)
         );
     }
 }

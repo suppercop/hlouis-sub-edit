@@ -1243,3 +1243,39 @@ fn large_style_table_uses_case_insensitive_style_lookup_map() {
     assert_eq!(report.generated_fx_lines, 1);
     assert_eq!(fx_lines(&script)[0].text(), "{\\fscx400}hi");
 }
+
+#[test]
+fn h04_h05_h07_mutex_free_font_retime_expr_vars_and_multi_k_keeptags() {
+    // H-05: retime/relayer/restyle refresh $start/$end/$layer/$style even when Lua `line` table is elided.
+    let retime_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!retime(\"syl\", 50, 50)!!relayer(7)!!$start!-!$layer!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (retimed_script, retimed_rep) = run_ass_both(&retime_ass);
+    assert_eq!(retimed_rep.generated_fx_lines, 1);
+    let fx_retime = &fx_lines(&retimed_script)[0];
+    assert_eq!(fx_retime.text(), "1050-7a");
+    assert_eq!(fx_retime.layer(), 7);
+
+    // H-07: multiple \k tags in one {...} block match karaskel syllable indices in keeptags mode.
+    let multi_k_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl keeptags noblank,\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k20\\blur1\\k40\\fs30}}a{{\\k30}}b\n",
+        base_header()
+    );
+    let (multi_script, multi_rep) = run_ass_both(&multi_k_ass);
+    assert_eq!(multi_rep.generated_fx_lines, 2);
+    let fx = fx_lines(&multi_script);
+    assert_eq!(fx[0].text(), "{\\fs30}a");
+    assert_eq!(fx[1].text(), "b");
+
+    // H-04: Yutils.shape.text with an unindexed missing font completes safely without holding lock over disk I/O.
+    let yutils_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!Yutils.shape.text(\"MissingFont_H04_XYZ\", \"a\")!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (_, yutils_rep) = run_ass_both(&yutils_ass);
+    assert_eq!(yutils_rep.generated_fx_lines, 1);
+}

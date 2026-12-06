@@ -4,13 +4,18 @@
 //! in-memory byte buffers ready for `[Fonts]` attachment.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ass_core::ScriptFile;
 use thiserror::Error;
 
 use crate::{FontCheckReport, FontProvider, FontSpec, MockFontProvider, check_fonts};
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Action to execute in the Fonts Collector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +24,9 @@ pub enum CollectorAction {
     CheckOnly,
     /// Copy all required font files into the specified destination folder.
     CopyToFolder,
+    /// Symlink (with atomic copy fallback on restricted permissions) all required font files
+    /// into the specified destination folder.
+    SymlinkToFolder,
     /// Copy all required font files into the saved subtitle script's parent directory.
     CopyToScriptFolder,
     /// Package all required font files into a standard uncompressed (STORE) ZIP archive.
@@ -215,7 +223,13 @@ fn build_collector_diagnostics(report: &FontCheckReport, vi: bool) -> Vec<Collec
             };
             push_log(&mut log, CollectorLogSeverity::Error, msg);
         } else if let Some(&missing_chars) = missing_glyph_map.get(&usage.spec) {
-            let chars_str: String = missing_chars.iter().collect();
+            let mut chars_str = String::new();
+            for (idx, &ch) in missing_chars.iter().enumerate() {
+                if idx > 0 {
+                    chars_str.push_str(", ");
+                }
+                let _ = write!(chars_str, "'{ch}' (U+{:04X})", u32::from(ch));
+            }
             let lines_s = format_line_sample(&usage.lines, vi);
             let msg = if vi {
                 format!(
@@ -276,6 +290,129 @@ fn resolve_source_font_files(
     files
 }
 
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn create_atomic_temp_file(
+    dir: &Path,
+    tag: &str,
+) -> Result<(File, TempFileGuard), FontsCollectorError> {
+    fs::create_dir_all(dir).map_err(|source| FontsCollectorError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".{tag}.{pid}.{seq}.tmp"));
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                return Ok((
+                    file,
+                    TempFileGuard {
+                        path: Some(candidate),
+                    },
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(FontsCollectorError::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    Err(FontsCollectorError::Io {
+        path: dir.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted temporary filename attempts",
+        ),
+    })
+}
+
+fn dedup_target_filenames(
+    source_files: &[PathBuf],
+) -> Result<Vec<(PathBuf, String)>, FontsCollectorError> {
+    let mut used_lower = HashSet::with_capacity(source_files.len());
+    let mut out = Vec::with_capacity(source_files.len());
+    for src in source_files {
+        let orig = src
+            .file_name()
+            .ok_or_else(|| FontsCollectorError::InvalidFontPath { path: src.clone() })?
+            .to_string_lossy()
+            .into_owned();
+        let chosen = if used_lower.insert(orig.to_ascii_lowercase()) {
+            orig
+        } else {
+            let (stem, ext) = match orig.rsplit_once('.') {
+                Some((s, e)) if !s.is_empty() => (s, Some(e)),
+                _ => (orig.as_str(), None),
+            };
+            let mut n = 1usize;
+            loop {
+                let cand = match ext {
+                    Some(e) => format!("{stem}_{n}.{e}"),
+                    None => format!("{orig}_{n}"),
+                };
+                if used_lower.insert(cand.to_ascii_lowercase()) {
+                    break cand;
+                }
+                n += 1;
+            }
+        };
+        out.push((src.clone(), chosen));
+    }
+    Ok(out)
+}
+
+fn copy_file_atomic(src: &Path, target: &Path, dest_dir: &Path) -> Result<(), FontsCollectorError> {
+    let mut reader = File::open(src).map_err(|source| FontsCollectorError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let (tmp_file, mut guard) = create_atomic_temp_file(dest_dir, "font_copy")?;
+    let tmp_path = guard.path.clone().unwrap_or_else(|| target.to_path_buf());
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+        std::io::copy(&mut reader, &mut writer).map_err(|source| FontsCollectorError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        writer.flush().map_err(|source| FontsCollectorError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        writer
+            .get_ref()
+            .sync_all()
+            .map_err(|source| FontsCollectorError::Io {
+                path: tmp_path.clone(),
+                source,
+            })?;
+    }
+    fs::rename(&tmp_path, target).map_err(|source| FontsCollectorError::Io {
+        path: target.to_path_buf(),
+        source,
+    })?;
+    guard.path = None;
+    Ok(())
+}
+
 fn copy_font_files_to_dir(
     source_files: &[PathBuf],
     dest_dir: &Path,
@@ -286,17 +423,11 @@ fn copy_font_files_to_dir(
         path: dest_dir.to_path_buf(),
         source,
     })?;
-    let mut copied = Vec::with_capacity(source_files.len());
-    for src in source_files {
-        let file_name = src
-            .file_name()
-            .ok_or_else(|| FontsCollectorError::InvalidFontPath { path: src.clone() })?;
-        let target = dest_dir.join(file_name);
-        fs::copy(src, &target).map_err(|source| FontsCollectorError::Io {
-            path: target.clone(),
-            source,
-        })?;
-        let fname = file_name.to_string_lossy();
+    let planned = dedup_target_filenames(source_files)?;
+    let mut copied = Vec::with_capacity(planned.len());
+    for (src, fname) in planned {
+        let target = dest_dir.join(&fname);
+        copy_file_atomic(&src, &target, dest_dir)?;
         let msg = if vi {
             format!("Đã chép '{fname}' tới '{}'.", target.display())
         } else {
@@ -308,139 +439,359 @@ fn copy_font_files_to_dir(
     Ok(copied)
 }
 
-/// Computes standard IEEE 802.3 CRC-32 used by ZIP archives.
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+fn create_file_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(src, dst)
     }
-    !crc
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (src, dst);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "symlinks are unsupported on this target",
+        ))
+    }
 }
 
-/// Writes a standard uncompressed (STORE, method 0) ZIP archive with UTF-8 filenames and valid
-/// IEEE 802.3 CRC-32 checksums using zero external dependencies.
-fn write_store_zip(
-    zip_dest: &Path,
-    entries: &[(String, Vec<u8>)],
+fn symlink_font_files_to_dir(
+    source_files: &[PathBuf],
+    dest_dir: &Path,
+    log: &mut Vec<CollectorLogEntry>,
+    vi: bool,
+) -> Result<Vec<PathBuf>, FontsCollectorError> {
+    fs::create_dir_all(dest_dir).map_err(|source| FontsCollectorError::Io {
+        path: dest_dir.to_path_buf(),
+        source,
+    })?;
+    let planned = dedup_target_filenames(source_files)?;
+    let mut collected = Vec::with_capacity(planned.len());
+    for (src, fname) in planned {
+        let target = dest_dir.join(&fname);
+        let _ = fs::remove_file(&target);
+        if create_file_symlink(&src, &target).is_ok() {
+            let msg = if vi {
+                format!("Đã tạo liên kết '{fname}' tới '{}'.", target.display())
+            } else {
+                format!("Symlinked '{fname}' to '{}'.", target.display())
+            };
+            push_log(log, CollectorLogSeverity::Info, msg);
+        } else {
+            copy_file_atomic(&src, &target, dest_dir)?;
+            let msg = if vi {
+                format!(
+                    "Không thể tạo liên kết '{fname}', đã sao chép dự phòng tới '{}'.",
+                    target.display()
+                )
+            } else {
+                format!(
+                    "Symlink unavailable for '{fname}', copied fallback to '{}'.",
+                    target.display()
+                )
+            };
+            push_log(log, CollectorLogSeverity::Warning, msg);
+        }
+        collected.push(target);
+    }
+    Ok(collected)
+}
+
+const fn build_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i: u32 = 0;
+    while i < 256 {
+        let mut c = i;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            bit += 1;
+        }
+        tables[0][i as usize] = c;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+}
+
+const CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
+
+/// Computes incremental IEEE 802.3 CRC-32 using slice-by-8 table lookup (~8x-30x faster).
+#[inline]
+fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
+    let (chunks, tail) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ c;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        c = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
+    }
+    for &byte in tail {
+        c = (c >> 8) ^ CRC32_TABLES[0][((c ^ u32::from(byte)) & 0xFF) as usize];
+    }
+    !c
+}
+
+/// Computes standard IEEE 802.3 CRC-32 used by ZIP archives.
+#[cfg(test)]
+fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32_ieee_update(0, data)
+}
+
+struct ZipStreamState<'a> {
+    writer: &'a mut BufWriter<File>,
+    tmp_path: &'a Path,
+    central_dir: &'a mut Vec<u8>,
+    written_bytes: &'a mut u64,
+    chunk_buf: &'a mut [u8],
+}
+
+fn stream_zip_store_entry(
+    state: &mut ZipStreamState<'_>,
+    src: &Path,
+    name: &str,
 ) -> Result<(), FontsCollectorError> {
-    // Fixed DOS timestamp: 2026-01-01 00:00:00 (deterministic output).
+    use std::io::{Seek as _, SeekFrom};
+
     const DOS_TIME: u16 = 0;
     const DOS_DATE: u16 = (46 << 9) | (1 << 5) | 1;
     const UTF8_FLAG: u16 = 0x0800;
 
-    if let Some(parent) = zip_dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| FontsCollectorError::Io {
-            path: parent.to_path_buf(),
-            source,
+    let io_tmp = |source| FontsCollectorError::Io {
+        path: state.tmp_path.to_path_buf(),
+        source,
+    };
+    let name_bytes = name.as_bytes();
+    let name_len =
+        u16::try_from(name_bytes.len()).map_err(|_| FontsCollectorError::ZipLimitExceeded {
+            entry: name.to_owned(),
+        })?;
+    let local_offset =
+        u32::try_from(*state.written_bytes).map_err(|_| FontsCollectorError::ZipLimitExceeded {
+            entry: name.to_owned(),
+        })?;
+
+    let header_pos = *state.written_bytes;
+    let mut local_hdr = [0u8; 30];
+    local_hdr[0..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+    local_hdr[4..6].copy_from_slice(&20u16.to_le_bytes());
+    local_hdr[6..8].copy_from_slice(&UTF8_FLAG.to_le_bytes());
+    local_hdr[10..12].copy_from_slice(&DOS_TIME.to_le_bytes());
+    local_hdr[12..14].copy_from_slice(&DOS_DATE.to_le_bytes());
+    local_hdr[26..28].copy_from_slice(&name_len.to_le_bytes());
+    state.writer.write_all(&local_hdr).map_err(io_tmp)?;
+    state.writer.write_all(name_bytes).map_err(io_tmp)?;
+    *state.written_bytes = state
+        .written_bytes
+        .checked_add(30 + u64::from(name_len))
+        .ok_or_else(|| FontsCollectorError::ZipLimitExceeded {
+            entry: name.to_owned(),
+        })?;
+
+    let mut reader = File::open(src).map_err(|source| FontsCollectorError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let mut crc = 0u32;
+    let mut data_len_u64: u64 = 0;
+    loop {
+        let n = reader
+            .read(state.chunk_buf)
+            .map_err(|source| FontsCollectorError::Io {
+                path: src.to_path_buf(),
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        crc = crc32_ieee_update(crc, &state.chunk_buf[..n]);
+        state
+            .writer
+            .write_all(&state.chunk_buf[..n])
+            .map_err(io_tmp)?;
+        data_len_u64 = data_len_u64.checked_add(n as u64).ok_or_else(|| {
+            FontsCollectorError::ZipLimitExceeded {
+                entry: name.to_owned(),
+            }
         })?;
     }
+    let data_len =
+        u32::try_from(data_len_u64).map_err(|_| FontsCollectorError::ZipLimitExceeded {
+            entry: name.to_owned(),
+        })?;
+    *state.written_bytes = state
+        .written_bytes
+        .checked_add(data_len_u64)
+        .ok_or_else(|| FontsCollectorError::ZipLimitExceeded {
+            entry: name.to_owned(),
+        })?;
 
-    let mut archive = Vec::new();
-    let mut central_dir = Vec::new();
+    // Back-patch CRC-32 and sizes directly inside the local file header.
+    let mut patch = [0u8; 12];
+    patch[0..4].copy_from_slice(&crc.to_le_bytes());
+    patch[4..8].copy_from_slice(&data_len.to_le_bytes());
+    patch[8..12].copy_from_slice(&data_len.to_le_bytes());
+    state
+        .writer
+        .seek(SeekFrom::Start(header_pos + 14))
+        .map_err(io_tmp)?;
+    state.writer.write_all(&patch).map_err(io_tmp)?;
+    state
+        .writer
+        .seek(SeekFrom::Start(*state.written_bytes))
+        .map_err(io_tmp)?;
+
+    append_zip_central_directory_entry(
+        state.central_dir,
+        UTF8_FLAG,
+        DOS_TIME,
+        DOS_DATE,
+        &patch,
+        name_len,
+        local_offset,
+        name_bytes,
+    );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_zip_central_directory_entry(
+    central_dir: &mut Vec<u8>,
+    utf8_flag: u16,
+    dos_time: u16,
+    dos_date: u16,
+    patch: &[u8; 12],
+    name_len: u16,
+    local_offset: u32,
+    name_bytes: &[u8],
+) {
+    let mut hdr = [0u8; 46];
+    hdr[0..4].copy_from_slice(&0x0201_4b50u32.to_le_bytes());
+    hdr[4..6].copy_from_slice(&20u16.to_le_bytes());
+    hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+    hdr[8..10].copy_from_slice(&utf8_flag.to_le_bytes());
+    hdr[12..14].copy_from_slice(&dos_time.to_le_bytes());
+    hdr[14..16].copy_from_slice(&dos_date.to_le_bytes());
+    hdr[16..28].copy_from_slice(patch);
+    hdr[28..30].copy_from_slice(&name_len.to_le_bytes());
+    hdr[42..46].copy_from_slice(&local_offset.to_le_bytes());
+    central_dir.extend_from_slice(&hdr);
+    central_dir.extend_from_slice(name_bytes);
+}
+
+/// Streams a standard uncompressed (STORE, method 0) ZIP archive with UTF-8 filenames and valid
+/// IEEE 802.3 CRC-32 checksums into an atomic temporary file without buffering font payloads.
+fn write_store_zip_streaming(
+    zip_dest: &Path,
+    planned: &[(PathBuf, String)],
+) -> Result<(), FontsCollectorError> {
+    let parent_dir = zip_dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let entry_count =
-        u16::try_from(entries.len()).map_err(|_| FontsCollectorError::ZipLimitExceeded {
+        u16::try_from(planned.len()).map_err(|_| FontsCollectorError::ZipLimitExceeded {
             entry: "archive entry count".to_owned(),
         })?;
 
-    for (name, data) in entries {
-        let name_bytes = name.as_bytes();
-        let name_len =
-            u16::try_from(name_bytes.len()).map_err(|_| FontsCollectorError::ZipLimitExceeded {
-                entry: name.clone(),
-            })?;
-        let data_len =
-            u32::try_from(data.len()).map_err(|_| FontsCollectorError::ZipLimitExceeded {
-                entry: name.clone(),
-            })?;
-        let local_offset =
-            u32::try_from(archive.len()).map_err(|_| FontsCollectorError::ZipLimitExceeded {
-                entry: name.clone(),
-            })?;
-        let crc = crc32_ieee(data);
+    let (tmp_file, mut guard) = create_atomic_temp_file(parent_dir, "fonts_zip")?;
+    let tmp_path = guard.path.clone().unwrap_or_else(|| zip_dest.to_path_buf());
+    let mut writer = BufWriter::with_capacity(64 * 1024, tmp_file);
+    let mut central_dir = Vec::with_capacity(planned.len() * 64);
+    let mut written_bytes: u64 = 0;
+    let mut chunk_buf = vec![0u8; 64 * 1024];
 
-        // Local file header (30 bytes + filename + data).
-        archive.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        archive.extend_from_slice(&20u16.to_le_bytes()); // version needed to extract (2.0)
-        archive.extend_from_slice(&UTF8_FLAG.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes()); // compression method: 0 (STORE)
-        archive.extend_from_slice(&DOS_TIME.to_le_bytes());
-        archive.extend_from_slice(&DOS_DATE.to_le_bytes());
-        archive.extend_from_slice(&crc.to_le_bytes());
-        archive.extend_from_slice(&data_len.to_le_bytes()); // compressed size
-        archive.extend_from_slice(&data_len.to_le_bytes()); // uncompressed size
-        archive.extend_from_slice(&name_len.to_le_bytes());
-        archive.extend_from_slice(&0u16.to_le_bytes()); // extra field length
-        archive.extend_from_slice(name_bytes);
-        archive.extend_from_slice(data);
-
-        // Central directory file header (46 bytes + filename).
-        central_dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central_dir.extend_from_slice(&UTF8_FLAG.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // compression method: 0 (STORE)
-        central_dir.extend_from_slice(&DOS_TIME.to_le_bytes());
-        central_dir.extend_from_slice(&DOS_DATE.to_le_bytes());
-        central_dir.extend_from_slice(&crc.to_le_bytes());
-        central_dir.extend_from_slice(&data_len.to_le_bytes());
-        central_dir.extend_from_slice(&data_len.to_le_bytes());
-        central_dir.extend_from_slice(&name_len.to_le_bytes());
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra field length
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // file comment length
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number start
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal file attributes
-        central_dir.extend_from_slice(&0u32.to_le_bytes()); // external file attributes
-        central_dir.extend_from_slice(&local_offset.to_le_bytes());
-        central_dir.extend_from_slice(name_bytes);
+    {
+        let mut state = ZipStreamState {
+            writer: &mut writer,
+            tmp_path: &tmp_path,
+            central_dir: &mut central_dir,
+            written_bytes: &mut written_bytes,
+            chunk_buf: &mut chunk_buf,
+        };
+        for (src, name) in planned {
+            stream_zip_store_entry(&mut state, src, name)?;
+        }
     }
 
     let cd_offset =
-        u32::try_from(archive.len()).map_err(|_| FontsCollectorError::ZipLimitExceeded {
+        u32::try_from(written_bytes).map_err(|_| FontsCollectorError::ZipLimitExceeded {
             entry: "central directory offset".to_owned(),
         })?;
     let cd_size =
         u32::try_from(central_dir.len()).map_err(|_| FontsCollectorError::ZipLimitExceeded {
             entry: "central directory size".to_owned(),
         })?;
-    archive.extend_from_slice(&central_dir);
+    writer
+        .write_all(&central_dir)
+        .map_err(|source| FontsCollectorError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
 
-    // End of central directory record (22 bytes).
-    archive.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    archive.extend_from_slice(&0u16.to_le_bytes()); // number of this disk
-    archive.extend_from_slice(&0u16.to_le_bytes()); // disk with start of central directory
-    archive.extend_from_slice(&entry_count.to_le_bytes());
-    archive.extend_from_slice(&entry_count.to_le_bytes());
-    archive.extend_from_slice(&cd_size.to_le_bytes());
-    archive.extend_from_slice(&cd_offset.to_le_bytes());
-    archive.extend_from_slice(&0u16.to_le_bytes()); // comment length
-
-    fs::write(zip_dest, &archive).map_err(|source| FontsCollectorError::Io {
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd[8..10].copy_from_slice(&entry_count.to_le_bytes());
+    eocd[10..12].copy_from_slice(&entry_count.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+    writer
+        .write_all(&eocd)
+        .map_err(|source| FontsCollectorError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    writer.flush().map_err(|source| FontsCollectorError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    writer
+        .get_ref()
+        .sync_all()
+        .map_err(|source| FontsCollectorError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    drop(writer);
+    fs::rename(&tmp_path, zip_dest).map_err(|source| FontsCollectorError::Io {
         path: zip_dest.to_path_buf(),
         source,
     })?;
+    guard.path = None;
     Ok(())
 }
 
 fn read_font_entries(
     source_files: &[PathBuf],
 ) -> Result<Vec<(String, Vec<u8>)>, FontsCollectorError> {
-    let mut entries = Vec::with_capacity(source_files.len());
-    for src in source_files {
-        let name = src
-            .file_name()
-            .ok_or_else(|| FontsCollectorError::InvalidFontPath { path: src.clone() })?
-            .to_string_lossy()
-            .into_owned();
-        let bytes = fs::read(src).map_err(|source| FontsCollectorError::Io {
-            path: src.clone(),
-            source,
-        })?;
+    let planned = dedup_target_filenames(source_files)?;
+    let mut entries = Vec::with_capacity(planned.len());
+    for (src, name) in planned {
+        let bytes =
+            fs::read(&src).map_err(|source| FontsCollectorError::Io { path: src, source })?;
         entries.push((name, bytes));
     }
     Ok(entries)
@@ -489,7 +840,9 @@ pub fn run_fonts_collector_localized(
 ) -> Result<CollectorResult, FontsCollectorError> {
     match action {
         CollectorAction::CheckOnly | CollectorAction::AttachToSubtitles => {}
-        CollectorAction::CopyToFolder | CollectorAction::CopyToZip => {
+        CollectorAction::CopyToFolder
+        | CollectorAction::SymlinkToFolder
+        | CollectorAction::CopyToZip => {
             if destination.is_none() {
                 return Err(FontsCollectorError::MissingDestination);
             }
@@ -514,6 +867,10 @@ pub fn run_fonts_collector_localized(
             let dest_dir = destination.ok_or(FontsCollectorError::MissingDestination)?;
             collected_files = copy_font_files_to_dir(&source_files, dest_dir, &mut log, vi)?;
         }
+        CollectorAction::SymlinkToFolder => {
+            let dest_dir = destination.ok_or(FontsCollectorError::MissingDestination)?;
+            collected_files = symlink_font_files_to_dir(&source_files, dest_dir, &mut log, vi)?;
+        }
         CollectorAction::CopyToScriptFolder => {
             let sp = script_path.ok_or(FontsCollectorError::ScriptNotSaved)?;
             let dest_dir = sp
@@ -529,9 +886,9 @@ pub fn run_fonts_collector_localized(
             } else {
                 dest.to_path_buf()
             };
-            let entries = read_font_entries(&source_files)?;
-            write_store_zip(&archive_path, &entries)?;
-            for (name, _) in &entries {
+            let planned = dedup_target_filenames(&source_files)?;
+            write_store_zip_streaming(&archive_path, &planned)?;
+            for (_, name) in &planned {
                 let msg = if vi {
                     format!("Đã thêm '{name}' vào '{}'.", archive_path.display())
                 } else {
@@ -833,6 +1190,95 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
         assert_eq!(
             attached_map.get("Roboto-Bold.ttf").copied(),
             Some(roboto_bytes.as_slice())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h03_h24_dedup_basenames_atomic_zip_and_symlink_and_codepoints() {
+        let base = temp_collector_dir("h03_h24");
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let f1 = dir_a.join("Regular.ttf");
+        let f2 = dir_b.join("Regular.ttf");
+        fs::write(&f1, b"FONT-A-DATA").unwrap();
+        fs::write(&f2, b"FONT-B-DIFFERENT").unwrap();
+
+        let script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,FontOne,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\nStyle: Two,FontTwo,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,字\nDialogue: 0,0:00:02.00,0:00:03.00,Two,,0,0,0,,B\n",
+        )
+        .value;
+
+        let mut provider = MockFontFileProvider::default();
+        provider.add_partial_font(
+            FontSpec::new("FontOne", WEIGHT_NORMAL, false),
+            "A",
+            vec![f1],
+        );
+        provider.add_full_font(FontSpec::new("FontTwo", WEIGHT_NORMAL, false), vec![f2]);
+
+        let folder = base.join("out_folder");
+        let res_folder = run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::CopyToFolder,
+            Some(&folder),
+            None,
+        )
+        .expect("copy folder");
+        assert_eq!(res_folder.collected_files.len(), 2);
+        assert_eq!(
+            fs::read(folder.join("Regular.ttf")).unwrap(),
+            b"FONT-A-DATA"
+        );
+        assert_eq!(
+            fs::read(folder.join("Regular_1.ttf")).unwrap(),
+            b"FONT-B-DIFFERENT"
+        );
+        // Codepoint U+5B57 and line number appear in missing-glyph diagnostic.
+        assert!(
+            res_folder
+                .log
+                .iter()
+                .any(|e| e.message.contains("U+5B57") && e.message.contains('1'))
+        );
+
+        let zip_path = base.join("out.zip");
+        run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::CopyToZip,
+            Some(&zip_path),
+            None,
+        )
+        .expect("zip");
+        let raw_zip = fs::read(&zip_path).unwrap();
+        let eocd_pos = raw_zip.len() - 22;
+        let total = u16::from_le_bytes([raw_zip[eocd_pos + 10], raw_zip[eocd_pos + 11]]);
+        assert_eq!(total, 2);
+        assert!(
+            raw_zip
+                .windows(b"Regular_1.ttf".len())
+                .any(|w| w == b"Regular_1.ttf")
+        );
+
+        // SymlinkToFolder produces usable font files (via symlink or copy fallback).
+        let link_dir = base.join("sym_folder");
+        let res_sym = run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::SymlinkToFolder,
+            Some(&link_dir),
+            None,
+        )
+        .expect("symlink folder");
+        assert_eq!(res_sym.collected_files.len(), 2);
+        assert_eq!(
+            fs::read(link_dir.join("Regular.ttf")).unwrap(),
+            b"FONT-A-DATA"
         );
 
         let _ = fs::remove_dir_all(&base);

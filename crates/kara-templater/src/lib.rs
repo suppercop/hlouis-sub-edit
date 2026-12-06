@@ -3631,26 +3631,26 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
         if bytes[pos] == b'{' {
             if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
                 let block = &raw_line[pos + 1..pos + 1 + rel_close];
-                let mut has_k = false;
+                let block_has_k = block.split('\\').skip(1).any(is_k_tag_prefix);
+                let mut wrote_brace = false;
                 for part in block.split('\\').skip(1) {
                     if is_k_tag_prefix(part) {
-                        has_k = true;
-                        break;
-                    }
-                }
-                if has_k {
-                    cur_syl += 1;
-                    if cur_syl > target_syl_i {
-                        break;
-                    }
-                }
-                if cur_syl == target_syl_i {
-                    found = true;
-                    let mut wrote_brace = false;
-                    for part in block.split('\\').skip(1) {
-                        if is_k_tag_prefix(part) || part.starts_with('-') {
-                            continue;
+                        cur_syl += 1;
+                        if cur_syl > target_syl_i {
+                            if wrote_brace {
+                                out.push('}');
+                            }
+                            return;
                         }
+                        continue;
+                    }
+                    if part.starts_with('-') {
+                        continue;
+                    }
+                    let include_tag = cur_syl == target_syl_i
+                        || (cur_syl == 0 && target_syl_i == 1 && block_has_k);
+                    if include_tag {
+                        found = true;
                         if !wrote_brace {
                             out.push('{');
                             wrote_brace = true;
@@ -3658,9 +3658,9 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
                         out.push('\\');
                         out.push_str(part);
                     }
-                    if wrote_brace {
-                        out.push('}');
-                    }
+                }
+                if wrote_brace {
+                    out.push('}');
                 }
                 pos += rel_close + 2;
                 continue;
