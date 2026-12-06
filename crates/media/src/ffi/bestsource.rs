@@ -462,7 +462,7 @@ impl StreamingAudio {
                 bytes_per_sample: 0,
                 is_float: p.is_float != 0,
                 num_samples: 0,
-                start_time_s: 0.0,
+                start_time_s: p.start_time,
                 channel_layout: p.channel_layout,
                 downmix_info: crate::AudioDownmixInfo::from_ffmpeg_props(
                     p.has_downmix_info != 0,
@@ -1360,15 +1360,12 @@ impl RawBsQuick {
     }
 
     pub(crate) fn enable_keyframe_preview(&mut self) -> Result<(), MediaError> {
-        // SAFETY: this handle is exclusively owned by self.
-        let code = unsafe { sys::bs_quick_enable_keyframe_preview(self.handle.as_ptr()) };
-        if code == sys::BS_OK {
-            Ok(())
-        } else {
-            Err(MediaError::BestSource(
-                "cannot initialize sequential video timing".to_owned(),
-            ))
-        }
+        let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: this handle is exclusively owned by self and `err` is writable.
+        let rc = unsafe {
+            sys::bs_quick_enable_keyframe_preview(self.handle.as_ptr(), err.as_mut_ptr(), ERR_LEN)
+        };
+        map_rc(rc, &err)
     }
 
     pub(crate) fn last_exact(&self, frame: usize) -> bool {

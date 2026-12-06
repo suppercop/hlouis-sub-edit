@@ -71,27 +71,29 @@ pub struct Font {
 
 impl Collection {
     fn factory() -> Result<IDWriteFactory6> {
-        // SAFETY: plain factory creation; the returned interface is owned by the smart pointer.
-        unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+        retry_dwrite_result(|| {
+            // SAFETY: plain factory creation; the returned interface is owned by the smart pointer.
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+        })
     }
 
     /// The system font set / collection (served by the Windows font cache, so cheap; on
     /// Windows 10 1809+ it also contains per-user installed fonts).
     pub fn system() -> Result<Self> {
         let factory = Self::factory()?;
-        // SAFETY: live interface; results are owned smart pointers.
-        let (set, fonts) = unsafe {
-            (
-                factory.GetSystemFontSet(false)?.cast::<IDWriteFontSet>()?,
-                factory
+        retry_dwrite_result(|| {
+            // SAFETY: live interface; results are owned smart pointers.
+            unsafe {
+                let set = factory.GetSystemFontSet(false)?.cast::<IDWriteFontSet>()?;
+                let fonts = factory
                     .GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE)?
-                    .cast::<IDWriteFontCollection>()?,
-            )
-        };
-        Ok(Self {
-            factory,
-            set,
-            fonts,
+                    .cast::<IDWriteFontCollection>()?;
+                Ok(Self {
+                    factory: factory.clone(),
+                    set,
+                    fonts,
+                })
+            }
         })
     }
 
@@ -99,35 +101,39 @@ impl Collection {
     /// Returns the collection and the number of files that were accepted.
     pub fn from_files(files: &[&Path]) -> Result<(Self, usize)> {
         let factory = Self::factory()?;
-        // SAFETY: `factory` is a live interface.
-        let builder: IDWriteFontSetBuilder2 = unsafe { factory.CreateFontSetBuilder()? };
-        let mut accepted = 0usize;
-        for path in files {
-            let wide = HSTRING::from(path.as_os_str());
-            // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
-            if unsafe { builder.AddFontFile(&wide) }.is_ok() {
-                accepted += 1;
+        retry_dwrite_result(|| {
+            // SAFETY: `factory` is a live interface.
+            let builder: IDWriteFontSetBuilder2 = unsafe { factory.CreateFontSetBuilder()? };
+            let mut accepted = 0usize;
+            for path in files {
+                let wide = HSTRING::from(path.as_os_str());
+                // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the call.
+                if unsafe { builder.AddFontFile(&wide) }.is_ok() {
+                    accepted += 1;
+                }
             }
-        }
-        // SAFETY: live interface; the result is an owned smart pointer.
-        let set = unsafe { builder.CreateFontSet()? };
-        Ok((Self::from_set(factory, set)?, accepted))
+            // SAFETY: live interface; the result is an owned smart pointer.
+            let set = unsafe { builder.CreateFontSet()? };
+            Ok((Self::from_set(&factory, &set)?, accepted))
+        })
     }
 
-    fn from_set(factory: IDWriteFactory6, set: IDWriteFontSet) -> Result<Self> {
-        // SAFETY: live interfaces; the result is an owned smart pointer.
-        let fonts = unsafe {
-            factory
-                .CreateFontCollectionFromFontSet(
-                    &set,
-                    DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE,
-                )?
-                .cast::<IDWriteFontCollection>()?
-        };
-        Ok(Self {
-            factory,
-            set,
-            fonts,
+    fn from_set(factory: &IDWriteFactory6, set: &IDWriteFontSet) -> Result<Self> {
+        retry_dwrite_result(|| {
+            // SAFETY: live interfaces; the result is an owned smart pointer.
+            let fonts = unsafe {
+                factory
+                    .CreateFontCollectionFromFontSet(
+                        set,
+                        DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE,
+                    )?
+                    .cast::<IDWriteFontCollection>()?
+            };
+            Ok(Self {
+                factory: factory.clone(),
+                set: set.clone(),
+                fonts,
+            })
         })
     }
 
@@ -176,25 +182,29 @@ impl Collection {
     }
 
     /// Index of the WWS family called `name` (DirectWrite compares case-insensitively across
-    /// all localized family names).
-    pub fn find_family(&self, name: &str) -> Option<u32> {
+    /// all localized family names). Returns `Err` on transient COM failure so callers do not
+    /// poison lookup caches with `None`.
+    pub fn find_family(&self, name: &str) -> Result<Option<u32>> {
         let wide = HSTRING::from(name);
-        let mut index = 0u32;
-        let mut exists = BOOL(0);
-        // SAFETY: `wide` outlives the call; out-pointers reference live locals.
-        unsafe {
-            self.fonts
-                .FindFamilyName(&wide, &raw mut index, &raw mut exists)
-                .ok()?;
-        }
-        exists.as_bool().then_some(index)
+        retry_dwrite_result(|| {
+            let mut index = 0u32;
+            let mut exists = BOOL(0);
+            // SAFETY: `wide` outlives the call; out-pointers reference live locals.
+            unsafe {
+                self.fonts
+                    .FindFamilyName(&wide, &raw mut index, &raw mut exists)?;
+            }
+            Ok(exists.as_bool().then_some(index))
+        })
     }
 
     /// The fonts whose GDI family name, full name or PostScript name (tried in that order, any
-    /// locale) is `name`, as their own collection. `None` if no font has such a name.
-    pub fn by_other_name(&self, name: &str) -> Option<Self> {
+    /// locale) is `name`, as their own collection. `Ok(None)` if definitively absent; `Err` on
+    /// transient DirectWrite failure.
+    pub fn by_other_name(&self, name: &str) -> Result<Option<Self>> {
         let wide = HSTRING::from(name);
         let empty = HSTRING::new();
+        let mut last_err = None;
         for id in [
             DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
             DWRITE_FONT_PROPERTY_ID_FULL_NAME,
@@ -205,39 +215,49 @@ impl Collection {
                 propertyValue: PCWSTR(wide.as_ptr()),
                 localeName: PCWSTR(empty.as_ptr()),
             };
-            // SAFETY: `prop` points at `wide` / `empty`, which outlive the call; live interface.
-            let Ok(subset) = (unsafe { self.set.GetMatchingFonts2(&[prop]) }) else {
-                continue;
+            let subset = match retry_dwrite_result(|| {
+                // SAFETY: `prop` points at `wide` / `empty`, which outlive the call; live interface.
+                unsafe { self.set.GetMatchingFonts2(&[prop]) }
+            }) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
             };
             // SAFETY: live interface.
             if unsafe { subset.GetFontCount() } == 0 {
                 continue;
             }
-            if let Ok(sub) = Self::from_set(self.factory.clone(), subset)
-                && sub.family_count() > 0
-            {
-                return Some(sub);
+            match Self::from_set(&self.factory, &subset) {
+                Ok(sub) if sub.family_count() > 0 => return Ok(Some(sub)),
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
             }
         }
-        None
+        if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(None)
+        }
     }
 
     /// `IDWriteFontFamily::GetFirstMatchingFont` for normal stretch.
-    pub fn first_matching(&self, family: u32, weight: u16, slant: Slant) -> Option<Font> {
+    pub fn first_matching(&self, family: u32, weight: u16, slant: Slant) -> Result<Font> {
         let clamped_weight = weight.clamp(1, 999);
-        // SAFETY: `self.fonts` is a live COM interface; `GetFontFamily` validates `family`
-        // bounds and returns an error if out of range.
-        unsafe {
-            let fam = self.fonts.GetFontFamily(family).ok()?;
-            let font = fam
-                .GetFirstMatchingFont(
+        retry_dwrite_result(|| {
+            // SAFETY: `self.fonts` is a live COM interface; `GetFontFamily` validates `family`
+            // bounds and returns an error if out of range.
+            unsafe {
+                let fam = self.fonts.GetFontFamily(family)?;
+                let font = fam.GetFirstMatchingFont(
                     DWRITE_FONT_WEIGHT(i32::from(clamped_weight)),
                     DWRITE_FONT_STRETCH(5),
                     slant.to_dwrite(),
-                )
-                .ok()?;
-            Some(Font { font })
-        }
+                )?;
+                Ok(Font { font })
+            }
+        })
     }
 }
 
@@ -271,6 +291,20 @@ fn file_key_from_face(face: &IDWriteFontFace) -> Option<(String, u32)> {
         let mut buf = vec![0u16; len + 1];
         loader.GetFilePathFromKey(key, key_size, &mut buf).ok()?;
         Some((String::from_utf16_lossy(&buf[..len]), face.GetIndex()))
+    }
+}
+
+fn retry_dwrite_result<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(out) => return Ok(out),
+            Err(_) if attempt + 1 < DWRITE_TRANSIENT_RETRIES => {
+                attempt += 1;
+                std::thread::yield_now();
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -341,17 +375,19 @@ impl Font {
         false
     }
 
-    fn face(&self) -> Option<IDWriteFontFace> {
-        // SAFETY: `self.font` is live.
-        unsafe { self.font.CreateFontFace() }.ok()
+    fn face(&self) -> Result<IDWriteFontFace> {
+        retry_dwrite_result(|| {
+            // SAFETY: `self.font` is live.
+            unsafe { self.font.CreateFontFace() }
+        })
     }
 
     /// Creates the `IDWriteFontFace` once and returns its local file key `(path, face_index)`
     /// plus a closure/helper to read its Unicode ranges only on a coverage cache miss.
-    pub fn file_key_and_face(&self) -> Option<(Option<(String, u32)>, IDWriteFontFace)> {
+    pub fn file_key_and_face(&self) -> Result<(Option<(String, u32)>, IDWriteFontFace)> {
         let face = self.face()?;
         let key = file_key_from_face(&face);
-        Some((key, face))
+        Ok((key, face))
     }
 
     /// Reads Unicode ranges from an already-created `IDWriteFontFace`.

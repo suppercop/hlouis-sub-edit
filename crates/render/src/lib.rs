@@ -49,15 +49,20 @@ mod ffi {
     use libass_sys::{
         ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Image, ASS_Library, ASS_Renderer,
         ASS_SHAPING_COMPLEX, ASS_Track, ass_add_font, ass_clear_fonts, ass_free_track,
-        ass_library_done, ass_library_init, ass_library_version, ass_read_memory, ass_render_frame,
-        ass_renderer_done, ass_renderer_init, ass_set_cache_limits, ass_set_extract_fonts,
-        ass_set_fonts, ass_set_fonts_dir, ass_set_frame_size, ass_set_hinting, ass_set_message_cb,
-        ass_set_pixel_aspect, ass_set_shaper, ass_set_storage_size,
+        ass_library_done, ass_library_init, ass_library_version, ass_process_data, ass_read_memory,
+        ass_render_frame, ass_renderer_done, ass_renderer_init, ass_set_cache_limits,
+        ass_set_extract_fonts, ass_set_fonts, ass_set_fonts_dir, ass_set_frame_size,
+        ass_set_hinting, ass_set_message_cb, ass_set_pixel_aspect, ass_set_shaper,
+        ass_set_storage_size,
     };
     use std::ffi::CString;
     use std::marker::PhantomData;
     use std::os::raw::{c_char, c_int, c_longlong, c_void};
     use std::ptr::{self, NonNull};
+
+    unsafe extern "C" {
+        fn ass_flush_events(track: *mut ASS_Track);
+    }
 
     // SAFETY: Invoked only by `libass` with valid C format pointers (unused here).
     unsafe extern "C" fn silent_log_cb(
@@ -70,9 +75,14 @@ mod ffi {
 
     pub(crate) struct RawAssContext {
         library: NonNull<ASS_Library>,
-        renderer: NonNull<ASS_Renderer>,
+        renderer: Option<NonNull<ASS_Renderer>>,
         track: Option<NonNull<ASS_Track>>,
         parse_buf: Vec<u8>,
+        frame_size: (c_int, c_int),
+        storage_size: (c_int, c_int),
+        par: f64,
+        loaded_script: Option<String>,
+        loaded_header: Option<String>,
     }
 
     // SAFETY: `RawAssContext` owns its `ASS_Library`, `ASS_Renderer`, and `ASS_Track`
@@ -80,6 +90,31 @@ mod ffi {
     unsafe impl Send for RawAssContext {}
 
     impl RawAssContext {
+        fn configure_renderer(
+            renderer: NonNull<ASS_Renderer>,
+            frame_size: (c_int, c_int),
+            storage_size: (c_int, c_int),
+            par: f64,
+        ) {
+            // SAFETY: `renderer` is live and `c"sans-serif"` is a static NUL-terminated C string.
+            unsafe {
+                ass_set_frame_size(renderer.as_ptr(), frame_size.0, frame_size.1);
+                ass_set_storage_size(renderer.as_ptr(), storage_size.0, storage_size.1);
+                ass_set_pixel_aspect(renderer.as_ptr(), par);
+                ass_set_hinting(renderer.as_ptr(), ASS_HINTING_NONE);
+                ass_set_shaper(renderer.as_ptr(), ASS_SHAPING_COMPLEX);
+                ass_set_cache_limits(renderer.as_ptr(), 4096, 32);
+                ass_set_fonts(
+                    renderer.as_ptr(),
+                    ptr::null(),
+                    c"sans-serif".as_ptr(),
+                    ASS_FONTPROVIDER_AUTODETECT,
+                    ptr::null(),
+                    1,
+                );
+            }
+        }
+
         pub(crate) fn new(width: u32, height: u32) -> Result<Self, RenderError> {
             // SAFETY: `ass_library_init` has no preconditions and returns either NULL or a valid handle.
             let lib_ptr = unsafe { ass_library_init() };
@@ -101,29 +136,18 @@ mod ffi {
 
             let w = c_int::try_from(width.max(1)).unwrap_or(c_int::MAX);
             let h = c_int::try_from(height.max(1)).unwrap_or(c_int::MAX);
-
-            // SAFETY: `renderer` is valid and `c"sans-serif"` is a static NUL-terminated C string.
-            unsafe {
-                ass_set_frame_size(renderer.as_ptr(), w, h);
-                ass_set_storage_size(renderer.as_ptr(), w, h);
-                ass_set_hinting(renderer.as_ptr(), ASS_HINTING_NONE);
-                ass_set_shaper(renderer.as_ptr(), ASS_SHAPING_COMPLEX);
-                ass_set_cache_limits(renderer.as_ptr(), 4096, 32);
-                ass_set_fonts(
-                    renderer.as_ptr(),
-                    ptr::null(),
-                    c"sans-serif".as_ptr(),
-                    ASS_FONTPROVIDER_AUTODETECT,
-                    ptr::null(),
-                    1,
-                );
-            }
+            Self::configure_renderer(renderer, (w, h), (w, h), 1.0);
 
             Ok(Self {
                 library,
-                renderer,
+                renderer: Some(renderer),
                 track: None,
                 parse_buf: Vec::new(),
+                frame_size: (w, h),
+                storage_size: (w, h),
+                par: 1.0,
+                loaded_script: None,
+                loaded_header: None,
             })
         }
 
@@ -135,19 +159,28 @@ mod ffi {
         pub(crate) fn resize(&mut self, width: u32, height: u32) {
             let w = c_int::try_from(width.max(1)).unwrap_or(c_int::MAX);
             let h = c_int::try_from(height.max(1)).unwrap_or(c_int::MAX);
-            // SAFETY: `self.renderer` is valid for the lifetime of `self`.
+            self.frame_size = (w, h);
+            self.storage_size = (w, h);
+            let Some(renderer) = self.renderer else {
+                return;
+            };
+            // SAFETY: `renderer` is valid for the lifetime of `self`.
             unsafe {
-                ass_set_frame_size(self.renderer.as_ptr(), w, h);
-                ass_set_storage_size(self.renderer.as_ptr(), w, h);
+                ass_set_frame_size(renderer.as_ptr(), w, h);
+                ass_set_storage_size(renderer.as_ptr(), w, h);
             }
         }
 
         pub(crate) fn set_storage_size(&mut self, width: u32, height: u32) {
             let w = c_int::try_from(width.max(1)).unwrap_or(c_int::MAX);
             let h = c_int::try_from(height.max(1)).unwrap_or(c_int::MAX);
-            // SAFETY: `self.renderer` is valid for the lifetime of `self`.
+            self.storage_size = (w, h);
+            let Some(renderer) = self.renderer else {
+                return;
+            };
+            // SAFETY: `renderer` is valid for the lifetime of `self`.
             unsafe {
-                ass_set_storage_size(self.renderer.as_ptr(), w, h);
+                ass_set_storage_size(renderer.as_ptr(), w, h);
             }
         }
 
@@ -157,9 +190,13 @@ mod ffi {
             } else {
                 1.0
             };
-            // SAFETY: `self.renderer` is valid for the lifetime of `self`.
+            self.par = clamped;
+            let Some(renderer) = self.renderer else {
+                return;
+            };
+            // SAFETY: `renderer` is valid for the lifetime of `self`.
             unsafe {
-                ass_set_pixel_aspect(self.renderer.as_ptr(), clamped);
+                ass_set_pixel_aspect(renderer.as_ptr(), clamped);
             }
         }
 
@@ -180,9 +217,29 @@ mod ffi {
         }
 
         pub(crate) fn clear_fonts(&mut self) {
-            // SAFETY: `self.library` is valid for the lifetime of `self`.
+            // Tear down `track` and `renderer` BEFORE `ass_clear_fonts`: libass renderer caches
+            // retain raw references into font buffers freed by `ass_clear_fonts`.
+            if let Some(old_track) = self.track.take() {
+                // SAFETY: `old_track` was owned by `self` and is freed before renderer teardown.
+                unsafe { ass_free_track(old_track.as_ptr()) };
+            }
+            if let Some(renderer) = self.renderer.take() {
+                // SAFETY: `renderer` is uniquely owned and freed before `ass_clear_fonts`.
+                unsafe { ass_renderer_done(renderer.as_ptr()) };
+            }
+            // SAFETY: `self.library` is valid and no active renderer/track references cleared fonts.
             unsafe {
                 ass_clear_fonts(self.library.as_ptr());
+            }
+            // SAFETY: `self.library` remains valid; rebuild renderer and re-apply track if loaded.
+            if let Some(renderer) =
+                NonNull::new(unsafe { ass_renderer_init(self.library.as_ptr()) })
+            {
+                Self::configure_renderer(renderer, self.frame_size, self.storage_size, self.par);
+                self.renderer = Some(renderer);
+                if let Some(script) = self.loaded_script.clone() {
+                    let _ = self.load_ass_memory(&script);
+                }
             }
         }
 
@@ -216,6 +273,35 @@ mod ffi {
                 // SAFETY: `old_track` was owned by `self` and is no longer referenced.
                 unsafe { ass_free_track(old_track.as_ptr()) };
             }
+            self.loaded_script = Some(content.to_owned());
+            self.loaded_header = content
+                .find("[Events]")
+                .map(|idx| content[..idx].to_owned());
+            Ok(())
+        }
+
+        pub(crate) fn replace_events_raw(&mut self, events: &str) -> Result<(), RenderError> {
+            let Some(track) = self.track else {
+                return Err(RenderError::TrackLoadFailed);
+            };
+            let Some(len) = c_int::try_from(events.len()).ok() else {
+                return Err(RenderError::TrackLoadFailed);
+            };
+            // SAFETY: `track` is valid; `ass_flush_events` clears prior events while keeping parsed
+            // styles/headers, and `ass_process_data` copies only `events[..len]`.
+            unsafe {
+                ass_flush_events(track.as_ptr());
+                ass_process_data(track.as_ptr(), events.as_ptr().cast::<c_char>(), len);
+            }
+            if let Some(header) = &self.loaded_header {
+                let mut combined = String::with_capacity(header.len() + 10 + events.len());
+                combined.push_str(header);
+                if !events.contains("[Events]") {
+                    combined.push_str("[Events]\n");
+                }
+                combined.push_str(events);
+                self.loaded_script = Some(combined);
+            }
             Ok(())
         }
 
@@ -233,18 +319,21 @@ mod ffi {
 
         pub(crate) fn images(&mut self, time_ms: i64) -> Images<'_> {
             let mut detect_change: c_int = 0;
-            let now = c_longlong::from(time_ms.max(0));
-            let first = self.track.map_or(ptr::null_mut(), |track| {
-                // SAFETY: The renderer and track are live and initialized.
-                unsafe {
-                    ass_render_frame(
-                        self.renderer.as_ptr(),
-                        track.as_ptr(),
-                        now,
-                        &raw mut detect_change,
-                    )
+            let now = c_longlong::from(time_ms);
+            let first = match (self.renderer, self.track) {
+                (Some(renderer), Some(track)) => {
+                    // SAFETY: Both renderer and track are live and initialized.
+                    unsafe {
+                        ass_render_frame(
+                            renderer.as_ptr(),
+                            track.as_ptr(),
+                            now,
+                            &raw mut detect_change,
+                        )
+                    }
                 }
-            });
+                _ => ptr::null_mut(),
+            };
             Images {
                 first,
                 changed: detect_change != 0,
@@ -260,6 +349,19 @@ mod ffi {
     }
 
     impl Images<'_> {
+        pub(crate) fn any_nonempty(&self) -> bool {
+            let mut img = self.first;
+            while !img.is_null() {
+                // SAFETY: `img` is a valid non-null node in `ass_render_frame`'s linked list.
+                let node = unsafe { &*img };
+                if node.w > 0 && node.h > 0 && node.stride >= node.w && !node.bitmap.is_null() {
+                    return true;
+                }
+                img = node.next;
+            }
+            false
+        }
+
         pub(crate) fn for_each(&self, mut on_bitmap: impl FnMut(AssBitmap<'_>)) -> usize {
             let mut img = self.first;
             let mut bitmap_count = 0usize;
@@ -303,8 +405,10 @@ mod ffi {
                 // SAFETY: `track` is uniquely owned by `self` and freed before library/renderer.
                 unsafe { ass_free_track(track.as_ptr()) };
             }
-            // SAFETY: `self.renderer` is uniquely owned and freed before `self.library`.
-            unsafe { ass_renderer_done(self.renderer.as_ptr()) };
+            if let Some(renderer) = self.renderer.take() {
+                // SAFETY: `renderer` is uniquely owned and freed before `self.library`.
+                unsafe { ass_renderer_done(renderer.as_ptr()) };
+            }
             // SAFETY: `self.library` is uniquely owned and freed last.
             unsafe { ass_library_done(self.library.as_ptr()) };
         }
@@ -741,6 +845,21 @@ impl AssSubRenderer {
         self.ctx.load_ass_memory(normalized)?;
         self.overlay_valid = false;
         Ok(())
+    }
+
+    /// Flushes all existing events on the active `libass` track and feeds new event lines (e.g.
+    /// `[Events]\nFormat: ...\nDialogue: ...` or `Dialogue: ...`) directly via `ass_process_data`
+    /// without re-parsing `[Script Info]`, `[V4+ Styles]`, or rebuilding fonts.
+    pub fn replace_events_raw(&mut self, events: &str) -> Result<(), RenderError> {
+        self.ctx.replace_events_raw(events)?;
+        self.overlay_valid = false;
+        Ok(())
+    }
+
+    /// Returns whether `libass` rasterizes at least one non-empty bitmap at `time_ms`,
+    /// without allocating or blending an RGBA canvas.
+    pub fn has_bitmaps_at(&mut self, time_ms: i64) -> bool {
+        self.ctx.images(time_ms).any_nonempty()
     }
 
     /// Loads an ASS script file from disk (UTF-8 or UTF-8 with BOM).
@@ -1432,5 +1551,63 @@ Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Hello Tiếng Việt
             .render_and_blend_rgba(5000, &mut empty_frame, 640, 360)
             .expect("render inactive frame");
         assert_eq!(stats_inactive.bitmap_count, 0);
+    }
+
+    #[test]
+    fn a07_negative_time_ms_is_not_clamped_to_zero() {
+        let mut renderer = AssSubRenderer::new(320, 180).expect("renderer");
+        let ass = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,32,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,AtZero
+";
+        renderer.load_ass_memory(ass).expect("load ass");
+        assert!(renderer.has_bitmaps_at(100));
+        // Negative PTS before 0:00:00.00 must NOT render frame 0.
+        assert!(!renderer.has_bitmaps_at(-500));
+    }
+
+    #[test]
+    fn a01_clear_fonts_and_a14_replace_events_raw_work_safely() {
+        let mut renderer = AssSubRenderer::new(320, 180).expect("renderer");
+        renderer
+            .add_font("fake.ttf", &[0x00, 0x01, 0x00, 0x00])
+            .expect("add font");
+        let header_and_ev = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,32,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,FirstLine
+";
+        renderer.load_ass_memory(header_and_ev).expect("load");
+        assert!(renderer.has_bitmaps_at(500));
+        renderer.clear_fonts();
+        // Post clear_fonts render + replace_events_raw + resize must not UAF or crash.
+        assert!(renderer.has_bitmaps_at(500));
+        renderer
+            .replace_events_raw("Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,SecondLine\n")
+            .expect("replace events");
+        assert!(!renderer.has_bitmaps_at(500));
+        assert!(renderer.has_bitmaps_at(2500));
+        renderer.resize(640, 360);
+        renderer.clear_fonts();
+        assert!(renderer.has_bitmaps_at(2500));
     }
 }

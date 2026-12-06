@@ -197,6 +197,8 @@ impl VideoTexture {
         depth: u32,
         output_format: TextureFormat,
     ) -> Self {
+        let width = width.max(1);
+        let height = height.max(1);
         let size = extent(width, height);
         let chroma_size = extent(width.div_ceil(2), height.div_ceil(2));
         let (y_format, uv_format) = if depth == 10 {
@@ -567,7 +569,6 @@ impl VideoTexture {
             && (self.temporal.is_some() || self.output.temporal_bound)
         {
             self.temporal = None;
-            self.alternate = None;
             if self.output.temporal_bound {
                 let _ = self.ensure_pipeline(device, self.output_format);
                 if let Some(pipeline) = self.active_pipeline() {
@@ -621,9 +622,24 @@ impl VideoTexture {
         // The shader masks pixels outside the new bounds. Old glyphs there need no clear/upload.
         let dirty = overlay.dirty_since(self.overlay.as_ref());
         let Some(dirty) = dirty else { return };
-        let stride = rect.width() * 4;
-        let offset =
-            u64::from(dirty.y - rect.y) * u64::from(stride) + u64::from(dirty.x - rect.x) * 4;
+        if dirty.width() == 0 || dirty.height() == 0 {
+            return;
+        }
+        let Some(dy) = dirty.y.checked_sub(rect.y) else {
+            return;
+        };
+        let Some(dx) = dirty.x.checked_sub(rect.x) else {
+            return;
+        };
+        let Some(stride) = rect.width().checked_mul(4) else {
+            return;
+        };
+        let Some(offset) = u64::from(dy)
+            .checked_mul(u64::from(stride))
+            .and_then(|row_off| row_off.checked_add(u64::from(dx) * 4))
+        else {
+            return;
+        };
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.subtitles,
@@ -1233,6 +1249,92 @@ mod tests {
         assert!(
             px_odd_g.is_finite() && px_odd_g > 0.5,
             "10-bit HDR deinterlaced output must be valid finite scRGB linear values, got {px_odd_g}"
+        );
+    }
+
+    #[test]
+    fn a05_deinterlace_off_preserves_alternate_and_a06_10bit_zero_drift_and_a20_clamps_zero_dim() {
+        let Some((device, queue)) = try_gpu_device() else {
+            return;
+        };
+        // A-20: 0x0 texture clamps cleanly to >= 1x1 without panicking.
+        let tiny = VideoTexture::new(&device, 0, 0, 10);
+        assert!(tiny.matches(1, 1, 10));
+
+        // A-05: toggling DeinterlaceField::Off preserves `alternate` for `swap_output`.
+        let (w, h) = (16u32, 16u32);
+        let (y_plane, uv_plane) = build_10bit_deinterlace_planes(w, h);
+        let mut tex = VideoTexture::new(&device, w, h, 10);
+        let cfg = VideoColorConfig {
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: true,
+            primaries: 1,
+            transfer: 1,
+            matrix: ColorSpaceMatrix::Bt709,
+            hdr_output: HdrOutputMode::EncodedPassthrough,
+            deinterlace: DeinterlaceField::TopFieldFirst,
+            max_cll: 0,
+            max_fall: 0,
+            mastering_max_nits: 0.0,
+            dither: false,
+        };
+        tex.upload_with_temporal(
+            &device,
+            &queue,
+            Some([&y_plane, &uv_plane]),
+            [&y_plane, &uv_plane],
+            Some([&y_plane, &uv_plane]),
+            [w * 2, w * 2],
+            None,
+            cfg,
+        );
+        tex.swap_output(&device);
+        let mut cfg_off = cfg;
+        cfg_off.deinterlace = DeinterlaceField::Off;
+        tex.upload_configured(
+            &device,
+            &queue,
+            [&y_plane, &uv_plane],
+            [w * 2, w * 2],
+            None,
+            cfg_off,
+        );
+        assert!(
+            tex.alternate.is_some(),
+            "A-05: alternate must remain allocated across Deinterlace Off"
+        );
+
+        // A-06: 10-bit horizontal luma parity at rightmost pixel of a wide (3840) frame (zero 20/65536 drift).
+        let (ww, wh) = (3840u32, 8u32);
+        let mut wide_y = vec![0u8; (ww * wh * 2) as usize];
+        for y in 0..wh as usize {
+            for x in 0..ww as usize {
+                let code: u16 = if x % 2 == 0 { 100 << 6 } else { 900 << 6 };
+                wide_y[(y * ww as usize + x) * 2..][..2].copy_from_slice(&code.to_le_bytes());
+            }
+        }
+        let wide_uv_u16: Vec<u8> = (0..(ww / 2) * (wh / 2))
+            .flat_map(|_| {
+                let mid = (512u16 << 6).to_le_bytes();
+                [mid[0], mid[1], mid[0], mid[1]]
+            })
+            .collect();
+        let mut wide_tex = VideoTexture::new(&device, ww, wh, 10);
+        wide_tex.upload_configured(
+            &device,
+            &queue,
+            [&wide_y, &wide_uv_u16],
+            [ww * 2, ww * 2],
+            None,
+            cfg_off,
+        );
+        let wide_rgba = read_output_bytes(&device, &queue, wide_tex.output(), 4);
+        let row2 = (2 * ww as usize + (ww as usize - 2)) * 4;
+        let even_px = wide_rgba[row2];
+        let odd_px = wide_rgba[row2 + 4];
+        assert!(
+            i32::from(odd_px) - i32::from(even_px) > 150,
+            "A-06: 4K rightmost 1px luma alternation blurred/shifted by horizontal_position bug: even={even_px} odd={odd_px}"
         );
     }
 }

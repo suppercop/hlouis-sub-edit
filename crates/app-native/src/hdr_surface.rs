@@ -69,12 +69,36 @@ enum PresentResult {
     FatalHide,
 }
 
+const MAX_TRANSIENT_PRESENT_FAILURES: u32 = 3;
+
 #[must_use]
 const fn should_hide_on_present_result(res: PresentResult, already_visible: bool) -> bool {
     match res {
         PresentResult::Presented => false,
         PresentResult::TransientKeepVisible => !already_visible,
         PresentResult::FatalHide => true,
+    }
+}
+
+#[must_use]
+fn escalate_present_result(outcome: PresentResult, streak: &mut u32) -> PresentResult {
+    match outcome {
+        PresentResult::Presented => {
+            *streak = 0;
+            PresentResult::Presented
+        }
+        PresentResult::TransientKeepVisible => {
+            *streak = streak.saturating_add(1);
+            if *streak > MAX_TRANSIENT_PRESENT_FAILURES {
+                PresentResult::FatalHide
+            } else {
+                PresentResult::TransientKeepVisible
+            }
+        }
+        PresentResult::FatalHide => {
+            *streak = streak.saturating_add(1);
+            PresentResult::FatalHide
+        }
     }
 }
 
@@ -170,6 +194,7 @@ pub struct HdrSurface {
     visible: bool,
     last_uploaded_key: Option<(u64, u64, u32, u32, u32)>,
     last_presented_key: Option<PresentKey>,
+    consecutive_transient_failures: u32,
     unsupported_or_failed: bool,
     monitor_cache: MonitorHdrCache,
 }
@@ -209,6 +234,7 @@ impl HdrSurface {
             visible: false,
             last_uploaded_key: None,
             last_presented_key: None,
+            consecutive_transient_failures: 0,
             unsupported_or_failed: false,
             monitor_cache: MonitorHdrCache::default(),
         }
@@ -304,7 +330,7 @@ impl HdrSurface {
         }
 
         if self.last_presented_key != Some(present_key) {
-            let outcome = self.upload_and_present(
+            let raw_outcome = self.upload_and_present(
                 rect_px,
                 frame_seq,
                 frame,
@@ -312,15 +338,21 @@ impl HdrSurface {
                 rotation_flags,
                 monitor,
             );
+            let outcome =
+                escalate_present_result(raw_outcome, &mut self.consecutive_transient_failures);
             match outcome {
                 PresentResult::Presented => {
                     self.last_presented_key = Some(present_key);
                 }
-                PresentResult::TransientKeepVisible | PresentResult::FatalHide => {
+                PresentResult::TransientKeepVisible => {
                     self.last_presented_key = None;
                     if should_hide_on_present_result(outcome, self.visible) {
                         self.hide();
                     }
+                    return;
+                }
+                PresentResult::FatalHide => {
+                    self.teardown_surface();
                     return;
                 }
             }
@@ -510,7 +542,8 @@ impl HdrSurface {
             return false;
         };
         let len_y = (yuv.strides[0] as usize).checked_mul(frame.height as usize);
-        let Some((luma, chroma)) = len_y.and_then(|n| frame.rgba.split_at_checked(n)) else {
+        let Some((luma, chroma)) = len_y.and_then(|n| frame.hw_plane_bytes().split_at_checked(n))
+        else {
             return false;
         };
         let mon_bits = MonitorBits::from_info(monitor);
@@ -587,7 +620,25 @@ impl HdrSurface {
                 wgpu::CurrentSurfaceTexture::Success(t)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(t),
             ) => Ok(t),
-            Some(wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated) => {
+            Some(wgpu::CurrentSurfaceTexture::Lost) => {
+                // Swapchain surface was lost: tear down surface + HWND cleanly before recreating.
+                self.teardown_surface();
+                if !self.ensure_surface_ready(self.parent_hwnd, rect_px) {
+                    return Err(PresentResult::FatalHide);
+                }
+                match self
+                    .surface
+                    .as_ref()
+                    .map(wgpu::Surface::get_current_texture)
+                {
+                    Some(
+                        wgpu::CurrentSurfaceTexture::Success(t)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(t),
+                    ) => Ok(t),
+                    _ => Err(PresentResult::FatalHide),
+                }
+            }
+            Some(wgpu::CurrentSurfaceTexture::Outdated) => {
                 self.configured_size = (0, 0);
                 if !self.ensure_surface_ready(self.parent_hwnd, rect_px) {
                     return Err(PresentResult::TransientKeepVisible);
@@ -824,5 +875,25 @@ mod tests {
             PresentResult::Presented,
             true
         ));
+    }
+
+    #[test]
+    fn a11_b03_repeated_transient_failures_escalate_to_fatal_hide_and_reset_on_present() {
+        let mut streak = 0u32;
+        for _ in 0..MAX_TRANSIENT_PRESENT_FAILURES {
+            assert_eq!(
+                escalate_present_result(PresentResult::TransientKeepVisible, &mut streak),
+                PresentResult::TransientKeepVisible
+            );
+        }
+        assert_eq!(
+            escalate_present_result(PresentResult::TransientKeepVisible, &mut streak),
+            PresentResult::FatalHide
+        );
+        assert_eq!(
+            escalate_present_result(PresentResult::Presented, &mut streak),
+            PresentResult::Presented
+        );
+        assert_eq!(streak, 0);
     }
 }

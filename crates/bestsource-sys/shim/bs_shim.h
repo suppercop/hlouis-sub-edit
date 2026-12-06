@@ -71,6 +71,7 @@ typedef struct bs_video_props {
     uint32_t max_fall;
     double mastering_max_nits;
     int rotation_deg;   /* clockwise normalized to 0, 90, 180, 270 */
+    int64_t pts_origin; /* positive container start origin in time base ticks (0 when <= 0) */
 } bs_video_props;
 
 typedef struct bs_frame_props {
@@ -230,6 +231,7 @@ typedef struct bs_quick_props {
     uint32_t max_fall;
     double mastering_max_nits;
     int rotation_deg;
+    int64_t pts_origin; /* positive container start origin in time base ticks (0 when <= 0) */
 } bs_quick_props;
 
 int bs_quick_open(const char *path_utf8, int track, int threads, bs_quick **out, char *err, size_t err_len);
@@ -259,7 +261,7 @@ int bs_partial_index_replace(bs_partial_index *index, const int64_t *pts, size_t
 int bs_partial_index_strictly_increasing(const bs_partial_index *index);
 int bs_quick_last_exact(const bs_quick *q, int64_t frame);
 
-int bs_quick_enable_keyframe_preview(bs_quick *q);
+int bs_quick_enable_keyframe_preview(bs_quick *q, char *err, size_t err_len);
 typedef struct bs_stream_audio bs_stream_audio;
 int bs_stream_audio_open_track(const char *path, int track, bs_stream_audio **out, bs_audio_props *props,
                                char *err, size_t err_len);

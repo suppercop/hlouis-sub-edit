@@ -151,6 +151,16 @@ fn native_factory_lists_and_opens_multiple_video_tracks_and_emits_async_events()
     assert_eq!(ready_width, 96);
     assert_eq!(active_idx, Some(tracks[1].stream_index));
 
+    // B-09: scene detection source for track 1 must read track 1 (96x64), not default track 0 (64x48).
+    let mut scene_src = vid1.scene_detect_source().expect("scene detect source");
+    assert_eq!((scene_src.width(), scene_src.height()), (96, 64));
+    let mut luma = Vec::new();
+    assert!(
+        scene_src.read_luma_frame(0, &mut luma),
+        "B-09: CachedLumaSource failed reading selected track 1"
+    );
+    assert_eq!(luma.len(), 96 * 64);
+
     // Verify HDR/Deinterlace setters and headless sync_hdr_surface execute safely without panicking.
     vid1.set_hdr_display_mode(settings::HdrDisplayMode::ToneMapSdr);
     vid1.set_deinterlace_mode(settings::DeinterlaceMode::TopFieldFirst);
@@ -284,4 +294,61 @@ fn native_file_dialogs_cover_all_wave9_video_and_audio_extensions() {
             "PickKind::Audio filter missing extension `{required}`"
         );
     }
+}
+
+#[test]
+fn b06_software_predecode_first_frame_deinterlaces_interlaced_tff() {
+    let Some(ffmpeg) = find_ffmpeg() else {
+        return;
+    };
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("interlaced_tff.mkv");
+    let ok = Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x32:r=24:d=0.5",
+            "-vf",
+            "format=yuv420p,geq=lum='if(eq(mod(Y\\,2)\\,0)\\,220\\,16)':cb=128:cr=128,setparams=field_mode=tff",
+            "-c:v",
+            "ffv1",
+        ])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg interlaced ffv1")
+        .success();
+    assert!(ok);
+
+    let mut factory = NativeFactory::new();
+    let ctx = egui::Context::default();
+    let mut vid = factory
+        .open_video(&path, &ctx, String::new())
+        .expect("open sw video");
+    let start = Instant::now();
+    let mut evts = Vec::new();
+    let mut seen_evts = Vec::new();
+    while vid.frame_rgba(0).is_none() {
+        evts.clear();
+        vid.poll(&mut evts);
+        for e in &evts {
+            seen_evts.push(format!("{e:?}"));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out waiting for initial SW frame 0; events={seen_evts:?}"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let rgba = vid.frame_rgba(0).expect("frame 0 rgba");
+    let row0_r = rgba[(32) * 4]; // y=0, x=32 (even kept field -> bright)
+    let row3_r = rgba[(3 * 64 + 32) * 4]; // y=3, x=32 (odd interpolated field -> bright, not combed 0)
+    assert!(row0_r > 180, "expected bright kept even row, got {row0_r}");
+    assert!(
+        row3_r > 140,
+        "B-06: predecode_first_frame did not deinterlace SW frame 0 (odd row3_r={row3_r})"
+    );
 }
