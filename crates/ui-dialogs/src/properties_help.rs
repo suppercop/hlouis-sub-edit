@@ -24,6 +24,7 @@ pub enum HelpTopic {
     ResampleResolution,
     ShiftTimes,
     Tpp,
+    KanjiTimer,
     SelectLines,
     KaraokeTemplater,
 }
@@ -644,12 +645,28 @@ const fn help_topic_content(
                 (
                     "dlg-help-kara-overview",
                     "Generates timed ASS effect lines from 'template' and 'code' comment lines \
-                     using syllable tags (\\k/\\kf/\\ko) and LuaJIT expressions.",
+                     using syllable tags (\\k/\\kf/\\ko) and Lua 5.1 expressions.",
                 ),
                 (
                     "dlg-help-kara-doctor",
                     "Use Template Doctor in Automation to inspect common template typos or run \
                      templater fixes safely.",
+                ),
+            ],
+        ),
+        HelpTopic::KanjiTimer => (
+            "dlg-help-kanji-heading",
+            "Kanji Timer Help",
+            &[
+                (
+                    "dlg-help-kanji-overview",
+                    "Pairs timed karaoke syllables (\\k/\\kf/\\ko/\\K) from a source style onto \
+                     untimed destination lines.",
+                ),
+                (
+                    "dlg-help-kanji-keys",
+                    "Use Left/Right to change source syllables, Up/Down to adjust destination \
+                     characters, Enter to accept, and Backspace to unlink.",
                 ),
             ],
         ),

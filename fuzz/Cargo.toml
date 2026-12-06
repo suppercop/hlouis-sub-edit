@@ -1,7 +1,7 @@
 [package]
 name = "hlouis-fuzz"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 publish = false
 
 [package.metadata]
@@ -17,12 +17,16 @@ libfuzzer = ["dep:libfuzzer-sys"]
 libfuzzer-sys = { version = "0.4", optional = true }
 aegisub-config = { path = "../crates/aegisub-config" }
 ass-core = { path = "../crates/ass-core" }
+dialogs-model = { path = "../crates/dialogs-model" }
 karaskel = { path = "../crates/karaskel" }
 keyframes = { path = "../crates/keyframes" }
 mkv-subs = { path = "../crates/mkv-subs" }
+perf-metrics = { path = "../crates/perf-metrics" }
 project = { path = "../crates/project" }
 settings = { path = "../crates/settings" }
+spellcheck = { path = "../crates/spellcheck" }
 styles-catalog = { path = "../crates/styles-catalog" }
+subtitle-formats = { path = "../crates/subtitle-formats" }
 syntax-highlight = { path = "../crates/syntax-highlight" }
 template-doctor = { path = "../crates/template-doctor" }
 visual-tools = { path = "../crates/visual-tools" }
@@ -110,6 +114,38 @@ required-features = ["libfuzzer"]
 [[bin]]
 name = "fuzz_template_doctor"
 path = "fuzz_targets/fuzz_template_doctor.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_subtitle_formats"
+path = "fuzz_targets/fuzz_subtitle_formats.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_spellcheck"
+path = "fuzz_targets/fuzz_spellcheck.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_perf_metrics"
+path = "fuzz_targets/fuzz_perf_metrics.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_dialogs_model"
+path = "fuzz_targets/fuzz_dialogs_model.rs"
 test = false
 doc = false
 bench = false

@@ -13,12 +13,16 @@ use ass_core::{
     parse_ass_bytes, parse_srt_bytes, parse_text_blocks, serialize_ass, serialize_text_blocks,
     write_srt,
 };
+use dialogs_model::DialogsState;
 use karaskel::{TextExtents, TextMetric, classify_template_line, collect_head, preprocess_script};
 use keyframes::{parse_keyframes, parse_timecodes};
 use mkv_subs::{extract_tracks, list_tracks};
+use perf_metrics::parse_flat_ceilings_json;
 use project::{read_project_links, write_project_links};
 use settings::AppSettings;
+use spellcheck::{HunspellDict, convert_word, detect_language, extract_words, has_vietnamese_diacritics};
 use styles_catalog::StyleCatalog;
+use subtitle_formats::{OpenOptions, SubtitleFormat, WriteOptions, open_subtitle_bytes, write_subtitle_bytes};
 use syntax_highlight::{GridDisplayConfig, IncrementalTokenizer, format_grid_text_into, tokenize};
 use template_doctor::{fix_all_safe, lint_script};
 use visual_tools::{parse_move_tag, upsert_leading_tag, vector_clip::VectorClipPath};
@@ -161,4 +165,51 @@ pub fn fuzz_template_doctor(data: &[u8]) {
     let script = out.value;
     let _ = lint_script(&script);
     let _ = fix_all_safe(&script);
+}
+
+/// Fuzzes `subtitle-formats` readers and serializers across ASS, SSA, SRT, MicroDVD, TXT, TTXT, and VTT.
+pub fn fuzz_subtitle_formats(data: &[u8]) {
+    let exts = ["ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt"];
+    let selector = usize::from(*data.first().unwrap_or(&0)) % exts.len();
+    let ext = exts[selector];
+    let opts = OpenOptions::default();
+    if let Ok(res) = open_subtitle_bytes(data, ext, &opts) {
+        let w_opts = WriteOptions::default();
+        let _ = write_subtitle_bytes(&res.script, res.format, &w_opts);
+        let _ = write_subtitle_bytes(&res.script, SubtitleFormat::Srt, &w_opts);
+    }
+    if let Ok(s) = std::str::from_utf8(data) {
+        let _ = SubtitleFormat::from_extension(s);
+    }
+}
+
+/// Fuzzes `spellcheck` Hunspell dictionary parser, word tokenizer, and tone helpers.
+pub fn fuzz_spellcheck(data: &[u8]) {
+    let s = String::from_utf8_lossy(data);
+    let split = data.iter().position(|&b| b == 0).unwrap_or(data.len() / 2);
+    let (aff_bytes, dic_bytes) = data.split_at(split.min(data.len()));
+    let aff = String::from_utf8_lossy(aff_bytes);
+    let dic = String::from_utf8_lossy(dic_bytes);
+    let dict = HunspellDict::from_str(&aff, &dic);
+    let _ = dict.check("test");
+    for w in extract_words(&s).into_iter().take(16) {
+        let _ = dict.check(w.text);
+        let _ = convert_word(w.text, spellcheck::ToneStyle::Traditional);
+    }
+    let _ = has_vietnamese_diacritics(&s);
+    let _ = detect_language(&s);
+}
+
+/// Fuzzes `perf-metrics` flat JSON ceiling parser.
+pub fn fuzz_perf_metrics(data: &[u8]) {
+    let s = String::from_utf8_lossy(data);
+    let _ = parse_flat_ceilings_json(&s);
+}
+
+/// Fuzzes `dialogs-model` JSON state parser.
+pub fn fuzz_dialogs_model(data: &[u8]) {
+    let s = String::from_utf8_lossy(data);
+    if let Ok(state) = DialogsState::load_json(&s) {
+        let _ = state.save_json();
+    }
 }

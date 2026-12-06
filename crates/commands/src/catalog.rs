@@ -815,6 +815,12 @@ pub const COMMANDS: &[CommandMeta] = &[
         "command/tool.cpp",
     ),
     cmd(
+        "tool/kanji_timer",
+        "cmd-tool-kanji-timer",
+        "cmd-tool-kanji-timer-help",
+        "command/tool.cpp",
+    ),
+    cmd(
         "tool/line/select",
         "cmd-tool-line-select",
         "cmd-tool-line-select-help",

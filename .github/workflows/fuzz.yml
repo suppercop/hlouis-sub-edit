@@ -38,6 +38,10 @@ jobs:
           - fuzz_syntax_highlight
           - fuzz_visual_tools
           - fuzz_template_doctor
+          - fuzz_subtitle_formats
+          - fuzz_spellcheck
+          - fuzz_perf_metrics
+          - fuzz_dialogs_model
 
     steps:
       - name: Checkout
@@ -66,10 +70,31 @@ jobs:
           fi
 
       - name: Generate seed corpus from test fixtures
+        env:
+          HLOUIS_WRITE_CORPUS: '1'
         run: |
           cargo +nightly check --manifest-path fuzz/Cargo.toml
           mkdir -p "fuzz/corpus/${{ matrix.target }}"
-          find crates -path '*/tests/fixtures/*' -type f -size -256k -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
+          case "${{ matrix.target }}" in
+            fuzz_ass_core|fuzz_project|fuzz_karaskel|fuzz_template_doctor|fuzz_subtitle_formats)
+              find crates -path '*/tests/fixtures/*' -type f -size -256k \( -name '*.ass' -o -name '*.ssa' -o -name '*.srt' -o -name '*.vtt' -o -name '*.ttxt' -o -name '*.sub' -o -name '*.txt' \) -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
+              ;;
+            fuzz_mkv_subs)
+              find crates -path '*/tests/fixtures/*' -type f -size -256k \( -name '*.mkv' -o -name '*.mks' -o -name '*.mka' -o -name '*.ebml' \) -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
+              ;;
+            fuzz_keyframes)
+              find crates -path '*/tests/fixtures/*' -type f -size -256k \( -name '*keyframe*' -o -name '*timecode*' -o -name '*.txt' -o -name '*.stats' \) -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
+              ;;
+            fuzz_aegisub_config|fuzz_settings|fuzz_perf_metrics|fuzz_dialogs_model)
+              find crates -path '*/tests/fixtures/*' -type f -size -256k -name '*.json' -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
+              ;;
+            fuzz_styles_catalog)
+              find crates -path '*/tests/fixtures/*' -type f -size -256k -name '*.sty' -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
+              ;;
+            fuzz_spellcheck)
+              find crates/spellcheck/dicts -type f -size -256k \( -name '*.aff' -o -name '*.dic' \) -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
+              ;;
+          esac
 
       - name: Run libFuzzer for ${{ inputs.minutes_per_target || '5' }} minute(s)
         id: fuzz_run

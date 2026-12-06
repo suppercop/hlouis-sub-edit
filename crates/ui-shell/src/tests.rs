@@ -648,11 +648,11 @@ fn egui_key_to_chord_maps_open_and_close_brackets() {
         ..Default::default()
     };
     assert_eq!(
-        egui_key_to_chord(ctrl, Key::OpenBracket),
+        ui_preferences::hotkeys_editor::egui_key_to_chord(Key::OpenBracket, ctrl),
         KeyChord::from_parts(KeyChord::CTRL, "[")
     );
     assert_eq!(
-        egui_key_to_chord(ctrl, Key::CloseBracket),
+        ui_preferences::hotkeys_editor::egui_key_to_chord(Key::CloseBracket, ctrl),
         KeyChord::from_parts(KeyChord::CTRL, "]")
     );
 }
@@ -1567,12 +1567,14 @@ fn w9_p3_subtitle_select_arrange_and_second_sub_tools_menus() {
         sel_lines_r.top() > sel_all_r.top() && (sel_lines_r.top() - sel_all_r.bottom()) < 8.0,
         "Select Lines... must sit immediately below Select All"
     );
+    let save_sec_r = harness.get_by_label("Save Second Subtitles").rect();
     let mode_sec_r = harness.get_by_label("Mode Second Subtitles").rect();
     let arrange_r = harness.get_by_label("Arrange Lines...").rect();
     let tools_r = harness.get_by_label("Second Subtitles Tools").rect();
     let close_sec_r = harness.get_by_label("Close Second Subtitles").rect();
     assert!(
-        arrange_r.top() > mode_sec_r.top()
+        save_sec_r.top() < mode_sec_r.top()
+            && arrange_r.top() > mode_sec_r.top()
             && tools_r.top() > arrange_r.top()
             && close_sec_r.top() > tools_r.top(),
         "Subtitle Group 3 order mismatch"
@@ -1580,14 +1582,15 @@ fn w9_p3_subtitle_select_arrange_and_second_sub_tools_menus() {
 
     harness.get_by_label("Second Subtitles Tools").hover();
     harness.run();
-    let save_sec_r = harness.get_by_label("Save Second Subtitles").rect();
+    let copy_sec_r = harness
+        .get_by_label("Copy Text from Second Subtitles")
+        .rect();
     assert!(
-        save_sec_r.right() <= def_vid_right_x + 4.0,
+        copy_sec_r.right() <= def_vid_right_x + 4.0,
         "Second Subtitles Tools submenu right ({}) must stay flush with video right ({def_vid_right_x})",
-        save_sec_r.right()
+        copy_sec_r.right()
     );
     for lbl in [
-        "Save Second Subtitles",
         "Copy Text from Second Subtitles",
         "Apply Second Timing to Main",
         "Apply Main Timing to Second",
@@ -1634,20 +1637,18 @@ fn build_harness_for_w9_p3_menus() -> (std::rc::Rc<std::cell::RefCell<AppShell>>
 fn w9_p3_timing_and_video_menus() {
     let (shell_rc, mut harness) = build_harness_for_w9_p3_menus();
 
-    // Timing menu
+    // Timing menu (W11 redesign: Kanji Timer, Shift to Current Frame, Make Times Continuous >, Jump to Next Speech)
     harness.get_by_label("Timing").click();
     harness.run();
     for lbl in [
         "Shift Times...",
         "Timing Post-Processor...",
-        "Transform Framerate...",
+        "Kanji Timer...",
         "Snap Start to Video",
         "Snap End to Video",
         "Snap to Scene",
-        "Shift Subtitles to Current Frame",
+        "Shift to Current Frame",
         "Make Times Continuous",
-        "Add Lead-In",
-        "Add Lead-Out",
         "Jump to Next Speech",
     ] {
         assert!(
@@ -1655,11 +1656,17 @@ fn w9_p3_timing_and_video_menus() {
             "missing Timing `{lbl}`"
         );
     }
-    harness.get_by_label("Transform Framerate...").click();
+    for removed in ["Transform Framerate...", "Add Lead-In", "Add Lead-Out"] {
+        assert!(
+            harness.query_by_label(removed).is_none(),
+            "removed legacy Timing item `{removed}` should not be shown"
+        );
+    }
+    harness.get_by_label("Kanji Timer...").click();
     harness.run();
     assert_eq!(
         shell_rc.borrow().dialogs.open,
-        Some(ui_dialogs::ActiveDialog::TransformFramerate)
+        Some(ui_dialogs::ActiveDialog::KanjiTimer)
     );
     shell_rc.borrow_mut().dialogs.open = None;
     harness.run();
@@ -1762,7 +1769,7 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
     harness.run();
     harness.get_by_label("Phụ đề").click();
     harness.run();
-    assert!(harness.query_by_label("Xếp thứ tự tùy chọn...").is_some());
+    assert!(harness.query_by_label("Xếp thứ tự dòng...").is_some());
     assert!(harness.query_by_label("Tác vụ phụ đề thứ hai").is_some());
 }
 
@@ -2068,4 +2075,289 @@ fn p0_12_shift_enter_commit_and_advance_syncs_prev_row_grid_and_second_sub_dirty
         vec![egui::Event::Text("!".to_owned())],
     );
     assert!(shell.file_menu.second_sub_dirty);
+}
+
+#[test]
+fn w11_edit_menu_checkbox_hover_and_equal_outer_menu_widths() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let themes = [
+        settings::ThemeMode::Dark,
+        settings::ThemeMode::EyeComfortDark,
+        settings::ThemeMode::Light,
+        settings::ThemeMode::EyeComfortLight,
+    ];
+    for mode in themes {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.settings.appearance.theme_mode = mode;
+        shell.sync_runtime_from_prefs();
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = shell_ui.borrow_mut();
+                if !inited {
+                    s.theme.install_fonts(ui.ctx());
+                    inited = true;
+                }
+                s.show(ui, None, None, &ZeroClock);
+            });
+        harness.run_steps(2);
+        harness.get_by_label("Edit").click();
+        harness.run();
+        harness.get_by_label("Spell Check").hover();
+        harness.run();
+        assert_eq!(
+            harness.output().platform_output.cursor_icon,
+            CursorIcon::PointingHand,
+            "hovered Edit checkbox item must use PointingHand cursor on theme ({mode:?})"
+        );
+    }
+
+    let (shell_rc, mut harness) = build_harness_for_w9_p3_menus();
+    let _ = shell_rc;
+    let mut widths = [0.0_f32; 4];
+    for (idx, (menu_lbl, sample_item)) in [
+        ("File", "Save Subtitles"),
+        ("Edit", "Spell Check"),
+        ("Subtitle", "Sort All Lines"),
+        ("Timing", "Shift Times..."),
+    ]
+    .iter()
+    .enumerate()
+    {
+        harness.get_by_label(menu_lbl).click();
+        harness.run();
+        widths[idx] = harness.get_by_label(sample_item).rect().width();
+        harness.key_press(Key::Escape);
+        harness.run();
+    }
+    for i in 1..widths.len() {
+        assert!(
+            (widths[0] - widths[i]).abs() <= 4.0,
+            "menu {i} item width ({}) must match File ({})",
+            widths[i],
+            widths[0]
+        );
+    }
+}
+
+fn run_shell_events(shell: &mut AppShell, ctx: &egui::Context, events: Vec<egui::Event>) {
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        },
+        |ui| shell.show(ui, None, None, &ZeroClock),
+    );
+    out.textures_delta.clear();
+}
+
+fn w11_test_script() -> ScriptFile {
+    use ass_core::AssTime;
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(300),
+        "Hello world".to_owned(),
+    ));
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(300),
+        AssTime::from_cs(500),
+        "Second line".to_owned(),
+    ));
+    script
+}
+
+#[test]
+fn w11_audit_regressions_commands_layout_and_modals() {
+    let mut shell = AppShell::new(w11_test_script());
+    shell.doc.set_selection(Some(0), &[0]);
+
+    // 1. Style toggle + length adjust + split preserve standalone
+    shell.execute_command("edit/style/bold");
+    assert_eq!(
+        shell.doc.script().events().next().expect("ev0").text(),
+        r"{\b1}Hello world"
+    );
+    shell.execute_command("time/length/increase");
+    assert_eq!(
+        shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("ev0")
+            .end()
+            .as_cs(),
+        310
+    );
+    shell.editbox.set_cursor_char_index(Some(5));
+    shell.execute_command("edit/line/split/preserve");
+    assert_eq!(shell.doc.script().events().count(), 3);
+
+    // 2. Hosted forwarding (E-02)
+    shell.hosted_by_app_core = true;
+    shell.pending_commands.clear();
+    shell.execute_command("edit/line/join/concatenate");
+    shell.execute_command("edit/style/bold");
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"edit/line/join/concatenate".to_owned())
+    );
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"edit/style/bold".to_owned())
+    );
+
+    // 3. app/options opens General page (F-20) & detach sanitizes -32000 coords (E-03)
+    shell.prefs_dialog.active_page = ui_preferences::PrefsPage::Hotkeys;
+    shell.execute_command("app/options");
+    assert_eq!(
+        shell.prefs_dialog.active_page,
+        ui_preferences::PrefsPage::General
+    );
+    shell.dialogs.open = None;
+
+    shell.settings.video.detached_video = false;
+    shell.settings.video.detached_video_x = -32000;
+    shell.settings.video.detached_video_y = -32000;
+    shell.execute_command("video/detach");
+    assert!(shell.layout_state.detached_video.x > -30_000.0);
+    assert!(shell.layout_state.detached_video.y > -30_000.0);
+
+    // 4. external_modal_open blocks Escape closing shell modal (F-12)
+    shell.hosted_by_app_core = false;
+    let ctx = egui::Context::default();
+    shell.theme.install_fonts(&ctx);
+    shell.dialogs.open = Some(ui_dialogs::ActiveDialog::LogWindow);
+    shell.external_modal_open = true;
+    run_shell_events(
+        &mut shell,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        shell.dialogs.open,
+        Some(ui_dialogs::ActiveDialog::LogWindow)
+    );
+}
+
+#[test]
+fn w11_audit_regressions_focus_filter_and_audio_routing() {
+    let mut shell = AppShell::new(w11_test_script());
+    shell.doc.set_selection(Some(0), &[0]);
+    let ctx = egui::Context::default();
+    shell.theme.install_fonts(&ctx);
+
+    // 5. Quick Filter focus isolation (E-05): Ctrl+D inside Quick Filter does not duplicate line
+    shell.grid.filter.open = true;
+    let before_count = shell.doc.script().events().count();
+    {
+        let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+        let shell_ui = std::rc::Rc::clone(&shell_rc);
+        let mut inited = false;
+        let mut filter_harness = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = shell_ui.borrow_mut();
+                if !inited {
+                    s.theme.install_fonts(ui.ctx());
+                    inited = true;
+                }
+                s.show(ui, None, None, &ZeroClock);
+            });
+        filter_harness.run_steps(2);
+        filter_harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Filter:")
+            .click();
+        filter_harness.run();
+        filter_harness.key_press_modifiers(egui::Modifiers::CTRL, Key::D);
+        filter_harness.run();
+        drop(filter_harness);
+        shell = std::rc::Rc::try_unwrap(shell_rc)
+            .unwrap_or_else(|_| panic!("unwrap shell_rc"))
+            .into_inner();
+    }
+    assert_eq!(shell.doc.script().events().count(), before_count);
+
+    // 6. Focus routing skips unattached Audio and respects focused_pane (E-06)
+    shell.grid.filter.open = false;
+    shell.focused_pane = HotkeyContext::Video;
+    let f8 = KeyChord::from_parts(0, "F8").expect("F8");
+    shell
+        .commands
+        .bind(HotkeyContext::SubtitleGrid, f8, "subtitle/select/all");
+    shell
+        .commands
+        .bind(HotkeyContext::Video, f8, "video/show_overscan");
+    let overscan_before = shell.video.show_overscan;
+    run_shell_events(
+        &mut shell,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::F8,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_ne!(shell.video.show_overscan, overscan_before);
+}
+
+#[test]
+fn modal_dialogs_keep_compact_width_on_1920x1080_and_style_manager_resizes() {
+    use ui_dialogs::ActiveDialog;
+
+    let script = ScriptFile::new_default();
+    let dialogs = [
+        ActiveDialog::StyleManager,
+        ActiveDialog::FontsCheck,
+        ActiveDialog::Preferences,
+        ActiveDialog::TimingPostProcessor,
+        ActiveDialog::ShiftTimes,
+    ];
+    for dlg in dialogs {
+        let mut shell = AppShell::new(script.clone());
+        shell.dialogs.open = Some(dlg);
+        let area_rect = std::rc::Rc::new(std::cell::Cell::new(egui::Rect::NOTHING));
+        let area_rect_ui = std::rc::Rc::clone(&area_rect);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1920.0, 1080.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                shell.show(ui, None, None, &ZeroClock);
+                let win_id = ui.make_persistent_id(("hlouis_dialog_win", dlg));
+                if let Some(r) = ui.ctx().memory(|m| m.area_rect(win_id)) {
+                    area_rect_ui.set(r);
+                }
+            });
+        harness.run_steps(10);
+        let r = area_rect.get();
+        let max_allowed = dlg.default_size().x + 24.0;
+        assert!(
+            r.width() > 200.0 && r.width() <= max_allowed && r.width() < 900.0,
+            "dialog {dlg:?} stretched horizontally on 1920x1080 viewport: rect={r:?}, def={:?}",
+            dlg.default_size()
+        );
+    }
 }

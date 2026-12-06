@@ -63,3 +63,89 @@ pub fn process_memory_mib() -> Option<ProcessMemoryMib> {
         private_mib: counters.PrivateUsage as f64 / MIB,
     })
 }
+
+#[cfg(windows)]
+mod clipboard_win32 {
+    use std::ffi::c_void;
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: isize) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> isize;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(h_mem: isize) -> *const c_void;
+        fn GlobalUnlock(h_mem: isize) -> i32;
+        fn GlobalSize(h_mem: isize) -> usize;
+    }
+
+    struct ClipboardGuard;
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: Constructed only after a successful `OpenClipboard(0)` call.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalLockGuard(isize);
+
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            // SAFETY: Constructed only after a non-null `GlobalLock` on `self.0`.
+            unsafe {
+                let _ = GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    /// Reads Unicode text (`CF_UNICODETEXT`) from the Windows OS clipboard, if available.
+    pub fn read_text() -> Option<String> {
+        // SAFETY: Passing `0` associates the opened clipboard with the current task.
+        if unsafe { OpenClipboard(0) } == 0 {
+            return None;
+        }
+        let _clipboard_guard = ClipboardGuard;
+        // SAFETY: Clipboard is currently open; `CF_UNICODETEXT` returns a handle or `0`.
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if handle == 0 {
+            return None;
+        }
+        // SAFETY: `handle` is a global memory object returned by `GetClipboardData`.
+        let byte_size = unsafe { GlobalSize(handle) };
+        let max_u16 = byte_size / std::mem::size_of::<u16>();
+        if max_u16 == 0 {
+            return None;
+        }
+        // SAFETY: Locks the global clipboard memory object before reading UTF-16 code units.
+        let ptr = unsafe { GlobalLock(handle) };
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock_guard = GlobalLockGuard(handle);
+        // SAFETY: `GlobalLock` succeeded and `max_u16` fits within `GlobalSize(handle)`.
+        let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), max_u16) };
+        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Some(String::from_utf16_lossy(&slice[..nul_pos]))
+    }
+}
+
+/// Reads plain UTF-8 text from the host OS clipboard (`CF_UNICODETEXT` on Windows).
+#[must_use]
+pub fn read_clipboard_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        clipboard_win32::read_text()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}

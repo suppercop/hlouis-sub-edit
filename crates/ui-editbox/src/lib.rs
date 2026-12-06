@@ -23,7 +23,8 @@ pub use edit_box_ops::ShiftEnterMode;
 use edit_box_ops::{
     ShiftEnterAction, TextSelection, autocomplete_actors, autocomplete_effects,
     default_fallback_timecodes, handle_shift_enter, insert_hard_space, parse_time_or_frame,
-    set_color, set_font_name, toggle_bold, toggle_italic, toggle_strikeout, toggle_underline,
+    set_color_with_styles, set_tag_with_styles, toggle_bold, toggle_italic, toggle_strikeout,
+    toggle_underline,
 };
 use egui::text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat};
 use egui::{
@@ -254,6 +255,16 @@ fn active_spell_errors(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditBoxChangeKind {
+    #[default]
+    None,
+    /// Only the active line's text string changed (`amend_text` / tag insert / spell replace).
+    ActiveTextOnly,
+    /// Timing, metadata, multi-row selection edit, or line-switch commit occurred.
+    FullOrMultiRow,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct VisCpsCache {
     line_idx: usize,
@@ -306,8 +317,30 @@ pub struct EditBoxState {
     pub spell_errors_key: Option<(usize, u64)>,
     /// Pending right-click dictionary action (add to user dict / ignore for this script).
     pub pending_spell_action: Option<SpellContextAction>,
+    /// Clipboard paste text supplied by host when user selects `Paste` from right-click menu.
+    pub pending_paste_text: Option<String>,
+    /// Set to `true` when user clicks `Paste` in the `EditBox` context menu.
+    pub request_paste: bool,
+    /// Set by `app-core` so native host windowing (`main.rs`) supplies OS clipboard text on next frame.
+    pub needs_host_clipboard: bool,
+    /// Granularity of the mutation emitted during the most recent `show_edit_box` call (`E-15`).
+    pub last_edit_kind: EditBoxChangeKind,
+    /// If an uncommitted time field on a previous active line was auto-committed on row switch
+    /// (`E-04`), holds that row index so `ui-shell` syncs its grid row too.
+    pub pending_dirty_time_commit_idx: Option<usize>,
+    /// When `true`, `Shift+Enter` (`CommitAndAdvance`) uses `next_visible_row_hint` from host grid.
+    pub use_visible_row_hint: bool,
+    /// Next visible row index computed by the host grid (`GridModel::next_visible_row`) for `E-07`.
+    pub next_visible_row_hint: Option<usize>,
+    /// Set when `Shift+Enter` (`CommitAndAdvance`) runs so host can sync selection & scroll.
+    pub commit_advance_requested: bool,
+    /// Whether the multiline subtitle `TextEdit` currently holds keyboard focus (`E-05`).
+    pub text_has_focus: bool,
     /// Active UI locale (synced from `AppShell`).
     pub locale: Locale,
+    dirty_time_field: Option<TimeFieldKind>,
+    secondary_click_byte: Option<(usize, usize)>,
+    pending_paste_span: Option<(usize, usize)>,
     cached_event: Option<AssEvent>,
     cached_event_key: Option<(u64, usize)>,
     cached_doc_rev: Option<u64>,
@@ -361,7 +394,19 @@ impl Default for EditBoxState {
             spell_errors: Vec::new(),
             spell_errors_key: None,
             pending_spell_action: None,
+            pending_paste_text: None,
+            request_paste: false,
+            needs_host_clipboard: false,
+            last_edit_kind: EditBoxChangeKind::None,
+            pending_dirty_time_commit_idx: None,
+            use_visible_row_hint: false,
+            next_visible_row_hint: None,
+            commit_advance_requested: false,
+            text_has_focus: false,
             locale: Locale::En,
+            dirty_time_field: None,
+            secondary_click_byte: None,
+            pending_paste_span: None,
             cached_event: None,
             cached_event_key: None,
             cached_doc_rev: None,
@@ -454,6 +499,9 @@ impl EditBoxState {
         if line_changed {
             self.cursor_char_index = None;
             self.original_snapshot.clear();
+            self.dirty_time_field = None;
+            self.secondary_click_byte = None;
+            self.pending_paste_span = None;
         }
         self.style_buf.clear();
         self.actor_buf.clear();
@@ -874,6 +922,30 @@ pub fn commit_time_field(
     field: TimeFieldKind,
     timecodes: Option<&Timecodes>,
 ) -> bool {
+    commit_time_field_inner(doc, state, line_idx, ev_snapshot, field, timecodes, false)
+}
+
+fn commit_single_line_time_field(
+    doc: &mut DocumentController,
+    state: &mut EditBoxState,
+    line_idx: usize,
+    ev_snapshot: &AssEvent,
+    field: TimeFieldKind,
+    timecodes: Option<&Timecodes>,
+) -> bool {
+    commit_time_field_inner(doc, state, line_idx, ev_snapshot, field, timecodes, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn commit_time_field_inner(
+    doc: &mut DocumentController,
+    state: &mut EditBoxState,
+    line_idx: usize,
+    ev_snapshot: &AssEvent,
+    field: TimeFieldKind,
+    timecodes: Option<&Timecodes>,
+    active_line_only: bool,
+) -> bool {
     let mut after = ev_snapshot.clone();
     let mut duration_frames: Option<u32> = None;
     let desc = match field {
@@ -950,7 +1022,11 @@ pub fn commit_time_field(
     let changed_start = new_start != ev_snapshot.start();
     let changed_end = new_end != ev_snapshot.end();
 
-    let mut targets: Vec<usize> = doc.selection().to_vec();
+    let mut targets: Vec<usize> = if active_line_only {
+        vec![line_idx]
+    } else {
+        doc.selection().to_vec()
+    };
     targets.push(line_idx);
     targets.sort_unstable();
     targets.dedup();
@@ -1022,6 +1098,7 @@ pub fn commit_time_field(
     };
 
     if doc.commit(desc, cmd, CommitType::TIMES).is_ok() {
+        state.dirty_time_field = None;
         state.last_committed_time_edit = Some((line_idx, changed_start, changed_end));
         state.cached_event = doc
             .script()
@@ -1037,6 +1114,85 @@ pub fn commit_time_field(
     } else {
         false
     }
+}
+
+/// Flushes an uncommitted Start/End/Duration edit for the previous active line when selection moves
+/// away without pressing Enter or Tab (`E-04`).
+fn commit_dirty_time_on_line_switch(
+    doc: &mut DocumentController,
+    state: &mut EditBoxState,
+    timecodes: Option<&Timecodes>,
+) -> bool {
+    let Some(prev_idx) = state.active_line else {
+        return false;
+    };
+    if doc.active_line() == Some(prev_idx) {
+        return false;
+    }
+    let Some(prev_ev) = state.cached_event.clone() else {
+        return false;
+    };
+    if doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(prev_idx))
+        != Some(&prev_ev)
+    {
+        return false;
+    }
+
+    let mut exp_start = String::new();
+    let mut exp_end = String::new();
+    let mut exp_dur = String::new();
+    format_time_field_typed(
+        prev_ev.start(),
+        state.frame_mode,
+        TimeType::Start,
+        timecodes,
+        &mut exp_start,
+    );
+    format_time_field_typed(
+        prev_ev.end(),
+        state.frame_mode,
+        TimeType::End,
+        timecodes,
+        &mut exp_end,
+    );
+    format_duration_field(
+        prev_ev.start(),
+        prev_ev.end(),
+        state.frame_mode,
+        timecodes,
+        &mut exp_dur,
+    );
+
+    let kind_opt = match state.dirty_time_field.take() {
+        Some(k) => match k {
+            TimeFieldKind::Start if state.start_buf != exp_start => Some(k),
+            TimeFieldKind::End if state.end_buf != exp_end => Some(k),
+            TimeFieldKind::Duration if state.dur_buf != exp_dur => Some(k),
+            _ => None,
+        },
+        None => {
+            if state.start_buf != exp_start {
+                Some(TimeFieldKind::Start)
+            } else if state.end_buf != exp_end {
+                Some(TimeFieldKind::End)
+            } else if state.dur_buf != exp_dur {
+                Some(TimeFieldKind::Duration)
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(kind) = kind_opt
+        && commit_single_line_time_field(doc, state, prev_idx, &prev_ev, kind, timecodes)
+    {
+        state.pending_dirty_time_commit_idx = Some(prev_idx);
+        return true;
+    }
+    false
 }
 
 /// Which of the three edit-box timing fields is being committed.
@@ -1344,6 +1500,7 @@ fn editable_combo(
     id_salt: &str,
     buf: &mut String,
     hint: &str,
+    none_label: &str,
     width: f32,
     script: &ScriptFile,
     suggest_fn: fn(&ScriptFile, &str, usize) -> Vec<String>,
@@ -1370,7 +1527,7 @@ fn editable_combo(
             .show_ui(ui, |ui| {
                 let suggestions = suggest_fn(script, buf, 8);
                 if suggestions.is_empty() {
-                    ui.weak("(none)");
+                    ui.weak(none_label);
                 } else {
                     for s in &suggestions {
                         if ui.selectable_label(buf == s, s).clicked() {
@@ -1455,15 +1612,26 @@ pub fn show_edit_box(
     palette: &Palette,
     catalog: &Catalog,
 ) -> bool {
+    state.last_edit_kind = EditBoxChangeKind::None;
+    state.pending_dirty_time_commit_idx = None;
+    state.commit_advance_requested = false;
+    state.text_has_focus = false;
+    let pre_switch_time_committed = commit_dirty_time_on_line_switch(doc, state, timecodes);
     state.sync_active_line(doc, timecodes);
     // Cached galleys are only reused while egui has not invalidated its layouts (atlas reset,
     // new fonts / pixels-per-point); see `GalleyEpoch`.
     let generation = state.galley_epoch.sync(ui.ctx());
     let Some(line_idx) = state.active_line else {
-        return false;
+        if pre_switch_time_committed {
+            state.last_edit_kind = EditBoxChangeKind::FullOrMultiRow;
+        }
+        return pre_switch_time_committed;
     };
     let Some(ev_ref) = state.cached_event.as_ref() else {
-        return false;
+        if pre_switch_time_committed {
+            state.last_edit_kind = EditBoxChangeKind::FullOrMultiRow;
+        }
+        return pre_switch_time_committed;
     };
     let a11y_enabled = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
     let mut is_comment = ev_ref.kind() == EventKind::Comment;
@@ -1475,7 +1643,8 @@ pub fn show_edit_box(
     let ev_end = ev_ref.end();
     let dur_cs = ev_end.as_cs().saturating_sub(ev_start.as_cs());
 
-    let mut changed = false;
+    let mut non_text_or_multi_changed = pre_switch_time_committed;
+    let mut text_only_changed = false;
     let mut pending_cursor_sync: Option<(usize, usize)> = None;
     let doc_rev = doc.revision();
     let (max_line_len, _cps) = match state.vis_cps_cache {
@@ -1521,7 +1690,7 @@ pub fn show_edit_box(
                 commit_field_for_selection(doc, line_idx, "toggle comment", |ev| {
                     ev.set_kind(kind);
                 });
-                changed = true;
+                non_text_or_multi_changed = true;
             }
 
             let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
@@ -1567,7 +1736,7 @@ pub fn show_edit_box(
                 commit_field_for_selection(doc, line_idx, "change style", |ev| {
                     ev.set_style(new_style.clone());
                 });
-                changed = true;
+                non_text_or_multi_changed = true;
             }
             if ui
                 .add_sized(
@@ -1590,11 +1759,13 @@ pub fn show_edit_box(
             let actor_w = (rem_for_combos * 0.46).clamp(50.0, 190.0);
             let effect_w = (rem_for_combos - actor_w).max(50.0);
 
+            let none_lbl = catalog.get("editbox-none").unwrap_or("(none)");
             if editable_combo(
                 ui,
                 "edit_actor",
                 &mut state.actor_buf,
                 catalog.get("grid-col-actor").unwrap_or("Actor"),
+                none_lbl,
                 actor_w,
                 doc.script(),
                 autocomplete_actors,
@@ -1604,7 +1775,7 @@ pub fn show_edit_box(
                 commit_field_for_selection(doc, line_idx, "change actor", |ev| {
                     ev.set_name(new_actor.clone());
                 });
-                changed = true;
+                non_text_or_multi_changed = true;
             }
 
             if editable_combo(
@@ -1612,6 +1783,7 @@ pub fn show_edit_box(
                 "edit_effect",
                 &mut state.effect_buf,
                 catalog.get("grid-col-effect").unwrap_or("Effect"),
+                none_lbl,
                 effect_w,
                 doc.script(),
                 autocomplete_effects,
@@ -1621,7 +1793,7 @@ pub fn show_edit_box(
                 commit_field_for_selection(doc, line_idx, "change effect", |ev| {
                     ev.set_effect(new_effect.clone());
                 });
-                changed = true;
+                non_text_or_multi_changed = true;
             }
 
             // Max line length readout with full 4-side border and small right margin.
@@ -1698,7 +1870,7 @@ pub fn show_edit_box(
                 commit_field_for_selection(doc, line_idx, "change layer", |ev| {
                     ev.set_layer(layer);
                 });
-                changed = true;
+                non_text_or_multi_changed = true;
             }
             let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
             let start_lbl = catalog.get("grid-col-start").unwrap_or("Start");
@@ -1713,6 +1885,9 @@ pub fn show_edit_box(
             if a11y_enabled {
                 a11y::set_label_and_value(ui.ctx(), start_resp.id, start_lbl, &state.start_buf);
             }
+            if start_resp.changed() {
+                state.dirty_time_field = Some(TimeFieldKind::Start);
+            }
             if (start_resp.lost_focus() || (start_resp.has_focus() && enter_pressed))
                 && let Some(ev_snap) = state.cached_event.clone()
                 && commit_time_field(
@@ -1724,7 +1899,7 @@ pub fn show_edit_box(
                     timecodes,
                 )
             {
-                changed = true;
+                non_text_or_multi_changed = true;
             }
             let end_lbl = catalog.get("grid-col-end").unwrap_or("End");
             let end_resp = show_overwrite_time_edit(
@@ -1738,6 +1913,9 @@ pub fn show_edit_box(
             if a11y_enabled {
                 a11y::set_label_and_value(ui.ctx(), end_resp.id, end_lbl, &state.end_buf);
             }
+            if end_resp.changed() {
+                state.dirty_time_field = Some(TimeFieldKind::End);
+            }
             if (end_resp.lost_focus() || (end_resp.has_focus() && enter_pressed))
                 && let Some(ev_snap) = state.cached_event.clone()
                 && commit_time_field(
@@ -1749,7 +1927,7 @@ pub fn show_edit_box(
                     timecodes,
                 )
             {
-                changed = true;
+                non_text_or_multi_changed = true;
             }
             let dur_lbl = catalog.get("editbox-duration").unwrap_or("Duration");
             let dur_resp = show_overwrite_time_edit(
@@ -1763,6 +1941,9 @@ pub fn show_edit_box(
             if a11y_enabled {
                 a11y::set_label_and_value(ui.ctx(), dur_resp.id, dur_lbl, &state.dur_buf);
             }
+            if dur_resp.changed() {
+                state.dirty_time_field = Some(TimeFieldKind::Duration);
+            }
             if (dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed))
                 && let Some(ev_snap) = state.cached_event.clone()
                 && commit_time_field(
@@ -1774,7 +1955,7 @@ pub fn show_edit_box(
                     timecodes,
                 )
             {
-                changed = true;
+                non_text_or_multi_changed = true;
             }
 
             // Plain margin number boxes (no "L:", "R:", "V:" prefixes).
@@ -1814,7 +1995,7 @@ pub fn show_edit_box(
                         ev.set_margin_v(mv);
                     }
                 });
-                changed = true;
+                non_text_or_multi_changed = true;
             }
         },
     );
@@ -1847,7 +2028,7 @@ pub fn show_edit_box(
             let res = toggle_bold(&state.text_buf, sel, &state.style_buf, &styles);
             pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "bold", res));
             state.request_focus = true;
-            changed = true;
+            text_only_changed = true;
         }
         if tag_toggle_button(
             ui,
@@ -1862,7 +2043,7 @@ pub fn show_edit_box(
             let res = toggle_italic(&state.text_buf, sel, &state.style_buf, &styles);
             pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "italic", res));
             state.request_focus = true;
-            changed = true;
+            text_only_changed = true;
         }
         if tag_toggle_button(
             ui,
@@ -1879,7 +2060,7 @@ pub fn show_edit_box(
             let res = toggle_underline(&state.text_buf, sel, &state.style_buf, &styles);
             pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "underline", res));
             state.request_focus = true;
-            changed = true;
+            text_only_changed = true;
         }
         if tag_toggle_button(
             ui,
@@ -1896,7 +2077,7 @@ pub fn show_edit_box(
             let res = toggle_strikeout(&state.text_buf, sel, &state.style_buf, &styles);
             pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "strikeout", res));
             state.request_focus = true;
-            changed = true;
+            text_only_changed = true;
         }
         let fn_resp = ui
             .add_sized(
@@ -1916,10 +2097,11 @@ pub fn show_edit_box(
             );
         }
         if fn_resp.clicked() {
-            let res = set_font_name(&state.text_buf, sel, "Arial");
+            let styles: Vec<_> = doc.script().styles().cloned().collect();
+            let res = set_tag_with_styles(&state.text_buf, sel, "fn", "Arial", &styles);
             pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "font", res));
             state.request_focus = true;
-            changed = true;
+            text_only_changed = true;
         }
 
         ui.add_space(4.0);
@@ -1964,11 +2146,20 @@ pub fn show_edit_box(
                 a11y_enabled,
             ) {
                 let sw = state.colour_swatches[idx];
-                if let Ok(res) = set_color(&state.text_buf, sel, chan, sw.r(), sw.g(), sw.b()) {
+                let styles: Vec<_> = doc.script().styles().cloned().collect();
+                if let Ok(res) = set_color_with_styles(
+                    &state.text_buf,
+                    sel,
+                    chan,
+                    sw.r(),
+                    sw.g(),
+                    sw.b(),
+                    &styles,
+                ) {
                     pending_cursor_sync =
                         Some(apply_edit_result(state, doc, line_idx, "colour", res));
                     state.request_focus = true;
-                    changed = true;
+                    text_only_changed = true;
                 }
             }
         }
@@ -1976,7 +2167,7 @@ pub fn show_edit_box(
         ui.add_space(4.0);
         if paint_commit_check_button(ui, palette, a11y_enabled, catalog) {
             let _ = doc.flush_amend();
-            changed = true;
+            non_text_or_multi_changed = true;
         }
 
         ui.add_space(6.0);
@@ -2019,7 +2210,7 @@ pub fn show_edit_box(
     if had_focus {
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
             let _ = doc.flush_amend();
-            changed = true;
+            non_text_or_multi_changed = true;
         } else if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter)) {
             let cur_sel = TextSelection::clamped(
                 state.last_sel_start_byte,
@@ -2030,20 +2221,27 @@ pub fn show_edit_box(
                 ShiftEnterAction::TextEdited(res) => {
                     pending_cursor_sync =
                         Some(apply_edit_result(state, doc, line_idx, "shift enter", res));
-                    changed = true;
+                    text_only_changed = true;
                 }
                 ShiftEnterAction::CommitAndAdvance => {
                     let _ = doc.flush_amend();
+                    state.commit_advance_requested = true;
                     let total = doc
                         .script()
                         .events_section()
                         .map_or(0, ass_core::EventsSection::event_count);
-                    if line_idx + 1 < total {
-                        let next_idx = line_idx + 1;
+                    let next_opt = if state.use_visible_row_hint {
+                        state.next_visible_row_hint.take().filter(|&n| n < total)
+                    } else if line_idx + 1 < total {
+                        Some(line_idx + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(next_idx) = next_opt {
                         doc.set_selection(Some(next_idx), &[next_idx]);
                         state.request_focus = true;
                     }
-                    changed = true;
+                    non_text_or_multi_changed = true;
                 }
             }
         }
@@ -2139,6 +2337,7 @@ pub fn show_edit_box(
     state.galley_cache = galley_cache;
     state.tokenizer = tokenizer;
     state.tokenizer_sig = tokenizer_sig;
+    state.text_has_focus = output.response.has_focus();
 
     if a11y_enabled {
         a11y::set_label_and_value(
@@ -2198,7 +2397,51 @@ pub fn show_edit_box(
             CCursor::new(end_char),
         )));
         te_state_dirty = true;
-        changed = true;
+        text_only_changed = true;
+    }
+
+    // Apply clipboard paste text fulfilled by host for context-menu Paste (`Part A #5`).
+    if let Some(raw_paste) = state.pending_paste_text.take() {
+        let mut clean_paste = String::with_capacity(raw_paste.len());
+        let mut chars = raw_paste.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        let _ = chars.next();
+                    }
+                    clean_paste.push_str(r"\N");
+                }
+                '\n' => clean_paste.push_str(r"\N"),
+                _ => clean_paste.push(c),
+            }
+        }
+        let (raw_s, raw_e) = state
+            .pending_paste_span
+            .take()
+            .unwrap_or((state.last_sel_start_byte, state.last_sel_end_byte));
+        let mut s = raw_s.min(raw_e).min(state.text_buf.len());
+        let mut e = raw_s.max(raw_e).min(state.text_buf.len());
+        while s > 0 && !state.text_buf.is_char_boundary(s) {
+            s -= 1;
+        }
+        while e < state.text_buf.len() && !state.text_buf.is_char_boundary(e) {
+            e += 1;
+        }
+        state.text_buf.replace_range(s..e, &clean_paste);
+        let new_b = s + clean_paste.len();
+        let new_c = byte_to_char_idx(&state.text_buf, new_b);
+        state.last_cursor_byte = new_b;
+        state.last_sel_start_byte = new_b;
+        state.last_sel_end_byte = new_b;
+        state.cursor_char_index = Some(new_c);
+        te_state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(new_c))));
+        te_state_dirty = true;
+        state.set_tokenizer_for_text_buf();
+        let _ = doc.amend_text(line_idx, "paste", &state.text_buf);
+        text_only_changed = true;
     }
 
     if output.response.changed() {
@@ -2229,10 +2472,21 @@ pub fn show_edit_box(
             state.set_tokenizer_for_text_buf();
         }
         let _ = doc.amend_text(line_idx, "typing", &state.text_buf);
-        changed = true;
+        text_only_changed = true;
     }
 
-    // Right-click spell-check context menu gated on active_spell (matching spell_errors_key).
+    // Hit-test exact pointer right-click location in galley coordinates (`Part A #5`).
+    if output.response.secondary_clicked()
+        && let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos())
+    {
+        let local = pos - output.galley_pos;
+        let cursor = output.galley.cursor_from_pos(local);
+        let hit_byte = char_to_byte_idx(&state.text_buf, cursor.index.into());
+        state.secondary_click_byte = Some((line_idx, hit_byte));
+    }
+
+    // Right-click context menu: hit-tested spellcheck actions (only when pointer is over a flagged
+    // word!) + localized Cut / Copy / Paste / Select All.
     let ctx_text_hash = spell_text_hash(&state.text_buf);
     let ctx_spell = active_spell_errors(
         state.spellcheck_enabled,
@@ -2241,83 +2495,209 @@ pub fn show_edit_box(
         line_idx,
         ctx_text_hash,
     );
-    if !ctx_spell.is_empty() {
-        let cursor_b = state.last_cursor_byte;
-        let target_err = ctx_spell
-            .iter()
-            .find(|e| cursor_b >= e.start && cursor_b <= e.end)
-            .or_else(|| ctx_spell.first())
-            .cloned();
-        if let Some(err) = target_err {
-            let mut chosen_replacement: Option<String> = None;
-            let mut pending_act: Option<SpellContextAction> = None;
-            output.response.context_menu(|ui| {
-                let title = if err.soft {
-                    format!("Tone mark style: {}", err.word)
+    let hit_byte = state
+        .secondary_click_byte
+        .and_then(|(li, b)| (li == line_idx).then_some(b))
+        .unwrap_or(state.last_cursor_byte);
+    let target_err = ctx_spell
+        .iter()
+        .find(|e| hit_byte >= e.start && hit_byte <= e.end)
+        .cloned();
+    let mut chosen_replacement: Option<String> = None;
+    let mut pending_act: Option<SpellContextAction> = None;
+    let mut ctx_cut = false;
+    let mut ctx_copy = false;
+    let mut ctx_paste = false;
+    let mut ctx_select_all = false;
+    let has_text_sel = state.last_sel_start_byte < state.last_sel_end_byte
+        && state.last_sel_end_byte <= state.text_buf.len()
+        && state.text_buf.is_char_boundary(state.last_sel_start_byte)
+        && state.text_buf.is_char_boundary(state.last_sel_end_byte);
+    let has_any_text = !state.text_buf.is_empty();
+
+    output.response.context_menu(|ui| {
+        if let Some(ref err) = target_err {
+            let mut title = String::new();
+            let title_key = if err.soft {
+                "editbox-spell-tone-title"
+            } else {
+                "editbox-spell-title"
+            };
+            if !catalog.format_into(title_key, &[("word", err.word.as_str())], &mut title) {
+                if err.soft {
+                    title = format!("Tone mark style: {}", err.word);
                 } else {
-                    format!("Spelling: {}", err.word)
-                };
-                ui.label(RichText::new(title).strong());
-                ui.separator();
-                if err.suggestions.is_empty() {
-                    ui.label("No suggestions");
-                } else {
-                    for sug in &err.suggestions {
-                        if ui.button(sug).clicked() {
-                            chosen_replacement = Some(sug.clone());
-                            ui.close();
-                        }
+                    title = format!("Spelling: {}", err.word);
+                }
+            }
+            ui.label(RichText::new(title).strong());
+            ui.separator();
+            if err.suggestions.is_empty() {
+                ui.label(
+                    catalog
+                        .get("editbox-spell-no-suggestions")
+                        .unwrap_or("No suggestions"),
+                );
+            } else {
+                for sug in &err.suggestions {
+                    if ui.button(sug).clicked() {
+                        chosen_replacement = Some(sug.clone());
+                        ui.close();
                     }
                 }
-                ui.separator();
-                if !err.soft
-                    && ui
-                        .button(format!("Add '{}' to dictionary", err.word))
-                        .clicked()
-                {
+            }
+            ui.separator();
+            if !err.soft {
+                let mut add_lbl = String::new();
+                if !catalog.format_into(
+                    "editbox-spell-add-dict",
+                    &[("word", err.word.as_str())],
+                    &mut add_lbl,
+                ) {
+                    add_lbl = format!("Add \"{}\" to dictionary", err.word);
+                }
+                if ui.button(add_lbl).clicked() {
                     pending_act = Some(SpellContextAction::AddToDictionary(err.word.clone()));
                     ui.close();
                 }
-                if ui
-                    .button(format!("Ignore '{}' for this script", err.word))
-                    .clicked()
-                {
-                    pending_act = Some(SpellContextAction::IgnoreInScript(err.word.clone()));
-                    ui.close();
-                }
-            });
-            if let Some(rep) = chosen_replacement
-                && err.start <= err.end
-                && err.end <= state.text_buf.len()
-                && state.text_buf.is_char_boundary(err.start)
-                && state.text_buf.is_char_boundary(err.end)
-            {
-                state.text_buf.replace_range(err.start..err.end, &rep);
-                let new_cursor_b = err.start + rep.len();
-                let new_cursor_c = byte_to_char_idx(&state.text_buf, new_cursor_b);
-                state.last_cursor_byte = new_cursor_b;
-                state.last_sel_start_byte = new_cursor_b;
-                state.last_sel_end_byte = new_cursor_b;
-                state.cursor_char_index = Some(new_cursor_c);
-                te_state
-                    .cursor
-                    .set_char_range(Some(CCursorRange::one(CCursor::new(new_cursor_c))));
-                te_state_dirty = true;
-                state.set_tokenizer_for_text_buf();
-                let _ = doc.amend_text(line_idx, "spell replace", &state.text_buf);
-                changed = true;
             }
-            if let Some(act) = pending_act {
-                state.pending_spell_action = Some(act);
+            let mut ign_lbl = String::new();
+            if !catalog.format_into(
+                "editbox-spell-ignore-all",
+                &[("word", err.word.as_str())],
+                &mut ign_lbl,
+            ) {
+                ign_lbl = format!("Ignore All \"{}\"", err.word);
             }
+            if ui.button(ign_lbl).clicked() {
+                pending_act = Some(SpellContextAction::IgnoreInScript(err.word.clone()));
+                ui.close();
+            }
+            ui.separator();
         }
+        if ui
+            .add_enabled(
+                has_text_sel,
+                egui::Button::new(catalog.get("editbox-ctx-cut").unwrap_or("Cut")),
+            )
+            .clicked()
+        {
+            ctx_cut = true;
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                has_text_sel,
+                egui::Button::new(catalog.get("editbox-ctx-copy").unwrap_or("Copy")),
+            )
+            .clicked()
+        {
+            ctx_copy = true;
+            ui.close();
+        }
+        if ui
+            .button(catalog.get("editbox-ctx-paste").unwrap_or("Paste"))
+            .clicked()
+        {
+            ctx_paste = true;
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                has_any_text,
+                egui::Button::new(
+                    catalog
+                        .get("editbox-ctx-select-all")
+                        .unwrap_or("Select All"),
+                ),
+            )
+            .clicked()
+        {
+            ctx_select_all = true;
+            ui.close();
+        }
+    });
+
+    if let Some(err) = target_err
+        && let Some(rep) = chosen_replacement
+        && err.start <= err.end
+        && err.end <= state.text_buf.len()
+        && state.text_buf.is_char_boundary(err.start)
+        && state.text_buf.is_char_boundary(err.end)
+    {
+        state.text_buf.replace_range(err.start..err.end, &rep);
+        let new_cursor_b = err.start + rep.len();
+        let new_cursor_c = byte_to_char_idx(&state.text_buf, new_cursor_b);
+        state.last_cursor_byte = new_cursor_b;
+        state.last_sel_start_byte = new_cursor_b;
+        state.last_sel_end_byte = new_cursor_b;
+        state.cursor_char_index = Some(new_cursor_c);
+        te_state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(new_cursor_c))));
+        te_state_dirty = true;
+        state.set_tokenizer_for_text_buf();
+        let _ = doc.amend_text(line_idx, "spell replace", &state.text_buf);
+        text_only_changed = true;
+    }
+    if let Some(act) = pending_act {
+        state.pending_spell_action = Some(act);
+    }
+    if (ctx_cut || ctx_copy) && has_text_sel {
+        let s = state.last_sel_start_byte;
+        let e = state.last_sel_end_byte;
+        ui.ctx().copy_text(state.text_buf[s..e].to_owned());
+        if ctx_cut {
+            state.text_buf.replace_range(s..e, "");
+            let new_c = byte_to_char_idx(&state.text_buf, s);
+            state.last_cursor_byte = s;
+            state.last_sel_start_byte = s;
+            state.last_sel_end_byte = s;
+            state.cursor_char_index = Some(new_c);
+            te_state
+                .cursor
+                .set_char_range(Some(CCursorRange::one(CCursor::new(new_c))));
+            te_state_dirty = true;
+            state.set_tokenizer_for_text_buf();
+            let _ = doc.amend_text(line_idx, "cut", &state.text_buf);
+            text_only_changed = true;
+        }
+    } else if ctx_paste {
+        let span = if has_text_sel {
+            (state.last_sel_start_byte, state.last_sel_end_byte)
+        } else {
+            (hit_byte, hit_byte)
+        };
+        state.pending_paste_span = Some(span);
+        state.request_paste = true;
+        state.request_focus = true;
+    } else if ctx_select_all {
+        let total_c = state.text_buf.chars().count();
+        state.last_sel_start_byte = 0;
+        state.last_sel_end_byte = state.text_buf.len();
+        state.last_cursor_byte = state.text_buf.len();
+        state.cursor_char_index = Some(total_c);
+        te_state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(total_c),
+        )));
+        te_state_dirty = true;
+        state.request_focus = true;
     }
 
     if te_state_dirty {
         te_state.store(ui.ctx(), output.response.id);
     }
 
-    changed
+    state.last_edit_kind = if non_text_or_multi_changed {
+        EditBoxChangeKind::FullOrMultiRow
+    } else if text_only_changed {
+        EditBoxChangeKind::ActiveTextOnly
+    } else {
+        EditBoxChangeKind::None
+    };
+
+    non_text_or_multi_changed || text_only_changed
 }
 
 /// Applies Aegisub-style overwrite editing to an `H:MM:SS.cc` time buffer when a single digit is
@@ -2429,6 +2809,86 @@ fn show_overwrite_time_edit(
     output.response.response
 }
 
+#[inline]
+fn style_biu_flags(style: Option<&ass_core::AssStyle>) -> [bool; 4] {
+    style.map_or([false; 4], |s| {
+        [
+            s.bold() != 0,
+            s.italic() != 0,
+            s.underline() != 0,
+            s.strike_out() != 0,
+        ]
+    })
+}
+
+fn apply_biu_block_flags(
+    block_text: &str,
+    base: Option<&ass_core::AssStyle>,
+    script: &ScriptFile,
+    flags: &mut [bool; 4],
+) {
+    let blk = block_text.as_bytes();
+    let mut i = 0usize;
+    while i < blk.len() {
+        if blk[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let ts = i + 1;
+        let mut j = ts;
+        let mut parens = 0usize;
+        while j < blk.len() {
+            match blk[j] {
+                b'(' => parens += 1,
+                b')' if parens > 0 => parens -= 1,
+                b'\\' if parens == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if ts < j && matches!(blk[ts], b'b' | b'i' | b'u' | b's' | b'r') {
+            let first = blk[ts];
+            let rest = &block_text[ts + 1..j];
+            match first {
+                b'b' | b'i' | b'u' | b's'
+                    if rest.is_empty()
+                        || rest.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
+                {
+                    let idx = match first {
+                        b'b' => 0,
+                        b'i' => 1,
+                        b'u' => 2,
+                        _ => 3,
+                    };
+                    if rest.is_empty() {
+                        flags[idx] = style_biu_flags(base)[idx];
+                    } else if let Ok(v) = rest.trim().parse::<i32>() {
+                        flags[idx] = v != 0;
+                    }
+                }
+                b'r' => {
+                    let matched_style = if rest.is_empty() {
+                        Some(base)
+                    } else {
+                        script
+                            .styles()
+                            .find(|s| s.name().eq_ignore_ascii_case(rest))
+                            .map(Some)
+                    };
+                    let is_rnd_tag = rest.len() >= 2
+                        && rest.as_bytes()[..2].eq_ignore_ascii_case(b"nd")
+                        && matched_style.is_none();
+                    if !is_rnd_tag {
+                        *flags = style_biu_flags(matched_style.unwrap_or(base));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i = j;
+    }
+}
+
 /// Zero-allocation lookup of effective `[bold, italic, underline, strikeout]` at `byte_pos`.
 #[must_use]
 pub fn effective_biu_flags_at(
@@ -2440,14 +2900,7 @@ pub fn effective_biu_flags_at(
     let base = script
         .styles()
         .find(|s| s.name().eq_ignore_ascii_case(style_name));
-    let mut flags = base.map_or([false; 4], |s| {
-        [
-            s.bold() != 0,
-            s.italic() != 0,
-            s.underline() != 0,
-            s.strike_out() != 0,
-        ]
-    });
+    let mut flags = style_biu_flags(base);
     let mut limit = byte_pos.min(text.len());
     while limit > 0 && !text.is_char_boundary(limit) {
         limit -= 1;
@@ -2464,75 +2917,7 @@ pub fn effective_biu_flags_at(
         };
         let block_end = block_start + rel_close;
         let scan_end = limit.min(block_end);
-        let blk = &bytes[block_start..scan_end];
-        let mut i = 0usize;
-        while i < blk.len() {
-            if blk[i] != b'\\' {
-                i += 1;
-                continue;
-            }
-            let ts = i + 1;
-            let mut j = ts;
-            let mut parens = 0usize;
-            while j < blk.len() {
-                match blk[j] {
-                    b'(' => parens += 1,
-                    b')' if parens > 0 => parens -= 1,
-                    b'\\' if parens == 0 => break,
-                    _ => {}
-                }
-                j += 1;
-            }
-            if ts < j && matches!(blk[ts], b'b' | b'i' | b'u' | b's' | b'r') {
-                let first = blk[ts];
-                let rest = &text[block_start + ts + 1..block_start + j];
-                match first {
-                    b'b' | b'i' | b'u' | b's'
-                        if rest.is_empty()
-                            || rest.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
-                    {
-                        let idx = match first {
-                            b'b' => 0,
-                            b'i' => 1,
-                            b'u' => 2,
-                            _ => 3,
-                        };
-                        if rest.is_empty() {
-                            flags[idx] = base.is_some_and(|s| {
-                                [
-                                    s.bold() != 0,
-                                    s.italic() != 0,
-                                    s.underline() != 0,
-                                    s.strike_out() != 0,
-                                ][idx]
-                            });
-                        } else if let Ok(v) = rest.trim().parse::<i32>() {
-                            flags[idx] = v != 0;
-                        }
-                    }
-                    b'r' => {
-                        let target = if rest.is_empty() {
-                            base
-                        } else {
-                            script
-                                .styles()
-                                .find(|s| s.name().eq_ignore_ascii_case(rest))
-                                .or(base)
-                        };
-                        flags = target.map_or([false; 4], |s| {
-                            [
-                                s.bold() != 0,
-                                s.italic() != 0,
-                                s.underline() != 0,
-                                s.strike_out() != 0,
-                            ]
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            i = j;
-        }
+        apply_biu_block_flags(&text[block_start..scan_end], base, script, &mut flags);
         pos = block_end + 1;
     }
     flags

@@ -295,7 +295,7 @@ const fn pack_rgba(c: theme::Rgba8) -> u32 {
 pub(crate) struct ToolbarStripCache {
     locale: Locale,
     atlas: Option<egui::TextureHandle>,
-    atlas_key: Option<(u32, u32, u32)>,
+    atlas_key: Option<(u32, bool, [u32; 9])>,
     mesh: Option<Arc<Mesh>>,
     mesh_key: Option<(u32, u32, u32, TextureId)>,
 }
@@ -461,15 +461,25 @@ impl ToolbarStripCache {
 fn ensure_toolbar_icon_atlas(
     ctx: &egui::Context,
     atlas_tex: &mut Option<egui::TextureHandle>,
-    atlas_key: &mut Option<(u32, u32, u32)>,
+    atlas_key: &mut Option<(u32, bool, [u32; 9])>,
     ppp: f32,
     pal: &Palette,
     is_light: bool,
 ) -> TextureId {
     let key = (
         ppp.to_bits(),
-        pack_rgba(pal.text_primary),
-        pack_rgba(pal.focus_ring),
+        is_light,
+        [
+            pack_rgba(pal.text_primary),
+            pack_rgba(pal.focus_ring),
+            pack_rgba(pal.grid_cps_ok),
+            pack_rgba(pal.error),
+            pack_rgba(pal.warning),
+            pack_rgba(pal.syntax_karaoke),
+            pack_rgba(pal.syntax_tag_name),
+            pack_rgba(pal.syntax_tag_value),
+            pack_rgba(pal.text_secondary),
+        ],
     );
     if *atlas_key == Some(key)
         && let Some(ref tex) = *atlas_tex

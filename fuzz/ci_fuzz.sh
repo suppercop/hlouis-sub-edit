@@ -17,6 +17,10 @@ TARGETS=(
   fuzz_syntax_highlight
   fuzz_visual_tools
   fuzz_template_doctor
+  fuzz_subtitle_formats
+  fuzz_spellcheck
+  fuzz_perf_metrics
+  fuzz_dialogs_model
 )
 
 for target in "${TARGETS[@]}"; do

@@ -105,10 +105,25 @@ pub fn default_scene_cache_dir() -> Option<PathBuf> {
 /// Computes a stable content-addressed cache key for `video_path` using the same 5 × 64 KiB
 /// sample offsets (`0%, 25%, 50%, 75%, 100%`) and SipHash-2-4 hash as `media::IndexStore`.
 pub fn scene_cache_key_for_file(video_path: &Path) -> io::Result<String> {
+    scene_cache_key_for_file_track(video_path, None)
+}
+
+/// Computes a track-scoped cache key (`B-09`) so multi-video-track containers never collide on
+/// cached keyframes across video streams.
+pub fn scene_cache_key_for_file_track(
+    video_path: &Path,
+    stream_index: Option<i32>,
+) -> io::Result<String> {
     let mut f = File::open(video_path)?;
     let size = f.metadata()?.len();
     let mut hasher = SipHash24::new(0, 0);
     hasher.write(CACHE_SCHEMA.as_bytes());
+    if let Some(track) = stream_index
+        && track > 0
+    {
+        hasher.write(b"track:");
+        hasher.write(&track.to_le_bytes());
+    }
     hasher.write(&size.to_le_bytes());
 
     let mut buf = vec![0u8; usize::try_from(SAMPLE_BYTES).unwrap_or(65_536)];
@@ -125,6 +140,14 @@ pub fn scene_cache_key_for_file(video_path: &Path) -> io::Result<String> {
         hasher.write(&off.to_le_bytes());
         hasher.write(&(n as u64).to_le_bytes());
         hasher.write(&buf[..n]);
+    }
+    if let Some(track) = stream_index
+        && track > 0
+    {
+        return Ok(format!(
+            "{CACHE_SCHEMA}-t{track}-{:016x}-{size:x}",
+            hasher.finish()
+        ));
     }
     Ok(format!("{CACHE_SCHEMA}-{:016x}-{size:x}", hasher.finish()))
 }

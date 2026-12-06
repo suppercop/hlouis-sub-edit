@@ -90,7 +90,7 @@ impl MenuIconAtlasCache {
             let img = build_menu_icon_atlas(slot_px, pal);
             let tex = ui
                 .ctx()
-                .load_texture("hlouis_menu_icons", img, TextureOptions::LINEAR);
+                .load_texture("hlouis_menu_icons", img, TextureOptions::NEAREST);
             self.texture = Some(tex);
             self.key = Some(key);
         }

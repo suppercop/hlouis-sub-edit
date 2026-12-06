@@ -344,14 +344,13 @@ impl EditorShell {
     }
 }
 
-impl eframe::App for EditorShell {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+impl EditorShell {
+    fn advance_startup_phase(&mut self, ctx: &egui::Context) {
         match self.startup_phase {
             StartupPhase::Pending => {
                 self.startup_phase = StartupPhase::FirstFrameRendered;
                 for p in std::mem::take(&mut self.startup) {
-                    if let Err(e) = self.app.open_any(&p, &ctx) {
+                    if let Err(e) = self.app.open_any(&p, ctx) {
                         self.app
                             .notify_error(format!("Cannot open {}: {e}", p.display()));
                     }
@@ -364,6 +363,80 @@ impl eframe::App for EditorShell {
             }
             StartupPhase::RecoveryChecked => {}
         }
+    }
+
+    fn fulfill_pending_editbox_clipboard(&mut self, ctx: &egui::Context) {
+        if !self.app.shell.editbox.needs_host_clipboard {
+            return;
+        }
+        self.app.shell.editbox.needs_host_clipboard = false;
+        if let Some(clip) = hlouis_sub_edit::ffi::read_clipboard_text()
+            && !clip.is_empty()
+        {
+            self.app.shell.editbox.pending_paste_text = Some(clip);
+            ctx.request_repaint();
+        } else if !self.app.clipboard.is_empty() {
+            self.app.shell.editbox.pending_paste_text = Some(self.app.clipboard.clone());
+            ctx.request_repaint();
+        }
+    }
+
+    fn sync_autosave_and_chrome(
+        &mut self,
+        ctx: &egui::Context,
+        initial_modal_open: bool,
+        initial_is_dark: bool,
+    ) {
+        let cur_autosave = (
+            self.app.shell.settings.autosave.enabled,
+            self.app.shell.settings.autosave.interval_seconds,
+            self.app.shell.settings.autosave.keep_count,
+            self.app.shell.settings.autosave.max_age_days,
+        );
+        if cur_autosave != self.last_autosave_prefs {
+            self.last_autosave_prefs = cur_autosave;
+            self.app.shell.sync_autosave_interval_from_settings();
+        }
+        let now = playback::Clock::now_ns(&self.clock);
+        if let Err(e) = self.app.poll_autosave(now) {
+            self.app.notify_error(format!("Autosave failed: {e}"));
+        }
+        if let Some(delay) = self.app.next_autosave_repaint_delay(now) {
+            ctx.request_repaint_after(delay);
+        }
+        let is_dark = self.app.is_dark_theme();
+        if self.last_titlebar_dark != Some(is_dark) || self.titlebar_sync_frames < 2 {
+            self.last_titlebar_dark = Some(is_dark);
+            self.titlebar_sync_frames = self.titlebar_sync_frames.saturating_add(1);
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if is_dark {
+                egui::SystemTheme::Dark
+            } else {
+                egui::SystemTheme::Light
+            }));
+        }
+        self.app.shell.window_title_into(&mut self.title_scratch);
+        if self.title_scratch != self.last_title {
+            self.last_title.clone_from(&self.title_scratch);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.last_title.clone()));
+        }
+        self.ensure_win32_hwnd(ctx);
+        let modal_open = self.app.has_any_modal_open();
+        if self.win32_hwnd != 0 && self.last_modal_caption_state != Some((modal_open, is_dark)) {
+            self.last_modal_caption_state = Some((modal_open, is_dark));
+            win32_window::sync_modal_caption_state(self.win32_hwnd, modal_open, is_dark);
+            if modal_open != initial_modal_open || is_dark != initial_is_dark {
+                ctx.request_repaint();
+            }
+        }
+        self.sync_fast_play_state(ctx, modal_open);
+        self.sync_video_modes_and_hdr(ctx);
+    }
+}
+
+impl eframe::App for EditorShell {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.advance_startup_phase(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.app.request_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
@@ -399,53 +472,11 @@ impl eframe::App for EditorShell {
         self.app.shell.audio.play_selection_rect = None;
         self.sync_audio_and_playback_speed();
         self.app.show(ui, &self.clock);
+        self.fulfill_pending_editbox_clipboard(&ctx);
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
         self.sync_audio_and_playback_speed();
         self.capture_viewport_geometry(&ctx);
-
-        let cur_autosave = (
-            self.app.shell.settings.autosave.enabled,
-            self.app.shell.settings.autosave.interval_seconds,
-            self.app.shell.settings.autosave.keep_count,
-            self.app.shell.settings.autosave.max_age_days,
-        );
-        if cur_autosave != self.last_autosave_prefs {
-            self.last_autosave_prefs = cur_autosave;
-            self.app.shell.sync_autosave_interval_from_settings();
-        }
-        let now = playback::Clock::now_ns(&self.clock);
-        if let Err(e) = self.app.poll_autosave(now) {
-            self.app.notify_error(format!("Autosave failed: {e}"));
-        }
-        if let Some(delay) = self.app.next_autosave_repaint_delay(now) {
-            ctx.request_repaint_after(delay);
-        }
-        let is_dark = self.app.is_dark_theme();
-        if self.last_titlebar_dark != Some(is_dark) || self.titlebar_sync_frames < 2 {
-            self.last_titlebar_dark = Some(is_dark);
-            self.titlebar_sync_frames = self.titlebar_sync_frames.saturating_add(1);
-            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if is_dark {
-                egui::SystemTheme::Dark
-            } else {
-                egui::SystemTheme::Light
-            }));
-        }
-        self.app.shell.window_title_into(&mut self.title_scratch);
-        if self.title_scratch != self.last_title {
-            self.last_title.clone_from(&self.title_scratch);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.last_title.clone()));
-        }
-        self.ensure_win32_hwnd(&ctx);
-        let modal_open = self.app.has_any_modal_open();
-        if self.win32_hwnd != 0 && self.last_modal_caption_state != Some((modal_open, is_dark)) {
-            self.last_modal_caption_state = Some((modal_open, is_dark));
-            win32_window::sync_modal_caption_state(self.win32_hwnd, modal_open, is_dark);
-            if modal_open != initial_modal_open || is_dark != initial_is_dark {
-                ctx.request_repaint();
-            }
-        }
-        self.sync_fast_play_state(&ctx, modal_open);
-        self.sync_video_modes_and_hdr(&ctx);
+        self.sync_autosave_and_chrome(&ctx, initial_modal_open, initial_is_dark);
     }
 
     fn on_exit(&mut self) {
@@ -998,9 +1029,14 @@ fn main() -> anyhow::Result<()> {
     };
 
     let work_area = win32_window::primary_work_area();
+    let monitors = win32_window::all_monitor_work_areas();
     let (normal_rect, initial_maximized) =
         if let Some(s) = preloaded_settings.as_mut().and_then(|p| p.loaded.as_mut()) {
-            let normal = win32_window::sanitize_loaded_geometry(&mut s.ui_state, work_area);
+            let normal = win32_window::sanitize_loaded_geometry_on_monitors(
+                &mut s.ui_state,
+                &monitors,
+                work_area,
+            );
             (normal, s.ui_state.window_maximized)
         } else {
             (win32_window::centered_normal_rect(work_area), true)

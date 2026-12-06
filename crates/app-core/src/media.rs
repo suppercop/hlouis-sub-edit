@@ -291,6 +291,11 @@ pub trait AudioProvider {
     fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
         None
     }
+    /// Returns `true` while background decoding is still streaming samples (if `true`,
+    /// full-track VAD scans defer until decoding completes).
+    fn is_decoding(&self) -> bool {
+        false
+    }
 }
 
 /// Track metadata entry surfaced to UI track-selection menus without exposing native types.

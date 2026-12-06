@@ -19,7 +19,6 @@ use keyframes::timecodes::CfrFast;
 use keyframes::{TimeType, Timecodes};
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use styles_catalog::find_unused_styles;
@@ -891,10 +890,16 @@ fn apply_export_filters_inner(
     catalog: Option<&Catalog>,
 ) -> Result<(ScriptFile, ExportSummary), String> {
     let mut effective_opts = opts.clone();
-    let fps_enabled = filters
+    let fps_pos = filters
         .iter()
-        .any(|f| f.kind == ExportFilterKind::TransformFramerate && f.enabled);
-    effective_opts.framerate.enabled = fps_enabled;
+        .position(|f| f.kind == ExportFilterKind::TransformFramerate && f.enabled);
+    let any_earlier_filter = fps_pos.is_some_and(|pos| {
+        filters[..pos]
+            .iter()
+            .any(|f| f.enabled && f.kind != ExportFilterKind::TransformFramerate)
+    });
+    // Use fused fast transform path when TransformFramerate is not ordered after other filters.
+    effective_opts.framerate.enabled = fps_pos.is_some() && !any_earlier_filter;
 
     let (out, summary, err) =
         build_exported_script_inner_localized(script, &effective_opts, timecodes, catalog);
@@ -914,7 +919,27 @@ fn apply_export_filters_inner(
             ExportFilterKind::FixStyles => {
                 let _ = fix_styles_in_place(&mut out);
             }
-            ExportFilterKind::TransformFramerate | ExportFilterKind::KaraokeTemplate => {}
+            ExportFilterKind::KaraokeTemplate => {
+                let templater =
+                    kara_templater::KaraTemplater::new(kara_templater::EngineConfig::default());
+                let extents = karaskel::FontTextExtents::new();
+                templater
+                    .apply(&mut out, &extents)
+                    .map_err(|e| e.to_string())?;
+            }
+            ExportFilterKind::TransformFramerate => {
+                if any_earlier_filter {
+                    let mut fps_only = effective_opts.clone();
+                    fps_only.framerate.enabled = true;
+                    fps_only.clean_info.enabled = false;
+                    let (transformed, _, fps_err) =
+                        build_exported_script_inner_localized(&out, &fps_only, timecodes, catalog);
+                    if let Some(msg) = fps_err {
+                        return Err(msg);
+                    }
+                    out = transformed;
+                }
+            }
         }
     }
 
@@ -1069,24 +1094,38 @@ pub fn export_script_to_path(
     export_script_to_path_with_timecodes(script, opts, None, dest)
 }
 
-/// Exports `script` to `dest` on disk using `opts` and optional `timecodes`.
+/// Exports `script` to `dest` on disk using `opts`, optional `timecodes`, and `"UTF-8"`.
 ///
 /// # Errors
-/// Returns an error message if framerate transformation or writing `dest` fails.
+/// Returns an error message if framerate transformation, serialization, or writing `dest` fails.
 pub fn export_script_to_path_with_timecodes(
     script: &ScriptFile,
     opts: &ExportOptions,
     timecodes: Option<&Timecodes>,
     dest: &Path,
 ) -> Result<ExportSummary, String> {
+    export_script_to_path_with_timecodes_and_encoding(script, opts, timecodes, dest, "UTF-8")
+}
+
+/// Exports `script` to `dest` on disk using `opts`, optional `timecodes`, and explicit `encoding`.
+///
+/// # Errors
+/// Returns an error message if framerate transformation, encoding, or writing `dest` fails.
+pub fn export_script_to_path_with_timecodes_and_encoding(
+    script: &ScriptFile,
+    opts: &ExportOptions,
+    timecodes: Option<&Timecodes>,
+    dest: &Path,
+    encoding: &str,
+) -> Result<ExportSummary, String> {
     let (transformed, summary) = try_build_exported_script_with_timecodes(script, opts, timecodes)?;
     let bytes = serialize_bytes_in_format(
         &transformed,
         opts.format,
         opts.framerate.output_fps,
-        "UTF-8",
+        encoding,
     )?;
-    fs::write(dest, bytes).map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+    crate::write_bytes_atomic(dest, &bytes)?;
     Ok(summary)
 }
 
@@ -1222,7 +1261,7 @@ fn write_exported_bytes(
     catalog: &Catalog,
 ) -> ExportDialogAction {
     match serialize_bytes_in_format(transformed, target.fmt, target.fps, target.encoding_label) {
-        Ok(bytes) => match fs::write(target.dest, bytes) {
+        Ok(bytes) => match crate::write_bytes_atomic(target.dest, &bytes) {
             Ok(()) => {
                 let disp = target.dest.display().to_string();
                 let lines_str = output_events.to_string();
@@ -1240,9 +1279,8 @@ fn write_exported_bytes(
                     lines: output_events,
                 }
             }
-            Err(e) => {
+            Err(err_str) => {
                 let disp = target.dest.display().to_string();
-                let err_str = e.to_string();
                 let mut msg = String::new();
                 if !catalog.format_into(
                     "err-write-file",
@@ -2204,7 +2242,7 @@ pub fn show_export_dialog(
                     );
 
                     if let Some(ref msg) = state.status_message {
-                        ui.small(msg);
+                        ui.add(egui::Label::new(egui::RichText::new(msg).small()).wrap());
                     } else {
                         ui.allocate_exact_size(egui::Vec2::new(1.0, 18.0), egui::Sense::hover());
                     }
@@ -2232,6 +2270,7 @@ pub fn show_export_dialog(
             }
         } else if action == ExportDialogAction::None && !popup_open_now {
             if enter_pressed
+                && !ui.ctx().egui_wants_keyboard_input()
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
             {
                 action = trigger_native_export(state, script, timecodes, catalog);
@@ -2250,6 +2289,7 @@ pub fn show_export_dialog(
 mod tests {
     use super::*;
     use ass_core::{AssEvent, AssTime};
+    use std::fs;
 
     #[test]
     fn export_surfaces_framerate_transform_errors_instead_of_ignoring() {
@@ -2646,5 +2686,52 @@ ScriptType: v4.00+
         harness.run();
         assert!(harness.query_by_label("Fix Styles").is_none());
         assert!(harness.query_by_label_contains("Bộ lọc").is_some());
+    }
+
+    #[test]
+    fn export_karaoke_template_filter_runs_and_respects_filter_order() {
+        let raw = "\
+[Script Info]
+Title: KaraExport
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{\\pos(!line.center!,!line.middle!)}!syl.text!
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo
+";
+        let script = ass_core::parse_ass(raw).value;
+        let opts = ExportOptions::default();
+        let filters = vec![
+            ExportFilterItem {
+                kind: ExportFilterKind::KaraokeTemplate,
+                enabled: true,
+            },
+            ExportFilterItem {
+                kind: ExportFilterKind::TransformFramerate,
+                enabled: true,
+            },
+        ];
+        let mut opts_fps = opts.clone();
+        opts_fps.framerate = FramerateTransformConfig {
+            enabled: true,
+            mode: FramerateTransformMode::CfrToCfr,
+            input_fps: 24.0,
+            output_fps: 24.0,
+            reverse: false,
+        };
+        let (out, _sum) = apply_export_filters(&script, &filters, &opts_fps, None)
+            .expect("karaoke + framerate filters");
+        assert!(
+            out.events()
+                .any(|e| e.kind() == EventKind::Dialogue && e.effect() == "fx"),
+            "KaraokeTemplate filter must generate fx events during export"
+        );
     }
 }

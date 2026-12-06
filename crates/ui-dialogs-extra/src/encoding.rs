@@ -187,6 +187,20 @@ fn preview_sample_len(bytes: &[u8], max_len: usize, encoding: &str) -> usize {
                 return start - 1;
             }
         }
+        return max_len;
+    }
+    // DBCS / variable-width legacy encodings (Shift_JIS, GB18030, GBK, Big5, EUC-KR, EUC-JP,
+    // etc.): if slicing at `max_len` splits a trailing multibyte character, back up 1..=3 bytes
+    // so valid lines up to byte 4096 don't report false replacement errors.
+    if decode_with_encoding(&bytes[..max_len], encoding).1 {
+        for back in 1..=3 {
+            let Some(pos) = max_len.checked_sub(back) else {
+                break;
+            };
+            if pos > 0 && !decode_with_encoding(&bytes[..pos], encoding).1 {
+                return pos;
+            }
+        }
     }
     max_len
 }
@@ -259,15 +273,25 @@ impl ChooseEncodingState {
             .collect();
     }
 
+    /// Decodes the full buffer using `self.selected_encoding`, returning `(action, had_errors)`.
+    #[must_use]
+    pub fn confirm_checked(&self) -> (ChooseEncodingAction, bool) {
+        let (decoded_text, had_errors) =
+            decode_with_encoding(&self.raw_bytes, &self.selected_encoding);
+        (
+            ChooseEncodingAction::Confirm {
+                path: self.file_path.clone(),
+                encoding: self.selected_encoding.clone(),
+                decoded_text,
+            },
+            had_errors,
+        )
+    }
+
     /// Decodes the full buffer using `self.selected_encoding` and returns the confirm action.
     #[must_use]
     pub fn confirm(&self) -> ChooseEncodingAction {
-        let (decoded_text, _) = decode_with_encoding(&self.raw_bytes, &self.selected_encoding);
-        ChooseEncodingAction::Confirm {
-            path: self.file_path.clone(),
-            encoding: self.selected_encoding.clone(),
-            decoded_text,
-        }
+        self.confirm_checked().0
     }
 }
 
@@ -366,7 +390,7 @@ fn show_encoding_list_and_preview(
     ui.add_space(4.0);
     ui.label(RichText::new(catalog.get("dlg-encoding-preview").unwrap_or("Preview")).strong());
     ui_theme::sunken_list_frame(ui).show(ui, |ui| {
-        ScrollArea::vertical()
+        ScrollArea::both()
             .id_salt("hlouis_choose_encoding_preview")
             .min_scrolled_height(72.0)
             .max_height(96.0)
@@ -440,23 +464,62 @@ pub fn show_choose_encoding(
     ui.small(guess);
     ui.separator();
 
+    let lossy_id = ui.make_persistent_id("hlouis_choose_encoding_lossy_confirm");
+    if just_opened {
+        ui.ctx().data_mut(|d| d.remove::<String>(lossy_id));
+    }
+
     let double_clicked = show_encoding_list_and_preview(ui, state, catalog, just_opened);
+    let lossy_pending = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(lossy_id))
+        .is_some_and(|enc| enc.eq_ignore_ascii_case(&state.selected_encoding));
+    if lossy_pending {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            catalog.get("dlg-encoding-confirm-lossy").unwrap_or(
+                "Decoding produced replacement characters — click OK again to open anyway.",
+            ),
+        );
+    } else {
+        ui.ctx().data_mut(|d| {
+            let prev = d.get_temp::<String>(lossy_id);
+            if prev.is_some_and(|p| !p.eq_ignore_ascii_case(&state.selected_encoding)) {
+                d.remove::<String>(lossy_id);
+            }
+        });
+    }
 
     let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
     let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
     let [ok_clicked, cancel_clicked] =
         ui_theme::dialog_footer_buttons(ui, [(ok_lbl, true, true), (cancel_lbl, true, false)]);
 
+    let try_confirm = |ui: &Ui, st: &mut ChooseEncodingState| -> ChooseEncodingAction {
+        let (act, had_errors) = st.confirm_checked();
+        if had_errors && !lossy_pending {
+            st.preview_had_errors = true;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(lossy_id, st.selected_encoding.clone()));
+            ChooseEncodingAction::None
+        } else {
+            ui.ctx().data_mut(|d| d.remove::<String>(lossy_id));
+            act
+        }
+    };
+
     if double_clicked || ok_clicked {
-        action = state.confirm();
+        action = try_confirm(ui, state);
     } else if cancel_clicked {
+        ui.ctx().data_mut(|d| d.remove::<String>(lossy_id));
         action = ChooseEncodingAction::Cancel;
     }
 
     if action == ChooseEncodingAction::None {
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            action = state.confirm();
+        if !cancel_clicked && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            action = try_confirm(ui, state);
         } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            ui.ctx().data_mut(|d| d.remove::<String>(lossy_id));
             action = ChooseEncodingAction::Cancel;
         }
     }
@@ -598,5 +661,72 @@ mod tests {
         let cp1258 = b"1\n00:00:01,000 --> 00:00:02,000\nXin ch\xE0o Vi\xEA\xF2t\n";
         let (decoded, _) = decode_with_encoding(cp1258, "Local");
         assert!(decoded.contains("00:00:01,000 --> 00:00:02,000"));
+    }
+
+    #[test]
+    fn dbcs_preview_boundary_avoids_splitting_4096th_byte_and_warns_before_lossy_confirm() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // 2047 full-width 'あ' (2047*2 = 4094 bytes) + 'a' (1 byte -> 4095) + 'あ' (2 bytes -> 4097 bytes)
+        // places the trailing 2-byte Shift_JIS kanji across byte index 4095..4097!
+        let mut s = "あ".repeat(2047);
+        s.push('a');
+        s.push('あ');
+        let (sjis, _, enc_err) = encoding_rs::SHIFT_JIS.encode(&s);
+        assert!(!enc_err);
+        assert!(sjis.len() > 4096);
+        let mut st = ChooseEncodingState::from_bytes(
+            PathBuf::from("dbcs.ass"),
+            sjis.into_owned(),
+            "Shift_JIS",
+        );
+        "Shift_JIS".clone_into(&mut st.selected_encoding);
+        st.refresh_preview();
+        assert!(
+            !st.preview_had_errors,
+            "Shift_JIS preview must back up before split 2-byte kanji at byte 4096"
+        );
+
+        // Lossy UTF-8 open on invalid raw bytes requires second OK/Enter confirmation.
+        let bad_utf8 = b"\xFF\xFE\x80\x81invalid".to_vec();
+        let state = Rc::new(RefCell::new((
+            ChooseEncodingState::from_bytes(PathBuf::from("bad.srt"), bad_utf8, "UTF-8"),
+            ChooseEncodingAction::None,
+        )));
+        {
+            let mut g = state.borrow_mut();
+            "UTF-8".clone_into(&mut g.0.selected_encoding);
+            g.0.refresh_preview();
+        }
+        let state_ui = Rc::clone(&state);
+        let cat = Catalog::for_locale(Locale::En);
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(440.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                let mut g = state_ui.borrow_mut();
+                let (ref mut st, ref mut last) = *g;
+                let act = show_choose_encoding(ui, st, &cat);
+                if act != ChooseEncodingAction::None {
+                    *last = act;
+                }
+            });
+        harness.run();
+        harness.get_by_label("OK").click();
+        harness.run();
+        assert_eq!(
+            state.borrow().1,
+            ChooseEncodingAction::None,
+            "first OK click on lossy decode must warn and request confirmation"
+        );
+        harness.get_by_label("OK").click();
+        harness.run();
+        assert!(matches!(
+            state.borrow().1,
+            ChooseEncodingAction::Confirm { .. }
+        ));
     }
 }

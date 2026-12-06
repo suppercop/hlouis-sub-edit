@@ -4,7 +4,7 @@
 //! single-fix).
 
 use crate::{AppError, EditorApp};
-use ass_core::{AssEvent, AssStyle, EditCommand, EventKind};
+use ass_core::{AssEvent, AssStyle, AssTime, EditCommand, EventKind};
 use ass_tools::{
     AspectRatioMode, ResampleOptions, SearchScope, find_and_replace_filtering, shift_times,
 };
@@ -14,7 +14,7 @@ use edit_ops::delete_selected;
 use script_props::{ScriptProperties, WrapStyle};
 use std::collections::BTreeSet;
 use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
-use template_doctor::{DiagnosticTarget, lint_script};
+use template_doctor::{DiagnosticTarget, fix_all_safe, lint_script};
 use ui_dialogs::ActiveDialog;
 
 /// Populates the Script Properties dialog model from the current script header.
@@ -127,6 +127,7 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
 /// Returns `Ok(true)` if `cmd_id` was handled, `Ok(false)` otherwise.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool, AppError> {
+    let _ = app.shell.doc.flush_amend();
     match cmd_id {
         "dialog/shift_times/apply" => {
             apply_shift_times_dialog(app)?;
@@ -134,6 +135,40 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         }
         "dialog/tpp/apply" => {
             apply_tpp_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/kanji_timer/apply" => {
+            apply_kanji_timer_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/hlouis_clean/apply" => {
+            let opts = app
+                .shell
+                .pending_hlouis_clean
+                .take()
+                .unwrap_or(app.shell.dialogs.hlouis_clean_opts);
+            let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
+            let rep = hlouis_tools::clean_whitespace(app.shell.doc.script(), &sel_set, opts);
+            if rep.changed_count > 0 {
+                app.commit_and_sync("HLouis clean whitespace", rep.command, CommitType::TEXT)?;
+            }
+            app.shell.status_message = if app.shell.catalog.locale() == i18n_catalog::Locale::Vi {
+                rep.message_vi
+            } else {
+                rep.message_en
+            };
+            Ok(true)
+        }
+        "dialog/template_doctor/fix_all_safe" => {
+            let fixed = fix_all_safe(app.shell.doc.script());
+            if fixed.fixed_lines > 0 {
+                app.commit_and_sync(
+                    "Template Doctor fix all safe",
+                    fixed.command,
+                    CommitType::TEXT,
+                )?;
+            }
+            app.shell.dialogs.template_diags = lint_script(app.shell.doc.script());
             Ok(true)
         }
         "dialog/transform_framerate/apply" => {
@@ -326,42 +361,52 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         app.shell.dialogs.models.shift_times.mode,
         ShiftModeKind::Frames
     );
-    let (tc_opt, frame_times_cs): (Option<keyframes::Timecodes>, Vec<u32>) = if is_frames {
-        if app.shell.playback.is_none() {
-            app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
-            return Err(AppError::Edit(
-                "frame-mode shift requires a loaded video".to_owned(),
-            ));
-        }
-        let tc = app.active_video_timecodes();
-        let fc = app.stage1_timeline.as_ref().map_or_else(
-            || app.video.frame_count(),
-            |(m, _)| u32::try_from(m.pts_ns.len()).unwrap_or(u32::MAX),
-        );
-        let fts = (0..fc)
-            .map(|f| tc.frame_to_time_cs(f, keyframes::TimeType::Exact))
-            .collect();
-        (Some(tc), fts)
-    } else {
-        (None, Vec::new())
-    };
+    let (tc_opt, frame_times_cs): (Option<keyframes::Timecodes>, std::sync::Arc<Vec<u32>>) =
+        if is_frames {
+            if app.shell.playback.is_none() {
+                app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
+                return Err(AppError::Edit(
+                    "frame-mode shift requires a loaded video".to_owned(),
+                ));
+            }
+            let tc = app.active_video_timecodes();
+            let fc = app.stage1_timeline.as_ref().map_or_else(
+                || app.video.frame_count(),
+                |(m, _)| u32::try_from(m.pts_ns.len()).unwrap_or(u32::MAX),
+            );
+            let fts = app.cached_video_frame_times_cs(&tc, fc);
+            (Some(tc), fts)
+        } else {
+            (None, std::sync::Arc::new(Vec::new()))
+        };
 
-    let opts = match app.shell.dialogs.models.shift_times.to_shift_options(
-        &frame_times_cs,
-        &sel_set,
-        active,
-    ) {
-        Ok(o) => o,
-        Err(e) => {
-            app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
-            return Err(AppError::Edit(e.to_string()));
-        }
-    };
-    let cmd = match shift_times(app.shell.doc.script(), opts) {
-        Ok(c) => c,
-        Err(e) => {
-            app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
-            return Err(AppError::Edit(e.to_string()));
+    let cmd = if is_frames && app.shell.dialogs.models.shift_times.frames == 0 {
+        build_snap_to_nearest_frame_cmd(
+            app.shell.doc.script(),
+            &frame_times_cs,
+            app.shell.dialogs.models.shift_times.target,
+            app.shell.dialogs.models.shift_times.affect,
+            &sel_set,
+            active,
+        )
+    } else {
+        let opts = match app.shell.dialogs.models.shift_times.to_shift_options(
+            &frame_times_cs,
+            &sel_set,
+            active,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
+                return Err(AppError::Edit(e.to_string()));
+            }
+        };
+        match shift_times(app.shell.doc.script(), opts) {
+            Ok(c) => c,
+            Err(e) => {
+                app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
+                return Err(AppError::Edit(e.to_string()));
+            }
         }
     };
 
@@ -393,12 +438,121 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     };
     app.commit_and_sync_tracked(desc, cmd, CommitType::TIMES, &tracked)?;
     let filename = app.shell.script_name.clone();
+    let detail = match app.shell.dialogs.models.shift_times.affect {
+        ShiftAffectKind::All => format!("{shifted_count} lines"),
+        ShiftAffectKind::Selected => format!("sel {shifted_count} lines"),
+        ShiftAffectKind::SelectionOnward => format!("from #{} ({shifted_count})", active + 1),
+    };
     app.shell
         .dialogs
         .models
         .shift_times
-        .record_history(filename);
+        .record_history_with_detail(filename, detail);
     app.shell.status_message = format!("Shifted {shifted_count} line(s).");
+    Ok(())
+}
+
+fn nearest_frame_cs(frame_times_cs: &[u32], cs: u32) -> u32 {
+    if frame_times_cs.is_empty() {
+        return cs;
+    }
+    let pos = frame_times_cs.partition_point(|&t| t < cs);
+    if pos == 0 {
+        frame_times_cs[0]
+    } else if pos >= frame_times_cs.len() {
+        frame_times_cs[frame_times_cs.len() - 1]
+    } else {
+        let lo = frame_times_cs[pos - 1];
+        let hi = frame_times_cs[pos];
+        if cs.saturating_sub(lo) <= hi.saturating_sub(cs) {
+            lo
+        } else {
+            hi
+        }
+    }
+}
+
+fn build_snap_to_nearest_frame_cmd(
+    script: &ass_core::ScriptFile,
+    frame_times_cs: &[u32],
+    target: dialogs_model::ShiftTargetKind,
+    affect: ShiftAffectKind,
+    selected: &BTreeSet<usize>,
+    active_row: usize,
+) -> EditCommand {
+    let mut changes = Vec::new();
+    for (idx, ev) in script.events().enumerate() {
+        let include = match affect {
+            ShiftAffectKind::All => true,
+            ShiftAffectKind::Selected => selected.contains(&idx),
+            ShiftAffectKind::SelectionOnward => idx >= active_row,
+        };
+        if !include {
+            continue;
+        }
+        let s0 = ev.start().as_cs();
+        let e0 = ev.end().as_cs();
+        let mut s1 = if matches!(
+            target,
+            dialogs_model::ShiftTargetKind::Start | dialogs_model::ShiftTargetKind::Both
+        ) {
+            nearest_frame_cs(frame_times_cs, s0)
+        } else {
+            s0
+        };
+        let mut e1 = if matches!(
+            target,
+            dialogs_model::ShiftTargetKind::End | dialogs_model::ShiftTargetKind::Both
+        ) {
+            nearest_frame_cs(frame_times_cs, e0)
+        } else {
+            e0
+        };
+        if e1 < s1 {
+            if matches!(target, dialogs_model::ShiftTargetKind::Start) {
+                s1 = e1;
+            } else {
+                e1 = s1;
+            }
+        }
+        if s1 != s0 || e1 != e0 {
+            changes.push(ass_core::EventTimeChange {
+                index: idx,
+                before_start: ev.start(),
+                before_end: ev.end(),
+                after_start: AssTime::from_cs(s1),
+                after_end: AssTime::from_cs(e1),
+            });
+        }
+    }
+    if changes.is_empty() {
+        EditCommand::Batch(Vec::new())
+    } else {
+        EditCommand::ModifyEventTimes(changes)
+    }
+}
+
+fn apply_kanji_timer_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    let edits = app.shell.dialogs.kanji_timer.take_staged_edits();
+    let mut cmds = Vec::with_capacity(edits.len());
+    if let Some(sec) = app.shell.doc.script().events_section() {
+        for edit in edits {
+            if let Some(ev) = sec.get_event(edit.event_index)
+                && ev.text() != edit.new_text
+            {
+                cmds.push(EditCommand::ModifyEventText {
+                    index: edit.event_index,
+                    before: ev.text().to_owned(),
+                    after: edit.new_text,
+                });
+            }
+        }
+    }
+    if !cmds.is_empty() {
+        let count = cmds.len();
+        app.commit_and_sync("kanji timer", EditCommand::Batch(cmds), CommitType::TEXT)?;
+        app.shell.status_message = format!("Kanji Timer updated {count} line(s).");
+    }
     Ok(())
 }
 
@@ -412,6 +566,31 @@ fn count_cmd_events(cmd: &EditCommand) -> usize {
     }
 }
 
+fn filter_cmd_to_selected(cmd: EditCommand, selected: &BTreeSet<usize>) -> EditCommand {
+    match cmd {
+        EditCommand::ModifyEventTimes(v) => EditCommand::ModifyEventTimes(
+            v.into_iter()
+                .filter(|c| selected.contains(&c.index))
+                .collect(),
+        ),
+        EditCommand::ModifyEventTime(c) => {
+            if selected.contains(&c.index) {
+                EditCommand::ModifyEventTime(c)
+            } else {
+                EditCommand::Batch(Vec::new())
+            }
+        }
+        EditCommand::Batch(items) => EditCommand::Batch(
+            items
+                .into_iter()
+                .map(|it| filter_cmd_to_selected(it, selected))
+                .filter(|it| !matches!(it, EditCommand::Batch(v) if v.is_empty()))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let tc = app.active_video_timecodes();
     let keyframes_cs: Vec<u32> = app
@@ -420,11 +599,33 @@ fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .map(|f| tc.frame_to_time_cs(f, keyframes::TimeType::Exact))
         .collect();
     let model = app.shell.dialogs.models.tpp.clone();
-    let opts = model
+    let mut opts = model
         .to_tpp_options(&keyframes_cs)
         .map_err(|e| AppError::Edit(e.to_string()))?;
+    if app.shell.dialogs.tpp_styles_none {
+        opts.styles_filter = Some(&[]);
+    }
     let rev_before = app.shell.doc.revision();
-    app.apply_tpp(opts)?;
+    if app.shell.dialogs.tpp_selected_only {
+        let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
+        if !sel_set.is_empty() {
+            let raw_cmd = ass_tools::timing_post_process(app.shell.doc.script(), opts);
+            let cmd = filter_cmd_to_selected(raw_cmd, &sel_set);
+            if count_cmd_events(&cmd) > 0 {
+                let tracked = app.collect_time_edits_for_cmd(&cmd, |_, _, _| {
+                    crate::reconcile::TimingProvenance::AudioOrTyped
+                });
+                app.commit_and_sync_tracked(
+                    "timing post-processor",
+                    cmd,
+                    CommitType::TIMES,
+                    &tracked,
+                )?;
+            }
+        }
+    } else {
+        app.apply_tpp(opts)?;
+    }
     if app.shell.doc.revision() == rev_before {
         "Timing Post-Processor: no lines changed.".clone_into(&mut app.shell.status_message);
     } else {
@@ -630,6 +831,13 @@ fn apply_replace_all_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     Ok(())
 }
 
+fn select_row_synced(app: &mut EditorApp, row: usize) {
+    app.select_line(row);
+    app.shell.editbox.active_line = None;
+    app.transport.last_active_line = Some(row);
+    app.sync_audio_selection_from_active_line();
+}
+
 fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let d = app.shell.dialogs.models.jump_to;
     d.validate().map_err(|e| AppError::Edit(e.to_string()))?;
@@ -657,10 +865,7 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
             && target_ms.cast_unsigned() < ev.end().as_ms()
     });
     if let Some(row) = matching_row {
-        app.transport.last_active_line = Some(row);
-        app.shell.doc.set_selection(Some(row), &[row]);
-        app.shell.grid.model.set_selection(Some(row), &[row]);
-        app.shell.grid.scroll_to_active();
+        select_row_synced(app, row);
     }
     Ok(())
 }
@@ -899,8 +1104,7 @@ fn step_styling_assistant(app: &mut EditorApp, delta: isize) {
         } else {
             cur.saturating_sub(1)
         };
-        app.select_line(next);
-        app.transport.last_active_line = Some(next);
+        select_row_synced(app, next);
         let do_seek = app.shell.dialogs.styling_assistant.seek_to_line;
         seek_video_to_line_if_enabled(app, next, do_seek);
     }
@@ -949,8 +1153,7 @@ fn apply_styling_assistant_style(app: &mut EditorApp) -> Result<(), AppError> {
         )?;
     }
     let next = active.saturating_add(1).min(count - 1);
-    app.select_line(next);
-    app.transport.last_active_line = Some(next);
+    select_row_synced(app, next);
     let do_seek = app.shell.dialogs.styling_assistant.seek_to_line;
     seek_video_to_line_if_enabled(app, next, do_seek);
     app.shell.sync_styling_assistant_from_doc(true);
@@ -988,8 +1191,7 @@ fn next_dialogue_row(script: &ass_core::ScriptFile, cur: usize, delta: isize) ->
 fn step_translation_assistant(app: &mut EditorApp, delta: isize) {
     let cur = app.shell.doc.active_line().unwrap_or(0);
     let next = next_dialogue_row(app.shell.doc.script(), cur, delta);
-    app.select_line(next);
-    app.transport.last_active_line = Some(next);
+    select_row_synced(app, next);
     let preview = app.shell.dialogs.translation_assistant.enable_preview;
     seek_video_to_line_if_enabled(app, next, preview);
     app.shell.sync_translation_assistant_from_doc(true);
@@ -1037,8 +1239,7 @@ fn apply_translation_assistant_commit(app: &mut EditorApp) -> Result<(), AppErro
         }
     }
     let next = next_dialogue_row(app.shell.doc.script(), active, 1);
-    app.select_line(next);
-    app.transport.last_active_line = Some(next);
+    select_row_synced(app, next);
     let preview = app.shell.dialogs.translation_assistant.enable_preview;
     seek_video_to_line_if_enabled(app, next, preview);
     app.shell.sync_translation_assistant_from_doc(true);
@@ -1071,8 +1272,7 @@ fn apply_translation_assistant_delete(app: &mut EditorApp) -> Result<(), AppErro
         .map_or(0, ass_core::EventsSection::event_count);
     if rem > 0 {
         let next = active.min(rem - 1);
-        app.select_line(next);
-        app.transport.last_active_line = Some(next);
+        select_row_synced(app, next);
         let preview = app.shell.dialogs.translation_assistant.enable_preview;
         seek_video_to_line_if_enabled(app, next, preview);
     } else {

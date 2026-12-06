@@ -613,28 +613,24 @@ impl LayoutState {
         }
         let mon_x = if mon.x.is_finite() { mon.x } else { 0.0 };
         let mon_y = if mon.y.is_finite() { mon.y } else { 0.0 };
-        let mon_w = if mon.w.is_finite() {
+        let monitor_w = if mon.w.is_finite() {
             mon.w.max(0.0)
         } else {
             0.0
         };
-        let mon_h = if mon.h.is_finite() {
+        let monitor_h = if mon.h.is_finite() {
             mon.h.max(0.0)
         } else {
             0.0
         };
-        self.detached_video.w = clamp_fast(
-            self.detached_video.w,
-            self.mins.video_w,
-            mon_w.max(self.mins.video_w),
-        );
-        self.detached_video.h = clamp_fast(
-            self.detached_video.h,
-            self.mins.video_h,
-            mon_h.max(self.mins.video_h),
-        );
-        let max_x = (mon_x + mon_w - self.detached_video.w).max(mon_x);
-        let max_y = (mon_y + mon_h - self.detached_video.h).max(mon_y);
+        let max_w = monitor_w.max(1.0);
+        let min_w = self.mins.video_w.min(max_w);
+        self.detached_video.w = clamp_fast(self.detached_video.w, min_w, max_w);
+        let max_h = monitor_h.max(1.0);
+        let min_h = self.mins.video_h.min(max_h);
+        self.detached_video.h = clamp_fast(self.detached_video.h, min_h, max_h);
+        let max_x = (mon_x + monitor_w - self.detached_video.w).max(mon_x);
+        let max_y = (mon_y + monitor_h - self.detached_video.h).max(mon_y);
         self.detached_video.x = clamp_fast(self.detached_video.x, mon_x, max_x);
         self.detached_video.y = clamp_fast(self.detached_video.y, mon_y, max_y);
     }
@@ -869,5 +865,29 @@ mod tests {
         assert_eq!(st.mode, ViewMode::AudioAndSubs);
         let out = st.compute_logical(1280.0, 720.0);
         assert!(out.video.is_none() && out.audio.is_some());
+    }
+
+    #[test]
+    fn narrow_monitor_clamps_detached_video_without_overflow() {
+        let mut st = LayoutState {
+            detached_video: DetachedVideoState {
+                detached: true,
+                x: 500.0,
+                y: 400.0,
+                w: 800.0,
+                h: 600.0,
+            },
+            ..LayoutState::default()
+        };
+        st.clamp_detached_to_monitor(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 180.0,
+            h: 120.0,
+        });
+        assert!(st.detached_video.w <= 180.0);
+        assert!(st.detached_video.h <= 120.0);
+        assert!(st.detached_video.x >= 0.0 && st.detached_video.x + st.detached_video.w <= 180.01);
+        assert!(st.detached_video.y >= 0.0 && st.detached_video.y + st.detached_video.h <= 120.01);
     }
 }

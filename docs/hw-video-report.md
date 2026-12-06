@@ -26,10 +26,10 @@ The following preliminary release runs had overlapping background work and used 
 
 | Media | Software first pass p95 / worst | D3D11VA first pass p95 / worst | Software repeat p95 / worst | D3D11VA repeat p95 / worst |
 | --- | ---: | ---: | ---: | ---: |
-| TANK.CHAIR E08, 1080p H.264 | 193.60 / 200.29 | 210.47 / 344.14 | 160.21 / 188.82 | 189.33 / 222.94 |
-| Outlanders, 1080p HEVC Main 10 | 415.90 / 614.96 | 243.38 / 340.09 | 432.27 / 649.88 | 253.02 / 271.72 |
-| Look Back, 3840×1920 HEVC Main 10 | 2967.71 / 4685.23 | 1257.35 / 2088.19 | 7537.60 / 8220.09 | 531.79 / 579.32 |
-| Fool Night E01, 1080p AV1 Main 10 (PQ) | 712.29 / 1045.02 | 255.86 / 580.53 | 364.87 / 587.29 | 253.79 / 385.94 |
+| Sample 1080p H.264, 1080p H.264 | 193.60 / 200.29 | 210.47 / 344.14 | 160.21 / 188.82 | 189.33 / 222.94 |
+| Sample 1080p HEVC, 1080p HEVC Main 10 | 415.90 / 614.96 | 243.38 / 340.09 | 432.27 / 649.88 | 253.02 / 271.72 |
+| Sample 4K, 3840×1920 HEVC Main 10 | 2967.71 / 4685.23 | 1257.35 / 2088.19 | 7537.60 / 8220.09 | 531.79 / 579.32 |
+| Sample 1080p AV1, 1080p AV1 Main 10 (PQ) | 712.29 / 1045.02 | 255.86 / 580.53 | 364.87 / 587.29 | 253.79 / 385.94 |
 
 The preliminary D3D11VA runs exceeded the 60 ms p95 and 150 ms worst-case budget. All 320 hardware requests across the four files returned index-verified frames. Fresh software index builds took 47.58 s, 176.73 s, 930.87 s and 104.07 s, respectively. The concurrent build load was especially high during the 4K pair.
 
@@ -39,19 +39,19 @@ The follow-up build skips intermediate D3D11VA readback and reuses the indexes f
 
 | Media | Software first p95 / worst (ms) | D3D11VA first p95 / worst (ms) | Software repeat p95 / worst (ms) | D3D11VA repeat p95 / worst (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| TANK.CHAIR E08 | 162.13 / 189.20 | 128.73 / 190.60 | 146.05 / 171.54 | 78.44 / 89.20 |
-| Outlanders | 389.07 / 560.85 | 139.97 / 263.54 | 411.34 / 694.79 | 121.84 / 143.75 |
-| Look Back | 1093.29 / 1282.37 | 382.53 / 432.53 | 1009.28 / 1296.39 | 383.78 / 432.06 |
-| Fool Night E01 | 299.45 / 408.80 | 196.57 / 261.47 | 284.07 / 407.76 | 177.91 / 229.55 |
+| Sample 1080p H.264 | 162.13 / 189.20 | 128.73 / 190.60 | 146.05 / 171.54 | 78.44 / 89.20 |
+| Sample 1080p HEVC | 389.07 / 560.85 | 139.97 / 263.54 | 411.34 / 694.79 | 121.84 / 143.75 |
+| Sample 4K | 1093.29 / 1282.37 | 382.53 / 432.53 | 1009.28 / 1296.39 | 383.78 / 432.06 |
+| Sample 1080p AV1 | 299.45 / 408.80 | 196.57 / 261.47 | 284.07 / 407.76 | 177.91 / 229.55 |
 
 | Media, on-demand decode | CPU, software → hardware | Frames unseen in 60 s, software → hardware | UI p50 / p99, software → hardware |
 | --- | ---: | ---: | ---: |
-| TANK.CHAIR E08 | 3.35% → 2.57% | 1 → 1 of 1,439 | 5.678 / 11.333 → 2.355 / 7.721 ms |
-| Outlanders | 7.26% → 4.65% | 1 → 2 of 1,439 | 4.908 / 10.684 → 2.611 / 8.212 ms |
-| Look Back | 20.42% → 11.57% | 5 → 20 of 1,439 | 21.289 / 36.771 → 3.123 / 15.610 ms |
-| Fool Night E01 | 6.46% → 3.35% | 2 → 2 of 1,439 | 5.977 / 13.129 → 2.352 / 6.989 ms |
+| Sample 1080p H.264 | 3.35% → 2.57% | 1 → 1 of 1,439 | 5.678 / 11.333 → 2.355 / 7.721 ms |
+| Sample 1080p HEVC | 7.26% → 4.65% | 1 → 2 of 1,439 | 4.908 / 10.684 → 2.611 / 8.212 ms |
+| Sample 4K | 20.42% → 11.57% | 5 → 20 of 1,439 | 21.289 / 36.771 → 3.123 / 15.610 ms |
+| Sample 1080p AV1 | 6.46% → 3.35% | 2 → 2 of 1,439 | 5.977 / 13.129 → 2.352 / 6.989 ms |
 
-All four follow-up seek pairs completed with D3D11VA active. Fool Night used P010 with BT.2020 matrix and primaries and SMPTE ST 2084 transfer. The other three files reported BT.709 and limited range. No hardware run on the named files triggered fallback.
+All four follow-up seek pairs completed with D3D11VA active. Sample 1080p AV1 used P010 with BT.2020 matrix and primaries and SMPTE ST 2084 transfer. The other three files reported BT.709 and limited range. No hardware run on the named files triggered fallback.
 
 ### Playback with one frame of hardware lookahead
 
@@ -59,14 +59,14 @@ These pairs use the final release build and warmed video and audio indexes. The 
 
 | Media | CPU, software → hardware | Frames unseen in 60 s, software → hardware | UI p50 / p99, software → hardware |
 | --- | ---: | ---: | ---: |
-| TANK.CHAIR E08 | 4.16% → 2.57% | 1 → 2 of 1,439 | 5.834 / 10.229 → 2.446 / 7.451 ms |
-| Outlanders | 7.62% → 4.40% | 1 → 1 of 1,439 | 5.369 / 11.595 → 2.100 / 7.477 ms |
-| Look Back | 19.40% → 11.81% | 7 → 14 of 1,439 | 19.533 / 33.984 → 2.948 / 13.571 ms |
-| Fool Night E01 | 6.19% → 3.63% | 1 → 1 of 1,439 | 6.081 / 11.445 → 2.516 / 7.637 ms |
+| Sample 1080p H.264 | 4.16% → 2.57% | 1 → 2 of 1,439 | 5.834 / 10.229 → 2.446 / 7.451 ms |
+| Sample 1080p HEVC | 7.62% → 4.40% | 1 → 1 of 1,439 | 5.369 / 11.595 → 2.100 / 7.477 ms |
+| Sample 4K | 19.40% → 11.81% | 7 → 14 of 1,439 | 19.533 / 33.984 → 2.948 / 13.571 ms |
+| Sample 1080p AV1 | 6.19% → 3.63% | 1 → 1 of 1,439 | 6.081 / 11.445 → 2.516 / 7.637 ms |
 
-TANK.CHAIR, Outlanders and Fool Night presented every frame before the final two frame indices in both modes. D3D11VA remained active throughout all four hardware runs.
+Sample 1080p H.264, Sample 1080p HEVC and Sample 1080p AV1 presented every frame before the final two frame indices in both modes. D3D11VA remained active throughout all four hardware runs.
 
-Look Back missed 20 frames with on-demand D3D11VA and 14 with lookahead. Twelve of the hardware misses in the latter run occurred before the final two frames. The paired software run missed five before the final two frames.
+Sample 4K missed 20 frames with on-demand D3D11VA and 14 with lookahead. Twelve of the hardware misses in the latter run occurred before the final two frames. The paired software run missed five before the final two frames.
 
 ## Reproduce
 

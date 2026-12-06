@@ -307,40 +307,77 @@ pub fn centered_normal_rect(work: WorkArea) -> NormalWindowRect {
 }
 
 /// Returns `true` if persisted normal dimensions look missing, corrupted, or polluted with a
-/// maximized frame (e.g. `>= 90%` of work area or negative maximize-border coordinates).
+/// maximized frame relative to `work`.
+#[cfg(test)]
 #[must_use]
 pub fn is_polluted_geometry(ui_state: &UiStatePrefs, work: WorkArea) -> bool {
+    is_polluted_geometry_on_monitors(ui_state, std::slice::from_ref(&work), work)
+}
+
+/// Returns `true` if persisted normal dimensions look missing, minimized (`-32000`), corrupted,
+/// or out-of-bounds / maximized-polluted across every active monitor in `monitors` (`D-28`).
+#[must_use]
+pub fn is_polluted_geometry_on_monitors(
+    ui_state: &UiStatePrefs,
+    monitors: &[WorkArea],
+    primary: WorkArea,
+) -> bool {
     let (Some(width), Some(height)) = (ui_state.window_width, ui_state.window_height) else {
         return true;
     };
     if !width.is_finite() || !height.is_finite() || width < 400.0 || height < 300.0 {
         return true;
     }
-    if width >= work.width * 0.90 || height >= work.height * 0.90 {
-        return true;
-    }
     let (Some(pos_x), Some(pos_y)) = (ui_state.window_x, ui_state.window_y) else {
         return true;
     };
-    if !pos_x.is_finite() || !pos_y.is_finite() {
+    if !pos_x.is_finite() || !pos_y.is_finite() || pos_x <= -30_000.0 || pos_y <= -30_000.0 {
         return true;
     }
-    // Maximized Win32 windows often record outer border offsets like (-8, -8).
+    let list = if monitors.is_empty() {
+        std::slice::from_ref(&primary)
+    } else {
+        monitors
+    };
+    // Maximized Win32 windows often record outer border offsets like (-8, -8); negative monitor
+    // coordinates on secondary monitors (e.g. x = -1280) are valid when they fit that monitor.
     let margin_tolerance = 2.0;
-    let work_right = work.x + work.width;
-    let work_bottom = work.y + work.height;
-    pos_x < work.x - margin_tolerance
-        || pos_y < work.y - margin_tolerance
-        || pos_x + width > work_right + 16.0
-        || pos_y + height > work_bottom + 16.0
+    for &work in list {
+        if width >= work.width * 0.90 || height >= work.height * 0.90 {
+            continue;
+        }
+        let work_right = work.x + work.width;
+        let work_bottom = work.y + work.height;
+        if pos_x >= work.x - margin_tolerance
+            && pos_y >= work.y - margin_tolerance
+            && pos_x + width <= work_right + 16.0
+            && pos_y + height <= work_bottom + 16.0
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Replaces missing or maximized-polluted `UiStatePrefs` normal geometry with a centered `~78% x 80%`
 /// rectangle so clicking Restore Down always reveals a cleanly sized non-maximized window.
+#[cfg(test)]
 #[must_use]
 pub fn sanitize_loaded_geometry(u: &mut UiStatePrefs, work: WorkArea) -> NormalWindowRect {
-    if is_polluted_geometry(u, work) {
-        let fallback = centered_normal_rect(work);
+    sanitize_loaded_geometry_on_monitors(u, std::slice::from_ref(&work), work)
+}
+
+/// Multi-monitor version of [`sanitize_loaded_geometry`] (`D-28`): preserves valid window rects on
+/// any attached monitor (including negative secondary-monitor coordinates) and resets polluted ones
+/// onto `primary`.
+#[must_use]
+pub fn sanitize_loaded_geometry_on_monitors(
+    u: &mut UiStatePrefs,
+    monitors: &[WorkArea],
+    primary: WorkArea,
+) -> NormalWindowRect {
+    if is_polluted_geometry_on_monitors(u, monitors, primary) {
+        let fallback = centered_normal_rect(primary);
         u.window_width = Some(fallback.width);
         u.window_height = Some(fallback.height);
         u.window_x = Some(fallback.x);
@@ -348,8 +385,8 @@ pub fn sanitize_loaded_geometry(u: &mut UiStatePrefs, work: WorkArea) -> NormalW
         fallback
     } else {
         NormalWindowRect {
-            x: u.window_x.unwrap_or(work.x),
-            y: u.window_y.unwrap_or(work.y),
+            x: u.window_x.unwrap_or(primary.x),
+            y: u.window_y.unwrap_or(primary.y),
             width: u.window_width.unwrap_or(1280.0),
             height: u.window_height.unwrap_or(760.0),
         }
@@ -359,8 +396,9 @@ pub fn sanitize_loaded_geometry(u: &mut UiStatePrefs, work: WorkArea) -> NormalW
 #[cfg(windows)]
 mod native {
     use super::{FastPlayTargetConfig, NormalWindowRect, WorkArea};
+    use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock, PoisonError};
 
     const GW_OWNER: u32 = 4;
@@ -406,11 +444,14 @@ mod native {
     const DWMWA_TEXT_COLOR: u32 = 36;
     const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 
-    static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
-    static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static SUBCLASSED_WNDPROCS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
     static MODAL_CAPTION_BLOCKED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_ENABLED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_SLOT: OnceLock<Mutex<FastPlaySlot>> = OnceLock::new();
+
+    fn subclassed_wndprocs() -> &'static Mutex<HashMap<isize, isize>> {
+        SUBCLASSED_WNDPROCS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
 
     #[derive(Default)]
     struct FastPlaySlot {
@@ -503,6 +544,12 @@ mod native {
         ) -> i32;
         fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: isize,
+            lprc_clip: *const Rect,
+            lpfn_enum: Option<unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32>,
+            dw_data: isize,
+        ) -> i32;
         fn GetWindowPlacement(hwnd: isize, lpwndpl: *mut WindowPlacement) -> i32;
         fn SetWindowPlacement(hwnd: isize, lpwndpl: *const WindowPlacement) -> i32;
         fn SetWindowPos(
@@ -562,6 +609,70 @@ mod native {
             height: (rc.bottom - rc.top) as f32 / scale,
             scale,
         }
+    }
+
+    /// Enumerates all attached display work areas in logical points (`D-28`).
+    #[must_use]
+    pub fn all_monitor_work_areas() -> Vec<WorkArea> {
+        struct EnumCtx {
+            scale: f32,
+            areas: Vec<WorkArea>,
+        }
+
+        unsafe extern "system" fn enum_mon_proc(
+            hmon: isize,
+            _hdc: isize,
+            _rc: *mut Rect,
+            lparam: isize,
+        ) -> i32 {
+            let ctx_ptr = lparam as *mut EnumCtx;
+            if ctx_ptr.is_null() {
+                return 1;
+            }
+            let mut mi = MonitorInfo {
+                cb_size: u32::try_from(std::mem::size_of::<MonitorInfo>()).unwrap_or(u32::MAX),
+                ..Default::default()
+            };
+            // SAFETY: `hmon` is supplied by `EnumDisplayMonitors`, `mi` has valid `cb_size`,
+            // and `ctx_ptr` points to our live `EnumCtx` stack local.
+            unsafe {
+                if GetMonitorInfoW(hmon, &raw mut mi) != 0
+                    && mi.rc_work.right > mi.rc_work.left
+                    && mi.rc_work.bottom > mi.rc_work.top
+                {
+                    let ctx = &mut *ctx_ptr;
+                    let scale = ctx.scale;
+                    ctx.areas.push(WorkArea {
+                        x: mi.rc_work.left as f32 / scale,
+                        y: mi.rc_work.top as f32 / scale,
+                        width: (mi.rc_work.right - mi.rc_work.left) as f32 / scale,
+                        height: (mi.rc_work.bottom - mi.rc_work.top) as f32 / scale,
+                        scale,
+                    });
+                }
+            }
+            1
+        }
+
+        // SAFETY: `GetDpiForSystem` takes no pointers and returns system DPI.
+        let dpi = unsafe { GetDpiForSystem() }.max(96);
+        let mut ctx = EnumCtx {
+            scale: dpi as f32 / 96.0,
+            areas: Vec::new(),
+        };
+        // SAFETY: `&raw mut ctx` remains valid for the synchronous duration of `EnumDisplayMonitors`.
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                0,
+                std::ptr::null(),
+                Some(enum_mon_proc),
+                (&raw mut ctx) as isize,
+            );
+        }
+        if ctx.areas.is_empty() {
+            ctx.areas.push(primary_work_area());
+        }
+        ctx.areas
     }
 
     /// Finds the visible top-level main editor window owned by the current UI thread.
@@ -742,7 +853,12 @@ mod native {
         wparam: usize,
         lparam: isize,
     ) -> isize {
-        let prev = PREV_WNDPROC.load(Ordering::Acquire);
+        let prev = subclassed_wndprocs()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&hwnd)
+            .copied()
+            .unwrap_or(0);
         if msg == WM_NCDESTROY {
             if prev != 0 {
                 // SAFETY: Restores original wndproc before forwarding `WM_NCDESTROY`.
@@ -750,10 +866,17 @@ mod native {
                     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev);
                 }
             }
-            MODAL_CAPTION_BLOCKED.store(false, Ordering::Release);
-            reset_fast_play_on_destroy();
-            SUBCLASSED_HWND.store(0, Ordering::Release);
-            PREV_WNDPROC.store(0, Ordering::Release);
+            let remaining = {
+                let mut map = subclassed_wndprocs()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let _ = map.remove(&hwnd);
+                map.len()
+            };
+            if remaining == 0 {
+                MODAL_CAPTION_BLOCKED.store(false, Ordering::Release);
+                reset_fast_play_on_destroy();
+            }
         } else if msg == WM_NCCALCSIZE && wparam != 0 {
             // SAFETY: `IsIconic` queries minimized state of `hwnd`.
             if prev != 0 && unsafe { IsIconic(hwnd) } == 0 {
@@ -841,20 +964,33 @@ mod native {
         }
     }
 
-    /// Installs the Win32 caption-button subclass once for `hwnd` and extends the DWM frame 1 px
-    /// into the top client edge so Windows 11 rounded corners and drop shadow remain intact.
+    /// Installs the Win32 caption-button subclass once per `hwnd` (`I-19` per-HWND map) and
+    /// extends the DWM frame 1 px into the top client edge so Windows 11 rounded corners and drop
+    /// shadow remain intact.
     pub fn install_caption_subclass(hwnd: isize) {
-        if hwnd == 0 || SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd {
+        if hwnd == 0 {
             return;
+        }
+        {
+            let map = subclassed_wndprocs()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map.contains_key(&hwnd) {
+                return;
+            }
         }
         let proc_ptr = caption_subclass_proc as *const () as usize;
         #[allow(clippy::cast_possible_wrap)]
         let new_proc = proc_ptr as isize;
-        // SAFETY: Called on the UI thread owning `hwnd`; stores original wndproc before installing.
+        // SAFETY: Called on the UI thread owning `hwnd`; stores original wndproc per HWND.
         let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc) };
-        if prev != 0 {
-            PREV_WNDPROC.store(prev, Ordering::Release);
-            SUBCLASSED_HWND.store(hwnd, Ordering::Release);
+        if prev != 0 && prev != new_proc {
+            {
+                let mut map = subclassed_wndprocs()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let _ = map.insert(hwnd, prev);
+            }
             let margins = Margins {
                 cx_left_width: 0,
                 cx_right_width: 0,
@@ -967,8 +1103,8 @@ mod native {
 
 #[cfg(windows)]
 pub use native::{
-    find_main_hwnd, install_caption_subclass, is_window_maximized, minimize_window,
-    primary_work_area, sanitize_maximized_normal_placement, set_fast_play_control,
+    all_monitor_work_areas, find_main_hwnd, install_caption_subclass, is_window_maximized,
+    minimize_window, primary_work_area, sanitize_maximized_normal_placement, set_fast_play_control,
     sync_fast_play_target, sync_modal_caption_state, toggle_maximize_restore,
 };
 
@@ -980,6 +1116,12 @@ mod stub {
     #[must_use]
     pub fn primary_work_area() -> WorkArea {
         WorkArea::default()
+    }
+
+    /// Returns a single default primary monitor work area on non-Windows hosts.
+    #[must_use]
+    pub fn all_monitor_work_areas() -> Vec<WorkArea> {
+        vec![primary_work_area()]
     }
 
     /// No-op on non-Windows hosts.
@@ -1018,8 +1160,8 @@ mod stub {
 
 #[cfg(not(windows))]
 pub use stub::{
-    find_main_hwnd, install_caption_subclass, is_window_maximized, minimize_window,
-    primary_work_area, sanitize_maximized_normal_placement, set_fast_play_control,
+    all_monitor_work_areas, find_main_hwnd, install_caption_subclass, is_window_maximized,
+    minimize_window, primary_work_area, sanitize_maximized_normal_placement, set_fast_play_control,
     sync_fast_play_target, sync_modal_caption_state, toggle_maximize_restore,
 };
 
@@ -1095,6 +1237,17 @@ mod tests {
             ..UiStatePrefs::default()
         };
         let sanitized = sanitize_loaded_geometry(&mut polluted, work);
+        assert!(is_polluted_geometry(
+            &UiStatePrefs {
+                window_width: Some(1920.0),
+                window_height: Some(1008.0),
+                window_x: Some(-8.0),
+                window_y: Some(-8.0),
+                window_maximized: true,
+                ..UiStatePrefs::default()
+            },
+            work
+        ));
         assert_eq!(sanitized.width, 1360.0);
         assert_eq!(sanitized.height, 820.0);
         assert!(polluted.window_maximized);
@@ -1122,6 +1275,40 @@ mod tests {
                 height: 720.0
             }
         );
+
+        // D-28: secondary monitor to the left with negative coordinates (-1920..0) stays intact,
+        // while minimized sentinel (-32000, -32000) is always sanitized onto primary monitor.
+        let left_monitor = WorkArea {
+            x: -1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+            scale: 1.0,
+        };
+        let monitors = [work, left_monitor];
+        let mut secondary = UiStatePrefs {
+            window_width: Some(1280.0),
+            window_height: Some(720.0),
+            window_x: Some(-1600.0),
+            window_y: Some(100.0),
+            window_maximized: false,
+            ..UiStatePrefs::default()
+        };
+        let kept_left = sanitize_loaded_geometry_on_monitors(&mut secondary, &monitors, work);
+        assert_eq!(kept_left.x, -1600.0);
+        assert_eq!(kept_left.width, 1280.0);
+
+        let mut minimized = UiStatePrefs {
+            window_width: Some(1280.0),
+            window_height: Some(720.0),
+            window_x: Some(-32_000.0),
+            window_y: Some(-32_000.0),
+            window_maximized: false,
+            ..UiStatePrefs::default()
+        };
+        let sanitized_min = sanitize_loaded_geometry_on_monitors(&mut minimized, &monitors, work);
+        assert!(sanitized_min.x >= work.x);
+        assert!(sanitized_min.y >= work.y);
     }
 
     #[test]

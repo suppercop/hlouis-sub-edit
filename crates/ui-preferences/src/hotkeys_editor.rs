@@ -10,14 +10,18 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use ui_theme::GalleyEpoch;
 
-/// Contexts exposed in the Preferences Hotkey Editor dropdown.
+/// Contexts exposed in the Preferences Hotkey Editor dropdown (all 10 contexts).
 pub const EDITABLE_CONTEXTS: &[(HotkeyContext, &str)] = &[
     (HotkeyContext::Default, "Default (Global)"),
     (HotkeyContext::Always, "Always"),
+    (HotkeyContext::MainFrame, "Main Frame"),
     (HotkeyContext::Audio, "Audio"),
     (HotkeyContext::Video, "Video"),
     (HotkeyContext::SubtitleGrid, "Subtitle Grid"),
     (HotkeyContext::SubtitleEditBox, "Edit Box"),
+    (HotkeyContext::Timing, "Timing"),
+    (HotkeyContext::Karaoke, "Karaoke"),
+    (HotkeyContext::StylingAssistant, "Styling Assistant"),
 ];
 
 /// Common key names for the manual hotkey chord builder.
@@ -87,6 +91,7 @@ const KEY_CHOICES: &[&str] = &[
     "Down",
     "-",
     "=",
+    "+",
     "[",
     "]",
     ";",
@@ -333,6 +338,16 @@ impl HotkeyEditorState {
     /// Processes a live key press while `self.capturing` is active.
     /// `Escape` cancels capture; any other supported key records modifiers + key name and exits capture.
     pub fn capture_key_event(&mut self, key: Key, modifiers: Modifiers) -> bool {
+        self.capture_key_event_locale(key, modifiers, Locale::En)
+    }
+
+    /// Locale-aware variant of [`Self::capture_key_event`].
+    pub fn capture_key_event_locale(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        locale: Locale,
+    ) -> bool {
         if !self.capturing {
             return false;
         }
@@ -349,7 +364,7 @@ impl HotkeyEditorState {
             self.capturing = false;
             self.status_message = self
                 .build_chord()
-                .map(|c| format!("Captured {} (not yet saved).", c.display_en()));
+                .map(|c| format!("Captured {} (not yet saved).", format_chord(c, locale)));
             return true;
         }
         false
@@ -378,11 +393,12 @@ impl HotkeyEditorState {
             self.status_message = Some(format!("Invalid key: '{}'", self.key_name));
             return false;
         };
-        commands.bind(self.context, chord, cmd_id);
+        commands.rebind(self.context, chord, cmd_id);
         self.cache_valid = false;
+        let loc = self.cache_locale.unwrap_or(Locale::En);
         self.status_message = Some(format!(
             "Bound {} -> {} ({:?})",
-            chord.display_en(),
+            format_chord(chord, loc),
             cmd_id,
             self.context
         ));
@@ -432,7 +448,7 @@ impl HotkeyEditorState {
                     if idx > 0 {
                         label.push_str(", ");
                     }
-                    let _ = write!(label, "{}", chord.display_en());
+                    let _ = write!(label, "{}", format_chord(*chord, loc));
                 }
             } else {
                 label.push_str("(unbound)");
@@ -497,7 +513,7 @@ impl HotkeyEditorState {
             let current_none = catalog.get("prefs-hotkeys-none").unwrap_or("None");
             let current_disp;
             let current_ref = if let Some(chord) = self.build_chord() {
-                current_disp = chord.display_en();
+                current_disp = format_chord(chord, loc);
                 current_disp.as_str()
             } else {
                 current_none
@@ -612,6 +628,7 @@ pub const fn egui_key_to_name(key: Key) -> Option<&'static str> {
         Key::F12 => Some("F12"),
         Key::Space => Some("Space"),
         Key::Enter => Some("Return"),
+        Key::Escape => Some("Escape"),
         Key::Tab => Some("Tab"),
         Key::Backspace => Some("Backspace"),
         Key::Delete => Some("Delete"),
@@ -625,7 +642,8 @@ pub const fn egui_key_to_name(key: Key) -> Option<&'static str> {
         Key::ArrowUp => Some("Up"),
         Key::ArrowDown => Some("Down"),
         Key::Minus => Some("-"),
-        Key::Equals | Key::Plus => Some("="),
+        Key::Equals => Some("="),
+        Key::Plus => Some("+"),
         Key::OpenBracket => Some("["),
         Key::CloseBracket => Some("]"),
         Key::Semicolon => Some(";"),
@@ -636,6 +654,33 @@ pub const fn egui_key_to_name(key: Key) -> Option<&'static str> {
         Key::Backslash => Some("\\"),
         Key::Backtick => Some("`"),
         _ => None,
+    }
+}
+
+/// Converts an `egui` `(Key, Modifiers)` event directly into a [`KeyChord`], shared between
+/// the Hotkey Editor and `ui-shell` keyboard dispatch.
+#[must_use]
+pub fn egui_key_to_chord(key: Key, mods: Modifiers) -> Option<KeyChord> {
+    let name = egui_key_to_name(key)?;
+    let mut m = 0u8;
+    if mods.ctrl || mods.command {
+        m |= KeyChord::CTRL;
+    }
+    if mods.alt {
+        m |= KeyChord::ALT;
+    }
+    if mods.shift {
+        m |= KeyChord::SHIFT;
+    }
+    KeyChord::from_parts(m, name)
+}
+
+#[inline]
+fn format_chord(chord: KeyChord, locale: Locale) -> String {
+    if locale == Locale::Vi {
+        chord.display_vi()
+    } else {
+        chord.display_en()
     }
 }
 
@@ -672,8 +717,11 @@ pub fn show_hotkeys_editor_page(
     commands: &mut CommandRegistry,
     catalog: &Catalog,
 ) {
-    // Poll live keyboard input when capture mode is armed.
-    if editor.capturing {
+    let filter_id = ui.make_persistent_id("prefs_hotkeys_filter_input");
+    let filter_focused = ui.memory(|m| m.has_focus(filter_id));
+
+    // Poll live keyboard input when capture mode is armed and filter does not own focus.
+    if editor.capturing && !filter_focused && !ui.ctx().egui_wants_keyboard_input() {
         let captured: Option<(Key, Modifiers)> = ui.ctx().input(|i| {
             for ev in &i.events {
                 if let Event::Key {
@@ -688,8 +736,15 @@ pub fn show_hotkeys_editor_page(
             }
             None
         });
-        if let Some((key, mods)) = captured {
-            let _ = editor.capture_key_event(key, mods);
+        if let Some((key, mods)) = captured
+            && editor.capture_key_event_locale(key, mods, catalog.locale())
+        {
+            ui.ctx().input_mut(|i| {
+                let _ = i.consume_key(mods, key);
+                if key == Key::Escape {
+                    let _ = i.consume_key(Modifiers::NONE, Key::Escape);
+                }
+            });
         }
     }
 
@@ -742,11 +797,15 @@ pub fn show_hotkeys_editor_page(
         if let Some(ref filter_lbl) = editor.chrome_cache.filter_lbl {
             crate::paint_galley(ui, filter_lbl);
         }
-        ui.add(
+        let filter_resp = ui.add(
             egui::TextEdit::singleline(filter)
+                .id(filter_id)
                 .hint_text(editor.chrome_cache.search_hint)
                 .desired_width(140.0),
         );
+        if filter_resp.gained_focus() || filter_resp.has_focus() {
+            editor.capturing = false;
+        }
 
         let reset_clicked = editor
             .chrome_cache
@@ -922,7 +981,7 @@ pub fn show_hotkeys_editor_page(
     if let Some(chord) = unbind_chord {
         commands.unbind(editor.context, chord);
         editor.invalidate_cache();
-        let chord_str = chord.display_en();
+        let chord_str = format_chord(chord, catalog.locale());
         let ctx_str = editor.chrome_cache.context_str(editor.context);
         let mut msg = String::new();
         if !catalog.format_into(
@@ -1060,9 +1119,10 @@ pub fn show_hotkeys_editor_page(
                         || c.conflict_cmd != conflict_cmd
                 });
             if need_rebuild {
+                let loc = catalog.locale();
                 let chord_disp = editor
                     .build_chord()
-                    .map_or_else(String::new, KeyChord::display_en);
+                    .map_or_else(String::new, |c| format_chord(c, loc));
                 let ctx_str = editor.chrome_cache.context_str(editor.context);
                 let mut msg = String::new();
                 if !catalog.format_into(
@@ -1229,5 +1289,123 @@ mod tests {
         });
         assert_eq!(ui_theme::galley_check::count_stale(&ctx, &out3.shapes), 0);
         out3.textures_delta.clear();
+    }
+
+    #[test]
+    fn editable_contexts_cover_all_ten_contexts_and_plus_equals_keys_work() {
+        assert_eq!(EDITABLE_CONTEXTS.len(), 10);
+        for expected in [
+            HotkeyContext::Default,
+            HotkeyContext::Always,
+            HotkeyContext::MainFrame,
+            HotkeyContext::Audio,
+            HotkeyContext::Video,
+            HotkeyContext::SubtitleGrid,
+            HotkeyContext::SubtitleEditBox,
+            HotkeyContext::Timing,
+            HotkeyContext::Karaoke,
+            HotkeyContext::StylingAssistant,
+        ] {
+            assert!(
+                EDITABLE_CONTEXTS.iter().any(|&(c, _)| c == expected),
+                "missing context {expected:?}"
+            );
+        }
+        assert!(KEY_CHOICES.contains(&"+"));
+        assert_eq!(egui_key_to_name(Key::Plus), Some("+"));
+        assert_eq!(egui_key_to_name(Key::Equals), Some("="));
+        assert_eq!(egui_key_to_name(Key::Escape), Some("Escape"));
+        let c_plus = egui_key_to_chord(Key::Plus, Modifiers::CTRL).expect("Ctrl++ chord");
+        assert_eq!(c_plus.display_en(), "Ctrl++");
+    }
+
+    #[test]
+    fn apply_binding_rebinds_and_prunes_resolved_conflicts() {
+        let mut reg = CommandRegistry::new_default();
+        let chord = KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "F9").expect("chord");
+        reg.bind(HotkeyContext::Video, chord, "video/play");
+        reg.bind(HotkeyContext::Video, chord, "video/pause");
+        assert_ne!(reg.conflicts(), []);
+
+        let mut st = HotkeyEditorState {
+            context: HotkeyContext::Video,
+            selected_command: Some("video/pause".to_owned()),
+            mod_ctrl: true,
+            mod_alt: true,
+            key_name: "F9".to_owned(),
+            ..Default::default()
+        };
+        assert!(st.apply_binding(&mut reg));
+        assert_eq!(reg.lookup(HotkeyContext::Video, chord), Some("video/pause"));
+        assert!(
+            reg.conflicts()
+                .iter()
+                .all(|c| !(c.context == HotkeyContext::Video && c.chord == chord)),
+            "resolved conflict must be removed by rebind"
+        );
+    }
+
+    #[test]
+    fn hotkeys_display_localized_vi_and_filter_focus_disarms_capture() {
+        let mut reg = CommandRegistry::new_default();
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let mut st = HotkeyEditorState {
+            context: HotkeyContext::Always,
+            ..Default::default()
+        };
+        st.sync_cache("", &reg, &cat_vi);
+        assert!(
+            st.cached_rows
+                .iter()
+                .any(|r| r.label.contains("Phím số") || r.label.contains("Phím cách")),
+            "Vietnamese locale must render chord display_vi()"
+        );
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let mut filter = String::new();
+        let mut filter_id = None;
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(620.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                filter_id = Some(ui.make_persistent_id("prefs_hotkeys_filter_input"));
+                show_hotkeys_editor_page(ui, &mut filter, &mut st, &mut reg, &cat_vi);
+            },
+        );
+        out0.textures_delta.clear();
+        if let Some(fid) = filter_id {
+            ctx.memory_mut(|m| m.request_focus(fid));
+        }
+        st.capturing = true;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(620.0, 480.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            show_hotkeys_editor_page(ui, &mut filter, &mut st, &mut reg, &cat_vi);
+        });
+        out.textures_delta.clear();
+        assert!(
+            !st.capturing,
+            "focusing filter must disarm hotkey capture cleanly"
+        );
     }
 }

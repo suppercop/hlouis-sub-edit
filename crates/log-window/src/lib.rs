@@ -563,12 +563,55 @@ pub fn build_problem_report_bundle(
     }
 }
 
-/// Writes `content` to `path`.
+static LOG_ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Writes `content` atomically to `path` via a unique sibling temp file, `sync_all`, and rename.
 ///
 /// # Errors
-/// Returns I/O error if writing fails.
+/// Returns I/O error if writing fails; existing `path` is never deleted prior to rename.
 pub fn save_text_file(path: &Path, content: &str) -> std::io::Result<()> {
-    fs::write(path, content)
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("log");
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = LOG_ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base}.hlouis-tmp-{pid}-{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                drop(f);
+                if let Err(e) = fs::rename(&tmp, path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temp file for log export",
+    ))
 }
 
 /// Persistent UI state for the egui Log window.
@@ -593,6 +636,9 @@ pub struct LogWindowState {
     cache_wrap_width_bits: u32,
     cache_ppp_bits: u32,
     cache_colors: [Color32; 4],
+    cached_extra_heights: Vec<(usize, f32)>,
+    cached_extra_prefix: Vec<f32>,
+    total_extra_height: f32,
 }
 
 impl Default for LogWindowState {
@@ -617,6 +663,9 @@ impl Default for LogWindowState {
             cache_wrap_width_bits: 0,
             cache_ppp_bits: 0,
             cache_colors: [Color32::TRANSPARENT; 4],
+            cached_extra_heights: Vec::new(),
+            cached_extra_prefix: Vec::new(),
+            total_extra_height: 0.0,
         }
     }
 }
@@ -642,6 +691,9 @@ impl LogWindowState {
         );
         self.cached_galleys.clear();
         self.cached_galleys.resize(self.cached_rows.len(), None);
+        self.cached_extra_heights.clear();
+        self.cached_extra_prefix.clear();
+        self.total_extra_height = 0.0;
         self.cache_buffer_ptr = buf_ptr;
         self.cache_revision = synced_rev;
         self.cache_level = self.min_level;
@@ -663,17 +715,134 @@ impl LogWindowState {
             || self.cache_colors != colors
         {
             self.cached_galleys.fill(None);
+            self.cached_extra_heights.clear();
+            self.cached_extra_prefix.clear();
+            self.total_extra_height = 0.0;
             self.cache_font_id = Some(font_id.clone());
             self.cache_wrap_width_bits = wrap_width_bits;
             self.cache_ppp_bits = ppp_bits;
             self.cache_colors = colors;
         }
     }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn floor_f32_to_usize(v: f32, max_val: usize) -> usize {
+        if v.is_finite() && v > 0.0 {
+            (v.floor() as usize).min(max_val)
+        } else {
+            0
+        }
+    }
+
+    fn row_start_at_y(&self, target_y: f32, row_height: f32, total_rows: usize) -> (usize, f32) {
+        if total_rows == 0 || row_height <= 0.0 {
+            return (0, 0.0);
+        }
+        if self.cached_extra_heights.is_empty() {
+            let r = Self::floor_f32_to_usize(target_y / row_height, total_rows);
+            return (r, r as f32 * row_height);
+        }
+        let len = self.cached_extra_heights.len();
+        let mut lo = 0usize;
+        let mut hi = len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let row_idx = self.cached_extra_heights[mid].0;
+            let prefix_after = self.cached_extra_prefix[mid];
+            let end_y = (row_idx + 1) as f32 * row_height + prefix_after;
+            if end_y <= target_y {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let prefix_before = if lo > 0 {
+            self.cached_extra_prefix[lo - 1]
+        } else {
+            0.0
+        };
+        if lo < len {
+            let row_idx = self.cached_extra_heights[lo].0;
+            let row_start_y = row_idx as f32 * row_height + prefix_before;
+            if target_y >= row_start_y {
+                return (row_idx.min(total_rows), row_start_y);
+            }
+        }
+        let base_row = if lo > 0 {
+            self.cached_extra_heights[lo - 1].0 + 1
+        } else {
+            0
+        };
+        let base_y = base_row as f32 * row_height + prefix_before;
+        let offset = Self::floor_f32_to_usize((target_y - base_y) / row_height, total_rows);
+        let r = (base_row + offset).min(total_rows);
+        (r, r as f32 * row_height + prefix_before)
+    }
+
+    fn set_row_extra_height(&mut self, row_idx: usize, extra: f32) -> bool {
+        if extra <= 0.5 && self.cached_extra_heights.is_empty() {
+            return false;
+        }
+        let mut rebuild_from = None;
+        if extra <= 0.5 {
+            if let Ok(pos) = self
+                .cached_extra_heights
+                .binary_search_by_key(&row_idx, |&(r, _)| r)
+            {
+                self.cached_extra_heights.remove(pos);
+                self.cached_extra_prefix.remove(pos);
+                rebuild_from = Some(pos);
+            }
+        } else if self
+            .cached_extra_heights
+            .last()
+            .is_some_and(|&(last_r, _)| last_r < row_idx)
+        {
+            let new_prefix = self.total_extra_height + extra;
+            self.cached_extra_heights.push((row_idx, extra));
+            self.cached_extra_prefix.push(new_prefix);
+            self.total_extra_height = new_prefix;
+            return true;
+        } else {
+            match self
+                .cached_extra_heights
+                .binary_search_by_key(&row_idx, |&(r, _)| r)
+            {
+                Ok(pos) => {
+                    if (self.cached_extra_heights[pos].1 - extra).abs() > 0.5 {
+                        self.cached_extra_heights[pos].1 = extra;
+                        rebuild_from = Some(pos);
+                    }
+                }
+                Err(pos) => {
+                    self.cached_extra_heights.insert(pos, (row_idx, extra));
+                    self.cached_extra_prefix.insert(pos, 0.0);
+                    rebuild_from = Some(pos);
+                }
+            }
+        }
+        if let Some(start) = rebuild_from {
+            let mut acc = if start > 0 {
+                self.cached_extra_prefix[start - 1]
+            } else {
+                0.0
+            };
+            for i in start..self.cached_extra_heights.len() {
+                acc += self.cached_extra_heights[i].1;
+                self.cached_extra_prefix[i] = acc;
+            }
+            self.total_extra_height = self.cached_extra_prefix.last().copied().unwrap_or(0.0);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Renders the egui Event Log window with search, level/module filters, Clear, Auto-scroll, Copy,
 /// and Problem Report export.
-pub fn show_log_window(
+fn paint_log_controls(
     ui: &mut Ui,
     state: &mut LogWindowState,
     buffer: &RingLogBuffer,
@@ -682,7 +851,7 @@ pub fn show_log_window(
     catalog: &Catalog,
 ) {
     ui.horizontal(|ui| {
-        ui.label("Level:");
+        ui.label(catalog.get("log-level").unwrap_or("Level:"));
         for lvl in [
             LogLevel::Trace,
             LogLevel::Debug,
@@ -698,10 +867,10 @@ pub fn show_log_window(
             }
         }
         ui.separator();
-        let mod_lbl = ui.label("Module:");
+        let mod_lbl = ui.label(catalog.get("log-module").unwrap_or("Module:"));
         ui.text_edit_singleline(&mut state.module_filter)
             .labelled_by(mod_lbl.id);
-        let search_lbl = ui.label("Search:");
+        let search_lbl = ui.label(catalog.get("log-search").unwrap_or("Search:"));
         ui.text_edit_singleline(&mut state.search)
             .labelled_by(search_lbl.id);
     });
@@ -736,18 +905,34 @@ pub fn show_log_window(
                 state.include_personal_paths,
             ));
         }
-        ui.checkbox(&mut state.auto_scroll, "Auto-scroll");
+        ui.checkbox(
+            &mut state.auto_scroll,
+            catalog.get("log-auto-scroll").unwrap_or("Auto-scroll"),
+        );
         ui.checkbox(
             &mut state.include_personal_paths,
-            "Include personal file paths in report",
+            catalog
+                .get("log-include-paths")
+                .unwrap_or("Include personal file paths in report"),
         );
     });
+}
+
+pub fn show_log_window(
+    ui: &mut Ui,
+    state: &mut LogWindowState,
+    buffer: &RingLogBuffer,
+    settings: &AppSettings,
+    app_version: &str,
+    catalog: &Catalog,
+) {
+    paint_log_controls(ui, state, buffer, settings, app_version, catalog);
 
     state.sync_cache(buffer);
 
     ui.separator();
-    let row_height =
-        ui.text_style_height(&egui::TextStyle::Monospace) + ui.spacing().item_spacing.y;
+    let item_spacing_y = ui.spacing().item_spacing.y;
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + item_spacing_y;
     let total_rows = state.cached_rows.len();
     let colors = [
         ui.visuals().text_color(),
@@ -761,10 +946,19 @@ pub fn show_log_window(
     ScrollArea::vertical()
         .max_height(260.0)
         .stick_to_bottom(state.auto_scroll)
-        .show_rows(ui, row_height, total_rows, |ui, range| {
-            let wrap_width = ui.available_width();
+        .show_viewport(ui, |ui, viewport| {
+            let wrap_width = ui.available_width().max(1.0);
             state.sync_galley_cache(&font_id, wrap_width.to_bits(), ppp_bits, colors);
-            for row_idx in range {
+            let total_height = (total_rows as f32 * row_height + state.total_extra_height).max(0.0);
+            let (content_rect, _) =
+                ui.allocate_exact_size(egui::vec2(wrap_width, total_height), egui::Sense::hover());
+
+            let (start_row, mut y) = state.row_start_at_y(viewport.min.y, row_height, total_rows);
+            let mut height_changed = false;
+            for row_idx in start_row..total_rows {
+                if y > viewport.max.y {
+                    break;
+                }
                 let (level, ref line) = state.cached_rows[row_idx];
                 let color = match level {
                     LogLevel::Error => colors[2],
@@ -776,8 +970,19 @@ pub fn show_log_window(
                     ui.painter()
                         .layout(line.clone(), font_id.clone(), color, wrap_width)
                 }));
-                let (_id, rect) = ui.allocate_space(galley.size());
-                ui.painter().galley(rect.min, galley, color);
+                let row_step = (galley.size().y + item_spacing_y).max(row_height);
+                if state.set_row_extra_height(row_idx, (row_step - row_height).max(0.0)) {
+                    height_changed = true;
+                }
+                ui.painter().galley(
+                    egui::pos2(content_rect.min.x, content_rect.min.y + y),
+                    galley,
+                    color,
+                );
+                y += row_step;
+            }
+            if height_changed {
+                ui.ctx().request_repaint();
             }
         });
 }
@@ -1037,5 +1242,46 @@ mod tests {
             assert!(contains_ascii_ci(&format!("{pfx}default  Df"), "df"));
             assert!(contains_ascii_ci(&format!("{pfx}103000013"), "13"));
         }
+    }
+
+    #[test]
+    fn log_window_multiline_layout_tracks_wrapped_heights_and_localizes_vi() {
+        use egui_kittest::kittest::Queryable;
+        let buf = RingLogBuffer::new(8);
+        buf.push(LogRecord {
+            timestamp_ms: 1_000,
+            level: LogLevel::Warn,
+            target: "mkv".to_owned(),
+            message: "Long wrapped diagnostic message repeated multiple times to force line wrapping inside the event log viewport cleanly ".repeat(3),
+        });
+        buf.push(LogRecord {
+            timestamp_ms: 2_000,
+            level: LogLevel::Info,
+            target: "sub".to_owned(),
+            message: "Second row after wrapped row".to_owned(),
+        });
+
+        let state = LogWindowState::default();
+        let settings = AppSettings::default();
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let state_cell = std::rc::Rc::new(std::cell::RefCell::new(state));
+        let st_ui = std::rc::Rc::clone(&state_cell);
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(420.0, 360.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                let mut st = st_ui.borrow_mut();
+                show_log_window(ui, &mut st, &buf, &settings, "0.1.0", &cat_vi);
+            });
+        harness.run_steps(2);
+        let st = state_cell.borrow();
+        assert!(
+            st.total_extra_height > 0.0 && !st.cached_extra_heights.is_empty(),
+            "wrapped multiline row must record positive extra height"
+        );
+        assert!(harness.query_by_label("Mức:").is_some());
+        assert!(harness.query_by_label("Tự cuộn").is_some());
     }
 }

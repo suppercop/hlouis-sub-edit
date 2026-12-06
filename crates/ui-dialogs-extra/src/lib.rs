@@ -54,6 +54,79 @@ pub use ycbcr_mismatch::{
     show_ycbcr_mismatch,
 };
 
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Writes `bytes` to `dest` via a unique sibling temp file, `sync_all`, and atomic rename,
+/// without ever removing `dest` prior to rename.
+pub(crate) fn write_bytes_atomic(dest: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let base = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+
+    let mut tmp_path = None;
+    let mut file = None;
+    for _ in 0..32 {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cand = parent.join(format!(".{base}.hlouis-tmp-{pid}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(f) => {
+                tmp_path = Some(cand);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp file {}: {e}",
+                    cand.display()
+                ));
+            }
+        }
+    }
+
+    let (Some(tmp), Some(mut f)) = (tmp_path, file) else {
+        return Err(format!(
+            "failed to allocate unique temp file for {}",
+            dest.display()
+        ));
+    };
+
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write temp file {}: {e}", tmp.display()));
+    }
+    drop(f);
+
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to rename {} -> {}: {e}",
+            tmp.display(),
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +222,31 @@ mod tests {
             "logo.png"
         ));
         assert_eq!(list_attachments(&script).len(), 0);
+
+        // Regression (F-15): re-attaching the same filename replaces instead of creating duplicates.
+        attach_bytes(
+            &mut script,
+            AttachmentKind::Font,
+            "Dup.ttf",
+            b"first-payload",
+        );
+        attach_bytes(
+            &mut script,
+            AttachmentKind::Font,
+            "Dup.ttf",
+            b"second-payload",
+        );
+        let dup_entries = list_attachments(&script);
+        assert_eq!(dup_entries.len(), 1);
+        assert_eq!(
+            extract_attachment_bytes(&script, AttachmentKind::Font, "Dup.ttf")
+                .expect("extract deduped"),
+            b"second-payload"
+        );
+        assert_eq!(
+            crate::attachments::sanitize_attachment_filename(r"..\..\evil\sub:name?.ttf"),
+            "sub_name_.ttf"
+        );
     }
 
     #[test]

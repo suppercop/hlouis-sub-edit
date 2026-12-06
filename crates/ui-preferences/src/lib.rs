@@ -655,7 +655,11 @@ pub fn show_preferences_dialog(
     match action {
         PrefsDialogAction::ApplyAndClose => state.commit_session(),
         PrefsDialogAction::Cancel => {
-            state.cancel_session(settings, commands);
+            if state.cancel_session(settings, commands) {
+                let system_is_dark = ui.visuals().dark_mode;
+                let spec = resolve_theme_spec(&settings.appearance, system_is_dark, 0);
+                let _ = theme_ctl.set_spec(spec);
+            }
         }
         PrefsDialogAction::None => {}
     }
@@ -1257,6 +1261,72 @@ fn code_combo(
         .labelled_by(label_id);
 }
 
+fn show_spelling_user_dict(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
+    let count_str = settings.spellcheck.user_dictionary.len().to_string();
+    let mut dict_hdr = String::new();
+    if !catalog.format_into(
+        "prefs-spell-user-dict-count",
+        &[("count", &count_str)],
+        &mut dict_hdr,
+    ) {
+        dict_hdr = format!(
+            "Personal dictionary ({} words)",
+            settings.spellcheck.user_dictionary.len()
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(dict_hdr).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let clear_lbl = catalog
+                .get("prefs-spell-user-dict-clear")
+                .unwrap_or("Clear All");
+            if ui
+                .add_enabled(
+                    !settings.spellcheck.user_dictionary.is_empty(),
+                    egui::Button::new(clear_lbl),
+                )
+                .clicked()
+            {
+                settings.spellcheck.user_dictionary.clear();
+            }
+        });
+    });
+    if settings.spellcheck.user_dictionary.is_empty() {
+        ui.label(
+            egui::RichText::new(
+                catalog.get("prefs-spell-user-dict-empty").unwrap_or(
+                    "No custom words saved yet. Right-click a highlighted word in the Edit Box to add it.",
+                ),
+            )
+            .small()
+            .weak(),
+        );
+        return;
+    }
+    let remove_lbl = catalog
+        .get("prefs-spell-user-dict-remove")
+        .unwrap_or("Remove");
+    let mut remove_idx: Option<usize> = None;
+    egui::ScrollArea::vertical()
+        .id_salt("prefs_spell_user_dict_scroll")
+        .max_height(130.0)
+        .show(ui, |ui| {
+            for (idx, word) in settings.spellcheck.user_dictionary.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(word);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button(remove_lbl).clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                });
+            }
+        });
+    if let Some(idx) = remove_idx {
+        settings.spellcheck.user_dictionary.remove(idx);
+    }
+}
+
 fn show_spelling_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
     ui.heading(catalog.get("prefs-page-spelling").unwrap_or("Spelling"));
     ui.checkbox(
@@ -1302,6 +1372,8 @@ fn show_spelling_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog
             "Per script, [Script Info] keys \"Spellcheck Language\" and \"Spellcheck Tone Style\" (traditional / modern / both) override these defaults.",
         ),
     );
+    ui.separator();
+    show_spelling_user_dict(ui, settings, catalog);
 }
 
 #[cfg(test)]
@@ -1934,6 +2006,70 @@ mod tests {
         assert_eq!(
             cmds.borrow().lookup(commands::HotkeyContext::Always, chord),
             Some("subtitle/save")
+        );
+    }
+
+    #[test]
+    fn preferences_spelling_user_dictionary_remove_and_theme_cancel_rollback() {
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut initial_settings = AppSettings::default();
+        initial_settings.appearance.theme_mode = ThemeMode::Dark;
+        initial_settings.spellcheck.user_dictionary = vec!["alpha".to_owned(), "beta".to_owned()];
+
+        let settings = Rc::new(RefCell::new(initial_settings));
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let st_init = PreferencesDialogState {
+            active_page: PrefsPage::Spelling,
+            ..Default::default()
+        };
+        let state = Rc::new(RefCell::new(st_init));
+        let theme = Rc::new(RefCell::new(ThemeController::new(
+            ThemeSpec::Dark,
+            FontConfig::default(),
+        )));
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&FontConfig::default());
+
+        let s_ui = Rc::clone(&settings);
+        let c_ui = Rc::clone(&cmds);
+        let dlg_ui = Rc::clone(&state);
+        let t_ui = Rc::clone(&theme);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(760.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = dlg_ui.borrow_mut();
+                let mut s = s_ui.borrow_mut();
+                let mut t = t_ui.borrow_mut();
+                let mut c = c_ui.borrow_mut();
+                let _ = show_preferences_dialog(ui, &mut st, &mut s, &mut t, &mut c, &cat);
+            });
+        harness.run();
+        assert!(harness.query_by_label("alpha").is_some());
+        assert!(harness.query_by_label("beta").is_some());
+
+        // Switch to Interface / Colours and preview Light, then hit Cancel -> ThemeSpec::Dark must restore.
+        state.borrow_mut().active_page = PrefsPage::InterfaceColours;
+        harness.run();
+        harness.get_by_label("Light").click();
+        harness.run();
+        assert_eq!(theme.borrow().spec(), ThemeSpec::Light);
+
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert_eq!(settings.borrow().appearance.theme_mode, ThemeMode::Dark);
+        assert_eq!(theme.borrow().spec(), ThemeSpec::Dark);
+        assert_eq!(
+            settings.borrow().spellcheck.user_dictionary,
+            vec!["alpha".to_owned(), "beta".to_owned()]
         );
     }
 }

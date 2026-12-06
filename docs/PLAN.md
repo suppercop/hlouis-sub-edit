@@ -13,7 +13,7 @@ Full plan with rationale is kept by the project owner. This file is the scope ag
 - **Script properties & resample:** all Script Info fields, PlayRes, LayoutRes, WrapStyle, ScaledBorderAndShadow, YCbCr Matrix, sync prompts, Resample Resolution.
 - **Visual tools:** drag, rotate Z, rotate X/Y, scale, rect clip, vector clip (all modes, hotkeys), cross, configurable colours, Align to Video.
 - **Tools:** Find & Replace, Select Lines, Shift Times, Timing Post-Processor, framerate transform on export, snap to video frame.
-- **Karaoke:** `\k` tags, karaoke audio mode, Karaoke Templater (user-written templates) via LuaJIT + karaskel + bundled helper libs.
+- **Karaoke:** `\k` tags, karaoke audio mode, Karaoke Templater (user-written templates) via PUC Lua 5.1 (`mlua`, optional `luajit` feature) + karaskel + bundled helper libs.
 - **Fonts:** check for missing fonts only.
 - **UI:** context hotkeys, toolbar/menu, layouts, preferences, Light/Dark/System theme, Eye comfort for all themes + a new Eye comfort theme (warm, blue-reduced, strength slider), see `docs/eye-comfort.md`, English + Vietnamese, High-DPI, log window, version check, scroll-modifier options.
 - **Providers from arch1t3cht fork:** BestSource, VapourSynth.

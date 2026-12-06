@@ -625,7 +625,8 @@ fn render_catalog_group(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Ca
         ui.set_min_width(avail_w);
         let btn_w = 84.0_f32;
         let btn_h = 24.0_f32;
-        let combo_w = (avail_w - btn_w * 2.0 - 14.0).max(120.0);
+        let gap = ui.spacing().item_spacing.x;
+        let combo_w = (avail_w - btn_w * 2.0 - gap * 2.0 - 2.0).floor().max(120.0);
         ui.horizontal(|ui| {
             let mut switched_catalog: Option<String> = None;
             egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
@@ -690,7 +691,8 @@ fn render_storage_group(
         ui.set_min_width(pane_w);
         let storage_len = state.active_catalog_ref().map_or(0, |c| c.styles.len());
         let icon_col_w = 28.0_f32;
-        let list_w = (pane_w - icon_col_w - 6.0).max(110.0);
+        let gap = ui.spacing().item_spacing.x;
+        let list_w = (pane_w - icon_col_w - gap).floor().max(110.0);
 
         let mut clicked_storage: Option<usize> = None;
         let mut double_clicked_storage: Option<usize> = None;
@@ -727,7 +729,6 @@ fn render_storage_group(
                 });
             });
 
-            ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let can_up = state.selected_storage.is_some_and(|i| i > 0);
@@ -823,8 +824,13 @@ fn render_storage_group(
         {
             match import_styles(script, std::slice::from_ref(&st), state.conflict_policy) {
                 Ok(command) => {
-                    state.status_message =
-                        Some(format!("Copied '{}' to current script.", st.name()));
+                    state.status_message = Some(fmt_catalog_1(
+                        catalog,
+                        "dlg-styles-status-copied-to-script",
+                        "name",
+                        st.name(),
+                        &format!("Copied '{}' to current script.", st.name()),
+                    ));
                     *action = StyleManagerUiAction::CommitScriptEdit {
                         description: format!("copy style '{}' to script", st.name()),
                         command,
@@ -835,7 +841,7 @@ fn render_storage_group(
         }
 
         ui.add_space(4.0);
-        let btn_w = ((pane_w - 18.0) / 4.0).max(52.0);
+        let btn_w = ((pane_w - gap * 3.0) / 4.0).floor().max(52.0);
         let btn_size = Vec2::new(btn_w, 24.0);
         ui.horizontal(|ui| {
             if ui
@@ -959,7 +965,8 @@ fn render_script_group(
         }
 
         let icon_col_w = 28.0_f32;
-        let list_w = (pane_w - icon_col_w - 6.0).max(110.0);
+        let gap = ui.spacing().item_spacing.x;
+        let list_w = (pane_w - icon_col_w - gap).floor().max(110.0);
         let list_h = if state.second_sub_available {
             222.0
         } else {
@@ -1045,7 +1052,6 @@ fn render_script_group(
                 });
             });
 
-            ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let script_len = script_styles.len();
@@ -1120,7 +1126,12 @@ fn render_script_group(
                 ) {
                     match sort_styles(script) {
                         Ok(command) => {
-                            state.status_message = Some("Sorted script styles.".to_owned());
+                            state.status_message = Some(
+                                catalog
+                                    .get("dlg-styles-status-sorted")
+                                    .unwrap_or("Sorted script styles.")
+                                    .to_owned(),
+                            );
                             *action = StyleManagerUiAction::CommitScriptEdit {
                                 description: "sort styles".to_owned(),
                                 command,
@@ -1136,7 +1147,7 @@ fn render_script_group(
             .selected_script
             .is_some_and(|i| i < script_styles.len());
         ui.add_space(6.0);
-        let half_w = ((pane_w - 6.0) * 0.5).max(80.0);
+        let half_w = ((pane_w - gap) * 0.5).floor().max(80.0);
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -1158,10 +1169,21 @@ fn render_script_group(
                     let copied = cat.copy_from_script(script, Some(&[name.as_str()]), policy);
                     if copied > 0 {
                         state.persist_active_catalog();
-                        state.status_message = Some(format!("Copied '{name}' to storage."));
+                        state.status_message = Some(fmt_catalog_1(
+                            catalog,
+                            "dlg-styles-status-copied-to-storage",
+                            "name",
+                            &name,
+                            &format!("Copied '{name}' to storage."),
+                        ));
                     } else {
-                        state.status_message =
-                            Some(format!("Skipped '{name}' (already in storage)."));
+                        state.status_message = Some(fmt_catalog_1(
+                            catalog,
+                            "dlg-styles-status-already-storage",
+                            "name",
+                            &name,
+                            &format!("Skipped '{name}' (already in storage)."),
+                        ));
                     }
                 }
             }
@@ -1179,8 +1201,15 @@ fn render_script_group(
                 if state.headless_import_fallback {
                     state.import_panel.open = !state.import_panel.open;
                 } else if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Import Styles from Script")
-                    .add_filter("ASS Subtitles", &["ass"])
+                    .set_title(
+                        catalog
+                            .get("dlg-styles-import-title")
+                            .unwrap_or("Import Styles from Script"),
+                    )
+                    .add_filter(
+                        catalog.get("dlg-fmt-ass").unwrap_or("ASS Subtitles"),
+                        &["ass"],
+                    )
                     .pick_file()
                 {
                     match state.load_import_script_file(&path) {
@@ -1192,7 +1221,7 @@ fn render_script_group(
         });
 
         ui.add_space(4.0);
-        let btn_w = ((pane_w - 18.0) / 4.0).max(52.0);
+        let btn_w = ((pane_w - gap * 3.0) / 4.0).floor().max(52.0);
         let btn_size = Vec2::new(btn_w, 24.0);
         ui.horizontal(|ui| {
             if ui
@@ -1235,7 +1264,13 @@ fn render_script_group(
             {
                 match duplicate_style(script, st.name()) {
                     Ok(command) => {
-                        state.status_message = Some(format!("Duplicated '{}'.", st.name()));
+                        state.status_message = Some(fmt_catalog_1(
+                            catalog,
+                            "dlg-styles-status-duplicated",
+                            "name",
+                            st.name(),
+                            &format!("Duplicated '{}'.", st.name()),
+                        ));
                         *action = StyleManagerUiAction::CommitScriptEdit {
                             description: format!("duplicate style '{}'", st.name()),
                             command,
@@ -1262,7 +1297,13 @@ fn render_script_group(
                         });
                     }
                     Ok(plan) => {
-                        state.status_message = Some(format!("Deleted '{}'.", st.name()));
+                        state.status_message = Some(fmt_catalog_1(
+                            catalog,
+                            "dlg-styles-status-deleted",
+                            "name",
+                            st.name(),
+                            &format!("Deleted '{}'.", st.name()),
+                        ));
                         *action = StyleManagerUiAction::CommitScriptEdit {
                             description: format!("delete style '{}'", st.name()),
                             command: plan.command,
@@ -1289,8 +1330,20 @@ fn render_script_group(
                 && let Some(st) = script_styles.get(i)
             {
                 let to_second = !state.target_second_sub;
-                let dest = if to_second { "second" } else { "main" };
-                state.status_message = Some(format!("Copied '{}' to {dest} subtitle.", st.name()));
+                let dest = if to_second {
+                    catalog.get("dlg-styles-second-target").unwrap_or("Second")
+                } else {
+                    catalog.get("dlg-styles-main-target").unwrap_or("Main")
+                };
+                let mut msg = String::new();
+                if !catalog.format_into(
+                    "dlg-styles-status-copied-other",
+                    &[("name", st.name()), ("target", dest)],
+                    &mut msg,
+                ) {
+                    msg = format!("Copied '{}' to {dest}.", st.name());
+                }
+                state.status_message = Some(msg);
                 *action = StyleManagerUiAction::CopyStyleToOther {
                     style: (*st).clone(),
                     to_second,
@@ -1492,7 +1545,7 @@ pub fn show_styles_manager(
 
     if let Some(ref msg) = state.status_message {
         ui.add_space(3.0);
-        ui.small(msg);
+        ui.add(egui::Label::new(RichText::new(msg).small()).wrap());
     }
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
     let help_lbl = catalog.get("btn-help").unwrap_or("Help");
@@ -1505,6 +1558,21 @@ pub fn show_styles_manager(
     }
 
     action
+}
+
+fn fmt_catalog_1(
+    catalog: &Catalog,
+    key: &str,
+    arg_name: &str,
+    arg_val: &str,
+    fallback: &str,
+) -> String {
+    let mut out = String::new();
+    if catalog.format_into(key, &[(arg_name, arg_val)], &mut out) {
+        out
+    } else {
+        fallback.to_owned()
+    }
 }
 
 #[cfg(test)]

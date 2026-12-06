@@ -9,17 +9,22 @@
 use crate::dialogs_extra_bridge::FontFileProviderBridge;
 use crate::media::PickKind;
 use crate::{AppError, EditorApp};
-use ass_core::ScriptFile;
+use ass_core::{EditCommand, ScriptFile};
 use document::{CommitType, DiskStamp, DocumentController};
-use fonts::{CollectorAction, CollectorLogSeverity, run_fonts_collector_localized};
+use fonts::{
+    CollectorAction, CollectorLogSeverity, FontFileProvider, FontProvider as CoreFontProvider,
+    FontSpec, run_fonts_collector_localized,
+};
 use i18n_catalog::{Catalog, Locale};
 use mkv_import::{MultiTrackMode, TrackPickerModel, import_tracks};
 use mkv_subs::list_tracks;
 use script_props::{ScriptProperties, YCbCrMatrix};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use subtitle_formats::{
     OpenOptions, SubtitleFormat, SubtitleFormatError, WriteOptions, open_subtitle_bytes,
     write_subtitle_bytes,
@@ -349,6 +354,53 @@ pub fn open_subtitle_any_format_with_options(
     Ok(())
 }
 
+fn validate_or_decode_zero_event_ass(
+    app: &EditorApp,
+    bytes: &[u8],
+) -> Result<Option<(&'static str, String)>, AppError> {
+    if let Some((enc_name, decoded)) = crate::dialogs_extra_bridge::detect_bomless_utf16(bytes) {
+        if !decoded.trim().is_empty()
+            && !crate::dialogs_extra_bridge::looks_like_ass_or_ssa(&decoded)
+        {
+            return Err(AppError::Document(
+                app.shell
+                    .catalog
+                    .get("err-invalid-ass-ssa")
+                    .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                    .to_owned(),
+            ));
+        }
+        return Ok(Some((enc_name, decoded)));
+    }
+    let (decoded_raw, is_utf16_bom) = if bytes.starts_with(&[0xFF, 0xFE]) {
+        (
+            crate::dialogs_extra_bridge::decode_with_encoding_fallback(bytes, "UTF-16LE"),
+            true,
+        )
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        (
+            crate::dialogs_extra_bridge::decode_with_encoding_fallback(bytes, "UTF-16BE"),
+            true,
+        )
+    } else {
+        (String::from_utf8_lossy(bytes).into_owned(), false)
+    };
+    let is_binary = !is_utf16_bom
+        && bytes
+            .iter()
+            .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B)));
+    if is_binary || !crate::dialogs_extra_bridge::looks_like_ass_or_ssa(&decoded_raw) {
+        return Err(AppError::Document(
+            app.shell
+                .catalog
+                .get("err-invalid-ass-ssa")
+                .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                .to_owned(),
+        ));
+    }
+    Ok(None)
+}
+
 fn open_subtitle_any_format_inner(
     app: &mut EditorApp,
     path: &Path,
@@ -400,28 +452,19 @@ fn open_subtitle_any_format_inner(
                 if matches!(opened.format, SubtitleFormat::Ass | SubtitleFormat::Ssa)
                     && opened.script.events().count() == 0
                     && !bytes.is_empty()
+                    && let Some((enc_name, decoded)) =
+                        validate_or_decode_zero_event_ass(app, &bytes)?
                 {
-                    let raw = String::from_utf8_lossy(&bytes);
-                    let is_binary = !bytes.starts_with(&[0xFF, 0xFE])
-                        && !bytes.starts_with(&[0xFE, 0xFF])
-                        && bytes.iter().any(|&b| {
-                            b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x1B))
-                        });
-                    let looks_like_ass = raw.contains("[Script Info]")
-                        || raw.contains("[V4+ Styles]")
-                        || raw.contains("[V4 Styles]")
-                        || raw.contains("[Events]")
-                        || raw.contains("Dialogue:")
-                        || raw.contains("Comment:");
-                    if is_binary || !looks_like_ass {
-                        return Err(AppError::Document(
-                            app.shell
-                                .catalog
-                                .get("err-invalid-ass-ssa")
-                                .unwrap_or("Not a valid ASS/SSA subtitle file.")
-                                .to_owned(),
-                        ));
-                    }
+                    let parsed = ass_core::parse_ass(&decoded).value;
+                    apply_opened_subtitle_script(
+                        app,
+                        path,
+                        stamp,
+                        parsed,
+                        SubtitleFormat::Ass,
+                        enc_name,
+                    );
+                    return Ok(true);
                 }
                 (opened.script, opened.format, opened.detected_encoding)
             }
@@ -516,6 +559,25 @@ pub fn save_subtitle_any_format(
     save_subtitle_any_format_for(app, dest, encoding, false, None)
 }
 
+fn map_write_subtitle_error(catalog: &Catalog, err: &SubtitleFormatError) -> AppError {
+    match err {
+        SubtitleFormatError::UnmappableCharacters { encoding } => {
+            let mut msg = String::new();
+            if !catalog.format_into(
+                "err-subtitle-unmappable-encoding",
+                &[("encoding", encoding.as_str())],
+                &mut msg,
+            ) {
+                msg = format!(
+                    "Cannot save in {encoding}: some characters cannot be represented in this encoding. Please save using UTF-8 instead."
+                );
+            }
+            AppError::Document(msg)
+        }
+        other => AppError::Document(other.to_string()),
+    }
+}
+
 /// Saves or exports either the main script (`is_second == false`) or the second subtitle
 /// (`is_second == true`) in any supported format, preserving ASS in memory and dirty state when
 /// writing a non-ASS format.
@@ -527,12 +589,27 @@ pub fn save_subtitle_any_format_for(
     microdvd_fps: Option<f64>,
 ) -> Result<(), AppError> {
     let fmt = SubtitleFormat::from_path(dest).unwrap_or(SubtitleFormat::Ass);
+    if is_second
+        && fmt == SubtitleFormat::Ass
+        && encoding.eq_ignore_ascii_case("UTF-8")
+        && app
+            .second_sub
+            .as_ref()
+            .is_some_and(|s| s.mode == second_sub::SecondSubMode::Editable)
+    {
+        app.save_second_subtitle_as(dest)?;
+        if let Some(ref sec) = app.second_sub {
+            app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+        }
+        app.shell.record_recent_file(dest.to_path_buf());
+        return Ok(());
+    }
     let opts = WriteOptions {
         encoding: encoding.to_owned(),
         microdvd_fps: microdvd_fps.unwrap_or(23.976),
     };
     let bytes = if is_second {
-        let sec = app.second_sub.as_ref().ok_or_else(|| {
+        let sec = app.second_sub.as_mut().ok_or_else(|| {
             AppError::Document(
                 app.shell
                     .catalog
@@ -541,23 +618,37 @@ pub fn save_subtitle_any_format_for(
                     .to_owned(),
             )
         })?;
+        sec.doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
         write_subtitle_bytes(sec.doc.script(), fmt, &opts)
-            .map_err(|e| AppError::Document(e.to_string()))?
+            .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?
     } else {
+        app.shell
+            .doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
         write_subtitle_bytes(app.shell.doc.script(), fmt, &opts)
-            .map_err(|e| AppError::Document(e.to_string()))?
+            .map_err(|e| map_write_subtitle_error(&app.shell.catalog, &e))?
     };
     autosave::write_atomic(dest, &bytes).map_err(|e| AppError::Autosave(e.to_string()))?;
+    let stamp = fs::metadata(dest)
+        .ok()
+        .map(|m| DiskStamp::from_metadata(&m));
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
+                sec.doc.mark_saved_at(dest, encoding, stamp);
                 sec.path = Some(dest.to_path_buf());
+                app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
             }
         } else {
+            app.shell.doc.mark_saved_at(dest, encoding, stamp);
             app.current_path = Some(dest.to_path_buf());
             if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
                 name.clone_into(&mut app.shell.script_name);
             }
+            app.acquire_session_lock_for_current_doc();
         }
     }
     app.shell.record_recent_file(dest.to_path_buf());
@@ -659,12 +750,21 @@ pub fn persist_live_settings_and_spawn_new_window(app: &mut EditorApp) -> Result
     let exe = std::env::current_exe()?;
     let (settings_path, base, live) = app.prepare_new_window_settings_snapshot();
     if let Some(path) = settings_path {
-        std::thread::Builder::new()
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
             .name("hlouis-new-window".to_owned())
             .spawn(move || {
-                let _ = settings::merge_settings_file(&path, &base, &live);
-                let _ = std::process::Command::new(exe).spawn();
+                let res = settings::merge_settings_file(&path, &base, &live)
+                    .map_err(|e| format!("Failed to persist settings for new window: {e}"))
+                    .and_then(|()| {
+                        std::process::Command::new(&exe)
+                            .spawn()
+                            .map(|_| ())
+                            .map_err(|e| format!("Failed to spawn new window: {e}"))
+                    });
+                let _ = tx.send(res);
             })?;
+        app.transport.new_window_launchers.push((rx, handle));
     } else {
         let _child = std::process::Command::new(exe).spawn()?;
     }
@@ -741,82 +841,417 @@ pub(crate) fn on_video_attached(app: &mut EditorApp) {
 
 /// Polls any background MKV subtitle stream probe result without blocking the UI thread.
 pub(crate) fn poll_video_sub_probe(app: &mut EditorApp) {
-    let Some(vpath) = app.video_path.as_ref() else {
-        return;
-    };
-    if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.try_lock()
-        && let Some(idx) = slot.iter().position(|(p, _)| p == vpath)
-    {
-        match slot[idx].1.try_recv() {
-            Ok(has_subs) => {
-                app.shell.file_menu.video_has_subtitles = has_subs;
-                slot.swap_remove(idx);
+    if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.try_lock() {
+        let Some(vpath) = app.video_path.as_ref() else {
+            slot.clear();
+            return;
+        };
+        slot.retain(|(p, _)| p == vpath);
+        if let Some(idx) = slot.iter().position(|(p, _)| p == vpath) {
+            match slot[idx].1.try_recv() {
+                Ok(has_subs) => {
+                    app.shell.file_menu.video_has_subtitles = has_subs;
+                    slot.swap_remove(idx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    slot.swap_remove(idx);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                slot.swap_remove(idx);
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 }
 
-fn run_fonts_collector_action(app: &mut EditorApp) -> Result<(), AppError> {
-    let mode = app.shell.fonts_check.mode;
+pub(crate) fn clear_video_sub_probes() {
+    if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.try_lock() {
+        slot.clear();
+    }
+}
+
+pub(crate) struct FontsCollectProgress {
+    pub fraction: f32,
+    pub status: String,
+}
+
+pub(crate) struct FontsCollectOutcome {
+    pub report: fonts::FontCheckReport,
+    pub log_lines: Vec<FontsLogLine>,
+    pub attached_fonts: Vec<(String, Vec<u8>)>,
+    pub output_dir: Option<String>,
+    pub cancelled: bool,
+}
+
+pub(crate) struct FontsCollectJob {
+    pub cancel: Arc<AtomicBool>,
+    pub progress_rx: mpsc::Receiver<FontsCollectProgress>,
+    pub done_rx: mpsc::Receiver<Result<FontsCollectOutcome, String>>,
+}
+
+struct SnapshotFontProvider {
+    available: HashSet<String>,
+    missing_glyphs_map: BTreeMap<(String, u16, bool), Vec<char>>,
+    files_map: HashMap<(String, u16, bool), Vec<PathBuf>>,
+}
+
+impl CoreFontProvider for SnapshotFontProvider {
+    fn has_font(&self, spec: &FontSpec) -> bool {
+        self.available.contains(&spec.family.to_ascii_lowercase())
+    }
+
+    fn missing_glyphs(&self, spec: &FontSpec, _glyphs: &BTreeSet<char>) -> Vec<char> {
+        self.missing_glyphs_map
+            .get(&(spec.family.to_ascii_lowercase(), spec.weight, spec.italic))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl FontFileProvider for SnapshotFontProvider {
+    fn font_files(&self, spec: &FontSpec) -> Vec<PathBuf> {
+        self.files_map
+            .get(&(spec.family.to_ascii_lowercase(), spec.weight, spec.italic))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+fn build_snapshot_font_provider(
+    script: &ScriptFile,
+    provider: &dyn crate::media::FontProvider,
+) -> (SnapshotFontProvider, fonts::FontCheckReport) {
+    let provider_bridge = FontFileProviderBridge(provider);
+    let pre_report = fonts::check_fonts(script, &provider_bridge);
+    let mut available = HashSet::new();
+    let mut missing_glyphs_map = BTreeMap::new();
+    let mut files_map = HashMap::new();
+    for used in &pre_report.used_fonts {
+        let key = (
+            used.spec.family.to_ascii_lowercase(),
+            used.spec.weight,
+            used.spec.italic,
+        );
+        if provider_bridge.has_font(&used.spec) {
+            available.insert(key.0.clone());
+        }
+        let paths = provider_bridge.font_files(&used.spec);
+        files_map.insert(key, paths);
+    }
+    for mg in &pre_report.missing_glyphs {
+        if !mg.missing.is_empty() {
+            let key = (
+                mg.spec.family.to_ascii_lowercase(),
+                mg.spec.weight,
+                mg.spec.italic,
+            );
+            missing_glyphs_map.insert(key, mg.missing.clone());
+        }
+    }
+    (
+        SnapshotFontProvider {
+            available,
+            missing_glyphs_map,
+            files_map,
+        },
+        pre_report,
+    )
+}
+
+fn run_standard_fonts_collect(
+    mode: FontsCollectorMode,
+    script: &ScriptFile,
+    snapshot_provider: &SnapshotFontProvider,
+    dest_opt: Option<&Path>,
+    script_path: Option<&Path>,
+    is_vi: bool,
+) -> Result<FontsCollectOutcome, String> {
     let action = match mode {
         FontsCollectorMode::CheckOnly => CollectorAction::CheckOnly,
         FontsCollectorMode::CopyToFolder => CollectorAction::CopyToFolder,
+        FontsCollectorMode::SymlinkToFolder => CollectorAction::SymlinkToFolder,
         FontsCollectorMode::CopyToScriptFolder => CollectorAction::CopyToScriptFolder,
         FontsCollectorMode::CopyToZip => CollectorAction::CopyToZip,
         FontsCollectorMode::AttachToSubtitles => CollectorAction::AttachToSubtitles,
     };
-    let dest_str = app.shell.fonts_check.destination.trim().to_owned();
-    let dest_opt = (!dest_str.is_empty()).then(|| Path::new(dest_str.as_str()));
-    let script_path = app.current_path.as_deref();
-    let provider = FontFileProviderBridge(app.fonts.as_ref());
-    let is_vi = app.shell.catalog.locale() == Locale::Vi;
     let res = run_fonts_collector_localized(
-        app.shell.doc.script(),
-        &provider,
+        script,
+        snapshot_provider,
         action,
         dest_opt,
         script_path,
         is_vi,
     )
-    .map_err(|e| AppError::Document(e.to_string()))?;
-
-    app.shell.fonts_check.log_lines = res
+    .map_err(|err| err.to_string())?;
+    let out_dir = match mode {
+        FontsCollectorMode::CopyToFolder | FontsCollectorMode::SymlinkToFolder => {
+            dest_opt.map(|p| p.to_string_lossy().into_owned())
+        }
+        FontsCollectorMode::CopyToScriptFolder => script_path
+            .and_then(Path::parent)
+            .map(|p| p.to_string_lossy().into_owned()),
+        FontsCollectorMode::CopyToZip => res
+            .zip_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|p| p.to_string_lossy().into_owned()),
+        _ => None,
+    };
+    let mut log_lines: Vec<FontsLogLine> = res
         .log
-        .iter()
+        .into_iter()
         .map(|entry| FontsLogLine {
-            text: entry.message.clone(),
+            text: entry.message,
             is_error: entry.severity != CollectorLogSeverity::Info,
         })
         .collect();
-    app.shell.fonts_check.report = Some(res.report);
-
-    if action == CollectorAction::AttachToSubtitles && !res.attached_fonts.is_empty() {
-        for (filename, bytes) in &res.attached_fonts {
-            let cmd = build_attach_command(
-                app.shell.doc.script(),
-                AttachmentKind::Font,
-                filename,
-                bytes,
+    let unused_styles = styles_catalog::find_unused_styles(script);
+    if !unused_styles.is_empty() {
+        let cat = Catalog::for_locale(if is_vi { Locale::Vi } else { Locale::En });
+        let count_str = unused_styles.len().to_string();
+        let joined = unused_styles.join(", ");
+        let mut msg = String::new();
+        if !cat.format_into(
+            "dlg-fonts-unused-styles",
+            &[("count", count_str.as_str()), ("styles", joined.as_str())],
+            &mut msg,
+        ) {
+            msg = format!(
+                "Unused styles in script ({}): {joined}",
+                unused_styles.len()
             );
-            app.commit_and_sync(
-                &format!("attach font {filename}"),
-                cmd,
-                CommitType::ATTACHMENTS,
-            )?;
         }
+        log_lines.push(FontsLogLine {
+            text: msg,
+            is_error: false,
+        });
     }
-    let done_msg = app
+    Ok(FontsCollectOutcome {
+        report: res.report,
+        log_lines,
+        attached_fonts: res.attached_fonts,
+        output_dir: out_dir,
+        cancelled: false,
+    })
+}
+
+fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
+    app.shell
+        .doc
+        .flush_amend()
+        .map_err(|e| AppError::Document(e.to_string()))?;
+    let mode = app.shell.fonts_check.mode;
+    let dest_str = app.shell.fonts_check.destination.trim().to_owned();
+    let script_path = app.current_path.clone();
+    if matches!(
+        mode,
+        FontsCollectorMode::CopyToFolder
+            | FontsCollectorMode::CopyToZip
+            | FontsCollectorMode::SymlinkToFolder
+    ) && dest_str.is_empty()
+    {
+        return Err(AppError::Document(
+            app.shell
+                .catalog
+                .get("err-fonts-missing-dest")
+                .unwrap_or("Please select a destination folder or file.")
+                .to_owned(),
+        ));
+    }
+    if mode == FontsCollectorMode::CopyToScriptFolder && script_path.is_none() {
+        return Err(AppError::Document(
+            app.shell
+                .catalog
+                .get("err-fonts-script-unsaved")
+                .unwrap_or("Please save the subtitle script before collecting to script folder.")
+                .to_owned(),
+        ));
+    }
+
+    let script = app.shell.doc.script().clone();
+    let (snapshot_provider, pre_report) = build_snapshot_font_provider(&script, app.fonts.as_ref());
+    let is_vi = app.shell.catalog.locale() == Locale::Vi;
+
+    app.shell.fonts_check.running = true;
+    app.shell.fonts_check.cancel_requested = false;
+    app.shell.fonts_check.progress = 0.0;
+    let collecting_status = app
         .shell
         .catalog
-        .get("status-fonts-collector-done")
-        .unwrap_or("Fonts Collector completed.")
+        .get("dlg-fonts-collecting")
+        .unwrap_or("Collecting fonts...")
         .to_owned();
-    app.notify_status(done_msg);
+    app.shell
+        .fonts_check
+        .progress_status
+        .clone_from(&collecting_status);
+    app.shell.fonts_check.log_lines.clear();
+    app.shell.fonts_check.report = None;
+    app.shell.fonts_check.bump_generation();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
+    let (progress_tx, progress_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+
+    std::thread::Builder::new()
+        .name("hlouis-fonts-collector".to_owned())
+        .spawn(move || {
+            let dest_opt = (!dest_str.is_empty()).then(|| PathBuf::from(&dest_str));
+            let res = if worker_cancel.load(Ordering::Relaxed) {
+                Ok(FontsCollectOutcome {
+                    report: pre_report,
+                    log_lines: Vec::new(),
+                    attached_fonts: Vec::new(),
+                    output_dir: None,
+                    cancelled: true,
+                })
+            } else {
+                let _ = progress_tx.send(FontsCollectProgress {
+                    fraction: 0.25,
+                    status: collecting_status,
+                });
+                let out = run_standard_fonts_collect(
+                    mode,
+                    &script,
+                    &snapshot_provider,
+                    dest_opt.as_deref(),
+                    script_path.as_deref(),
+                    is_vi,
+                )
+                .map(|mut outcome| {
+                    outcome.cancelled = worker_cancel.load(Ordering::Relaxed);
+                    outcome
+                });
+                let _ = progress_tx.send(FontsCollectProgress {
+                    fraction: 1.0,
+                    status: String::new(),
+                });
+                out
+            };
+            let _ = done_tx.send(res);
+        })?;
+
+    app.transport.fonts_collect_job = Some(FontsCollectJob {
+        cancel,
+        progress_rx,
+        done_rx,
+    });
     Ok(())
+}
+
+pub(crate) fn poll_fonts_collector(app: &mut EditorApp) {
+    let Some(ref job) = app.transport.fonts_collect_job else {
+        return;
+    };
+    if app.shell.fonts_check.cancel_requested {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
+    while let Ok(p) = job.progress_rx.try_recv() {
+        app.shell.fonts_check.progress = p.fraction;
+        app.shell.fonts_check.progress_status = p.status;
+        app.shell.fonts_check.bump_generation();
+    }
+    match job.done_rx.try_recv() {
+        Ok(res) => {
+            app.transport.fonts_collect_job = None;
+            app.shell.fonts_check.running = false;
+            app.shell.fonts_check.cancel_requested = false;
+            match res {
+                Ok(out) => {
+                    app.shell.fonts_check.progress = 1.0;
+                    app.shell.fonts_check.progress_status.clear();
+                    app.shell.fonts_check.log_lines = out.log_lines;
+                    app.shell.fonts_check.report = Some(out.report);
+                    if out.output_dir.is_some() {
+                        app.shell.fonts_check.last_output_dir = out.output_dir;
+                    }
+                    if out.cancelled {
+                        let msg = app
+                            .shell
+                            .catalog
+                            .get("status-fonts-collector-cancelled")
+                            .unwrap_or("Fonts Collector cancelled.")
+                            .to_owned();
+                        app.shell.fonts_check.log_lines.push(FontsLogLine {
+                            text: msg.clone(),
+                            is_error: false,
+                        });
+                        app.notify_status(msg);
+                    } else {
+                        if !out.attached_fonts.is_empty() {
+                            let cmds: Vec<EditCommand> = out
+                                .attached_fonts
+                                .iter()
+                                .map(|(filename, bytes)| {
+                                    build_attach_command(
+                                        app.shell.doc.script(),
+                                        AttachmentKind::Font,
+                                        filename,
+                                        bytes,
+                                    )
+                                })
+                                .collect();
+                            let count = cmds.len();
+                            if let Err(err) = app.commit_and_sync(
+                                &format!("attach {count} font(s)"),
+                                EditCommand::Batch(cmds),
+                                CommitType::ATTACHMENTS,
+                            ) {
+                                app.notify_error(err.to_string());
+                            }
+                        }
+                        let done_msg = app
+                            .shell
+                            .catalog
+                            .get("status-fonts-collector-done")
+                            .unwrap_or("Fonts Collector completed.")
+                            .to_owned();
+                        app.notify_status(done_msg);
+                    }
+                    app.shell.fonts_check.bump_generation();
+                }
+                Err(err) => {
+                    app.shell.fonts_check.log_lines.push(FontsLogLine {
+                        text: err.clone(),
+                        is_error: true,
+                    });
+                    app.shell.fonts_check.bump_generation();
+                    app.notify_error(err);
+                }
+            }
+        }
+        Err(mpsc::TryRecvError::Empty) => {}
+        Err(mpsc::TryRecvError::Disconnected) => {
+            app.transport.fonts_collect_job = None;
+            app.shell.fonts_check.running = false;
+        }
+    }
+}
+
+fn open_folder_in_explorer(dir: &str) {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let target = PathBuf::from(trimmed);
+        let _ = std::thread::Builder::new()
+            .name("hlouis-open-folder".to_owned())
+            .spawn(move || {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&target)
+                    .spawn();
+            });
+    }
+    #[cfg(not(windows))]
+    {
+        let target = PathBuf::from(trimmed);
+        let _ = std::thread::Builder::new()
+            .name("hlouis-open-folder".to_owned())
+            .spawn(move || {
+                let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
+            });
+    }
 }
 
 /// Executes append-only File menu host commands queued by `ui-shell`.
@@ -852,12 +1287,16 @@ pub(crate) fn run_file_menu_host_command(
             }
         }
         "file/unsaved/save_and_continue" => {
-            let saved = if crate::second_sub_bridge::edit_target_is_second(app) {
-                app.save_second_subtitle_or_save_as()?
-            } else {
-                app.save_or_save_as()?
-            };
-            if !saved {
+            if app.shell.doc.is_dirty() && !app.save_or_save_as()? {
+                app.shell.file_menu.pending_unsaved_action = None;
+                return Ok(());
+            }
+            if app
+                .second_sub
+                .as_ref()
+                .is_some_and(second_sub::SecondSubController::has_unsaved_changes)
+                && !app.save_second_subtitle_or_save_as()?
+            {
                 app.shell.file_menu.pending_unsaved_action = None;
                 return Ok(());
             }
@@ -981,16 +1420,37 @@ pub(crate) fn run_file_menu_host_command(
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         "file/fonts_collector/start" => {
-            if let Err(err) = run_fonts_collector_action(app) {
+            if let Err(err) = start_background_fonts_collect(app) {
+                app.shell.fonts_check.running = false;
                 app.shell.fonts_check.log_lines.push(FontsLogLine {
                     text: err.to_string(),
                     is_error: true,
                 });
+                app.shell.fonts_check.bump_generation();
                 app.notify_error(err.to_string());
             }
         }
+        "file/fonts_collector/cancel" => {
+            app.shell.fonts_check.cancel_requested = true;
+            if let Some(ref job) = app.transport.fonts_collect_job {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        "file/fonts_collector/open_dest" => {
+            if let Some(dir) = app
+                .shell
+                .fonts_check
+                .resolved_output_folder()
+                .map(str::to_owned)
+            {
+                open_folder_in_explorer(&dir);
+            }
+        }
         "file/fonts_collector/browse" => {
-            if app.shell.fonts_check.mode == FontsCollectorMode::CopyToFolder {
+            if matches!(
+                app.shell.fonts_check.mode,
+                FontsCollectorMode::CopyToFolder | FontsCollectorMode::SymlinkToFolder
+            ) {
                 let title = app
                     .shell
                     .catalog

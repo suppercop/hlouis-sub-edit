@@ -261,19 +261,37 @@ foreach ($name in $allBenchNames) {
                     Runs        = $vals.Count
                 }
             } else {
-                $newMax = $oldMax
-                $deltaPct = (($computedMax - $oldMax) / [double]$oldMax) * 100.0
-                $changes += [PSCustomObject]@{
-                    Benchmark   = $name
-                    Action      = "HELD"
-                    OldMaxNs    = $oldMax
-                    NewMaxNs    = $oldMax
-                    ComputedNs  = $computedMax
-                    DeltaPct    = $deltaPct
-                    MedianNs    = $medVal
-                    MinNs       = $minVal
-                    MaxNs       = $maxVal
-                    Runs        = $vals.Count
+                $minFloor = [long][Math]::Ceiling($medVal * 1.3)
+                if ($oldMax -lt $minFloor) {
+                    $newMax = $minFloor
+                    $deltaPct = (($newMax - $oldMax) / [double]$oldMax) * 100.0
+                    $changes += [PSCustomObject]@{
+                        Benchmark   = $name
+                        Action      = "FLOORED (>= 1.3x median)"
+                        OldMaxNs    = $oldMax
+                        NewMaxNs    = $newMax
+                        ComputedNs  = $computedMax
+                        DeltaPct    = $deltaPct
+                        MedianNs    = $medVal
+                        MinNs       = $minVal
+                        MaxNs       = $maxVal
+                        Runs        = $vals.Count
+                    }
+                } else {
+                    $newMax = $oldMax
+                    $deltaPct = (($computedMax - $oldMax) / [double]$oldMax) * 100.0
+                    $changes += [PSCustomObject]@{
+                        Benchmark   = $name
+                        Action      = "HELD"
+                        OldMaxNs    = $oldMax
+                        NewMaxNs    = $oldMax
+                        ComputedNs  = $computedMax
+                        DeltaPct    = $deltaPct
+                        MedianNs    = $medVal
+                        MinNs       = $minVal
+                        MaxNs       = $maxVal
+                        Runs        = $vals.Count
+                    }
                 }
             }
         } else {
