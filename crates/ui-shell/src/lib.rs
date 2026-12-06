@@ -49,7 +49,7 @@ use timing_controller::{
 use toolbar::ToolbarStripCache;
 use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel_with_snap};
 use ui_dialogs::kanji_timer::KanjiTimerInputLine;
-use ui_dialogs::{ActiveDialog, DialogAction, DialogHostState, show_active_dialog};
+use ui_dialogs::{ActiveDialog, DialogAction, DialogHostState, TrackerTab, show_active_dialog};
 use ui_dialogs_extra::{
     AttachmentsAction, AttachmentsDialogState, ChooseEncodingAction, ChooseEncodingState,
     DummyVideoAction, DummyVideoConfig, DummyVideoDialogState, ExportDialogAction,
@@ -272,6 +272,10 @@ pub struct AppShell {
     pub automation_script_action_id: Option<String>,
     /// True strictly on frames when the Automation dropdown menu is open (drives lazy load/validation).
     pub automation_menu_opened_this_frame: bool,
+    /// Cached `(commit_id, has_karaoke_templates)` check for `Automation -> Apply Karaoke Template...`.
+    kara_tpl_cache: Option<(u64, bool)>,
+    /// Cached FNV-1a signature for Tab 2 live AE/Mocha motion data parsing.
+    last_motion_parse_key: Option<(u64, u64)>,
 }
 
 /// Discovered Automation 4 Lua macro entry displayed dynamically in the Automation menu.
@@ -281,6 +285,7 @@ pub struct AutomationMenuEntry {
     pub menu_path: String,
     pub description: String,
     pub enabled: bool,
+    pub is_bundled: bool,
 }
 
 struct ShellInitParts {
@@ -438,6 +443,8 @@ impl AppShell {
             pending_automation_lua_submit: None,
             automation_script_action_id: None,
             automation_menu_opened_this_frame: false,
+            kara_tpl_cache: None,
+            last_motion_parse_key: None,
             cached_layout: None,
             cached_active_timing: None,
             active_timing_lookups: 0,
@@ -1689,6 +1696,56 @@ impl AppShell {
                 self.dialogs.kara_code_count = code_cnt;
                 self.dialogs.open = Some(ActiveDialog::KaraokeTemplater);
             }
+            "automation/kara_templater/apply" => {
+                self.pending_commands
+                    .push("automation/kara_templater/apply".to_owned());
+            }
+            "automation/auto_leadin"
+            | "automation/clean_tags"
+            | "automation/select_overlaps"
+            | "automation/strip_tags" => {
+                self.run_automation_builtin_command(cmd_id);
+            }
+            "automation/fadeworks" => {
+                self.dialogs.fadeworks_fps = self.effective_video_fps();
+                self.dialogs.open = Some(ActiveDialog::FadeWorks);
+            }
+            "automation/blur_glow" => {
+                self.dialogs.video_loaded = self.playback.is_some();
+                self.dialogs.open = Some(ActiveDialog::BlurGlow);
+            }
+            "automation/motion_tracker" => {
+                self.dialogs.video_loaded = self.playback.is_some();
+                self.dialogs.motion_tracker.total_frames = self.loaded_video_frames;
+                let cur = self
+                    .playback
+                    .as_ref()
+                    .map_or(0, PlaybackController::current_frame);
+                self.dialogs.motion_tracker.current_frame = cur;
+                if self.dialogs.motion_tracker.end_frame == 0 && self.loaded_video_frames > 0 {
+                    self.dialogs.motion_tracker.end_frame = self.loaded_video_frames - 1;
+                }
+                if self.dialogs.motion_tracker.tracked_poses.is_empty() {
+                    self.dialogs.motion_tracker.ref_frame = cur;
+                    let vw = self.video.display.video_w.max(1.0);
+                    let vh = self.video.display.video_h.max(1.0);
+                    if vw > 4.0 && vh > 4.0 {
+                        let x0 = vw * 0.25;
+                        let x1 = vw * 0.75;
+                        let y0 = vh * 0.25;
+                        let y1 = vh * 0.75;
+                        self.dialogs.motion_tracker.region_quad =
+                            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                    }
+                }
+                self.dialogs.open = Some(ActiveDialog::MotionTracker);
+            }
+            "automation/clip_shape" => {
+                self.dialogs.open = Some(ActiveDialog::ClipShape);
+            }
+            "automation/svg_import" => {
+                self.dialogs.open = Some(ActiveDialog::SvgImport);
+            }
             "app/display/full" => self.layout_state.mode = ViewMode::Full,
             "app/display/standard" => self.layout_state.mode = ViewMode::VideoAndSubs,
             "app/display/audio_subs" => self.layout_state.mode = ViewMode::AudioAndSubs,
@@ -1915,13 +1972,13 @@ impl AppShell {
 
         // Single merged input pass: collect OS drag-and-drop files AND keyboard/clipboard events
         // in one lock acquisition, exiting early on idle frames.
+        if let Some(copy_txt) = self.pending_copy_text.take() {
+            ui.ctx().copy_text(copy_txt);
+        }
         let handle_hotkeys = self.dialogs.open.is_none()
             && self.file_menu.modal.is_none()
             && !self.command_palette_open
             && !self.external_modal_open;
-        if handle_hotkeys && let Some(copy_txt) = self.pending_copy_text.take() {
-            ui.ctx().copy_text(copy_txt);
-        }
         let mut pressed = [(egui::Modifiers::NONE, Key::Space); 8];
         let mut n_pressed = 0usize;
         let mut saw_copy = false;
@@ -2219,6 +2276,7 @@ impl AppShell {
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(2)))
             .show(ui, |ui| {
+                self.sync_motion_tracker_live_state();
                 let avail = ui.available_rect_before_wrap();
                 let avail_w = avail.width().max(320.0);
                 let avail_h = avail.height().max(240.0);
@@ -2738,34 +2796,42 @@ impl AppShell {
                     .default_size(Vec2::new(dv.w.min(640.0), dv.h.min(380.0)))
                     .resizable(true)
                     .show(ui.ctx(), |ui| {
-                        ui.add_enabled_ui(!modal_blocking, |ui| {
-                            if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
-                                let act = show_video_panel(
-                                    ui,
-                                    &mut self.video,
-                                    vs,
-                                    pb,
-                                    clock,
-                                    &pal,
-                                    &self.catalog,
-                                );
-                                self.on_video_panel_action(act, clock);
-                                if let Some(pb) = self.playback.as_mut()
-                                    && pb.commit_scrub(clock).is_some()
+                        ui.add_enabled_ui(
+                            !modal_blocking
+                                || (matches!(self.dialogs.open, Some(ActiveDialog::MotionTracker))
+                                    && self.dialogs.motion_tracker.active_tab
+                                        == TrackerTab::VideoTrack),
+                            |ui| {
+                                if let (Some(vs), Some(pb)) =
+                                    (video_supplier, self.playback.as_mut())
                                 {
-                                    self.audio.video_marker_ms = Some(pb.current_time_ms());
-                                    ui.ctx().request_repaint();
-                                }
-                            } else {
-                                ui.centered_and_justified(|ui| {
-                                    ui.label(
-                                        self.catalog
-                                            .get("video-no-video")
-                                            .unwrap_or("No video loaded"),
+                                    let act = show_video_panel(
+                                        ui,
+                                        &mut self.video,
+                                        vs,
+                                        pb,
+                                        clock,
+                                        &pal,
+                                        &self.catalog,
                                     );
-                                });
-                            }
-                        });
+                                    self.on_video_panel_action(act, clock);
+                                    if let Some(pb) = self.playback.as_mut()
+                                        && pb.commit_scrub(clock).is_some()
+                                    {
+                                        self.audio.video_marker_ms = Some(pb.current_time_ms());
+                                        ui.ctx().request_repaint();
+                                    }
+                                } else {
+                                    ui.centered_and_justified(|ui| {
+                                        ui.label(
+                                            self.catalog
+                                                .get("video-no-video")
+                                                .unwrap_or("No video loaded"),
+                                        );
+                                    });
+                                }
+                            },
+                        );
                     });
                 if !detached_open && !modal_blocking {
                     self.layout_state.detached_video.detached = false;
@@ -2808,36 +2874,44 @@ impl AppShell {
                             }
                         });
                         egui::CentralPanel::default().show(vp_ui, |ui| {
-                            ui.add_enabled_ui(!modal_blocking, |ui| {
-                                if let (Some(vs), Some(pb)) =
-                                    (video_supplier, self.playback.as_mut())
-                                {
-                                    let act = show_video_panel(
-                                        ui,
-                                        &mut self.video,
-                                        vs,
-                                        pb,
-                                        clock,
-                                        &pal,
-                                        &self.catalog,
-                                    );
-                                    self.on_video_panel_action(act, clock);
-                                    if let Some(pb) = self.playback.as_mut()
-                                        && pb.commit_scrub(clock).is_some()
+                            ui.add_enabled_ui(
+                                !modal_blocking
+                                    || (matches!(
+                                        self.dialogs.open,
+                                        Some(ActiveDialog::MotionTracker)
+                                    ) && self.dialogs.motion_tracker.active_tab
+                                        == TrackerTab::VideoTrack),
+                                |ui| {
+                                    if let (Some(vs), Some(pb)) =
+                                        (video_supplier, self.playback.as_mut())
                                     {
-                                        self.audio.video_marker_ms = Some(pb.current_time_ms());
-                                        scrub_committed = true;
-                                    }
-                                } else {
-                                    ui.centered_and_justified(|ui| {
-                                        ui.label(
-                                            self.catalog
-                                                .get("video-no-video")
-                                                .unwrap_or("No video loaded"),
+                                        let act = show_video_panel(
+                                            ui,
+                                            &mut self.video,
+                                            vs,
+                                            pb,
+                                            clock,
+                                            &pal,
+                                            &self.catalog,
                                         );
-                                    });
-                                }
-                            });
+                                        self.on_video_panel_action(act, clock);
+                                        if let Some(pb) = self.playback.as_mut()
+                                            && pb.commit_scrub(clock).is_some()
+                                        {
+                                            self.audio.video_marker_ms = Some(pb.current_time_ms());
+                                            scrub_committed = true;
+                                        }
+                                    } else {
+                                        ui.centered_and_justified(|ui| {
+                                            ui.label(
+                                                self.catalog
+                                                    .get("video-no-video")
+                                                    .unwrap_or("No video loaded"),
+                                            );
+                                        });
+                                    }
+                                },
+                            );
                         });
                     });
                 if scrub_committed {
@@ -3397,15 +3471,140 @@ impl AppShell {
         }
     }
 
+    fn sync_motion_tracker_live_state(&mut self) {
+        if self.dialogs.open != Some(ActiveDialog::MotionTracker) {
+            self.video.tracker_overlay = None;
+            return;
+        }
+        let active_tab = self.dialogs.motion_tracker.active_tab;
+        if active_tab == TrackerTab::VideoTrack
+            && let Some(ref pb) = self.playback
+        {
+            let cur_f = pb.current_frame();
+            let mt = &mut self.dialogs.motion_tracker;
+            if mt.current_frame != cur_f {
+                mt.current_frame = cur_f;
+                if let Some((idx, row)) = mt
+                    .tracked_poses
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.frame == cur_f)
+                {
+                    mt.inspected_idx = idx;
+                    mt.region_quad = row.quad;
+                }
+            }
+            let tier = mt
+                .tracked_poses
+                .iter()
+                .find(|p| p.frame == cur_f && p.quad == mt.region_quad)
+                .map(|row| match row.confidence {
+                    ui_dialogs::TrackerConfidenceTier::Tracked(_) => 0,
+                    ui_dialogs::TrackerConfidenceTier::Estimated(_) => 1,
+                    ui_dialogs::TrackerConfidenceTier::Occluded => 2,
+                });
+            self.video.tracker_overlay = Some(ui_video::TrackerQuadOverlay {
+                quad: mt.region_quad,
+                confidence_tier: tier,
+            });
+        } else {
+            self.video.tracker_overlay = None;
+        }
+
+        if active_tab == TrackerTab::ImportData {
+            self.sync_motion_tracker_import_parse();
+        }
+    }
+
+    fn sync_motion_tracker_import_parse(&mut self) {
+        let fps = self.effective_video_fps();
+        let start_ms = self
+            .doc
+            .active_line()
+            .and_then(|idx| self.doc.script().events_section()?.get_event(idx))
+            .map_or(0_i64, |ev| i64::from(ev.start().as_cs()) * 10);
+        let origin_frame = self.playback.as_ref().map_or(0_u32, |pb| {
+            pb.timecodes()
+                .time_ms_to_frame(start_ms, keyframes::TimeType::Start)
+        });
+        let mt = &mut self.dialogs.motion_tracker;
+        let text_bytes = mt.paste_text.as_bytes();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in text_bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let key0 = h ^ ((text_bytes.len() as u64) << 32);
+        let key1 = fps.to_bits()
+            ^ (u64::from(origin_frame) << 32)
+            ^ start_ms.cast_unsigned().rotate_left(17);
+        if self.last_motion_parse_key != Some((key0, key1)) {
+            self.last_motion_parse_key = Some((key0, key1));
+            if mt.paste_text.trim().is_empty() {
+                mt.parsed_valid = false;
+                mt.parsed_summary = None;
+                mt.parsed_error = None;
+            } else {
+                match ui_video::visual_tools::parse_motion_data(
+                    &mt.paste_text,
+                    fps,
+                    origin_frame,
+                    start_ms,
+                ) {
+                    Ok(parsed) => {
+                        let fmt = match parsed.format {
+                            ui_video::visual_tools::MotionDataFormat::AfterEffectsTransform => {
+                                "AE Transform"
+                            }
+                            ui_video::visual_tools::MotionDataFormat::MochaCornerPin => {
+                                "Mocha Corner Pin"
+                            }
+                        };
+                        mt.parsed_valid = true;
+                        mt.parsed_error = None;
+                        mt.parsed_summary = if let (Some(w), Some(h)) =
+                            (parsed.source_width, parsed.source_height)
+                        {
+                            Some(format!(
+                                "{fmt} · {} keyframes · {:.3} fps · {w}x{h}",
+                                parsed.keyframes.len(),
+                                parsed.units_per_second
+                            ))
+                        } else {
+                            Some(format!(
+                                "{fmt} · {} keyframes · {:.3} fps",
+                                parsed.keyframes.len(),
+                                parsed.units_per_second
+                            ))
+                        };
+                    }
+                    Err(err) => {
+                        mt.parsed_valid = false;
+                        mt.parsed_summary = None;
+                        mt.parsed_error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
     fn on_video_panel_action(&mut self, action: Option<VideoPanelAction>, clock: &dyn Clock) {
         self.last_video_action = action;
-        if let Some(VideoPanelAction::SetPlaybackSpeed(speed)) = action {
-            let snapped = settings::snap_playback_speed(speed);
-            self.settings.playback_speed = snapped;
-            self.video.playback_speed = snapped;
-            if let Some(pb) = self.playback.as_mut() {
-                pb.set_speed_at(snapped, clock);
+        match action {
+            Some(VideoPanelAction::SetPlaybackSpeed(speed)) => {
+                let snapped = settings::snap_playback_speed(speed);
+                self.settings.playback_speed = snapped;
+                self.video.playback_speed = snapped;
+                if let Some(pb) = self.playback.as_mut() {
+                    pb.set_speed_at(snapped, clock);
+                }
             }
+            Some(VideoPanelAction::SignTrackerQuadEdited) => {
+                if let Some(ov) = self.video.tracker_overlay {
+                    self.dialogs.motion_tracker.region_quad = ov.quad;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3626,6 +3825,38 @@ fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl AppShell {
+    /// Returns whether the document contains at least one `template` or `mixin` comment row,
+    /// cached by document commit ID for O(1) menu queries.
+    pub fn has_karaoke_templates(&mut self) -> bool {
+        dialogs_dispatch::has_karaoke_templates_cached(&self.doc, &mut self.kara_tpl_cache)
+    }
+
+    /// Returns whether `Automation -> Automatic karaoke lead-in` can operate on the current
+    /// document and selection (zero heap allocations).
+    #[must_use]
+    pub fn can_run_auto_leadin(&self) -> bool {
+        hlouis_tools::can_run_auto_leadin(self.doc.script(), self.doc.selection())
+    }
+
+    fn effective_video_fps(&self) -> f64 {
+        let tc = self
+            .loaded_timecodes
+            .as_ref()
+            .or_else(|| self.playback.as_ref().map(PlaybackController::timecodes));
+        if let Some(tc) = tc {
+            if let Some((num, den)) = tc.cfr_rational() {
+                (num as f64) / (den.max(1) as f64)
+            } else {
+                let d = (tc.frame_to_time_ms(1, keyframes::TimeType::Exact)
+                    - tc.frame_to_time_ms(0, keyframes::TimeType::Exact))
+                .max(1) as f64;
+                1_000.0 / d
+            }
+        } else {
+            24_000.0 / 1_001.0
+        }
+    }
+
     fn sync_grid_after_structural_edit(&mut self) {
         self.grid.sync_from_script(self.doc.script());
         self.grid

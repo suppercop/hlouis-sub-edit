@@ -2,8 +2,11 @@
 
 use crate::AppShell;
 use crate::file_menu_state::UnsavedPendingAction;
-use ass_core::{EventKind, ScriptFile};
-use hlouis_tools::clean_whitespace;
+use ass_core::{EditCommand, EventKind, ScriptFile};
+use hlouis_tools::{
+    apply_auto_leadin, apply_blur_and_glow, apply_clip_shape, apply_fadeworks, clean_override_tags,
+    clean_whitespace, find_overlapping_lines, import_svg_to_ass_events, strip_override_tags,
+};
 use i18n_catalog::Locale;
 use karaskel::{TemplateKind, classify_template_effect};
 use std::collections::BTreeSet;
@@ -33,6 +36,30 @@ pub(crate) fn count_karaoke_templates(script: &ScriptFile) -> (usize, usize) {
         }
     }
     (templates, codes)
+}
+
+/// Checks whether `doc` has any `template` or `mixin` comment rows, cached by `commit_id`.
+pub(crate) fn has_karaoke_templates_cached(
+    doc: &document::DocumentController,
+    cache: &mut Option<(u64, bool)>,
+) -> bool {
+    let cid = doc.commit_id();
+    if let Some((cached_cid, val)) = *cache
+        && cached_cid == cid
+    {
+        return val;
+    }
+    let val = doc.script().events_section().is_some_and(|sec| {
+        sec.events().any(|ev| {
+            ev.kind() == EventKind::Comment
+                && matches!(
+                    classify_template_effect(ev.effect()),
+                    Some((TemplateKind::Template | TemplateKind::Mixin, _, _))
+                )
+        })
+    });
+    *cache = Some((cid, val));
+    val
 }
 
 impl AppShell {
@@ -725,6 +752,59 @@ impl AppShell {
             DialogAction::AutomationReloadAll => {
                 self.forward_dialog_command("automation/reload", false);
             }
+            DialogAction::AutomationOpenAutoloadFolder => {
+                self.forward_dialog_command("dialog/automation/open_folder", false);
+            }
+            DialogAction::ApplyFadeWorks => {
+                self.handle_fadeworks_apply();
+            }
+            DialogAction::SampleVideoBlur => {
+                self.forward_dialog_command("dialog/automation/sample_blur", false);
+            }
+            DialogAction::ApplyBlurGlow => {
+                self.handle_blur_glow_apply();
+            }
+            DialogAction::RunSignTracker => {
+                self.forward_dialog_command("dialog/automation/run_sign_tracker", false);
+            }
+            DialogAction::CancelSignTracker => {
+                self.forward_dialog_command("dialog/automation/cancel_sign_tracker", false);
+            }
+            DialogAction::TrackerRegionFromSelection => {
+                self.forward_dialog_command(
+                    "dialog/automation/tracker_region_from_selection",
+                    false,
+                );
+            }
+            DialogAction::TrackerInspectFrame(idx) => {
+                let cmd = format!("dialog/automation/inspect_frame/{idx}");
+                self.forward_dialog_command(&cmd, false);
+            }
+            DialogAction::CorrectFrameQuad => {
+                self.forward_dialog_command("dialog/automation/correct_frame_quad", false);
+            }
+            DialogAction::ApplySignTrackToSubtitles => {
+                self.forward_dialog_command("dialog/automation/apply_sign_track", false);
+            }
+            DialogAction::CopyAeKeyframeData => {
+                self.forward_dialog_command("dialog/automation/copy_ae_keyframes", false);
+            }
+            DialogAction::PasteMotionFromClipboard => {
+                self.dialogs.motion_tracker.needs_host_clipboard = true;
+                self.forward_dialog_command("dialog/automation/paste_motion", false);
+            }
+            DialogAction::ApplyMotionData => {
+                self.forward_dialog_command("dialog/automation/apply_motion_data", false);
+            }
+            DialogAction::ApplyClipShape => {
+                self.handle_clip_shape_apply();
+            }
+            DialogAction::ApplySvgImport => {
+                self.handle_svg_import_apply();
+            }
+            DialogAction::BrowseSvgFile => {
+                self.handle_browse_svg_file();
+            }
             DialogAction::AutomationLuaSubmit(btn) => {
                 self.pending_automation_lua_submit.clone_from(btn);
                 self.dialogs.open = None;
@@ -763,6 +843,290 @@ impl AppShell {
                 }
                 self.status_message = msg;
             }
+        }
+    }
+
+    pub(crate) fn format_count_status(
+        &self,
+        key: &str,
+        fallback_prefix: &str,
+        count: usize,
+    ) -> String {
+        let cnt = count.to_string();
+        let mut msg = String::new();
+        if !self.catalog.format_into(key, &[("count", &cnt)], &mut msg) {
+            msg = format!("{fallback_prefix}: {cnt} line(s)");
+        }
+        msg
+    }
+
+    pub(crate) fn run_automation_builtin_command(&mut self, cmd_id: &str) {
+        if self.hosted_by_app_core {
+            self.pending_commands.push(cmd_id.to_owned());
+            return;
+        }
+        let _ = self.doc.flush_amend();
+        match cmd_id {
+            "automation/auto_leadin" => {
+                match apply_auto_leadin(self.doc.script(), self.doc.selection()) {
+                    Ok(Some((cmd, rep))) => {
+                        if let Err(err) = self.doc.commit(
+                            "Automatic karaoke lead-in",
+                            cmd,
+                            document::CommitType::TEXT,
+                        ) {
+                            self.record_dialog_error(err.to_string());
+                            return;
+                        }
+                        self.sync_grid_after_structural_edit();
+                        self.status_message = self.format_count_status(
+                            "status-auto-leadin-done",
+                            "Auto Lead-in",
+                            rep.modified_lines,
+                        );
+                    }
+                    Ok(None) => {
+                        self.status_message =
+                            self.format_count_status("status-auto-leadin-done", "Auto Lead-in", 0);
+                    }
+                    Err(err) => self.record_dialog_error(err),
+                }
+            }
+            "automation/clean_tags" => {
+                match clean_override_tags(self.doc.script(), self.doc.selection()) {
+                    Ok(Some((cmd, count))) => {
+                        if let Err(err) =
+                            self.doc
+                                .commit("Clean Tags", cmd, document::CommitType::TEXT)
+                        {
+                            self.record_dialog_error(err.to_string());
+                            return;
+                        }
+                        self.sync_grid_after_structural_edit();
+                        self.status_message =
+                            self.format_count_status("status-auto-clean-done", "Clean Tags", count);
+                    }
+                    Ok(None) => {
+                        self.status_message =
+                            self.format_count_status("status-auto-clean-done", "Clean Tags", 0);
+                    }
+                    Err(err) => self.record_dialog_error(err),
+                }
+            }
+            "automation/select_overlaps" => {
+                let sel = find_overlapping_lines(self.doc.script(), self.doc.selection());
+                if let Some(&first) = sel.first() {
+                    self.doc.set_selection(Some(first), &sel);
+                    self.grid.model.set_selection(Some(first), &sel);
+                    self.editbox.active_line = None;
+                    self.status_message = self.format_count_status(
+                        "status-auto-overlaps-found",
+                        "Select Overlaps",
+                        sel.len(),
+                    );
+                } else {
+                    self.status_message = self
+                        .catalog
+                        .get("status-auto-overlaps-none")
+                        .unwrap_or("Select Overlaps: no overlapping lines found")
+                        .to_owned();
+                }
+            }
+            "automation/strip_tags" => {
+                match strip_override_tags(self.doc.script(), self.doc.selection()) {
+                    Ok(Some((cmd, count))) => {
+                        if let Err(err) =
+                            self.doc
+                                .commit("Strip tags", cmd, document::CommitType::TEXT)
+                        {
+                            self.record_dialog_error(err.to_string());
+                            return;
+                        }
+                        self.sync_grid_after_structural_edit();
+                        self.status_message =
+                            self.format_count_status("status-auto-strip-done", "Strip Tags", count);
+                    }
+                    Ok(None) => {
+                        self.status_message =
+                            self.format_count_status("status-auto-strip-done", "Strip Tags", 0);
+                    }
+                    Err(err) => self.record_dialog_error(err),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_fadeworks_apply(&mut self) {
+        if self.hosted_by_app_core {
+            self.forward_dialog_command("dialog/automation/fadeworks", true);
+            return;
+        }
+        let _ = self.doc.flush_amend();
+        match apply_fadeworks(
+            self.doc.script(),
+            self.doc.selection(),
+            self.dialogs.fadeworks_fps,
+            &self.dialogs.fadeworks,
+        ) {
+            Ok(Some((cmd, count))) => {
+                if let Err(err) = self
+                    .doc
+                    .commit("FadeWorks", cmd, document::CommitType::TEXT)
+                {
+                    self.record_dialog_error(err.to_string());
+                    return;
+                }
+                self.sync_grid_after_structural_edit();
+                self.dialogs.open = None;
+                self.status_message =
+                    self.format_count_status("status-auto-fadeworks-done", "FadeWorks", count);
+            }
+            Ok(None) => {
+                self.dialogs.open = None;
+                self.status_message =
+                    self.format_count_status("status-auto-fadeworks-done", "FadeWorks", 0);
+            }
+            Err(err) => self.record_dialog_error(err),
+        }
+    }
+
+    fn handle_blur_glow_apply(&mut self) {
+        if self.hosted_by_app_core {
+            self.forward_dialog_command("dialog/automation/blur_glow", true);
+            return;
+        }
+        let _ = self.doc.flush_amend();
+        match apply_blur_and_glow(
+            self.doc.script(),
+            self.doc.selection(),
+            &self.dialogs.blur_glow,
+        ) {
+            Ok(Some((cmd, rep))) => {
+                if let Err(err) = self
+                    .doc
+                    .commit("Blur & Glow", cmd, document::CommitType::ORDER)
+                {
+                    self.record_dialog_error(err.to_string());
+                    return;
+                }
+                self.sync_grid_after_structural_edit();
+                self.dialogs.open = None;
+                self.status_message = self.format_count_status(
+                    "status-auto-blur-done",
+                    "Blur & Glow",
+                    rep.processed_lines,
+                );
+            }
+            Ok(None) => {
+                self.dialogs.open = None;
+                self.status_message =
+                    self.format_count_status("status-auto-blur-done", "Blur & Glow", 0);
+            }
+            Err(err) => self.record_dialog_error(err),
+        }
+    }
+
+    fn handle_clip_shape_apply(&mut self) {
+        if self.hosted_by_app_core {
+            self.forward_dialog_command("dialog/automation/clip_shape", true);
+            return;
+        }
+        let _ = self.doc.flush_amend();
+        match apply_clip_shape(
+            self.doc.script(),
+            self.doc.selection(),
+            &self.dialogs.clip_shape,
+        ) {
+            Ok(Some((cmd, count))) => {
+                if let Err(err) =
+                    self.doc
+                        .commit("Clip <-> Shape", cmd, document::CommitType::ORDER)
+                {
+                    self.record_dialog_error(err.to_string());
+                    return;
+                }
+                self.sync_grid_after_structural_edit();
+                self.dialogs.open = None;
+                self.status_message =
+                    self.format_count_status("status-auto-clip-done", "Clip <-> Shape", count);
+            }
+            Ok(None) => {
+                self.dialogs.open = None;
+                self.status_message =
+                    self.format_count_status("status-auto-clip-done", "Clip <-> Shape", 0);
+            }
+            Err(err) => self.record_dialog_error(err),
+        }
+    }
+
+    fn handle_svg_import_apply(&mut self) {
+        if self.hosted_by_app_core {
+            self.forward_dialog_command("dialog/automation/svg_import", true);
+            return;
+        }
+        let _ = self.doc.flush_amend();
+        let active_ev = self
+            .doc
+            .active_line()
+            .and_then(|idx| self.doc.script().events_section()?.get_event(idx));
+        let (start_cs, end_cs, style) = active_ev.map_or_else(
+            || (0, 500, "Default".to_owned()),
+            |ev| (ev.start().as_cs(), ev.end().as_cs(), ev.style().to_owned()),
+        );
+        let cfg = self.dialogs.svg_import.to_config(start_cs, end_cs, style);
+        let insert_idx = self.doc.active_line().map_or_else(
+            || {
+                self.doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count)
+            },
+            |a| a + 1,
+        );
+        match import_svg_to_ass_events(&self.dialogs.svg_import.svg_xml, &cfg) {
+            Ok(events) if !events.is_empty() => {
+                let cmds: Vec<EditCommand> = events
+                    .iter()
+                    .enumerate()
+                    .map(|(off, ev)| EditCommand::InsertEvent {
+                        index: insert_idx + off,
+                        event: ev.clone(),
+                    })
+                    .collect();
+                let count = cmds.len();
+                let _ = self.doc.commit(
+                    "SVG -> ASS Drawing",
+                    EditCommand::Batch(cmds),
+                    document::CommitType::ORDER,
+                );
+                self.sync_grid_after_structural_edit();
+                self.dialogs.open = None;
+                self.status_message =
+                    self.format_count_status("status-auto-svg-done", "SVG Import", count);
+            }
+            Ok(_) => {
+                self.record_dialog_error("SVG contains no drawable shapes.".to_owned());
+            }
+            Err(err) => self.record_dialog_error(err),
+        }
+    }
+
+    fn handle_browse_svg_file(&mut self) {
+        if self.hosted_by_app_core {
+            self.forward_dialog_command("dialog/automation/browse_svg", false);
+            return;
+        }
+        if self.headless_no_rfd {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("SVG Vector", &["svg"])
+            .pick_file()
+            && let Ok(xml) = std::fs::read_to_string(&path)
+        {
+            self.dialogs.svg_import.source_path = Some(path.to_string_lossy().into_owned());
+            self.dialogs.svg_import.svg_xml = xml;
         }
     }
 }

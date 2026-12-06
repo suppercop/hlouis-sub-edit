@@ -33,6 +33,7 @@ pub use overlay::{
     OverlayMoveTarget, VisualOverlayEvent, VisualOverlayState, drag_vector_clip_vertex_step,
     drag_vector_clip_vertex_step_with_mods,
 };
+pub use visual_tools;
 pub use visual_tools::vector_clip::{VectorClipMode, VectorClipPath};
 
 const ZOOM_PRESETS_TENTHS: &[u16] = AEGISUB_ZOOM_TENTHS;
@@ -132,6 +133,7 @@ pub enum VideoPanelAction {
     SeekFrame(u32),
     SeekKeyframe(bool),
     VisualOverlayEdited,
+    SignTrackerQuadEdited,
     ShowVisualHelp,
     SetSecondSubVideo(bool),
     SetPlaybackSpeed(f64),
@@ -242,6 +244,15 @@ type LoupeGalleyCache = (
     std::sync::Arc<egui::Galley>,
 );
 
+/// Interactive 4-corner sign-tracker overlay (`[TL, TR, BR, BL]` in video pixel coordinates).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackerQuadOverlay {
+    pub quad: [[f64; 2]; 4],
+    /// `None` = manual region selection, `Some(0)` = Tracked (green), `Some(1)` = Estimated
+    /// (amber), `Some(2)` = Occluded (red).
+    pub confidence_tier: Option<u8>,
+}
+
 /// Persistent UI state for the video panel + visual tool overlay.
 #[allow(clippy::struct_excessive_bools)]
 pub struct VideoPanelState {
@@ -309,6 +320,10 @@ pub struct VideoPanelState {
     pub second_sub_switch_visible: bool,
     /// When `true`, the video preview shows the second subtitle instead of the main subtitle.
     pub show_second_sub_on_video: bool,
+    /// Optional interactive 4-corner sign tracker quad drawn/dragged directly over video.
+    pub tracker_overlay: Option<TrackerQuadOverlay>,
+    pub(crate) tracker_drag_idx: Option<usize>,
+    pub(crate) tracker_drag_last_video: Option<[f64; 2]>,
 }
 
 impl Default for VideoPanelState {
@@ -482,6 +497,9 @@ impl VideoPanelState {
             playback_speed: 1.0,
             second_sub_switch_visible: false,
             show_second_sub_on_video: false,
+            tracker_overlay: None,
+            tracker_drag_idx: None,
+            tracker_drag_last_video: None,
         }
     }
 
@@ -3386,5 +3404,108 @@ mod tests {
                 speed_rect.left() - offset_rect.right()
             );
         }
+    }
+
+    #[test]
+    fn tracker_quad_overlay_paints_and_corner_drag_emits_action() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.tracker_overlay = Some(TrackerQuadOverlay {
+            quad: [
+                [320.0, 180.0],
+                [640.0, 180.0],
+                [640.0, 360.0],
+                [320.0, 360.0],
+            ],
+            confidence_tier: Some(0),
+        });
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 560.0));
+
+        // Frame 1: lay out video panel and discover exact `last_video_rect`.
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out1.textures_delta.clear();
+        let vr = state.last_video_rect;
+        let corner0_scr = VideoPanelState::video_to_screen(vr, 1280.0, 720.0, 320.0, 180.0);
+        let drag_to = Pos2::new(corner0_scr.x + 24.0, corner0_scr.y + 18.0);
+
+        // Press on corner [0] -> Drag -> Verify SignTrackerQuadEdited emitted & quad updated.
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(corner0_scr),
+                    egui::Event::PointerButton {
+                        pos: corner0_scr,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out2.textures_delta.clear();
+
+        let mut last_action = None;
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(drag_to)],
+                ..Default::default()
+            },
+            |ui| {
+                last_action =
+                    show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out3.textures_delta.clear();
+
+        let mut out4 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_to,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out4.textures_delta.clear();
+
+        assert_eq!(last_action, Some(VideoPanelAction::SignTrackerQuadEdited));
+        let ov = state.tracker_overlay.expect("overlay remains active");
+        assert_eq!(
+            ov.confidence_tier, None,
+            "manual drag switches confidence tier to None (cyan edit)"
+        );
+        assert!(
+            ov.quad[0][0] > 340.0 && ov.quad[0][1] > 195.0,
+            "dragged corner should move rightward/downward in video coords: {:?}",
+            ov.quad[0]
+        );
     }
 }

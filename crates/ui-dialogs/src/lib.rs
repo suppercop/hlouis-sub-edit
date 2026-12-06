@@ -21,6 +21,7 @@
 pub mod assistants;
 pub mod audio_eq;
 pub mod automation;
+pub mod automation_tools;
 pub mod kanji_timer;
 pub mod properties_help;
 pub mod tools_dialogs;
@@ -34,6 +35,10 @@ pub use audio_eq::{
     show_audio_eq_dialog,
 };
 pub use automation::{AutomationManagerUiState, LuaDialogUiState};
+pub use automation_tools::{
+    MotionApplyUiOptions, MotionTrackerUiState, SvgImportUiState, TrackedPoseRow,
+    TrackerConfidenceTier, TrackerMaskUiConfig, TrackerMotionMode, TrackerProfileKind, TrackerTab,
+};
 pub use kanji_timer::{
     KanjiTimerInputLine, KanjiTimerLineEdit, KanjiTimerState, KanjiTimerUiResult, KaraokeSyllable,
 };
@@ -53,7 +58,9 @@ use dialogs_model::{
 use egui::{
     Color32, Galley, RichText, Role, ScrollArea, Sense, Stroke, TextStyle, Ui, Vec2, WidgetInfo,
 };
-use hlouis_tools::{CleanOptions, CleanPreview, StyleCountEntry};
+use hlouis_tools::{
+    BlurGlowConfig, CleanOptions, CleanPreview, ClipShapeConfig, FadeWorksConfig, StyleCountEntry,
+};
 use i18n_catalog::{Catalog, Locale};
 use mkv_import::{MultiTrackMode, TrackPickerModel};
 use settings::AppSettings;
@@ -562,6 +569,11 @@ pub enum ActiveDialog {
     UnsavedChangesPrompt,
     AutomationManager,
     AutomationLuaDialog,
+    FadeWorks,
+    BlurGlow,
+    MotionTracker,
+    ClipShape,
+    SvgImport,
     ChooseAudioTrack,
     CustomAspectRatio,
 }
@@ -642,9 +654,18 @@ impl ActiveDialog {
             Self::Help(HelpTopic::KaraokeTemplater) => {
                 ("dlg-help-kara-title", "Help · Karaoke Templater")
             }
+            Self::Help(HelpTopic::Automation) => ("dlg-help-automation-title", "Help · Automation"),
             Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
             Self::AutomationManager => ("dlg-auto-mgr-title", "Automation Manager"),
             Self::AutomationLuaDialog => ("dlg-auto-lua-title", "Automation Macro"),
+            Self::FadeWorks => ("dlg-auto-fadeworks-title", "Automation · FadeWorks"),
+            Self::BlurGlow => ("dlg-auto-blur-title", "Automation · Blur & Glow"),
+            Self::MotionTracker => (
+                "dlg-auto-tracker-title",
+                "Automation · Sign & Motion Tracker",
+            ),
+            Self::ClipShape => ("dlg-auto-clip-title", "Automation · Clip <-> Shape"),
+            Self::SvgImport => ("dlg-auto-svg-title", "Automation · SVG -> ASS Drawing"),
             Self::ChooseAudioTrack => ("dlg-choose-audio-title", "Choose audio track"),
             Self::CustomAspectRatio => ("dlg-custom-ar-title", "Custom Aspect Ratio"),
         };
@@ -675,6 +696,8 @@ impl ActiveDialog {
             | Self::UpdateChecker
             | Self::AutomationManager
             | Self::AutomationLuaDialog
+            | Self::MotionTracker
+            | Self::SvgImport
             | Self::Help(_) => true,
             Self::UnsavedChangesPrompt
             | Self::MismatchPrompt
@@ -689,6 +712,9 @@ impl ActiveDialog {
             | Self::FindReplace
             | Self::Resample
             | Self::KaraokeTemplater
+            | Self::FadeWorks
+            | Self::BlurGlow
+            | Self::ClipShape
             | Self::HlouisCleanWhitespace
             | Self::HlouisSelectByStyle
             | Self::ShiftTimes
@@ -734,12 +760,17 @@ impl ActiveDialog {
             Self::VideoDetails => Vec2::new(520.0, 500.0),
             Self::ShiftTimes
             | Self::TemplateDoctor
-            | Self::AutomationManager
             | Self::Hotkeys
             | Self::LogWindow
             | Self::KaraokeTemplater
             | Self::Attachments => Vec2::new(640.0, 360.0),
+            Self::AutomationManager => Vec2::new(640.0, 445.0),
             Self::AutomationLuaDialog => Vec2::new(460.0, 290.0),
+            Self::FadeWorks => Vec2::new(470.0, 290.0),
+            Self::BlurGlow => Vec2::new(470.0, 320.0),
+            Self::MotionTracker => Vec2::new(620.0, 520.0),
+            Self::ClipShape => Vec2::new(450.0, 225.0),
+            Self::SvgImport => Vec2::new(510.0, 390.0),
             _ => Vec2::new(480.0, 270.0),
         }
     }
@@ -818,8 +849,24 @@ pub enum DialogAction {
     AutomationRemoveScript(String),
     AutomationReloadScript(String),
     AutomationReloadAll,
+    AutomationOpenAutoloadFolder,
     AutomationLuaSubmit(Option<String>),
     AutomationLuaCancel,
+    ApplyFadeWorks,
+    SampleVideoBlur,
+    ApplyBlurGlow,
+    RunSignTracker,
+    CancelSignTracker,
+    TrackerRegionFromSelection,
+    TrackerInspectFrame(usize),
+    CorrectFrameQuad,
+    ApplySignTrackToSubtitles,
+    CopyAeKeyframeData,
+    PasteMotionFromClipboard,
+    ApplyMotionData,
+    ApplyClipShape,
+    ApplySvgImport,
+    BrowseSvgFile,
     ConfirmAudioTrack(i32),
     CancelAudioTrack,
     ApplyCustomAspectRatio(f64),
@@ -945,6 +992,13 @@ pub struct DialogHostState {
     pub update_checker: UpdateCheckerUiState,
     pub automation_mgr: AutomationManagerUiState,
     pub lua_dialog: LuaDialogUiState,
+    pub fadeworks: FadeWorksConfig,
+    pub fadeworks_fps: f64,
+    pub blur_glow: BlurGlowConfig,
+    pub blur_sampled_sigma: Option<f32>,
+    pub motion_tracker: MotionTrackerUiState,
+    pub clip_shape: ClipShapeConfig,
+    pub svg_import: SvgImportUiState,
     // Jump To live Frame <-> h:mm:ss.cc state
     pub jump_to_fps: f64,
     jump_to_frame_text: String,
@@ -1034,6 +1088,13 @@ impl DialogHostState {
             update_checker: UpdateCheckerUiState::default(),
             automation_mgr: AutomationManagerUiState::default(),
             lua_dialog: LuaDialogUiState::default(),
+            fadeworks: FadeWorksConfig::default(),
+            fadeworks_fps: 24_000.0 / 1_001.0,
+            blur_glow: BlurGlowConfig::default(),
+            blur_sampled_sigma: None,
+            motion_tracker: MotionTrackerUiState::default(),
+            clip_shape: ClipShapeConfig::default(),
+            svg_import: SvgImportUiState::default(),
             jump_to_fps: 24_000.0 / 1_001.0,
             jump_to_frame_text: "0".to_owned(),
             jump_to_time_text: "0:00:00.00".to_owned(),
@@ -3807,6 +3868,45 @@ pub fn show_active_dialog(
         ActiveDialog::AutomationLuaDialog => {
             out = automation::show_lua_dialog(ui, &mut host.lua_dialog, catalog);
         }
+        ActiveDialog::FadeWorks => {
+            out = automation_tools::show_fadeworks_dialog(
+                ui,
+                &mut host.fadeworks,
+                host.fadeworks_fps,
+                palette,
+                catalog,
+            );
+        }
+        ActiveDialog::BlurGlow => {
+            out = automation_tools::show_blur_glow_dialog(
+                ui,
+                &mut host.blur_glow,
+                host.blur_sampled_sigma,
+                host.video_loaded,
+                palette,
+                catalog,
+            );
+        }
+        ActiveDialog::MotionTracker => {
+            out = automation_tools::show_motion_tracker_dialog(
+                ui,
+                &mut host.motion_tracker,
+                host.video_loaded,
+                palette,
+                catalog,
+            );
+        }
+        ActiveDialog::ClipShape => {
+            out = automation_tools::show_clip_shape_dialog(ui, &mut host.clip_shape, catalog);
+        }
+        ActiveDialog::SvgImport => {
+            out = automation_tools::show_svg_import_dialog(
+                ui,
+                &mut host.svg_import,
+                palette,
+                catalog,
+            );
+        }
         ActiveDialog::ChooseAudioTrack => {
             ui.set_min_width(400.0);
             let st = &mut host.choose_audio_track;
@@ -3979,6 +4079,9 @@ pub fn show_active_dialog(
                         Some(DialogAction::ApplyHlouisClean(host.hlouis_clean_opts))
                     }
                     ActiveDialog::KaraokeTemplater => Some(DialogAction::RunKaraokeTemplater),
+                    ActiveDialog::FadeWorks => Some(DialogAction::ApplyFadeWorks),
+                    ActiveDialog::BlurGlow => Some(DialogAction::ApplyBlurGlow),
+                    ActiveDialog::ClipShape => Some(DialogAction::ApplyClipShape),
                     ActiveDialog::UnsavedChangesPrompt => Some(DialogAction::UnsavedSave),
                     ActiveDialog::AutomationLuaDialog => host
                         .lua_dialog
@@ -4029,6 +4132,8 @@ pub fn show_active_dialog(
                     | ActiveDialog::StylingAssistant
                     | ActiveDialog::TranslationAssistant
                     | ActiveDialog::KanjiTimer
+                    | ActiveDialog::MotionTracker
+                    | ActiveDialog::SvgImport
                     | ActiveDialog::OpenAutosave
                     | ActiveDialog::UpdateChecker => None,
                 };
@@ -4124,6 +4229,38 @@ mod tests {
         }
     }
 
+    fn render_dialog_in_theme(
+        dlg: ActiveDialog,
+        pal: &Palette,
+        style: &egui::Style,
+        fonts: &egui::FontDefinitions,
+        cmds: &CommandRegistry,
+        cat: &Catalog,
+    ) {
+        let mut host = DialogHostState::new();
+        host.open = Some(dlg);
+        let mut settings = AppSettings::default();
+        let fonts_c = fonts.clone();
+        let style_c = style.clone();
+        let pal_c = pal.clone();
+        let cat_c = cat.clone();
+        let cmds_c = cmds.clone();
+        let mut inited = false;
+
+        let mut harness = Harness::builder()
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts_c.clone());
+                    ui.ctx().set_global_style(style_c.clone());
+                    inited = true;
+                }
+                let _ =
+                    show_active_dialog(ui, &mut host, &mut settings, &cmds_c, None, &pal_c, &cat_c);
+            });
+        harness.run();
+    }
+
     #[test]
     fn all_dialogs_render_cleanly_in_light_dark_and_eye_comfort() {
         let all_dialogs = [
@@ -4171,9 +4308,15 @@ mod tests {
             ActiveDialog::Help(HelpTopic::KanjiTimer),
             ActiveDialog::Help(HelpTopic::SelectLines),
             ActiveDialog::Help(HelpTopic::KaraokeTemplater),
+            ActiveDialog::Help(HelpTopic::Automation),
             ActiveDialog::UnsavedChangesPrompt,
             ActiveDialog::AutomationManager,
             ActiveDialog::AutomationLuaDialog,
+            ActiveDialog::FadeWorks,
+            ActiveDialog::BlurGlow,
+            ActiveDialog::MotionTracker,
+            ActiveDialog::ClipShape,
+            ActiveDialog::SvgImport,
         ];
         let themes = [
             ThemeSpec::Light,
@@ -4196,36 +4339,7 @@ mod tests {
                 &ui_theme::FontConfig::default(),
             );
             for dlg in all_dialogs {
-                let mut host = DialogHostState::new();
-                host.open = Some(dlg);
-                let mut settings = AppSettings::default();
-                let fonts_c = fonts.clone();
-                let style_c = style.clone();
-                let pal_c = pal.clone();
-                let cat_c = cat.clone();
-                let cmds_c = cmds.clone();
-                let mut inited = false;
-
-                let mut harness =
-                    Harness::builder()
-                        .with_accessibility_check(false)
-                        .build_ui(move |ui| {
-                            if !inited {
-                                ui.ctx().set_fonts(fonts_c.clone());
-                                ui.ctx().set_global_style(style_c.clone());
-                                inited = true;
-                            }
-                            let _ = show_active_dialog(
-                                ui,
-                                &mut host,
-                                &mut settings,
-                                &cmds_c,
-                                None,
-                                &pal_c,
-                                &cat_c,
-                            );
-                        });
-                harness.run();
+                render_dialog_in_theme(dlg, &pal, &style, &fonts, &cmds, &cat);
             }
         }
     }

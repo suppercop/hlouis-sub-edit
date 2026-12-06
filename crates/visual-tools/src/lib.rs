@@ -9,15 +9,26 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod motion_data;
 pub mod perspective;
+pub mod sign_tracker;
 pub mod vector_clip;
 
 use ass_core::{AssEvent, EditCommand};
+pub use motion_data::{
+    MotionApplyOptions, MotionDataFormat, MotionKeyframe, ParsedMotionData,
+    apply_motion_data_to_script, export_after_effects_keyframe_data, parse_motion_data,
+};
 pub use perspective::{
     PerspectiveTags, PlanarHomography, apply_perspective_tags_into,
     constrain_perspective_corner_drag, decompose_homography_to_ass, is_valid_perspective_quad,
     libass_screen_z, project_perspective_point, rotate_quad_around_center, solve_perspective_quad,
     solve_planar_homography,
+};
+pub use sign_tracker::{
+    FrameConfidence, SignExportConfig, SignMaskConfig, SignTrackConfig, SignTrackExportReport,
+    SignTrackerSession, TrackModel, TrackProfile, TrackedFramePose, apply_sign_track_to_script,
+    estimate_region_blur_sigma, rectify_quad_rgba, rgba_to_luma_u8, sample_quad_perimeter_colors,
 };
 use std::fmt::Write as _;
 pub use vector_clip::{VectorClipMode, VectorClipPath, VectorVertex, VectorVertexKind};
@@ -740,7 +751,7 @@ fn parse_move_tag_with_span(text: &str) -> Option<(usize, usize, MoveTag)> {
     None
 }
 
-fn find_last_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
+pub(crate) fn find_last_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
     let aliases: &[&str] = match name {
         "clip" | "iclip" => &["clip", "iclip"],
         "frz" | "fr" => &["frz", "fr"],

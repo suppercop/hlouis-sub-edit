@@ -1,117 +1,137 @@
-//! Built-in practical Automation 4 Lua macro scripts installed by default.
+//! Built-in `HLouisSub` Automation suite descriptors displayed in Automation Manager.
 
-/// Built-in example script specification `(virtual_id, display_name, lua_source)`.
+/// Built-in Automation script specification `(virtual_id, display_name, lua_source)`.
 pub(crate) const BUNDLED_SCRIPTS: &[(&str, &str, &str)] = &[
     (
-        "builtin://add_fade.lua",
-        "add_fade.lua",
+        "builtin://karaoke_templater.lua",
+        "karaoke_templater.lua",
         r#"
-script_name = "Add Fade..."
-script_description = "Adds an ASS \\fad(in, out) override tag to selected dialogue lines."
-script_author = "hlouis-sub-edit"
+script_name = "Karaoke Templater"
+script_description = "Applies karaoke template and code lines immediately in one atomic undo step."
+script_author = "HLouisSub"
 script_version = "1.0.0"
 
-local function run_add_fade(subs, sel)
-    local cfg = {
-        { class = "label", x = 0, y = 0, width = 1, height = 1, label = "Fade In (ms):" },
-        { class = "intedit", name = "fade_in", x = 1, y = 0, width = 1, height = 1, value = 300, min = 0, max = 60000 },
-        { class = "label", x = 0, y = 1, width = 1, height = 1, label = "Fade Out (ms):" },
-        { class = "intedit", name = "fade_out", x = 1, y = 1, width = 1, height = 1, value = 300, min = 0, max = 60000 },
-        { class = "checkbox", name = "skip_comments", x = 0, y = 2, width = 2, height = 1, label = "Skip commented lines", value = true },
-    }
-    local btn, res = aegisub.dialog.display(cfg, {"&Apply", "&Cancel"}, { ok = "&Apply", cancel = "&Cancel" })
-    if not btn then
-        aegisub.cancel()
-        return
-    end
-    local tag = string.format("{\\fad(%d,%d)}", res.fade_in or 0, res.fade_out or 0)
-    local count = 0
-    for _, idx in ipairs(sel) do
-        local line = subs[idx]
-        if line and line.class == "dialogue" and (not res.skip_comments or not line.comment) then
-            line.text = tag .. line.text
-            subs[idx] = line
-            count = count + 1
-        end
-    end
-    aegisub.log("Added %s to %d line(s).", tag, count)
-end
-
-local function has_selection(subs, sel)
-    return #sel > 0
-end
-
-aegisub.register_macro("Examples/Add Fade...", script_description, run_add_fade, has_selection)
+aegisub.register_macro("Karaoke Templater", script_description, function() end)
 "#,
     ),
     (
-        "builtin://shift_dialogue_time.lua",
-        "shift_dialogue_time.lua",
+        "builtin://auto_leadin.lua",
+        "auto_leadin.lua",
         r#"
-script_name = "Shift Dialogue Time..."
-script_description = "Shifts start/end timestamps of selected lines by milliseconds."
-script_author = "hlouis-sub-edit"
+script_name = "Automatic Karaoke Lead-in"
+script_description = "Connects consecutive selected subtitle lines with automatic \\k lead-in timing."
+script_author = "HLouisSub"
 script_version = "1.0.0"
 
-local function run_shift(subs, sel)
-    local cfg = {
-        { class = "label", x = 0, y = 0, width = 1, height = 1, label = "Offset (ms):" },
-        { class = "intedit", name = "offset_ms", x = 1, y = 0, width = 1, height = 1, value = 100, min = -3600000, max = 3600000 },
-        { class = "label", x = 0, y = 1, width = 1, height = 1, label = "Target:" },
-        { class = "dropdown", name = "target", x = 1, y = 1, width = 1, height = 1, items = {"Both", "Start Only", "End Only"}, value = "Both" },
-    }
-    local btn, res = aegisub.dialog.display(cfg, {"&Shift", "&Cancel"}, { ok = "&Shift", cancel = "&Cancel" })
-    if not btn then
-        aegisub.cancel()
-        return
-    end
-    local delta = res.offset_ms or 0
-    local changed = 0
-    for _, idx in ipairs(sel) do
-        local line = subs[idx]
-        if line and line.class == "dialogue" then
-            if res.target == "Both" or res.target == "Start Only" then
-                line.start_time = math.max(0, line.start_time + delta)
-            end
-            if res.target == "Both" or res.target == "End Only" then
-                line.end_time = math.max(0, line.end_time + delta)
-            end
-            subs[idx] = line
-            changed = changed + 1
-        end
-    end
-    aegisub.log("Shifted %d line(s) by %d ms (%s).", changed, delta, tostring(res.target))
-end
+aegisub.register_macro("Automatic Karaoke Lead-in", script_description, function() end)
+"#,
+    ),
+    (
+        "builtin://template_doctor.lua",
+        "template_doctor.lua",
+        r#"
+script_name = "Template Doctor"
+script_description = "Inspects karaoke templates and override syntax with safe one-click fixes."
+script_author = "HLouisSub"
+script_version = "1.0.0"
 
-aegisub.register_macro("Examples/Shift Dialogue Time...", script_description, run_shift, function(_, sel) return #sel > 0 end)
+aegisub.register_macro("Template Doctor", script_description, function() end)
+"#,
+    ),
+    (
+        "builtin://clean_tags.lua",
+        "clean_tags.lua",
+        r#"
+script_name = "Clean Tags"
+script_description = "Merges adjacent override blocks and deduplicates redundant ASS tags."
+script_author = "HLouisSub"
+script_version = "1.0.0"
+
+aegisub.register_macro("Clean Tags", script_description, function() end)
+"#,
+    ),
+    (
+        "builtin://select_overlaps.lua",
+        "select_overlaps.lua",
+        r#"
+script_name = "Select Overlaps"
+script_description = "Selects all dialogue lines with overlapping timestamps accurately."
+script_author = "HLouisSub"
+script_version = "1.0.0"
+
+aegisub.register_macro("Select Overlaps", script_description, function() end)
 "#,
     ),
     (
         "builtin://strip_tags.lua",
         "strip_tags.lua",
         r#"
-script_name = "Strip Override Tags"
-script_description = "Removes ASS {...} override blocks from selected lines."
-script_author = "hlouis-sub-edit"
+script_name = "Strip Tags"
+script_description = "Removes ASS {...} override tag blocks while preserving text and line breaks."
+script_author = "HLouisSub"
 script_version = "1.0.0"
 
-local function run_strip(subs, sel)
-    local changed = 0
-    for _, idx in ipairs(sel) do
-        local line = subs[idx]
-        if line and line.class == "dialogue" then
-            local stripped = line.text:gsub("{[^}]*}", "")
-            if stripped ~= line.text then
-                line.text = stripped
-                subs[idx] = line
-                changed = changed + 1
-            end
-        end
-    end
-    aegisub.log("Stripped tags from %d line(s).", changed)
-end
+aegisub.register_macro("Strip Tags", script_description, function() end)
+"#,
+    ),
+    (
+        "builtin://fadeworks.lua",
+        "fadeworks.lua",
+        r#"
+script_name = "FadeWorks"
+script_description = "Applies ms/frame \\fad, \\fade, and smooth multi-line \\alpha interpolation."
+script_author = "HLouisSub"
+script_version = "1.0.0"
 
-aegisub.register_macro("Examples/Strip Override Tags", script_description, run_strip, function(_, sel) return #sel > 0 end)
+aegisub.register_macro("FadeWorks", script_description, function() end)
+"#,
+    ),
+    (
+        "builtin://blur_glow.lua",
+        "blur_glow.lua",
+        r#"
+script_name = "Blur & Glow"
+script_description = "Splits borders, adds single/double glow halos, and samples video blur sigma."
+script_author = "HLouisSub"
+script_version = "1.0.0"
+
+aegisub.register_macro("Blur & Glow", script_description, function() end)
+"#,
+    ),
+    (
+        "builtin://motion_tracker.lua",
+        "motion_tracker.lua",
+        r#"
+script_name = "Motion Data Tracker"
+script_description = "Tracks video signs natively or applies Mocha / After Effects corner-pin data."
+script_author = "HLouisSub"
+script_version = "1.0.0"
+
+aegisub.register_macro("Motion Data Tracker", script_description, function() end)
+"#,
+    ),
+    (
+        "builtin://clip_shape.lua",
+        "clip_shape.lua",
+        r#"
+script_name = "Clip <-> Shape"
+script_description = "Converts rectangular or vector \\clip/\\iclip tags to \\p drawings and back."
+script_author = "HLouisSub"
+script_version = "1.0.0"
+
+aegisub.register_macro("Clip <-> Shape", script_description, function() end)
+"#,
+    ),
+    (
+        "builtin://svg_import.lua",
+        "svg_import.lua",
+        r#"
+script_name = "SVG -> ASS Drawing"
+script_description = "Imports SVG paths, shapes, transforms, and colors into ASS vector drawings."
+script_author = "HLouisSub"
+script_version = "1.0.0"
+
+aegisub.register_macro("SVG -> ASS Drawing", script_description, function() end)
 "#,
     ),
 ];

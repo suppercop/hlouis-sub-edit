@@ -1,0 +1,463 @@
+//! Pure-Rust ASS `\clip(...)`/`\iclip(...)` <-> `\p<scale>` vector drawing converter.
+
+use ass_core::{EditCommand, RawOverrideItem, ScriptFile, scan_override_block};
+use std::fmt::Write as _;
+
+use crate::tag_util::{
+    inject_leading_tags, parse_leading_f32, sorted_unique_valid_rows, strip_matching_tags,
+    write_ass_color_rgb, write_f32_compact,
+};
+
+/// Conversion direction for [`apply_clip_shape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipShapeDirection {
+    #[default]
+    ClipToShape,
+    ShapeToClip,
+}
+
+/// Configuration for [`apply_clip_shape`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipShapeConfig {
+    pub direction: ClipShapeDirection,
+    pub invert_clip: bool,
+    pub insert_below_layer: bool,
+    pub scale: u8,
+    pub fill_color_rgb: Option<[u8; 3]>,
+    pub blur: f32,
+}
+
+impl Default for ClipShapeConfig {
+    fn default() -> Self {
+        Self {
+            direction: ClipShapeDirection::ClipToShape,
+            invert_clip: false,
+            insert_below_layer: true,
+            scale: 1,
+            fill_color_rgb: None,
+            blur: 0.0,
+        }
+    }
+}
+
+struct ExtractedClip {
+    scale: u8,
+    drawing_cmds: String,
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let t = s.trim();
+    t.strip_prefix('(')
+        .and_then(|r| r.strip_suffix(')'))
+        .map_or(t, str::trim)
+}
+
+fn parse_clip_args(raw_args: &str, default_scale: u8) -> Option<ExtractedClip> {
+    let inner = strip_outer_parens(raw_args);
+    if inner.is_empty() {
+        return None;
+    }
+
+    // Check vector form: optional `scale, m ...` or direct `m ...`
+    if let Some((scale_str, rest)) = inner.split_once(',') {
+        let rest_trim = rest.trim();
+        let first_char = rest_trim.as_bytes().first().copied().unwrap_or(0);
+        if first_char.is_ascii_alphabetic()
+            && let Ok(parsed_scale) = scale_str.trim().parse::<u8>()
+        {
+            return Some(ExtractedClip {
+                scale: parsed_scale.clamp(1, 8),
+                drawing_cmds: rest_trim.to_owned(),
+            });
+        }
+    } else if inner
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return Some(ExtractedClip {
+            scale: default_scale.clamp(1, 8),
+            drawing_cmds: inner.to_owned(),
+        });
+    }
+
+    // Rectangular form: `x1, y1, x2, y2`
+    let mut nums = [0.0_f32; 4];
+    let mut count = 0usize;
+    let mut rem = inner;
+    while count < 4 {
+        let (val, rest) = parse_leading_f32(rem)?;
+        nums[count] = val;
+        count += 1;
+        rem = rest;
+    }
+    let mut path = String::with_capacity(48);
+    path.push_str("m ");
+    write_f32_compact(&mut path, nums[0]);
+    path.push(' ');
+    write_f32_compact(&mut path, nums[1]);
+    path.push_str(" l ");
+    write_f32_compact(&mut path, nums[2]);
+    path.push(' ');
+    write_f32_compact(&mut path, nums[1]);
+    path.push(' ');
+    write_f32_compact(&mut path, nums[2]);
+    path.push(' ');
+    write_f32_compact(&mut path, nums[3]);
+    path.push(' ');
+    write_f32_compact(&mut path, nums[0]);
+    path.push(' ');
+    write_f32_compact(&mut path, nums[3]);
+    Some(ExtractedClip {
+        scale: default_scale.clamp(1, 8),
+        drawing_cmds: path,
+    })
+}
+
+fn find_first_clip(text: &str, default_scale: u8) -> Option<ExtractedClip> {
+    let mut i = 0usize;
+    let mut found = None;
+    while i < text.len() && found.is_none() {
+        let Some(rel_open) = text[i..].find('{') else {
+            break;
+        };
+        let brace_pos = i + rel_open;
+        let (after, _) = scan_override_block(text, brace_pos + 1, |item| {
+            if found.is_none()
+                && let RawOverrideItem::Tag { name, raw_args } = item
+                && (name == "clip" || name == "iclip")
+            {
+                found = parse_clip_args(raw_args, default_scale);
+            }
+        });
+        i = after;
+    }
+    found
+}
+
+fn build_shape_text(clip: &ExtractedClip, cfg: &ClipShapeConfig) -> String {
+    let mut out = String::with_capacity(clip.drawing_cmds.len() + 64);
+    out.push_str("{\\an7\\pos(0,0)\\bord0\\shad0");
+    if let Some(rgb) = cfg.fill_color_rgb {
+        out.push_str("\\1c");
+        write_ass_color_rgb(&mut out, rgb);
+    }
+    if cfg.blur > 0.0 {
+        out.push_str("\\blur");
+        write_f32_compact(&mut out, cfg.blur);
+    }
+    let _ = write!(out, "\\p{}}}{}", clip.scale.max(1), clip.drawing_cmds);
+    out
+}
+
+fn shift_drawing_commands(cmds: &str, dx: f32, dy: f32) -> String {
+    let mut out = String::with_capacity(cmds.len() + 16);
+    let mut rem = cmds.trim();
+    let mut expecting_x = true;
+    while !rem.is_empty() {
+        rem = rem.trim_start();
+        if rem.is_empty() {
+            break;
+        }
+        let first = rem.as_bytes()[0];
+        if first.is_ascii_alphabetic() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push(char::from(first));
+            rem = &rem[1..];
+            expecting_x = true;
+            continue;
+        }
+        if let Some((num, rest)) = parse_leading_f32(rem) {
+            let shifted = if expecting_x { num + dx } else { num + dy };
+            expecting_x = !expecting_x;
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            write_f32_compact(&mut out, shifted);
+            rem = rest;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn extract_drawing_shape(text: &str) -> Option<(u8, String)> {
+    let mut pos_x = 0.0_f32;
+    let mut pos_y = 0.0_f32;
+    let mut active_scale: Option<u8> = None;
+    let mut body = String::new();
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+
+    while i < bytes.len() {
+        let Some(rel_open) = text[i..].find('{') else {
+            if active_scale.unwrap_or(0) > 0 {
+                body.push_str(&text[i..]);
+            }
+            break;
+        };
+        if active_scale.unwrap_or(0) > 0 {
+            body.push_str(&text[i..i + rel_open]);
+        }
+        let brace_pos = i + rel_open;
+        let (after, _) = scan_override_block(text, brace_pos + 1, |item| {
+            if let RawOverrideItem::Tag { name, raw_args } = item {
+                if name == "pos" {
+                    let inner = strip_outer_parens(raw_args);
+                    if let Some((x, rest)) = parse_leading_f32(inner)
+                        && let Some((y, _)) = parse_leading_f32(rest)
+                    {
+                        pos_x = x;
+                        pos_y = y;
+                    }
+                } else if name == "p"
+                    && let Ok(sc) = raw_args.trim().parse::<u8>()
+                {
+                    active_scale = Some(sc);
+                }
+            }
+        });
+        i = after;
+    }
+
+    let scale = active_scale.filter(|&s| s > 0)?;
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let factor = f32::from(1u16 << u32::from(scale.saturating_sub(1).min(7)));
+    let shifted = shift_drawing_commands(trimmed, pos_x * factor, pos_y * factor);
+    if shifted.is_empty() {
+        None
+    } else {
+        Some((scale, shifted))
+    }
+}
+
+fn format_clip_tag(scale: u8, cmds: &str, invert: bool) -> String {
+    let tag_name = if invert { "\\iclip" } else { "\\clip" };
+    if scale > 1 {
+        format!("{tag_name}({scale},{cmds})")
+    } else {
+        format!("{tag_name}({cmds})")
+    }
+}
+
+fn apply_clip_to_shape(
+    sec: &ass_core::EventsSection,
+    rows: &[usize],
+    cfg: &ClipShapeConfig,
+) -> Option<(EditCommand, usize)> {
+    let mut cmds = Vec::new();
+    let mut converted = 0usize;
+    for &idx in rows.iter().rev() {
+        let Some(ev) = sec.get_event(idx) else {
+            continue;
+        };
+        let Some(clip) = find_first_clip(ev.text(), cfg.scale) else {
+            continue;
+        };
+        let shape_text = build_shape_text(&clip, cfg);
+        if cfg.insert_below_layer {
+            let mut shape_ev = ev.clone_with_new_id();
+            shape_ev.set_layer(ev.layer().saturating_sub(1).max(0));
+            shape_ev.set_text(shape_text);
+            let stripped = strip_matching_tags(ev.text(), |t| t == "clip" || t == "iclip");
+            let mut updated = ev.clone();
+            updated.set_text(stripped);
+            cmds.push(EditCommand::ModifyEvent {
+                index: idx,
+                before: Box::new(ev.clone()),
+                after: Box::new(updated),
+            });
+            cmds.push(EditCommand::InsertEvent {
+                index: idx,
+                event: shape_ev,
+            });
+        } else {
+            let before = ev.text().to_owned();
+            if shape_text != before {
+                cmds.push(EditCommand::ModifyEventText {
+                    index: idx,
+                    before,
+                    after: shape_text,
+                });
+            }
+        }
+        converted += 1;
+    }
+    (!cmds.is_empty()).then_some((EditCommand::Batch(cmds), converted))
+}
+
+fn apply_shape_to_clip(
+    sec: &ass_core::EventsSection,
+    rows: &[usize],
+    cfg: &ClipShapeConfig,
+) -> Option<(EditCommand, usize)> {
+    let mut shape_rows = Vec::new();
+    let mut non_shape_rows = Vec::new();
+    let mut first_shape: Option<(u8, String)> = None;
+
+    for &idx in rows {
+        let Some(ev) = sec.get_event(idx) else {
+            continue;
+        };
+        if let Some(shape) = extract_drawing_shape(ev.text()) {
+            if first_shape.is_none() {
+                first_shape = Some(shape);
+            }
+            shape_rows.push(idx);
+        } else {
+            non_shape_rows.push(idx);
+        }
+    }
+
+    let (scale, drawing_cmds) = first_shape?;
+    let clip_tag = format_clip_tag(scale, &drawing_cmds, cfg.invert_clip);
+    let mut cmds = Vec::new();
+
+    let targets = if non_shape_rows.is_empty() {
+        &shape_rows
+    } else {
+        &non_shape_rows
+    };
+
+    for &idx in targets {
+        let Some(ev) = sec.get_event(idx) else {
+            continue;
+        };
+        let before = ev.text();
+        let after = if non_shape_rows.is_empty() {
+            format!("{{{clip_tag}}}")
+        } else {
+            let cleaned = strip_matching_tags(before, |t| t == "clip" || t == "iclip");
+            inject_leading_tags(&cleaned, &clip_tag)
+        };
+        if after != before {
+            cmds.push(EditCommand::ModifyEventText {
+                index: idx,
+                before: before.to_owned(),
+                after,
+            });
+        }
+    }
+
+    let count = cmds.len();
+    (!cmds.is_empty()).then_some((EditCommand::Batch(cmds), count))
+}
+
+/// Converts `\clip`/`\iclip` <-> `\p<n>` ASS drawings across `selected_rows`, returning ONE atomic
+/// [`EditCommand`] and processed line count.
+pub fn apply_clip_shape(
+    script: &ScriptFile,
+    selected_rows: &[usize],
+    cfg: &ClipShapeConfig,
+) -> Result<Option<(EditCommand, usize)>, String> {
+    if selected_rows.is_empty() {
+        return Ok(None);
+    }
+    let Some(sec) = script.events_section() else {
+        return Ok(None);
+    };
+    let rows = sorted_unique_valid_rows(script, selected_rows);
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    match cfg.direction {
+        ClipShapeDirection::ClipToShape => Ok(apply_clip_to_shape(sec, &rows, cfg)),
+        ClipShapeDirection::ShapeToClip => Ok(apply_shape_to_clip(sec, &rows, cfg)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime};
+
+    #[test]
+    fn converts_rect_clip_to_below_layer_shape_and_back() {
+        let mut s = ScriptFile::new_default();
+        let sec = s.ensure_events_section_mut();
+        let mut ev = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            r"{\clip(10,20,110,70)}Masked",
+        );
+        ev.set_layer(3);
+        sec.push_event(ev);
+
+        let cfg = ClipShapeConfig {
+            direction: ClipShapeDirection::ClipToShape,
+            insert_below_layer: true,
+            ..ClipShapeConfig::default()
+        };
+        let (cmd, n) = apply_clip_shape(&s, &[0], &cfg).expect("ok").expect("edit");
+        assert_eq!(n, 1);
+        cmd.apply(&mut s).expect("apply");
+        let sec = s.events_section().expect("sec");
+        assert_eq!(sec.event_count(), 2);
+        let shape_ev = sec.get_event(0).expect("shape");
+        assert_eq!(shape_ev.layer(), 2);
+        assert_eq!(
+            shape_ev.text(),
+            r"{\an7\pos(0,0)\bord0\shad0\p1}m 10 20 l 110 20 110 70 10 70"
+        );
+        assert_eq!(sec.get_event(1).expect("masked").text(), "Masked");
+
+        // Now convert Shape + Masked back to inverted \iclip on Masked line (offset by \pos).
+        let (cmd2, n2) = apply_clip_shape(
+            &s,
+            &[0, 1],
+            &ClipShapeConfig {
+                direction: ClipShapeDirection::ShapeToClip,
+                invert_clip: true,
+                ..ClipShapeConfig::default()
+            },
+        )
+        .expect("ok")
+        .expect("edit2");
+        assert_eq!(n2, 1);
+        cmd2.apply(&mut s).expect("apply2");
+        assert_eq!(
+            s.events_section()
+                .expect("sec")
+                .get_event(1)
+                .expect("m")
+                .text(),
+            r"{\iclip(m 10 20 l 110 20 110 70 10 70)}Masked"
+        );
+    }
+
+    #[test]
+    fn shape_to_clip_honors_pos_offset() {
+        let mut s = ScriptFile::new_default();
+        s.ensure_events_section_mut().push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\pos(50,100)\p1}m 0 0 l 10 0 10 20",
+        ));
+        let (cmd, n) = apply_clip_shape(
+            &s,
+            &[0],
+            &ClipShapeConfig {
+                direction: ClipShapeDirection::ShapeToClip,
+                ..ClipShapeConfig::default()
+            },
+        )
+        .expect("ok")
+        .expect("edit");
+        assert_eq!(n, 1);
+        cmd.apply(&mut s).expect("apply");
+        assert_eq!(
+            s.events_section()
+                .expect("sec")
+                .get_event(0)
+                .expect("e0")
+                .text(),
+            r"{\clip(m 50 100 l 60 100 60 120)}"
+        );
+    }
+}

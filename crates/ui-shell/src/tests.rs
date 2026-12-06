@@ -1196,7 +1196,7 @@ fn all_9_menus_have_spacious_rows_and_aligned_gutter() {
         ("Timing", "Shift Times..."),
         ("Video", "Detach Video"),
         ("Audio", "Audio Equalizer..."),
-        ("Automation", "Template Doctor..."),
+        ("Automation", "Template Doctor"),
         ("View", "Preferences..."),
         ("Help", "About"),
     ];
@@ -1207,7 +1207,11 @@ fn all_9_menus_have_spacious_rows_and_aligned_gutter() {
             .expect("top-level menu")
             .click();
         harness.run();
-        let r = harness.get_by_label(item_lbl).rect();
+        let r = harness
+            .query_all_by_label(item_lbl)
+            .find(|n| n.rect().width() >= 80.0)
+            .unwrap_or_else(|| panic!("missing menu row {menu_lbl} -> {item_lbl}"))
+            .rect();
         assert!(
             r.height() >= 24.5,
             "{menu_lbl} -> {item_lbl} row height {} < 24.5",
@@ -2394,16 +2398,25 @@ fn automation_menu_submenus_commands_and_lua_dialog_cancel() {
         s.hosted_by_app_core = true;
         s.automation_macros = vec![
             AutomationMenuEntry {
+                macro_id: "bundled:1".to_owned(),
+                menu_path: "Built-in Hidden Example".to_owned(),
+                description: "Hidden bundled entry".to_owned(),
+                enabled: true,
+                is_bundled: true,
+            },
+            AutomationMenuEntry {
                 macro_id: "m1".to_owned(),
                 menu_path: "Tools/Case/Disabled Item".to_owned(),
                 description: "Disabled".to_owned(),
                 enabled: false,
+                is_bundled: false,
             },
             AutomationMenuEntry {
                 macro_id: "m2".to_owned(),
                 menu_path: "Tools/Case/Upper Title".to_owned(),
                 description: "Convert title".to_owned(),
                 enabled: true,
+                is_bundled: false,
             },
         ];
     }
@@ -2421,8 +2434,18 @@ fn automation_menu_submenus_commands_and_lua_dialog_cancel() {
     h.get_by_label("Automation").click();
     h.run();
     assert!(shell.borrow().automation_menu_opened_this_frame);
-    assert!(h.query_by_label("Automation...").is_some());
-    assert!(h.query_by_label("Template Doctor...").is_some());
+    assert!(h.query_by_label("Automation Manager").is_some());
+    assert!(
+        h.query_all_by_label("Template Doctor")
+            .any(|n| n.rect().height() >= 24.5 && n.rect().width() >= 80.0)
+    );
+    assert!(h.query_by_label("Clean Tags").is_some());
+    assert!(h.query_by_label("FadeWorks").is_some());
+    assert!(h.query_by_label("SVG -> ASS Drawing").is_some());
+    assert!(
+        h.query_by_label("Built-in Hidden Example").is_none(),
+        "bundled scripts must not appear in Group 5 menu tree"
+    );
 
     h.get_by_label("Tools").hover();
     h.run();
@@ -2904,4 +2927,110 @@ fn w12_audio_menu_recent_and_audio_track_flush_to_comment_right() {
     harness.get_by_label("Track 02: opus - [eng]").click();
     harness.run();
     assert_eq!(shell_rc.borrow().pending_audio_track_select, Some(2));
+}
+
+#[test]
+fn w13_automation_menu_5_groups_gating_no_bundled_leak_and_manager_layout() {
+    // Case A: default script without karaoke templates or timed \k + only bundled entries.
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.hosted_by_app_core = true;
+    shell.automation_macros = vec![AutomationMenuEntry {
+        macro_id: "bundled:1".to_owned(),
+        menu_path: "Hidden Bundled Item".to_owned(),
+        description: "Built-in".to_owned(),
+        enabled: true,
+        is_bundled: true,
+    }];
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+
+    harness.get_by_label("Automation").click();
+    harness.run();
+
+    for expected in [
+        "Automation Manager",
+        "Reload Autoload Scripts",
+        "Apply Karaoke Template...",
+        "Automatic karaoke lead-in",
+        "Template Doctor",
+        "Clean Tags",
+        "Select overlaps",
+        "Strip tags",
+        "FadeWorks",
+        "Blur & Glow",
+        "Motion Data Tracker",
+        "Clip <-> Shape",
+        "SVG -> ASS Drawing",
+    ] {
+        assert!(
+            harness
+                .query_all_by_label(expected)
+                .any(|n| n.rect().height() >= 24.5 && n.rect().width() >= 80.0),
+            "missing Automation menu item: {expected}"
+        );
+    }
+    assert!(
+        harness.query_by_label("(No macros loaded)").is_none(),
+        "must not show placeholder when Group 5 has no external scripts"
+    );
+    assert!(
+        harness.query_by_label("Hidden Bundled Item").is_none(),
+        "bundled scripts must not appear in Group 5"
+    );
+    assert!(
+        !shell_rc.borrow_mut().has_karaoke_templates(),
+        "default script has no templates"
+    );
+    assert!(
+        !shell_rc.borrow().can_run_auto_leadin(),
+        "default script has no timed karaoke"
+    );
+
+    // Case B: script with template comment + \k karaoke lines enables Group 2 items
+    // and clicking Apply Karaoke Template... runs directly without opening any modal dialog.
+    let kara_script = ass_core::parse_ass(
+        "[Script Info]\nScriptType: v4.00+\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,{\\pos($center,$middle)}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\k50}One {\\k50}two\n\
+         Dialogue: 0,0:00:02.50,0:00:04.00,Default,,0,0,0,,{\\k50}Three\n",
+    )
+    .value;
+    let mut shell2 = AppShell::new(kara_script);
+    shell2.hosted_by_app_core = true;
+    shell2.doc.set_selection(Some(1), &[1, 2]);
+    assert!(shell2.has_karaoke_templates());
+    assert!(shell2.can_run_auto_leadin());
+
+    let (alt_rc, mut harness2) = build_w12_harness(shell2);
+    harness2.get_by_label("Automation").click();
+    harness2.run();
+    harness2.get_by_label("Apply Karaoke Template...").click();
+    harness2.run();
+
+    {
+        let s = alt_rc.borrow();
+        assert_eq!(s.dialogs.open, None, "direct apply must not open dialog");
+        assert!(
+            s.pending_commands
+                .iter()
+                .any(|c| c == "automation/kara_templater/apply")
+        );
+    }
+
+    // Case C: Automation Manager Help opens HelpTopic::Automation.
+    let mut shell3 = AppShell::new(ScriptFile::new_default());
+    shell3.dialogs.automation_mgr.autoload_dirs = vec!["C:/Aegisub/autoload".to_owned()];
+    shell3.dialogs.open = Some(ActiveDialog::AutomationManager);
+    let (third_rc, mut harness3) = build_w12_harness(shell3);
+    harness3.run_steps(2);
+    harness3
+        .get_all_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .last()
+        .expect("Help button")
+        .click();
+    harness3.run();
+    assert_eq!(
+        third_rc.borrow().dialogs.open,
+        Some(ActiveDialog::Help(ui_dialogs::HelpTopic::Automation))
+    );
 }

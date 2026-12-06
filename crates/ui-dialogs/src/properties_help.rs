@@ -27,6 +27,7 @@ pub enum HelpTopic {
     KanjiTimer,
     SelectLines,
     KaraokeTemplater,
+    Automation,
 }
 
 /// Extra Aegisub 3.5.1 Script Properties fields and loaded-video metadata held alongside
@@ -667,6 +668,39 @@ const fn help_topic_content(
                     "dlg-help-kanji-keys",
                     "Use Left/Right to change source syllables, Up/Down to adjust destination \
                      characters, Enter to accept, and Backspace to unlink.",
+                ),
+            ],
+        ),
+        HelpTopic::Automation => (
+            "dlg-help-automation-heading",
+            "Automation & Built-in Tools Help",
+            &[
+                (
+                    "dlg-help-automation-manager",
+                    "Automation Manager manages built-in and Lua 5.1 autoload or manually added \
+                     scripts from the application's autoload folder, shows registered macros, and \
+                     lets you open the autoload directory directly.",
+                ),
+                (
+                    "dlg-help-automation-karaoke",
+                    "Apply Karaoke Template... generates styled \\k karaoke effect lines \
+                     immediately in one Undo step. Automatic karaoke lead-in inserts \\k0 lead-in \
+                     timing cleanly. Template Doctor diagnoses template syntax/timing errors and \
+                     applies safe one-click fixes.",
+                ),
+                (
+                    "dlg-help-automation-tags",
+                    "Clean Tags merges adjacent {} blocks and removes redundant overrides while \
+                     keeping \\t animations. Select overlaps highlights overlapping lines. Strip \
+                     tags removes all ASS {} override blocks cleanly.",
+                ),
+                (
+                    "dlg-help-automation-fx",
+                    "FadeWorks adds ms/frame fades or sequence alpha ramps. Blur & Glow creates \
+                     layered glow/border/core events and can sample edge blur sigma from the video \
+                     frame. Motion Data Tracker runs planar video tracking or applies imported \
+                     motion data. Clip <-> Shape converts between \\clip/\\iclip vectors and \\p \
+                     drawings. SVG -> ASS Drawing converts SVG paths into native ASS drawing lines.",
                 ),
             ],
         ),

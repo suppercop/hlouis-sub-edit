@@ -8,6 +8,27 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod auto_leadin;
+pub mod blur_glow;
+pub mod clean_tags;
+pub mod clip_shape;
+pub mod fadeworks;
+pub mod select_overlaps;
+pub mod strip_tags;
+pub mod svg_import;
+mod tag_util;
+
+pub use auto_leadin::{AutoLeadinReport, apply_auto_leadin, can_run_auto_leadin};
+pub use blur_glow::{
+    BlurGlowConfig, BlurGlowReport, apply_blur_and_glow, estimate_video_blur_sigma,
+};
+pub use clean_tags::{clean_override_tags, clean_override_text};
+pub use clip_shape::{ClipShapeConfig, ClipShapeDirection, apply_clip_shape};
+pub use fadeworks::{FadeKind, FadeUnit, FadeWorksConfig, apply_fadeworks};
+pub use select_overlaps::find_overlapping_lines;
+pub use strip_tags::{strip_override_tags, strip_override_text};
+pub use svg_import::{SvgImportConfig, import_svg_to_ass_events};
+
 use ass_core::{
     AssEvent, EditCommand, EventEntry, EventKind, RawOverrideItem, ScriptFile, scan_override_block,
 };

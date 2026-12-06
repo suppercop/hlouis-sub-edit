@@ -96,6 +96,16 @@ const ALL_DIALOGS: &[(ActiveDialog, &str)] = &[
     (ActiveDialog::DummyVideo, "Cancel"),
     (ActiveDialog::Export, "Cancel"),
     (ActiveDialog::AudioEqualizer, "Close"),
+    (ActiveDialog::FadeWorks, "Cancel"),
+    (ActiveDialog::BlurGlow, "Cancel"),
+    (ActiveDialog::MotionTracker, "Close"),
+    (ActiveDialog::ClipShape, "Cancel"),
+    (ActiveDialog::SvgImport, "Cancel"),
+    (ActiveDialog::AutomationManager, "Close"),
+    (
+        ActiveDialog::Help(ui_dialogs::HelpTopic::Automation),
+        "Close",
+    ),
     (ActiveDialog::ChooseAudioTrack, "Cancel"),
     (ActiveDialog::CustomAspectRatio, "Cancel"),
 ];

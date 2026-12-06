@@ -1,6 +1,7 @@
 //! Unified Futuristic Sci-Fi / Cyber-HUD vector icon atlas covering `File`, `Edit`,
-//! `Subtitle`, `Timing`, `Video`, and `Audio` dropdown menu items, rasterized lazily per `(theme_rev, slot_px)`
-//! from [`theme::Palette`] tokens (zero hard-coded colors, crisp at 100%–200% DPI).
+//! `Subtitle`, `Timing`, `Video`, `Audio`, and `Automation` dropdown menu items, rasterized lazily
+//! per `(theme_rev, slot_px)` from [`theme::Palette`] tokens (zero hard-coded colors, crisp at
+//! 100%–200% DPI).
 
 use crate::file_icons::{
     FileMenuIcon, IconColors, draw_chamfer_sheet, draw_hud_brackets, draw_modern_toolbar_file_icon,
@@ -11,9 +12,9 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use theme::Palette;
 
 /// Number of icons in [`MenuIcon`].
-pub const MENU_ICON_COUNT: usize = 81;
+pub const MENU_ICON_COUNT: usize = 92;
 
-/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), and `Audio` (72..81).
+/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), `Audio` (72..81), and `Automation` (81..92).
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenuIcon {
@@ -104,10 +105,22 @@ pub enum MenuIcon {
     AudioEqualizer = 78,
     SpeedUp = 79,
     SpeedDown = 80,
+    // Automation (11)
+    AutomationManager = 81,
+    KaraokeTemplater = 82,
+    TemplateDoctor = 83,
+    CleanTags = 84,
+    SelectOverlaps = 85,
+    StripTags = 86,
+    FadeWorks = 87,
+    BlurGlow = 88,
+    MotionTracker = 89,
+    ClipShape = 90,
+    SvgImport = 91,
 }
 
 impl MenuIcon {
-    /// All 81 menu icons in atlas slot order.
+    /// All 92 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,
         Self::OpenSubtitles,
@@ -190,6 +203,17 @@ impl MenuIcon {
         Self::AudioEqualizer,
         Self::SpeedUp,
         Self::SpeedDown,
+        Self::AutomationManager,
+        Self::KaraokeTemplater,
+        Self::TemplateDoctor,
+        Self::CleanTags,
+        Self::SelectOverlaps,
+        Self::StripTags,
+        Self::FadeWorks,
+        Self::BlurGlow,
+        Self::MotionTracker,
+        Self::ClipShape,
+        Self::SvgImport,
     ];
 
     /// Atlas slot index (`0..MENU_ICON_COUNT`).
@@ -337,6 +361,17 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::AudioEqualizer => draw_audio_equalizer(slot, &c),
         MenuIcon::SpeedUp => draw_speed_up(slot, &c),
         MenuIcon::SpeedDown => draw_speed_down(slot, &c),
+        MenuIcon::AutomationManager => draw_automation_manager(slot, &c),
+        MenuIcon::KaraokeTemplater => draw_karaoke_templater(slot, &c),
+        MenuIcon::TemplateDoctor => draw_template_doctor(slot, &c),
+        MenuIcon::CleanTags => draw_clean_tags(slot, &c),
+        MenuIcon::SelectOverlaps => draw_select_overlaps(slot, &c),
+        MenuIcon::StripTags => draw_strip_tags(slot, &c),
+        MenuIcon::FadeWorks => draw_fadeworks(slot, &c),
+        MenuIcon::BlurGlow => draw_blur_glow(slot, &c),
+        MenuIcon::MotionTracker => draw_motion_tracker(slot, &c),
+        MenuIcon::ClipShape => draw_clip_shape(slot, &c),
+        MenuIcon::SvgImport => draw_svg_import(slot, &c),
         _ => {}
     }
 }
@@ -1064,6 +1099,138 @@ fn draw_speed_down(s: &mut IconSlot<'_>, c: &IconColors) {
     draw_hud_brackets(s, [1.8, 2.6, 14.2, 13.4], 2.0, 0.9, c.muted);
     s.fill_tri([8.0, 4.4], [3.2, 8.0], [8.0, 11.6], c.warn);
     s.fill_tri([12.8, 4.4], [8.0, 8.0], [12.8, 11.6], c.fg);
+}
+
+fn draw_automation_manager(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Cyber-HUD module brackets + gear ring + energized orbital hub
+    draw_hud_brackets(s, [1.8, 1.8, 14.2, 14.2], 2.4, 1.0, c.muted);
+    s.fill_circle(8.0, 8.0, 4.0, c.cyber_fill);
+    s.stroke_circle(8.0, 8.0, 3.8, 1.2, c.fg);
+    for i in 0..6 {
+        #[allow(clippy::cast_precision_loss)]
+        let ang = (i as f32) * (PI / 3.0);
+        let (sa, ca) = ang.sin_cos();
+        s.line(
+            8.0 + ca * 4.2,
+            8.0 + sa * 4.2,
+            8.0 + ca * 5.6,
+            8.0 + sa * 5.6,
+            1.3,
+            c.cyber,
+        );
+    }
+    s.fill_circle(8.0, 8.0, 1.6, c.cyber);
+}
+
+fn draw_karaoke_templater(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Karaoke spark wand + animated syllable tempo bars
+    s.line(3.0, 13.0, 9.8, 6.2, 1.35, c.fg);
+    s.line(10.6, 2.2, 10.6, 6.6, 1.05, c.cyber);
+    s.line(8.4, 4.4, 12.8, 4.4, 1.05, c.cyber);
+    s.line(9.1, 2.9, 12.1, 5.9, 0.85, c.warn);
+    s.line(9.1, 5.9, 12.1, 2.9, 0.85, c.warn);
+    s.fill_rect(7.8, 11.4, 9.6, 14.0, 0.4, c.cyber);
+    s.fill_rect(10.4, 9.8, 12.2, 14.0, 0.4, c.fg);
+    s.fill_rect(13.0, 10.6, 14.6, 14.0, 0.4, c.warn);
+}
+
+fn draw_template_doctor(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Diagnostic shield frame + telemetry medical cross & heartbeat trace
+    s.fill_rect(2.4, 2.2, 13.6, 13.8, 2.2, c.panel_fill);
+    s.stroke_rect(2.4, 2.2, 13.6, 13.8, 2.2, 1.1, c.fg);
+    s.fill_rect(7.0, 4.0, 9.0, 12.0, 0.4, c.cyber);
+    s.fill_rect(4.2, 6.8, 11.8, 8.8, 0.4, c.cyber);
+    s.line(3.2, 11.6, 6.2, 11.6, 0.9, c.warn);
+    s.line(6.2, 11.6, 7.6, 9.4, 0.9, c.warn);
+    s.line(7.6, 9.4, 9.0, 12.6, 0.9, c.warn);
+    s.line(9.0, 12.6, 12.8, 11.6, 0.9, c.warn);
+}
+
+fn draw_clean_tags(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Cyber sweeper beam + clean brace silhouette
+    s.line(2.8, 13.2, 9.6, 6.4, 1.3, c.fg);
+    s.fill_tri([8.0, 5.0], [11.2, 8.2], [13.8, 3.8], c.cyber);
+    s.line(10.0, 2.4, 14.0, 6.4, 1.0, c.fg);
+    s.fill_circle(4.2, 4.4, 1.0, c.cyber);
+    s.fill_circle(12.2, 11.8, 1.1, c.warn);
+    s.line(9.6, 12.8, 14.0, 12.8, 1.0, c.muted);
+}
+
+fn draw_select_overlaps(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Two overlapping timeline blocks with energized intersection band
+    s.fill_rect(1.8, 2.8, 10.6, 9.2, 1.2, c.panel_fill);
+    s.stroke_rect(1.8, 2.8, 10.6, 9.2, 1.2, 1.1, c.fg);
+    s.fill_rect(5.4, 6.8, 14.2, 13.2, 1.2, c.panel_fill);
+    s.stroke_rect(5.4, 6.8, 14.2, 13.2, 1.2, 1.1, c.muted);
+    s.fill_rect(5.8, 7.0, 10.2, 9.0, 0.4, c.cyber);
+    s.stroke_rect(5.6, 6.9, 10.4, 9.1, 0.4, 0.85, c.warn);
+}
+
+fn draw_strip_tags(s: &mut IconSlot<'_>, c: &IconColors) {
+    // ASS brace tag `{}` struck through by high-contrast laser cut
+    s.arc(5.4, 8.0, 2.4, 4.6, PI * 0.65, PI * 1.35, 1.25, c.fg);
+    s.arc(10.6, 8.0, 2.4, 4.6, -PI * 0.35, PI * 0.35, 1.25, c.fg);
+    s.line(7.2, 5.0, 8.8, 11.0, 1.0, c.muted);
+    s.line(2.2, 13.4, 13.8, 2.6, 1.45, c.err);
+    s.fill_circle(13.2, 3.2, 1.1, c.cyber);
+}
+
+fn draw_fadeworks(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Alpha fade envelope ramp + graduated opacity HUD bars
+    draw_hud_brackets(s, [1.8, 2.0, 14.2, 14.0], 2.0, 0.9, c.muted);
+    s.fill_rect(3.2, 4.2, 5.6, 12.2, 0.5, c.fg);
+    s.fill_rect(6.8, 6.2, 9.2, 12.2, 0.5, c.cyber);
+    s.fill_rect(10.4, 9.0, 12.8, 12.2, 0.5, c.cyber_fill);
+    s.line(3.2, 4.0, 8.0, 5.8, 1.1, c.warn);
+    s.line(8.0, 5.8, 13.0, 10.8, 1.1, c.warn);
+}
+
+fn draw_blur_glow(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Multi-pass bloom rings around an intense glowing neon node
+    s.fill_circle(8.0, 8.0, 6.0, c.cyber_fill);
+    s.stroke_circle(8.0, 8.0, 5.6, 0.9, c.muted);
+    s.stroke_circle(8.0, 8.0, 3.6, 1.15, c.cyber);
+    s.fill_circle(8.0, 8.0, 2.0, c.fg);
+    s.fill_circle(8.0, 8.0, 1.0, c.warn);
+}
+
+fn draw_motion_tracker(s: &mut IconSlot<'_>, c: &IconColors) {
+    // 4-point planar motion quad + optical tracking reticle + path
+    draw_hud_brackets(s, [2.0, 2.0, 14.0, 14.0], 2.4, 1.0, c.fg);
+    s.stroke_circle(8.0, 8.0, 3.4, 1.05, c.cyber);
+    s.line(8.0, 3.2, 8.0, 5.6, 0.9, c.fg);
+    s.line(8.0, 10.4, 8.0, 12.8, 0.9, c.fg);
+    s.line(3.2, 8.0, 5.6, 8.0, 0.9, c.fg);
+    s.line(10.4, 8.0, 12.8, 8.0, 0.9, c.fg);
+    s.fill_circle(8.0, 8.0, 1.25, c.warn);
+    s.fill_circle(3.0, 3.0, 0.9, c.cyber);
+    s.fill_circle(13.0, 13.0, 0.9, c.cyber);
+}
+
+fn draw_clip_shape(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Clip frame + vector diamond shape control vertices
+    s.stroke_rect(2.2, 2.2, 11.4, 11.4, 0.8, 1.1, c.muted);
+    s.fill_rect(4.6, 4.6, 13.8, 13.8, 1.0, c.panel_fill);
+    s.line(9.2, 4.4, 13.8, 9.2, 1.15, c.fg);
+    s.line(13.8, 9.2, 9.2, 13.8, 1.15, c.fg);
+    s.line(9.2, 13.8, 4.4, 9.2, 1.15, c.fg);
+    s.line(4.4, 9.2, 9.2, 4.4, 1.15, c.fg);
+    s.fill_rect(8.2, 3.4, 10.2, 5.4, 0.2, c.cyber);
+    s.fill_rect(12.8, 8.2, 14.8, 10.2, 0.2, c.cyber);
+    s.fill_rect(3.4, 8.2, 5.4, 10.2, 0.2, c.cyber);
+    s.fill_rect(8.2, 12.8, 10.2, 14.8, 0.2, c.warn);
+}
+
+fn draw_svg_import(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Cubic Bezier spline with tangent handles + ASS node anchors
+    s.line(3.2, 4.2, 8.0, 4.2, 0.9, c.muted);
+    s.line(8.0, 12.0, 12.8, 12.0, 0.9, c.muted);
+    s.arc(4.8, 10.6, 5.6, 6.4, -FRAC_PI_2, 0.0, 1.35, c.fg);
+    s.arc(11.4, 5.4, 5.6, 6.4, FRAC_PI_2, PI, 1.35, c.cyber);
+    s.fill_rect(2.0, 3.0, 4.4, 5.4, 0.2, c.fg);
+    s.fill_rect(11.6, 10.8, 14.0, 13.2, 0.2, c.cyber);
+    s.fill_circle(8.0, 4.2, 1.05, c.warn);
+    s.fill_circle(8.0, 12.0, 1.05, c.warn);
 }
 
 #[cfg(test)]

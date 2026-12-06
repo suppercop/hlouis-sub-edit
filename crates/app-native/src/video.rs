@@ -644,6 +644,24 @@ impl VideoProvider for NativeVideo {
         );
         Some(Box::new(NativeSceneSourceAdapter(source)))
     }
+    fn raw_frame_source(&self) -> Option<Box<dyn app_core::media::RawFrameSource>> {
+        if self.width == 0 || self.height == 0 || self.frame_count == 0 {
+            return None;
+        }
+        let store = media::IndexStore::default_location().map(|mut s| {
+            s.set_max_bytes(self.index_cache_max_mb.saturating_mul(1024 * 1024));
+            s
+        });
+        let source = media::CachedRgbaSource::new(
+            self.video_path.clone(),
+            store,
+            self.track,
+            self.width,
+            self.height,
+            self.frame_count,
+        );
+        Some(Box::new(NativeRawFrameAdapter(source)))
+    }
 }
 
 struct AppCoreSceneConsumerAdapter(Box<dyn app_core::scene_detection::SceneFrameConsumer>);
@@ -707,6 +725,26 @@ impl app_core::scene_detection::SceneFrameSource for NativeSceneSourceAdapter {
 
     fn read_luma_frame(&mut self, frame: u32, out_y8: &mut Vec<u8>) -> bool {
         media::SceneFrameSource::read_luma_frame(&mut self.0, frame, out_y8)
+    }
+}
+
+struct NativeRawFrameAdapter(media::CachedRgbaSource);
+
+impl app_core::media::RawFrameSource for NativeRawFrameAdapter {
+    fn width(&self) -> u32 {
+        self.0.width()
+    }
+
+    fn height(&self) -> u32 {
+        self.0.height()
+    }
+
+    fn frame_count(&self) -> u32 {
+        self.0.frame_count()
+    }
+
+    fn read_raw_rgba_frame(&mut self, frame: u32, out_rgba: &mut Vec<u8>) -> bool {
+        self.0.read_rgba_frame(frame, out_rgba)
     }
 }
 

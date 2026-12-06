@@ -46,7 +46,9 @@ pub mod scene_feed;
 mod verify;
 pub mod verify_scheduler;
 pub use partial_protocol::{PartialBatchAccumulator, decode_frame_batch, encode_frame_batch};
-pub use scene_feed::{CachedLumaSource, SceneFrameConsumer, SceneFrameSource, SceneTap};
+pub use scene_feed::{
+    CachedLumaSource, CachedRgbaSource, SceneFrameConsumer, SceneFrameSource, SceneTap,
+};
 pub use verify::dispatch_verify_helper;
 pub use verify_scheduler::{
     PowerSource, VerifyMode, VerifyScheduler, VerifySchedulerConfig, VideoCodecClass,

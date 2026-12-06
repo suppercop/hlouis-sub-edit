@@ -321,6 +321,51 @@ enum LazyReader {
     Failed,
 }
 
+impl LazyReader {
+    fn ensure_open(&mut self, path: &std::path::Path, store: Option<&IndexStore>, track: i32) {
+        if !matches!(self, Self::Unopened) {
+            return;
+        }
+        let mut opts = BestSourceOptions {
+            track,
+            threads: 2,
+            ..BestSourceOptions::default()
+        };
+        if let Some(store) = store
+            && let Ok(cache) = store.cache_for(path)
+        {
+            opts.cache = cache;
+        }
+        if let Ok(mut provider) = BestSourceProvider::open_cached_only(path, &opts) {
+            provider.set_limits(32 * 1024 * 1024, 1);
+            *self = Self::BestSource {
+                provider,
+                planar: PlanarFrame::default(),
+                rgba: Vec::new(),
+            };
+            return;
+        }
+        if let Ok(provider) = QuickVideo::open(path, track, 2) {
+            *self = Self::Quick {
+                provider,
+                rgba: Vec::new(),
+            };
+            return;
+        }
+        *self = Self::Failed;
+    }
+
+    fn decode_rgba_into(&mut self, frame: usize, out_rgba: &mut Vec<u8>) -> bool {
+        match self {
+            Self::BestSource { provider, .. } => {
+                provider.decode_frame_into(frame, out_rgba).is_ok()
+            }
+            Self::Quick { provider, .. } => provider.decode_frame_into(frame, out_rgba).is_ok(),
+            Self::Unopened | Self::Failed => false,
+        }
+    }
+}
+
 /// Fallback [`SceneFrameSource`] for cached-index videos (when no verifier pass is running).
 ///
 /// Constructed cheaply on the UI thread with zero I/O; lazily opens a low-memory cached
@@ -359,36 +404,73 @@ impl CachedLumaSource {
     }
 
     fn ensure_open(&mut self) {
-        if !matches!(self.reader, LazyReader::Unopened) {
-            return;
+        self.reader
+            .ensure_open(&self.path, self.store.as_ref(), self.track);
+    }
+}
+
+/// Lazy sequential/seekable raw unsubtitled RGBA8 reader backed by `BestSource` / `QuickVideo`.
+pub struct CachedRgbaSource {
+    path: PathBuf,
+    store: Option<IndexStore>,
+    track: i32,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    reader: LazyReader,
+}
+
+impl CachedRgbaSource {
+    /// Creates a lazy raw RGBA8 reader for `path`. Does not touch disk until `read_rgba_frame`.
+    #[must_use]
+    pub fn new(
+        path: PathBuf,
+        store: Option<IndexStore>,
+        track: i32,
+        width: u32,
+        height: u32,
+        frame_count: u32,
+    ) -> Self {
+        Self {
+            path,
+            store,
+            track,
+            width,
+            height,
+            frame_count,
+            reader: LazyReader::Unopened,
         }
-        let mut opts = BestSourceOptions {
-            track: self.track,
-            threads: 2,
-            ..BestSourceOptions::default()
+    }
+
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub const fn frame_count(&self) -> u32 {
+        self.frame_count
+    }
+
+    /// Decodes raw unsubtitled tightly-packed RGBA8 pixels (`width * height * 4`) into `out_rgba`.
+    pub fn read_rgba_frame(&mut self, frame: u32, out_rgba: &mut Vec<u8>) -> bool {
+        if frame >= self.frame_count || self.width == 0 || self.height == 0 {
+            return false;
+        }
+        let Some(expected) = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return false;
         };
-        if let Some(store) = &self.store
-            && let Ok(cache) = store.cache_for(&self.path)
-        {
-            opts.cache = cache;
-        }
-        if let Ok(mut provider) = BestSourceProvider::open_cached_only(&self.path, &opts) {
-            provider.set_limits(32 * 1024 * 1024, 1);
-            self.reader = LazyReader::BestSource {
-                provider,
-                planar: PlanarFrame::default(),
-                rgba: Vec::new(),
-            };
-            return;
-        }
-        if let Ok(provider) = QuickVideo::open(&self.path, self.track, 2) {
-            self.reader = LazyReader::Quick {
-                provider,
-                rgba: Vec::new(),
-            };
-            return;
-        }
-        self.reader = LazyReader::Failed;
+        self.reader
+            .ensure_open(&self.path, self.store.as_ref(), self.track);
+        self.reader.decode_rgba_into(frame as usize, out_rgba) && out_rgba.len() == expected
     }
 }
 

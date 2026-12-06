@@ -677,6 +677,7 @@ impl AppShell {
             let timing_inner_w = file_inner_w;
             let video_inner_w = file_inner_w;
             let audio_inner_w = file_inner_w;
+            let auto_inner_w = file_inner_w;
 
             // 1. FILE MENU (Exact 14 items matching FILE-MENU-SPEC)
             self.menu_bar_btn_rects[0] = Some(
@@ -2962,17 +2963,44 @@ impl AppShell {
                 .rect,
             );
 
-            // 7. AUTOMATION MENU (Uniform airy spacing)
+            // 7. AUTOMATION MENU (Uniform 5-group Cyber-HUD layout matching File width)
             self.menu_bar_btn_rects[6] = Some(
                 ui.menu_button(self.cached_menu_labels.title(6), |ui| {
                     auto_menu_open = true;
-                    ui.set_min_width(240.0);
+                    ui.set_min_width(auto_inner_w);
+                    ui.set_max_width(auto_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
+                    let pal = Arc::clone(&self.cached_palette);
+                    let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
+                    let has_events = self
+                        .doc
+                        .script()
+                        .events_section()
+                        .is_some_and(|sec| sec.event_count() > 0);
+                    let has_sel = !self.doc.selection().is_empty();
+                    let has_kara = crate::dialogs_dispatch::has_karaoke_templates_cached(
+                        &self.doc,
+                        &mut self.kara_tpl_cache,
+                    );
+                    let can_leadin =
+                        hlouis_tools::can_run_auto_leadin(self.doc.script(), self.doc.selection());
+
+                    // Group 1: Automation Manager + Reload Autoload Scripts
                     let mgr_lbl = self
                         .catalog
                         .get("menu-auto-manager")
-                        .unwrap_or("Automation...");
-                    if styled_menu_item(ui, None, None, mgr_lbl, "", true).clicked() {
+                        .unwrap_or("Automation Manager");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::AutomationManager),
+                        mgr_lbl,
+                        "",
+                        true,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("automation/manager");
                         ui.close();
                     }
@@ -2980,35 +3008,223 @@ impl AppShell {
                         .catalog
                         .get("menu-auto-reload")
                         .unwrap_or("Reload Autoload Scripts");
-                    if styled_menu_item(ui, None, None, rel_lbl, "", true).clicked() {
+                    if styled_menu_item_w(ui, tex_id, None, rel_lbl, "", true, auto_inner_w)
+                        .clicked()
+                    {
                         cmd_to_run = Some("automation/reload");
                         ui.close();
                     }
                     ui.separator();
+
+                    // Group 2: Karaoke Templater / Lead-in / Template Doctor
                     let kt_lbl = self
                         .catalog
                         .get("menu-auto-kara-templater")
                         .unwrap_or("Apply Karaoke Template...");
-                    if styled_menu_item(ui, None, None, kt_lbl, "", true).clicked() {
-                        cmd_to_run = Some("automation/kara_templater");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::KaraokeTemplater),
+                        kt_lbl,
+                        "",
+                        has_kara,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/kara_templater/apply");
+                        ui.close();
+                    }
+                    let li_lbl = self
+                        .catalog
+                        .get("menu-auto-auto-leadin")
+                        .unwrap_or("Automatic karaoke lead-in");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        None,
+                        li_lbl,
+                        "",
+                        can_leadin,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/auto_leadin");
                         ui.close();
                     }
                     let td_lbl = self
                         .catalog
                         .get("menu-auto-doctor")
-                        .unwrap_or("Template Doctor...");
-                    if styled_menu_item(ui, None, None, td_lbl, "", true).clicked() {
+                        .unwrap_or("Template Doctor");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::TemplateDoctor),
+                        td_lbl,
+                        "",
+                        true,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("automation/template_doctor");
                         ui.close();
                     }
                     ui.separator();
-                    if self.automation_macros.is_empty() {
-                        let empty_lbl = self
-                            .catalog
-                            .get("menu-auto-no-macros")
-                            .unwrap_or("(No macros loaded)");
-                        let _ = styled_menu_item(ui, None, None, empty_lbl, "", false);
-                    } else {
+
+                    // Group 3: Clean Tags / Select overlaps / Strip tags
+                    let clean_tags_lbl = self
+                        .catalog
+                        .get("menu-auto-clean-tags")
+                        .unwrap_or("Clean Tags");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::CleanTags),
+                        clean_tags_lbl,
+                        "",
+                        has_sel,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/clean_tags");
+                        ui.close();
+                    }
+                    let ov_lbl = self
+                        .catalog
+                        .get("menu-auto-select-overlaps")
+                        .unwrap_or("Select overlaps");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::SelectOverlaps),
+                        ov_lbl,
+                        "",
+                        has_events,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/select_overlaps");
+                        ui.close();
+                    }
+                    let st_lbl = self
+                        .catalog
+                        .get("menu-auto-strip-tags")
+                        .unwrap_or("Strip tags");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::StripTags),
+                        st_lbl,
+                        "",
+                        has_sel,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/strip_tags");
+                        ui.close();
+                    }
+                    ui.separator();
+
+                    // Group 4: FadeWorks / Blur & Glow / Motion Data Tracker / Clip <-> Shape / SVG -> ASS Drawing
+                    let fw_lbl = self
+                        .catalog
+                        .get("menu-auto-fadeworks")
+                        .unwrap_or("FadeWorks");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::FadeWorks),
+                        fw_lbl,
+                        "",
+                        has_events,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/fadeworks");
+                        ui.close();
+                    }
+                    let bg_lbl = self
+                        .catalog
+                        .get("menu-auto-blur-glow")
+                        .unwrap_or("Blur & Glow");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::BlurGlow),
+                        bg_lbl,
+                        "",
+                        has_events,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/blur_glow");
+                        ui.close();
+                    }
+                    let mt_lbl = self
+                        .catalog
+                        .get("menu-auto-motion-tracker")
+                        .unwrap_or("Motion Data Tracker");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::MotionTracker),
+                        mt_lbl,
+                        "",
+                        true,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/motion_tracker");
+                        ui.close();
+                    }
+                    let clip_shape_lbl = self
+                        .catalog
+                        .get("menu-auto-clip-shape")
+                        .unwrap_or("Clip <-> Shape");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::ClipShape),
+                        clip_shape_lbl,
+                        "",
+                        has_sel,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/clip_shape");
+                        ui.close();
+                    }
+                    let svg_lbl = self
+                        .catalog
+                        .get("menu-auto-svg-import")
+                        .unwrap_or("SVG -> ASS Drawing");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::SvgImport),
+                        svg_lbl,
+                        "",
+                        true,
+                        auto_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("automation/svg_import");
+                        ui.close();
+                    }
+
+                    // Group 5: External autoload / manual Lua scripts only (omit when empty).
+                    if self.automation_macros.iter().any(|e| !e.is_bundled) {
+                        ui.separator();
                         render_automation_macro_menu_tree(
                             ui,
                             &self.automation_macros,
@@ -3351,6 +3567,11 @@ impl AppShell {
                             "menu-help-topic-karaoke",
                             "Karaoke Templater",
                         ),
+                        (
+                            HelpTopic::Automation,
+                            "menu-help-topic-automation",
+                            "Automation",
+                        ),
                     ] {
                         let lbl = self.catalog.get(key).unwrap_or(fb);
                         if styled_menu_item(ui, None, None, lbl, "", true).clicked() {
@@ -3528,7 +3749,7 @@ fn render_automation_macro_menu_tree(
 ) {
     let mut roots = Vec::with_capacity(entries.len());
     let mut segs: Vec<&str> = Vec::with_capacity(6);
-    for entry in entries {
+    for entry in entries.iter().filter(|e| !e.is_bundled) {
         segs.clear();
         segs.extend(
             entry

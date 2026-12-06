@@ -368,18 +368,27 @@ impl EditorShell {
     }
 
     fn fulfill_pending_editbox_clipboard(&mut self, ctx: &egui::Context) {
-        if !self.app.shell.editbox.needs_host_clipboard {
+        let edit_needs = self.app.shell.editbox.needs_host_clipboard;
+        let tracker_needs = self.app.shell.dialogs.motion_tracker.needs_host_clipboard;
+        if !edit_needs && !tracker_needs {
             return;
         }
-        self.app.shell.editbox.needs_host_clipboard = false;
-        if let Some(clip) = hlouis_sub_edit::ffi::read_clipboard_text()
-            && !clip.is_empty()
-        {
-            self.app.shell.editbox.pending_paste_text = Some(clip);
-            ctx.request_repaint();
-        } else if !self.app.clipboard.is_empty() {
-            self.app.shell.editbox.pending_paste_text = Some(self.app.clipboard.clone());
-            ctx.request_repaint();
+        let clip_text = hlouis_sub_edit::ffi::read_clipboard_text()
+            .filter(|c| !c.is_empty())
+            .or_else(|| (!self.app.clipboard.is_empty()).then(|| self.app.clipboard.clone()));
+        if edit_needs {
+            self.app.shell.editbox.needs_host_clipboard = false;
+            if let Some(ref clip) = clip_text {
+                self.app.shell.editbox.pending_paste_text = Some(clip.clone());
+                ctx.request_repaint();
+            }
+        }
+        if tracker_needs {
+            self.app.shell.dialogs.motion_tracker.needs_host_clipboard = false;
+            if let Some(clip) = clip_text {
+                self.app.shell.dialogs.motion_tracker.paste_text = clip;
+                ctx.request_repaint();
+            }
         }
     }
 
