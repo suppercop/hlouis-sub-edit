@@ -116,6 +116,7 @@ pub struct bs_video_props {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
+    pub pts_origin: i64,
 }
 
 #[repr(C)]
@@ -130,6 +131,7 @@ pub struct bs_frame_props {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
+    pub pts_origin: i64,
 }
 
 #[repr(C)]
@@ -228,6 +230,7 @@ pub struct bs_display_frame {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
+    pub pts_origin: i64,
 }
 
 unsafe extern "C" {
@@ -484,7 +487,11 @@ unsafe extern "C" {
         key_count: usize,
     ) -> c_int;
     pub fn bs_partial_index_strictly_increasing(index: *const bs_partial_index) -> c_int;
-    pub fn bs_quick_enable_keyframe_preview(q: *mut bs_quick) -> c_int;
+    pub fn bs_quick_enable_keyframe_preview(
+        q: *mut bs_quick,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
     pub fn bs_quick_last_exact(q: *const bs_quick, frame: i64) -> c_int;
     pub fn bs_stream_audio_open_track(
         path: *const c_char,
@@ -541,6 +548,7 @@ pub struct bs_quick_props {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
+    pub pts_origin: i64,
 }
 
 #[cfg(test)]
@@ -1073,5 +1081,15 @@ mod tests {
 
             super::bs_partial_index_free(idx);
         }
+    }
+
+    #[test]
+    fn hdr_worker_spawn_error_joins_started_threads_cleanly() {
+        unsafe extern "C" {
+            fn bs_test_hdr_worker_fallback_check() -> c_int;
+        }
+        // SAFETY: Deterministic test entry point in `bs_shim.cpp` covering RAII worker join guard.
+        let rc = unsafe { bs_test_hdr_worker_fallback_check() };
+        assert_eq!(rc, super::BS_OK);
     }
 }

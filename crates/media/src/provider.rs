@@ -1071,13 +1071,15 @@ impl HybridVideo {
         &mut self,
         frame_index: usize,
         out_rgba: &mut Vec<u8>,
+        tone_map_hdr: bool,
         err: MediaError,
     ) -> Result<i64, MediaError> {
         let cancel = AtomicBool::new(false);
         let fallback: Option<(Box<dyn VideoProvider>, String)> = match self.active.kind() {
             ProviderKind::BestSource => {
                 if let Ok(mut ff) = FfmsVideo::open_with_progress(&self.path, &cancel, |_, _| {})
-                    && let Ok(pts) = ff.decode_frame_into(frame_index, out_rgba)
+                    && let Ok(pts) =
+                        ff.decode_frame_with_options_into(frame_index, out_rgba, tone_map_hdr)
                 {
                     let msg = format!("BestSource decode failed ({err}); fell back to FFMS2.");
                     self.active = Box::new(ff);
@@ -1109,7 +1111,7 @@ impl HybridVideo {
         };
 
         if let Some((mut fb, msg)) = fallback
-            && let Ok(pts) = fb.decode_frame_into(frame_index, out_rgba)
+            && let Ok(pts) = fb.decode_frame_with_options_into(frame_index, out_rgba, tone_map_hdr)
         {
             self.active = fb;
             self.partial = None;
@@ -1486,12 +1488,17 @@ impl VideoProvider for HybridVideo {
         out_rgba: &mut Vec<u8>,
         tone_map_hdr: bool,
     ) -> Result<i64, MediaError> {
-        if !tone_map_hdr {
-            return self.decode_frame_into(frame_index, out_rgba);
-        }
-        let res = self
-            .active
-            .decode_frame_with_options_into(frame_index, out_rgba, true);
+        let res =
+            match self
+                .active
+                .decode_frame_with_options_into(frame_index, out_rgba, tone_map_hdr)
+            {
+                Ok(pts) => Ok(pts),
+                Err(err @ (MediaError::Cancelled | MediaError::FrameOutOfRange { .. })) => Err(err),
+                Err(err) => {
+                    self.fallback_after_decode_error(frame_index, out_rgba, tone_map_hdr, err)
+                }
+            };
         self.first_frame_gate.signal();
         res
     }
@@ -1501,13 +1508,7 @@ impl VideoProvider for HybridVideo {
         frame_index: usize,
         out_rgba: &mut Vec<u8>,
     ) -> Result<i64, MediaError> {
-        let res = match self.active.decode_frame_into(frame_index, out_rgba) {
-            Ok(pts) => Ok(pts),
-            Err(err @ (MediaError::Cancelled | MediaError::FrameOutOfRange { .. })) => Err(err),
-            Err(err) => self.fallback_after_decode_error(frame_index, out_rgba, err),
-        };
-        self.first_frame_gate.signal();
-        res
+        self.decode_frame_with_options_into(frame_index, out_rgba, false)
     }
 
     fn next_keyframe(&self, current: usize) -> Option<usize> {
@@ -1542,4 +1543,153 @@ fn index_options(
     };
 
     Ok((bs_opts, audio_opts, existing_entries))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    struct FailingDecodeProvider {
+        kind: ProviderKind,
+        info: VideoInfo,
+    }
+
+    impl VideoProvider for FailingDecodeProvider {
+        fn kind(&self) -> ProviderKind {
+            self.kind
+        }
+
+        fn info(&self) -> &VideoInfo {
+            &self.info
+        }
+
+        fn stream_metadata(&self) -> crate::VideoStreamMetadata {
+            crate::VideoStreamMetadata::default()
+        }
+
+        fn last_frame_props(&self) -> crate::VideoFrameProps {
+            crate::VideoFrameProps::default()
+        }
+
+        fn decode_frame_into(
+            &mut self,
+            _frame_index: usize,
+            _out_rgba: &mut Vec<u8>,
+        ) -> Result<i64, MediaError> {
+            Err(MediaError::BestSource(
+                "simulated primary decode error".to_owned(),
+            ))
+        }
+
+        fn decode_frame_with_options_into(
+            &mut self,
+            _frame_index: usize,
+            _out_rgba: &mut Vec<u8>,
+            _tone_map_hdr: bool,
+        ) -> Result<i64, MediaError> {
+            Err(MediaError::BestSource(
+                "simulated primary decode error".to_owned(),
+            ))
+        }
+    }
+
+    fn find_test_ffmpeg() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("HLOUIS_FFMPEG") {
+            return Some(PathBuf::from(p));
+        }
+        let native = std::env::var("HLOUIS_NATIVE_DIR").map_or_else(
+            |_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.native"),
+            PathBuf::from,
+        );
+        let exe = native.join("tools").join("ffmpeg.exe");
+        exe.exists().then_some(exe)
+    }
+
+    #[test]
+    fn hybrid_decode_with_options_falls_back_and_forwards_tone_map_hdr() {
+        let Some(ffmpeg) = find_test_ffmpeg() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("hlouis-b04-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let clip = dir.join("hdr10_clip.mkv");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#C04010:s=64x64:r=24:d=0.25",
+                "-vf",
+                "format=yuv422p10le",
+                "-c:v",
+                "ffv1",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+                "-color_range",
+                "tv",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success(), "ffmpeg failed generating HDR test clip");
+
+        let opts = HybridOptions {
+            fast: FastOpen::Quick,
+            store: None,
+            index_audio: false,
+            bestsource: BestSourceOptions {
+                cache: crate::IndexCache::Disabled,
+                ..BestSourceOptions::default()
+            },
+            ..HybridOptions::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut hybrid = HybridVideo::open(&clip, &opts, &cancel, |_, _| {}).expect("open hybrid");
+        let _ = hybrid.wait_upgrade();
+        let info = hybrid.info().clone();
+        assert!(info.num_frames >= 2);
+        hybrid.active = Box::new(FailingDecodeProvider {
+            kind: ProviderKind::BestSource,
+            info,
+        });
+
+        let mut tonemapped = Vec::new();
+        let pts = hybrid
+            .decode_frame_with_options_into(1, &mut tonemapped, true)
+            .expect("B-04 fallback must succeed when tone_map_hdr == true");
+        assert!(pts >= 0);
+        assert!(hybrid.take_fallback_notice().is_some());
+        assert_ne!(hybrid.kind(), ProviderKind::BestSource);
+
+        let mut direct_quick = QuickVideo::open(&clip, -1, 1).expect("quick direct");
+        let mut quick_tm = Vec::new();
+        let mut quick_raw = Vec::new();
+        direct_quick
+            .decode_frame_with_options_into(1, &mut quick_tm, true)
+            .expect("quick tonemapped");
+        direct_quick
+            .decode_frame_with_options_into(1, &mut quick_raw, false)
+            .expect("quick untonemapped");
+        if hybrid.kind() == ProviderKind::Quick {
+            assert_eq!(tonemapped, quick_tm);
+            assert_ne!(tonemapped, quick_raw);
+        } else {
+            assert_eq!(tonemapped.len(), 64 * 64 * 4);
+        }
+
+        drop(hybrid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

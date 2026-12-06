@@ -254,16 +254,16 @@ pub fn check_script(
     if pts_ms.is_empty() {
         return Err(FrameCheckError::NoFrames);
     }
-    let canvas_bytes = rgba_canvas_bytes(width, height)?;
+    let _canvas_bytes = rgba_canvas_bytes(width, height)?;
     let events = dialogue_events(script);
     if events.is_empty() {
         return Err(FrameCheckError::NoEvents);
     }
 
-    let mut ass_buf = serialize_empty_events_header(script);
-    let header_len = ass_buf.len();
+    let ass_buf = serialize_empty_events_header(script);
     let mut renderer = AssSubRenderer::new(width, height)?;
-    let mut canvas = vec![0u8; canvas_bytes];
+    renderer.load_ass_memory(&ass_buf)?;
+    let mut event_line = String::with_capacity(256);
     let nframes = pts_ms.len();
     let last_index = u32::try_from(nframes - 1).unwrap_or(u32::MAX);
     let first_pts_ms = pts_ms[0];
@@ -305,17 +305,16 @@ pub fn check_script(
         let last = last.min(last_index);
         result.last_frame = Some(last);
 
-        ass_buf.truncate(header_len);
-        write_dialogue_line(&mut ass_buf, ev);
-        renderer.load_ass_memory(&ass_buf)?;
+        event_line.clear();
+        write_dialogue_line(&mut event_line, ev);
+        renderer.replace_events_raw(&event_line)?;
         let mut present = |frame: u32| -> Result<bool, FrameCheckError> {
             let t = pts_ms[frame as usize];
             if t < 0 {
-                // ASS timestamps are non-negative; avoid render clamping negative PTS to 0 ms.
+                // ASS timestamps are non-negative; negative video PTS precedes frame 0.
                 return Ok(false);
             }
-            let stats = renderer.render_and_blend_rgba(t, &mut canvas, width, height)?;
-            Ok(stats.bitmap_count > 0)
+            Ok(renderer.has_bitmaps_at(t))
         };
 
         let on_first = present(first)?;

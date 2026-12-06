@@ -272,14 +272,13 @@ impl VideoPanelState {
     /// for rotation and display aspect ratio.
     #[must_use]
     pub fn fixed_zoom_draw_size(&self) -> (f32, f32) {
-        let (vw, vh) = self.display_video_dims();
-        let video_aspect = self.effective_display_aspect();
+        let (_vw, vh) = self.display_video_dims();
+        let video_aspect = self.effective_display_aspect().max(0.01);
         let scale = (f32::from(self.zoom_tenths.clamp(125, 2000)) / 1000.0).max(0.125);
-        let base_h = match self.display.rotation {
-            Rotation::Deg0 | Rotation::Deg180 => vh,
-            Rotation::Deg90 | Rotation::Deg270 => vw,
-        };
-        (base_h * scale * video_aspect, base_h * scale)
+        match self.display.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => (vh * scale * video_aspect, vh * scale),
+            Rotation::Deg90 | Rotation::Deg270 => (vh * scale, (vh / video_aspect) * scale),
+        }
     }
 
     /// Switches the active visual tool, finalizing any in-progress overlay drag with a
@@ -1018,7 +1017,19 @@ pub fn show_video_panel(
         } else {
             state.fixed_zoom_draw_size()
         };
-        let video_rect = Rect::from_center_size(rect.center(), Vec2::new(draw_w, draw_h));
+        let pan = Vec2::new(
+            if state.display.pan.x.is_finite() {
+                state.display.pan.x as f32
+            } else {
+                0.0
+            },
+            if state.display.pan.y.is_finite() {
+                state.display.pan.y as f32
+            } else {
+                0.0
+            },
+        );
+        let video_rect = Rect::from_center_size(rect.center() + pan, Vec2::new(draw_w, draw_h));
         state.last_canvas_rect = rect;
         state.last_video_rect = video_rect;
 
@@ -2213,6 +2224,48 @@ mod tests {
         assert!(
             std::sync::Arc::ptr_eq(&g1, g2),
             "crosshair label Galley Arc must be reused when cursor coordinate is unchanged"
+        );
+    }
+
+    #[test]
+    fn b11_fixed_zoom_rotated_anamorphic_and_pan_match_display_geometry() {
+        let mut state = VideoPanelState::new(720, 480);
+        state.set_sar(32, 27); // ~16:9 DAR -> unrotated ~853.33 x 480
+        state.zoom_mode = ZoomMode::Fixed;
+        state.zoom_tenths = 1000;
+        state.display.rotation = Rotation::Deg90;
+        let (dw, dh) = state.fixed_zoom_draw_size();
+        let expected_h = 720.0_f32 * (32.0 / 27.0);
+        assert!(
+            (dw - 480.0).abs() < 0.1 && (dh - expected_h).abs() < 0.2,
+            "expected rotated fixed-zoom draw size (480, {expected_h}), got ({dw}, {dh})"
+        );
+
+        state.display.pan = V2::new(25.0, -15.0);
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        let diff = state.last_video_rect.center() - state.last_canvas_rect.center();
+        assert!(
+            (diff.x - 25.0).abs() < 0.5 && (diff.y + 15.0).abs() < 0.5,
+            "expected pan (25, -15) reflected in last_video_rect, got {diff:?}"
         );
     }
 }

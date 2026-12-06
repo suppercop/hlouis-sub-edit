@@ -131,7 +131,7 @@ fn patch_stream_probe(text: &mut String, include: &str) {
         text,
         include,
         &format!(
-            "{include}\n\nnamespace bs_shim_hooks {{\nint ProbeStreamInfo(AVFormatContext *format);\n}}"
+            "{include}\n\nstruct AVFormatContext;\nstruct AVDictionary;\n\nnamespace bs_shim_hooks {{\nint OpenInput(AVFormatContext **ctx, const char *path_utf8, AVDictionary **opts) noexcept;\nint ProbeStreamInfo(AVFormatContext *format);\n}}"
         ),
         "stream probe hook declaration",
     );
@@ -143,11 +143,21 @@ fn patch_stream_probe(text: &mut String, include: &str) {
     );
 }
 
+fn patch_read_packet(text: &mut String, class_name: &str, label: &str) {
+    let old = format!(
+        "bool {class_name}::ReadPacket() {{\n    while (av_read_frame(FormatContext, Packet) >= 0) {{\n        if (Packet->stream_index == TrackNumber)\n            return true;\n        av_packet_unref(Packet);\n    }}\n    return false;\n}}"
+    );
+    let new = format!(
+        "bool {class_name}::ReadPacket() {{\n    int ReadErrors = 0;\n    for (;;) {{\n        const int64_t PrevPos = FormatContext->pb ? avio_tell(FormatContext->pb) : -1;\n        const int Rc = av_read_frame(FormatContext, Packet);\n        if (Rc >= 0) {{\n            if (Packet->stream_index == TrackNumber)\n                return true;\n            ReadErrors = 0;\n            av_packet_unref(Packet);\n            continue;\n        }}\n        av_packet_unref(Packet);\n        if (!bs_shim_hooks::ShouldRetryReadPacket(FormatContext, Rc, PrevPos, ReadErrors))\n            return false;\n    }}\n}}"
+    );
+    patch_once(text, &old, &new, label);
+}
+
 fn patch_mpegts_resync(text: &mut String, label: &str) {
     patch_once(
         text,
-        "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);",
-        "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);\n    av_dict_set(&Dict, \"resync_size\", \"67108864\", AV_DICT_DONT_OVERWRITE);",
+        "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);\n\n    if (avformat_open_input(&FormatContext, SourceFile.u8string().c_str(), nullptr, &Dict) != 0) {",
+        "    AVDictionary *Dict = nullptr;\n    for (const auto &Iter : LAVFOpts)\n        av_dict_set(&Dict, Iter.first.c_str(), Iter.second.c_str(), 0);\n    av_dict_set(&Dict, \"resync_size\", \"67108864\", AV_DICT_DONT_OVERWRITE);\n\n    if (bs_shim_hooks::OpenInput(&FormatContext, SourceFile.u8string().c_str(), &Dict) != 0) {",
         label,
     );
 }
@@ -170,7 +180,7 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n#include <algorithm>\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nbool CanIdentifyAnchorByPts() noexcept;\nbool ShouldSkipD3D11Readback(int64_t frame_pts) noexcept;\nint TransferD3D11Frame(AVFrame *dst, const AVFrame *hw_frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}\n\nnamespace bs_d3d11_anchor {\nusing LookupFn = bool (*)(const void *ctx, int64_t pts, uint8_t *out_hash, size_t out_len);\ninline thread_local LookupFn g_lookup_fn = nullptr;\ninline thread_local const void *g_lookup_ctx = nullptr;\nstruct ScopedLookup {\n    LookupFn PrevFn = g_lookup_fn;\n    const void *PrevCtx = g_lookup_ctx;\n    ScopedLookup(LookupFn Fn, const void *Ctx) noexcept {\n        g_lookup_fn = Fn;\n        g_lookup_ctx = Ctx;\n    }\n    ~ScopedLookup() {\n        g_lookup_fn = PrevFn;\n        g_lookup_ctx = PrevCtx;\n    }\n};\ninline thread_local bool g_allow_nonref_skip = true;\nstruct ScopedDisableNonRefSkip {\n    bool Prev = g_allow_nonref_skip;\n    ScopedDisableNonRefSkip() noexcept { g_allow_nonref_skip = false; }\n    ~ScopedDisableNonRefSkip() { g_allow_nonref_skip = Prev; }\n};\n}",
+        "#include \"version.h\"\n#include <algorithm>\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nbool ShouldRetryReadPacket(const AVFormatContext *format, int rc, int64_t prev_pos, int &read_errors) noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nbool CanIdentifyAnchorByPts() noexcept;\nbool ShouldSkipD3D11Readback(int64_t frame_pts) noexcept;\nint TransferD3D11Frame(AVFrame *dst, const AVFrame *hw_frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}\n\nnamespace bs_d3d11_anchor {\nusing LookupFn = bool (*)(const void *ctx, int64_t pts, uint8_t *out_hash, size_t out_len);\ninline thread_local LookupFn g_lookup_fn = nullptr;\ninline thread_local const void *g_lookup_ctx = nullptr;\nstruct ScopedLookup {\n    LookupFn PrevFn = g_lookup_fn;\n    const void *PrevCtx = g_lookup_ctx;\n    ScopedLookup(LookupFn Fn, const void *Ctx) noexcept {\n        g_lookup_fn = Fn;\n        g_lookup_ctx = Ctx;\n    }\n    ~ScopedLookup() {\n        g_lookup_fn = PrevFn;\n        g_lookup_ctx = PrevCtx;\n    }\n};\ninline thread_local bool g_allow_nonref_skip = true;\nstruct ScopedDisableNonRefSkip {\n    bool Prev = g_allow_nonref_skip;\n    ScopedDisableNonRefSkip() noexcept { g_allow_nonref_skip = false; }\n    ~ScopedDisableNonRefSkip() { g_allow_nonref_skip = Prev; }\n};\n}",
         "videosource hooks decl",
     );
     patch_once(
@@ -228,6 +238,7 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "videosource DecodeNextFrame tolerate transient decode errors",
     );
     patch_d3d11(&mut text);
+    patch_read_packet(&mut text, "LWVideoDecoder", "videosource ReadPacket retry");
     patch_mpegts_resync(&mut text, "videosource mpegts resync_size");
     patch_stream_probe(&mut text, "#include \"version.h\"");
 
@@ -436,7 +447,7 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n\nnamespace bs_shim_hooks {\nbool ShouldAbortOnCacheMiss() noexcept;\n}",
+        "#include \"version.h\"\n\nnamespace bs_shim_hooks {\nbool ShouldAbortOnCacheMiss() noexcept;\nbool ShouldRetryReadPacket(const AVFormatContext *format, int rc, int64_t prev_pos, int &read_errors) noexcept;\n}",
         "audiosource hooks decl",
     );
     patch_once(
@@ -452,6 +463,7 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "audiosource dict size check",
     );
     patch_mpegts_resync(&mut text, "audiosource mpegts resync_size");
+    patch_read_packet(&mut text, "LWAudioDecoder", "audiosource ReadPacket retry");
     patch_stream_probe(&mut text, "#include \"version.h\"");
     patch_once(
         &mut text,

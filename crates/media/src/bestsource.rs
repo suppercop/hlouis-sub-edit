@@ -342,12 +342,26 @@ impl BestSourceProvider {
         let (pts, key) = raw.frame_table(num_frames)?;
         let tb_num = i64::from(p.time_base_num) * 1000;
         let tb_den = i64::from(p.time_base_den);
+        let raw_first_pts = pts.iter().copied().find(|&t| t != i64::MIN);
+        let pts_origin = p
+            .pts_origin
+            .max(raw_first_pts.filter(|&t| t > 0).unwrap_or(0))
+            .max(0);
         let mut frame_pts_ms = Vec::with_capacity(num_frames);
         let mut pts_ns = Vec::with_capacity(num_frames);
         let mut keyframes = Vec::new();
         for (i, (&t, &k)) in pts.iter().zip(key.iter()).enumerate() {
-            frame_pts_ms.push(pts_to_ms_rounded(t, tb_num, tb_den));
-            pts_ns.push(crate::timestamp_ns(t, p.time_base_num, p.time_base_den));
+            let norm_t = if t == i64::MIN || pts_origin == 0 {
+                t
+            } else {
+                t.saturating_sub(pts_origin)
+            };
+            frame_pts_ms.push(pts_to_ms_rounded(norm_t, tb_num, tb_den));
+            pts_ns.push(crate::timestamp_ns(
+                norm_t,
+                p.time_base_num,
+                p.time_base_den,
+            ));
             if k != 0 {
                 keyframes.push(i);
             }
@@ -363,7 +377,13 @@ impl BestSourceProvider {
         let last = frame_pts_ms.last().copied().unwrap_or(0);
         let duration_ms =
             compute_bestsource_duration_ms(first, last, p.duration, tb_num, tb_den, fps);
-        let pts_first = pts[0];
+        let pts_first = raw_first_pts.map_or(i64::MIN, |t| {
+            if pts_origin == 0 {
+                t
+            } else {
+                t.saturating_sub(pts_origin)
+            }
+        });
         let planar = planar_format(&p, width, height)?;
         let stream_meta = VideoStreamMetadata::from_video_props(&p);
         let time_map_keyframes = keyframes.clone();

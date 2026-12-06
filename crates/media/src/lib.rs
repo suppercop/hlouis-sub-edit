@@ -109,6 +109,7 @@ impl MediaError {
                     || msg.contains("D3D11VA is disabled for this file")
                     || msg.contains("does not support device type")
                     || msg.contains("could not decode the first D3D11VA preview frame")
+                    || msg.contains("D3D11VA frame readback failed")
                     || msg.contains("Failed to create a ")
         )
     }
@@ -964,6 +965,10 @@ mod tests {
             MediaError::BestSource("Failed to create a D3D11VA decoder context".to_owned());
         assert!(create_fail.is_permanent_hardware_error());
         assert!(!create_fail.is_unsupported_hardware_codec());
+
+        let readback_fail = MediaError::BestSource("D3D11VA frame readback failed".to_owned());
+        assert!(readback_fail.is_permanent_hardware_error());
+        assert!(!readback_fail.is_unsupported_hardware_codec());
 
         let transient = MediaError::BestSource("D3D11VA transient frame seek mismatch".to_owned());
         assert!(!transient.is_permanent_hardware_error());

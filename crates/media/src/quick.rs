@@ -14,6 +14,7 @@ pub struct QuickVideo {
     info: VideoInfo,
     tb_num_ms: i64,
     tb_den: i64,
+    pts_origin: i64,
     partial: Option<PartialIndex>,
     packet_map: Option<keyframes::FrameTimeMap>,
     stream_meta: VideoStreamMetadata,
@@ -99,7 +100,16 @@ impl QuickVideo {
         let fps_den = i64::from(p.fps_den);
         let tb_num_ms = i64::from(p.time_base_num) * 1000;
         let tb_den = i64::from(p.time_base_den);
-        let first_ms = pts_to_ms_rounded(p.first_pts, tb_num_ms, tb_den);
+        let mut pts_origin = p.pts_origin.max(0);
+        if p.first_pts != i64::MIN && p.first_pts > pts_origin {
+            pts_origin = p.first_pts;
+        }
+        let first_norm = if p.first_pts == i64::MIN || pts_origin == 0 {
+            p.first_pts
+        } else {
+            p.first_pts.saturating_sub(pts_origin)
+        };
+        let first_ms = pts_to_ms_rounded(first_norm, tb_num_ms, tb_den);
         let frame_pts_ms = (0..num_frames)
             .map(|i| {
                 let i = i64::try_from(i).unwrap_or(i64::MAX);
@@ -124,6 +134,7 @@ impl QuickVideo {
             },
             tb_num_ms,
             tb_den,
+            pts_origin,
             partial,
             packet_map: None,
             stream_meta,
@@ -173,9 +184,14 @@ impl QuickVideo {
         )?;
         self.last_hardware_frame = None;
         let props = self.raw.props();
-        let ns = crate::timestamp_ns(pts, props.time_base_num, props.time_base_den);
+        let norm_pts = if pts == i64::MIN || self.pts_origin == 0 {
+            pts
+        } else {
+            pts.saturating_sub(self.pts_origin)
+        };
+        let ns = crate::timestamp_ns(norm_pts, props.time_base_num, props.time_base_den);
         self.last_pts_ns = (ns != i64::MIN).then_some(ns);
-        Ok(pts_to_ms_rounded(pts, self.tb_num_ms, self.tb_den))
+        Ok(pts_to_ms_rounded(norm_pts, self.tb_num_ms, self.tb_den))
     }
 
     /// Replaces or detaches the shared [`PartialIndex`].
@@ -215,7 +231,7 @@ impl VideoProvider for QuickVideo {
     }
     fn apply_packet_map(
         &mut self,
-        map: keyframes::FrameTimeMap,
+        mut map: keyframes::FrameTimeMap,
         raw_pts: &[i64],
         time_base: (i32, i32),
     ) -> Result<bool, MediaError> {
@@ -231,11 +247,37 @@ impl VideoProvider for QuickVideo {
         let partial = PartialIndex::new()?;
         partial.replace(raw_pts, &keys)?;
         self.set_partial_index(Some(partial));
+        let raw_first = raw_pts.iter().copied().find(|&t| t != i64::MIN);
+        let origin = self
+            .pts_origin
+            .max(raw_first.filter(|&t| t > 0).unwrap_or(0))
+            .max(0);
+        self.pts_origin = origin;
         self.info.num_frames = raw_pts.len();
         self.info.frame_pts_ms = raw_pts
             .iter()
-            .map(|&t| pts_to_ms_rounded(t, self.tb_num_ms, self.tb_den))
+            .map(|&t| {
+                let norm = if t == i64::MIN || origin == 0 {
+                    t
+                } else {
+                    t.saturating_sub(origin)
+                };
+                pts_to_ms_rounded(norm, self.tb_num_ms, self.tb_den)
+            })
             .collect();
+        if origin != 0 {
+            map.pts_ns = raw_pts
+                .iter()
+                .map(|&t| {
+                    let norm = if t == i64::MIN {
+                        t
+                    } else {
+                        t.saturating_sub(origin)
+                    };
+                    crate::timestamp_ns(norm, time_base.0, time_base.1)
+                })
+                .collect();
+        }
         self.info.duration_ms = map.duration_ns as f64 / 1_000_000.0;
         self.info.keyframes.clone_from(&map.keyframes);
         self.last_hardware_frame = None;

@@ -237,49 +237,26 @@ fn sample_chroma_bilinear_f(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: 
     return mix(top, bot, f.y);
 }
 
-fn horizontal_position(x: i32) -> vec2<i32> {
-    let pos = max(0, x * 65516 - 10);
-    let before = 65536 - (pos & 65535);
-    let left_weight = select((before + 2) >> 2u, 0, before <= 131);
-    return vec2(pos >> 16u, 16384 - left_weight);
-}
-
 fn luma10(pixel: vec2<i32>) -> i32 {
-    if color.deinterlace_mode != 0u {
-        return (i32(load_luma_u32(pixel) >> 6u) + 2) >> 2u;
-    }
-    let pos = horizontal_position(pixel.x);
-    if pos.y == 0 {
-        return (i32(textureLoad(luma, vec2(pos.x, pixel.y), 0).r >> 6u) + 2) >> 2u;
-    }
-    if pos.y == 16384 {
-        let rx = min(pos.x + 1, i32(textureDimensions(luma).x) - 1);
-        return (i32(textureLoad(luma, vec2(rx, pixel.y), 0).r >> 6u) + 2) >> 2u;
-    }
-    let a = i32(textureLoad(luma, vec2(pos.x, pixel.y), 0).r >> 6u);
-    let b = i32(textureLoad(luma, vec2(min(pos.x + 1, i32(textureDimensions(luma).x) - 1), pixel.y), 0).r >> 6u);
-    return (a * (16384 - pos.y) + b * pos.y + 32768) >> 16u;
+    return (i32(load_luma_u32(pixel) >> 6u) + 2) >> 2u;
 }
 
-fn chroma10_row(pos: vec2<i32>, row: i32, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec2<i32> {
+fn chroma10_row(cx: i32, row: i32, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec2<i32> {
+    var c: vec2<i32>;
     if color.deinterlace_mode == 0u {
-        let a = vec2<i32>(textureLoad(chroma, vec2(pos.x, row), 0).rg >> vec2(6u));
-        let b = vec2<i32>(textureLoad(chroma, vec2(min(pos.x + 1, chroma_dim.x - 1), row), 0).rg >> vec2(6u));
-        return (a * (16384 - pos.y) + b * pos.y) >> vec2(9u);
+        c = vec2<i32>(textureLoad(chroma, vec2(cx, row), 0).rg >> vec2(6u));
+    } else {
+        c = vec2<i32>(round(load_chroma_wg_f(vec2(cx, row), tile_base, chroma_dim) * 1023.0));
     }
-    let a_f = load_chroma_wg_f(vec2(pos.x, row), tile_base, chroma_dim);
-    let b_f = load_chroma_wg_f(vec2(min(pos.x + 1, chroma_dim.x - 1), row), tile_base, chroma_dim);
-    let a = vec2<i32>(round(a_f * 1023.0));
-    let b = vec2<i32>(round(b_f * 1023.0));
-    return (a * (16384 - pos.y) + b * pos.y) >> vec2(9u);
+    return c << vec2(5u);
 }
 
 fn rgb10(pixel: vec2<i32>, tile_base: vec2<i32>, chroma_dim: vec2<i32>) -> vec3<i32> {
-    let pos = horizontal_position(pixel.x / 2);
+    let cx = pixel.x >> 1u;
     let y = (pixel.y * 2 - 1) >> 2u;
     let last_row = chroma_dim.y - 1;
-    let a = chroma10_row(pos, max(0, y), tile_base, chroma_dim);
-    let b = chroma10_row(pos, min(last_row, y + 1), tile_base, chroma_dim);
+    let a = chroma10_row(cx, max(0, y), tile_base, chroma_dim);
+    let b = chroma10_row(cx, min(last_row, y + 1), tile_base, chroma_dim);
     let weight = select(3, 1, (pixel.y & 1) != 0);
     let uv = clamp((a * (4 - weight) + b * weight + 256) >> vec2(9u), vec2(0), vec2(255));
     let offsets = (uv.yxxy * color.coefficients >> vec4(16u)) - (color.coefficients >> vec4(9u));

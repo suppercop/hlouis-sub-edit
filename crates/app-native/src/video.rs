@@ -62,6 +62,7 @@ pub struct NativeVideo {
     subtitle_epoch: Option<u64>,
     playback_snapshot: bool,
     video_path: std::path::PathBuf,
+    track: i32,
     index_cache_max_mb: u64,
 }
 
@@ -174,6 +175,7 @@ impl NativeVideo {
             subtitle_epoch: None,
             playback_snapshot: false,
             video_path: path.to_path_buf(),
+            track,
             index_cache_max_mb: index_preferences.1,
         })
     }
@@ -588,7 +590,7 @@ impl VideoProvider for NativeVideo {
         let source = media::CachedLumaSource::new(
             self.video_path.clone(),
             store,
-            -1,
+            self.track,
             self.width,
             self.height,
             self.frame_count,

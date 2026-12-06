@@ -308,7 +308,7 @@ impl UploadTextures {
         }
         let texture = self.texture.as_mut()?;
         let len_y = (yuv.strides[0] as usize).checked_mul(frame.height as usize)?;
-        let (luma, chroma) = frame.rgba.split_at_checked(len_y)?;
+        let (luma, chroma) = frame.hw_plane_bytes().split_at_checked(len_y)?;
         let prev = yuv
             .prev_planes
             .as_deref()
@@ -345,19 +345,29 @@ impl UploadTextures {
 
     fn keep_visible(&mut self, visible: Option<egui::TextureId>) {
         let mut renderer = self.render.renderer.write();
-        for id in self.retired.drain(..) {
-            renderer.free_texture(&id);
-        }
+        self.retired.retain(|id| {
+            if Some(*id) == visible {
+                true
+            } else {
+                renderer.free_texture(id);
+                false
+            }
+        });
         if let Some(texture) = &mut self.texture {
             let other = 1 - self.current;
             if visible.is_some() && self.ids[other] == visible {
                 texture.swap_output(&self.render.device);
                 self.current = other;
             }
-            if let Some(id) = self.ids[1 - self.current].take() {
+            if let Some(id) = self.ids[1 - self.current]
+                && Some(id) != visible
+            {
+                self.ids[1 - self.current] = None;
                 renderer.free_texture(&id);
+                texture.discard_alternate();
+            } else if self.ids[1 - self.current].is_none() {
+                texture.discard_alternate();
             }
-            texture.discard_alternate();
         }
     }
 }
@@ -397,5 +407,23 @@ mod tests {
             join: Some(join),
         });
         assert_eq!(result.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn i08_retired_texture_filter_preserves_currently_visible_id() {
+        let vis = egui::TextureId::Managed(42);
+        let stale = egui::TextureId::Managed(7);
+        let mut retired = vec![stale, vis];
+        let mut freed = Vec::new();
+        retired.retain(|id| {
+            if Some(*id) == Some(vis) {
+                true
+            } else {
+                freed.push(*id);
+                false
+            }
+        });
+        assert_eq!(freed, vec![stale]);
+        assert_eq!(retired, vec![vis]);
     }
 }

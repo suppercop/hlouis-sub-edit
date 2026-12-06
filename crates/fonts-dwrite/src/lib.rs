@@ -28,7 +28,7 @@ mod ffi;
 pub use ffi::{FaceAttrs, Slant};
 
 use fonts::{FontProvider, FontSpec};
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -324,12 +324,12 @@ fn missing_glyphs_for_resolved(r: &Resolved, glyphs: &BTreeSet<char>) -> Vec<cha
 pub struct DWriteFontProvider {
     /// Custom/attached font folders (`FontSources::dirs`), searched *before* `system`.
     custom_paths: Vec<PathBuf>,
-    custom: OnceCell<Option<(ffi::Collection, usize)>>,
-    system: Option<ffi::Collection>,
+    custom: RefCell<Option<(Rc<ffi::Collection>, usize)>>,
+    system: Option<Rc<ffi::Collection>>,
     /// Font files from `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, loaded lazily on the first
     /// lookup that neither `custom` nor `system` can answer.
     user_paths: Vec<PathBuf>,
-    user: OnceCell<Option<(ffi::Collection, usize)>>,
+    user: RefCell<Option<(Rc<ffi::Collection>, usize)>>,
     resolved: RefCell<HashMap<FontSpec, Option<Rc<Resolved>>>>,
 }
 
@@ -376,19 +376,21 @@ fn font_files_in(dir: &Path, out: &mut Vec<PathBuf>) {
     out.extend(files);
 }
 
-fn load_collection<'a>(
-    cell: &'a OnceCell<Option<(ffi::Collection, usize)>>,
+fn load_collection(
+    cell: &RefCell<Option<(Rc<ffi::Collection>, usize)>>,
     paths: &[PathBuf],
-) -> Option<&'a ffi::Collection> {
-    cell.get_or_init(|| {
-        if paths.is_empty() {
-            return None;
-        }
-        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        ffi::Collection::from_files(&refs).ok()
-    })
-    .as_ref()
-    .map(|(c, _)| c)
+) -> std::result::Result<Option<Rc<ffi::Collection>>, FontsDwriteError> {
+    if let Some((col, _)) = cell.borrow().as_ref() {
+        return Ok(Some(Rc::clone(col)));
+    }
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let (col, count) = ffi::Collection::from_files(&refs)?;
+    let rc = Rc::new(col);
+    *cell.borrow_mut() = Some((Rc::clone(&rc), count));
+    Ok(Some(rc))
 }
 
 impl DWriteFontProvider {
@@ -416,25 +418,25 @@ impl DWriteFontProvider {
             font_files_in(&dir, &mut user_paths);
         }
         let system = if sources.system {
-            Some(ffi::Collection::system()?)
+            Some(Rc::new(ffi::Collection::system()?))
         } else {
             None
         };
         Ok(Self {
             custom_paths,
-            custom: OnceCell::new(),
+            custom: RefCell::new(None),
             system,
             user_paths,
-            user: OnceCell::new(),
+            user: RefCell::new(None),
             resolved: RefCell::new(HashMap::new()),
         })
     }
 
-    fn custom(&self) -> Option<&ffi::Collection> {
+    fn custom(&self) -> Result<Option<Rc<ffi::Collection>>, FontsDwriteError> {
         load_collection(&self.custom, &self.custom_paths)
     }
 
-    fn user(&self) -> Option<&ffi::Collection> {
+    fn user(&self) -> Result<Option<Rc<ffi::Collection>>, FontsDwriteError> {
         load_collection(&self.user, &self.user_paths)
     }
 
@@ -444,16 +446,8 @@ impl DWriteFontProvider {
     pub fn extra_file_count(&self) -> usize {
         let _ = self.custom();
         let _ = self.user();
-        let custom_n = self
-            .custom
-            .get()
-            .and_then(Option::as_ref)
-            .map_or(0, |(_, n)| *n);
-        let user_n = self
-            .user
-            .get()
-            .and_then(Option::as_ref)
-            .map_or(0, |(_, n)| *n);
+        let custom_n = self.custom.borrow().as_ref().map_or(0, |(_, n)| *n);
+        let user_n = self.user.borrow().as_ref().map_or(0, |(_, n)| *n);
         custom_n + user_n
     }
 
@@ -461,13 +455,13 @@ impl DWriteFontProvider {
     #[must_use]
     pub fn family_names(&self) -> Vec<String> {
         let mut names = Vec::new();
-        if let Some(c) = self.custom() {
+        if let Ok(Some(c)) = self.custom() {
             names.extend(c.family_names());
         }
         if let Some(c) = self.system.as_ref() {
             names.extend(c.family_names());
         }
-        if let Some(c) = self.user() {
+        if let Ok(Some(c)) = self.user() {
             names.extend(c.family_names());
         }
         let mut keyed: Vec<(String, String)> =
@@ -491,8 +485,8 @@ impl DWriteFontProvider {
         if self.resolved.borrow().contains_key(spec) {
             return;
         }
-        let resolved = self.resolve_uncached(spec).map(Rc::new);
-        self.resolved.borrow_mut().insert(spec.clone(), resolved);
+        let outcome = self.resolve_uncached(spec).map(|opt| opt.map(Rc::new));
+        cache_if_definitive(&mut self.resolved.borrow_mut(), spec, outcome);
     }
 
     fn resolve(&self, spec: &FontSpec) -> Option<Rc<Resolved>> {
@@ -500,27 +494,35 @@ impl DWriteFontProvider {
         self.resolved.borrow().get(spec).and_then(Clone::clone)
     }
 
-    fn resolve_uncached(&self, spec: &FontSpec) -> Option<Resolved> {
+    fn resolve_uncached(&self, spec: &FontSpec) -> Result<Option<Resolved>, FontsDwriteError> {
         let family = spec.family.trim();
         if family.is_empty() {
-            return None;
+            return Ok(None);
         }
         let slant = if spec.italic {
             Slant::Italic
         } else {
             Slant::Normal
         };
-        let font = self
-            .custom()
-            .and_then(|c| find_in(c, family, spec.weight, slant))
-            .or_else(|| {
-                self.system
-                    .as_ref()
-                    .and_then(|c| find_in(c, family, spec.weight, slant))
-            })
-            .or_else(|| find_in(self.user()?, family, spec.weight, slant))?;
+        let mut found = None;
+        if let Some(c) = self.custom()? {
+            found = find_in(&c, family, spec.weight, slant)?;
+        }
+        if found.is_none()
+            && let Some(c) = self.system.as_ref()
+        {
+            found = find_in(c, family, spec.weight, slant)?;
+        }
+        if found.is_none()
+            && let Some(c) = self.user()?
+        {
+            found = find_in(&c, family, spec.weight, slant)?;
+        }
+        let Some(font) = found else {
+            return Ok(None);
+        };
         let attrs = font.attrs();
-        let (file, coverage) = if let Some((file, face)) = font.file_key_and_face() {
+        let (file, coverage) = if let Ok((file, face)) = font.file_key_and_face() {
             let key = file
                 .as_ref()
                 .map(|(path, idx)| make_coverage_key(path, *idx));
@@ -529,22 +531,39 @@ impl DWriteFontProvider {
         } else {
             (None, None)
         };
-        Some(Resolved {
+        Ok(Some(Resolved {
             font,
             attrs,
             file,
             coverage,
-        })
+        }))
     }
 }
 
 /// Looks `family` up as a WWS family, then by GDI family / full / PostScript name, and picks
 /// the face with `GetFirstMatchingFont`.
-fn find_in(c: &ffi::Collection, family: &str, weight: u16, slant: Slant) -> Option<ffi::Font> {
-    if let Some(fam) = c.find_family(family) {
-        c.first_matching(fam, weight, slant)
+fn find_in(
+    c: &ffi::Collection,
+    family: &str,
+    weight: u16,
+    slant: Slant,
+) -> windows::core::Result<Option<ffi::Font>> {
+    if let Some(fam) = c.find_family(family)? {
+        Ok(Some(c.first_matching(fam, weight, slant)?))
+    } else if let Some(sub) = c.by_other_name(family)? {
+        Ok(Some(sub.first_matching(0, weight, slant)?))
     } else {
-        c.by_other_name(family)?.first_matching(0, weight, slant)
+        Ok(None)
+    }
+}
+
+fn cache_if_definitive<V, E>(
+    map: &mut HashMap<FontSpec, Option<V>>,
+    spec: &FontSpec,
+    outcome: Result<Option<V>, E>,
+) {
+    if let Ok(resolved) = outcome {
+        map.insert(spec.clone(), resolved);
     }
 }
 
@@ -637,6 +656,27 @@ mod tests {
         assert!(is_font_file(Path::new("b.otc")));
         assert!(!is_font_file(Path::new("c.fon")));
         assert!(!is_font_file(Path::new("noext")));
+    }
+
+    #[test]
+    fn a10_transient_dwrite_error_does_not_poison_resolution_cache() {
+        let spec = FontSpec::new("TestFont", 400, false);
+        let mut cache: HashMap<FontSpec, Option<u32>> = HashMap::new();
+        cache_if_definitive(
+            &mut cache,
+            &spec,
+            Err::<Option<u32>, &str>("transient COM failure"),
+        );
+        assert!(
+            !cache.contains_key(&spec),
+            "transient error must not latch None into resolved cache"
+        );
+        cache_if_definitive(&mut cache, &spec, Ok::<Option<u32>, &str>(Some(42)));
+        assert_eq!(cache.get(&spec), Some(&Some(42)));
+
+        let missing = FontSpec::new("DefinitelyAbsent", 400, false);
+        cache_if_definitive(&mut cache, &missing, Ok::<Option<u32>, &str>(None));
+        assert_eq!(cache.get(&missing), Some(&None));
     }
 }
 
