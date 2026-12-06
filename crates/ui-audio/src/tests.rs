@@ -1775,7 +1775,7 @@ fn waveform_rasterize_partial_range_matches_reference_exact() {
             width_px,
             height_px,
             1..5,
-            1.4,
+            state.v_zoom,
             &pal,
             &mut expected,
         );
@@ -2677,4 +2677,667 @@ fn karaoke_bar_click_split_and_join_emit_karaoke_commit_and_preserve_play() {
     assert_eq!(join_act, Some(AudioPanelAction::KaraokeCommit));
     assert_eq!(karaoke.syllable_count(), 2);
     assert_eq!(karaoke.syllable(0).expect("s0").text, "tada");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn karaoke_hover_badge_hotkey_join_shift_boundary_drag_and_kf_index_pill() {
+    let ev = ass_core::AssEvent::dialogue(
+        ass_core::AssTime::from_cs(0),
+        ass_core::AssTime::from_cs(120),
+        r"{\kf35}ka{\kf40}ra{\kf45}oke",
+    );
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+    let mut state = AudioPanelState::new(60_000);
+    state.karaoke_mode = true;
+    state.auto_snap_keyframes = true;
+    state.active_selection = TimeRangeMs {
+        start_ms: 0,
+        end_ms: 1_200,
+    };
+    let markers = TimelineMarkerIndex::new(vec![0, 500, 1000, 1500, 2000], vec![]);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    // Warm up layout.
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+
+    // Hover over syllable 0 ("ka", 35 cs, 350 ms) -> emits exact hover badge.
+    let hover_pt = state.kara_syl_rects[0].1.center();
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(hover_pt)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(state.last_kara_hover_badge, "ka \u{00B7} 35 cs (350 ms)");
+
+    // Hotkey J merges active syllable 0 ("ka") with syllable 1 ("ra") -> "kara".
+    let j_act = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::J,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(j_act, Some(AudioPanelAction::KaraokeCommit));
+    assert_eq!(karaoke.syllable_count(), 2);
+    assert_eq!(karaoke.syllable(0).expect("s0").text, "kara");
+
+    // Dragging boundary 1 onto 900ms with Shift held snaps to keyframe 1000ms (+250ms delta) and
+    // shifts subsequent boundary 2 by +250ms while displaying the "KF #2" snap indicator!
+    let b1_x = state.viewport.ms_to_x(karaoke.boundaries_ms()[1]);
+    let drag_start = Pos2::new(b1_x, 80.0);
+    let drag_init = Pos2::new(b1_x + 4.0, 80.0);
+    let drag_end_ms = karaoke.boundaries_ms()[1] + 150;
+    let drag_end = Pos2::new(state.viewport.ms_to_x(drag_end_ms), 80.0);
+    let old_b2 = karaoke.boundaries_ms()[2];
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(drag_init)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(drag_end)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(state.last_snap_badge_text, "KF #2");
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerButton {
+                    pos: drag_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(karaoke.boundaries_ms()[1], 1_000);
+    assert_eq!(karaoke.boundaries_ms()[2], old_b2 + 250);
+
+    // Split "kara" (\kf) cleanly back in half via click in karaoke strip, then verify \ko split too.
+    let syl0_mid = state.kara_syl_rects[0].1.center();
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, syl0_mid, true),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let split_kf_act = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, syl0_mid, false),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(split_kf_act, Some(AudioPanelAction::KaraokeCommit));
+    assert_eq!(karaoke.syllable_count(), 3);
+    assert_eq!(karaoke.syllable(0).expect("s0").text, "ka");
+    assert_eq!(karaoke.syllable(1).expect("s1").text, "ra");
+
+    // Hovering steadily over syllable 0 must reuse cached hover galley (zero reallocation).
+    let hover_s0 = state.kara_syl_rects[0].1.center();
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(hover_s0)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let hover_galley_ptr = Arc::clone(state.kara_hover_galley.as_ref().expect("hover galley"));
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(hover_s0)],
+            ..Default::default()
+        },
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert!(Arc::ptr_eq(
+        &hover_galley_ptr,
+        state.kara_hover_galley.as_ref().expect("hover galley 2")
+    ));
+
+    // Also verify \ko click split preserves KaraokeKind::Ko.
+    let ko_ev = ass_core::AssEvent::dialogue(
+        ass_core::AssTime::from_cs(0),
+        ass_core::AssTime::from_cs(100),
+        r"{\ko100}mimi",
+    );
+    let mut ko_kara = KaraokeTimingController::from_event(0, &ko_ev);
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut ko_kara,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let ko_mid = state.kara_syl_rects[0].1.center();
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, ko_mid, true),
+        &mut state,
+        &mut ko_kara,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let ko_act = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, ko_mid, false),
+        &mut state,
+        &mut ko_kara,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(ko_act, Some(AudioPanelAction::KaraokeCommit));
+    assert_eq!(ko_kara.syllable_count(), 2);
+    assert_eq!(
+        ko_kara.syllable(0).expect("ko0").kind,
+        Some(ass_core::KaraokeKind::Ko)
+    );
+
+    // Drag End marker onto keyframe 1000 ms (index 2 in markers) -> renders "KF #2" snap pill!
+    let mut state2 = AudioPanelState::new(60_000);
+    state2.active_selection = TimeRangeMs {
+        start_ms: 0,
+        end_ms: 900,
+    };
+    state2.dragging = Some(DragTarget::End);
+    state2.active_snap_hint = Some(SnapHint {
+        time_ms: 1000,
+        is_keyframe: true,
+    });
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = show_audio_panel_with_snap(
+                        ui,
+                        &mut state2,
+                        &SineProvider,
+                        &markers,
+                        None,
+                        None,
+                        None,
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+        },
+    );
+    out.textures_delta.clear();
+    assert_eq!(state2.last_snap_badge_text, "KF #2");
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn gpu_plan_parent_fallback_produces_distinct_uniforms_and_calibrated_floor() {
+    let mut state = AudioPanelState::new(120_000);
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    state.viewport.ms_per_px = 10.0;
+    let sr = 48_000u32;
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    let tile_ms = gpu_tile_ms(bucket, sr);
+    let parent_key = spectrum::GpuTileKey {
+        zoom_bucket: bucket + 1,
+        tile_idx: 0,
+    };
+    let _inserted = state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+        key: parent_key,
+        revision: 0,
+        cols: 4,
+        bins: 4,
+        rg8: vec![42; 32],
+    });
+    let vis = TimeRangeMs {
+        start_ms: 0,
+        end_ms: (tile_ms * 1.5).round() as i64,
+    };
+    let plan = plan_gpu_tile_draws(&mut state, vis, sr, None).expect("fallback plan");
+    assert_eq!(
+        plan.draws.len(),
+        2,
+        "two fine tiles must share the coarse parent key as 2 distinct draws"
+    );
+    assert_eq!(plan.draws[0].tile.key, parent_key);
+    assert_eq!(plan.draws[1].tile.key, parent_key);
+    assert_ne!(
+        plan.draws[0].uniforms.to_le_bytes(),
+        plan.draws[1].uniforms.to_le_bytes(),
+        "draws sharing a parent key must retain distinct uniform payloads"
+    );
+    assert!((plan.draws[0].uniforms.floor_db - (-62.0)).abs() < 1e-4);
+    assert!((plan.draws[1].uniforms.floor_db - (-62.0)).abs() < 1e-4);
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn v_zoom_drag_in_background_spectrum_retains_previous_texture_without_blank_flash() {
+    fn shape_uses_texture(shape: &egui::Shape, target: egui::TextureId) -> bool {
+        match shape {
+            egui::Shape::Mesh(m) => m.texture_id == target,
+            egui::Shape::Vec(v) => v.iter().any(|s| shape_uses_texture(s, target)),
+            _ => false,
+        }
+    }
+
+    let reader: TilePcmReader = Arc::new(|start, count, out| {
+        out.clear();
+        for i in 0..count {
+            let phase = ((start + i) as f32) * 0.05;
+            out.push((phase.sin() * 12_000.0) as i16);
+        }
+    });
+    let provider = DynamicSpectrumProvider {
+        sample_rate: std::sync::atomic::AtomicU32::new(48_000),
+        has_background: std::sync::atomic::AtomicBool::new(true),
+        reader,
+    };
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0));
+    let mut state = AudioPanelState::new(10_000);
+    // Force the async background-worker CPU fallback path directly.
+    state.use_gpu_spectrum = false;
+    state.spectrum_mode = true;
+    state.v_zoom = 1.0;
+
+    // Wait for background worker to upload initial spectrum texture at v_zoom = 1.0.
+    for _ in 0..80 {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let _ = show_audio_panel(
+                            ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                        );
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        if state.texture.is_some()
+            && !state.spectrum_worker.busy()
+            && state.spectrum_worker.displayed_key().is_some()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let tex_id = state
+        .texture
+        .as_ref()
+        .expect("initial spectrum texture ready")
+        .id();
+
+    // Change v_zoom while worker recomputes -> must continue painting the previous texture id
+    // instead of flashing blank `spec_floor`.
+    state.v_zoom = 2.5;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = show_audio_panel(
+                        ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                    );
+                });
+        },
+    );
+    out.textures_delta.clear();
+
+    let painted_prev_spectrum = out
+        .shapes
+        .iter()
+        .any(|cs| shape_uses_texture(&cs.shape, tex_id));
+    assert!(
+        painted_prev_spectrum,
+        "changing v_zoom must keep painting the previous spectrum texture instead of flashing blank"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v_zoom_volume_link_equal_slider_heights_and_audio_volume_label() {
+    use egui_kittest::kittest::{NodeT as _, Queryable as _};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // 1. Verify startup defaults align at 0.5 normalized thumb height.
+    let init = AudioPanelState::new(60_000);
+    assert!(init.link_zoom_volume);
+    assert!((init.v_zoom - 1.0).abs() < 1e-6);
+    assert!((init.volume - 1.0).abs() < 1e-6);
+    assert!((v_zoom_to_slider_norm(init.v_zoom) - 0.5).abs() < 1e-6);
+    assert!((volume_to_slider_norm(init.volume) - 0.5).abs() < 1e-6);
+
+    // Verify exact roundtrip at [0.0, 0.25, 0.5, 0.75, 1.0].
+    for t in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        let vz = slider_norm_to_v_zoom(t);
+        let vol = slider_norm_to_volume(t);
+        assert!((v_zoom_to_slider_norm(vz) - t).abs() < 1e-5);
+        assert!((volume_to_slider_norm(vol) - t).abs() < 1e-5);
+    }
+
+    // 2. UI kittest: check "Audio Volume" label, unlinked drift, instant snap-on re-link,
+    // slider drags on both sliders, and Shift+Wheel sync.
+    let state = Rc::new(RefCell::new(AudioPanelState::new(60_000)));
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let state_ui = Rc::clone(&state);
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(640.0, 200.0))
+        .build_ui(move |ui| {
+            let mut st = state_ui.borrow_mut();
+            let _ = show_audio_panel(
+                ui,
+                &mut st,
+                &SineProvider,
+                &markers,
+                None,
+                None,
+                &pal,
+                1,
+                &cat,
+            );
+        });
+    harness.run();
+
+    // Verify AccessKit nodes match at 0.5 and slider is labeled "Audio Volume".
+    let vz_node = harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Vertical zoom");
+    let vol_node = harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Audio Volume");
+    assert!(
+        (vz_node.accesskit_node().numeric_value().expect("vz val") - 0.5).abs() < 1e-5,
+        "Vertical zoom slider must start at normalized 0.5"
+    );
+    assert!(
+        (vol_node.accesskit_node().numeric_value().expect("vol val") - 0.5).abs() < 1e-5,
+        "Audio Volume slider must start at normalized 0.5"
+    );
+
+    // Unlink, push v_zoom and volume apart, verify they stay unlinked.
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Link vertical zoom and volume",
+        )
+        .click();
+    harness.run();
+    assert!(!state.borrow().link_zoom_volume);
+    {
+        let mut st = state.borrow_mut();
+        st.v_zoom = 0.5; // norm = 0.25
+        st.volume = 1.8; // norm = 0.90
+    }
+    harness.run();
+    assert!((v_zoom_to_slider_norm(state.borrow().v_zoom) - 0.25).abs() < 1e-5);
+    assert!((volume_to_slider_norm(state.borrow().volume) - 0.90).abs() < 1e-5);
+
+    // Re-click Link toggle -> immediately snaps volume norm to match v_zoom norm (0.25).
+    harness
+        .get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Link vertical zoom and volume",
+        )
+        .click();
+    harness.run();
+    {
+        let st = state.borrow();
+        assert!(st.link_zoom_volume);
+        assert!(
+            (v_zoom_to_slider_norm(st.v_zoom) - volume_to_slider_norm(st.volume)).abs() < 1e-4,
+            "re-linking must snap thumbs to identical normalized height"
+        );
+    }
+
+    // Drag Vertical zoom slider across top/mid/bottom -> Audio Volume tracks exact norm height.
+    let vz_rect = harness
+        .get_by_role_and_label(egui::accesskit::Role::Slider, "Vertical zoom")
+        .rect();
+    for frac_from_top in [0.05_f32, 0.25, 0.5, 0.75, 0.95] {
+        let click_pos = Pos2::new(
+            vz_rect.center().x,
+            vz_rect.top() + frac_from_top * vz_rect.height(),
+        );
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(click_pos));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        let st = state.borrow();
+        assert!(
+            (v_zoom_to_slider_norm(st.v_zoom) - volume_to_slider_norm(st.volume)).abs() < 1e-4,
+            "dragging Vertical zoom left v_zoom={} vol={}",
+            st.v_zoom,
+            st.volume
+        );
+        drop(st);
+        let vz_nv = harness
+            .get_by_role_and_label(egui::accesskit::Role::Slider, "Vertical zoom")
+            .accesskit_node()
+            .numeric_value()
+            .expect("vz");
+        let vol_nv = harness
+            .get_by_role_and_label(egui::accesskit::Role::Slider, "Audio Volume")
+            .accesskit_node()
+            .numeric_value()
+            .expect("vol");
+        assert!(
+            (vz_nv - vol_nv).abs() < 1e-4,
+            "AccessKit slider thumb values diverged: vz={vz_nv} vol={vol_nv}"
+        );
+    }
+
+    // Drag Audio Volume slider -> Vertical zoom tracks exact norm height.
+    let vol_rect = harness
+        .get_by_role_and_label(egui::accesskit::Role::Slider, "Audio Volume")
+        .rect();
+    let click_vol = Pos2::new(
+        vol_rect.center().x,
+        vol_rect.top() + 0.25 * vol_rect.height(),
+    );
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(click_vol));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_vol,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: click_vol,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    {
+        let st = state.borrow();
+        assert!((v_zoom_to_slider_norm(st.v_zoom) - volume_to_slider_norm(st.volume)).abs() < 1e-4);
+    }
+
+    // External toggle (e.g. Audio menu) false -> true snaps volume norm to match v_zoom norm.
+    {
+        let mut st = state.borrow_mut();
+        st.link_zoom_volume = false;
+        st.v_zoom = 2.0; // norm = 0.75
+        st.volume = 0.2; // norm = 0.10
+    }
+    harness.run();
+    {
+        let mut st = state.borrow_mut();
+        st.link_zoom_volume = true;
+    }
+    harness.run();
+    {
+        let st = state.borrow();
+        assert!(
+            (v_zoom_to_slider_norm(st.v_zoom) - volume_to_slider_norm(st.volume)).abs() < 1e-4,
+            "external link transition false -> true must sync thumbs"
+        );
+    }
+
+    // Shift+Wheel on waveform -> volume stays synced with v_zoom norm.
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(200.0, 80.0)));
+    harness.input_mut().events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, 1.0),
+        modifiers: egui::Modifiers::SHIFT,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    harness.run();
+    {
+        let st = state.borrow();
+        assert!((v_zoom_to_slider_norm(st.v_zoom) - volume_to_slider_norm(st.volume)).abs() < 1e-4);
+    }
 }

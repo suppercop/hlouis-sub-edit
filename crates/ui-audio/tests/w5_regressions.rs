@@ -485,7 +485,7 @@ fn audio_panel_exposes_accesskit_labels_for_toolbar_and_sliders() {
         "Audio timeline scroll",
         "Horizontal zoom",
         "Vertical zoom",
-        "Volume",
+        "Audio Volume",
     ] {
         let _ = harness.get_by_role_and_label(egui::accesskit::Role::Slider, slider_label);
     }

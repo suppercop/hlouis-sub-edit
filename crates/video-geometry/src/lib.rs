@@ -10,11 +10,71 @@ pub mod dummy;
 pub use dummy::{DummyVideoConfig, DummyVideoError, render_dummy_frame_rgba};
 use visual_tools::{CoordTransform, Vec2};
 
+/// Minimum allowed zoom multiplier (`12.5%`).
+pub const MIN_ZOOM_FACTOR: f64 = 0.125;
+
+/// Maximum allowed zoom multiplier (`800%`).
+pub const MAX_ZOOM_FACTOR: f64 = 8.0;
+
+/// Minimum allowed zoom preset in tenths of a percent (`12.5%`).
+pub const MIN_ZOOM_TENTHS: u16 = 125;
+
+/// Maximum allowed zoom preset in tenths of a percent (`800%`).
+pub const MAX_ZOOM_TENTHS: u16 = 8000;
+
 /// Aegisub's standard zoom percentage presets (`src/video_display.cpp`).
 pub const AEGISUB_ZOOM_PERCENTAGES: &[f64] = &[
     12.5, 25.0, 37.5, 50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 137.5, 150.0, 162.5, 175.0,
     187.5, 200.0, 250.0, 300.0, 400.0, 600.0, 800.0,
 ];
+
+/// Primary zoom presets in tenths of a percent (`12.5%` ..= `800%`).
+pub const AEGISUB_ZOOM_TENTHS: &[u16] = &[
+    125, 250, 375, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000, 8000,
+];
+
+/// Converts tenths of a percent (`125..=8000`) to zoom multiplier (`0.125..=8.0`).
+#[inline]
+#[must_use]
+pub fn tenths_to_zoom_factor(tenths: u16) -> f64 {
+    (f64::from(tenths.clamp(MIN_ZOOM_TENTHS, MAX_ZOOM_TENTHS)) / 1000.0)
+        .clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
+}
+
+/// Converts a zoom multiplier (`0.125..=8.0`) to clamped tenths of a percent (`125..=8000`).
+#[inline]
+#[must_use]
+pub fn zoom_factor_to_tenths(zoom: f64) -> u16 {
+    if !zoom.is_finite() {
+        return 1000;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        (zoom.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR) * 1000.0)
+            .round()
+            .clamp(f64::from(MIN_ZOOM_TENTHS), f64::from(MAX_ZOOM_TENTHS)) as u16
+    }
+}
+
+/// Steps `current` zoom (in tenths of a percent, `125..=8000`) to the next preset up or down.
+#[inline]
+#[must_use]
+pub fn step_zoom_tenths(current: u16, zoom_in: bool) -> u16 {
+    if zoom_in {
+        AEGISUB_ZOOM_TENTHS
+            .iter()
+            .copied()
+            .find(|&z| z > current)
+            .unwrap_or(MAX_ZOOM_TENTHS)
+    } else {
+        AEGISUB_ZOOM_TENTHS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&z| z < current)
+            .unwrap_or(MIN_ZOOM_TENTHS)
+    }
+}
 
 /// Display aspect-ratio override modes (`src/video_controller.cpp` `AspectRatio`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -717,5 +777,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cursor_anchored_zoom_to_800pct_and_preset_stepping() {
+        assert_eq!(step_zoom_tenths(1000, true), 1500);
+        assert_eq!(step_zoom_tenths(6000, true), 8000);
+        assert_eq!(step_zoom_tenths(8000, true), 8000);
+        assert_eq!(step_zoom_tenths(8000, false), 6000);
+        assert_eq!(step_zoom_tenths(125, false), 125);
+        assert!((tenths_to_zoom_factor(8000) - 8.0).abs() < 1e-12);
+        assert_eq!(zoom_factor_to_tenths(12.0), 8000);
+        assert_eq!(zoom_factor_to_tenths(0.01), 125);
+
+        let mut st = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 720.0);
+        st.fit_to_viewport();
+        let anchor = Vec2::new(913.0, 412.0);
+        let initial_vid = st.screen_to_video(anchor);
+        for &tenths in AEGISUB_ZOOM_TENTHS {
+            st.zoom_around_point(tenths_to_zoom_factor(tenths), anchor);
+            let cur_vid = st.screen_to_video(anchor);
+            assert!(
+                (cur_vid.x - initial_vid.x).abs() < 1e-6
+                    && (cur_vid.y - initial_vid.y).abs() < 1e-6,
+                "anchor drifted at {tenths} tenths: {initial_vid:?} -> {cur_vid:?}"
+            );
+        }
+        assert!((st.zoom - 8.0).abs() < 1e-12);
     }
 }

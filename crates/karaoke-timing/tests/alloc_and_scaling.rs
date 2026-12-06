@@ -45,6 +45,7 @@ fn update_drag_boundary_is_zero_allocation() {
         let t = 14_900 + (step % 20) * 10;
         let _ = ctrl.update_drag_boundary(t, &keyframes, 30, false);
         let _ = ctrl.update_drag_boundary(t, &[], 0, true);
+        let _ = ctrl.update_drag_boundary_shift(t, &keyframes, 30, false, true);
     }
     let after = allocs();
 

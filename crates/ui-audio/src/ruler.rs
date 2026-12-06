@@ -19,7 +19,10 @@ use ui_theme::{rgba, snap_px};
 /// Baked 1-major-interval repeating ruler tile cache key (independent of `scroll_ms`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RulerCacheKey {
-    pub ms_per_px_bits: u64,
+    pub tile_w: usize,
+    pub minor_ms: i64,
+    pub medium_ms: i64,
+    pub major_ms: i64,
     pub phys_h: usize,
     pub palette_rev: u64,
     pub ppp_bits: u32,
@@ -61,6 +64,7 @@ fn ensure_ruler_tile_texture(
     ppp: f32,
     palette: &Palette,
     palette_rev: u64,
+    spec: audio_view::RulerTickSpec,
 ) {
     let safe_ppp = sanitize_ppp(ppp);
     let ms_per_px = if state.viewport.ms_per_px.is_finite() {
@@ -68,8 +72,18 @@ fn ensure_ruler_tile_texture(
     } else {
         10.0
     };
+    if state.max_texture_side == 0 {
+        state.max_texture_side = ctx.input(|i| i.max_texture_side).max(1);
+    }
+    let max_side = state.max_texture_side;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let tile_w = (((spec.major_ms as f64 / ms_per_px) * f64::from(safe_ppp)).round() as usize)
+        .clamp(4, max_side);
     let key = RulerCacheKey {
-        ms_per_px_bits: ms_per_px.to_bits(),
+        tile_w,
+        minor_ms: spec.minor_ms,
+        medium_ms: spec.medium_ms,
+        major_ms: spec.major_ms,
         phys_h,
         palette_rev,
         ppp_bits: safe_ppp.to_bits(),
@@ -78,14 +92,6 @@ fn ensure_ruler_tile_texture(
         return;
     }
 
-    if state.max_texture_side == 0 {
-        state.max_texture_side = ctx.input(|i| i.max_texture_side).max(1);
-    }
-    let max_side = state.max_texture_side;
-    let spec = compute_ruler_ticks(ms_per_px);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let tile_w = (((spec.major_ms as f64 / ms_per_px) * f64::from(safe_ppp)).round() as usize)
-        .clamp(4, max_side);
     let tile_h = phys_h.min(max_side).max(1);
 
     let bg = shade_color(rgba(palette.panel_bg), -8);
@@ -95,11 +101,10 @@ fn ensure_ruler_tile_texture(
     let major_col = rgba(palette.text_primary);
 
     let total = tile_w.saturating_mul(tile_h);
-    if state.ruler_pixel_buf.len() == total {
-        state.ruler_pixel_buf.fill(bg);
-    } else {
-        state.ruler_pixel_buf.resize(total, bg);
-    }
+    // Unconditionally clear before drawing: `Vec::resize` alone preserves `[0..old_len]` across
+    // horizontal-zoom width changes, shearing stale ticks into white static noise.
+    state.ruler_pixel_buf.clear();
+    state.ruler_pixel_buf.resize(total, bg);
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let tick_w = (safe_ppp.round() as usize).clamp(1, 4);
@@ -178,6 +183,7 @@ pub(super) fn paint_time_ruler(
     } else {
         10.0
     };
+    let spec = compute_ruler_ticks(ms_per_px);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let ruler_phys_h = ((ruler_rect.height() * safe_ppp).round() as usize).clamp(1, 128);
     ensure_ruler_tile_texture(
@@ -187,9 +193,9 @@ pub(super) fn paint_time_ruler(
         safe_ppp,
         palette,
         palette_rev,
+        spec,
     );
 
-    let spec = compute_ruler_ticks(ms_per_px);
     let rp = ui.painter_at(ruler_rect);
     if let Some(ref rtex) = state.ruler_texture {
         let major_f = spec.major_ms.max(1) as f64;
@@ -298,5 +304,70 @@ pub(super) fn paint_time_ruler(
             let tx = snap_px(left + *rel_x, safe_ppp);
             Shape::galley(Pos2::new(tx + 2.0, top), Arc::clone(g), tick_col)
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h_zoom_ruler_sweep_never_leaves_static_residue_and_hits_tile_w_cache() {
+        let ctx = egui::Context::default();
+        let mut state = AudioPanelState::new(120_000);
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let bg = shade_color(rgba(pal.panel_bg), -8);
+        let phys_h = 16usize;
+        let mut distinct_widths = std::collections::HashSet::new();
+
+        // Sweep horizontal zoom up and down across 25 steps so tile_w grows and shrinks
+        // repeatedly across distinct buffer strides.
+        let zoom_steps: [f64; 25] = [
+            12.0, 9.5, 7.25, 5.5, 4.1, 3.0, 2.2, 1.5, 0.85, 0.5, 1.2, 2.8, 4.7, 6.9, 10.5, 18.0,
+            26.0, 38.0, 55.0, 22.0, 14.0, 8.2, 3.6, 1.8, 12.0,
+        ];
+        for ms_per_px in zoom_steps {
+            state.viewport.ms_per_px = ms_per_px;
+            let spec = compute_ruler_ticks(ms_per_px);
+            ensure_ruler_tile_texture(&mut state, &ctx, phys_h, 1.0, &pal, 1, spec);
+            let key = state.ruler_cache_key.expect("ruler key populated");
+            distinct_widths.insert(key.tile_w);
+            assert_eq!(state.ruler_pixel_buf.len(), key.tile_w * phys_h);
+
+            let major_h = ((phys_h * 66) / 100).max(2);
+            let clear_rows = phys_h.saturating_sub(major_h);
+            for y in 0..clear_rows {
+                let row = &state.ruler_pixel_buf[y * key.tile_w..(y + 1) * key.tile_w];
+                assert!(
+                    row.iter().all(|&px| px == bg),
+                    "stale tick pixel residue found at row {y} for ms_per_px={ms_per_px} tile_w={}",
+                    key.tile_w
+                );
+            }
+        }
+        assert!(
+            distinct_widths.len() >= 10,
+            "expected >= 10 distinct ruler tile widths across sweep, got {}",
+            distinct_widths.len()
+        );
+
+        // Two sub-pixel zoom values producing the same (tile_w, spec) must reuse the cached key
+        // without rebuilding the pixel buffer.
+        state.viewport.ms_per_px = 10.0;
+        let spec0 = compute_ruler_ticks(10.0);
+        ensure_ruler_tile_texture(&mut state, &ctx, phys_h, 1.0, &pal, 1, spec0);
+        let key0 = state.ruler_cache_key.expect("key0");
+        let sentinel = Color32::from_rgb(0x11, 0x22, 0x33);
+        state.ruler_pixel_buf[0] = sentinel;
+        let tiny_zoom = 10.000_01;
+        let spec1 = compute_ruler_ticks(tiny_zoom);
+        assert_eq!(spec1, spec0);
+        state.viewport.ms_per_px = tiny_zoom;
+        ensure_ruler_tile_texture(&mut state, &ctx, phys_h, 1.0, &pal, 1, spec1);
+        assert_eq!(state.ruler_cache_key, Some(key0));
+        assert_eq!(
+            state.ruler_pixel_buf[0], sentinel,
+            "identical (tile_w, spec) must skip redundant CPU tile rebuild"
+        );
     }
 }

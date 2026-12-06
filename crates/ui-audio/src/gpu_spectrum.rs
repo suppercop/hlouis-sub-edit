@@ -59,19 +59,25 @@ struct CachedGpuTile {
     last_used_frame: u64,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+struct DrawUniformSlot {
     uniform_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
-    bind_group_lut_rev: u64,
+    bind_group: Option<wgpu::BindGroup>,
+    tile_key: GpuTileKey,
+    tile_rev: u64,
+    lut_rev: u64,
 }
 
 struct PreparedDraw {
+    slot_idx: usize,
     tile_key: GpuTileKey,
     x0_frac: f32,
     x1_frac: f32,
 }
 
-/// Persistent GPU pipeline, sampler, 1D LUT texture, and uploaded tile textures stored in
-/// `egui_wgpu::CallbackResources`.
+/// Persistent GPU pipeline, sampler, 1D LUT texture, uploaded tile textures, and per-draw
+/// uniform buffer pool stored in `egui_wgpu::CallbackResources`.
 struct SpectrumGpuResources {
     target_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
@@ -82,6 +88,7 @@ struct SpectrumGpuResources {
     lut_rev: u64,
     frame_counter: u64,
     tile_textures: HashMap<GpuTileKey, CachedGpuTile>,
+    draw_slots: Vec<DrawUniformSlot>,
     prepared: Vec<PreparedDraw>,
 }
 
@@ -239,6 +246,7 @@ impl SpectrumGpuResources {
             lut_rev: u64::MAX,
             frame_counter: 0,
             tile_textures: HashMap::with_capacity(MAX_CACHED_GPU_TILES),
+            draw_slots: Vec::with_capacity(8),
             prepared: Vec::with_capacity(8),
         }
     }
@@ -266,52 +274,31 @@ impl SpectrumGpuResources {
         }
     }
 
-    fn ensure_tile_and_update_uniforms(
+    fn ensure_tile_uploaded(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tile: &GpuSpectrumTile,
-        uniform_bytes: &[u8; 48],
-    ) -> bool {
-        let Some(required_bytes) = tile
+    ) -> Option<u64> {
+        let required_bytes = tile
             .cols
             .checked_mul(tile.bins)
-            .and_then(|n| n.checked_mul(2))
-        else {
-            return false;
-        };
+            .and_then(|n| n.checked_mul(2))?;
         if tile.cols == 0 || tile.bins == 0 || tile.rg8.len() < required_bytes {
-            return false;
+            return None;
         }
         let current_frame = self.frame_counter;
-        let lut_rev = self.lut_rev;
         let cached_rev = self.tile_textures.get(&tile.key).map(|c| c.revision);
         if !tile_needs_upload(cached_rev, tile.revision)
             && let Some(cached) = self.tile_textures.get_mut(&tile.key)
         {
             cached.last_used_frame = current_frame;
-            if cached.bind_group_lut_rev != lut_rev {
-                cached.bind_group = Self::create_tile_bind_group(
-                    device,
-                    &self.bind_group_layout,
-                    &cached.uniform_buf,
-                    &cached.view,
-                    &self.lut_view,
-                    &self.sampler,
-                );
-                cached.bind_group_lut_rev = lut_rev;
-            }
-            queue.write_buffer(&cached.uniform_buf, 0, uniform_bytes);
-            return true;
+            return Some(cached.revision);
         }
 
         self.evict_lru_if_full();
-        let Ok(w) = u32::try_from(tile.cols) else {
-            return false;
-        };
-        let Ok(h) = u32::try_from(tile.bins) else {
-            return false;
-        };
+        let w = u32::try_from(tile.cols).ok()?;
+        let h = u32::try_from(tile.bins).ok()?;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hlouis_spectrum_tile"),
             size: wgpu::Extent3d {
@@ -346,21 +333,6 @@ impl SpectrumGpuResources {
             },
         );
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("hlouis_spectrum_uniforms"),
-            size: uniform_bytes.len() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&uniform_buf, 0, uniform_bytes);
-        let bind_group = Self::create_tile_bind_group(
-            device,
-            &self.bind_group_layout,
-            &uniform_buf,
-            &view,
-            &self.lut_view,
-            &self.sampler,
-        );
         self.tile_textures.insert(
             tile.key,
             CachedGpuTile {
@@ -368,13 +340,72 @@ impl SpectrumGpuResources {
                 last_used_frame: current_frame,
                 _texture: tex,
                 view,
-                uniform_buf,
-                bind_group,
-                bind_group_lut_rev: lut_rev,
             },
         );
+        Some(tile.revision)
+    }
+
+    /// Binds and updates the per-draw uniform buffer slot `slot_idx` so draws sharing a fallback
+    /// `GpuTileKey` never overwrite each other's uniforms within the same frame.
+    fn prepare_draw_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot_idx: usize,
+        tile_key: GpuTileKey,
+        tile_rev: u64,
+        uniform_bytes: &[u8; 48],
+    ) -> bool {
+        while self.draw_slots.len() <= slot_idx {
+            let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hlouis_spectrum_uniforms"),
+                size: uniform_bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.draw_slots.push(DrawUniformSlot {
+                uniform_buf,
+                bind_group: None,
+                tile_key,
+                tile_rev: u64::MAX,
+                lut_rev: u64::MAX,
+            });
+        }
+        let lut_rev = self.lut_rev;
+        let slot = &mut self.draw_slots[slot_idx];
+        let bound = slot
+            .bind_group
+            .as_ref()
+            .map(|_| (slot.tile_key, slot.tile_rev, slot.lut_rev));
+        if draw_slot_needs_rebind(bound, tile_key, tile_rev, lut_rev) {
+            let Some(cached) = self.tile_textures.get(&tile_key) else {
+                return false;
+            };
+            slot.bind_group = Some(Self::create_tile_bind_group(
+                device,
+                &self.bind_group_layout,
+                &slot.uniform_buf,
+                &cached.view,
+                &self.lut_view,
+                &self.sampler,
+            ));
+            slot.tile_key = tile_key;
+            slot.tile_rev = tile_rev;
+            slot.lut_rev = lut_rev;
+        }
+        queue.write_buffer(&slot.uniform_buf, 0, uniform_bytes);
         true
     }
+}
+
+#[inline]
+pub(crate) fn draw_slot_needs_rebind(
+    bound: Option<(GpuTileKey, u64, u64)>,
+    tile_key: GpuTileKey,
+    tile_rev: u64,
+    lut_rev: u64,
+) -> bool {
+    bound != Some((tile_key, tile_rev, lut_rev))
 }
 
 #[inline]
@@ -393,7 +424,7 @@ pub(crate) fn resolve_target_format(
                 .get::<egui_wgpu::RenderState>()
                 .map(|rs| rs.target_format)
         })
-        .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb)
+        .unwrap_or(wgpu::TextureFormat::Bgra8Unorm)
 }
 
 impl CallbackTrait for SpectrumGpuCallback {
@@ -442,11 +473,23 @@ impl CallbackTrait for SpectrumGpuCallback {
             if !d.x0_frac.is_finite() || !d.x1_frac.is_finite() {
                 continue;
             }
+            let Some(tile_rev) = res.ensure_tile_uploaded(device, queue, &d.tile) else {
+                continue;
+            };
+            let slot_idx = res.prepared.len();
             let uniform_bytes = d.uniforms.to_le_bytes();
-            if !res.ensure_tile_and_update_uniforms(device, queue, &d.tile, &uniform_bytes) {
+            if !res.prepare_draw_slot(
+                device,
+                queue,
+                slot_idx,
+                d.tile.key,
+                tile_rev,
+                &uniform_bytes,
+            ) {
                 continue;
             }
             res.prepared.push(PreparedDraw {
+                slot_idx,
                 tile_key: d.tile.key,
                 x0_frac: d.x0_frac,
                 x1_frac: d.x1_frac,
@@ -484,7 +527,13 @@ impl CallbackTrait for SpectrumGpuCallback {
             if !d.x0_frac.is_finite() || !d.x1_frac.is_finite() {
                 continue;
             }
-            let Some(cached) = res.tile_textures.get(&d.tile_key) else {
+            if !res.tile_textures.contains_key(&d.tile_key) {
+                continue;
+            }
+            let Some(slot) = res.draw_slots.get(d.slot_idx) else {
+                continue;
+            };
+            let Some(ref bg) = slot.bind_group else {
                 continue;
             };
             // Round shared tile edges to exact physical pixels so adjacent tiles never leave
@@ -500,7 +549,7 @@ impl CallbackTrait for SpectrumGpuCallback {
                 continue;
             }
             render_pass.set_viewport(x0, vp_top, w, vp_h, 0.0, 1.0);
-            render_pass.set_bind_group(0, &cached.bind_group, &[]);
+            render_pass.set_bind_group(0, bg, &[]);
             render_pass.draw(0..6, 0..1);
         }
     }
@@ -547,7 +596,7 @@ mod tests {
         let mut resources = CallbackResources::default();
         assert_eq!(
             resolve_target_format(&resources, None),
-            wgpu::TextureFormat::Bgra8UnormSrgb
+            wgpu::TextureFormat::Bgra8Unorm
         );
         resources.insert(wgpu::TextureFormat::Rgba8UnormSrgb);
         assert_eq!(
@@ -558,5 +607,10 @@ mod tests {
             resolve_target_format(&resources, Some(wgpu::TextureFormat::Rgba16Float)),
             wgpu::TextureFormat::Rgba16Float
         );
+
+        assert!(draw_slot_needs_rebind(None, key, 1, 1));
+        assert!(!draw_slot_needs_rebind(Some((key, 1, 1)), key, 1, 1));
+        assert!(draw_slot_needs_rebind(Some((key, 1, 1)), key, 2, 1));
+        assert!(draw_slot_needs_rebind(Some((key, 1, 1)), key, 1, 2));
     }
 }

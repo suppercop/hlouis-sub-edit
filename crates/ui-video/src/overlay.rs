@@ -4,15 +4,19 @@
 //! Zero heap allocations on the drag hot path: all scratch buffers (`vclip_tag_scratch`,
 //! `freehand_scratch`) are pre-allocated and reused across frames.
 
-use crate::{ActiveVisualTool, VideoPanelAction, VideoPanelState, with_alpha};
+use crate::{ActiveVisualTool, VideoGuideMode, VideoPanelAction, VideoPanelState, with_alpha};
 use egui::{Color32, Key, Mesh, Pos2, Rect, Response, Shape, Stroke, Ui, Vec2};
 use i18n_catalog::Catalog;
+use std::fmt::Write as _;
 use theme::Palette;
 use ui_theme::{rgba, snap_px};
 use video_geometry::{AspectRatioMode, Rotation, VideoDisplayState};
 use visual_tools::vector_clip::{VectorClipMode, VectorVertexKind};
 use visual_tools::{
-    Modifiers, Vec2 as V2, compute_frxy_deg, compute_frz_deg, compute_scale_pct, constrained_delta,
+    Modifiers, MoveTag, Vec2 as V2, compute_frxy_deg, compute_frz_deg, compute_scale_pct,
+    constrain_perspective_corner_drag, constrained_delta, format_move_tag_into,
+    interpolate_move_pos, rotate_quad_around_center, solve_perspective_quad,
+    solve_planar_homography,
 };
 
 #[inline]
@@ -214,6 +218,13 @@ pub struct VisualOverlayState {
     pub pending_events: Vec<VisualOverlayEvent>,
     /// Reusable buffer holding the formatted `\clip(...)` / `\iclip(...)` vector tag.
     pub vclip_tag_scratch: String,
+    /// Staged `\move(...)` override tag when timestamps or endpoints are modified in `ui-video`.
+    pub staged_move_tag: String,
+    /// Staged color tag (`\1c`/`\3c`/`\4c`) from the video pixel eyedropper.
+    pub staged_eyedropper_tag: String,
+    /// Most recent valid ASS perspective tag decomposition (`\pos`, `\org`, `\frx`, `\fry`,
+    /// `\frz`, `\fscx`, `\fscy`, `\fax`, `\fay`).
+    pub staged_perspective_tags: Option<visual_tools::PerspectiveTags>,
 
     drag_active: bool,
     drag_start_script: V2,
@@ -227,8 +238,11 @@ pub struct VisualOverlayState {
     drag_rect_handle: OverlayRectHandle,
     drag_start_rect: [f64; 4],
     drag_persp_corner: Option<usize>,
+    drag_persp_ring: bool,
+    drag_persp_start_angle: f64,
     drag_start_quad: [[f64; 2]; 4],
     freehand_scratch: Vec<V2>,
+    move_time_buf: String,
 }
 
 impl Default for VisualOverlayState {
@@ -271,6 +285,9 @@ impl VisualOverlayState {
             hover_script_pos: None,
             pending_events: Vec::with_capacity(16),
             vclip_tag_scratch: String::with_capacity(8192),
+            staged_move_tag: String::with_capacity(64),
+            staged_eyedropper_tag: String::with_capacity(32),
+            staged_perspective_tags: None,
             drag_active: false,
             drag_start_script: V2::new(0.0, 0.0),
             drag_start_pos: [rx * 0.5, ry * 0.5],
@@ -283,6 +300,8 @@ impl VisualOverlayState {
             drag_rect_handle: OverlayRectHandle::None,
             drag_start_rect: [0.0, 0.0, rx, ry],
             drag_persp_corner: None,
+            drag_persp_ring: false,
+            drag_persp_start_angle: 0.0,
             drag_start_quad: [
                 [rx * 0.35, ry * 0.40],
                 [rx * 0.65, ry * 0.40],
@@ -290,6 +309,7 @@ impl VisualOverlayState {
                 [rx * 0.35, ry * 0.60],
             ],
             freehand_scratch: Vec::with_capacity(256),
+            move_time_buf: String::with_capacity(32),
         }
     }
 
@@ -309,6 +329,7 @@ impl VisualOverlayState {
         self.drag_origin_mode = false;
         self.drag_rect_handle = OverlayRectHandle::None;
         self.drag_persp_corner = None;
+        self.drag_persp_ring = false;
         self.freehand_scratch.clear();
         if !was_freehand {
             self.pending_events
@@ -409,16 +430,30 @@ impl VisualOverlayState {
 }
 
 /// Handles visual tool keyboard shortcuts when no text box or focusable widget owns keyboard focus.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -> bool {
     if ui.ctx().egui_wants_keyboard_input() || ui.ctx().memory(|m| m.focused().is_some()) {
         return false;
     }
     let mut handled = false;
     ui.ctx().input(|inp| {
+        if inp.modifiers.shift
+            && !inp.modifiers.ctrl
+            && !inp.modifiers.alt
+            && !inp.modifiers.command
+            && inp.key_pressed(Key::I)
+        {
+            state.eyedropper_active = !state.eyedropper_active;
+            handled = true;
+            return;
+        }
         if inp.modifiers.ctrl || inp.modifiers.alt || inp.modifiers.command || inp.modifiers.shift {
             return;
         }
-        if inp.key_pressed(Key::S) {
+        if inp.key_pressed(Key::G) {
+            state.guide_mode = state.guide_mode.next();
+            handled = true;
+        } else if inp.key_pressed(Key::S) {
             state.set_active_tool(ActiveVisualTool::Cross);
             handled = true;
         } else if inp.key_pressed(Key::D) {
@@ -441,6 +476,14 @@ pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -
             handled = true;
         } else if inp.key_pressed(Key::P) {
             state.set_active_tool(ActiveVisualTool::Perspective);
+            handled = true;
+        } else if inp.key_pressed(Key::I)
+            && !matches!(
+                state.active_tool,
+                ActiveVisualTool::RectClip | ActiveVisualTool::VectorClip
+            )
+        {
+            state.eyedropper_active = !state.eyedropper_active;
             handled = true;
         } else if state.active_tool == ActiveVisualTool::Drag && inp.key_pressed(Key::M) {
             state
@@ -501,6 +544,27 @@ pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -
                         inverted: state.overlay.vclip_inverted,
                     });
                 handled = true;
+            } else if (inp.key_pressed(Key::Delete) || inp.key_pressed(Key::Backspace))
+                && let Some(sel) = state.vclip_selected_vertex
+                && state.vclip_path.remove_vertex(sel)
+            {
+                let rem = state.vclip_path.vertices.len();
+                state.vclip_selected_vertex = if rem == 0 {
+                    None
+                } else {
+                    Some(sel.min(rem - 1))
+                };
+                state.vclip_path.inverted = state.overlay.vclip_inverted;
+                state
+                    .vclip_path
+                    .write_tag_into(&mut state.overlay.vclip_tag_scratch);
+                state
+                    .overlay
+                    .pending_events
+                    .push(VisualOverlayEvent::VectorClipCommit {
+                        inverted: state.overlay.vclip_inverted,
+                    });
+                handled = true;
             }
         }
     });
@@ -515,6 +579,18 @@ pub fn drag_vector_clip_vertex_step(
     video_rect: Rect,
     screen_pos: Pos2,
 ) -> bool {
+    drag_vector_clip_vertex_step_with_mods(state, video_rect, screen_pos, false)
+}
+
+/// Executes a single zero-allocation vector-clip vertex drag step with optional smooth Bezier
+/// tangent mirroring (`mirror_tangent = !alt`).
+#[inline]
+pub fn drag_vector_clip_vertex_step_with_mods(
+    state: &mut VideoPanelState,
+    video_rect: Rect,
+    screen_pos: Pos2,
+    mirror_tangent: bool,
+) -> bool {
     let Some(idx) = state.dragging_vertex else {
         return false;
     };
@@ -522,7 +598,9 @@ pub fn drag_vector_clip_vertex_step(
         .overlay
         .screen_to_script_transformed(&state.display, video_rect, screen_pos);
     let cpos = state.vclip_path.script_to_clip(spos);
-    state.vclip_path.drag_vertex(idx, cpos);
+    state
+        .vclip_path
+        .drag_vertex_with_mods(idx, cpos, mirror_tangent);
     state
         .vclip_path
         .write_tag_into(&mut state.overlay.vclip_tag_scratch);
@@ -550,11 +628,26 @@ pub(crate) fn handle_video_canvas_interaction(
     }
 
     let (mods, press_origin) = ui.ctx().input(|i| {
+        let mut sh = i.modifiers.shift;
+        let mut ct = i.modifiers.ctrl || i.modifiers.command;
+        let mut al = i.modifiers.alt;
+        for ev in &i.events {
+            if let egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                modifiers,
+                ..
+            } = ev
+            {
+                sh |= modifiers.shift;
+                ct |= modifiers.ctrl || modifiers.command;
+                al |= modifiers.alt;
+            }
+        }
         (
             Modifiers {
-                shift: i.modifiers.shift,
-                ctrl: i.modifiers.ctrl,
-                alt: i.modifiers.alt,
+                shift: sh,
+                ctrl: ct,
+                alt: al,
             },
             i.pointer.press_origin(),
         )
@@ -1023,10 +1116,10 @@ pub(crate) fn handle_video_canvas_interaction(
             }
         }
         ActiveVisualTool::VectorClip => {
-            action = handle_vector_clip_interaction(resp, video_rect, press_origin, state);
+            action = handle_vector_clip_interaction(resp, video_rect, press_origin, mods, state);
         }
         ActiveVisualTool::Perspective => {
-            action = handle_perspective_input(state, video_rect, resp, press_origin);
+            action = handle_perspective_input(state, video_rect, resp, press_origin, mods);
         }
     }
 
@@ -1061,6 +1154,7 @@ fn handle_vector_clip_interaction(
     resp: &Response,
     video_rect: Rect,
     press_origin: Option<Pos2>,
+    mods: Modifiers,
     state: &mut VideoPanelState,
 ) -> Option<VideoPanelAction> {
     let mut action = None;
@@ -1075,12 +1169,56 @@ fn handle_vector_clip_interaction(
 
     match state.vclip_mode {
         VectorClipMode::Drag => {
+            if let Some(pos) = clicked_pos {
+                if let Some(hit) = hit_test_vclip_screen(state, video_rect, pos) {
+                    state.vclip_selected_vertex = Some(hit);
+                } else if (mods.shift || resp.double_clicked()) && !state.overlay.drag_active {
+                    let sp =
+                        state
+                            .overlay
+                            .screen_to_script_transformed(&state.display, video_rect, pos);
+                    let cp = state.vclip_path.script_to_clip(sp);
+                    if let Some(ins) = state.vclip_path.insert_on_nearest_segment(cp) {
+                        state.vclip_selected_vertex = Some(ins);
+                        state
+                            .vclip_path
+                            .write_tag_into(&mut state.overlay.vclip_tag_scratch);
+                        state
+                            .overlay
+                            .pending_events
+                            .push(VisualOverlayEvent::VectorClipCommit { inverted });
+                        action = Some(VideoPanelAction::VisualOverlayEdited);
+                    }
+                } else {
+                    state.vclip_selected_vertex = None;
+                }
+            } else if resp.double_clicked()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
+                let cp = state.vclip_path.script_to_clip(sp);
+                if let Some(ins) = state.vclip_path.insert_on_nearest_segment(cp) {
+                    state.vclip_selected_vertex = Some(ins);
+                    state
+                        .vclip_path
+                        .write_tag_into(&mut state.overlay.vclip_tag_scratch);
+                    state
+                        .overlay
+                        .pending_events
+                        .push(VisualOverlayEvent::VectorClipCommit { inverted });
+                    action = Some(VideoPanelAction::VisualOverlayEdited);
+                }
+            }
             if resp.drag_started()
                 && let Some(cur_pos) = resp.interact_pointer_pos()
             {
                 let pos = press_origin.unwrap_or(cur_pos);
                 state.dragging_vertex = hit_test_vclip_screen(state, video_rect, pos);
                 if state.dragging_vertex.is_some() {
+                    state.vclip_selected_vertex = state.dragging_vertex;
                     state.overlay.drag_active = true;
                     state
                         .overlay
@@ -1093,7 +1231,7 @@ fn handle_vector_clip_interaction(
             if resp.dragged()
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
-                && drag_vector_clip_vertex_step(state, video_rect, pos)
+                && drag_vector_clip_vertex_step_with_mods(state, video_rect, pos, !mods.alt)
             {
                 state
                     .overlay
@@ -1170,7 +1308,8 @@ fn handle_vector_clip_interaction(
                         .overlay
                         .screen_to_script_transformed(&state.display, video_rect, pos);
                 let cp = state.vclip_path.script_to_clip(sp);
-                if state.vclip_path.insert_on_nearest_segment(cp).is_some() {
+                if let Some(ins) = state.vclip_path.insert_on_nearest_segment(cp) {
+                    state.vclip_selected_vertex = Some(ins);
                     state
                         .vclip_path
                         .write_tag_into(&mut state.overlay.vclip_tag_scratch);
@@ -1187,6 +1326,7 @@ fn handle_vector_clip_interaction(
                 && let Some(idx) = hit_test_vclip_screen(state, video_rect, pos)
                 && state.vclip_path.remove_vertex(idx)
             {
+                state.vclip_selected_vertex = None;
                 state
                     .vclip_path
                     .write_tag_into(&mut state.overlay.vclip_tag_scratch);
@@ -1258,37 +1398,72 @@ fn handle_vector_clip_interaction(
     action
 }
 
+#[inline]
+fn perspective_screen_center_and_ring_r(
+    state: &VideoPanelState,
+    video_rect: Rect,
+) -> ([Pos2; 4], Pos2, f32) {
+    let qs: [Pos2; 4] = std::array::from_fn(|i| {
+        let q = state.perspective_quad[i];
+        state
+            .overlay
+            .script_to_screen_transformed(&state.display, video_rect, q[0], q[1])
+    });
+    let center = Pos2::new(
+        0.25 * (qs[0].x + qs[1].x + qs[2].x + qs[3].x),
+        0.25 * (qs[0].y + qs[1].y + qs[2].y + qs[3].y),
+    );
+    let max_d = qs
+        .iter()
+        .map(|p| p.distance(center))
+        .fold(0.0_f32, f32::max);
+    let ring_r = (max_d + 16.0).clamp(28.0, 260.0);
+    (qs, center, ring_r)
+}
+
+#[allow(clippy::too_many_lines)]
 fn handle_perspective_input(
     state: &mut VideoPanelState,
     video_rect: Rect,
     resp: &Response,
     press_origin: Option<Pos2>,
+    mods: Modifiers,
 ) -> Option<VideoPanelAction> {
     let mut action = None;
     let pointer_pos = resp.interact_pointer_pos();
     if resp.drag_started()
         && let Some(pos) = press_origin.or(pointer_pos)
     {
+        let (qs, center_scr, ring_r) = perspective_screen_center_and_ring_r(state, video_rect);
         let mut hit = None;
         let mut best = 16.0_f32;
-        for (i, q) in state.perspective_quad.iter().enumerate() {
-            let sp =
-                state
-                    .overlay
-                    .script_to_screen_transformed(&state.display, video_rect, q[0], q[1]);
+        for (i, sp) in qs.iter().enumerate() {
             let d = sp.distance(pos);
             if d < best {
                 best = d;
                 hit = Some(i);
             }
         }
+        let ring_hit = hit.is_none() && (pos.distance(center_scr) - ring_r).abs() <= 14.0;
+        let sp = state
+            .overlay
+            .screen_to_script_transformed(&state.display, video_rect, pos);
+        let cx = 0.25
+            * (state.perspective_quad[0][0]
+                + state.perspective_quad[1][0]
+                + state.perspective_quad[2][0]
+                + state.perspective_quad[3][0]);
+        let cy = 0.25
+            * (state.perspective_quad[0][1]
+                + state.perspective_quad[1][1]
+                + state.perspective_quad[2][1]
+                + state.perspective_quad[3][1]);
         state.overlay.drag_active = true;
         state.overlay.drag_persp_corner = hit;
+        state.overlay.drag_persp_ring = ring_hit;
+        state.overlay.drag_persp_start_angle = (sp.y - cy).atan2(sp.x - cx);
         state.overlay.drag_start_quad = state.perspective_quad;
-        state.overlay.drag_start_script =
-            state
-                .overlay
-                .screen_to_script_transformed(&state.display, video_rect, pos);
+        state.overlay.drag_start_script = sp;
         state
             .overlay
             .pending_events
@@ -1303,34 +1478,57 @@ fn handle_perspective_input(
         let cur = state
             .overlay
             .screen_to_script_transformed(&state.display, video_rect, pos);
-        let dx = cur.x - state.overlay.drag_start_script.x;
-        let dy = cur.y - state.overlay.drag_start_script.y;
-        if let Some(ci) = state.overlay.drag_persp_corner {
-            state.perspective_quad[ci] = [
-                state.overlay.drag_start_quad[ci][0] + dx,
-                state.overlay.drag_start_quad[ci][1] + dy,
-            ];
-        } else {
-            for i in 0..4 {
-                state.perspective_quad[i] = [
-                    state.overlay.drag_start_quad[i][0] + dx,
-                    state.overlay.drag_start_quad[i][1] + dy,
-                ];
+        let start_q: [V2; 4] = std::array::from_fn(|i| {
+            V2::new(
+                state.overlay.drag_start_quad[i][0],
+                state.overlay.drag_start_quad[i][1],
+            )
+        });
+        let candidate: [V2; 4] = if state.overlay.drag_persp_ring {
+            let cx = 0.25 * (start_q[0].x + start_q[1].x + start_q[2].x + start_q[3].x);
+            let cy = 0.25 * (start_q[0].y + start_q[1].y + start_q[2].y + start_q[3].y);
+            let cur_angle = (cur.y - cy).atan2(cur.x - cx);
+            let mut delta_rad = cur_angle - state.overlay.drag_persp_start_angle;
+            if mods.shift {
+                let step = 15.0_f64.to_radians();
+                delta_rad = (delta_rad / step).round() * step;
             }
+            rotate_quad_around_center(start_q, delta_rad)
+        } else if let Some(ci) = state.overlay.drag_persp_corner {
+            constrain_perspective_corner_drag(
+                start_q,
+                ci,
+                state.overlay.drag_start_script,
+                cur,
+                mods,
+            )
+        } else {
+            let delta = constrained_delta(state.overlay.drag_start_script, cur, mods);
+            std::array::from_fn(|i| V2::new(start_q[i].x + delta.x, start_q[i].y + delta.y))
+        };
+
+        let hw = state.perspective_ref_half[0];
+        let hh = state.perspective_ref_half[1];
+        if let Some(tags) = solve_perspective_quad(candidate, hw, hh, state.overlay.play_res_y) {
+            for (i, pt) in candidate.iter().enumerate() {
+                state.perspective_quad[i] = [pt.x, pt.y];
+            }
+            state.overlay.staged_perspective_tags = Some(tags);
+            state
+                .overlay
+                .pending_events
+                .push(VisualOverlayEvent::Perspective {
+                    quad: state.perspective_quad,
+                    half_w: hw,
+                    half_h: hh,
+                });
+            action = Some(VideoPanelAction::VisualOverlayEdited);
         }
-        state
-            .overlay
-            .pending_events
-            .push(VisualOverlayEvent::Perspective {
-                quad: state.perspective_quad,
-                half_w: state.perspective_ref_half[0],
-                half_h: state.perspective_ref_half[1],
-            });
-        action = Some(VideoPanelAction::VisualOverlayEdited);
     }
     if resp.drag_stopped() && state.overlay.drag_active {
         state.overlay.drag_active = false;
         state.overlay.drag_persp_corner = None;
+        state.overlay.drag_persp_ring = false;
         state
             .overlay
             .pending_events
@@ -1342,6 +1540,7 @@ fn handle_perspective_input(
 }
 
 /// Renders the sub-toolbar for tools that have sub-modes (`Drag`, `RectClip`, `VectorClip`).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, catalog: &Catalog) {
     match state.active_tool {
         ActiveVisualTool::Drag => {
@@ -1356,6 +1555,70 @@ pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, ca
                         .overlay
                         .pending_events
                         .push(VisualOverlayEvent::ToggleMoveMode);
+                }
+                ui.separator();
+                let rel_ms = state
+                    .current_video_time_ms
+                    .saturating_sub(state.active_line_start_ms)
+                    .max(0);
+                if ui
+                    .button("t1")
+                    .on_hover_text("Stamp \\move t1 from current video frame timestamp")
+                    .clicked()
+                {
+                    state.overlay.move_t1 = Some(rel_ms);
+                    if state.overlay.move_t2.is_some_and(|t2| t2 < rel_ms) {
+                        state.overlay.move_t2 = Some(rel_ms);
+                    }
+                    let mv = MoveTag {
+                        p1: V2::new(state.overlay.move_p1[0], state.overlay.move_p1[1]),
+                        p2: V2::new(state.overlay.move_p2[0], state.overlay.move_p2[1]),
+                        t1: state.overlay.move_t1,
+                        t2: state.overlay.move_t2,
+                    };
+                    format_move_tag_into(&mv, &mut state.overlay.staged_move_tag);
+                }
+                if ui
+                    .button("t2")
+                    .on_hover_text("Stamp \\move t2 from current video frame timestamp")
+                    .clicked()
+                {
+                    if state.overlay.move_t1.is_none() {
+                        state.overlay.move_t1 = Some(0);
+                    }
+                    state.overlay.move_t2 = Some(rel_ms);
+                    let mv = MoveTag {
+                        p1: V2::new(state.overlay.move_p1[0], state.overlay.move_p1[1]),
+                        p2: V2::new(state.overlay.move_p2[0], state.overlay.move_p2[1]),
+                        t1: state.overlay.move_t1,
+                        t2: state.overlay.move_t2,
+                    };
+                    format_move_tag_into(&mv, &mut state.overlay.staged_move_tag);
+                }
+                if state.overlay.move_t1.is_some() || state.overlay.move_t2.is_some() {
+                    state.overlay.move_time_buf.clear();
+                    let _ = write!(
+                        state.overlay.move_time_buf,
+                        "{}..{}ms",
+                        state.overlay.move_t1.unwrap_or(0),
+                        state.overlay.move_t2.unwrap_or(0)
+                    );
+                    ui.label(egui::RichText::new(state.overlay.move_time_buf.as_str()).small());
+                    if ui
+                        .small_button("×t")
+                        .on_hover_text("Clear \\move timestamps")
+                        .clicked()
+                    {
+                        state.overlay.move_t1 = None;
+                        state.overlay.move_t2 = None;
+                        let mv = MoveTag {
+                            p1: V2::new(state.overlay.move_p1[0], state.overlay.move_p1[1]),
+                            p2: V2::new(state.overlay.move_p2[0], state.overlay.move_p2[1]),
+                            t1: None,
+                            t2: None,
+                        };
+                        format_move_tag_into(&mv, &mut state.overlay.staged_move_tag);
+                    }
                 }
             });
         }
@@ -1498,6 +1761,97 @@ fn paint_overscan_mask(painter: &egui::Painter, video_rect: Rect, palette: &Pale
     );
 }
 
+#[inline]
+fn paint_dashed_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    dash_len: f32,
+    gap_len: f32,
+    stroke: Stroke,
+) {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let total = dx.hypot(dy);
+    if !total.is_finite() || total <= 1e-3 {
+        return;
+    }
+    let step = (dash_len + gap_len).max(1.0);
+    let ux = dx / total;
+    let uy = dy / total;
+    let mut t = 0.0_f32;
+    let mut iters = 0usize;
+    while t < total && iters < 256 {
+        let t_end = (t + dash_len).min(total);
+        painter.line_segment(
+            [
+                Pos2::new(a.x + ux * t, a.y + uy * t),
+                Pos2::new(a.x + ux * t_end, a.y + uy * t_end),
+            ],
+            stroke,
+        );
+        t += step;
+        iters += 1;
+    }
+}
+
+/// Paints toggleable script-space typesetting guides (`Crosshair`, `RuleOfThirds`, `SafeTitle`),
+/// respecting active rotation, flip, zoom, and pan. Zero heap allocations.
+fn paint_script_guides(
+    painter: &egui::Painter,
+    video_rect: Rect,
+    state: &VideoPanelState,
+    palette: &Palette,
+    inv_ppp: f32,
+) {
+    if state.guide_mode == VideoGuideMode::None {
+        return;
+    }
+    let rx = if state.overlay.play_res_x.is_finite() && state.overlay.play_res_x > 0.0 {
+        state.overlay.play_res_x
+    } else {
+        1.0
+    };
+    let ry = if state.overlay.play_res_y.is_finite() && state.overlay.play_res_y > 0.0 {
+        state.overlay.play_res_y
+    } else {
+        1.0
+    };
+    let map = |sx: f64, sy: f64| -> Pos2 {
+        state
+            .overlay
+            .script_to_screen_transformed(&state.display, video_rect, sx, sy)
+    };
+    let stroke = Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 140));
+    match state.guide_mode {
+        VideoGuideMode::None => {}
+        VideoGuideMode::Crosshair => {
+            painter.line_segment([map(rx * 0.5, 0.0), map(rx * 0.5, ry)], stroke);
+            painter.line_segment([map(0.0, ry * 0.5), map(rx, ry * 0.5)], stroke);
+        }
+        VideoGuideMode::RuleOfThirds => {
+            for frac in [1.0 / 3.0, 2.0 / 3.0] {
+                painter.line_segment([map(rx * frac, 0.0), map(rx * frac, ry)], stroke);
+                painter.line_segment([map(0.0, ry * frac), map(rx, ry * frac)], stroke);
+            }
+        }
+        VideoGuideMode::SafeTitle => {
+            let safe_action = stroke;
+            let safe_title = Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.warning), 160));
+            for (margin, st) in [(0.05, safe_action), (0.10, safe_title)] {
+                let x0 = rx * margin;
+                let x1 = rx * (1.0 - margin);
+                let y0 = ry * margin;
+                let y1 = ry * (1.0 - margin);
+                let c = [map(x0, y0), map(x1, y0), map(x1, y1), map(x0, y1)];
+                for i in 0..4 {
+                    paint_dashed_segment(painter, c[i], c[(i + 1) % 4], 5.0, 3.0, st);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn paint_vector_clip_overlay(
     painter: &egui::Painter,
@@ -1511,7 +1865,8 @@ fn paint_vector_clip_overlay(
     let verts = &state.vclip_path.vertices;
     if !verts.is_empty() {
         let ctrl_col = rgba(palette.warning);
-        let tangent_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(ctrl_col, 140));
+        let ctrl_border = Stroke::new(1.0 * inv_ppp, outline_stroke.color);
+        let tangent_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(ctrl_col, 170));
         let affine = ClipToScreenAffine::from_state(state, video_rect);
 
         let mut handles_mesh = Mesh::default();
@@ -1528,11 +1883,15 @@ fn paint_vector_clip_overlay(
                 continue;
             }
             let sp = affine.map(v.pos);
-            let col = match v.kind {
-                VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2 => ctrl_col,
-                _ => handle_col,
-            };
-            push_handle_quad(&mut handles_mesh, sp, 2.5, col);
+            if matches!(
+                v.kind,
+                VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2
+            ) {
+                painter.circle_filled(sp, 3.5, ctrl_col);
+                painter.circle_stroke(sp, 3.5, ctrl_border);
+            } else {
+                push_handle_quad(&mut handles_mesh, sp, 2.5, handle_col);
+            }
 
             match v.kind {
                 VectorVertexKind::Move => {
@@ -1549,7 +1908,7 @@ fn paint_vector_clip_overlay(
                 }
                 VectorVertexKind::BezierCtrl1 => {
                     if let Some(anchor) = last_anchor {
-                        painter.line_segment([anchor, sp], tangent_stroke);
+                        paint_dashed_segment(painter, anchor, sp, 4.0, 3.0, tangent_stroke);
                     }
                     pending_c1 = Some(sp);
                 }
@@ -1558,7 +1917,7 @@ fn paint_vector_clip_overlay(
                 }
                 VectorVertexKind::BezierEnd => {
                     if let Some(c2) = pending_c2 {
-                        painter.line_segment([c2, sp], tangent_stroke);
+                        paint_dashed_segment(painter, c2, sp, 4.0, 3.0, tangent_stroke);
                     }
                     if let (Some(p0), Some(c1), Some(c2)) = (last_anchor, pending_c1, pending_c2) {
                         push_cubic_bezier_samples(&mut contour_pts, p0, c1, c2, sp);
@@ -1586,6 +1945,17 @@ fn paint_vector_clip_overlay(
         }
         if !handles_mesh.indices.is_empty() {
             painter.add(Shape::mesh(handles_mesh));
+        }
+        if let Some(sel) = state.vclip_selected_vertex
+            && let Some(v) = verts.get(sel)
+            && v.kind != VectorVertexKind::SplineClose
+        {
+            let sp = affine.map(v.pos);
+            painter.circle_stroke(
+                sp,
+                6.0,
+                Stroke::new(1.5 * inv_ppp, rgba(palette.focus_ring)),
+            );
         }
     }
 
@@ -1630,6 +2000,7 @@ pub(crate) fn paint_visual_overlay_impl(
     if state.show_overscan {
         paint_overscan_mask(painter, video_rect, palette, inv_ppp);
     }
+    paint_script_guides(painter, video_rect, state, palette, inv_ppp);
 
     match state.active_tool {
         ActiveVisualTool::Cross => {
@@ -1722,19 +2093,54 @@ pub(crate) fn paint_visual_overlay_impl(
                     state.overlay.move_p2[0],
                     state.overlay.move_p2[1],
                 );
+                let dur_ms = state
+                    .active_line_end_ms
+                    .saturating_sub(state.active_line_start_ms);
+                let cur_script = if dur_ms > 0 {
+                    let mv = MoveTag {
+                        p1: V2::new(state.overlay.move_p1[0], state.overlay.move_p1[1]),
+                        p2: V2::new(state.overlay.move_p2[0], state.overlay.move_p2[1]),
+                        t1: state.overlay.move_t1,
+                        t2: state.overlay.move_t2,
+                    };
+                    let rel_ms = state
+                        .current_video_time_ms
+                        .saturating_sub(state.active_line_start_ms);
+                    interpolate_move_pos(&mv, rel_ms, dur_ms)
+                } else {
+                    V2::new(state.drag_pos[0], state.drag_pos[1])
+                };
                 let cur = state.overlay.script_to_screen_transformed(
                     &state.display,
                     video_rect,
-                    state.drag_pos[0],
-                    state.drag_pos[1],
+                    cur_script.x,
+                    cur_script.y,
                 );
                 let start_col = rgba(palette.grid_cps_ok);
                 let end_col = rgba(palette.error);
-                painter.line_segment([p1, p2], outline_stroke);
+                paint_dashed_segment(painter, p1, p2, 6.0, 4.0, outline_stroke);
+                // Arrowhead at P2 showing trajectory direction P1 -> P2.
+                let dir_x = p2.x - p1.x;
+                let dir_y = p2.y - p1.y;
+                let dist = dir_x.hypot(dir_y);
+                if dist > 14.0 && dist.is_finite() {
+                    let ux = dir_x / dist;
+                    let uy = dir_y / dist;
+                    let px = -uy;
+                    let py = ux;
+                    let tip = Pos2::new(p2.x - ux * 6.0, p2.y - uy * 6.0);
+                    let wing_a =
+                        Pos2::new(tip.x - ux * 8.0 + px * 4.5, tip.y - uy * 8.0 + py * 4.5);
+                    let wing_b =
+                        Pos2::new(tip.x - ux * 8.0 - px * 4.5, tip.y - uy * 8.0 - py * 4.5);
+                    painter.line_segment([tip, wing_a], outline_stroke);
+                    painter.line_segment([tip, wing_b], outline_stroke);
+                }
                 painter.circle_stroke(p1, 6.0, Stroke::new(1.5 * inv_ppp, start_col));
                 painter.circle_filled(p1, 3.0, start_col);
                 painter.circle_stroke(p2, 6.0, Stroke::new(1.5 * inv_ppp, end_col));
                 painter.circle_filled(p2, 3.0, end_col);
+                painter.circle_stroke(cur, 5.0, Stroke::new(1.2 * inv_ppp, handle_col));
                 painter.circle_filled(cur, 3.0, handle_col);
             } else {
                 let p = state.overlay.script_to_screen_transformed(
@@ -1833,31 +2239,107 @@ pub(crate) fn paint_visual_overlay_impl(
             );
         }
         ActiveVisualTool::Perspective => {
-            let qs: [Pos2; 4] = std::array::from_fn(|i| {
-                let q = state.perspective_quad[i];
-                state
-                    .overlay
-                    .script_to_screen_transformed(&state.display, video_rect, q[0], q[1])
+            let (qs, center_scr, ring_r) = perspective_screen_center_and_ring_r(state, video_rect);
+            let qpts: [V2; 4] = std::array::from_fn(|i| {
+                V2::new(state.perspective_quad[i][0], state.perspective_quad[i][1])
             });
-            // Draw 4x4 interior grid inside the quad.
-            let grid_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 110));
-            let lerp2 =
-                |a: Pos2, b: Pos2, t: f32| Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
-            for step in 1..4 {
-                let t = step as f32 / 4.0;
-                painter.line_segment(
-                    [lerp2(qs[0], qs[1], t), lerp2(qs[3], qs[2], t)],
-                    grid_stroke,
-                );
-                painter.line_segment(
-                    [lerp2(qs[0], qs[3], t), lerp2(qs[1], qs[2], t)],
-                    grid_stroke,
-                );
+            let hw = state.perspective_ref_half[0].max(1.0);
+            let hh = state.perspective_ref_half[1].max(1.0);
+            let homog = solve_planar_homography(qpts, hw, hh);
+            let edge_stroke = if homog.is_some() {
+                outline_stroke
+            } else {
+                Stroke::new(1.5 * inv_ppp, rgba(palette.error))
+            };
+            let fill_col = with_alpha(rgba(palette.focus_ring), 24);
+            let mut fill_mesh = Mesh::default();
+            let uv = egui::epaint::WHITE_UV;
+            for p in qs {
+                fill_mesh.vertices.push(egui::epaint::Vertex {
+                    pos: p,
+                    uv,
+                    color: fill_col,
+                });
             }
-            // Outer quad edges.
+            fill_mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            painter.add(Shape::mesh(fill_mesh));
+
+            // 3x3 inner perspective grid subdivisions via true 2D projective homography.
+            let grid_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 130));
+            if let Some(h) = homog {
+                for frac in [-1.0 / 3.0, 1.0 / 3.0] {
+                    let ly = hh * frac;
+                    if let (Some(a), Some(b)) = (h.project(-hw, ly), h.project(hw, ly)) {
+                        let pa = state.overlay.script_to_screen_transformed(
+                            &state.display,
+                            video_rect,
+                            a.x,
+                            a.y,
+                        );
+                        let pb = state.overlay.script_to_screen_transformed(
+                            &state.display,
+                            video_rect,
+                            b.x,
+                            b.y,
+                        );
+                        painter.line_segment([pa, pb], grid_stroke);
+                    }
+                    let lx = hw * frac;
+                    if let (Some(a), Some(b)) = (h.project(lx, -hh), h.project(lx, hh)) {
+                        let pa = state.overlay.script_to_screen_transformed(
+                            &state.display,
+                            video_rect,
+                            a.x,
+                            a.y,
+                        );
+                        let pb = state.overlay.script_to_screen_transformed(
+                            &state.display,
+                            video_rect,
+                            b.x,
+                            b.y,
+                        );
+                        painter.line_segment([pa, pb], grid_stroke);
+                    }
+                }
+            } else {
+                let lerp2 = |a: Pos2, b: Pos2, t: f32| {
+                    Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+                };
+                for step in 1..3 {
+                    let t = step as f32 / 3.0;
+                    painter.line_segment(
+                        [lerp2(qs[0], qs[1], t), lerp2(qs[3], qs[2], t)],
+                        grid_stroke,
+                    );
+                    painter.line_segment(
+                        [lerp2(qs[0], qs[3], t), lerp2(qs[1], qs[2], t)],
+                        grid_stroke,
+                    );
+                }
+            }
+            // Outer quad wireframe.
             for i in 0..4 {
-                painter.line_segment([qs[i], qs[(i + 1) % 4]], outline_stroke);
+                painter.line_segment([qs[i], qs[(i + 1) % 4]], edge_stroke);
             }
+            // Outer Z-rotation ring around projected center + rotation handle.
+            let ring_col = if state.overlay.drag_persp_ring {
+                rgba(palette.warning)
+            } else {
+                with_alpha(rgba(palette.focus_ring), 150)
+            };
+            painter.circle_stroke(center_scr, ring_r, Stroke::new(1.2 * inv_ppp, ring_col));
+            let top_edge_mid = Pos2::new(
+                f32::midpoint(qs[0].x, qs[1].x),
+                f32::midpoint(qs[0].y, qs[1].y),
+            );
+            let dx = top_edge_mid.x - center_scr.x;
+            let dy = top_edge_mid.y - center_scr.y;
+            let dlen = dx.hypot(dy).max(1e-3);
+            let ring_handle = Pos2::new(
+                center_scr.x + (dx / dlen) * ring_r,
+                center_scr.y + (dy / dlen) * ring_r,
+            );
+            painter.circle_filled(ring_handle, 4.0, ring_col);
             // 4 draggable corner handles.
             for (i, p) in qs.iter().enumerate() {
                 let r = if state.overlay.drag_persp_corner == Some(i) {
