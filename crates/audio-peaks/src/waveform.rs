@@ -284,7 +284,7 @@ impl WaveformPyramid {
     /// Creates an empty incremental waveform pyramid using equal-weight channel averaging.
     ///
     /// # Errors
-    /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=192_000` or `channels == 0`.
+    /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=384_000` or `channels == 0`.
     pub fn new(sample_rate: u32, channels: u16) -> Result<Self, AudioPeaksError> {
         Self::with_downmix(sample_rate, channels, DownmixMode::Equal)
     }
@@ -294,14 +294,14 @@ impl WaveformPyramid {
     /// [`DownmixMode::SingleChannel`] to inspect a single channel such as Center dialogue).
     ///
     /// # Errors
-    /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=192_000`, `channels == 0`,
+    /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=384_000`, `channels == 0`,
     /// a `SingleChannel` index is out of range, or a `ChannelLayout` does not match `channels`.
     pub fn with_downmix(
         sample_rate: u32,
         channels: u16,
         downmix: DownmixMode,
     ) -> Result<Self, AudioPeaksError> {
-        if !(8_000..=192_000).contains(&sample_rate) {
+        if !(crate::MIN_SAMPLE_RATE..=crate::MAX_SAMPLE_RATE).contains(&sample_rate) {
             return Err(AudioPeaksError::InvalidSampleRate(sample_rate));
         }
         if channels == 0 {
@@ -642,11 +642,7 @@ impl WaveformPyramid {
         let chunk_samples = chunk_frames * ch;
         for slice in samples[..frame_count * ch].chunks(chunk_samples) {
             let n = slice.len();
-            for (dst, &src) in stack_buf[..n].iter_mut().zip(slice.iter()) {
-                #[allow(clippy::cast_possible_truncation)]
-                let scaled = (src.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
-                *dst = scaled;
-            }
+            f32_pcm_to_i16(slice, &mut stack_buf[..n]);
             self.push_interleaved_i16(&stack_buf[..n]);
         }
     }
@@ -1001,9 +997,9 @@ impl MultiChannelWaveformPyramid {
     /// Creates a per-channel pyramid for `channels` interleaved channels.
     ///
     /// # Errors
-    /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=192_000` or `channels == 0`.
+    /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=384_000` or `channels == 0`.
     pub fn new(sample_rate: u32, channels: u16) -> Result<Self, AudioPeaksError> {
-        if !(8_000..=192_000).contains(&sample_rate) {
+        if !(crate::MIN_SAMPLE_RATE..=crate::MAX_SAMPLE_RATE).contains(&sample_rate) {
             return Err(AudioPeaksError::InvalidSampleRate(sample_rate));
         }
         if channels == 0 {
@@ -1137,10 +1133,31 @@ impl MultiChannelWaveformPyramid {
         }
     }
 
-    /// Pushes interleaved `f32` PCM samples into every channel pyramid.
+    /// Pushes interleaved `f32` PCM samples into every channel pyramid in a single pass.
     pub fn push_interleaved_f32(&mut self, samples: &[f32]) {
-        for pyr in &mut self.channels {
-            pyr.push_interleaved_f32(samples);
+        let ch = self.channels.len();
+        if ch == 0 {
+            return;
+        }
+        if ch > 1024 {
+            for pyr in &mut self.channels {
+                pyr.push_interleaved_f32(samples);
+            }
+            return;
+        }
+        let frame_count = samples.len() / ch;
+        if frame_count == 0 {
+            return;
+        }
+        // Single-pass float->i16 conversion into a 1024-sample stack buffer, feeding the
+        // multichannel single-pass L1-local i16 path (~ch x faster than per-channel rescans).
+        let mut stack_buf = [0i16; 1024];
+        let chunk_frames = 1024 / ch;
+        let chunk_samples = chunk_frames * ch;
+        for slice in samples[..frame_count * ch].chunks(chunk_samples) {
+            let n = slice.len();
+            f32_pcm_to_i16(slice, &mut stack_buf[..n]);
+            self.push_interleaved_i16(&stack_buf[..n]);
         }
     }
 
@@ -1536,6 +1553,15 @@ fn reduce_partial_i16(slice: &[i16], channels: usize, downmix: DownmixMode) -> P
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn integer_sqrt_u64(v: u64) -> u16 {
     (v as f64).sqrt().min(f64::from(u16::MAX)) as u16
+}
+
+#[inline]
+fn f32_pcm_to_i16(src: &[f32], dst: &mut [i16]) {
+    for (out, &s) in dst.iter_mut().zip(src.iter()) {
+        #[allow(clippy::cast_possible_truncation)]
+        let scaled = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        *out = scaled;
+    }
 }
 
 #[cfg(test)]
@@ -1974,6 +2000,70 @@ mod tests {
                 let got = multi.channel(c).expect("channel");
                 assert_eq!(got.total_frames(), ref_pyr.total_frames());
                 assert_eq!(got.levels, ref_pyr.levels, "mip mismatch ch={ch} idx={c}");
+            }
+        }
+    }
+
+    #[test]
+    fn high_sample_rates_352800_and_384000_supported_by_waveform_pyramids() {
+        for sr in [352_800u32, 384_000] {
+            let mut single = WaveformPyramid::new(sr, 2).expect("384k single");
+            let mut multi = MultiChannelWaveformPyramid::new(sr, 6).expect("384k multi");
+            single.push_interleaved_i16(&vec![10_000i16; 512 * 2]);
+            single.finish();
+            multi.push_interleaved_f32(&vec![0.25f32; 512 * 6]);
+            multi.finish();
+            assert_eq!(single.total_frames(), 512);
+            assert_eq!(multi.total_frames(), 512);
+        }
+        assert!(matches!(
+            WaveformPyramid::new(384_001, 2),
+            Err(AudioPeaksError::InvalidSampleRate(384_001))
+        ));
+    }
+
+    #[test]
+    fn multichannel_single_pass_f32_is_bit_identical_to_per_channel_f32() {
+        for ch in [1u16, 2, 6, 8, 12] {
+            let total = 2_600usize;
+            let mut pcm = Vec::with_capacity(total * usize::from(ch));
+            for f in 0..total {
+                for c in 0..usize::from(ch) {
+                    let v = (((f as f32) * 0.019 + (c as f32) * 0.7).sin() * 0.95).clamp(-1.0, 1.0);
+                    pcm.push(v);
+                }
+            }
+
+            let mut multi = MultiChannelWaveformPyramid::new(48_000, ch).expect("multi f32");
+            multi.push_interleaved_f32(&pcm[..100 * usize::from(ch)]);
+            multi.push_interleaved_f32(&pcm[100 * usize::from(ch)..]);
+            multi.finish();
+
+            let mut i16_pcm = vec![0i16; pcm.len()];
+            f32_pcm_to_i16(&pcm, &mut i16_pcm);
+            let mut multi_i16 = MultiChannelWaveformPyramid::new(48_000, ch).expect("multi i16");
+            multi_i16.push_interleaved_i16(&i16_pcm);
+            multi_i16.finish();
+
+            for c in 0..usize::from(ch) {
+                let mut ref_p = WaveformPyramid::with_downmix(
+                    48_000,
+                    ch,
+                    DownmixMode::SingleChannel(u16::try_from(c).expect("ch")),
+                )
+                .expect("ref");
+                ref_p.push_interleaved_f32(&pcm[..100 * usize::from(ch)]);
+                ref_p.push_interleaved_f32(&pcm[100 * usize::from(ch)..]);
+                ref_p.finish();
+
+                let got = multi.channel(c).expect("channel");
+                assert_eq!(got.total_frames(), ref_p.total_frames());
+                assert_eq!(got.levels, ref_p.levels, "f32 mip mismatch ch={ch} idx={c}");
+                assert_eq!(
+                    got.levels,
+                    multi_i16.channel(c).expect("i16 ch").levels,
+                    "f32 vs i16 mismatch ch={ch} idx={c}"
+                );
             }
         }
     }

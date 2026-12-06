@@ -119,7 +119,7 @@ impl PcmSource for AudioCache<f32> {
     }
 
     fn total_frames(&self) -> u64 {
-        self.config().total_frames
+        self.total_frames()
     }
 
     fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
@@ -192,7 +192,7 @@ impl PcmSource for AudioCache<i16> {
     }
 
     fn total_frames(&self) -> u64 {
-        self.config().total_frames
+        self.total_frames()
     }
 
     fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
@@ -229,6 +229,7 @@ impl PcmSource for AudioCache<i16> {
 mod tests {
     use super::*;
     use audio_cache::AudioCacheConfig;
+    use std::sync::Arc;
 
     #[test]
     fn audio_cache_i16_read_f32_handles_more_than_2048_channels() {
@@ -250,5 +251,30 @@ mod tests {
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!((out[ch_usize - 1] + 0.5).abs() < 1e-6);
         assert!((out[2 * ch_usize + 1024] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pcm_source_total_frames_reflects_dynamic_cache_growth() {
+        let mut int_cfg = AudioCacheConfig::new(48_000, 2, 0, 1 << 20);
+        int_cfg.block_frames = 8;
+        let int_cache = Arc::new(AudioCache::<i16>::new(int_cfg).expect("i16 cache"));
+        assert_eq!(PcmSource::total_frames(int_cache.as_ref()), 0);
+        int_cache
+            .put_block(0, vec![100i16; 8 * 2].into_boxed_slice())
+            .expect("put i16 b0");
+        assert_eq!(PcmSource::total_frames(int_cache.as_ref()), 8);
+        int_cache
+            .put_block(1, vec![200i16; 5 * 2].into_boxed_slice())
+            .expect("put i16 b1");
+        assert_eq!(PcmSource::total_frames(int_cache.as_ref()), 13);
+
+        let mut float_cfg = AudioCacheConfig::new(48_000, 2, 0, 1 << 20);
+        float_cfg.block_frames = 8;
+        let float_cache = Arc::new(AudioCache::<f32>::new(float_cfg).expect("f32 cache"));
+        assert_eq!(PcmSource::total_frames(float_cache.as_ref()), 0);
+        float_cache
+            .put_block(0, vec![0.25f32; 8 * 2].into_boxed_slice())
+            .expect("put f32 b0");
+        assert_eq!(PcmSource::total_frames(float_cache.as_ref()), 8);
     }
 }

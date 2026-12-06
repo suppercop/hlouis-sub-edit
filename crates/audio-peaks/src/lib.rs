@@ -22,6 +22,11 @@ pub use waveform::{
     QUARTER_BLOCK_FRAMES, WaveformPyramid,
 };
 
+/// Minimum supported audio sample rate in Hz.
+pub const MIN_SAMPLE_RATE: u32 = 8_000;
+/// Maximum supported audio sample rate in Hz (DXD 352.8 kHz and 384 kHz PCM).
+pub const MAX_SAMPLE_RATE: u32 = 384_000;
+
 /// Errors returned by `audio-peaks`.
 #[derive(Debug, Error)]
 pub enum AudioPeaksError {
@@ -31,7 +36,7 @@ pub enum AudioPeaksError {
     InvalidChannelIndex { channel: u16, channels: u16 },
     #[error("channel layout expects {layout_channels} channels, got {channels}")]
     LayoutChannelMismatch { layout_channels: u16, channels: u16 },
-    #[error("invalid sample rate {0} Hz (must be in 8000..=192000)")]
+    #[error("invalid sample rate {0} Hz (must be in 8000..=384000)")]
     InvalidSampleRate(u32),
     #[error("invalid FFT size {0} (must be a power of two in 256..=4096)")]
     InvalidFftSize(usize),

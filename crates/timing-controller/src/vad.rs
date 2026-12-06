@@ -466,7 +466,7 @@ fn detect_speech_segments_impl<S: PcmSample>(
     let sr = sample_rate as usize;
     let hop = (sr.saturating_mul(cfg.hop_ms.max(1)) / 1000).max(1);
     let raw_win = (sr.saturating_mul(cfg.window_ms.max(5)) / 1000).max(64);
-    let fft_len = raw_win.clamp(128, 1024).next_power_of_two();
+    let fft_len = raw_win.clamp(128, 8192).next_power_of_two();
     if samples.len() < fft_len {
         return Vec::new();
     }
@@ -995,5 +995,46 @@ mod tests {
         };
         let sanitized = detect_speech_segments(&samples, 16_000, poisoned);
         assert_eq!(sanitized, baseline);
+    }
+
+    #[test]
+    fn vad_preserves_window_resolution_at_192khz_and_384khz() {
+        let base_samples = synth_speech_signal(1_600, 16_000, &[(300, 1_100)], 0.005);
+        let base = detect_speech_segments(&base_samples, 16_000, VadConfig::default());
+        assert_eq!(base.len(), 1);
+
+        // Construct fundamental-heavy harmonic voice (160 Hz + weak harmonics) over moderate noise;
+        // a 1024-sample window at 384 kHz (2.7 ms, bin width 375 Hz) misses 160 Hz / 320 Hz below
+        // bin 1 (375 Hz), whereas 8192 preserves ~21.3 ms window resolution.
+        for sr in [192_000u32, 384_000] {
+            let total = (1_600usize * sr as usize) / 1000;
+            let mut sig = vec![0.0f32; total];
+            let mut seed = 0x9E37_79B9u32;
+            for (i, slot) in sig.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let white = ((seed >> 8) as f32 / 8_388_608.0) - 1.0;
+                let mut v = white * 0.01;
+                let ms = (i * 1000) / sr as usize;
+                if (300..1_100).contains(&ms) {
+                    let t = i as f32 / sr as f32;
+                    v += (2.0 * PI * 160.0 * t).sin() * 0.30 + (2.0 * PI * 320.0 * t).sin() * 0.15;
+                }
+                *slot = v;
+            }
+            let segs = detect_speech_segments(&sig, sr, VadConfig::default());
+            assert_eq!(segs.len(), 1, "sr={sr} segs={segs:?}");
+            assert!(
+                (segs[0].start_ms - base[0].start_ms).abs() <= 40,
+                "sr={sr} start={:?} vs {:?}",
+                segs[0],
+                base[0]
+            );
+            assert!(
+                (segs[0].end_ms - base[0].end_ms).abs() <= 40,
+                "sr={sr} end={:?} vs {:?}",
+                segs[0],
+                base[0]
+            );
+        }
     }
 }

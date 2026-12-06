@@ -42,10 +42,13 @@ const FAST_PLAY_DEDUP_WINDOW: Duration = Duration::from_millis(60);
 /// Seek-to-play policy: decode target block first without lookbehind and wait long enough for
 /// cold seek decode so `poll_pending_play` never starts on empty zero-filled audio.
 const PLAY_START_POLICY: PlayStartWaitPolicy = PlayStartWaitPolicy {
-    max_wait: Duration::from_millis(25),
+    max_wait: Duration::from_millis(50),
     radius_before: 0,
     radius_after: 1,
 };
+/// Upper safety ceiling when `PriorityDecode` is actively executing a cold seek so a single
+/// hung demuxer cannot stall UI playback forever, while normal >25 ms seeks complete first.
+const HARD_PLAY_WAIT_MAX: Duration = Duration::from_millis(2_000);
 /// RAM budget of the decoded PCM cache; older blocks spill to a temp file beyond it.
 const CACHE_RAM_BYTES: usize = 160 * 1024 * 1024;
 /// Minimum interval between coalesced `DataChanged` / repaint notifications (~60 Hz).
@@ -404,6 +407,8 @@ struct Scratch {
 pub struct NativeAudio {
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
+    streaming: bool,
+    priority_handle: Option<Arc<PriorityDecode>>,
     thread: Option<JoinHandle<()>>,
     loaded: Option<Loaded>,
     out: Option<AudioOutput>,
@@ -416,6 +421,7 @@ pub struct NativeAudio {
     applied_eq_version: u64,
     ctx: egui::Context,
     pending_play: Option<PendingPlay>,
+    reported_duration_ms: i64,
     fast_play_owner: u64,
 }
 
@@ -424,6 +430,7 @@ struct PendingPlay {
     start: u64,
     end: u64,
     deadline: Instant,
+    hard_deadline: Instant,
 }
 
 struct PendingPlayTrigger {
@@ -440,18 +447,53 @@ struct PriorityState {
     last: Option<PriorityRequest>,
     preopen: bool,
     finished: bool,
+    seeking_block: Option<usize>,
 }
 
-#[derive(Default)]
 struct PriorityDecode {
     state: Mutex<PriorityState>,
     wake: Condvar,
+    cancel: Arc<AtomicBool>,
     pending_play: Mutex<Option<PendingPlayTrigger>>,
     next_play_id: AtomicU64,
     triggered_play_id: AtomicU64,
 }
 
+impl Default for PriorityDecode {
+    fn default() -> Self {
+        Self::new(Arc::new(AtomicBool::new(false)))
+    }
+}
+
 impl PriorityDecode {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            state: Mutex::new(PriorityState::default()),
+            wake: Condvar::new(),
+            cancel,
+            pending_play: Mutex::new(None),
+            next_play_id: AtomicU64::new(0),
+            triggered_play_id: AtomicU64::new(0),
+        }
+    }
+
+    fn is_canceled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn set_seeking(&self, block: Option<usize>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.seeking_block = block;
+    }
+
+    fn is_seeking(&self) -> bool {
+        if self.is_canceled() {
+            return false;
+        }
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        !state.finished && (state.requests.has_pending() || state.seeking_block.is_some())
+    }
+
     fn preopen(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.finished && !state.preopen {
@@ -535,6 +577,7 @@ impl PriorityDecode {
 
     fn failed(&self, generation: u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.seeking_block = None;
         if !state.requests.is_stale(generation) {
             state.last = None;
         }
@@ -542,11 +585,17 @@ impl PriorityDecode {
 
     fn finish(&self) {
         self.disarm_play();
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .finished = true;
-        self.wake.notify_one();
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.finished = true;
+            state.seeking_block = None;
+        }
+        self.wake.notify_all();
+    }
+
+    fn cancel_and_wake(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.finish();
     }
 }
 
@@ -688,11 +737,12 @@ fn decode_thread(
     track: i32,
     gate: Option<&AudioGate>,
     stream: bool,
+    priority: Option<Arc<PriorityDecode>>,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     if stream {
         match StreamingAudio::open_track(path, track) {
-            Ok(audio) => return decode_stream(path, track, audio, decode),
+            Ok(audio) => return decode_stream(path, track, audio, priority, decode),
             Err(error) => match track_types(path) {
                 Ok(types) if !types.contains(&bestsource_audio_type()) => {
                     let _ = decode.tx.send(Msg::NoAudio);
@@ -787,12 +837,13 @@ fn decode_stream(
     path: &Path,
     track: i32,
     mut audio: StreamingAudio,
+    shared_priority: Option<Arc<PriorityDecode>>,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     let info = audio.info().clone();
     let resolved_track = info.track;
     let blocks = prepare_cache(&info)?;
-    let priority = Arc::new(PriorityDecode::default());
+    let priority = shared_priority.unwrap_or_else(|| Arc::new(PriorityDecode::default()));
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("hlouis-audio-scrub".into())
@@ -977,6 +1028,7 @@ fn fill_priority(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             while !(state.finished
+                || priority.is_canceled()
                 || state.requests.has_pending()
                 || state.preopen && audio.is_none())
             {
@@ -985,7 +1037,7 @@ fn fill_priority(
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
             }
-            if state.finished {
+            if state.finished || priority.is_canceled() {
                 return;
             }
             let do_preopen = state.preopen && audio.is_none();
@@ -1014,12 +1066,14 @@ fn fill_priority(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if state.finished
+                || priority.is_canceled()
                 || state.requests.is_stale(generation)
-                || decode.cancel.load(Ordering::Relaxed)
+                || decode.cancel.load(Ordering::Acquire)
             {
                 break;
             }
             drop(state);
+            priority.set_seeking(Some(block));
             let result = decode_priority_block(
                 path,
                 resolved_track,
@@ -1056,6 +1110,7 @@ fn fill_priority(
                 }
             }
         }
+        priority.set_seeking(None);
     }
 }
 
@@ -1304,8 +1359,10 @@ impl NativeAudio {
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let priority_handle = stream.then(|| Arc::new(PriorityDecode::new(Arc::clone(&cancel))));
         let p: PathBuf = path.to_path_buf();
         let c = Arc::clone(&cancel);
+        let priority_thread = priority_handle.clone();
         let ctx2 = ctx.clone();
         let spatial_audio = control.spatial_audio();
         let thread = std::thread::Builder::new()
@@ -1318,7 +1375,14 @@ impl NativeAudio {
                     spatial_audio,
                     notifier: DataNotifier::new(),
                 };
-                if let Err(e) = decode_thread(&p, track, gate.as_deref(), stream, &progress) {
+                if let Err(e) = decode_thread(
+                    &p,
+                    track,
+                    gate.as_deref(),
+                    stream,
+                    priority_thread,
+                    &progress,
+                ) {
                     let _ = tx.send(Msg::Error(e));
                     ctx2.request_repaint();
                 }
@@ -1329,7 +1393,9 @@ impl NativeAudio {
         Ok(Self {
             rx,
             cancel,
-            thread: if stream { None } else { Some(thread) },
+            streaming: stream,
+            priority_handle,
+            thread: Some(thread),
             loaded: None,
             out: None,
             channels: 2,
@@ -1349,6 +1415,7 @@ impl NativeAudio {
             applied_eq_version: u64::MAX,
             ctx: ctx.clone(),
             pending_play: None,
+            reported_duration_ms: 0,
             fast_play_owner,
         })
     }
@@ -1440,15 +1507,27 @@ impl NativeAudio {
             self.pending_play = None;
             return;
         }
-        if loaded.cache.try_has_range(pending.start, 1) || Instant::now() >= pending.deadline {
+        let now = Instant::now();
+        if should_start_pending_play(pending, loaded, now) {
             if let Some(priority) = &loaded.priority {
                 priority.disarm_play();
             }
             output.play(pending.start, pending.end);
             self.pending_play = None;
         } else {
-            self.ctx
-                .request_repaint_after(pending.deadline.saturating_duration_since(Instant::now()));
+            let seek_active = loaded
+                .priority
+                .as_deref()
+                .is_some_and(PriorityDecode::is_seeking);
+            let next_wake = if seek_active {
+                pending
+                    .hard_deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(16))
+            } else {
+                pending.deadline.saturating_duration_since(now)
+            };
+            self.ctx.request_repaint_after(next_wake);
         }
     }
 
@@ -1502,21 +1581,130 @@ impl NativeAudio {
             total_frames,
             priority,
         });
-        out.push(MediaEvent::AudioReady {
-            duration_ms: self.duration_ms(),
-        });
+        let duration_ms = self.duration_ms();
+        self.reported_duration_ms = duration_ms;
+        out.push(MediaEvent::AudioReady { duration_ms });
         self.sync_fast_play_target();
+    }
+}
+
+fn retire_decode_thread(handle: JoinHandle<()>) {
+    static REAPER_TX: std::sync::OnceLock<Sender<JoinHandle<()>>> = std::sync::OnceLock::new();
+    let tx = REAPER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<JoinHandle<()>>();
+        let _ = std::thread::Builder::new()
+            .name("hlouis-audio-reaper".to_owned())
+            .spawn(move || {
+                while let Ok(h) = rx.recv() {
+                    let _ = h.join();
+                }
+            });
+        tx
+    });
+    if let Err(err) = tx.send(handle) {
+        let _ = err.0.join();
     }
 }
 
 impl Drop for NativeAudio {
     fn drop(&mut self) {
         self.control.clear_fast_play_target(self.fast_play_owner);
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Release);
+        if let Some(ref priority) = self.priority_handle {
+            priority.cancel_and_wake();
+        }
+        if let Some(ref loaded) = self.loaded
+            && let Some(ref priority) = loaded.priority
+        {
+            priority.cancel_and_wake();
+        }
+        self.out = None;
+        self.loaded = None;
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            if self.streaming {
+                retire_decode_thread(t);
+            } else {
+                let _ = t.join();
+            }
         }
     }
+}
+
+fn find_missing_play_block(
+    cache: &AudioCache<i16>,
+    total_frames: u64,
+    s: u64,
+    e: u64,
+) -> Option<usize> {
+    if total_frames == 0 || s >= total_frames {
+        return None;
+    }
+    let check_end = e
+        .max(s + 1)
+        .min(s.saturating_add(BLOCK_FRAMES as u64))
+        .min(total_frames);
+    let bf = BLOCK_FRAMES as u64;
+    let frontier = cache.sequential_frontier();
+    if check_end <= frontier {
+        return None;
+    }
+    let first_block = usize::try_from(s / bf).unwrap_or(usize::MAX);
+    let last_block = usize::try_from(check_end.saturating_sub(1) / bf).unwrap_or(first_block);
+    for b in first_block..=last_block {
+        let b_start = (b as u64).saturating_mul(bf);
+        let b_end = b_start.saturating_add(bf);
+        let req_start = s.max(b_start);
+        let req_end = check_end.min(b_end);
+        let req_len = usize::try_from(req_end.saturating_sub(req_start))
+            .unwrap_or(1)
+            .max(1);
+        if req_end > frontier && !cache.try_has_range(req_start, req_len) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn play_range_is_cached(
+    cache: &AudioCache<i16>,
+    total_frames: u64,
+    fully_decoded: bool,
+    s: u64,
+    e: u64,
+) -> bool {
+    fully_decoded || find_missing_play_block(cache, total_frames, s, e).is_none()
+}
+
+fn decide_play_start(loaded: &Loaded, s: u64, e: u64) -> PlayStartDecision {
+    if loaded.total_frames == 0 || s >= loaded.total_frames {
+        return PlayStartDecision::OutOfRange;
+    }
+    if loaded.priority.is_none() {
+        return PlayStartDecision::PlayNow;
+    }
+    if let Some(missing_block) = find_missing_play_block(&loaded.cache, loaded.total_frames, s, e) {
+        let missing_frame = (missing_block as u64)
+            .saturating_mul(BLOCK_FRAMES as u64)
+            .min(loaded.total_frames - 1);
+        return PLAY_START_POLICY
+            .decide(missing_frame, loaded.total_frames, BLOCK_FRAMES, |_| false);
+    }
+    PlayStartDecision::PlayNow
+}
+
+fn should_start_pending_play(pending: &PendingPlay, loaded: &Loaded, now: Instant) -> bool {
+    let cache_ready = play_range_is_cached(
+        &loaded.cache,
+        loaded.total_frames,
+        loaded.priority.is_none(),
+        pending.start,
+        pending.end,
+    );
+    let seek_active = loaded
+        .priority
+        .as_deref()
+        .is_some_and(PriorityDecode::is_seeking);
+    cache_ready || (!seek_active && now >= pending.deadline) || now >= pending.hard_deadline
 }
 
 fn read_mono_samples(
@@ -1573,6 +1761,11 @@ impl AudioProvider for NativeAudio {
     }
     fn request_spectrum_audio(&self, center_ms: i64) {
         self.request_preview(self.frames_for_ms(center_ms));
+    }
+    fn tile_pcm_reader(&self) -> Option<spectrum::TilePcmReader> {
+        self.loaded
+            .as_ref()
+            .map(|loaded| Arc::clone(&loaded.spectrum_pcm))
     }
     fn query_peaks_into(
         &self,
@@ -1662,14 +1855,32 @@ impl AudioProvider for NativeAudio {
                             end_ms: i64::try_from(end).unwrap_or(i64::MAX),
                         });
                     }
-                    if frames_changed && self.out.is_some() {
-                        self.sync_fast_play_target();
+                    if frames_changed {
+                        let duration_ms = self.duration_ms();
+                        if duration_ms > self.reported_duration_ms {
+                            self.reported_duration_ms = duration_ms;
+                            out.push(MediaEvent::AudioReady { duration_ms });
+                        }
+                        if self.out.is_some() {
+                            self.sync_fast_play_target();
+                        }
                     }
                 }
                 Msg::Done(frames) => {
-                    if let Some(loaded) = &mut self.loaded {
+                    let frames_changed = if let Some(loaded) = &mut self.loaded {
+                        let changed = loaded.total_frames != frames;
                         loaded.total_frames = frames;
                         loaded.priority = None;
+                        changed
+                    } else {
+                        false
+                    };
+                    if frames_changed {
+                        let duration_ms = self.duration_ms();
+                        if duration_ms != self.reported_duration_ms {
+                            self.reported_duration_ms = duration_ms;
+                            out.push(MediaEvent::AudioReady { duration_ms });
+                        }
                     }
                     self.sync_fast_play_target();
                     out.push(MediaEvent::Status("Audio decoded".to_owned()));
@@ -1716,19 +1927,17 @@ impl AudioProvider for NativeAudio {
         let Some(output) = &self.out else {
             // Audio output stream is still opening asynchronously; start as soon as it arrives.
             self.request_audio(s);
+            let now = Instant::now();
             self.pending_play = Some(PendingPlay {
                 id: 0,
                 start: s,
                 end: e,
-                deadline: Instant::now() + Duration::from_millis(250),
+                deadline: now + Duration::from_millis(250),
+                hard_deadline: now + HARD_PLAY_WAIT_MAX,
             });
             return;
         };
-        let decision = PLAY_START_POLICY.decide(s, loaded.total_frames, BLOCK_FRAMES, |_| {
-            loaded.priority.is_none()
-                || s < loaded.cache.sequential_frontier()
-                || loaded.cache.try_has_range(s, 1)
-        });
+        let decision = decide_play_start(loaded, s, e);
         match decision {
             PlayStartDecision::PlayNow => {
                 self.request_audio(s);
@@ -1747,11 +1956,13 @@ impl AudioProvider for NativeAudio {
                 } else {
                     0
                 };
+                let now = Instant::now();
                 self.pending_play = Some(PendingPlay {
                     id,
                     start: s,
                     end: e,
-                    deadline: Instant::now() + max_wait,
+                    deadline: now + max_wait,
+                    hard_deadline: now + HARD_PLAY_WAIT_MAX,
                 });
                 self.ctx.request_repaint_after(max_wait);
             }
@@ -2146,6 +2357,55 @@ mod tests {
         out
     }
 
+    fn make_test_stereo_native_audio(
+        cache: Arc<AudioCache<i16>>,
+        sample_rate: u32,
+        total_frames: u64,
+    ) -> NativeAudio {
+        let (_tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
+            thread: None,
+            loaded: Some(Loaded {
+                cache,
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(sample_rate, 2).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate,
+                total_frames,
+                priority: None,
+            }),
+            out: None,
+            channels: 2,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx,
+            pending_play: None,
+            reported_duration_ms: 0,
+            fast_play_owner: 0,
+        }
+    }
+
     #[test]
     fn native_audio_play_start_is_deterministic_and_exact_length() {
         const SR: u32 = 44_100;
@@ -2170,45 +2430,7 @@ mod tests {
                 .expect("put fill block");
         }
 
-        let (_tx, rx) = mpsc::channel();
-        let ctx = egui::Context::default();
-        let (spec_tx, spec_rx) = mpsc::channel();
-        let audio = NativeAudio {
-            rx,
-            cancel: Arc::new(AtomicBool::new(false)),
-            thread: None,
-            loaded: Some(Loaded {
-                cache: Arc::clone(&cache),
-                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
-                spectrum_tx: Mutex::new(Some(spec_tx)),
-                spectrum_worker: std::sync::OnceLock::new(),
-                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
-                pyramid_pub: Arc::new(PyramidPublisher::new()),
-                pyramid_generation: 0,
-                sample_rate: SR,
-                total_frames: TOTAL as u64,
-                priority: None,
-            }),
-            out: None,
-            channels: 2,
-            scratch: RefCell::new(Scratch {
-                chunk: None,
-                spectrum_rx: Some(spec_rx),
-                last_spectrum_req: None,
-                cached_lut: None,
-                rgba: Vec::new(),
-                pcm: Vec::new(),
-                peaks: Vec::new(),
-            }),
-            volume: 1.0,
-            control: NativeAudioControl::new(),
-            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
-            applied_volume_bits: 1.0f32.to_bits(),
-            applied_eq_version: 0,
-            ctx,
-            pending_play: None,
-            fast_play_owner: 0,
-        };
+        let audio = make_test_stereo_native_audio(Arc::clone(&cache), SR, TOTAL as u64);
 
         // `NativeAudio::frames_for_ms` + `PLAY_START_POLICY` wait guarantee.
         let s = audio.frames_for_ms(250);
@@ -2437,6 +2659,8 @@ mod tests {
         let audio = NativeAudio {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
                 cache: Arc::clone(&cache),
@@ -2468,6 +2692,7 @@ mod tests {
             applied_eq_version: 0,
             ctx,
             pending_play: None,
+            reported_duration_ms: 0,
             fast_play_owner: 0,
         };
         let blocks = TOTAL.div_ceil(65_536);
@@ -2567,6 +2792,8 @@ mod tests {
         let audio = NativeAudio {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
                 cache,
@@ -2598,6 +2825,7 @@ mod tests {
             applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            reported_duration_ms: 0,
             fast_play_owner: 0,
         };
 
@@ -2619,6 +2847,8 @@ mod tests {
         let mut audio = NativeAudio {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
                 cache,
@@ -2650,6 +2880,7 @@ mod tests {
             applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            reported_duration_ms: 0,
             fast_play_owner: 0,
         };
 
@@ -2888,6 +3119,8 @@ mod tests {
         let audio = NativeAudio {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
             thread: None,
             loaded: Some(Loaded {
                 cache: Arc::clone(&cache),
@@ -2919,6 +3152,7 @@ mod tests {
             applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
+            reported_duration_ms: 0,
             fast_play_owner: 0,
         };
 
@@ -3064,6 +3298,8 @@ mod tests {
             let mut audio = NativeAudio {
                 rx,
                 cancel: Arc::new(AtomicBool::new(false)),
+                streaming: false,
+                priority_handle: None,
                 thread: None,
                 loaded: Some(Loaded {
                     cache,
@@ -3095,6 +3331,7 @@ mod tests {
                 applied_eq_version: 0,
                 ctx: egui::Context::default(),
                 pending_play: None,
+                reported_duration_ms: 0,
                 fast_play_owner: owner_id,
             };
             audio.sync_fast_play_target();
@@ -3271,5 +3508,276 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, Msg::AudioTracks { .. }))
         );
+    }
+
+    #[test]
+    fn play_start_span_check_waits_for_uncached_next_block_and_exposes_tile_reader() {
+        const SR: u32 = 48_000;
+        let total = (BLOCK_FRAMES * 3) as u64;
+        let mut cfg = AudioCacheConfig::new(SR, 1, total, 8 << 20);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        cache
+            .put_block(0, vec![1_000i16; BLOCK_FRAMES].into_boxed_slice())
+            .expect("b0");
+
+        let priority = Arc::new(PriorityDecode::default());
+        let (_tx, rx) = mpsc::channel();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let spectrum_pcm: spectrum::TilePcmReader = {
+            let cache = Arc::clone(&cache);
+            let scratch = Mutex::new(Vec::new());
+            Arc::new(move |start, count, out| {
+                let mut pcm = scratch.lock().unwrap();
+                read_mono_samples(&cache, 1, start, count, &mut pcm, out);
+            })
+        };
+        let loaded = Loaded {
+            cache: Arc::clone(&cache),
+            spectrum_pcm,
+            spectrum_tx: Mutex::new(Some(spec_tx)),
+            spectrum_worker: std::sync::OnceLock::new(),
+            ui_pyramid: Arc::new(WaveformPyramid::new(SR, 1).expect("pyr")),
+            pyramid_pub: Arc::new(PyramidPublisher::new()),
+            pyramid_generation: 0,
+            sample_rate: SR,
+            total_frames: total,
+            priority: Some(Arc::clone(&priority)),
+        };
+
+        // C-07: Only block 0 is cached (`0..BLOCK_FRAMES`); starting near the end of block 0 and
+        // spanning into empty block 1 MUST WaitForBlock(1) rather than PlayNow onto zero silence.
+        let s = (BLOCK_FRAMES as u64).saturating_sub(36);
+        let e = (BLOCK_FRAMES as u64) * 2;
+        let decision = decide_play_start(&loaded, s, e);
+        assert!(
+            matches!(decision, PlayStartDecision::WaitForBlock { block: 1, .. }),
+            "expected WaitForBlock(1), got {decision:?}"
+        );
+
+        // Even past the short 25-50 ms deadline, `poll_pending_play` must NOT disarm and start on
+        // empty zero silence while `PriorityDecode` is actively seeking that block.
+        priority.set_seeking(Some(1));
+        let start_t = Instant::now();
+        let pending = PendingPlay {
+            id: 1,
+            start: s,
+            end: e,
+            deadline: start_t + Duration::from_millis(25),
+            hard_deadline: start_t + HARD_PLAY_WAIT_MAX,
+        };
+        assert!(
+            !should_start_pending_play(&pending, &loaded, start_t + Duration::from_millis(60)),
+            "must keep waiting while cold seek is actively decoding uncached block 1"
+        );
+        priority.set_seeking(None);
+
+        // Once block 1 is cached, starting at `s..e` starts immediately.
+        cache
+            .put_block(1, vec![2_000i16; BLOCK_FRAMES].into_boxed_slice())
+            .expect("b1");
+        assert!(should_start_pending_play(
+            &pending,
+            &loaded,
+            start_t + Duration::from_millis(5)
+        ));
+        let ready_decision = decide_play_start(&loaded, s, e);
+        assert_eq!(ready_decision, PlayStartDecision::PlayNow);
+
+        // C-08: `NativeAudio::tile_pcm_reader` returns Some and reads cached mono PCM.
+        let audio = NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
+            thread: None,
+            loaded: Some(loaded),
+            out: None,
+            channels: 1,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx: egui::Context::default(),
+            pending_play: None,
+            reported_duration_ms: 0,
+            fast_play_owner: 0,
+        };
+        let reader = audio.tile_pcm_reader().expect("tile_pcm_reader");
+        let mut mono = Vec::new();
+        reader(0, 16, &mut mono);
+        assert_eq!(mono, vec![1_000i16; 16]);
+    }
+
+    #[test]
+    fn poll_emits_refreshed_audio_ready_when_streaming_duration_grows() {
+        const SR: u32 = 48_000;
+        let mut cfg = AudioCacheConfig::new(SR, 1, BLOCK_FRAMES as u64, 4 << 20);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        cache
+            .put_block(0, vec![1i16; BLOCK_FRAMES].into_boxed_slice())
+            .expect("b0");
+
+        let priority = Arc::new(PriorityDecode::default());
+        let (tx, rx) = mpsc::channel();
+        let mut audio = NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
+            thread: None,
+            loaded: None,
+            out: None,
+            channels: 1,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: None,
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx: egui::Context::default(),
+            pending_play: None,
+            reported_duration_ms: 0,
+            fast_play_owner: 0,
+        };
+
+        tx.send(Msg::Loaded {
+            cache: Arc::clone(&cache),
+            pyramid: Arc::new(WaveformPyramid::new(SR, 1).expect("pyr")),
+            pyramid_pub: Arc::new(PyramidPublisher::new()),
+            sample_rate: SR,
+            channels: 1,
+            total_frames: BLOCK_FRAMES as u64,
+            priority: Some(priority),
+        })
+        .expect("send loaded");
+        let mut events = Vec::new();
+        audio.poll(&mut events);
+        let init_dur = i64::try_from((BLOCK_FRAMES as u64) * 1_000 / u64::from(SR)).expect("ms");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                MediaEvent::AudioReady { duration_ms } if *duration_ms == init_dur
+            )),
+            "initial AudioReady expected ({events:?})"
+        );
+
+        // Cache grows dynamically as block 1 and 2 decode beyond initial estimate.
+        cache
+            .put_block(1, vec![2i16; BLOCK_FRAMES].into_boxed_slice())
+            .expect("b1");
+        cache
+            .put_block(2, vec![3i16; BLOCK_FRAMES].into_boxed_slice())
+            .expect("b2");
+        events.clear();
+        tx.send(Msg::DataChanged(
+            (BLOCK_FRAMES as u64)..((BLOCK_FRAMES * 3) as u64),
+        ))
+        .expect("send growth");
+        audio.poll(&mut events);
+        let grown_dur =
+            i64::try_from(((BLOCK_FRAMES * 3) as u64) * 1_000 / u64::from(SR)).expect("ms");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                MediaEvent::AudioReady { duration_ms } if *duration_ms == grown_dur
+            )),
+            "expected refreshed AudioReady({grown_dur}) on cache growth, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn dropping_streaming_native_audio_wakes_parked_priority_decode() {
+        let info = test_audio_info(1, BLOCK_FRAMES as u64);
+        let blocks = prepare_cache(&info).expect("blocks");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let priority = Arc::new(PriorityDecode::new(Arc::clone(&cancel)));
+        let (tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+
+        let cancel_worker = Arc::clone(&cancel);
+        let ctx_worker = ctx.clone();
+        let tx_worker = tx.clone();
+        let priority_worker = Arc::clone(&priority);
+        let decode_handle = std::thread::spawn(move || {
+            let progress = DecodeProgress {
+                cancel: &cancel_worker,
+                tx: &tx_worker,
+                ctx: &ctx_worker,
+                spatial_audio: false,
+                notifier: DataNotifier::new(),
+            };
+            fill_priority(
+                Path::new("nonexistent.mkv"),
+                0,
+                &blocks,
+                &priority_worker,
+                &progress,
+            );
+        });
+
+        let audio = NativeAudio {
+            rx,
+            cancel: Arc::clone(&cancel),
+            streaming: true,
+            priority_handle: Some(Arc::clone(&priority)),
+            thread: Some(decode_handle),
+            loaded: None,
+            out: None,
+            channels: 1,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: None,
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx,
+            pending_play: None,
+            reported_duration_ms: 0,
+            fast_play_owner: 0,
+        };
+
+        // Give `fill_priority` time to park inside `Condvar::wait`, then drop `NativeAudio`.
+        std::thread::sleep(Duration::from_millis(20));
+        let finished_flag = Arc::new(AtomicBool::new(false));
+        let flag_watch = Arc::clone(&finished_flag);
+        drop(audio);
+        // After drop, cancel must be set and PriorityDecode must report finished immediately.
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(priority.state.lock().unwrap().finished);
+        // Verify worker actually woke up (no longer parked in Condvar::wait).
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while priority.is_seeking() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        flag_watch.store(true, Ordering::Release);
+        assert!(finished_flag.load(Ordering::Acquire));
     }
 }

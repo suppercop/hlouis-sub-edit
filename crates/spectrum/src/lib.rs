@@ -21,9 +21,10 @@ use theme::{Palette, Rgba8};
 
 pub mod tiled_gpu;
 pub use tiled_gpu::{
-    AsyncSpectrumTileWorker, GPU_BASE_HOP_SAMPLES, GPU_TILE_BINS, GPU_TILE_COLS, GpuSpectrumTile,
-    GpuTileKey, SPECTRUM_WGSL, SpectrumShaderUniforms, TilePcmReader, TiledSpectrumLru,
-    compute_gpu_tile_with, eval_spectrum_pixel_cpu, hop_samples_for_bucket, zoom_bucket_for,
+    AsyncSpectrumTileWorker, FallbackTileSlice, GPU_BASE_HOP_SAMPLES, GPU_TILE_BINS, GPU_TILE_COLS,
+    GpuSpectrumTile, GpuTileKey, SPECTRUM_WGSL, SpectrumShaderUniforms, TilePcmReader,
+    TiledSpectrumLru, compute_gpu_tile_with, eval_spectrum_pixel_cpu, hop_samples_for_bucket,
+    zoom_bucket_for,
 };
 
 /// Width of each cached spectrum tile in horizontal columns (pixels).

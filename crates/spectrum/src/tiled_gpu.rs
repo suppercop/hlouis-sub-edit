@@ -530,10 +530,22 @@ impl std::hash::Hasher for TileKeyHasher {
 
 type FastTileMap = HashMap<GpuTileKey, usize, std::hash::BuildHasherDefault<TileKeyHasher>>;
 
+static NEXT_TILE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// One fallback tile slice covering normalized time fraction `[dst_u0, dst_u1]` inside the
+/// requested coarse tile, reading normalized texture range `[src_u0, src_u0 + src_u_span]`.
+#[derive(Debug, Clone)]
+pub struct FallbackTileSlice {
+    pub tile: Arc<GpuSpectrumTile>,
+    pub dst_u0: f32,
+    pub dst_u1: f32,
+    pub src_u0: f32,
+    pub src_u_span: f32,
+}
+
 /// Bounded O(1) LRU cache of computed GPU spectrogram tiles (`max_tiles` default 64 ~= 8 MiB).
 pub struct TiledSpectrumLru {
     max_tiles: usize,
-    next_rev: u64,
     index: FastTileMap,
     nodes: Vec<Option<LruNode>>,
     free_slots: Vec<usize>,
@@ -556,7 +568,6 @@ impl TiledSpectrumLru {
         let cap = max_tiles.max(4);
         Self {
             max_tiles: cap,
-            next_rev: 1,
             index: FastTileMap::with_capacity_and_hasher(
                 cap.min(128),
                 std::hash::BuildHasherDefault::default(),
@@ -636,15 +647,21 @@ impl TiledSpectrumLru {
         self.nodes[slot].as_ref().map(|n| Arc::clone(&n.tile))
     }
 
-    /// Looks up `key`, or falls back to any cached tile from another zoom bucket covering the
-    /// same time range, returning `(tile, sub_u0, sub_u_span)` so callers can scale immediately
-    /// without ever showing an empty or half-drawn audio view.
-    pub fn get_with_fallback(
-        &mut self,
-        key: GpuTileKey,
-    ) -> Option<(Arc<GpuSpectrumTile>, f32, f32)> {
+    /// Looks up `key`, returning exact, coarser-bucket, or split left/right finer-bucket slices
+    /// (`[dst_u0, dst_u1]` within `key` mapped onto `[src_u0, src_u0 + src_u_span]` of each slice)
+    /// so zoomed-out views never stretch a single finer tile 2x wide or smear its right edge.
+    pub fn get_fallback_slices(&mut self, key: GpuTileKey) -> [Option<FallbackTileSlice>; 2] {
         if let Some(exact) = self.get(key) {
-            return Some((exact, 0.0, 1.0));
+            return [
+                Some(FallbackTileSlice {
+                    tile: exact,
+                    dst_u0: 0.0,
+                    dst_u1: 1.0,
+                    src_u0: 0.0,
+                    src_u_span: 1.0,
+                }),
+                None,
+            ];
         }
         // Prefer nearest coarser bucket (one coarse tile covers `1 << shift` fine tiles).
         for b in (key.zoom_bucket.saturating_add(1))..=12 {
@@ -661,26 +678,83 @@ impl TiledSpectrumLru {
                 let part = key.tile_idx & (divs - 1);
                 let sub_span = 1.0 / (divs as f32);
                 let sub_u0 = (part as f32) * sub_span;
-                return Some((tile, sub_u0, sub_span));
+                return [
+                    Some(FallbackTileSlice {
+                        tile,
+                        dst_u0: 0.0,
+                        dst_u1: 1.0,
+                        src_u0: sub_u0,
+                        src_u_span: sub_span,
+                    }),
+                    None,
+                ];
             }
         }
-        // Fall back to one level finer if available (covers first half at 1:1 scale).
+        // Fall back to left & right finer-bucket halves mapped cleanly to `[0.0..0.5]` and `[0.5..1.0]`.
         if key.zoom_bucket > 0 {
-            let fine_key = GpuTileKey {
-                zoom_bucket: key.zoom_bucket - 1,
-                tile_idx: key.tile_idx.saturating_mul(2),
-            };
-            if let Some(tile) = self.get(fine_key) {
-                return Some((tile, 0.0, 2.0));
+            let fine_bucket = key.zoom_bucket - 1;
+            let left_idx = key.tile_idx.saturating_mul(2);
+            let left = self
+                .get(GpuTileKey {
+                    zoom_bucket: fine_bucket,
+                    tile_idx: left_idx,
+                })
+                .map(|tile| FallbackTileSlice {
+                    tile,
+                    dst_u0: 0.0,
+                    dst_u1: 0.5,
+                    src_u0: 0.0,
+                    src_u_span: 1.0,
+                });
+            let right = left_idx
+                .checked_add(1)
+                .and_then(|tile_idx| {
+                    self.get(GpuTileKey {
+                        zoom_bucket: fine_bucket,
+                        tile_idx,
+                    })
+                })
+                .map(|tile| FallbackTileSlice {
+                    tile,
+                    dst_u0: 0.5,
+                    dst_u1: 1.0,
+                    src_u0: 0.0,
+                    src_u_span: 1.0,
+                });
+            if left.is_some() || right.is_some() {
+                return [left, right];
             }
         }
-        None
+        [None, None]
+    }
+
+    /// Looks up `key`, or falls back to a coarser cached bucket covering `key`.
+    pub fn get_with_fallback(
+        &mut self,
+        key: GpuTileKey,
+    ) -> Option<(Arc<GpuSpectrumTile>, f32, f32)> {
+        let [s0, _] = self.get_fallback_slices(key);
+        s0.filter(|s| s.dst_u0.abs() <= f32::EPSILON && (s.dst_u1 - 1.0).abs() <= f32::EPSILON)
+            .map(|s| (s.tile, s.src_u0, s.src_u_span))
+    }
+
+    /// Removes every cached tile matching `pred(key)` without disturbing unrelated tiles.
+    pub fn invalidate_where(&mut self, mut pred: impl FnMut(GpuTileKey) -> bool) {
+        for slot in 0..self.nodes.len() {
+            let key = match self.nodes[slot].as_ref() {
+                Some(node) if pred(node.key) => node.key,
+                _ => continue,
+            };
+            self.unlink(slot);
+            self.index.remove(&key);
+            self.nodes[slot] = None;
+            self.free_slots.push(slot);
+        }
     }
 
     /// Inserts a freshly computed tile in O(1), evicting the least-recently-used entry if full.
     pub fn insert(&mut self, mut tile: GpuSpectrumTile) -> Arc<GpuSpectrumTile> {
-        self.next_rev = self.next_rev.wrapping_add(1);
-        tile.revision = self.next_rev;
+        tile.revision = NEXT_TILE_REVISION.fetch_add(1, Ordering::Relaxed);
         let key = tile.key;
         let arc = Arc::new(tile);
 
@@ -751,7 +825,9 @@ struct WorkerState {
     hi_queue: VecDeque<TileJob>,
     bg_queue: VecDeque<TileJob>,
     bg_promoted: HashMap<GpuTileKey, u64>,
-    results: VecDeque<(u64, GpuSpectrumTile)>,
+    active_job: Option<(u64, GpuTileKey, u64)>,
+    invalidated_before: HashMap<GpuTileKey, (u64, u64)>,
+    results: VecDeque<(u64, u64, GpuSpectrumTile)>,
     closed: bool,
 }
 
@@ -761,8 +837,9 @@ pub struct AsyncSpectrumTileWorker {
     epoch: Arc<AtomicU64>,
     shared: Arc<(Mutex<WorkerState>, Condvar)>,
     hi_in_flight: HashSet<GpuTileKey>,
+    hi_target_seq: HashMap<GpuTileKey, u64>,
     bg_in_flight: HashSet<GpuTileKey>,
-    ready_scratch: VecDeque<(u64, GpuSpectrumTile)>,
+    ready_scratch: VecDeque<(u64, u64, GpuSpectrumTile)>,
     handle: Option<JoinHandle<()>>,
     spawn_failed: bool,
 }
@@ -785,12 +862,15 @@ impl AsyncSpectrumTileWorker {
                     hi_queue: VecDeque::new(),
                     bg_queue: VecDeque::new(),
                     bg_promoted: HashMap::new(),
+                    active_job: None,
+                    invalidated_before: HashMap::new(),
                     results: VecDeque::new(),
                     closed: false,
                 }),
                 Condvar::new(),
             )),
             hi_in_flight: HashSet::new(),
+            hi_target_seq: HashMap::new(),
             bg_in_flight: HashSet::new(),
             ready_scratch: VecDeque::new(),
             handle: None,
@@ -822,28 +902,23 @@ impl AsyncSpectrumTileWorker {
                                 return;
                             }
                             if let Some(j) = st.hi_queue.pop_front() {
+                                st.active_job = Some((j.epoch, j.key, j.seq));
                                 break j;
                             }
                             if let Some(j) = st.bg_queue.pop_front() {
-                                if st.bg_queue.is_empty() {
-                                    if st
-                                        .bg_promoted
-                                        .get(&j.key)
-                                        .is_some_and(|&promo_seq| j.seq < promo_seq)
-                                    {
-                                        st.bg_promoted.clear();
-                                        continue;
-                                    }
-                                    st.bg_promoted.clear();
-                                    break j;
-                                }
-                                if st
-                                    .bg_promoted
-                                    .get(&j.key)
-                                    .is_some_and(|&promo_seq| j.seq < promo_seq)
+                                if let Some(&promo_seq) = st.bg_promoted.get(&j.key)
+                                    && j.seq < promo_seq
                                 {
+                                    st.bg_promoted.remove(&j.key);
+                                    if st.bg_queue.is_empty() {
+                                        st.bg_promoted.clear();
+                                    }
                                     continue;
                                 }
+                                if st.bg_queue.is_empty() {
+                                    st.bg_promoted.clear();
+                                }
+                                st.active_job = Some((j.epoch, j.key, j.seq));
                                 break j;
                             }
                             st = cvar
@@ -851,27 +926,32 @@ impl AsyncSpectrumTileWorker {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                     };
-                    if job.epoch != worker_epoch.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let Some(tile) = compute_gpu_tile_inner(
-                        &mut renderer,
-                        job.key,
-                        job.epoch,
-                        job.sample_rate,
-                        &mut |s0, count, buf| (job.reader)(s0, count, buf),
-                        Some((&worker_epoch, job.epoch)),
-                    ) else {
-                        continue;
+                    let tile_opt = if job.epoch == worker_epoch.load(Ordering::Relaxed) {
+                        compute_gpu_tile_inner(
+                            &mut renderer,
+                            job.key,
+                            job.epoch,
+                            job.sample_rate,
+                            &mut |s0, count, buf| (job.reader)(s0, count, buf),
+                            Some((&worker_epoch, job.epoch)),
+                        )
+                    } else {
+                        None
                     };
-                    if job.epoch != worker_epoch.load(Ordering::Relaxed) {
-                        continue;
-                    }
                     let mut st = lock
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !st.closed {
-                        st.results.push_back((job.epoch, tile));
+                    st.active_job = None;
+                    let stale_by_range = st
+                        .invalidated_before
+                        .get(&job.key)
+                        .is_some_and(|&(inv_ep, min_seq)| inv_ep == job.epoch && job.seq < min_seq);
+                    if !st.closed
+                        && !stale_by_range
+                        && job.epoch == worker_epoch.load(Ordering::Relaxed)
+                        && let Some(tile) = tile_opt
+                    {
+                        st.results.push_back((job.epoch, job.seq, tile));
                     }
                 }
             })
@@ -887,6 +967,7 @@ impl AsyncSpectrumTileWorker {
     /// Bumps the cancellation epoch so all queued/in-flight stale tile jobs are dropped.
     pub fn cancel_pending(&mut self) -> u64 {
         self.hi_in_flight.clear();
+        self.hi_target_seq.clear();
         self.bg_in_flight.clear();
         let next_ep = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let (lock, _) = &*self.shared;
@@ -896,8 +977,46 @@ impl AsyncSpectrumTileWorker {
         st.hi_queue.clear();
         st.bg_queue.clear();
         st.bg_promoted.clear();
+        st.active_job = None;
+        st.invalidated_before.clear();
         st.results.clear();
         next_ep
+    }
+
+    /// Cancels only queued low-priority background precompute jobs without disturbing visible
+    /// high-priority viewport requests.
+    pub fn cancel_background(&mut self) {
+        self.bg_in_flight.clear();
+        let (lock, _) = &*self.shared;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.bg_queue.clear();
+        st.bg_promoted.clear();
+    }
+
+    /// Cancels and discards queued, ready, or mid-flight jobs whose keys match `pred(key)`.
+    pub fn invalidate_where(&mut self, mut pred: impl FnMut(GpuTileKey) -> bool) {
+        self.hi_in_flight.retain(|&k| !pred(k));
+        self.hi_target_seq.retain(|&k, _| !pred(k));
+        self.bg_in_flight.retain(|&k| !pred(k));
+        let cur_ep = self.epoch.load(Ordering::Relaxed);
+        let (lock, _) = &*self.shared;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.hi_queue.retain(|j| !pred(j.key));
+        st.bg_queue.retain(|j| !pred(j.key));
+        st.bg_promoted.retain(|&k, _| !pred(k));
+        st.results.retain(|(_, _, t)| !pred(t.key));
+        if let Some((active_ep, active_key, _)) = st.active_job
+            && active_ep == cur_ep
+            && pred(active_key)
+        {
+            let cut_seq = st.next_seq;
+            st.next_seq = st.next_seq.wrapping_add(1);
+            st.invalidated_before.insert(active_key, (cur_ep, cut_seq));
+        }
     }
 
     /// Number of tiles currently queued or being computed.
@@ -921,8 +1040,26 @@ impl AsyncSpectrumTileWorker {
         let mut st = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((active_ep, active_key, active_seq)) = st.active_job
+            && active_ep == ep
+            && active_key == key
+            && !st
+                .invalidated_before
+                .get(&key)
+                .is_some_and(|&(inv_ep, min_seq)| inv_ep == ep && active_seq < min_seq)
+        {
+            self.hi_target_seq.insert(key, active_seq);
+            return;
+        }
+        if let Some(&(_, ready_seq, _)) =
+            st.results.iter().find(|(e, _, t)| *e == ep && t.key == key)
+        {
+            self.hi_target_seq.insert(key, ready_seq);
+            return;
+        }
         let seq = st.next_seq;
         st.next_seq = st.next_seq.wrapping_add(1);
+        self.hi_target_seq.insert(key, seq);
         if was_bg {
             st.bg_promoted.insert(key, seq);
         }
@@ -978,9 +1115,16 @@ impl AsyncSpectrumTileWorker {
             std::mem::swap(&mut self.ready_scratch, &mut st.results);
         }
         let mut added = 0usize;
-        while let Some((ep, tile)) = self.ready_scratch.pop_front() {
+        while let Some((ep, res_seq, tile)) = self.ready_scratch.pop_front() {
             if ep == cur {
-                self.hi_in_flight.remove(&tile.key);
+                let waiting_newer_hi = self
+                    .hi_target_seq
+                    .get(&tile.key)
+                    .is_some_and(|&target_seq| res_seq < target_seq);
+                if !waiting_newer_hi {
+                    self.hi_in_flight.remove(&tile.key);
+                    self.hi_target_seq.remove(&tile.key);
+                }
                 self.bg_in_flight.remove(&tile.key);
                 lru.insert(tile);
                 added += 1;
@@ -1397,5 +1541,168 @@ mod tests {
             "stale bg job for promoted k0 must be skipped in O(1)"
         );
         assert!(hi_k0_calls.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn tile_revisions_are_globally_monotonic_across_lru_instances() {
+        let mut lru_a = TiledSpectrumLru::new(8);
+        let mut lru_b = TiledSpectrumLru::new(8);
+        let key = GpuTileKey {
+            zoom_bucket: 2,
+            tile_idx: 0,
+        };
+        let t_a = lru_a.insert(GpuSpectrumTile {
+            key,
+            revision: 0,
+            cols: 4,
+            bins: 4,
+            rg8: vec![1; 32],
+        });
+        let t_b = lru_b.insert(GpuSpectrumTile {
+            key,
+            revision: 0,
+            cols: 4,
+            bins: 4,
+            rg8: vec![2; 32],
+        });
+        assert_ne!(t_a.revision, t_b.revision);
+        assert!(t_b.revision > t_a.revision);
+    }
+
+    #[test]
+    fn finer_tile_fallback_splits_left_and_right_halves_without_2x_stretching() {
+        let mut lru = TiledSpectrumLru::new(8);
+        let left_key = GpuTileKey {
+            zoom_bucket: 0,
+            tile_idx: 0,
+        };
+        let right_key = GpuTileKey {
+            zoom_bucket: 0,
+            tile_idx: 1,
+        };
+        lru.insert(GpuSpectrumTile {
+            key: left_key,
+            revision: 0,
+            cols: 4,
+            bins: 4,
+            rg8: vec![10; 32],
+        });
+        lru.insert(GpuSpectrumTile {
+            key: right_key,
+            revision: 0,
+            cols: 4,
+            bins: 4,
+            rg8: vec![20; 32],
+        });
+
+        let [s0, s1] = lru.get_fallback_slices(GpuTileKey {
+            zoom_bucket: 1,
+            tile_idx: 0,
+        });
+        let left = s0.expect("left half slice");
+        let right = s1.expect("right half slice");
+        assert_eq!(left.tile.key, left_key);
+        assert_eq!(left.dst_u0, 0.0);
+        assert_eq!(left.dst_u1, 0.5);
+        assert_eq!(left.src_u0, 0.0);
+        assert_eq!(left.src_u_span, 1.0);
+
+        assert_eq!(right.tile.key, right_key);
+        assert_eq!(right.dst_u0, 0.5);
+        assert_eq!(right.dst_u1, 1.0);
+        assert_eq!(right.src_u0, 0.0);
+        assert_eq!(right.src_u_span, 1.0);
+    }
+
+    #[test]
+    fn worker_bg_to_hi_promotion_mid_flight_runs_reader_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sr = 48_000u32;
+        let pcm = sine_pcm(sr, 2);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let calls_cb = Arc::clone(&calls);
+        let entered_cb = Arc::clone(&entered);
+        let release_cb = Arc::clone(&release);
+        let pcm_cb = Arc::clone(&pcm);
+        let bg_reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+            // `compute_gpu_tile_inner` calls the reader once per column (256 columns per tile);
+            // block on column 0 so `request_tile(k0)` arrives mid-computation.
+            if calls_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                {
+                    let (lock, cv) = &*entered_cb;
+                    let mut st = lock.lock().unwrap();
+                    *st = true;
+                    cv.notify_all();
+                }
+                {
+                    let (lock, cv) = &*release_cb;
+                    let mut st = lock.lock().unwrap();
+                    while !*st {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+            }
+            buf.clear();
+            let s1 = (s0 + count).min(pcm_cb.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&pcm_cb[s0..s1]);
+            }
+        });
+
+        let pcm_hi = Arc::clone(&pcm);
+        let calls_hi = Arc::clone(&calls);
+        let hi_reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+            calls_hi.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            buf.clear();
+            let s1 = (s0 + count).min(pcm_hi.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&pcm_hi[s0..s1]);
+            }
+        });
+
+        let mut worker = AsyncSpectrumTileWorker::new();
+        let k0 = GpuTileKey {
+            zoom_bucket: 1,
+            tile_idx: 0,
+        };
+        worker.request_background_tile(k0, sr, bg_reader);
+
+        // Wait until worker has popped `k0` and is inside `compute_gpu_tile_inner`.
+        {
+            let (lock, cv) = &*entered;
+            let mut st = lock.lock().unwrap();
+            while !*st {
+                st = cv.wait(st).unwrap();
+            }
+        }
+
+        // Promote the exact active background tile to high priority while computing.
+        worker.request_tile(k0, sr, hi_reader);
+
+        // Release active computation and drain results.
+        {
+            let (lock, cv) = &*release;
+            let mut st = lock.lock().unwrap();
+            *st = true;
+            cv.notify_all();
+        }
+        let mut lru = TiledSpectrumLru::new(8);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while worker.pending_count() > 0 && Instant::now() < deadline {
+            worker.poll_ready(&mut lru);
+            thread::sleep(Duration::from_millis(5));
+        }
+        worker.poll_ready(&mut lru);
+        assert_eq!(worker.pending_count(), 0);
+        assert!(lru.get(k0).is_some());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Acquire),
+            GPU_TILE_COLS,
+            "mid-flight promoted bg tile must compute only 1 tile (256 columns)"
+        );
     }
 }

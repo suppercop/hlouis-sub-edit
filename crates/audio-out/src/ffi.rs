@@ -626,10 +626,12 @@ fn spatial_client_bed_candidates(
 
 impl SpatialAudioStream {
     /// Attempts to open a Windows Spatial Audio static-bed stream for `source` (`2`-ch stereo or
-    /// surround). Uses `fallback_source` if spatial sound is toggled off at runtime.
+    /// surround). Stores un-wrapped `raw_source` + `options` so runtime recovery re-evaluates
+    /// `select_wasapi_fallback_source` dynamically when Spatial Sound toggles.
     pub(crate) fn try_open(
         source: Arc<dyn PcmSource>,
-        fallback_source: Arc<dyn PcmSource>,
+        raw_source: Arc<dyn PcmSource>,
+        options: crate::OutputOptions,
         shared: Arc<Shared>,
         bed_gain: f32,
     ) -> Option<(Self, SpatialStreamInfo)> {
@@ -649,7 +651,8 @@ impl SpatialAudioStream {
             .spawn(move || {
                 run_spatial_thread(
                     source,
-                    fallback_source,
+                    raw_source,
+                    options,
                     shared_thread,
                     bed_gain,
                     stop_thread,
@@ -1040,6 +1043,7 @@ fn recover_with_backoff<T, F>(
     const INITIAL_BACKOFF: Duration = Duration::from_millis(20);
     const MAX_BACKOFF: Duration = Duration::from_millis(250);
     const FALLBACK_POLL: Duration = Duration::from_millis(25);
+    const PRIMARY_PROBE_INTERVAL: Duration = Duration::from_millis(500);
     const MAX_PRIMARY_TRIES: usize = 5;
 
     let fallback_err = Arc::new(AtomicBool::new(false));
@@ -1058,14 +1062,23 @@ fn recover_with_backoff<T, F>(
         fallback_err.store(false, Ordering::Release);
         match try_fallback(Arc::clone(&fallback_err)) {
             Ok(fallback_stream) => {
+                let mut elapsed_since_probe = Duration::ZERO;
                 while !stop.load(Ordering::Acquire) {
                     if fallback_err.load(Ordering::Acquire) {
                         break;
+                    }
+                    if elapsed_since_probe >= PRIMARY_PROBE_INTERVAL {
+                        elapsed_since_probe = Duration::ZERO;
+                        if let Some(reopened) = try_primary() {
+                            drop(fallback_stream);
+                            return RecoveryOutcome::Primary(reopened);
+                        }
                     }
                     if !wait(stop, FALLBACK_POLL) {
                         drop(fallback_stream);
                         return RecoveryOutcome::Stopped;
                     }
+                    elapsed_since_probe = elapsed_since_probe.saturating_add(FALLBACK_POLL);
                 }
                 drop(fallback_stream);
                 if stop.load(Ordering::Acquire) {
@@ -1084,10 +1097,18 @@ fn recover_with_backoff<T, F>(
     }
 }
 
+enum SpatialFallbackStream {
+    #[allow(dead_code)]
+    LowLatency(WasapiLowLatencyStream),
+    #[allow(dead_code)]
+    Cpal(cpal::Stream),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn recover_spatial_stream(
     source: &Arc<dyn PcmSource>,
-    fallback_source: &Arc<dyn PcmSource>,
+    raw_source: &Arc<dyn PcmSource>,
+    options: crate::OutputOptions,
     shared: &Arc<Shared>,
     bed_gain: f32,
     stop: &AtomicBool,
@@ -1099,11 +1120,21 @@ fn recover_spatial_stream(
         stop,
         || try_activate_spatial_client(source, bed_gain),
         |err_flag| {
-            crate::open_default_cpal_with_error_flag(
-                Arc::clone(fallback_source),
+            if let Some((low_lat, _)) = WasapiLowLatencyStream::try_open_with_error_flag(
+                Arc::clone(raw_source),
+                options,
                 Arc::clone(shared),
-                err_flag,
-            )
+                Arc::clone(&err_flag),
+            ) {
+                return Ok(SpatialFallbackStream::LowLatency(low_lat));
+            }
+            let fallback_source = crate::select_wasapi_fallback_source(
+                Arc::clone(raw_source),
+                options,
+                is_spatial_audio_enabled,
+            );
+            crate::open_default_cpal_with_error_flag(fallback_source, Arc::clone(shared), err_flag)
+                .map(SpatialFallbackStream::Cpal)
         },
         sleep_interruptible,
     ) {
@@ -1152,10 +1183,11 @@ fn pump_spatial_pass(
 }
 
 // Thread entry point: it owns its Arcs / sender for the whole render loop, so by-value is intended.
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 fn run_spatial_thread(
     source: Arc<dyn PcmSource>,
-    fallback_source: Arc<dyn PcmSource>,
+    raw_source: Arc<dyn PcmSource>,
+    options: crate::OutputOptions,
     shared: Arc<Shared>,
     bed_gain: f32,
     stop: Arc<AtomicBool>,
@@ -1230,7 +1262,8 @@ fn run_spatial_thread(
             }
             if recover_spatial_stream(
                 &source,
-                &fallback_source,
+                &raw_source,
+                options,
                 &shared,
                 bed_gain,
                 &stop,
@@ -1329,9 +1362,36 @@ struct ActivatedLowLatency {
 }
 
 impl WasapiLowLatencyStream {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_open(
         source: Arc<dyn PcmSource>,
         shared: Arc<Shared>,
+    ) -> Option<(Self, LowLatencyStreamInfo)> {
+        Self::try_open_inner(source, None, shared, None)
+    }
+
+    pub(crate) fn try_open_with_options(
+        raw_source: Arc<dyn PcmSource>,
+        options: crate::OutputOptions,
+        shared: Arc<Shared>,
+    ) -> Option<(Self, LowLatencyStreamInfo)> {
+        Self::try_open_inner(raw_source, Some(options), shared, None)
+    }
+
+    pub(crate) fn try_open_with_error_flag(
+        raw_source: Arc<dyn PcmSource>,
+        options: crate::OutputOptions,
+        shared: Arc<Shared>,
+        error_flag: Arc<AtomicBool>,
+    ) -> Option<(Self, LowLatencyStreamInfo)> {
+        Self::try_open_inner(raw_source, Some(options), shared, Some(error_flag))
+    }
+
+    fn try_open_inner(
+        raw_source: Arc<dyn PcmSource>,
+        options: Option<crate::OutputOptions>,
+        shared: Arc<Shared>,
+        fallback_error: Option<Arc<AtomicBool>>,
     ) -> Option<(Self, LowLatencyStreamInfo)> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
@@ -1341,7 +1401,14 @@ impl WasapiLowLatencyStream {
         let thread = std::thread::Builder::new()
             .name("hlouis-wasapi-ll".into())
             .spawn(move || {
-                run_low_latency_thread(source, shared_thread, stop_thread, init_tx);
+                run_low_latency_thread(
+                    raw_source,
+                    options,
+                    shared_thread,
+                    stop_thread,
+                    fallback_error,
+                    init_tx,
+                );
             })
             .ok()?;
 
@@ -1668,8 +1735,23 @@ fn try_activate_low_latency(source: &Arc<dyn PcmSource>) -> Option<ActivatedLowL
     })
 }
 
+fn select_low_latency_source(
+    raw_source: &Arc<dyn PcmSource>,
+    options: Option<crate::OutputOptions>,
+) -> Arc<dyn PcmSource> {
+    match options {
+        Some(opts) => crate::select_wasapi_fallback_source(
+            Arc::clone(raw_source),
+            opts,
+            is_spatial_audio_enabled,
+        ),
+        None => Arc::clone(raw_source),
+    }
+}
+
 fn recover_low_latency_stream(
-    source: &Arc<dyn PcmSource>,
+    raw_source: &Arc<dyn PcmSource>,
+    options: Option<crate::OutputOptions>,
     shared: &Arc<Shared>,
     stop: &AtomicBool,
     act: &mut ActivatedLowLatency,
@@ -1678,13 +1760,13 @@ fn recover_low_latency_stream(
     unsafe { close_low_latency_resources(act, shared) };
     match recover_with_backoff(
         stop,
-        || try_activate_low_latency(source),
+        || {
+            let current = select_low_latency_source(raw_source, options);
+            try_activate_low_latency(&current)
+        },
         |err_flag| {
-            crate::open_default_cpal_with_error_flag(
-                Arc::clone(source),
-                Arc::clone(shared),
-                err_flag,
-            )
+            let fallback_source = select_low_latency_source(raw_source, options);
+            crate::open_default_cpal_with_error_flag(fallback_source, Arc::clone(shared), err_flag)
         },
         sleep_interruptible,
     ) {
@@ -1806,9 +1888,11 @@ fn pump_low_latency_period(
 
 #[allow(clippy::needless_pass_by_value)]
 fn run_low_latency_thread(
-    source: Arc<dyn PcmSource>,
+    raw_source: Arc<dyn PcmSource>,
+    options: Option<crate::OutputOptions>,
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
+    fallback_error: Option<Arc<AtomicBool>>,
     init_tx: mpsc::SyncSender<Option<LowLatencyStreamInfo>>,
 ) {
     let Ok(_com) = ComGuard::init_mta() else {
@@ -1821,7 +1905,8 @@ fn run_low_latency_thread(
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
 
-    let Some(mut act) = try_activate_low_latency(&source) else {
+    let initial_source = select_low_latency_source(&raw_source, options);
+    let Some(mut act) = try_activate_low_latency(&initial_source) else {
         let _ = init_tx.send(None);
         return;
     };
@@ -1860,7 +1945,13 @@ fn run_low_latency_thread(
         };
 
         if invalidated && !stop.load(Ordering::Acquire) {
-            if recover_low_latency_stream(&source, &shared, &stop, &mut act) {
+            if let Some(ref flag) = fallback_error {
+                // SAFETY: owned COM/Win32 resources must be released before signaling spatial recovery.
+                unsafe { close_low_latency_resources(&mut act, &shared) };
+                flag.store(true, Ordering::Release);
+                return;
+            }
+            if recover_low_latency_stream(&raw_source, options, &shared, &stop, &mut act) {
                 continue;
             }
             return;
@@ -2085,5 +2176,57 @@ mod tests {
             |s, _| !s.load(Ordering::Acquire),
         );
         assert_eq!(outcome4, RecoveryOutcome::Stopped);
+    }
+
+    #[test]
+    fn recover_with_backoff_probes_primary_periodically_without_fallback_error() {
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let mut primary_attempts = 0usize;
+        let fb_dropped = Arc::new(AtomicBool::new(false));
+        let outcome = recover_with_backoff(
+            &stop,
+            || {
+                primary_attempts += 1;
+                if primary_attempts >= 6 {
+                    Some(99u32)
+                } else {
+                    None
+                }
+            },
+            |_err_flag| Ok::<_, crate::AudioOutError>(DropGuard(Arc::clone(&fb_dropped))),
+            |s, _| !s.load(Ordering::Acquire),
+        );
+        assert_eq!(outcome, RecoveryOutcome::Primary(99));
+        assert_eq!(primary_attempts, 6);
+        assert!(
+            fb_dropped.load(Ordering::Acquire),
+            "fallback stream must be dropped cleanly before resuming recovered primary"
+        );
+    }
+
+    #[test]
+    fn dynamic_fallback_source_reevaluation_drops_spatial_wrapper_when_spatial_turns_off() {
+        use crate::layout::ChannelLayout;
+        use crate::source::LayoutPcmSource;
+        use audio_cache::{AudioCache, AudioCacheConfig};
+
+        let mut cfg = AudioCacheConfig::new(48_000, 2, 16, 1 << 20);
+        cfg.block_frames = 16;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let raw: Arc<dyn PcmSource> = Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo));
+
+        let opts = crate::OutputOptions {
+            spatial_audio: true,
+        };
+        let on = crate::select_wasapi_fallback_source(Arc::clone(&raw), opts, || true);
+        let off = crate::select_wasapi_fallback_source(Arc::clone(&raw), opts, || false);
+        assert!(Arc::ptr_eq(&off, &raw));
+        assert!(!Arc::ptr_eq(&on, &raw));
     }
 }

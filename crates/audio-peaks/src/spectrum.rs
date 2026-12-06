@@ -134,7 +134,7 @@ impl SpectrumBuilder {
     /// # Errors
     /// Returns [`AudioPeaksError`] for invalid sample rate, channel count, FFT size, hop size, or dB range.
     pub fn new(config: SpectrumConfig) -> Result<Self, AudioPeaksError> {
-        if !(8_000..=192_000).contains(&config.sample_rate) {
+        if !(crate::MIN_SAMPLE_RATE..=crate::MAX_SAMPLE_RATE).contains(&config.sample_rate) {
             return Err(AudioPeaksError::InvalidSampleRate(config.sample_rate));
         }
         if config.channels == 0 {
@@ -1217,5 +1217,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn high_sample_rates_352800_and_384000_supported_by_spectrum_builder() {
+        for sr in [352_800u32, 384_000] {
+            let mut sb = SpectrumBuilder::new(SpectrumConfig::new(sr, 2)).expect("384k spec");
+            let samples = vec![0.1f32; 4_096 * 2];
+            sb.push_interleaved_f32(&samples);
+            assert!(sb.num_columns() > 0);
+        }
+        assert!(matches!(
+            SpectrumBuilder::new(SpectrumConfig::new(384_001, 2)),
+            Err(AudioPeaksError::InvalidSampleRate(384_001))
+        ));
     }
 }

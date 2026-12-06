@@ -538,7 +538,7 @@ impl PcmSource for SpatialStereoSource {
     }
 }
 
-fn select_wasapi_fallback_source(
+pub(crate) fn select_wasapi_fallback_source(
     source: Arc<dyn PcmSource>,
     options: OutputOptions,
     spatial_enabled: impl FnOnce() -> bool,
@@ -581,24 +581,23 @@ impl AudioOutput {
         let shared = Arc::new(Shared::new());
         let src_rate = source.sample_rate().max(1);
         let is_surround = source.channels() > 2;
-        let wasapi_source = select_wasapi_fallback_source(
-            Arc::clone(&source),
-            options,
-            ffi::is_spatial_audio_enabled,
-        );
 
         if should_use_spatial_audio(options, source.channels()) {
             let (spatial_source, bed_gain) = if is_surround {
                 (
-                    CalibratedSurroundDownmixSource::wrap(source, 1.0),
+                    CalibratedSurroundDownmixSource::wrap(Arc::clone(&source), 1.0),
                     SURROUND_SPATIAL_BED_GAIN,
                 )
             } else {
-                (SpatialStereoSource::wrap(source), SPATIAL_STEREO_BED_GAIN)
+                (
+                    SpatialStereoSource::wrap(Arc::clone(&source)),
+                    SPATIAL_STEREO_BED_GAIN,
+                )
             };
             if let Some((spatial, sinfo)) = ffi::SpatialAudioStream::try_open(
                 spatial_source,
-                Arc::clone(&wasapi_source),
+                Arc::clone(&source),
+                options,
                 Arc::clone(&shared),
                 bed_gain,
             ) {
@@ -622,9 +621,11 @@ impl AudioOutput {
             }
         }
 
-        if let Some((low_lat, linfo)) =
-            ffi::WasapiLowLatencyStream::try_open(Arc::clone(&wasapi_source), Arc::clone(&shared))
-        {
+        if let Some((low_lat, linfo)) = ffi::WasapiLowLatencyStream::try_open_with_options(
+            Arc::clone(&source),
+            options,
+            Arc::clone(&shared),
+        ) {
             let info = OutputInfo {
                 device_name: "Windows WASAPI Low-Latency".to_owned(),
                 device_rate: linfo.device_rate,
@@ -644,6 +645,8 @@ impl AudioOutput {
             });
         }
 
+        let wasapi_source =
+            select_wasapi_fallback_source(source, options, ffi::is_spatial_audio_enabled);
         let host = cpal::default_host();
         let device = host
             .default_output_device()
