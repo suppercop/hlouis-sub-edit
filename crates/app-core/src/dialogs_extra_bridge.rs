@@ -121,10 +121,82 @@ impl fonts::FontFileProvider for FontFileProviderBridge<'_> {
     }
 }
 
+pub(crate) fn decode_with_encoding_fallback(bytes: &[u8], enc: &str) -> String {
+    decode_with_encoding(bytes, enc).0
+}
+
+/// Detects BOM-less UTF-16 LE/BE payloads (`D-12`) so ASCII-range UTF-16 `.ass` files never
+/// bypass UTF-16 transcoding through `String::from_utf8`.
+pub(crate) fn detect_bomless_utf16(bytes: &[u8]) -> Option<(&'static str, String)> {
+    if bytes.len() < 4
+        || !bytes.len().is_multiple_of(2)
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+        || bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+        || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+    {
+        return None;
+    }
+    let is_ascii_text = |b: u8| matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E);
+    let sample = &bytes[..bytes.len().min(2048)];
+    let mut even_zero = 0usize;
+    let mut odd_zero = 0usize;
+    let mut even_bad_zero = false;
+    let mut odd_bad_zero = false;
+    let mut pairs = 0usize;
+    for &pair in sample.as_chunks::<2>().0 {
+        pairs += 1;
+        if pair[0] == 0 {
+            if is_ascii_text(pair[1]) {
+                even_zero += 1;
+            } else {
+                even_bad_zero = true;
+            }
+        }
+        if pair[1] == 0 {
+            if is_ascii_text(pair[0]) {
+                odd_zero += 1;
+            } else {
+                odd_bad_zero = true;
+            }
+        }
+    }
+    if pairs < 2 {
+        return None;
+    }
+    let enc = if !odd_bad_zero
+        && odd_zero >= 2
+        && even_zero == 0
+        && !even_bad_zero
+        && odd_zero.saturating_mul(4) >= pairs
+    {
+        "UTF-16LE"
+    } else if !even_bad_zero
+        && even_zero >= 2
+        && odd_zero == 0
+        && !odd_bad_zero
+        && even_zero.saturating_mul(4) >= pairs
+    {
+        "UTF-16BE"
+    } else {
+        return None;
+    };
+    let (decoded, had_errors) = decode_with_encoding(bytes, enc);
+    if had_errors
+        || decoded
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return None;
+    }
+    Some((enc, decoded))
+}
+
 fn is_invalid_binary_subtitle(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0xFF, 0xFE])
         || bytes.starts_with(&[0xFE, 0xFF])
         || bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || detect_bomless_utf16(bytes).is_some()
     {
         return false;
     }
@@ -144,6 +216,23 @@ fn open_with_charset_inspection(
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if let Some((enc_name, decoded)) = detect_bomless_utf16(&bytes) {
+        if matches!(ext.as_str(), "ass" | "ssa")
+            && !decoded.trim().is_empty()
+            && !looks_like_ass_or_ssa(&decoded)
+        {
+            return Err(AppError::Document(
+                app.shell
+                    .catalog
+                    .get("err-invalid-ass-ssa")
+                    .unwrap_or("Not a valid ASS/SSA subtitle file.")
+                    .to_owned(),
+            ));
+        }
+        load_with_stamp(app, path, &decoded, stamp)?;
+        app.shell.status_message = format!("Opened '{}' ({enc_name})", app.shell.script_name);
+        return Ok(true);
+    }
     let inspection = inspect_charset(&bytes);
     if matches!(ext.as_str(), "ass" | "ssa") && !bytes.iter().all(u8::is_ascii_whitespace) {
         let (latin1_text, _) = decode_with_encoding(&bytes, "windows-1252");
@@ -193,9 +282,10 @@ pub fn open_subtitle_with_charset_check(
     file.read_to_end(&mut bytes)?;
     let stamp = DiskStamp::from_metadata(&meta);
     app.pending_encoding_stamp = None;
-    // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): avoids re-copying multi-MB
-    // scripts and avoids scanning every byte twice for non-ASCII counts.
-    if !bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF]) {
+    // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): reject NUL-containing
+    // BOM-less UTF-16 files (`D-12`) so they flow cleanly into UTF-16 detection.
+    if !bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF]) && !bytes.contains(&0)
+    {
         match String::from_utf8(bytes) {
             Ok(text) => {
                 load_with_stamp(app, path, &text, stamp)?;
@@ -224,7 +314,7 @@ pub fn load_decoded_subtitle(
     )
 }
 
-fn looks_like_ass_or_ssa(text: &str) -> bool {
+pub(crate) fn looks_like_ass_or_ssa(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return true;

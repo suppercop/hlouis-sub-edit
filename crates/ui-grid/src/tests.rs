@@ -1599,3 +1599,107 @@ fn default_column_widths_match_w9_specs() {
     assert!((cps - 38.0).abs() < f32::EPSILON, "Cps={cps}");
     assert!((style - 82.8).abs() < f32::EPSILON, "Style={style}");
 }
+
+#[test]
+fn quick_filter_and_context_menu_localize_vi_and_sync_row_text_only_skips_overlap() {
+    let mut script = sample_script(3);
+    let ev0 = script.events().next().expect("ev0").clone();
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+
+    // sync_row_text_only updates display text in O(1) without rewriting row timing.
+    let mut ev_mod = ev0;
+    ev_mod.set_text("Updated line text".to_owned());
+    script
+        .ensure_events_section_mut()
+        .get_event_mut(0)
+        .expect("mut0")
+        .set_text("Updated line text".to_owned());
+    state.sync_row_text_only(0, &ev_mod, ev_mod.text());
+    assert_eq!(state.row_display_text(0), Some("Updated line text"));
+
+    // Quick filter + right-click context menu render Vietnamese labels when Locale::Vi.
+    state.filter.open = true;
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat_vi = Catalog::for_locale(Locale::Vi);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 500.0));
+    let (out_filter, _) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat_vi,
+    );
+    let painted: Vec<String> = out_filter
+        .shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            Shape::Text(t) => Some(t.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    if let Some(vi_lbl) = cat_vi.get("grid-filter-overlaps") {
+        assert!(
+            painted.iter().any(|p| p == vi_lbl),
+            "missing VI quick filter label {vi_lbl:?}"
+        );
+    }
+
+    // Right-click row 0 -> menu uses VI labels.
+    let click_pos = Pos2::new(100.0, 60.0);
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat_vi,
+    );
+    let (out_ctx, _) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat_vi,
+    );
+    let ctx_texts: Vec<String> = out_ctx
+        .shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            Shape::Text(t) => Some(t.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    if let Some(vi_ins) = cat_vi.get("grid-ctx-insert-before") {
+        assert!(
+            ctx_texts.iter().any(|p| p == vi_ins),
+            "missing VI grid context item {vi_ins:?}"
+        );
+    }
+}

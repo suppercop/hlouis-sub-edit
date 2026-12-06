@@ -1,7 +1,7 @@
 //! Deterministic fuzz smoke test running on stable Rust.
 //!
-//! Exercises all 11 parser fuzz entrypoints across generated seeds plus 500 PRNG-mutated
-//! byte streams per target (5,500+ total fuzz executions) to verify zero panics.
+//! Exercises all 15 parser fuzz entrypoints across generated seeds plus 500 PRNG-mutated
+//! byte streams per target (7,500+ total fuzz executions) to verify zero panics.
 
 use std::fs;
 use std::path::PathBuf;
@@ -107,6 +107,22 @@ fn smoke_fuzz_all_eleven_parsers_zero_panics() {
     run_target(
         "fuzz_template_doctor",
         hlouis_fuzz::fuzz_template_doctor,
+        &mut rng,
+    );
+    run_target(
+        "fuzz_subtitle_formats",
+        hlouis_fuzz::fuzz_subtitle_formats,
+        &mut rng,
+    );
+    run_target("fuzz_spellcheck", hlouis_fuzz::fuzz_spellcheck, &mut rng);
+    run_target(
+        "fuzz_perf_metrics",
+        hlouis_fuzz::fuzz_perf_metrics,
+        &mut rng,
+    );
+    run_target(
+        "fuzz_dialogs_model",
+        hlouis_fuzz::fuzz_dialogs_model,
         &mut rng,
     );
 }

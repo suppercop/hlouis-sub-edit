@@ -66,7 +66,15 @@ impl AppShell {
                 {
                     self.record_dialog_error(format!("Style update failed: {err}"));
                 } else {
+                    let prev_active = self.doc.active_line();
+                    let prev_sel = self.doc.selection().to_vec();
                     self.grid.sync_from_script(self.doc.script());
+                    self.grid
+                        .model
+                        .set_folds(ass_core::extract_folds(self.doc.script()));
+                    self.grid.model.set_selection(prev_active, &prev_sel);
+                    self.editbox.active_line = None;
+                    self.second_sub_ui.styles_need_second_sync = true;
                     self.sync_script_style_names();
                     self.pending_error = None;
                 }
@@ -113,7 +121,15 @@ impl AppShell {
                     self.style_editor.error_message = Some(err.to_string());
                     self.record_dialog_error(format!("Style update failed: {err}"));
                 } else {
+                    let prev_active = self.doc.active_line();
+                    let prev_sel = self.doc.selection().to_vec();
                     self.grid.sync_from_script(self.doc.script());
+                    self.grid
+                        .model
+                        .set_folds(ass_core::extract_folds(self.doc.script()));
+                    self.grid.model.set_selection(prev_active, &prev_sel);
+                    self.editbox.active_line = None;
+                    self.second_sub_ui.styles_need_second_sync = true;
                     self.sync_script_style_names();
                     self.pending_error = None;
                     self.status_message = format!("Updated style '{updated_name}'");
@@ -268,6 +284,16 @@ impl AppShell {
                 self.pending_commands
                     .push("file/fonts_collector/start".to_owned());
             }
+            FontsCheckAction::CancelRunning => {
+                self.fonts_check.cancel_requested = true;
+                self.pending_commands
+                    .push("file/fonts_collector/cancel".to_owned());
+            }
+            FontsCheckAction::OpenDestinationFolder(folder) => {
+                self.fonts_check.last_output_dir = Some(folder.clone());
+                self.pending_commands
+                    .push("file/fonts_collector/open_dest".to_owned());
+            }
             FontsCheckAction::BrowseDestination => {
                 self.pending_commands
                     .push("file/fonts_collector/browse".to_owned());
@@ -306,6 +332,12 @@ impl AppShell {
                 reverse,
                 selected_only,
             } => {
+                if self.second_sub_ui.open && self.second_sub_ui.editable {
+                    self.second_sub_ui.pending_second_sort = Some((key, reverse, selected_only));
+                    self.dialogs.open = None;
+                    return;
+                }
+                let _ = self.doc.flush_amend();
                 let sel: Vec<usize> = self.doc.selection().to_vec();
                 let scope = if selected_only {
                     Some(sel.as_slice())
@@ -330,6 +362,12 @@ impl AppShell {
                             self.record_dialog_error(msg);
                         } else {
                             self.grid.sync_from_script(self.doc.script());
+                            self.grid
+                                .model
+                                .set_folds(ass_core::extract_folds(self.doc.script()));
+                            self.grid
+                                .model
+                                .set_selection(self.doc.active_line(), self.doc.selection());
                             self.editbox.active_line = None;
                             self.pending_error = None;
                             self.status_message = self
@@ -359,6 +397,12 @@ impl AppShell {
     }
 
     fn handle_template_doctor_fix_all_safe(&mut self) {
+        if self.hosted_by_app_core {
+            self.pending_commands
+                .push("dialog/template_doctor/fix_all_safe".to_owned());
+            return;
+        }
+        let _ = self.doc.flush_amend();
         let fixed = fix_all_safe(self.doc.script());
         if fixed.fixed_lines > 0 {
             if let Err(err) = self.doc.commit(
@@ -407,6 +451,14 @@ impl AppShell {
     }
 
     fn handle_hlouis_clean(&mut self, opts: hlouis_tools::CleanOptions) {
+        if self.hosted_by_app_core {
+            self.pending_hlouis_clean = Some(opts);
+            self.pending_commands
+                .push("dialog/hlouis_clean/apply".to_owned());
+            self.dialogs.open = None;
+            return;
+        }
+        let _ = self.doc.flush_amend();
         let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
         let report = clean_whitespace(self.doc.script(), &sel, opts);
         if report.changed_count > 0 {
@@ -457,6 +509,38 @@ impl AppShell {
                 self.forward_dialog_command("dialog/shift_times/apply", true);
             }
             DialogAction::ApplyTpp => self.forward_dialog_command("dialog/tpp/apply", true),
+            DialogAction::ApplyKanjiTimer => {
+                if self.hosted_by_app_core {
+                    self.forward_dialog_command("dialog/kanji_timer/apply", true);
+                } else {
+                    let edits = self.dialogs.kanji_timer.take_staged_edits();
+                    let mut cmds = Vec::with_capacity(edits.len());
+                    if let Some(sec) = self.doc.script().events_section() {
+                        for edit in edits {
+                            if let Some(ev) = sec.get_event(edit.event_index)
+                                && ev.text() != edit.new_text
+                            {
+                                cmds.push(ass_core::EditCommand::ModifyEventText {
+                                    index: edit.event_index,
+                                    before: ev.text().to_owned(),
+                                    after: edit.new_text,
+                                });
+                            }
+                        }
+                    }
+                    if !cmds.is_empty()
+                        && let Ok(_) = self.doc.commit(
+                            "kanji timer",
+                            ass_core::EditCommand::Batch(cmds),
+                            document::CommitType::TEXT,
+                        )
+                    {
+                        self.grid.sync_from_script(self.doc.script());
+                        self.editbox.active_line = None;
+                    }
+                    self.dialogs.open = None;
+                }
+            }
             DialogAction::ApplyTransformFramerate => {
                 self.forward_dialog_command("dialog/transform_framerate/apply", true);
             }
@@ -493,12 +577,8 @@ impl AppShell {
             }
             DialogAction::ApplyJumpTo => self.forward_dialog_command("dialog/jump_to/apply", true),
             DialogAction::SavePreferences => {
-                self.theme
-                    .sync_from_prefs(&self.settings.appearance, self.system_is_dark, 12 * 60);
-                self.grid
-                    .apply_interface_prefs(&self.settings.interface, self.doc.script());
-                self.show_main_toolbar = self.settings.interface.show_toolbar;
-                self.sync_audio_from_prefs();
+                self.sync_runtime_from_prefs();
+                self.pending_commands.push("app/prefs/applied".to_owned());
                 self.pending_error = None;
                 self.dialogs.open = None;
             }

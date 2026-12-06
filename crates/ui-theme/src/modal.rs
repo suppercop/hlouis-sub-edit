@@ -15,8 +15,10 @@ struct ModalPosState {
     pos: Pos2,
 }
 
+/// Clamps a floating window's top-left corner within `screen`.
 #[inline]
-fn clamp_window_pos(screen: Rect, pos: Pos2, size: Vec2) -> Pos2 {
+#[must_use]
+pub fn clamp_window_pos(screen: Rect, pos: Pos2, size: Vec2) -> Pos2 {
     if !screen.is_finite() || screen.width() <= 0.0 || screen.height() <= 0.0 {
         return Pos2::new(60.0, 60.0);
     }
@@ -90,6 +92,20 @@ pub fn show_submodal_dialog_window<R>(
         visuals.strong_text_color(),
         add_contents,
     )
+}
+
+/// Computes the maximum modal window size constrained inside `screen`.
+#[inline]
+#[must_use]
+pub fn clamped_modal_max_size(screen: Rect) -> Vec2 {
+    if screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0 {
+        Vec2::new(
+            (screen.width() - 8.0).clamp(1.0, screen.width().max(1.0)),
+            (screen.height() - 8.0).clamp(1.0, screen.height().max(1.0)),
+        )
+    } else {
+        Vec2::new(1280.0, 720.0)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,10 +290,7 @@ fn show_modal_with_colors<R>(
     let mut closed_x = false;
     let mut drag_delta = Vec2::ZERO;
     let max_win = if has_screen {
-        Vec2::new(
-            (screen.width() - 8.0).max(200.0),
-            (screen.height() - 8.0).max(120.0),
-        )
+        clamped_modal_max_size(screen)
     } else {
         Vec2::new(1280.0, 720.0)
     };
@@ -377,26 +390,25 @@ pub fn dialog_button_enabled(
     resp
 }
 
-/// Zero-shaping cached-`Galley` variant of [`dialog_button_enabled`] for Criterion-guarded dialogs.
 #[inline]
-pub fn fast_dialog_button(
+fn fast_dialog_button_in_rect(
     ui: &mut Ui,
+    rect: Rect,
+    id: egui::Id,
     enabled: bool,
     galley: &Arc<egui::Galley>,
     is_primary: bool,
+    a11y: bool,
 ) -> Response {
-    let pad = ui.spacing().button_padding;
-    let size = Vec2::new(
-        (galley.size().x + pad.x * 2.0).max(78.0),
-        (galley.size().y + pad.y * 2.0).max(25.0),
-    );
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-    resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, galley.text()));
+    let resp = ui.interact(rect, id, sense);
+    if a11y || resp.clicked() || resp.gained_focus() {
+        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, galley.text()));
+    }
     if ui.is_rect_visible(rect) {
         let visuals = if enabled {
             ui.style().interact(&resp)
@@ -419,6 +431,24 @@ pub fn fast_dialog_button(
     }
     paint_primary_default_border(ui, &resp, is_primary);
     resp
+}
+
+/// Zero-shaping cached-`Galley` variant of [`dialog_button_enabled`] for Criterion-guarded dialogs.
+#[inline]
+pub fn fast_dialog_button(
+    ui: &mut Ui,
+    enabled: bool,
+    galley: &Arc<egui::Galley>,
+    is_primary: bool,
+) -> Response {
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        (galley.size().x + pad.x * 2.0).max(78.0),
+        (galley.size().y + pad.y * 2.0).max(25.0),
+    );
+    let (id, rect) = ui.allocate_space(size);
+    let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    fast_dialog_button_in_rect(ui, rect, id, enabled, galley, is_primary, a11y)
 }
 
 /// Renders a horizontal separator followed by a bottom-right aligned horizontal button strip
@@ -556,6 +586,50 @@ pub fn dialog_footer_buttons<const N: usize>(
     clicked
 }
 
+/// Zero-child-`Ui` right-aligned footer strip for Criterion-guarded dialogs (`[galley, enabled, primary]`).
+#[inline]
+pub fn fast_dialog_footer_buttons_a11y<const N: usize>(
+    ui: &mut Ui,
+    a11y: bool,
+    buttons: [(&Arc<egui::Galley>, bool, bool); N],
+) -> [bool; N] {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let pad = ui.spacing().button_padding;
+    let pad_x = pad.x * 2.0;
+    let pad_y = pad.y * 2.0;
+    let gap = ui.spacing().item_spacing.x;
+    let mut widths = [0.0_f32; N];
+    let mut strip_w = 0.0_f32;
+    let mut btn_h = 25.0_f32;
+    for (idx, (galley, _, _)) in buttons.iter().enumerate() {
+        if idx > 0 {
+            strip_w += gap;
+        }
+        let bw = (galley.size().x + pad_x).max(78.0);
+        widths[idx] = bw;
+        strip_w += bw;
+        btn_h = btn_h.max(galley.size().y + pad_y);
+    }
+    let row_h = btn_h.max(27.0);
+    let avail = ui.available_width().max(strip_w);
+    let (_, strip) = ui.allocate_space(Vec2::new(avail, row_h));
+    let mut x = (strip.right() - strip_w).max(strip.left());
+    let top = strip.center().y - btn_h * 0.5;
+    let mut clicked = [false; N];
+    for (idx, (galley, enabled, is_primary)) in buttons.iter().enumerate() {
+        let bw = widths[idx];
+        let btn_rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(bw, btn_h));
+        let id = ui.auto_id_with(idx);
+        clicked[idx] =
+            fast_dialog_button_in_rect(ui, btn_rect, id, *enabled, galley, *is_primary, a11y)
+                .clicked();
+        x += bw + gap;
+    }
+    clicked
+}
+
 /// Zero-allocation right-aligned footer for Criterion-guarded dialogs whose button labels are
 /// already laid out as cached `Arc<Galley>`s (`[Start!] [Cancel] [Help]`).
 #[inline]
@@ -598,6 +672,105 @@ pub fn sunken_list_frame(ui: &Ui) -> Frame {
         .inner_margin(Margin::same(4))
 }
 
+/// Paints the 1-px rounded border and cutout title for a group box at `outer`.
+#[inline]
+pub fn paint_titled_group_frame(
+    ui: &Ui,
+    outer: Rect,
+    galley: &Arc<egui::Galley>,
+    text_col: Color32,
+    a11y: bool,
+) {
+    if !ui.is_rect_visible(outer) {
+        return;
+    }
+    let title_w = galley.size().x;
+    let title_h = galley.size().y.clamp(12.0, 32.0);
+    let border_top = outer.top() + (title_h * 0.5).round();
+    let border_rect = Rect::from_min_max(Pos2::new(outer.left(), border_top), outer.max);
+    let v = ui.visuals();
+    ui.painter().rect_stroke(
+        border_rect,
+        CornerRadius::same(3),
+        v.widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    if !galley.text().is_empty() {
+        let max_title_w = (border_rect.width() - 18.0).max(0.0);
+        let draw_w = title_w.min(max_title_w);
+        let title_x = border_rect.left() + 10.0;
+        let title_y = border_top - (title_h * 0.5);
+        let bg_rect = Rect::from_min_max(
+            Pos2::new(title_x - 3.0, border_top - 2.0),
+            Pos2::new(title_x + draw_w + 3.0, border_top + 2.0),
+        );
+        ui.painter()
+            .rect_filled(bg_rect, CornerRadius::ZERO, v.window_fill);
+        if a11y {
+            let title_a11y_rect =
+                Rect::from_min_size(Pos2::new(title_x, title_y), Vec2::new(draw_w, title_h));
+            let title_text = galley.text();
+            ui.interact(
+                title_a11y_rect,
+                ui.scope_id().with(("titled_group_box", title_text)),
+                egui::Sense::hover(),
+            )
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title_text));
+        }
+        if title_w <= max_title_w {
+            ui.painter()
+                .galley(Pos2::new(title_x, title_y), Arc::clone(galley), text_col);
+        } else {
+            let title_clip = Rect::from_min_max(
+                Pos2::new(title_x - 1.0, border_top - title_h),
+                Pos2::new(title_x + draw_w + 1.0, border_top + title_h),
+            );
+            ui.painter()
+                .with_clip_rect(ui.painter().clip_rect().intersect(title_clip))
+                .galley(Pos2::new(title_x, title_y), Arc::clone(galley), text_col);
+        }
+    }
+}
+
+fn titled_group_box_with_galley<R>(
+    ui: &mut Ui,
+    galley: &Arc<egui::Galley>,
+    text_col: Color32,
+    a11y: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let title_w = galley.size().x;
+    let title_h = galley.size().y.clamp(12.0, 32.0);
+    let top_pad = (title_h + 4.0).ceil();
+
+    let avail = ui.available_rect_before_wrap();
+    let inner_min = Pos2::new(avail.left() + 8.0, avail.top() + top_pad);
+    let inner_max = Pos2::new(
+        (avail.right() - 8.0).max(inner_min.x),
+        (avail.bottom() - 8.0).max(inner_min.y),
+    );
+    let mut child_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(inner_min, inner_max))
+            .layout(*ui.layout()),
+    );
+    let min_w = title_w + 16.0;
+    if child_ui.available_width() >= min_w {
+        child_ui.set_min_width(min_w);
+    }
+    let result = add_contents(&mut child_ui);
+    let used = child_ui.min_rect();
+    let outer_w = if ui.layout().cross_justify() && avail.right().is_finite() {
+        avail.width().max(used.width() + 16.0)
+    } else {
+        used.width() + 16.0
+    };
+    let outer_size = Vec2::new(outer_w, used.height() + top_pad + 8.0);
+    let (_, outer) = ui.allocate_space(outer_size);
+    paint_titled_group_frame(ui, outer, galley, text_col, a11y);
+    result
+}
+
 /// Renders a classic Win32-style group box with a 1-px rounded border and title label
 /// interrupting the top border line using current theme visuals.
 pub fn titled_group_box<R>(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
@@ -605,64 +778,45 @@ pub fn titled_group_box<R>(ui: &mut Ui, title: &str, add_contents: impl FnOnce(&
     let galley =
         ui.painter()
             .layout_no_wrap(title.to_owned(), egui::FontId::proportional(11.5), text_col);
-    let title_w = galley.size().x;
-    let title_h = galley.size().y.clamp(12.0, 32.0);
-    #[allow(clippy::cast_possible_truncation)]
-    let top_margin = (title_h + 4.0).ceil() as i8;
+    let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    titled_group_box_with_galley(ui, &galley, text_col, a11y, add_contents)
+}
 
-    let inner = Frame::NONE
-        .inner_margin(Margin {
-            left: 8,
-            right: 8,
-            top: top_margin,
-            bottom: 8,
-        })
-        .show(ui, |ui| {
-            let min_w = title_w + 16.0;
-            if ui.available_width() >= min_w {
-                ui.set_min_width(min_w);
-            }
-            add_contents(ui)
-        });
+/// Zero-shaping variant of [`titled_group_box`] accepting a pre-laid-out `Arc<Galley>`.
+#[inline]
+pub fn fast_titled_group_box<R>(
+    ui: &mut Ui,
+    title: &Arc<egui::Galley>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let text_col = ui.visuals().text_color();
+    let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    titled_group_box_with_galley(ui, title, text_col, a11y, add_contents)
+}
 
-    let outer = inner.response.rect;
-    let border_top = outer.top() + (title_h * 0.5).round();
-    let border_rect = Rect::from_min_max(Pos2::new(outer.left(), border_top), outer.max);
-    if ui.is_rect_visible(outer) {
-        let v = ui.visuals();
-        ui.painter().rect_stroke(
-            border_rect,
-            CornerRadius::same(3),
-            v.widgets.noninteractive.bg_stroke,
-            egui::StrokeKind::Inside,
-        );
-        if !title.is_empty() {
-            let max_title_w = (border_rect.width() - 18.0).max(0.0);
-            let draw_w = title_w.min(max_title_w);
-            let title_x = border_rect.left() + 10.0;
-            let title_y = border_top - (title_h * 0.5);
-            let bg_rect = Rect::from_min_max(
-                Pos2::new(title_x - 3.0, border_top - 2.0),
-                Pos2::new(title_x + draw_w + 3.0, border_top + 2.0),
-            );
-            ui.painter()
-                .rect_filled(bg_rect, CornerRadius::ZERO, v.window_fill);
-            let title_clip = Rect::from_min_max(
-                Pos2::new(title_x - 1.0, border_top - title_h),
-                Pos2::new(title_x + draw_w + 1.0, border_top + title_h),
-            );
-            ui.painter()
-                .with_clip_rect(ui.painter().clip_rect().intersect(title_clip))
-                .galley(Pos2::new(title_x, title_y), galley, text_col);
-            let title_a11y_rect =
-                Rect::from_min_size(Pos2::new(title_x, title_y), Vec2::new(draw_w, title_h));
-            ui.interact(
-                title_a11y_rect,
-                ui.scope_id().with(("titled_group_box", title)),
-                egui::Sense::hover(),
-            )
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
-        }
+/// Zero-shaping variant of [`titled_group_box`] with caller-supplied `a11y` flag to avoid
+/// repeated AccessKit checks inside multi-group dialogs.
+#[inline]
+pub fn fast_titled_group_box_a11y<R>(
+    ui: &mut Ui,
+    title: &Arc<egui::Galley>,
+    a11y: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let text_col = ui.visuals().text_color();
+    titled_group_box_with_galley(ui, title, text_col, a11y, add_contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiny_viewport_max_modal_size_never_overflows_screen() {
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 80.0));
+        let max_win = clamped_modal_max_size(tiny);
+        assert!(max_win.x <= tiny.width());
+        assert!(max_win.y <= tiny.height());
+        assert!(max_win.x >= 1.0 && max_win.y >= 1.0);
     }
-    inner.inner
 }

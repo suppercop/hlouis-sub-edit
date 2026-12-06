@@ -5,7 +5,7 @@
 
 use crate::{AppError, EditorApp};
 use ass_core::{AssStyle, EditCommand};
-use autosave::discover_recoveries;
+use autosave::{discover_recoveries, namespaced_second_sub_stem};
 use document::CommitType;
 use second_sub::{EditTarget, SecondSubController, SecondSubFormat, SecondSubMode, VideoSubTarget};
 use std::path::{Path, PathBuf};
@@ -228,6 +228,48 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
     }
 }
 
+fn process_pending_second_sort(app: &mut EditorApp) {
+    let Some((key, reverse, selected_only)) = app.shell.second_sub_ui.pending_second_sort.take()
+    else {
+        return;
+    };
+    let mut sorted_msg = None;
+    let mut err_msg = None;
+    if let Some(ref mut sec) = app.second_sub {
+        let _ = sec.doc.flush_amend();
+        let sel: Vec<usize> = sec.doc.selection().to_vec();
+        let scope = selected_only.then_some(sel.as_slice());
+        match edit_ops::stable_sort(sec.doc.script(), key, reverse, scope) {
+            Ok(cmd) => {
+                if let Err(err) = sec.commit_edit(cmd, CommitType::ORDER, "sort second subtitles") {
+                    err_msg = Some(format!("Sort second subtitles failed: {err}"));
+                } else {
+                    sec.sync_index();
+                    app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
+                    sorted_msg = Some(
+                        app.shell
+                            .catalog
+                            .get("status-sorted-second-lines")
+                            .unwrap_or("Sorted second subtitle lines.")
+                            .to_owned(),
+                    );
+                }
+            }
+            Err(err) => {
+                err_msg = Some(format!("Sort second subtitles failed: {err}"));
+            }
+        }
+    }
+    if let Some(err) = err_msg {
+        app.notify_error(err);
+    } else if let Some(msg) = sorted_msg {
+        if video_target_is_second(app) {
+            app.transport.invalidate();
+        }
+        app.notify_status(msg);
+    }
+}
+
 /// Processes any panel, video-switch, waveform-drag, or Style Manager actions emitted this frame.
 pub(crate) fn process_post_show(app: &mut EditorApp) {
     // 1. Edit-box second-subtitle panel buttons / Main-Second switch.
@@ -322,6 +364,18 @@ pub(crate) fn process_post_show(app: &mut EditorApp) {
     {
         app.notify_error(e.to_string());
     }
+
+    // 6. Second-Sub Arrange Lines sort dialog confirmation (`Part A #2`).
+    process_pending_second_sort(app);
+
+    // 7. Re-sync second subtitle matcher after Main styles changed (`E-12`).
+    if app.shell.second_sub_ui.styles_need_second_sync {
+        app.shell.second_sub_ui.styles_need_second_sync = false;
+        if let Some(ref mut sec) = app.second_sub {
+            sec.sync_index();
+            sec.sync_main_classes_from(app.shell.grid.model.line_class_index());
+        }
+    }
 }
 
 /// Dispatches `subtitle/second/*` commands. Returns `Ok(true)` if handled.
@@ -341,12 +395,27 @@ pub(crate) fn try_run_second_sub_command(
             Ok(true)
         }
         "subtitle/second/open_video" => {
-            if let Some(ref mkv_path) = app.mkv_source_path.clone() {
-                app.open_second_subtitle_from_mkv(mkv_path, 1)?;
+            let pick_path = if let Some(ref mkv_path) = app.mkv_source_path {
+                Some(mkv_path.clone())
             } else if let Some(ref mut dialogs) = app.file_dialogs {
-                if let Some(path) = dialogs.pick_file(crate::media::PickKind::Video) {
-                    app.open_second_subtitle_from_mkv(&path, 1)?;
-                }
+                dialogs.pick_file(crate::media::PickKind::Video)
+            } else {
+                None
+            };
+            if let Some(path) = pick_path {
+                let resolved_track = std::fs::File::open(&path)
+                    .ok()
+                    .and_then(|f| mkv_subs::list_tracks(&mut std::io::BufReader::new(f)).ok())
+                    .and_then(|tracks| {
+                        let picker = mkv_import::TrackPickerModel::from_tracks(&tracks);
+                        picker
+                            .rows()
+                            .iter()
+                            .find(|r| r.selectable)
+                            .map(|r| r.track_number)
+                    })
+                    .unwrap_or(1);
+                app.open_second_subtitle_from_mkv(&path, resolved_track)?;
             } else {
                 app.notify_status("Open Second Subtitle from MKV requires a file path");
             }
@@ -407,15 +476,23 @@ pub(crate) fn try_run_second_sub_command(
     }
 }
 
+#[inline]
+fn second_sub_autosave_stem(sec_path: Option<&Path>) -> String {
+    namespaced_second_sub_stem(sec_path, "second_sub")
+}
+
 /// Enqueues an off-UI-thread autosave snapshot for the second subtitle (Mode B only) onto
-/// [`autosave::AutosaveWorker`] using a dedicated `.second` stem. Returns `Ok(true)` if a job was
-/// enqueued.
+/// [`autosave::AutosaveWorker`] using a path-namespaced `.second` stem. Returns `Ok(true)` if a job
+/// was enqueued.
 pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Result<bool, AppError> {
     let interval_ns = app.shell.autosave_interval_ns;
     if interval_ns == 0 {
         return Ok(false);
     }
     if now_ns.saturating_sub(app.second_sub_last_autosave_ns) < interval_ns {
+        return Ok(false);
+    }
+    if app.autosave_queue.iter().any(|&(is_sec, _)| is_sec) {
         return Ok(false);
     }
     let (cid, stem, bytes) = {
@@ -432,13 +509,7 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         if sec.autosave_enqueued_commit == Some(cid) {
             return Ok(false);
         }
-        let base_stem = sec
-            .path
-            .as_deref()
-            .and_then(Path::file_stem)
-            .and_then(|s| s.to_str())
-            .unwrap_or("second_sub");
-        let stem = format!("{base_stem}.second");
+        let stem = second_sub_autosave_stem(sec.path.as_deref());
         let bytes = ass_core::serialize_ass_bytes(sec.doc.script());
         (cid, stem, bytes)
     };
@@ -454,17 +525,10 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
     Ok(true)
 }
 
-/// Discovers crash-recovery candidates for the second subtitle as well.
+/// Discovers crash-recovery candidates for the second subtitle using its namespaced `.second` stem.
 pub(crate) fn discover_second_sub_recoveries(app: &EditorApp) -> Vec<autosave::RecoveryCandidate> {
-    let base_stem = app
-        .second_sub
-        .as_ref()
-        .and_then(|s| s.path.as_deref())
-        .and_then(Path::file_stem)
-        .and_then(|s| s.to_str())
-        .unwrap_or("second_sub");
-    let stem = format!("{base_stem}.second");
     let sec_path = app.second_sub.as_ref().and_then(|s| s.path.as_deref());
+    let stem = second_sub_autosave_stem(sec_path);
     discover_recoveries(&app.autosave_cfg.autosave_dir, &stem, sec_path)
         .map_or_default(|r| r.candidates)
 }
@@ -602,9 +666,11 @@ impl EditorApp {
         let Some(row) = self.shell.doc.active_line() else {
             return Ok(false);
         };
+        let _ = self.shell.doc.flush_amend();
         let Some(ref mut sec) = self.second_sub else {
             return Ok(false);
         };
+        let _ = sec.doc.flush_amend();
         sec.sync_index();
         let Some(cmd) = sec.build_copy_text_to_main_cmd(self.shell.doc.script(), row, None) else {
             return Ok(false);
@@ -620,9 +686,11 @@ impl EditorApp {
         let Some(row) = self.shell.doc.active_line() else {
             return Ok(false);
         };
+        let _ = self.shell.doc.flush_amend();
         let Some(ref mut sec) = self.second_sub else {
             return Ok(false);
         };
+        let _ = sec.doc.flush_amend();
         sec.sync_index();
         let Some(cmd) =
             sec.build_use_second_timing_for_main_cmd(self.shell.doc.script(), row, None)
@@ -647,9 +715,11 @@ impl EditorApp {
         let Some(row) = self.shell.doc.active_line() else {
             return Ok(false);
         };
+        let _ = self.shell.doc.flush_amend();
         let Some(ref mut sec) = self.second_sub else {
             return Ok(false);
         };
+        let _ = sec.doc.flush_amend();
         let res = sec
             .apply_main_timing_to_second(self.shell.doc.script(), row, None)
             .map_err(|e| AppError::Edit(e.to_string()))?;
@@ -785,5 +855,52 @@ impl EditorApp {
             self.notify_status(format!("Copied style '{style_name}' to main subtitle"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::ScriptFile;
+    use tempfile::tempdir;
+
+    #[test]
+    fn second_sub_autosave_and_recovery_namespace_identical_filenames_across_folders() {
+        let dir = tempdir().expect("tempdir");
+        let autosave_dir = dir.path().join("autosave");
+        let folder_a = dir.path().join("ep01");
+        let folder_b = dir.path().join("ep02");
+        std::fs::create_dir_all(&folder_a).expect("mkdir a");
+        std::fs::create_dir_all(&folder_b).expect("mkdir b");
+        let sub_a = folder_a.join("shared.ass");
+        let sub_b = folder_b.join("shared.ass");
+
+        let stem_a = second_sub_autosave_stem(Some(&sub_a));
+        let stem_b = second_sub_autosave_stem(Some(&sub_b));
+        assert_ne!(stem_a, stem_b);
+        assert!(stem_a.ends_with(".second"));
+        assert!(stem_b.ends_with(".second"));
+
+        let bytes = ass_core::serialize_ass_bytes(&ScriptFile::new_default());
+        std::fs::create_dir_all(&autosave_dir).expect("mkdir autosave");
+        std::fs::write(
+            autosave_dir.join(format!("{stem_a}.20260101-000001.AUTOSAVE.ass")),
+            &bytes,
+        )
+        .expect("write recovery a");
+
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.autosave_cfg.autosave_dir = autosave_dir;
+        let mut ctrl_b = SecondSubController::from_script(
+            ScriptFile::new_default(),
+            Some(sub_b),
+            SecondSubFormat::Ass,
+        );
+        ctrl_b.set_mode(SecondSubMode::Editable);
+        app.second_sub = Some(ctrl_b);
+        assert!(
+            discover_second_sub_recoveries(&app).is_empty(),
+            "recovery from folder A must not collide with same-named second sub in folder B"
+        );
     }
 }

@@ -896,3 +896,112 @@ fn w7_opening_video_before_subtitle_shows_one_line_clean_untitled_ass() {
     assert_eq!(startup_app.shell.doc.undo_len(), 0);
     assert!(!startup_app.shell.can_save_subtitles());
 }
+
+#[test]
+fn w11_save_unmappable_encoding_returns_utf8_advice_in_en_and_vi() {
+    let dir = tempdir().expect("tempdir");
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Tiếng Việt có dấu".to_owned(),
+        ));
+    let mut app = EditorApp::new_without_demo_media(script);
+    let dest = dir.path().join("out_cp1252.ass");
+
+    let err_en = save_subtitle_any_format(&mut app, &dest, "Windows-1252")
+        .expect_err("Vietnamese text cannot encode cleanly in Windows-1252");
+    let en_msg = err_en.to_string();
+    assert!(
+        en_msg.to_ascii_lowercase().contains("windows-1252") && en_msg.contains("UTF-8"),
+        "expected EN unmappable encoding message advising UTF-8, got: {en_msg}"
+    );
+    assert!(!dest.exists(), "failed encode must not write partial file");
+
+    app.shell.set_locale(i18n_catalog::Locale::Vi);
+    let err_vi = save_subtitle_any_format(&mut app, &dest, "Windows-1252")
+        .expect_err("Vietnamese text cannot encode cleanly in Windows-1252 in VI locale");
+    let vi_msg = err_vi.to_string();
+    assert!(
+        vi_msg.to_ascii_lowercase().contains("windows-1252") && vi_msg.contains("UTF-8"),
+        "expected VI unmappable encoding message advising UTF-8, got: {vi_msg}"
+    );
+}
+
+#[test]
+fn w11_fonts_collector_symlink_mode_uses_core_collector_and_surfaces_unused_styles() {
+    use app_core::media::FontProvider;
+    use std::path::PathBuf;
+    use ui_dialogs_extra::FontsCollectorMode;
+
+    struct DummyFontFileProvider(PathBuf);
+    impl FontProvider for DummyFontFileProvider {
+        fn has_font(&self, family: &str) -> bool {
+            family.eq_ignore_ascii_case("UsedFont")
+        }
+        fn available_fonts(&self) -> Vec<String> {
+            vec!["UsedFont".to_owned()]
+        }
+        fn font_file(&self, family: &str, _weight: u16, _italic: bool) -> Option<PathBuf> {
+            if family.eq_ignore_ascii_case("UsedFont") {
+                Some(self.0.clone())
+            } else {
+                None
+            }
+        }
+    }
+
+    let dir = tempdir().expect("tempdir");
+    let src_font = dir.path().join("UsedFont-Regular.ttf");
+    std::fs::write(&src_font, b"FAKE-TTF-DATA").expect("write dummy font");
+    let out_dir = dir.path().join("linked_fonts");
+
+    let script = ass_core::parse_ass(
+        "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,UsedFont,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\nStyle: OrphanStyle,UnusedFont,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Hello\n",
+    )
+    .value;
+    let mut app = EditorApp::new_without_demo_media(script);
+    app.fonts = Box::new(DummyFontFileProvider(src_font));
+    app.shell.fonts_check.mode = FontsCollectorMode::SymlinkToFolder;
+    app.shell.fonts_check.destination = out_dir.to_string_lossy().into_owned();
+    app.shell.execute_command("tool/fonts_collector");
+
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput::default();
+    app.shell
+        .pending_commands
+        .push("file/fonts_collector/start".to_owned());
+    let start = std::time::Instant::now();
+    loop {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.show(ui, &TestZeroClock);
+            });
+        });
+        out.textures_delta.clear();
+        if !app.shell.fonts_check.running {
+            break;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "fonts collector timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert!(
+        out_dir.join("UsedFont-Regular.ttf").exists(),
+        "SymlinkToFolder via fonts::CollectorAction must materialize font file in destination"
+    );
+    assert!(
+        app.shell
+            .fonts_check
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("OrphanStyle")),
+        "unused style OrphanStyle should be surfaced in Fonts Collector log: {:?}",
+        app.shell.fonts_check.log_lines
+    );
+}

@@ -18,7 +18,9 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 use ui_dialogs::FrameCheckRow;
-use version_check::{ReleaseTransport, SemVer, UpdateError, check_for_updates};
+use version_check::{
+    ReleaseTransport, SemVerWithPre, UpdateError, UpdateStatus, check_for_updates_semver,
+};
 
 #[inline]
 #[must_use]
@@ -142,11 +144,9 @@ pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
             rgba.len()
         )));
     }
-    let tmp = path.with_extension("png.tmp");
-    let res = (|| -> Result<(), AppError> {
-        let file = File::create(&tmp)?;
-        let bw = BufWriter::new(file);
-        let mut encoder = png::Encoder::new(bw, width, height);
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder
@@ -158,20 +158,45 @@ pub fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Resu
         writer
             .finish()
             .map_err(|e| AppError::Media(format!("PNG finalize error: {e}")))?;
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
     }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&tmp, path)?;
+    autosave::write_atomic(path, &png_bytes).map_err(|e| AppError::Autosave(e.to_string()))?;
     Ok(())
 }
 
-/// Writes `[start_ms..end_ms]` mono PCM samples from `audio` into a 16-bit WAV file.
+fn create_unique_temp_wav(path: &Path) -> Result<(std::path::PathBuf, File), AppError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio_clip");
+    let pid = std::process::id();
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{attempt}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => return Ok((candidate, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary WAV file",
+    )))
+}
+
+/// Writes `[start_ms..end_ms]` mono PCM samples from `audio` into a 16-bit WAV file atomically.
 pub fn write_audio_clip_wav(
     path: &Path,
     audio: &dyn AudioProvider,
@@ -180,8 +205,13 @@ pub fn write_audio_clip_wav(
 ) -> Result<(), AppError> {
     let sr = audio.sample_rate().max(1);
     let dur_ms = audio.duration_ms().max(0);
-    let clamped_start = start_ms.clamp(0, dur_ms);
-    let clamped_end = end_ms.clamp(clamped_start.saturating_add(1), dur_ms.max(1));
+    if dur_ms <= 0 || start_ms >= dur_ms {
+        return Err(AppError::Audio(format!(
+            "audio clip start ({start_ms} ms) is outside audio duration ({dur_ms} ms)"
+        )));
+    }
+    let clamped_start = start_ms.clamp(0, dur_ms - 1);
+    let clamped_end = end_ms.clamp(clamped_start.saturating_add(1), dur_ms);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let start_sample =
         ((u128::try_from(clamped_start).unwrap_or(0) * u128::from(sr)) / 1_000) as usize;
@@ -195,38 +225,59 @@ pub fn write_audio_clip_wav(
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut writer = hound::WavWriter::create(path, spec)
-        .map_err(|e| AppError::Audio(format!("WAV create error: {e}")))?;
-    let mut buf = Vec::with_capacity(16_384);
-    let mut offset = 0usize;
-    while offset < total {
-        let chunk = (total - offset).min(16_384);
-        audio.read_mono_i16(start_sample.saturating_add(offset), chunk, &mut buf);
-        if buf.is_empty() {
-            for _ in 0..chunk {
-                writer
-                    .write_sample(0i16)
-                    .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
-            }
-        } else {
-            for &s in &buf {
-                writer
-                    .write_sample(s)
-                    .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
-            }
-            if buf.len() < chunk {
-                for _ in buf.len()..chunk {
-                    writer
-                        .write_sample(0i16)
-                        .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
+    let (tmp_path, tmp_file) = create_unique_temp_wav(path)?;
+
+    let write_res = (|| -> Result<(), AppError> {
+        let mut bw = BufWriter::new(tmp_file);
+        {
+            let mut writer = hound::WavWriter::new(&mut bw, spec)
+                .map_err(|e| AppError::Audio(format!("WAV create error: {e}")))?;
+            let mut buf = Vec::with_capacity(16_384);
+            let mut offset = 0usize;
+            while offset < total {
+                let chunk = (total - offset).min(16_384);
+                audio.read_mono_i16(start_sample.saturating_add(offset), chunk, &mut buf);
+                if buf.is_empty() {
+                    for _ in 0..chunk {
+                        writer
+                            .write_sample(0i16)
+                            .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
+                    }
+                } else {
+                    for &s in &buf {
+                        writer
+                            .write_sample(s)
+                            .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
+                    }
+                    if buf.len() < chunk {
+                        for _ in buf.len()..chunk {
+                            writer
+                                .write_sample(0i16)
+                                .map_err(|e| AppError::Audio(format!("WAV write error: {e}")))?;
+                        }
+                    }
                 }
+                offset = offset.saturating_add(chunk);
             }
+            writer
+                .finalize()
+                .map_err(|e| AppError::Audio(format!("WAV finalize error: {e}")))?;
         }
-        offset = offset.saturating_add(chunk);
+        let file = bw
+            .into_inner()
+            .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    writer
-        .finalize()
-        .map_err(|e| AppError::Audio(format!("WAV finalize error: {e}")))?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -441,12 +492,51 @@ pub(crate) fn poll_background_frame_check(app: &mut EditorApp) {
     }
 }
 
+fn resolve_system_curl_path() -> Result<std::path::PathBuf, UpdateError> {
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .ok_or_else(|| {
+                UpdateError::Transport("SystemRoot is not set for system curl lookup".to_owned())
+            })?;
+        let candidate = std::path::PathBuf::from(root)
+            .join("System32")
+            .join("curl.exe");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        Err(UpdateError::Transport(format!(
+            "system curl executable not found at {}",
+            candidate.display()
+        )))
+    }
+    #[cfg(not(windows))]
+    {
+        for p in ["/usr/bin/curl", "/bin/curl"] {
+            let candidate = std::path::Path::new(p);
+            if candidate.is_file() {
+                return Ok(candidate.to_path_buf());
+            }
+        }
+        Err(UpdateError::Transport(
+            "system curl executable not found in /usr/bin/curl or /bin/curl".to_owned(),
+        ))
+    }
+}
+
 struct CurlReleaseTransport;
 
 impl ReleaseTransport for CurlReleaseTransport {
     fn fetch_latest_json(&self, url: &str, timeout: Duration) -> Result<String, UpdateError> {
+        if !url.starts_with("https://") {
+            return Err(UpdateError::Transport(
+                "update check requires an explicit https:// URL".to_owned(),
+            ));
+        }
+        let curl_exe = resolve_system_curl_path()?;
         let secs = timeout.as_secs().max(2).to_string();
-        let mut cmd = std::process::Command::new("curl");
+        let mut cmd = std::process::Command::new(curl_exe);
         cmd.args([
             "-fsSL",
             "--max-time",
@@ -455,6 +545,7 @@ impl ReleaseTransport for CurlReleaseTransport {
             "Accept: application/vnd.github+json",
             "-H",
             "User-Agent: hlouis-sub-edit",
+            "--",
             url,
         ]);
         #[cfg(windows)]
@@ -478,6 +569,14 @@ impl ReleaseTransport for CurlReleaseTransport {
     }
 }
 
+fn check_updates_with_transport(
+    current: SemVerWithPre,
+    transport: &dyn ReleaseTransport,
+) -> Result<UpdateStatus, String> {
+    check_for_updates_semver(current, true, version_check::DEFAULT_TIMEOUT, transport)
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn start_background_update_check(app: &mut EditorApp) {
     let uc = &mut app.shell.dialogs.update_checker;
     if !uc.dialog.opt_in {
@@ -485,19 +584,13 @@ pub(crate) fn start_background_update_check(app: &mut EditorApp) {
         uc.dialog.status = Some(Err(UpdateError::OptInDisabled.to_string()));
         return;
     }
-    let current: SemVer = uc.current;
+    let current: SemVerWithPre = uc.current;
     uc.checking = true;
     uc.dialog.status = None;
     let (tx, rx) = mpsc::channel();
     app.transport.update_check_rx = Some(rx);
     std::thread::spawn(move || {
-        let res = check_for_updates(
-            current,
-            true,
-            version_check::DEFAULT_TIMEOUT,
-            &CurlReleaseTransport,
-        )
-        .map_err(|e| e.to_string());
+        let res = check_updates_with_transport(current, &CurlReleaseTransport);
         let _ = tx.send(res);
     });
 }
@@ -518,5 +611,28 @@ pub(crate) fn poll_background_update_check(app: &mut EditorApp) {
         Err(mpsc::TryRecvError::Disconnected) => {
             app.shell.dialogs.update_checker.checking = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockReleaseTransport(&'static str);
+
+    impl ReleaseTransport for MockReleaseTransport {
+        fn fetch_latest_json(&self, _url: &str, _timeout: Duration) -> Result<String, UpdateError> {
+            Ok(self.0.to_owned())
+        }
+    }
+
+    #[test]
+    fn host_update_check_uses_semver_with_pre_to_detect_matching_stable_release() {
+        let pre = SemVerWithPre::parse("1.2.0-rc.1").expect("prerelease");
+        let transport = MockReleaseTransport(
+            r#"{"tag_name":"v1.2.0","name":"v1.2.0","html_url":"https://example.invalid/r","body":"notes","published_at":"2026-01-01T00:00:00Z","draft":false,"prerelease":false}"#,
+        );
+        let status = check_updates_with_transport(pre, &transport).expect("update status");
+        assert!(matches!(status, UpdateStatus::UpdateAvailable { .. }));
     }
 }

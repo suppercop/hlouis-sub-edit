@@ -2,6 +2,9 @@ use ass_core::{AssStyle, ScriptFile};
 use karaskel::{FontFaceMetrics, FontTextExtents, TextExtents, TextMetric};
 #[cfg(not(windows))]
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+static DEFAULT_FONT_DEFS: OnceLock<egui::FontDefinitions> = OnceLock::new();
 
 /// Application [`TextExtents`] provider.
 ///
@@ -56,7 +59,7 @@ impl TextExtents for AppTextExtents {
 #[must_use]
 pub fn app_text_extents(script: &ScriptFile) -> AppTextExtents {
     let mut ttf = FontTextExtents::new();
-    let defs = egui::FontDefinitions::default();
+    let defs = DEFAULT_FONT_DEFS.get_or_init(egui::FontDefinitions::default);
     for (name, data) in &defs.font_data {
         let _ = ttf.register_bytes(name, (*data.font).as_ref());
         if name == "Hack" {

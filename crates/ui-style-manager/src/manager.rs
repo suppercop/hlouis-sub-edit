@@ -823,8 +823,13 @@ fn render_storage_group(
         {
             match import_styles(script, std::slice::from_ref(&st), state.conflict_policy) {
                 Ok(command) => {
-                    state.status_message =
-                        Some(format!("Copied '{}' to current script.", st.name()));
+                    state.status_message = Some(fmt_catalog_1(
+                        catalog,
+                        "dlg-styles-status-copied-to-script",
+                        "name",
+                        st.name(),
+                        &format!("Copied '{}' to current script.", st.name()),
+                    ));
                     *action = StyleManagerUiAction::CommitScriptEdit {
                         description: format!("copy style '{}' to script", st.name()),
                         command,
@@ -1120,7 +1125,12 @@ fn render_script_group(
                 ) {
                     match sort_styles(script) {
                         Ok(command) => {
-                            state.status_message = Some("Sorted script styles.".to_owned());
+                            state.status_message = Some(
+                                catalog
+                                    .get("dlg-styles-status-sorted")
+                                    .unwrap_or("Sorted script styles.")
+                                    .to_owned(),
+                            );
                             *action = StyleManagerUiAction::CommitScriptEdit {
                                 description: "sort styles".to_owned(),
                                 command,
@@ -1158,10 +1168,21 @@ fn render_script_group(
                     let copied = cat.copy_from_script(script, Some(&[name.as_str()]), policy);
                     if copied > 0 {
                         state.persist_active_catalog();
-                        state.status_message = Some(format!("Copied '{name}' to storage."));
+                        state.status_message = Some(fmt_catalog_1(
+                            catalog,
+                            "dlg-styles-status-copied-to-storage",
+                            "name",
+                            &name,
+                            &format!("Copied '{name}' to storage."),
+                        ));
                     } else {
-                        state.status_message =
-                            Some(format!("Skipped '{name}' (already in storage)."));
+                        state.status_message = Some(fmt_catalog_1(
+                            catalog,
+                            "dlg-styles-status-already-storage",
+                            "name",
+                            &name,
+                            &format!("Skipped '{name}' (already in storage)."),
+                        ));
                     }
                 }
             }
@@ -1179,8 +1200,15 @@ fn render_script_group(
                 if state.headless_import_fallback {
                     state.import_panel.open = !state.import_panel.open;
                 } else if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Import Styles from Script")
-                    .add_filter("ASS Subtitles", &["ass"])
+                    .set_title(
+                        catalog
+                            .get("dlg-styles-import-title")
+                            .unwrap_or("Import Styles from Script"),
+                    )
+                    .add_filter(
+                        catalog.get("dlg-fmt-ass").unwrap_or("ASS Subtitles"),
+                        &["ass"],
+                    )
                     .pick_file()
                 {
                     match state.load_import_script_file(&path) {
@@ -1235,7 +1263,13 @@ fn render_script_group(
             {
                 match duplicate_style(script, st.name()) {
                     Ok(command) => {
-                        state.status_message = Some(format!("Duplicated '{}'.", st.name()));
+                        state.status_message = Some(fmt_catalog_1(
+                            catalog,
+                            "dlg-styles-status-duplicated",
+                            "name",
+                            st.name(),
+                            &format!("Duplicated '{}'.", st.name()),
+                        ));
                         *action = StyleManagerUiAction::CommitScriptEdit {
                             description: format!("duplicate style '{}'", st.name()),
                             command,
@@ -1262,7 +1296,13 @@ fn render_script_group(
                         });
                     }
                     Ok(plan) => {
-                        state.status_message = Some(format!("Deleted '{}'.", st.name()));
+                        state.status_message = Some(fmt_catalog_1(
+                            catalog,
+                            "dlg-styles-status-deleted",
+                            "name",
+                            st.name(),
+                            &format!("Deleted '{}'.", st.name()),
+                        ));
                         *action = StyleManagerUiAction::CommitScriptEdit {
                             description: format!("delete style '{}'", st.name()),
                             command: plan.command,
@@ -1289,8 +1329,20 @@ fn render_script_group(
                 && let Some(st) = script_styles.get(i)
             {
                 let to_second = !state.target_second_sub;
-                let dest = if to_second { "second" } else { "main" };
-                state.status_message = Some(format!("Copied '{}' to {dest} subtitle.", st.name()));
+                let dest = if to_second {
+                    catalog.get("dlg-styles-second-target").unwrap_or("Second")
+                } else {
+                    catalog.get("dlg-styles-main-target").unwrap_or("Main")
+                };
+                let mut msg = String::new();
+                if !catalog.format_into(
+                    "dlg-styles-status-copied-other",
+                    &[("name", st.name()), ("target", dest)],
+                    &mut msg,
+                ) {
+                    msg = format!("Copied '{}' to {dest}.", st.name());
+                }
+                state.status_message = Some(msg);
                 *action = StyleManagerUiAction::CopyStyleToOther {
                     style: (*st).clone(),
                     to_second,
@@ -1492,7 +1544,7 @@ pub fn show_styles_manager(
 
     if let Some(ref msg) = state.status_message {
         ui.add_space(3.0);
-        ui.small(msg);
+        ui.add(egui::Label::new(RichText::new(msg).small()).wrap());
     }
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
     let help_lbl = catalog.get("btn-help").unwrap_or("Help");
@@ -1505,6 +1557,21 @@ pub fn show_styles_manager(
     }
 
     action
+}
+
+fn fmt_catalog_1(
+    catalog: &Catalog,
+    key: &str,
+    arg_name: &str,
+    arg_val: &str,
+    fallback: &str,
+) -> String {
+    let mut out = String::new();
+    if catalog.format_into(key, &[(arg_name, arg_val)], &mut out) {
+        out
+    } else {
+        fallback.to_owned()
+    }
 }
 
 #[cfg(test)]

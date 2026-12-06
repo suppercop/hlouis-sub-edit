@@ -40,47 +40,62 @@ pub fn show_subtitle_grid_with_second_sub(
     let mut action: Option<GridAction> = None;
     if state.filter.open {
         let mut changed = false;
+        let mut any_filter_focus = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(egui::RichText::new("Filter:").small().strong());
-            changed |= ui
+            let filter_lbl = ui.label(
+                egui::RichText::new(catalog.get("grid-filter-label").unwrap_or("Filter:"))
+                    .small()
+                    .strong(),
+            );
+            let r_style = ui
                 .add(
                     egui::TextEdit::singleline(&mut state.filter.style)
                         .desired_width(72.0)
-                        .hint_text("Style"),
+                        .hint_text(catalog.get("grid-col-style").unwrap_or("Style")),
                 )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut state.filter.actor)
-                        .desired_width(72.0)
-                        .hint_text("Actor"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut state.filter.effect)
-                        .desired_width(72.0)
-                        .hint_text("Effect"),
-                )
-                .changed();
-            changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut state.filter.text)
-                        .desired_width(130.0)
-                        .hint_text("Text"),
-                )
-                .changed();
+                .labelled_by(filter_lbl.id);
+            let r_actor = ui.add(
+                egui::TextEdit::singleline(&mut state.filter.actor)
+                    .desired_width(72.0)
+                    .hint_text(catalog.get("grid-col-actor").unwrap_or("Actor")),
+            );
+            let r_effect = ui.add(
+                egui::TextEdit::singleline(&mut state.filter.effect)
+                    .desired_width(72.0)
+                    .hint_text(catalog.get("grid-col-effect").unwrap_or("Effect")),
+            );
+            let r_text = ui.add(
+                egui::TextEdit::singleline(&mut state.filter.text)
+                    .desired_width(130.0)
+                    .hint_text(catalog.get("grid-col-text").unwrap_or("Text")),
+            );
+            any_filter_focus = r_style.has_focus()
+                || r_actor.has_focus()
+                || r_effect.has_focus()
+                || r_text.has_focus();
+            changed |=
+                r_style.changed() || r_actor.changed() || r_effect.changed() || r_text.changed();
             if ui
-                .selectable_label(state.filter.overlaps_only, "Overlaps")
-                .on_hover_text("Show only overlapping lines")
+                .selectable_label(
+                    state.filter.overlaps_only,
+                    catalog.get("grid-filter-overlaps").unwrap_or("Overlaps"),
+                )
+                .on_hover_text(
+                    catalog
+                        .get("grid-filter-overlaps-tip")
+                        .unwrap_or("Show only overlapping lines"),
+                )
                 .clicked()
             {
                 state.filter.overlaps_only = !state.filter.overlaps_only;
                 changed = true;
             }
             if ui
-                .add_enabled(state.filter.is_active(), egui::Button::new("Clear").small())
+                .add_enabled(
+                    state.filter.is_active(),
+                    egui::Button::new(catalog.get("grid-filter-clear").unwrap_or("Clear")).small(),
+                )
                 .clicked()
             {
                 state.filter.clear();
@@ -97,12 +112,21 @@ pub fn show_subtitle_grid_with_second_sub(
             );
             if ui
                 .small_button("×")
-                .on_hover_text("Close filter bar")
+                .on_hover_text(
+                    catalog
+                        .get("grid-filter-close-tip")
+                        .unwrap_or("Close filter bar"),
+                )
                 .clicked()
             {
                 state.filter.open = false;
             }
         });
+        if any_filter_focus
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            state.filter.open = false;
+        }
         if changed {
             state.apply_quick_filter(script);
             action = Some(GridAction::SelectionChanged {
@@ -1747,49 +1771,97 @@ pub fn show_subtitle_grid_with_second_sub(
             .gap(0.0)
             .open_memory(open_cmd)
             .show(|ui| {
-                if ui.button("Insert (before)").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("grid-ctx-insert-before")
+                            .unwrap_or("Insert (before)"),
+                    )
+                    .clicked()
+                {
                     action = Some(GridAction::Command("subtitle/insert/before"));
                     ui.close();
                 }
-                if ui.button("Insert (after)").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("grid-ctx-insert-after")
+                            .unwrap_or("Insert (after)"),
+                    )
+                    .clicked()
+                {
                     action = Some(GridAction::Command("subtitle/insert/after"));
                     ui.close();
                 }
-                if ui.button("Duplicate").clicked() {
+                if ui
+                    .button(catalog.get("grid-ctx-duplicate").unwrap_or("Duplicate"))
+                    .clicked()
+                {
                     action = Some(GridAction::Command("edit/line/duplicate"));
                     ui.close();
                 }
                 ui.separator();
-                ui.menu_button("Folding", |ui| {
+                ui.menu_button(catalog.get("grid-ctx-folding").unwrap_or("Folding"), |ui| {
                     if ui
                         .add_enabled(
                             sel_count >= 2,
-                            egui::Button::new("Create Fold from Selection"),
+                            egui::Button::new(
+                                catalog
+                                    .get("grid-ctx-fold-create")
+                                    .unwrap_or("Create Fold from Selection"),
+                            ),
                         )
                         .clicked()
                     {
                         action = Some(GridAction::Command("grid/fold/create"));
                         ui.close();
                     }
-                    if ui.button("Toggle Fold").clicked() {
+                    if ui
+                        .button(catalog.get("grid-ctx-fold-toggle").unwrap_or("Toggle Fold"))
+                        .clicked()
+                    {
                         action = Some(GridAction::Command("grid/fold/toggle"));
                         ui.close();
                     }
-                    if ui.button("Remove Fold").clicked() {
+                    if ui
+                        .button(catalog.get("grid-ctx-fold-remove").unwrap_or("Remove Fold"))
+                        .clicked()
+                    {
                         action = Some(GridAction::Command("grid/fold/remove"));
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("Expand All Folds").clicked() {
+                    if ui
+                        .button(
+                            catalog
+                                .get("grid-ctx-fold-expand-all")
+                                .unwrap_or("Expand All Folds"),
+                        )
+                        .clicked()
+                    {
                         action = Some(GridAction::Command("grid/fold/expand_all"));
                         ui.close();
                     }
-                    if ui.button("Collapse All Folds").clicked() {
+                    if ui
+                        .button(
+                            catalog
+                                .get("grid-ctx-fold-collapse-all")
+                                .unwrap_or("Collapse All Folds"),
+                        )
+                        .clicked()
+                    {
                         action = Some(GridAction::Command("grid/fold/collapse_all"));
                         ui.close();
                     }
                 });
-                if ui.button("Quick Filter...").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("grid-ctx-quick-filter")
+                            .unwrap_or("Quick Filter..."),
+                    )
+                    .clicked()
+                {
                     action = Some(GridAction::Command("grid/filter/toggle"));
                     ui.close();
                 }
@@ -1839,19 +1911,35 @@ pub fn show_subtitle_grid_with_second_sub(
                     });
                 }
                 ui.separator();
-                if ui.button("Cut").clicked() {
+                if ui
+                    .button(catalog.get("grid-ctx-cut").unwrap_or("Cut"))
+                    .clicked()
+                {
                     action = Some(GridAction::Command("edit/line/cut"));
                     ui.close();
                 }
-                if ui.button("Copy").clicked() {
+                if ui
+                    .button(catalog.get("grid-ctx-copy").unwrap_or("Copy"))
+                    .clicked()
+                {
                     action = Some(GridAction::Command("edit/line/copy"));
                     ui.close();
                 }
-                if ui.button("Paste").clicked() {
+                if ui
+                    .button(catalog.get("grid-ctx-paste").unwrap_or("Paste"))
+                    .clicked()
+                {
                     action = Some(GridAction::Command("edit/line/paste"));
                     ui.close();
                 }
-                if ui.button("Paste Over...").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("grid-ctx-paste-over")
+                            .unwrap_or("Paste Over..."),
+                    )
+                    .clicked()
+                {
                     action = Some(GridAction::Command("edit/line/paste/over"));
                     ui.close();
                 }
@@ -1859,7 +1947,11 @@ pub fn show_subtitle_grid_with_second_sub(
                 if ui
                     .add_enabled(
                         sel_count >= 2,
-                        egui::Button::new("Make Times Continuous (Change Start)"),
+                        egui::Button::new(
+                            catalog
+                                .get("grid-ctx-cont-start")
+                                .unwrap_or("Make Times Continuous (Change Start)"),
+                        ),
                     )
                     .clicked()
                 {
@@ -1869,14 +1961,25 @@ pub fn show_subtitle_grid_with_second_sub(
                 if ui
                     .add_enabled(
                         sel_count >= 2,
-                        egui::Button::new("Make Times Continuous (Change End)"),
+                        egui::Button::new(
+                            catalog
+                                .get("grid-ctx-cont-end")
+                                .unwrap_or("Make Times Continuous (Change End)"),
+                        ),
                     )
                     .clicked()
                 {
                     action = Some(GridAction::Command("time/continuous/end"));
                     ui.close();
                 }
-                if ui.button("Snap to Scene").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("grid-ctx-snap-scene")
+                            .unwrap_or("Snap to Scene"),
+                    )
+                    .clicked()
+                {
                     action = Some(GridAction::Command("time/snap/scene"));
                     ui.close();
                 }
@@ -1892,51 +1995,99 @@ pub fn show_subtitle_grid_with_second_sub(
                     ui.close();
                 }
                 ui.separator();
-                ui.menu_button("HLouis", |ui| {
-                    if ui.button("Select Lines by Style (Quick)").clicked() {
+                ui.menu_button(catalog.get("grid-ctx-hlouis").unwrap_or("HLouis"), |ui| {
+                    if ui
+                        .button(
+                            catalog
+                                .get("grid-ctx-hlouis-select-quick")
+                                .unwrap_or("Select Lines by Style (Quick)"),
+                        )
+                        .clicked()
+                    {
                         action = Some(GridAction::Command("hlouis/select_by_style"));
                         ui.close();
                     }
-                    if ui.button("Select Lines by Style...").clicked() {
+                    if ui
+                        .button(
+                            catalog
+                                .get("grid-ctx-hlouis-select-dialog")
+                                .unwrap_or("Select Lines by Style..."),
+                        )
+                        .clicked()
+                    {
                         action = Some(GridAction::Command("hlouis/select_by_style_dialog"));
                         ui.close();
                     }
-                    if ui.button("Clean Whitespace & Line Breaks...").clicked() {
+                    if ui
+                        .button(
+                            catalog
+                                .get("grid-ctx-hlouis-clean")
+                                .unwrap_or("Clean Whitespace & Line Breaks..."),
+                        )
+                        .clicked()
+                    {
                         action = Some(GridAction::Command("hlouis/clean_whitespace"));
                         ui.close();
                     }
                 });
                 ui.separator();
                 if ui
-                    .add_enabled(sel_count == 2, egui::Button::new("Swap Lines"))
+                    .add_enabled(
+                        sel_count == 2,
+                        egui::Button::new(catalog.get("grid-ctx-swap").unwrap_or("Swap Lines")),
+                    )
                     .clicked()
                 {
                     action = Some(GridAction::Command("grid/swap"));
                     ui.close();
                 }
                 if ui
-                    .add_enabled(sel_count >= 2, egui::Button::new("Join (concatenate)"))
+                    .add_enabled(
+                        sel_count >= 2,
+                        egui::Button::new(
+                            catalog
+                                .get("grid-ctx-join-concat")
+                                .unwrap_or("Join (concatenate)"),
+                        ),
+                    )
                     .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/join/concatenate"));
                     ui.close();
                 }
                 if ui
-                    .add_enabled(sel_count >= 2, egui::Button::new("Join (keep first)"))
+                    .add_enabled(
+                        sel_count >= 2,
+                        egui::Button::new(
+                            catalog
+                                .get("grid-ctx-join-first")
+                                .unwrap_or("Join (keep first)"),
+                        ),
+                    )
                     .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/join/keep_first"));
                     ui.close();
                 }
                 if ui
-                    .add_enabled(sel_count >= 2, egui::Button::new("Join (as Karaoke)"))
+                    .add_enabled(
+                        sel_count >= 2,
+                        egui::Button::new(
+                            catalog
+                                .get("grid-ctx-join-kara")
+                                .unwrap_or("Join (as Karaoke)"),
+                        ),
+                    )
                     .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/join/as_karaoke"));
                     ui.close();
                 }
                 if ui
-                    .add_enabled(sel_count >= 1, egui::Button::new("Delete Lines"))
+                    .add_enabled(
+                        sel_count >= 1,
+                        egui::Button::new(catalog.get("grid-ctx-delete").unwrap_or("Delete Lines")),
+                    )
                     .clicked()
                 {
                     action = Some(GridAction::Command("edit/line/delete"));

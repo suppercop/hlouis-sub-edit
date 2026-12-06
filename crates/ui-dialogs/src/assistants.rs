@@ -1041,13 +1041,16 @@ pub(crate) fn show_styling_assistant_dialog(
     });
 
     if out.is_none() {
-        let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let sa_style_id = ui.make_persistent_id("sa_set_style_input");
+        let non_text_focused = ui
+            .ctx()
+            .memory(|m| m.focused().is_some_and(|f| f != sa_style_id));
+        let enter =
+            !non_text_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         let pgup = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp));
         let pgdn = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageDown));
         let f8 = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F8));
-        let text_focused = ui
-            .ctx()
-            .memory(|m| m.has_focus(ui.make_persistent_id("sa_set_style_input")));
+        let text_focused = ui.ctx().memory(|m| m.has_focus(sa_style_id));
         let home = !text_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home));
         let end = !text_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End));
 
@@ -1205,9 +1208,12 @@ pub(crate) fn show_translation_assistant_dialog(
     ui.add_space(6.0);
     let tr_id = ui.make_persistent_id("ta_translation_multiline");
 
-    // Intercept keyboard shortcuts before TextEdit::multiline consumes Enter / Shift+Enter.
+    // Intercept keyboard shortcuts before TextEdit::multiline consumes Enter / Shift+Enter,
+    // unless a non-text button/control currently holds keyboard focus.
+    let non_text_focused = ui.ctx().memory(|m| m.focused().is_some_and(|f| f != tr_id));
     let shift_enter = ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter));
-    let plain_enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+    let plain_enter =
+        !non_text_focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
     let insert_key = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Insert));
     let ctrl_delete = ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Delete));
     let pgup = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::PageUp));

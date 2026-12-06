@@ -7,7 +7,7 @@
 //! spell-check work never contends with keystroke frames.
 
 use crate::EditorApp;
-use spellcheck::{MisspelledSpan, SpanKind, SpellLanguage, ToneStyle};
+use spellcheck::{MisspelledSpan, SpanKind, SpellLanguage, ToneStyle, to_nfc};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use ui_editbox::{SpellContextAction, SpellErrorInfo};
@@ -15,6 +15,8 @@ use ui_grid::SpellSpan;
 
 /// Grid rows are checked under `GRID_KEY_BASE + row` so they never collide with the active line.
 pub(crate) const GRID_KEY_BASE: usize = 1_000_000_000;
+/// Active Second-Sub lines are checked under `SECOND_KEY_BASE + row` so they never collide with Main.
+const SECOND_KEY_BASE: usize = 2_000_000_000;
 
 /// Debounce window before queueing a background spell-check while actively typing on the same line.
 const ACTIVE_TYPING_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -144,15 +146,17 @@ fn has_karaoke_override_tag(text: &str) -> bool {
                 if let Some(&next) = bytes.get(i + 1)
                     && matches!(next, b'k' | b'K')
                 {
-                    let after = bytes.get(i + 2).copied();
-                    if matches!(after, Some(b'0'..=b'9' | b'-' | b'+')) {
-                        return true;
+                    let mut p = i + 2;
+                    let has_sub = matches!(bytes.get(p).copied(), Some(b'f' | b'o' | b't'));
+                    if has_sub {
+                        p += 1;
                     }
-                    if matches!(after, Some(b'f' | b'o' | b't'))
-                        && matches!(
-                            bytes.get(i + 3).copied(),
-                            None | Some(b'0'..=b'9' | b'-' | b'+' | b'\\' | b'}' | b' ')
-                        )
+                    while matches!(bytes.get(p).copied(), Some(b' ' | b'\t')) {
+                        p += 1;
+                    }
+                    let after = bytes.get(p).copied();
+                    if matches!(after, Some(b'0'..=b'9' | b'-' | b'+'))
+                        || (has_sub && matches!(after, None | Some(b'\\' | b'}')))
                     {
                         return true;
                     }
@@ -254,18 +258,33 @@ impl EditorApp {
         let Some(act) = self.shell.editbox.pending_spell_action.take() else {
             return;
         };
+        let norm_key = match &act {
+            SpellContextAction::AddToDictionary(word)
+            | SpellContextAction::IgnoreInScript(word) => to_nfc(word.trim()).to_lowercase(),
+        };
+        if norm_key.is_empty() {
+            return;
+        }
         match act {
-            SpellContextAction::AddToDictionary(word) => {
+            SpellContextAction::AddToDictionary(_) => {
                 let list = &mut self.shell.settings.spellcheck.user_dictionary;
-                if !list.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
-                    list.push(word.clone());
+                if !list
+                    .iter()
+                    .any(|w| to_nfc(w.trim()).to_lowercase() == norm_key)
+                {
+                    list.push(norm_key.clone());
                 }
-                self.spellcheck.add_user_word(&word);
+                self.spellcheck.add_user_word(&norm_key);
+                self.ui_state_persist.mark_dirty_for_persist();
             }
-            SpellContextAction::IgnoreInScript(word) => {
-                self.spellcheck.ignore_in_script(&word);
+            SpellContextAction::IgnoreInScript(_) => {
+                self.spellcheck.ignore_in_script(&norm_key);
             }
         }
+        self.shell
+            .editbox
+            .spell_errors
+            .retain(|e| to_nfc(e.word.trim()).to_lowercase() != norm_key);
         self.spell_sync.reset_keys();
     }
 
@@ -335,13 +354,52 @@ impl EditorApp {
         self.shell.grid.spell.set_row(row, buf);
     }
 
+    fn active_spell_target(&self, active_idx: usize) -> (bool, usize, usize, Option<String>) {
+        let edit_second = crate::second_sub_bridge::edit_target_is_second(self);
+        if edit_second && let Some(ref sec) = self.second_sub {
+            let s_idx = sec.doc.active_line().unwrap_or(0);
+            let raw = sec.doc.effective_event_text(s_idx).map(str::to_owned);
+            (true, s_idx, SECOND_KEY_BASE + s_idx, raw)
+        } else {
+            let raw = self
+                .shell
+                .doc
+                .effective_event_text(active_idx)
+                .map(str::to_owned);
+            (false, active_idx, active_idx, raw)
+        }
+    }
+
+    fn should_skip_spell_for_target(&self, edit_second: bool, idx: usize, raw: &str) -> bool {
+        if !edit_second {
+            return self.should_skip_row_spellcheck(idx, raw);
+        }
+        has_karaoke_override_tag(raw)
+            || self.second_sub.as_ref().is_some_and(|sec| {
+                sec.doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(idx))
+                    .is_some_and(|ev| {
+                        should_skip_spellcheck_meta(
+                            ev.kind() == ass_core::EventKind::Comment,
+                            ev.effect(),
+                        )
+                    })
+            })
+    }
+
     fn sync_active_line_spell(&mut self, active_idx: usize, active_arrived: bool, now_ns: u64) {
-        let key = (
-            active_idx,
-            self.shell.doc.commit_id(),
-            self.spellcheck.dict_rev(),
-        );
-        let switched_line = self.spell_sync.active_last_idx != Some(active_idx);
+        let edit_second = crate::second_sub_bridge::edit_target_is_second(self);
+        let (target_idx, target_commit_id, spell_key) =
+            if edit_second && let Some(ref sec) = self.second_sub {
+                let s_idx = sec.doc.active_line().unwrap_or(0);
+                (s_idx, sec.doc.commit_id(), SECOND_KEY_BASE + s_idx)
+            } else {
+                (active_idx, self.shell.doc.commit_id(), active_idx)
+            };
+        let key = (spell_key, target_commit_id, self.spellcheck.dict_rev());
+        let switched_line = self.spell_sync.active_last_idx != Some(spell_key);
         let key_changed = self.spell_sync.active_key != Some(key);
 
         if !active_arrived && !key_changed && self.spell_sync.active_dirty_since.is_none() {
@@ -353,17 +411,17 @@ impl EditorApp {
         // and the background check runs on the next frame).
         if !active_arrived && key_changed {
             self.spell_sync.active_key = Some(key);
-            self.spell_sync.active_last_idx = Some(active_idx);
-            self.spell_sync.active_grid_pending = true;
+            self.spell_sync.active_last_idx = Some(spell_key);
+            self.spell_sync.active_grid_pending = !edit_second;
             if !self.shell.editbox.spell_errors.is_empty() {
                 self.shell.editbox.spell_errors.clear();
             }
             self.shell.editbox.spell_errors_key = None;
-            if switched_line {
-                self.spell_sync.active_dirty_since = Some(SpellStamp::NextFrame);
+            self.spell_sync.active_dirty_since = Some(if switched_line {
+                SpellStamp::NextFrame
             } else {
-                self.spell_sync.active_dirty_since = Some(SpellStamp::now(now_ns));
-            }
+                SpellStamp::now(now_ns)
+            });
             return;
         }
 
@@ -382,41 +440,40 @@ impl EditorApp {
         let Some(cfg) = self.spell_sync.cfg.take() else {
             return;
         };
-        let Some(raw_text) = self.shell.doc.effective_event_text(active_idx) else {
+        let (_, _, _, target_raw) = self.active_spell_target(active_idx);
+        let Some(raw_text) = target_raw else {
             self.shell.editbox.spell_errors.clear();
             self.shell.editbox.spell_errors_key = None;
             self.spell_sync.cfg = Some(cfg);
             self.spell_sync.active_key = Some(key);
-            self.spell_sync.active_last_idx = Some(active_idx);
+            self.spell_sync.active_last_idx = Some(spell_key);
             return;
         };
-        let skip_active = self.should_skip_row_spellcheck(active_idx, raw_text);
-        let text_hash = ui_editbox::spell_text_hash(raw_text);
-        if skip_active {
+        let text_hash = ui_editbox::spell_text_hash(&raw_text);
+        if self.should_skip_spell_for_target(edit_second, target_idx, &raw_text) {
             self.shell.editbox.spell_errors.clear();
-            self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
-            self.shell.grid.spell.set_row(active_idx, &[]);
-            self.spell_sync.cfg = Some(cfg);
-            self.spell_sync.active_key = Some(key);
-            self.spell_sync.active_last_idx = Some(active_idx);
-            return;
-        }
-        let spans = self
-            .spellcheck
-            .get_or_queue(active_idx, raw_text, &cfg.lang, 5);
-        let out = &mut self.shell.editbox.spell_errors;
-        out.clear();
-        out.extend(spans.iter().map(to_info));
-        self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
-        // Mirror the exact same checked spans into the active grid row so edit box & grid never disagree.
-        if let Some(disp) = self.shell.grid.row_display_text(active_idx) {
-            let buf = &mut self.spell_sync.span_buf;
-            Self::map_spans_to_display(disp, spans, buf);
-            self.shell.grid.spell.set_row(active_idx, buf);
+            self.shell.editbox.spell_errors_key = Some((target_idx, text_hash));
+            if !edit_second {
+                self.shell.grid.spell.set_row(target_idx, &[]);
+            }
+        } else {
+            let spans = self
+                .spellcheck
+                .get_or_queue(spell_key, &raw_text, &cfg.lang, 5);
+            let out = &mut self.shell.editbox.spell_errors;
+            out.clear();
+            out.extend(spans.iter().map(to_info));
+            self.shell.editbox.spell_errors_key = Some((target_idx, text_hash));
+            // Mirror the exact same checked spans into the active grid row so edit box & grid never disagree.
+            if !edit_second && let Some(disp) = self.shell.grid.row_display_text(target_idx) {
+                let buf = &mut self.spell_sync.span_buf;
+                Self::map_spans_to_display(disp, spans, buf);
+                self.shell.grid.spell.set_row(target_idx, buf);
+            }
         }
         self.spell_sync.cfg = Some(cfg);
         self.spell_sync.active_key = Some(key);
-        self.spell_sync.active_last_idx = Some(active_idx);
+        self.spell_sync.active_last_idx = Some(spell_key);
     }
 
     fn sync_grid_spell(&mut self, active_idx: usize, now_ns: u64) {
@@ -516,7 +573,8 @@ impl EditorApp {
         let mut updated = std::mem::take(&mut self.spell_sync.updated);
         updated.clear();
         let arrived = self.spellcheck.poll_results_collect(&mut updated);
-        let active_arrived = arrived && updated.contains(&active_idx);
+        let active_arrived = arrived
+            && (updated.contains(&active_idx) || updated.contains(&(SECOND_KEY_BASE + active_idx)));
         self.spell_sync.updated = updated;
         self.sync_active_line_spell(active_idx, active_arrived, now_ns);
         self.sync_grid_spell(active_idx, now_ns);

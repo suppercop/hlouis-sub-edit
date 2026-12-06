@@ -2,7 +2,7 @@
 
 Final audit of every bullet in the **In scope** section of `docs/PLAN.md` after Patch 68 (`68a`–`68d`), mapping each item to its implementing crate(s), command/UI entry points, tests, and status (`done` / `partial`).
 
-Native library backends (FFMS2, BestSource, Avisynth, VapourSynth, libass, WASAPI, DirectWrite, LuaJIT) remain behind provider traits in `app-core` / `media` / `render` and are marked `partial (native backend)`.
+Native library backends (FFMS2, BestSource, Avisynth, VapourSynth, libass, WASAPI, DirectWrite, Lua 5.1) remain behind provider traits in `app-core` / `media` / `render` and are marked `partial (native backend)`.
 
 ## 1. Files
 

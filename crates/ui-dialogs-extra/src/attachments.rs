@@ -230,6 +230,29 @@ fn list_attachments_into(script: &ScriptFile, out: &mut Vec<AttachmentEntry>) {
     }
 }
 
+/// Sanitizes an untrusted attachment header filename down to a safe single-component basename.
+#[must_use]
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let base = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed_dots = cleaned.trim_matches(['.', ' ']);
+    if trimmed_dots.is_empty() {
+        "attachment.bin".to_owned()
+    } else {
+        trimmed_dots.to_owned()
+    }
+}
+
 /// Attaches raw bytes under `[Fonts]` or `[Graphics]` inside `script`.
 pub fn attach_bytes(script: &mut ScriptFile, kind: AttachmentKind, filename: &str, bytes: &[u8]) {
     let clean_name: String = filename
@@ -240,6 +263,8 @@ pub fn attach_bytes(script: &mut ScriptFile, kind: AttachmentKind, filename: &st
     if clean_name.is_empty() {
         return;
     }
+    // Replace any existing attachment with the same name so newer versions never become shadowed.
+    while delete_attachment(script, kind, &clean_name) {}
     let header_line = format!("{} {clean_name}", kind.header_prefix());
     let encoded = ass_uuencode(bytes);
     let mut new_lines = Vec::with_capacity(encoded.len() + 1);
@@ -827,7 +852,11 @@ fn render_attachment_list_rows(
             }
             let fg = if sel { sel_text } else { text_fg };
             let y_off = (row_h - name_g.size().y) * 0.5;
-            painter.galley(
+            let name_clip = egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2((rect.min.x + x_size - 4.0).min(rect.max.x), rect.max.y),
+            );
+            painter.with_clip_rect(name_clip).galley(
                 egui::pos2(rect.min.x + 4.0, rect.min.y + y_off),
                 Arc::clone(name_g),
                 fg,
@@ -1049,11 +1078,11 @@ pub fn show_attachments_manager(
                             .get("dlg-pick-extract-attachment")
                             .unwrap_or("Extract Attachment"),
                     )
-                    .set_file_name(&entry.filename)
+                    .set_file_name(sanitize_attachment_filename(&entry.filename))
                     .save_file()
             {
                 match extract_attachment_bytes(script, entry.kind, &entry.filename)
-                    .and_then(|bytes| fs::write(&dest, bytes).map_err(|e| e.to_string()))
+                    .and_then(|bytes| crate::write_bytes_atomic(&dest, &bytes))
                 {
                     Ok(()) => {
                         let dest_str = dest.display().to_string();
@@ -1122,7 +1151,7 @@ pub fn show_attachments_manager(
         }
 
         if let Some(ref msg) = state.status_message {
-            ui.small(msg);
+            ui.add(egui::Label::new(egui::RichText::new(msg).small()).wrap());
         }
 
         action

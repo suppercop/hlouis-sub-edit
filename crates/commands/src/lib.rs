@@ -161,6 +161,59 @@ impl KeyChord {
         self.format_display(true)
     }
 
+    /// Raw packed `(mods << 16) | key_code` representation.
+    #[must_use]
+    pub const fn raw_code(self) -> u32 {
+        self.0
+    }
+
+    fn to_aegisub_parts(self) -> (Vec<&'static str>, String) {
+        let mods = ((self.0 >> 16) & 0xFF) as u8;
+        let code = (self.0 & 0xFFFF) as u16;
+        let mut m = Vec::with_capacity(3);
+        if mods & Self::CTRL != 0 {
+            m.push("Ctrl");
+        }
+        if mods & Self::ALT != 0 {
+            m.push("Alt");
+        }
+        if mods & Self::SHIFT != 0 {
+            m.push("Shift");
+        }
+        let key = if (32..127).contains(&code)
+            && let Ok(b) = u8::try_from(code)
+        {
+            char::from(b).to_string()
+        } else {
+            match code {
+                257 => "Return".to_owned(),
+                258 => "Escape".to_owned(),
+                259 => "Tab".to_owned(),
+                260 => "Back".to_owned(),
+                261 => "Delete".to_owned(),
+                262 => "Insert".to_owned(),
+                263 => "Home".to_owned(),
+                264 => "End".to_owned(),
+                265 => "PageUp".to_owned(),
+                266 => "PageDown".to_owned(),
+                267 => "Left".to_owned(),
+                268 => "Right".to_owned(),
+                269 => "Up".to_owned(),
+                270 => "Down".to_owned(),
+                281..=292 => format!("F{}", code - 280),
+                300..=309 => format!("KP_{}", code - 300),
+                310 => "KP_Enter".to_owned(),
+                311 => "KP_Add".to_owned(),
+                312 => "KP_Subtract".to_owned(),
+                313 => "KP_Multiply".to_owned(),
+                314 => "KP_Divide".to_owned(),
+                315 => "KP_Decimal".to_owned(),
+                _ => "Space".to_owned(),
+            }
+        };
+        (m, key)
+    }
+
     fn format_display(self, vietnamese: bool) -> String {
         let mods = ((self.0 >> 16) & 0xFF) as u8;
         let code = (self.0 & 0xFFFF) as u16;
@@ -640,6 +693,11 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     ),
     (
         HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::CTRL, b'6' as u16),
+        "time/frame/current",
+    ),
+    (
+        HotkeyContext::Default,
         KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'P' as u16),
         "app/command_palette",
     ),
@@ -967,6 +1025,16 @@ impl CommandRegistry {
         self.sync_custom_effective_chord(chord);
     }
 
+    /// Explicitly overwrites `chord` in `context` with `command_id` (from user hotkey editing)
+    /// and prunes any resolved [`HotkeyConflict`] entries for `(context, chord)` (`D-26`).
+    pub fn rebind(&mut self, context: HotkeyContext, chord: KeyChord, command_id: &str) {
+        self.conflicts
+            .retain(|c| !(c.context == context && c.chord == chord));
+        let bindings = self.ensure_custom_bindings();
+        bindings[context as usize].insert(chord, Cow::Owned(command_id.to_owned()));
+        self.sync_custom_effective_chord(chord);
+    }
+
     /// Applies user hotkey overrides imported by `aegisub-config`.
     pub fn apply_aegisub_hotkeys(&mut self, hotkeys: &HotkeySettings) {
         let _ = self.apply_aegisub_hotkeys_counted(hotkeys);
@@ -1135,6 +1203,137 @@ impl CommandRegistry {
         Ok(self.apply_aegisub_hotkeys_counted(&parsed))
     }
 
+    /// Returns `true` if any custom bindings override the default table (`D-10`).
+    #[must_use]
+    pub const fn has_custom_bindings(&self) -> bool {
+        self.custom_bindings.is_some()
+    }
+
+    /// Deterministic hash over custom bindings (0 when using unaltered defaults).
+    #[must_use]
+    pub fn custom_bindings_hash(&self) -> u64 {
+        let Some(ref custom) = self.custom_bindings else {
+            return 0;
+        };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut items: Vec<(usize, u32, &str)> = Vec::new();
+        for (ctx_idx, map) in custom.iter().enumerate() {
+            for (&chord, cmd) in map {
+                items.push((ctx_idx, chord.raw_code(), cmd.as_ref()));
+            }
+        }
+        items.sort_unstable();
+        for (ctx_idx, code, cmd) in items {
+            h ^= ctx_idx as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= u64::from(code);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            for &b in cmd.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Replaces the complete hotkey table from an Aegisub `hotkey.json` snapshot (preserving
+    /// unbindings cleanly across restarts for `D-10`).
+    ///
+    /// # Errors
+    /// Propagates [`aegisub_config::ConfigImportError`] on invalid JSON.
+    pub fn replace_from_aegisub_hotkey_json(
+        &mut self,
+        hotkey_json: &str,
+    ) -> Result<usize, aegisub_config::ConfigImportError> {
+        let parsed = aegisub_config::import_hotkey_json(hotkey_json)?;
+        self.reset_to_defaults();
+        {
+            let bindings = self.ensure_custom_bindings();
+            for m in bindings.iter_mut() {
+                m.clear();
+            }
+        }
+        if let Some(ref mut eff) = self.custom_effective {
+            for m in eff.iter_mut() {
+                m.clear();
+            }
+        }
+        Ok(self.apply_aegisub_hotkeys_counted(&parsed))
+    }
+
+    /// Exports all active bindings in Aegisub `hotkey.json` format (round-trippable by
+    /// [`Self::import_aegisub_hotkey_json`] and [`Self::replace_from_aegisub_hotkey_json`]).
+    #[must_use]
+    pub fn export_aegisub_hotkeys_json(&self) -> String {
+        use std::collections::BTreeMap;
+        use std::fmt::Write as _;
+
+        let mut grouped: BTreeMap<&'static str, BTreeMap<&str, Vec<KeyChord>>> = BTreeMap::new();
+        let ctx_names = [
+            "Always",
+            "Default",
+            "Main Frame",
+            "Subtitle Grid",
+            "Subtitle Edit Box",
+            "Audio",
+            "Video",
+            "Timing",
+            "Karaoke",
+            "Styling Assistant",
+        ];
+        if let Some(ref custom) = self.custom_bindings {
+            for (idx, map) in custom.iter().enumerate() {
+                let ctx_map = grouped.entry(ctx_names[idx]).or_default();
+                for (&chord, cmd) in map {
+                    ctx_map.entry(cmd.as_ref()).or_default().push(chord);
+                }
+            }
+        } else {
+            for (idx, map) in default_bindings().iter().enumerate() {
+                let ctx_map = grouped.entry(ctx_names[idx]).or_default();
+                for (&chord, &cmd) in map {
+                    ctx_map.entry(cmd).or_default().push(chord);
+                }
+            }
+        }
+
+        let mut out = String::from("{\n");
+        let mut first_ctx = true;
+        for (ctx_name, cmd_map) in grouped {
+            if !first_ctx {
+                out.push_str(",\n");
+            }
+            first_ctx = false;
+            let _ = writeln!(out, "  \"{}\": {{", escape_json_str(ctx_name));
+            let total_cmds = cmd_map.len();
+            for (ci, (cmd, mut chords)) in cmd_map.into_iter().enumerate() {
+                chords.sort_by_key(|c| c.raw_code());
+                let _ = write!(out, "    \"{}\": [", escape_json_str(cmd));
+                for (ki, chord) in chords.iter().enumerate() {
+                    let (mods, key) = chord.to_aegisub_parts();
+                    if ki > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("{\"modifiers\": [");
+                    for (mi, m) in mods.iter().enumerate() {
+                        if mi > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "\"{m}\"");
+                    }
+                    let _ = write!(out, "], \"key\": \"{}\"}}", escape_json_str(&key));
+                }
+                let comma = if ci + 1 < total_cmds { "," } else { "" };
+                let _ = writeln!(out, "]{comma}");
+            }
+            out.push_str("  }");
+        }
+        out.push_str("\n}\n");
+        out
+    }
+
     /// Exports all active bindings to a deterministic JSON string grouped by Aegisub context.
     #[must_use]
     pub fn export_hotkeys_json(&self) -> String {
@@ -1275,8 +1474,13 @@ pub fn default_menus() -> Vec<MenuGroup> {
             items: vec![
                 MenuItem::Command("time/shift"),
                 MenuItem::Command("tool/timing_processor"),
+                MenuItem::Command("tool/kanji_timer"),
                 MenuItem::Separator,
+                MenuItem::Command("time/snap/start_video"),
+                MenuItem::Command("time/snap/end_video"),
                 MenuItem::Command("time/snap/scene"),
+                MenuItem::Command("time/frame/current"),
+                MenuItem::Separator,
                 MenuItem::Command("time/continuous/start"),
                 MenuItem::Command("time/continuous/end"),
                 MenuItem::Command("timing/jump_to_next_speech"),
@@ -1734,5 +1938,29 @@ mod tests {
         }
         assert!(reg.get("tool/styling_assistant").is_some());
         assert!(reg.get("tool/translation_assistant").is_some());
+        assert!(reg.get("tool/kanji_timer").is_some());
+    }
+
+    #[test]
+    fn rebind_overwrites_chord_and_prunes_stale_conflicts() {
+        let mut reg = CommandRegistry::new_default();
+        let k = KeyChord::from_parts(KeyChord::ALT, "Z").expect("Alt+Z");
+        reg.bind(HotkeyContext::Video, k, "cmd/a");
+        reg.bind(HotkeyContext::Video, k, "cmd/b");
+        assert!(
+            reg.conflicts()
+                .iter()
+                .any(|c| c.context == HotkeyContext::Video && c.chord == k)
+        );
+        reg.rebind(HotkeyContext::Video, k, "cmd/c");
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::Video, k),
+            Some("cmd/c")
+        );
+        assert!(
+            !reg.conflicts()
+                .iter()
+                .any(|c| c.context == HotkeyContext::Video && c.chord == k)
+        );
     }
 }

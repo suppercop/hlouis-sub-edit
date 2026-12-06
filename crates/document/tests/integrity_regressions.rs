@@ -117,7 +117,8 @@ fn undo_descs_trimmed_on_budget_eviction_and_fold_sync_flushes_amend() {
         start: 0,
         end: 1,
         collapsed: false,
-    }]);
+    }])
+    .expect("sync folds");
     doc.flush_amend().expect("flush");
     assert_eq!(extract_folds(doc.script()).len(), 1);
     assert!(

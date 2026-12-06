@@ -1,6 +1,6 @@
-//! Unified Futuristic Sci-Fi / Cyber-HUD vector icon atlas covering all `File`, `Edit`, and
-//! `Subtitle` dropdown menu items, rasterized lazily per `(theme_rev, slot_px)` from
-//! [`theme::Palette`] tokens (zero hard-coded colors, crisp at 100%–200% DPI).
+//! Unified Futuristic Sci-Fi / Cyber-HUD vector icon atlas covering `File`, `Edit`,
+//! `Subtitle`, and `Timing` dropdown menu items, rasterized lazily per `(theme_rev, slot_px)`
+//! from [`theme::Palette`] tokens (zero hard-coded colors, crisp at 100%–200% DPI).
 
 use crate::file_icons::{
     FileMenuIcon, IconColors, draw_chamfer_sheet, draw_hud_brackets, draw_modern_toolbar_file_icon,
@@ -11,9 +11,9 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use theme::Palette;
 
 /// Number of icons in [`MenuIcon`].
-pub const MENU_ICON_COUNT: usize = 40;
+pub const MENU_ICON_COUNT: usize = 52;
 
-/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), and `Subtitle` (25..40).
+/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), and `Timing` (44..52).
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenuIcon {
@@ -44,7 +44,7 @@ pub enum MenuIcon {
     SelectByStyleQuick = 22,
     CleanWhitespace = 23,
     AutoSave = 24,
-    // Subtitle (12)
+    // Subtitle (19)
     StylesManager = 25,
     StylingAssistant = 26,
     TranslationAssistant = 27,
@@ -60,10 +60,23 @@ pub enum MenuIcon {
     SelectLines = 37,
     ArrangeLines = 38,
     SecondSubTools = 39,
+    SecondSubSave = 40,
+    SecondSubCopyText = 41,
+    SecondSubApplyTimingToMain = 42,
+    SecondSubApplyMainToSecond = 43,
+    // Timing (8)
+    ShiftTimes = 44,
+    TimingPostProcessor = 45,
+    KanjiTimer = 46,
+    SnapStartToVideo = 47,
+    SnapEndToVideo = 48,
+    SnapToScene = 49,
+    ShiftToCurrentFrame = 50,
+    JumpToNextSpeech = 51,
 }
 
 impl MenuIcon {
-    /// All 40 menu icons in atlas slot order.
+    /// All 52 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,
         Self::OpenSubtitles,
@@ -105,6 +118,18 @@ impl MenuIcon {
         Self::SelectLines,
         Self::ArrangeLines,
         Self::SecondSubTools,
+        Self::SecondSubSave,
+        Self::SecondSubCopyText,
+        Self::SecondSubApplyTimingToMain,
+        Self::SecondSubApplyMainToSecond,
+        Self::ShiftTimes,
+        Self::TimingPostProcessor,
+        Self::KanjiTimer,
+        Self::SnapStartToVideo,
+        Self::SnapEndToVideo,
+        Self::SnapToScene,
+        Self::ShiftToCurrentFrame,
+        Self::JumpToNextSpeech,
     ];
 
     /// Atlas slot index (`0..MENU_ICON_COUNT`).
@@ -211,6 +236,18 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::SelectLines => draw_select_lines(slot, &c),
         MenuIcon::ArrangeLines => draw_arrange_lines(slot, &c),
         MenuIcon::SecondSubTools => draw_second_sub_tools(slot, &c),
+        MenuIcon::SecondSubSave => draw_second_sub_save(slot, &c),
+        MenuIcon::SecondSubCopyText => draw_second_sub_copy_text(slot, &c),
+        MenuIcon::SecondSubApplyTimingToMain => draw_second_sub_apply_timing_to_main(slot, &c),
+        MenuIcon::SecondSubApplyMainToSecond => draw_second_sub_apply_main_to_second(slot, &c),
+        MenuIcon::ShiftTimes => draw_shift_times(slot, &c),
+        MenuIcon::TimingPostProcessor => draw_tpp(slot, &c),
+        MenuIcon::KanjiTimer => draw_kanji_timer(slot, &c),
+        MenuIcon::SnapStartToVideo => draw_snap_start_to_video(slot, &c),
+        MenuIcon::SnapEndToVideo => draw_snap_end_to_video(slot, &c),
+        MenuIcon::SnapToScene => draw_snap_to_scene(slot, &c),
+        MenuIcon::ShiftToCurrentFrame => draw_shift_to_current_frame(slot, &c),
+        MenuIcon::JumpToNextSpeech => draw_jump_to_next_speech(slot, &c),
         _ => {}
     }
 }
@@ -486,6 +523,133 @@ fn draw_second_sub_tools(s: &mut IconSlot<'_>, c: &IconColors) {
     s.fill_circle(11.8, 11.4, 2.8, c.panel_fill);
     s.stroke_circle(11.8, 11.4, 2.6, 1.1, c.cyber);
     s.fill_circle(11.8, 11.4, 1.0, c.fg);
+}
+
+fn draw_second_sub_save(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Muted main subtitle track header + chamfered save cartridge below
+    s.stroke_rect(2.0, 2.0, 12.0, 5.2, 0.5, 0.95, c.muted);
+    draw_chamfer_sheet(
+        s,
+        [2.6, 6.2, 13.8, 14.2],
+        2.0,
+        c.panel_fill,
+        c.fg,
+        c.cyber_fill,
+    );
+    s.fill_rect(5.0, 6.8, 9.6, 9.4, 0.3, c.cyber_fill);
+    s.fill_circle(8.2, 11.8, 1.4, c.cyber);
+}
+
+fn draw_second_sub_copy_text(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Upper main card + lower second-sub card + upward text transfer chevron
+    s.stroke_rect(2.0, 2.0, 10.6, 6.4, 0.7, 1.05, c.fg);
+    s.line(3.6, 4.2, 8.8, 4.2, 1.05, c.fg);
+    s.fill_rect(2.0, 9.6, 10.6, 14.0, 0.7, c.cyber_fill);
+    s.stroke_rect(2.0, 9.6, 10.6, 14.0, 0.7, 1.0, c.cyber);
+    s.line(12.8, 12.6, 12.8, 4.6, 1.35, c.cyber);
+    s.fill_tri([12.8, 2.4], [10.4, 5.8], [15.0, 5.8], c.cyber);
+}
+
+fn draw_second_sub_apply_timing_to_main(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Twin horizontal interval bars + upward cyan timing sync vector
+    s.line(2.2, 4.0, 9.4, 4.0, 1.5, c.fg);
+    s.fill_circle(2.2, 4.0, 1.2, c.fg);
+    s.fill_circle(9.4, 4.0, 1.2, c.fg);
+    s.line(2.2, 12.0, 9.4, 12.0, 1.5, c.cyber);
+    s.fill_circle(2.2, 12.0, 1.2, c.cyber);
+    s.fill_circle(9.4, 12.0, 1.2, c.cyber);
+    s.line(12.6, 11.8, 12.6, 4.8, 1.3, c.cyber);
+    s.fill_tri([12.6, 2.6], [10.4, 5.8], [14.8, 5.8], c.cyber);
+}
+
+fn draw_second_sub_apply_main_to_second(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Twin horizontal interval bars + downward cyan timing sync vector
+    s.line(2.2, 4.0, 9.4, 4.0, 1.5, c.cyber);
+    s.fill_circle(2.2, 4.0, 1.2, c.cyber);
+    s.fill_circle(9.4, 4.0, 1.2, c.cyber);
+    s.line(2.2, 12.0, 9.4, 12.0, 1.5, c.fg);
+    s.fill_circle(2.2, 12.0, 1.2, c.fg);
+    s.fill_circle(9.4, 12.0, 1.2, c.fg);
+    s.line(12.6, 4.2, 12.6, 11.4, 1.3, c.cyber);
+    s.fill_tri([12.6, 13.6], [10.4, 10.2], [14.8, 10.2], c.cyber);
+}
+
+fn draw_shift_times(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Chamfered cyber clock face + right shift delta vector
+    s.fill_circle(6.8, 7.6, 4.6, c.panel_fill);
+    s.stroke_circle(6.8, 7.6, 4.6, 1.15, c.fg);
+    s.line(6.8, 7.6, 6.8, 4.4, 1.2, c.cyber);
+    s.line(6.8, 7.6, 9.4, 7.6, 1.2, c.fg);
+    s.line(8.8, 12.8, 13.6, 12.8, 1.35, c.cyber);
+    s.fill_tri([14.6, 12.8], [11.8, 10.6], [11.8, 14.8], c.cyber);
+}
+
+fn draw_tpp(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Three precision timing post-processor rails + cyan calibration nodes
+    for (y, node_x) in [(3.8, 5.2), (8.0, 10.8), (12.2, 6.8)] {
+        s.line(2.2, y, 13.8, y, 1.1, c.muted);
+        s.fill_circle(node_x, y, 1.7, c.cyber);
+        s.stroke_circle(node_x, y, 1.7, 0.85, c.fg);
+    }
+}
+
+fn draw_kanji_timer(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Stylized kanji cross/gate left + linked karaoke timing pulse right
+    draw_hud_brackets(s, [1.8, 2.2, 14.2, 13.8], 2.2, 1.0, c.muted);
+    s.line(3.2, 5.4, 8.2, 5.4, 1.25, c.fg);
+    s.line(5.7, 3.2, 5.7, 12.6, 1.25, c.fg);
+    s.line(3.4, 9.2, 8.0, 9.2, 1.1, c.cyber);
+    // Right timing link nodes
+    s.fill_rect(9.4, 4.2, 12.8, 6.8, 0.5, c.cyber_fill);
+    s.stroke_rect(9.4, 4.2, 12.8, 6.8, 0.5, 0.95, c.cyber);
+    s.fill_rect(9.4, 9.2, 12.8, 11.8, 0.5, c.panel_fill);
+    s.stroke_rect(9.4, 9.2, 12.8, 11.8, 0.5, 0.95, c.fg);
+}
+
+fn draw_snap_start_to_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Solid video frame boundary bar on left + leftward snap chevron
+    s.line(3.0, 2.4, 3.0, 13.6, 1.85, c.fg);
+    s.fill_rect(10.0, 4.6, 14.0, 11.4, 0.7, c.cyber_fill);
+    s.stroke_rect(10.0, 4.6, 14.0, 11.4, 0.7, 1.0, c.cyber);
+    s.line(9.6, 8.0, 5.2, 8.0, 1.35, c.cyber);
+    s.fill_tri([4.0, 8.0], [7.2, 5.4], [7.2, 10.6], c.cyber);
+}
+
+fn draw_snap_end_to_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Solid video frame boundary bar on right + rightward snap chevron
+    s.line(13.0, 2.4, 13.0, 13.6, 1.85, c.fg);
+    s.fill_rect(2.0, 4.6, 6.0, 11.4, 0.7, c.cyber_fill);
+    s.stroke_rect(2.0, 4.6, 6.0, 11.4, 0.7, 1.0, c.cyber);
+    s.line(6.4, 8.0, 10.8, 8.0, 1.35, c.cyber);
+    s.fill_tri([12.0, 8.0], [8.8, 5.4], [8.8, 10.6], c.cyber);
+}
+
+fn draw_snap_to_scene(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Keyframe diamond core + clamping snap gates on left & right
+    s.line(2.4, 3.0, 2.4, 13.0, 1.35, c.fg);
+    s.line(13.6, 3.0, 13.6, 13.0, 1.35, c.fg);
+    s.fill_tri([8.0, 3.4], [4.6, 8.0], [8.0, 8.0], c.cyber);
+    s.fill_tri([8.0, 3.4], [11.4, 8.0], [8.0, 8.0], c.cyber_fill);
+    s.fill_tri([8.0, 12.6], [4.6, 8.0], [11.4, 8.0], c.cyber);
+}
+
+fn draw_shift_to_current_frame(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Centered video frame reticle + converging arrows onto current frame bar
+    s.line(8.0, 2.2, 8.0, 13.8, 1.7, c.cyber);
+    s.line(2.0, 8.0, 5.4, 8.0, 1.2, c.fg);
+    s.fill_tri([6.4, 8.0], [4.0, 5.8], [4.0, 10.2], c.fg);
+    s.line(14.0, 8.0, 10.6, 8.0, 1.2, c.fg);
+    s.fill_tri([9.6, 8.0], [12.0, 5.8], [12.0, 10.2], c.fg);
+}
+
+fn draw_jump_to_next_speech(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Speech waveform pulse left + crisp cyan jump arrow onto next voice gate
+    s.line(2.6, 10.2, 2.6, 5.8, 1.25, c.muted);
+    s.line(4.8, 12.4, 4.8, 3.6, 1.35, c.fg);
+    s.line(7.0, 10.8, 7.0, 5.2, 1.25, c.cyber);
+    s.line(9.2, 8.0, 12.2, 8.0, 1.35, c.cyber);
+    s.fill_tri([14.0, 8.0], [10.8, 5.2], [10.8, 10.8], c.cyber);
+    s.line(14.2, 3.4, 14.2, 12.6, 1.2, c.fg);
 }
 
 #[cfg(test)]

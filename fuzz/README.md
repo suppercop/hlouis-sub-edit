@@ -17,6 +17,10 @@ Standalone `cargo-fuzz` / libFuzzer workspace excluded from the main Cargo works
 | `fuzz_syntax_highlight` | `syntax-highlight` (override tokenizer, incremental `re_tokenize_edit`, grid formatter) |
 | `fuzz_visual_tools` | `visual-tools` (vector clip parser, `b`/`s` conversions, `\move`, tag upsert) |
 | `fuzz_template_doctor` | `template-doctor` (ASS/template/Lua 5.1 linter + idempotent `fix_all_safe`) |
+| `fuzz_subtitle_formats` | `subtitle-formats` (ASS, SSA, SRT, MicroDVD, TXT, TTXT, WebVTT readers/writers) |
+| `fuzz_spellcheck` | `spellcheck` (Hunspell `.aff`/`.dic` parser, tokenizer, tone conversion) |
+| `fuzz_perf_metrics` | `perf-metrics` (flat ceilings JSON parser) |
+| `fuzz_dialogs_model` | `dialogs-model` (dialog state/history JSON persistence) |
 
 ## Quick Smoke Test (Stable Rust — Linux or Windows)
 

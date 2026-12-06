@@ -11,7 +11,7 @@ use egui::{ComboBox, DragValue, RichText, ScrollArea, TextEdit, Ui, Vec2};
 use i18n_catalog::Catalog;
 use theme::Palette;
 use ui_theme::rgba;
-use version_check::{SemVer, UpdateDialogState, UpdateStatus};
+use version_check::{SemVer, SemVerWithPre, UpdateDialogState, UpdateStatus};
 
 const FPS_PRESETS: [(&str, f64); 8] = [
     ("23.976 (24000/1001)", 24_000.0 / 1_001.0),
@@ -87,7 +87,9 @@ pub struct FrameCheckDialogState {
     pub checked_boundaries: usize,
     pub mismatches: Vec<FrameCheckRow>,
     pub error: Option<String>,
-    summary_cache_key: Option<(usize, usize, i18n_catalog::Locale)>,
+    pub generation: u64,
+    summary_cache_key: Option<(u64, usize, usize, i18n_catalog::Locale)>,
+    row_cache_key: Option<(u64, usize)>,
     summary_buf: String,
     row_line_bufs: Vec<String>,
     row_frame_bufs: Vec<String>,
@@ -109,7 +111,7 @@ impl PartialEq for FrameCheckDialogState {
 /// opt-in and asynchronous off the UI thread.
 #[derive(Debug, Clone)]
 pub struct UpdateCheckerUiState {
-    pub current: SemVer,
+    pub current: SemVerWithPre,
     pub dialog: UpdateDialogState,
     pub checking: bool,
     current_str: String,
@@ -118,10 +120,13 @@ pub struct UpdateCheckerUiState {
 
 impl Default for UpdateCheckerUiState {
     fn default() -> Self {
-        let current = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer {
-            major: 0,
-            minor: 1,
-            patch: 0,
+        let current = SemVerWithPre::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVerWithPre {
+            core: SemVer {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
+            is_prerelease: false,
         });
         let current_str = current.to_string();
         Self {
@@ -450,7 +455,12 @@ pub(crate) fn show_transform_framerate_dialog(
 fn sync_frame_check_cache(fc: &mut FrameCheckDialogState, catalog: &Catalog) {
     use std::fmt::Write as _;
 
-    let sum_key = (fc.checked_boundaries, fc.mismatches.len(), catalog.locale());
+    let sum_key = (
+        fc.generation,
+        fc.checked_boundaries,
+        fc.mismatches.len(),
+        catalog.locale(),
+    );
     if fc.summary_cache_key != Some(sum_key) {
         let mut cnt_buf = [0u8; 24];
         let cnt_str = {
@@ -492,13 +502,15 @@ fn sync_frame_check_cache(fc: &mut FrameCheckDialogState, catalog: &Catalog) {
         }
         fc.summary_cache_key = Some(sum_key);
     }
-    if fc.row_line_bufs.len() != fc.mismatches.len() {
+    let row_key = (fc.generation, fc.mismatches.len());
+    if fc.row_cache_key != Some(row_key) || fc.row_line_bufs.len() != fc.mismatches.len() {
         fc.row_line_bufs.clear();
         fc.row_frame_bufs.clear();
         for row in &fc.mismatches {
             fc.row_line_bufs.push(row.line_num.to_string());
             fc.row_frame_bufs.push(row.frame.to_string());
         }
+        fc.row_cache_key = Some(row_key);
     }
 }
 
@@ -722,4 +734,38 @@ pub(crate) fn show_update_checker_dialog(
         out = Some(DialogAction::Close);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i18n_catalog::{Catalog, Locale};
+
+    #[test]
+    fn frame_check_cache_invalidates_when_generation_changes_with_equal_len() {
+        let cat = Catalog::for_locale(Locale::En);
+        let mut fc = FrameCheckDialogState {
+            video_loaded: true,
+            has_run: true,
+            checked_boundaries: 4,
+            generation: 1,
+            mismatches: vec![FrameCheckRow {
+                line_num: 1,
+                boundary: "start".to_owned(),
+                frame: 12,
+                verdict: "off".to_owned(),
+            }],
+            ..Default::default()
+        };
+        sync_frame_check_cache(&mut fc, &cat);
+        assert_eq!(fc.row_line_bufs, vec!["1"]);
+        assert_eq!(fc.row_frame_bufs, vec!["12"]);
+
+        fc.generation = 2;
+        fc.mismatches[0].line_num = 7;
+        fc.mismatches[0].frame = 99;
+        sync_frame_check_cache(&mut fc, &cat);
+        assert_eq!(fc.row_line_bufs, vec!["7"]);
+        assert_eq!(fc.row_frame_bufs, vec!["99"]);
+    }
 }

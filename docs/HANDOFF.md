@@ -30,7 +30,7 @@ Tài liệu cho **Claude đang giữ vai trò điều hành** dự án `hlouis-s
   - `gemini-4-hydrogen-high` cho việc lặt vặt (rebase, sửa CI, docs).
 - Agent chạy theo lượt: **không gửi tin nhắn giữa chừng được**. Đề bài lượt kế tiếp soạn sẵn trong file `prompt-*.txt`, khởi chạy bằng `agy -c` khi lượt trước xong.
 - **Không chuyển nhánh trong thư mục mà agent đang làm.** Muốn kiểm tra thì dùng `git worktree` riêng.
-- Thư viện native (FFmpeg 9.0.2, FFMS2, libass) đã build sẵn trong `.native\` của repo; chép sang worktree mới thay vì build lại (mất khoảng 30 phút).
+- Thư viện native (`FFmpeg n9.1`, `FFMS2`, `libass`, `BestSource` built from source) được fetch bằng `scripts/fetch-native.ps1` vào `HLOUIS_NATIVE_DIR` ngoài worktree thay vì build lại từ đầu.
 
 ## Quy trình nghiệm thu một PR
 

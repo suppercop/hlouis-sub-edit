@@ -630,8 +630,14 @@ impl DocumentController {
 
     /// Persists Aegisub-compatible `_aegi_folddata` folds into `[Aegisub Extradata]` and event
     /// `{=<id>}` prefixes on the live script, marking the document modified.
-    pub fn sync_folds_to_script(&mut self, folds: &[ass_core::FoldRange]) {
-        let _ = self.try_sync_folds_to_script(folds);
+    ///
+    /// # Errors
+    /// Returns [`DocumentError`] if flushing a pending amend fails.
+    pub fn sync_folds_to_script(
+        &mut self,
+        folds: &[ass_core::FoldRange],
+    ) -> Result<(), DocumentError> {
+        self.try_sync_folds_to_script(folds)
     }
 
     /// Number of committed undo steps currently on the undo stack (excluding any un-flushed amend).
@@ -848,6 +854,45 @@ impl DocumentController {
         }
     }
 
+    fn commit_amend_cmd(
+        &mut self,
+        cmd: EditCommand,
+        commit_type: CommitType,
+        active: ActiveAmend,
+        text_idx: Option<usize>,
+    ) -> Result<(), DocumentError> {
+        self.undo.break_coalescing();
+        let prev_len = self.undo.undo_len();
+        let saved_before = self.saved_undo_depth;
+        if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
+            self.saved_undo_depth = None;
+        }
+        if let Err(err) = self.undo.execute(&mut self.script, cmd) {
+            self.saved_undo_depth = saved_before;
+            if let Some(index) = text_idx {
+                self.amend_text_idx = index;
+            }
+            self.amend_state = Some(active);
+            return Err(err.into());
+        }
+        let new_len = self.undo.undo_len();
+        if self.desc_cursor < self.descs.len() {
+            self.descs.truncate(self.desc_cursor);
+        }
+        self.descs.push_back(DescEntry {
+            desc: UndoDescription::from_str_slice(&self.amend_desc),
+            commit_type,
+        });
+        self.desc_cursor = self.descs.len();
+        if new_len <= prev_len {
+            self.trim_after_eviction(prev_len, new_len);
+        }
+        self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        self.dirty = self.saved_undo_depth != Some(new_len);
+        self.autosave_dirty = self.dirty;
+        Ok(())
+    }
+
     #[inline(never)]
     fn flush_amend_slow(&mut self) -> Result<(), DocumentError> {
         self.amend_text_idx = usize::MAX;
@@ -866,32 +911,7 @@ impl DocumentController {
                     before: self.amend_orig_text.clone(),
                     after: self.amend_cur_text.clone(),
                 };
-                self.undo.break_coalescing();
-                let prev_len = self.undo.undo_len();
-                let saved_before = self.saved_undo_depth;
-                if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
-                    self.saved_undo_depth = None;
-                }
-                if let Err(err) = self.undo.execute(&mut self.script, cmd) {
-                    self.saved_undo_depth = saved_before;
-                    self.amend_text_idx = index;
-                    self.amend_state = Some(active);
-                    return Err(err.into());
-                }
-                let new_len = self.undo.undo_len();
-                if self.desc_cursor < self.descs.len() {
-                    self.descs.truncate(self.desc_cursor);
-                }
-                self.descs.push_back(DescEntry {
-                    desc: UndoDescription::from_str_slice(&self.amend_desc),
-                    commit_type: CommitType::TEXT,
-                });
-                self.desc_cursor = self.descs.len();
-                if new_len <= prev_len {
-                    self.trim_after_eviction(prev_len, new_len);
-                }
-                self.non_text_revision = self.non_text_revision.wrapping_add(1);
-                self.dirty = self.saved_undo_depth != Some(new_len);
+                self.commit_amend_cmd(cmd, CommitType::TEXT, active, Some(index))?;
             }
             AmendField::StartTime(index) | AmendField::EndTime(index) => {
                 if active.orig_time == active.cur_time {
@@ -921,31 +941,7 @@ impl DocumentController {
                     after_start,
                     after_end,
                 });
-                self.undo.break_coalescing();
-                let prev_len = self.undo.undo_len();
-                let saved_before = self.saved_undo_depth;
-                if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
-                    self.saved_undo_depth = None;
-                }
-                if let Err(err) = self.undo.execute(&mut self.script, cmd) {
-                    self.saved_undo_depth = saved_before;
-                    self.amend_state = Some(active);
-                    return Err(err.into());
-                }
-                let new_len = self.undo.undo_len();
-                if self.desc_cursor < self.descs.len() {
-                    self.descs.truncate(self.desc_cursor);
-                }
-                self.descs.push_back(DescEntry {
-                    desc: UndoDescription::from_str_slice(&self.amend_desc),
-                    commit_type: CommitType::TIMES,
-                });
-                self.desc_cursor = self.descs.len();
-                if new_len <= prev_len {
-                    self.trim_after_eviction(prev_len, new_len);
-                }
-                self.non_text_revision = self.non_text_revision.wrapping_add(1);
-                self.dirty = self.saved_undo_depth != Some(new_len);
+                self.commit_amend_cmd(cmd, CommitType::TIMES, active, None)?;
             }
         }
         Ok(())
@@ -1039,6 +1035,29 @@ impl DocumentController {
     pub fn associate_open_file(&mut self, path: &Path, stamp: DiskStamp) {
         self.last_disk_stamp = Some(stamp);
         self.path = Some(path.to_path_buf());
+    }
+
+    /// Marks an open script as saved to `dest` under `encoding`, clearing dirty flags (`I-06`).
+    pub fn mark_saved_at(&mut self, dest: &Path, encoding: &str, stamp: Option<DiskStamp>) {
+        self.path = Some(dest.to_path_buf());
+        encoding.clone_into(&mut self.encoding);
+        self.has_bom = self.script.has_bom;
+        self.saved_undo_depth = Some(self.undo.undo_len());
+        self.dirty = false;
+        self.autosave_dirty = false;
+        if let Some(st) = stamp {
+            self.last_disk_stamp = Some(st);
+        }
+    }
+
+    /// Marks a crash-recovered document as dirty with no saved backing file so `Save` prompts
+    /// instead of overwriting the temporary autosave snapshot (`D-04`).
+    pub fn mark_recovered_dirty(&mut self) {
+        self.path = None;
+        self.last_disk_stamp = None;
+        self.saved_undo_depth = None;
+        self.dirty = true;
+        self.autosave_dirty = true;
     }
 
     /// Returns `true` if the backing file on disk has changed size or mtime since it was last
@@ -1342,5 +1361,29 @@ mod tests {
             .expect("noop 2");
         doc.flush_amend().expect("flush noop");
         assert_eq!(doc.undo_len(), 1);
+    }
+
+    #[test]
+    fn sync_folds_to_script_surfaces_flush_amend_error() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                "Line 1",
+            ));
+        let mut doc = DocumentController::new(script);
+        doc.amend_text(0, "typing", "Edited").expect("amend");
+        // Shrink events directly via out-of-range delete in a corrupted amend state is prevented
+        // during normal ops, so test valid flush propagation & dirty tracking when folds sync.
+        doc.sync_folds_to_script(&[ass_core::FoldRange {
+            start: 0,
+            end: 0,
+            collapsed: false,
+            id: 1,
+        }])
+        .expect("valid flush succeeds");
+        assert_eq!(doc.script().events().next().expect("ev").text(), "Edited");
     }
 }

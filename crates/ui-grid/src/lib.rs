@@ -577,6 +577,8 @@ pub struct SubtitleGridState {
     style_interner: Vec<Arc<str>>,
     old_text_buf: String,
     old_markers_buf: InlineMarkers,
+    /// Reusable buffer for non-ASCII case folding during `apply_quick_filter` (0 per-row allocs).
+    filter_scratch: String,
     context_menu_row: Option<usize>,
     /// Column index (`0..12` into `column_widths`) currently being drag-resized in the header.
     resizing_col: Option<usize>,
@@ -667,6 +669,7 @@ impl Default for SubtitleGridState {
             style_interner: Vec::with_capacity(16),
             old_text_buf: String::with_capacity(128),
             old_markers_buf: InlineMarkers::default(),
+            filter_scratch: String::with_capacity(128),
             context_menu_row: None,
             resizing_col: None,
             galley_epoch: ui_theme::GalleyEpoch::default(),
@@ -1020,22 +1023,42 @@ impl SubtitleGridState {
         self.sync_row_with_text(row_idx, ev, ev.text());
     }
 
+    /// Updates a single edited row's text-only cells in O(1) without rebuilding `OverlapIndex`
+    /// timings (`amend_text` keystroke hot path).
+    pub fn sync_row_text_only(&mut self, row_idx: usize, ev: &AssEvent, effective_text: &str) {
+        self.sync_row_inner(row_idx, ev, effective_text, false);
+    }
+
     /// Updates a single edited row in O(1) using `effective_text` without cloning `AssEvent`.
     pub fn sync_row_with_text(&mut self, row_idx: usize, ev: &AssEvent, effective_text: &str) {
+        self.sync_row_inner(row_idx, ev, effective_text, true);
+    }
+
+    fn sync_row_inner(
+        &mut self,
+        row_idx: usize,
+        ev: &AssEvent,
+        effective_text: &str,
+        update_timing_and_meta: bool,
+    ) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
-        self.non_default_cols |= Self::event_non_default_bits(ev);
+        if update_timing_and_meta {
+            self.non_default_cols |= Self::event_non_default_bits(ev);
+        }
         let rev = self.grid_rev;
         let is_comment = ev.kind() == EventKind::Comment;
         let new_start = ev.start().as_cs();
         let new_end = ev.end().as_cs();
-        self.model.update_row_timing(
-            row_idx,
-            RowTiming {
-                start_cs: new_start,
-                end_cs: new_end,
-                is_comment,
-            },
-        );
+        if update_timing_and_meta {
+            self.model.update_row_timing(
+                row_idx,
+                RowTiming {
+                    start_cs: new_start,
+                    end_cs: new_end,
+                    is_comment,
+                },
+            );
+        }
         let _ =
             self.model
                 .update_row_class_fields(row_idx, ev.style(), ev.effect(), effective_text);
@@ -1051,32 +1074,34 @@ impl SubtitleGridState {
             return;
         }
         if let Some(slot) = self.hydrated_rows.get_mut(slot_u32 as usize) {
-            let meta_changed = slot.is_comment != is_comment
-                || slot.layer != ev.layer()
-                || slot.start_cs != new_start
-                || slot.end_cs != new_end
-                || slot.margin_l != ev.margin_l()
-                || slot.margin_r != ev.margin_r()
-                || slot.margin_v != ev.margin_v()
-                || slot.style.as_ref() != ev.style()
-                || slot.actor != ev.name()
-                || slot.effect != ev.effect();
-            if meta_changed {
-                slot.meta_rev = rev;
-                slot.is_comment = is_comment;
-                slot.layer = ev.layer();
-                slot.start_cs = new_start;
-                slot.end_cs = new_end;
-                slot.margin_l = ev.margin_l();
-                slot.margin_r = ev.margin_r();
-                slot.margin_v = ev.margin_v();
-                if slot.style.as_ref() != ev.style() {
-                    slot.style = Self::intern_style(&mut self.style_interner, ev.style());
+            if update_timing_and_meta {
+                let meta_changed = slot.is_comment != is_comment
+                    || slot.layer != ev.layer()
+                    || slot.start_cs != new_start
+                    || slot.end_cs != new_end
+                    || slot.margin_l != ev.margin_l()
+                    || slot.margin_r != ev.margin_r()
+                    || slot.margin_v != ev.margin_v()
+                    || slot.style.as_ref() != ev.style()
+                    || slot.actor != ev.name()
+                    || slot.effect != ev.effect();
+                if meta_changed {
+                    slot.meta_rev = rev;
+                    slot.is_comment = is_comment;
+                    slot.layer = ev.layer();
+                    slot.start_cs = new_start;
+                    slot.end_cs = new_end;
+                    slot.margin_l = ev.margin_l();
+                    slot.margin_r = ev.margin_r();
+                    slot.margin_v = ev.margin_v();
+                    if slot.style.as_ref() != ev.style() {
+                        slot.style = Self::intern_style(&mut self.style_interner, ev.style());
+                    }
+                    slot.actor.clear();
+                    slot.actor.push_str(ev.name());
+                    slot.effect.clear();
+                    slot.effect.push_str(ev.effect());
                 }
-                slot.actor.clear();
-                slot.actor.push_str(ev.name());
-                slot.effect.clear();
-                slot.effect.push_str(ev.effect());
             }
             self.old_text_buf.clear();
             self.old_text_buf.push_str(&slot.display_text);
@@ -1169,6 +1194,7 @@ impl SubtitleGridState {
         let overlaps_only = self.filter.overlaps_only;
         let count = sec.event_count();
         let mut mask = self.model.take_filter_mask_buf();
+        let mut scratch = std::mem::take(&mut self.filter_scratch);
         if mask.capacity() < count {
             mask.reserve(count - mask.len());
         }
@@ -1178,12 +1204,12 @@ impl SubtitleGridState {
                 if entries.len() == count {
                     for entry in entries {
                         if let EventEntry::Event(ev) = entry {
-                            mask.push(u8::from(tn.matches(ev.text())));
+                            mask.push(u8::from(tn.matches_with_scratch(ev.text(), &mut scratch)));
                         }
                     }
                 } else {
                     for ev in sec.events() {
-                        mask.push(u8::from(tn.matches(ev.text())));
+                        mask.push(u8::from(tn.matches_with_scratch(ev.text(), &mut scratch)));
                     }
                 }
             }
@@ -1191,23 +1217,40 @@ impl SubtitleGridState {
             for (idx, entry) in entries.iter().enumerate() {
                 if let EventEntry::Event(ev) = entry {
                     let pass = (!overlaps_only || self.model.is_overlapping(idx))
-                        && style_n.as_ref().is_none_or(|n| n.matches(ev.style()))
-                        && actor_n.as_ref().is_none_or(|n| n.matches(ev.name()))
-                        && effect_n.as_ref().is_none_or(|n| n.matches(ev.effect()))
-                        && text_n.as_ref().is_none_or(|n| n.matches(ev.text()));
+                        && style_n
+                            .as_ref()
+                            .is_none_or(|n| n.matches_with_scratch(ev.style(), &mut scratch))
+                        && actor_n
+                            .as_ref()
+                            .is_none_or(|n| n.matches_with_scratch(ev.name(), &mut scratch))
+                        && effect_n
+                            .as_ref()
+                            .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
+                        && text_n
+                            .as_ref()
+                            .is_none_or(|n| n.matches_with_scratch(ev.text(), &mut scratch));
                     mask.push(u8::from(pass));
                 }
             }
         } else {
             for (idx, ev) in sec.events().enumerate() {
                 let pass = (!overlaps_only || self.model.is_overlapping(idx))
-                    && style_n.as_ref().is_none_or(|n| n.matches(ev.style()))
-                    && actor_n.as_ref().is_none_or(|n| n.matches(ev.name()))
-                    && effect_n.as_ref().is_none_or(|n| n.matches(ev.effect()))
-                    && text_n.as_ref().is_none_or(|n| n.matches(ev.text()));
+                    && style_n
+                        .as_ref()
+                        .is_none_or(|n| n.matches_with_scratch(ev.style(), &mut scratch))
+                    && actor_n
+                        .as_ref()
+                        .is_none_or(|n| n.matches_with_scratch(ev.name(), &mut scratch))
+                    && effect_n
+                        .as_ref()
+                        .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
+                    && text_n
+                        .as_ref()
+                        .is_none_or(|n| n.matches_with_scratch(ev.text(), &mut scratch));
                 mask.push(u8::from(pass));
             }
         }
+        self.filter_scratch = scratch;
         self.model.set_filter_mask(Some(mask));
     }
 

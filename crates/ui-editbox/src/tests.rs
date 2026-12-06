@@ -978,3 +978,237 @@ fn edit_box_localizes_all_control_labels_and_tooltips_in_vi() {
         );
     }
 }
+
+#[test]
+fn uncommitted_time_field_commits_on_grid_row_switch_and_rnd_keeps_biu_flags() {
+    // E-08: VSFilterMod `\rnd*` must not reset active bold/italic flags.
+    let script_rnd = ass_core::parse_ass(
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 0\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line 1\n",
+    )
+    .value;
+    let line = r"{\b1\rnd10}hello";
+    assert!(
+        effective_biu_flags_at(line, "Default", &script_rnd, line.len())[0],
+        "\\rnd10 must not reset \\b1"
+    );
+
+    // E-04: Typing into Start buffer without Enter/Tab commits row 0 when selection switches to row 1.
+    let mut doc = DocumentController::new(script_rnd);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+    });
+    out.textures_delta.clear();
+
+    "0:00:01.50".clone_into(&mut state.start_buf);
+    doc.set_selection(Some(1), &[1]);
+    let mut changed_on_switch = false;
+    let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        changed_on_switch = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+    });
+    out2.textures_delta.clear();
+    assert!(changed_on_switch);
+    assert_eq!(state.pending_dirty_time_commit_idx, Some(0));
+    let evs: Vec<&AssEvent> = doc.script().events().collect();
+    assert_eq!(evs[0].start().as_cs(), 150);
+    assert_eq!(evs[1].start().as_cs(), 300);
+
+    // E-07 + E-15: Shift+Enter CommitAndAdvance honors host next_visible_row_hint, skipping hidden rows.
+    let mut doc2 = DocumentController::new(ass_core::parse_ass(
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,R0\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,R1 hidden\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,R2 hidden\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,R3 visible\n",
+    ).value);
+    doc2.set_selection(Some(0), &[0]);
+    let mut st2 = EditBoxState {
+        shift_enter_mode: ShiftEnterMode::CommitAndNextLine,
+        use_visible_row_hint: true,
+        next_visible_row_hint: Some(3),
+        request_focus: true,
+        ..EditBoxState::default()
+    };
+    let mut o1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = show_edit_box(ui, &mut doc2, &mut st2, None, &pal, &cat);
+    });
+    o1.textures_delta.clear();
+    st2.next_visible_row_hint = Some(3);
+    let mut o2 = ctx.run_ui(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            let _ = show_edit_box(ui, &mut doc2, &mut st2, None, &pal, &cat);
+        },
+    );
+    o2.textures_delta.clear();
+    assert_eq!(doc2.active_line(), Some(3));
+    assert!(st2.commit_advance_requested);
+    assert_eq!(st2.last_edit_kind, EditBoxChangeKind::FullOrMultiRow);
+}
+
+#[test]
+fn right_click_hit_test_targets_clicked_word_only_and_offers_add_to_dict() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut doc_script = ScriptFile::new_default();
+    doc_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "wrld validword".to_owned(),
+        ));
+    let mut doc = DocumentController::new(doc_script);
+    doc.set_selection(Some(0), &[0]);
+    let state = EditBoxState {
+        spell_errors: vec![SpellErrorInfo {
+            start: 0,
+            end: 4,
+            word: "wrld".to_owned(),
+            suggestions: vec!["world".to_owned()],
+            soft: false,
+        }],
+        spell_errors_key: Some((0, spell_text_hash("wrld validword"))),
+        ..Default::default()
+    };
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let mut inited = false;
+    let doc_cell = std::rc::Rc::new(std::cell::RefCell::new((doc, state)));
+    let cell_ui = std::rc::Rc::clone(&doc_cell);
+    let mut h = Harness::builder()
+        .with_size(egui::Vec2::new(640.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !inited {
+                ui.ctx().set_fonts(fonts.clone());
+                inited = true;
+            }
+            let mut g = cell_ui.borrow_mut();
+            let (ref mut d, ref mut st) = *g;
+            let _ = show_edit_box(ui, d, st, None, &pal, &cat);
+        });
+    h.run();
+
+    // Right-click strictly over valid text ("validword") -> must NOT surface "wrld" typo
+    // menu from `ctx_spell.first()`.
+    let edit_rect = h
+        .get_by_role_and_label(egui::accesskit::Role::MultilineTextInput, "Subtitle Text")
+        .rect();
+    let valid_pos = Pos2::new(
+        (edit_rect.left() + 180.0).min(edit_rect.right() - 8.0),
+        edit_rect.top() + 8.0,
+    );
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(valid_pos),
+        egui::Event::PointerButton {
+            pos: valid_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: valid_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    h.run();
+    assert!(
+        h.query_by_label_contains("wrld").is_none(),
+        "right-clicking valid word must not show typo header/menu for another word"
+    );
+    assert!(h.query_by_label("Copy").is_some());
+
+    // Dismiss the first context menu popup before opening the second at "wrld".
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    // Now right-click directly over byte 0..4 ("wrld") -> shows suggestion + Add to dictionary.
+    let err_pos = Pos2::new(edit_rect.left() + 8.0, edit_rect.top() + 8.0);
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(err_pos),
+        egui::Event::PointerButton {
+            pos: err_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: err_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    h.run();
+    assert!(h.query_by_label("world").is_some());
+    h.get_by_label_contains("Add").click();
+    h.run();
+    assert_eq!(
+        doc_cell.borrow().1.pending_spell_action,
+        Some(SpellContextAction::AddToDictionary("wrld".to_owned()))
+    );
+}
+
+#[test]
+fn colour_swatch_uses_script_styles_to_disambiguate_rnd_style_reset() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+
+    let script = ass_core::parse_ass(
+        "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\nStyle: nd2,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\1c&H112233&\\rnd2}Hi\n",
+    )
+    .value;
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    state.colour_swatches[0] = Color32::from_rgb(0x44, 0x55, 0x66);
+
+    let cell = RefCell::new((doc, state));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(Vec2::new(720.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(|ui| {
+            let mut g = cell.borrow_mut();
+            let (d, st) = &mut *g;
+            let _ = show_edit_box(ui, d, st, None, &pal, &cat);
+        });
+    h.run();
+    {
+        let mut g = cell.borrow_mut();
+        let caret = r"{\1c&H112233&\rnd2}".len() - 1;
+        g.1.colour_swatches[0] = Color32::from_rgb(0x44, 0x55, 0x66);
+        g.1.last_cursor_byte = caret;
+        g.1.last_sel_start_byte = caret;
+        g.1.last_sel_end_byte = caret;
+    }
+    h.get_by_label("Primary colour (\\1c)").click();
+    h.run();
+
+    let updated = cell
+        .borrow()
+        .0
+        .effective_event_text(0)
+        .expect("ev")
+        .to_owned();
+    assert!(
+        updated == r"{\1c&H112233&\rnd2\1c&H665544&}Hi"
+            || updated == r"{\1c&H112233&\rnd2\c&H665544&}Hi",
+        "style named 'nd2' must preserve \\1c before \\rnd2 reset and emit new colour after \\rnd2: {updated}"
+    );
+}

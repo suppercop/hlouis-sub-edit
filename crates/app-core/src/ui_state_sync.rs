@@ -368,6 +368,49 @@ impl EditorApp {
         self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
     }
 
+    fn hash_dialog_and_export_state(&self, mut h: u64) -> u64 {
+        let d = &self.shell.dialogs.models;
+        h = hash_u64(h, u64::from(d.shift_times.time_cs));
+        h = hash_u64(h, u64::from(d.shift_times.frames));
+        h = hash_u64(h, d.shift_times.mode as u64);
+        h = hash_u64(h, d.shift_times.direction as u64);
+        h = hash_u64(h, u64::from(d.tpp.enable_lead_in));
+        h = hash_u64(h, u64::from(d.tpp.lead_in_ms));
+        h = hash_u64(h, u64::from(d.tpp.enable_lead_out));
+        h = hash_u64(h, u64::from(d.tpp.lead_out_ms));
+        h = hash_u64(h, u64::from(d.tpp.enable_adjacent));
+        h = hash_u64(h, u64::from(d.tpp.enable_keyframes));
+        h = hash_u64(h, u64::from(d.resample.dest_x));
+        h = hash_u64(h, u64::from(d.resample.dest_y));
+        h = hash_u64(h, d.resample.ar_mode as u64);
+        h = hash_str(h, &d.find_replace.query);
+        h = hash_str(h, &d.find_replace.replacement);
+        h = hash_u64(h, u64::from(d.find_replace.case_sensitive));
+        h = hash_u64(h, u64::from(d.find_replace.use_regex));
+
+        let s = &self.shell.sort_dialog;
+        h = hash_str(h, sort_key_to_str(s.key));
+        h = hash_u64(h, u64::from(s.reverse));
+        h = hash_u64(h, u64::from(s.selected_only));
+
+        let ex = &self.shell.export_dialog.options;
+        h = hash_u64(h, ex.format as u64);
+        h = hash_u64(h, u64::from(ex.framerate.enabled));
+        h = hash_u64(
+            h,
+            u64::from(ex.framerate.mode == FramerateTransformMode::VfrToCfr),
+        );
+        h = hash_u64(h, ex.framerate.input_fps.to_bits());
+        h = hash_u64(h, ex.framerate.output_fps.to_bits());
+        h = hash_u64(h, u64::from(ex.framerate.reverse));
+        h = hash_u64(h, u64::from(ex.clean_info.enabled));
+        h = hash_u64(h, u64::from(ex.clean_info.strip_project_garbage));
+        h = hash_u64(h, u64::from(ex.clean_info.strip_extra_info_keys));
+        h = hash_u64(h, u64::from(ex.clean_info.strip_unused_styles));
+        h = hash_u64(h, u64::from(ex.clean_info.strip_comments));
+        h
+    }
+
     /// Computes a zero-allocation FNV-1a fingerprint of all persisted UI state fields.
     fn compute_ui_state_fingerprint(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -415,46 +458,7 @@ impl EditorApp {
             h = hash_json_value(h, v);
         }
 
-        // Dialog states (shift times, TPP, resample, find/replace, sort, export).
-        let d = &self.shell.dialogs.models;
-        h = hash_u64(h, u64::from(d.shift_times.time_cs));
-        h = hash_u64(h, u64::from(d.shift_times.frames));
-        h = hash_u64(h, d.shift_times.mode as u64);
-        h = hash_u64(h, d.shift_times.direction as u64);
-        h = hash_u64(h, u64::from(d.tpp.enable_lead_in));
-        h = hash_u64(h, u64::from(d.tpp.lead_in_ms));
-        h = hash_u64(h, u64::from(d.tpp.enable_lead_out));
-        h = hash_u64(h, u64::from(d.tpp.lead_out_ms));
-        h = hash_u64(h, u64::from(d.tpp.enable_adjacent));
-        h = hash_u64(h, u64::from(d.tpp.enable_keyframes));
-        h = hash_u64(h, u64::from(d.resample.dest_x));
-        h = hash_u64(h, u64::from(d.resample.dest_y));
-        h = hash_u64(h, d.resample.ar_mode as u64);
-        h = hash_str(h, &d.find_replace.query);
-        h = hash_str(h, &d.find_replace.replacement);
-        h = hash_u64(h, u64::from(d.find_replace.case_sensitive));
-        h = hash_u64(h, u64::from(d.find_replace.use_regex));
-
-        let s = &self.shell.sort_dialog;
-        h = hash_str(h, sort_key_to_str(s.key));
-        h = hash_u64(h, u64::from(s.reverse));
-        h = hash_u64(h, u64::from(s.selected_only));
-
-        let ex = &self.shell.export_dialog.options;
-        h = hash_u64(h, ex.format as u64);
-        h = hash_u64(h, u64::from(ex.framerate.enabled));
-        h = hash_u64(
-            h,
-            u64::from(ex.framerate.mode == FramerateTransformMode::VfrToCfr),
-        );
-        h = hash_u64(h, ex.framerate.input_fps.to_bits());
-        h = hash_u64(h, ex.framerate.output_fps.to_bits());
-        h = hash_u64(h, u64::from(ex.framerate.reverse));
-        h = hash_u64(h, u64::from(ex.clean_info.enabled));
-        h = hash_u64(h, u64::from(ex.clean_info.strip_project_garbage));
-        h = hash_u64(h, u64::from(ex.clean_info.strip_extra_info_keys));
-        h = hash_u64(h, u64::from(ex.clean_info.strip_unused_styles));
-        h = hash_u64(h, u64::from(ex.clean_info.strip_comments));
+        h = self.hash_dialog_and_export_state(h);
         h = hash_u64(
             h,
             u64::from(self.shell.file_menu.suppress_non_ass_save_notice),
@@ -463,6 +467,37 @@ impl EditorApp {
             h = hash_str(h, &p.to_string_lossy());
         }
         h = hash_str(h, &self.shell.settings.general.language);
+        h = hash_u64(h, u64::from(app_s.general.undo_levels));
+        h = hash_u64(h, u64::from(app_s.general.undo_memory_mb));
+        h = hash_u64(h, app_s.audio.lead_in_ms.cast_unsigned());
+        h = hash_u64(h, app_s.audio.lead_out_ms.cast_unsigned());
+        h = hash_u64(h, u64::from(app_s.audio.medusa_hotkeys));
+        h = hash_u64(h, u64::from(app_s.spellcheck.enabled));
+        h = hash_str(h, &app_s.spellcheck.language);
+        h = hash_str(h, &app_s.spellcheck.tone_style);
+        if let Some(ref dd) = app_s.spellcheck.dict_dir {
+            h = hash_u64(h, 1);
+            h = hash_str(h, dd);
+        } else {
+            h = hash_u64(h, 0);
+        }
+        h = hash_u64(h, app_s.spellcheck.user_dictionary.len() as u64);
+        for w in &app_s.spellcheck.user_dictionary {
+            h = hash_str(h, w);
+        }
+        h = hash_u64(h, u64::from(app_s.video.scene_detection));
+        h = hash_u64(h, u64::from(app_s.interface.show_toolbar));
+        h = hash_u64(h, u64::from(app_s.interface.show_col_actor));
+        h = hash_u64(h, u64::from(app_s.interface.show_col_effect));
+        h = hash_u64(h, u64::from(app_s.interface.show_col_cps));
+        h = hash_u64(h, u64::from(app_s.interface.show_col_margins));
+        h = hash_u64(h, u64::from(app_s.interface.show_col_layer));
+        h = hash_u64(h, u64::from(app_s.interface.hide_overrides_mode));
+        h = hash_u64(h, app_s.interface.hidden_tag_marker as u64);
+        h = hash_u64(h, u64::from(app_s.interface.hide_karaoke_only_markers));
+        h = hash_str(h, &app_s.paths.autosave_dir);
+        h = hash_str(h, &app_s.paths.autobackup_dir);
+        h = hash_u64(h, self.shell.commands.custom_bindings_hash());
         let auto = &self.shell.settings.autosave;
         h = hash_u64(h, u64::from(auto.enabled));
         h = hash_u64(h, auto.interval_seconds);
@@ -485,6 +520,32 @@ impl EditorApp {
             s if s.eq_ignore_ascii_case("TranStation") => ExportFormat::TranStation,
             _ => ExportFormat::Ass,
         }
+    }
+
+    fn restore_export_options(&mut self) {
+        let u = &self.shell.settings.ui_state;
+        let ex = &mut self.shell.export_dialog.options;
+        ex.format = Self::export_format_from_str(&u.export_format);
+        ex.framerate.enabled = u.export_fps_enabled;
+        ex.framerate.mode = if u.export_fps_mode.eq_ignore_ascii_case("VfrToCfr") {
+            FramerateTransformMode::VfrToCfr
+        } else if u.export_fps_mode.eq_ignore_ascii_case("CfrToVfr") {
+            FramerateTransformMode::CfrToVfr
+        } else {
+            FramerateTransformMode::CfrToCfr
+        };
+        if u.export_input_fps.is_finite() && u.export_input_fps > 0.0 {
+            ex.framerate.input_fps = u.export_input_fps;
+        }
+        if u.export_output_fps.is_finite() && u.export_output_fps > 0.0 {
+            ex.framerate.output_fps = u.export_output_fps;
+        }
+        ex.framerate.reverse = u.export_fps_reverse;
+        ex.clean_info.enabled = u.export_clean_enabled;
+        ex.clean_info.strip_project_garbage = u.export_strip_garbage;
+        ex.clean_info.strip_extra_info_keys = u.export_strip_extra_info;
+        ex.clean_info.strip_unused_styles = u.export_strip_unused_styles;
+        ex.clean_info.strip_comments = u.export_strip_comments;
     }
 
     /// Restores all persisted UI state from `self.shell.settings.ui_state` onto the live shell.
@@ -527,7 +588,7 @@ impl EditorApp {
         } else {
             ZoomMode::Fixed
         };
-        self.shell.video.zoom_tenths = u.video_zoom_tenths.clamp(250, 4000);
+        self.shell.video.zoom_tenths = u.video_zoom_tenths.clamp(125, 2000);
 
         if let Some(ref raw) = u.dialogs_json
             && let Ok(restored) = DialogsState::load_json(raw)
@@ -539,28 +600,7 @@ impl EditorApp {
         self.shell.sort_dialog.reverse = u.sort_reverse;
         self.shell.sort_dialog.selected_only = u.sort_selected_only;
 
-        let ex = &mut self.shell.export_dialog.options;
-        ex.format = Self::export_format_from_str(&u.export_format);
-        ex.framerate.enabled = u.export_fps_enabled;
-        ex.framerate.mode = if u.export_fps_mode.eq_ignore_ascii_case("VfrToCfr") {
-            FramerateTransformMode::VfrToCfr
-        } else if u.export_fps_mode.eq_ignore_ascii_case("CfrToVfr") {
-            FramerateTransformMode::CfrToVfr
-        } else {
-            FramerateTransformMode::CfrToCfr
-        };
-        if u.export_input_fps.is_finite() && u.export_input_fps > 0.0 {
-            ex.framerate.input_fps = u.export_input_fps;
-        }
-        if u.export_output_fps.is_finite() && u.export_output_fps > 0.0 {
-            ex.framerate.output_fps = u.export_output_fps;
-        }
-        ex.framerate.reverse = u.export_fps_reverse;
-        ex.clean_info.enabled = u.export_clean_enabled;
-        ex.clean_info.strip_project_garbage = u.export_strip_garbage;
-        ex.clean_info.strip_extra_info_keys = u.export_strip_extra_info;
-        ex.clean_info.strip_unused_styles = u.export_strip_unused_styles;
-        ex.clean_info.strip_comments = u.export_strip_comments;
+        self.restore_export_options();
         if let Some(arr) = self
             .shell
             .settings
@@ -582,6 +622,20 @@ impl EditorApp {
             .and_then(serde_json::Value::as_bool)
         {
             self.shell.file_menu.suppress_non_ass_save_notice = sup;
+        }
+        if let Some(hk_json) = self
+            .shell
+            .settings
+            .unknown
+            .get("custom_hotkeys_json")
+            .and_then(serde_json::Value::as_str)
+        {
+            let _ = self
+                .shell
+                .commands
+                .replace_from_aegisub_hotkey_json(hk_json);
+        } else {
+            self.shell.commands.reset_to_defaults();
         }
 
         self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
@@ -614,7 +668,7 @@ impl EditorApp {
         }
 
         u.video_zoom_fit = self.shell.video.zoom_mode == ZoomMode::Fit;
-        u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(250, 4000);
+        u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(125, 2000);
 
         // Keep `dialogs_json` as `None` on fresh default instances that never changed dialog state,
         // so exiting without opening dialogs never clobbers another instance's saved dialog state.
@@ -679,6 +733,15 @@ impl EditorApp {
                 .settings
                 .unknown
                 .remove("suppress_non_ass_save_notice");
+        }
+        if self.shell.commands.has_custom_bindings() {
+            let hk_json = self.shell.commands.export_aegisub_hotkeys_json();
+            self.shell.settings.unknown.insert(
+                "custom_hotkeys_json".to_owned(),
+                serde_json::Value::String(hk_json),
+            );
+        } else {
+            self.shell.settings.unknown.remove("custom_hotkeys_json");
         }
     }
 

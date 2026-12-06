@@ -130,14 +130,14 @@ if ($All -or $IncludePackages.Trim() -eq "--workspace") {
     foreach ($file in $changedFiles) {
         if ([string]::IsNullOrWhiteSpace($file)) { continue }
         $norm = $file.Replace('\', '/')
-        if ($norm -eq "Cargo.toml" -or $norm -eq "rust-toolchain.toml" -or $norm.StartsWith(".cargo/", [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($norm -eq "Cargo.toml" -or $norm -eq "Cargo.lock" -or $norm -eq "rust-toolchain.toml" -or $norm.StartsWith(".cargo/", [System.StringComparison]::OrdinalIgnoreCase)) {
             $selectAllWorkspace = $true
             break
         }
         foreach ($prefix in $dirRelToPkg.Keys) {
             if ($norm.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $rel = $norm.Substring($prefix.Length)
-                if ($rel -match '^(src/|benches/|Cargo\.toml$|build\.rs$)') {
+                if ($rel -match '^(src/|benches/|dicts/|locales/|assets/|Cargo\.toml$|build\.rs$)') {
                     [void]$directlyChanged.Add($dirRelToPkg[$prefix])
                 }
             }

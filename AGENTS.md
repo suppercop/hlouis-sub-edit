@@ -109,7 +109,7 @@ crates/
   render/       # libass rendering, compositing
   audio-view/   # waveform/spectrum computation, playback (cpal)
   visual/       # visual typesetting tools geometry
-  scripting/    # LuaJIT (mlua) for karaskel + Karaoke Templater only
+  scripting/    # PUC Lua 5.1 (mlua, optional luajit feature) for karaskel + Karaoke Templater only
   fonts/        # missing-font checker
   i18n/         # Fluent loader, en + vi resources
   *-sys/        # raw FFI bindings (libass-sys, ffms2-sys, ...)

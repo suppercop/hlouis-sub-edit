@@ -228,7 +228,10 @@ fn paint_menu_row_constrained(
     } else {
         Sense::hover()
     };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(alloc_w, MENU_ROW_HEIGHT), sense);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(alloc_w, MENU_ROW_HEIGHT), sense);
+    if checked.is_some() && enabled {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     resp.widget_info(|| {
         if let Some(chk) = checked {
             WidgetInfo::selected(Role::CheckBox, enabled, chk, label)
@@ -273,16 +276,63 @@ fn paint_menu_row_constrained(
             painter.image(tid, icon_rect, FileMenuState::menu_icon_uv(ic), tint);
         } else if let Some(chk) = checked {
             let box_center = Pos2::new(rect.left() + MENU_TEXT_LEFT + 7.0, rect.center().y);
-            let box_rect = Rect::from_center_size(box_center, Vec2::splat(14.0));
+            let hovered_chk = enabled && (resp.hovered() || resp.has_focus());
+            let pressed_chk = enabled && resp.is_pointer_button_down_on();
+            let mut box_rect = Rect::from_center_size(box_center, Vec2::splat(14.0));
+            if pressed_chk {
+                box_rect = box_rect.shrink(0.6);
+            }
             let is_light = ui.visuals().window_fill.r() > 128;
+            let accent = if is_light {
+                Color32::from_rgb(0, 108, 218)
+            } else {
+                Color32::from_rgb(46, 134, 246)
+            };
+            let hover_accent = if is_light {
+                Color32::from_rgb(24, 132, 242)
+            } else {
+                Color32::from_rgb(82, 166, 255)
+            };
+            if hovered_chk {
+                painter.rect_filled(
+                    box_rect.expand(2.5),
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45),
+                );
+            }
             if chk {
-                let fill = if is_light {
-                    Color32::from_rgb(0, 108, 218)
+                let fill = if !enabled {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)
+                } else if hovered_chk {
+                    hover_accent
                 } else {
-                    Color32::from_rgb(46, 134, 246)
+                    accent
                 };
                 painter.rect_filled(box_rect, CornerRadius::same(2), fill);
-                let tick_stroke = Stroke::new(1.75, Color32::WHITE);
+                if hovered_chk {
+                    let contrast_border = if is_light {
+                        Color32::from_rgb(0, 62, 140)
+                    } else {
+                        Color32::from_rgb(205, 228, 255)
+                    };
+                    painter.rect_stroke(
+                        box_rect,
+                        CornerRadius::same(2),
+                        Stroke::new(1.25, contrast_border),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let tick_alpha = if !enabled {
+                    150
+                } else if hovered_chk {
+                    215
+                } else {
+                    255
+                };
+                let tick_stroke = Stroke::new(
+                    1.75,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, tick_alpha),
+                );
                 painter.line_segment(
                     [
                         Pos2::new(box_rect.left() + 3.0, box_rect.center().y + 0.3),
@@ -298,23 +348,74 @@ fn paint_menu_row_constrained(
                     tick_stroke,
                 );
             } else {
-                let fill = if is_light {
+                let base_fill = if is_light {
                     Color32::WHITE
                 } else {
                     Color32::from_rgb(28, 32, 40)
                 };
-                let border = if is_light {
+                let fill = if !enabled {
+                    Color32::from_rgba_unmultiplied(
+                        base_fill.r(),
+                        base_fill.g(),
+                        base_fill.b(),
+                        140,
+                    )
+                } else if hovered_chk {
+                    if is_light {
+                        Color32::from_rgb(232, 243, 255)
+                    } else {
+                        Color32::from_rgb(38, 60, 88)
+                    }
+                } else {
+                    base_fill
+                };
+                let base_border = if is_light {
                     Color32::from_rgb(85, 96, 112)
                 } else {
                     Color32::from_rgb(170, 180, 196)
+                };
+                let (border_w, border_col) = if hovered_chk {
+                    (1.5, accent)
+                } else if enabled {
+                    (1.3, base_border)
+                } else {
+                    (
+                        1.1,
+                        Color32::from_rgba_unmultiplied(
+                            base_border.r(),
+                            base_border.g(),
+                            base_border.b(),
+                            110,
+                        ),
+                    )
                 };
                 painter.rect_filled(box_rect, CornerRadius::same(2), fill);
                 painter.rect_stroke(
                     box_rect,
                     CornerRadius::same(2),
-                    Stroke::new(1.3, border),
+                    Stroke::new(border_w, border_col),
                     egui::StrokeKind::Inside,
                 );
+                if hovered_chk {
+                    let ghost_stroke = Stroke::new(
+                        1.55,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 95),
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(box_rect.left() + 3.2, box_rect.center().y + 0.3),
+                            Pos2::new(box_rect.center().x - 0.4, box_rect.bottom() - 3.3),
+                        ],
+                        ghost_stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(box_rect.center().x - 0.4, box_rect.bottom() - 3.3),
+                            Pos2::new(box_rect.right() - 3.0, box_rect.top() + 3.3),
+                        ],
+                        ghost_stroke,
+                    );
+                }
             }
         }
 
@@ -478,6 +579,33 @@ fn flush_submenu_inner_w(ui: &Ui, target_right_x: f32, min_outer_w: f32) -> f32 
     (target_right_x - sub_left - ml - mr).max((min_outer_w - ml - mr).max(120.0))
 }
 
+/// Tight content-fit submenu inner width with symmetric left/right margins (`pad_right == pad_left`).
+fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32 {
+    let font_id = TextStyle::Button.resolve(ui.style());
+    let color = ui.visuals().widgets.inactive.text_color();
+    let mut max_label_w = 0.0_f32;
+    ui.fonts_mut(|f| {
+        for &lbl in labels {
+            let w = f
+                .layout_no_wrap(lbl.to_owned(), font_id.clone(), color)
+                .size()
+                .x;
+            if w > max_label_w {
+                max_label_w = w;
+            }
+        }
+    });
+    let text_left_pad = if inline_checkbox {
+        MENU_TEXT_LEFT + 21.0
+    } else {
+        MENU_TEXT_LEFT
+    };
+    let equal_right_pad = MENU_TEXT_LEFT;
+    (text_left_pad + max_label_w + equal_right_pad)
+        .ceil()
+        .max(120.0)
+}
+
 impl AppShell {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn show_menu_bar(
@@ -506,6 +634,7 @@ impl AppShell {
             let help_right_x = btn_rects[8].map_or(file_btn_left + 290.0, |r| r.right());
             let edit_inner_w = file_inner_w;
             let sub_inner_w = file_inner_w;
+            let timing_inner_w = file_inner_w;
 
             // 1. FILE MENU (Exact 14 items matching FILE-MENU-SPEC)
             self.menu_bar_btn_rects[0] = Some(
@@ -1204,22 +1333,22 @@ impl AppShell {
                         true,
                         Some(sub_inner_w),
                         |ui| {
-                            let def_right_x =
-                                self.default_video_pane_right_x.unwrap_or(help_right_x + 180.0);
-                            let sub_w = flush_submenu_inner_w(ui, def_right_x, 160.0);
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            for (key, fb, cmd) in [
+                            let items = [
                                 ("menu-sort-start", "Start Time", "subtitle/sort/start"),
                                 ("menu-sort-end", "End Time", "subtitle/sort/end"),
                                 ("menu-sort-style", "Style Name", "subtitle/sort/style"),
                                 ("menu-sort-actor", "Actor Name", "subtitle/sort/actor"),
                                 ("menu-sort-effect", "Effect", "subtitle/sort/effect"),
                                 ("menu-sort-layer", "Layer", "subtitle/sort/layer"),
-                            ] {
-                                let lbl = self.catalog.get(key).unwrap_or(fb);
-                                if styled_menu_item_w(ui, None, None, lbl, "", true, sub_w)
+                            ];
+                            let labels: [&str; 6] =
+                                std::array::from_fn(|i| self.catalog.get(items[i].0).unwrap_or(items[i].1));
+                            let sub_w = tight_submenu_inner_w(ui, &labels, false);
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (i, &(_, _, cmd)) in items.iter().enumerate() {
+                                if styled_menu_item_w(ui, None, None, labels[i], "", true, sub_w)
                                     .clicked()
                                 {
                                     cmd_to_run = Some(cmd);
@@ -1242,38 +1371,22 @@ impl AppShell {
                         has_sel,
                         Some(sub_inner_w),
                         |ui| {
-                            let def_right_x =
-                                self.default_video_pane_right_x.unwrap_or(help_right_x + 180.0);
-                            let sub_w = flush_submenu_inner_w(ui, def_right_x, 160.0);
+                            let items = [
+                                ("menu-sort-start", "Start Time", "subtitle/sort/selected/start"),
+                                ("menu-sort-end", "End Time", "subtitle/sort/selected/end"),
+                                ("menu-sort-style", "Style Name", "subtitle/sort/selected/style"),
+                                ("menu-sort-actor", "Actor Name", "subtitle/sort/selected/actor"),
+                                ("menu-sort-effect", "Effect", "subtitle/sort/selected/effect"),
+                                ("menu-sort-layer", "Layer", "subtitle/sort/selected/layer"),
+                            ];
+                            let labels: [&str; 6] =
+                                std::array::from_fn(|i| self.catalog.get(items[i].0).unwrap_or(items[i].1));
+                            let sub_w = tight_submenu_inner_w(ui, &labels, false);
                             ui.set_min_width(sub_w);
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            for (key, fb, cmd) in [
-                                (
-                                    "menu-sort-start",
-                                    "Start Time",
-                                    "subtitle/sort/selected/start",
-                                ),
-                                ("menu-sort-end", "End Time", "subtitle/sort/selected/end"),
-                                (
-                                    "menu-sort-style",
-                                    "Style Name",
-                                    "subtitle/sort/selected/style",
-                                ),
-                                (
-                                    "menu-sort-actor",
-                                    "Actor Name",
-                                    "subtitle/sort/selected/actor",
-                                ),
-                                (
-                                    "menu-sort-effect",
-                                    "Effect",
-                                    "subtitle/sort/selected/effect",
-                                ),
-                                ("menu-sort-layer", "Layer", "subtitle/sort/selected/layer"),
-                            ] {
-                                let lbl = self.catalog.get(key).unwrap_or(fb);
-                                if styled_menu_item_w(ui, None, None, lbl, "", true, sub_w)
+                            for (i, &(_, _, cmd)) in items.iter().enumerate() {
+                                if styled_menu_item_w(ui, None, None, labels[i], "", true, sub_w)
                                     .clicked()
                                 {
                                     cmd_to_run = Some(cmd);
@@ -1362,6 +1475,28 @@ impl AppShell {
                         ui.close();
                     }
 
+                    let sec_open = self.second_sub_ui.open;
+                    let sec_editable = sec_open && self.second_sub_ui.editable;
+
+                    let save_sec_lbl = self
+                        .catalog
+                        .get("menu-sub-second-save-full")
+                        .unwrap_or("Save Second Subtitles");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::SecondSubSave),
+                        save_sec_lbl,
+                        "",
+                        sec_editable,
+                        sub_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("subtitle/second/save");
+                        ui.close();
+                    }
+
                     let sec_mode_lbl = self
                         .catalog
                         .get("menu-sub-second-mode-full")
@@ -1374,17 +1509,20 @@ impl AppShell {
                         true,
                         Some(sub_inner_w),
                         |ui| {
-                            let def_right_x =
-                                self.default_video_pane_right_x.unwrap_or(help_right_x + 180.0);
-                            let sub_w = flush_submenu_inner_w(ui, def_right_x, 160.0);
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let mut ref_checked = !self.second_sub_ui.editable;
                             let second_ref_lbl = self
                                 .catalog
                                 .get("menu-sub-second-ref")
                                 .unwrap_or("Reference only");
+                            let edit_lbl = self
+                                .catalog
+                                .get("menu-sub-second-edit")
+                                .unwrap_or("Editable");
+                            let sub_w =
+                                tight_submenu_inner_w(ui, &[second_ref_lbl, edit_lbl], true);
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let mut ref_checked = !self.second_sub_ui.editable;
                             if styled_menu_checkbox_w(
                                 ui,
                                 None,
@@ -1400,10 +1538,6 @@ impl AppShell {
                                 ui.close();
                             }
                             let mut edit_checked = self.second_sub_ui.editable;
-                            let edit_lbl = self
-                                .catalog
-                                .get("menu-sub-second-edit")
-                                .unwrap_or("Editable");
                             if styled_menu_checkbox_w(
                                 ui,
                                 None,
@@ -1431,7 +1565,7 @@ impl AppShell {
                         Some(MenuIcon::ArrangeLines),
                         sec_arrange_lbl,
                         "",
-                        true,
+                        sec_editable,
                         sub_inner_w,
                     )
                     .clicked()
@@ -1444,8 +1578,6 @@ impl AppShell {
                         .catalog
                         .get("menu-sub-second-tools")
                         .unwrap_or("Second Subtitles Tools");
-                    let sec_open = self.second_sub_ui.open;
-                    let sec_editable = sec_open && self.second_sub_ui.editable;
                     styled_submenu_button_w(
                         ui,
                         tex_id,
@@ -1461,33 +1593,14 @@ impl AppShell {
                             ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
 
-                            let save_sec_lbl = self
-                                .catalog
-                                .get("menu-sub-second-save-full")
-                                .unwrap_or("Save Second Subtitles");
-                            if styled_menu_item_w(
-                                ui,
-                                None,
-                                None,
-                                save_sec_lbl,
-                                "",
-                                sec_editable,
-                                sub_w,
-                            )
-                            .clicked()
-                            {
-                                cmd_to_run = Some("subtitle/second/save");
-                                ui.close();
-                            }
-
                             let copy_txt_lbl = self
                                 .catalog
                                 .get("menu-sub-second-copy-text")
                                 .unwrap_or("Copy Text from Second Subtitles");
                             if styled_menu_item_w(
                                 ui,
-                                None,
-                                None,
+                                tex_id,
+                                Some(MenuIcon::SecondSubCopyText),
                                 copy_txt_lbl,
                                 "Alt+Shift+1",
                                 sec_open,
@@ -1505,8 +1618,8 @@ impl AppShell {
                                 .unwrap_or("Apply Second Timing to Main");
                             if styled_menu_item_w(
                                 ui,
-                                None,
-                                None,
+                                tex_id,
+                                Some(MenuIcon::SecondSubApplyTimingToMain),
                                 use_sec_t_lbl,
                                 "Alt+Shift+2",
                                 sec_open,
@@ -1524,8 +1637,8 @@ impl AppShell {
                                 .unwrap_or("Apply Main Timing to Second");
                             if styled_menu_item_w(
                                 ui,
-                                None,
-                                None,
+                                tex_id,
+                                Some(MenuIcon::SecondSubApplyMainToSecond),
                                 use_main_t_lbl,
                                 "Alt+Shift+3",
                                 sec_editable,
@@ -1604,20 +1717,36 @@ impl AppShell {
                 .rect,
             );
 
-            // 4. TIMING MENU (Uniform airy spacing)
+            // 4. TIMING MENU (Equal width to File/Edit/Subtitle; W11 redesigned 3 groups + Cyber-HUD icons)
             self.menu_bar_btn_rects[3] = Some(
                 ui.menu_button(self.cached_menu_labels.title(3), |ui| {
-                    ui.set_min_width(250.0);
+                    ui.set_min_width(timing_inner_w);
+                    ui.set_max_width(timing_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
+                    let pal = Arc::clone(&self.cached_palette);
+                    let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
                     let has_video = self.playback.is_some();
                     let has_active = self.doc.active_line().is_some();
-                    let has_keyframes = !self.loaded_keyframes.is_empty() || has_video;
+                    let has_keyframes = !self.loaded_keyframes.is_empty();
+                    let can_snap_scene = has_active && has_keyframes;
+                    let has_multi_sel = self.doc.selection().len() >= 2;
 
+                    // Group 1: Shift Times, Timing Post-Processor, Kanji Timer
                     let shift_lbl = self
                         .catalog
                         .get("menu-time-shift")
                         .unwrap_or("Shift Times...");
-                    if styled_menu_item(ui, None, None, shift_lbl, "Ctrl+I", true).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::ShiftTimes),
+                        shift_lbl,
+                        "Ctrl+I",
+                        true,
+                        timing_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("time/shift");
                         ui.close();
                     }
@@ -1625,32 +1754,54 @@ impl AppShell {
                         .catalog
                         .get("menu-time-tpp")
                         .unwrap_or("Timing Post-Processor...");
-                    if styled_menu_item(ui, None, None, tpp_lbl, "", true).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::TimingPostProcessor),
+                        tpp_lbl,
+                        "",
+                        true,
+                        timing_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("tool/timing_processor");
                         ui.close();
                     }
-                    let tfps_lbl = self
+                    let kanji_lbl = self
                         .catalog
-                        .get("menu-time-transform-fps")
-                        .unwrap_or("Transform Framerate...");
-                    if styled_menu_item(ui, None, None, tfps_lbl, "", true).clicked() {
-                        cmd_to_run = Some("tool/transform_framerate");
+                        .get("menu-time-kanji-timer")
+                        .unwrap_or("Kanji Timer...");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::KanjiTimer),
+                        kanji_lbl,
+                        "",
+                        true,
+                        timing_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("tool/kanji_timer");
                         ui.close();
                     }
 
                     ui.separator();
 
+                    // Group 2: Video/Keyframe timing snaps + Shift to Current Frame
                     let snap_start_lbl = self
                         .catalog
                         .get("menu-time-snap-start")
                         .unwrap_or("Snap Start to Video");
-                    if styled_menu_item(
+                    if styled_menu_item_w(
                         ui,
-                        None,
-                        None,
+                        tex_id,
+                        Some(MenuIcon::SnapStartToVideo),
                         snap_start_lbl,
                         "Ctrl+3",
                         has_video && has_active,
+                        timing_inner_w,
                     )
                     .clicked()
                     {
@@ -1661,13 +1812,14 @@ impl AppShell {
                         .catalog
                         .get("menu-time-snap-end")
                         .unwrap_or("Snap End to Video");
-                    if styled_menu_item(
+                    if styled_menu_item_w(
                         ui,
-                        None,
-                        None,
+                        tex_id,
+                        Some(MenuIcon::SnapEndToVideo),
                         snap_end_lbl,
                         "Ctrl+4",
                         has_video && has_active,
+                        timing_inner_w,
                     )
                     .clicked()
                     {
@@ -1678,8 +1830,16 @@ impl AppShell {
                         .catalog
                         .get("menu-time-snap-scene")
                         .unwrap_or("Snap to Scene");
-                    if styled_menu_item(ui, None, None, snap_kf_lbl, "Ctrl+5", has_keyframes)
-                        .clicked()
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::SnapToScene),
+                        snap_kf_lbl,
+                        "Ctrl+5",
+                        can_snap_scene,
+                        timing_inner_w,
+                    )
+                    .clicked()
                     {
                         cmd_to_run = Some("time/snap/scene");
                         ui.close();
@@ -1687,14 +1847,15 @@ impl AppShell {
                     let shift_cur_lbl = self
                         .catalog
                         .get("menu-time-shift-current-frame")
-                        .unwrap_or("Shift Subtitles to Current Frame");
-                    if styled_menu_item(
+                        .unwrap_or("Shift to Current Frame");
+                    if styled_menu_item_w(
                         ui,
-                        None,
-                        None,
+                        tex_id,
+                        Some(MenuIcon::ShiftToCurrentFrame),
                         shift_cur_lbl,
-                        "",
+                        "Ctrl+6",
                         has_video && has_active,
+                        timing_inner_w,
                     )
                     .clicked()
                     {
@@ -1704,54 +1865,62 @@ impl AppShell {
 
                     ui.separator();
 
+                    // Group 3: Make Times Continuous > (iconless, >= 2 selected) & Jump to Next Speech
                     let cont_lbl = self
                         .catalog
                         .get("menu-time-make-continuous")
                         .unwrap_or("Make Times Continuous");
-                    styled_submenu_button(ui, None, None, cont_lbl, true, |ui| {
-                        ui.set_min_width(185.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        let cont_start_lbl = self
-                            .catalog
-                            .get("menu-time-continuous-start")
-                            .unwrap_or("Change Start");
-                        if styled_menu_item(ui, None, None, cont_start_lbl, "", true).clicked() {
-                            cmd_to_run = Some("time/continuous/start");
-                            ui.close();
-                        }
-                        let cont_end_lbl = self
-                            .catalog
-                            .get("menu-time-continuous-end")
-                            .unwrap_or("Change End");
-                        if styled_menu_item(ui, None, None, cont_end_lbl, "", true).clicked() {
-                            cmd_to_run = Some("time/continuous/end");
-                            ui.close();
-                        }
-                    });
-                    let lead_in_lbl = self
-                        .catalog
-                        .get("menu-time-lead-in")
-                        .unwrap_or("Add Lead-In");
-                    if styled_menu_item(ui, None, None, lead_in_lbl, "", has_active).clicked() {
-                        cmd_to_run = Some("audio/lead_in/add");
-                        ui.close();
-                    }
-                    let lead_out_lbl = self
-                        .catalog
-                        .get("menu-time-lead-out")
-                        .unwrap_or("Add Lead-Out");
-                    if styled_menu_item(ui, None, None, lead_out_lbl, "", has_active).clicked() {
-                        cmd_to_run = Some("audio/lead_out/add");
-                        ui.close();
-                    }
-
-                    ui.separator();
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        None,
+                        cont_lbl,
+                        has_multi_sel,
+                        Some(timing_inner_w),
+                        |ui| {
+                            let cont_start_lbl = self
+                                .catalog
+                                .get("menu-time-continuous-start")
+                                .unwrap_or("Change Start");
+                            let cont_end_lbl = self
+                                .catalog
+                                .get("menu-time-continuous-end")
+                                .unwrap_or("Change End");
+                            let sub_w =
+                                tight_submenu_inner_w(ui, &[cont_start_lbl, cont_end_lbl], false);
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            if styled_menu_item_w(ui, None, None, cont_start_lbl, "", true, sub_w)
+                                .clicked()
+                            {
+                                cmd_to_run = Some("time/continuous/start");
+                                ui.close();
+                            }
+                            if styled_menu_item_w(ui, None, None, cont_end_lbl, "", true, sub_w)
+                                .clicked()
+                            {
+                                cmd_to_run = Some("time/continuous/end");
+                                ui.close();
+                            }
+                        },
+                    );
 
                     let jump_lbl = self
                         .catalog
                         .get("menu-time-jump-speech")
                         .unwrap_or("Jump to Next Speech");
-                    if styled_menu_item(ui, None, None, jump_lbl, "", true).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::JumpToNextSpeech),
+                        jump_lbl,
+                        "Ctrl+Alt+J",
+                        true,
+                        timing_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("timing/jump_to_next_speech");
                         ui.close();
                     }

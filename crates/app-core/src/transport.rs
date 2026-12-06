@@ -49,7 +49,6 @@ struct ActiveLinePlayback {
 }
 
 /// Per-session transport bookkeeping (what was last pushed to the providers).
-#[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct TransportState {
     last_commit: Option<u64>,
@@ -64,9 +63,11 @@ pub struct TransportState {
     snippet_time_index: Vec<(u32, u32, usize)>,
     snippet_prefix_max_end: Vec<u32>,
     /// Cached non-event sections (`[Script Info]`, `[V4+ Styles]`, `[Fonts]`, `[Graphics]`,
-    /// plus `[Events]` header & `Format:` line) rebuilt only on `non_text_revision` changes.
+    /// plus `[Events]` header & `Format:` line) rebuilt only on `(non_text_revision, using_second)`.
     snippet_header_prefix: String,
-    snippet_cache_rev: Option<u64>,
+    snippet_cache_rev: Option<(u64, bool)>,
+    /// Reusable per-frame event hit buffer (`D-27`, zero allocations on idle/playback scrub).
+    snippet_hits_scratch: Vec<usize>,
     pub(crate) requested_frame: Option<u32>,
     pub(crate) last_active_line: Option<usize>,
     was_playing: bool,
@@ -88,6 +89,75 @@ pub struct TransportState {
     /// Opt-in background `version-check` release status receiver.
     pub(crate) update_check_rx:
         Option<std::sync::mpsc::Receiver<Result<version_check::UpdateStatus, String>>>,
+    /// Active off-thread Fonts Collector job handle (`Part A #4`).
+    pub(crate) fonts_collect_job: Option<crate::file_menu::FontsCollectJob>,
+    /// Off-thread VAD audio PCM read + downsample receiver (`C-02`, `D-21`).
+    pub(crate) vad_scan_rx: Option<std::sync::mpsc::Receiver<(String, Vec<i16>, u32)>>,
+    pub(crate) vad_scan_pending_key: Option<String>,
+    /// Cached `(frame_count, cfr_or_hash, frame_times_cs)` table for frame-shift operations (`D-25`).
+    pub(crate) cached_frame_times: Option<(u32, u64, std::sync::Arc<Vec<u32>>)>,
+    /// Tracked launcher threads for `File -> New Window` (`I-11`).
+    pub(crate) new_window_launchers: Vec<WindowLauncherHandle>,
+}
+
+pub(crate) type WindowLauncherHandle = (
+    std::sync::mpsc::Receiver<Result<(), String>>,
+    std::thread::JoinHandle<()>,
+);
+
+impl Default for TransportState {
+    fn default() -> Self {
+        Self {
+            last_commit: None,
+            last_marker_rev: None,
+            subtitle_epoch: 0,
+            last_snippet_frame_cs: None,
+            renderer_has_full_script: false,
+            playback_script_revision: None,
+            snippet_time_index: Vec::new(),
+            snippet_prefix_max_end: Vec::new(),
+            snippet_header_prefix: String::new(),
+            snippet_cache_rev: None,
+            snippet_hits_scratch: Vec::with_capacity(16),
+            requested_frame: None,
+            last_active_line: None,
+            was_playing: false,
+            audio_running: false,
+            last_activity_ns: None,
+            pending_audio: None,
+            audio_only_end_ms: None,
+            active_line_play: None,
+            manual_rotation_override: false,
+            last_composited_key: None,
+            pending_track_restore: None,
+            frame_check_rx: None,
+            update_check_rx: None,
+            fonts_collect_job: None,
+            vad_scan_rx: None,
+            vad_scan_pending_key: None,
+            cached_frame_times: None,
+            new_window_launchers: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for TransportState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransportState")
+            .field("last_commit", &self.last_commit)
+            .field("subtitle_epoch", &self.subtitle_epoch)
+            .field("requested_frame", &self.requested_frame)
+            .field("audio_running", &self.audio_running)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TransportState {
+    fn drop(&mut self) {
+        for (_, handle) in self.new_window_launchers.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -372,6 +442,9 @@ impl EditorApp {
         self.scene_detect.cancel();
         self.video = Box::new(provider);
         self.video_path = None;
+        self.shell.file_menu.video_path_loaded = false;
+        self.shell.file_menu.video_has_subtitles = false;
+        crate::file_menu::clear_video_sub_probes();
         self.shell.video_indexing_progress = None;
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
@@ -563,7 +636,8 @@ impl EditorApp {
         }
     }
 
-    /// Serialises the current script (including an un-flushed edit-box amend) for the renderer.
+    /// Serialises the current script (including an un-flushed edit-box amend) for the renderer
+    /// without deep-cloning `[Events]` (`D-20`).
     #[must_use]
     pub fn render_ass_text(&self) -> String {
         let doc = self.active_video_doc();
@@ -574,14 +648,7 @@ impl EditorApp {
                 .and_then(|s| s.get_event(amended_idx))
                 .is_some_and(|ev| ev.text() != effective)
         {
-            let mut patched = script.clone();
-            if let Some(ev) = patched
-                .events_section_mut()
-                .and_then(|s| s.get_event_mut(amended_idx))
-            {
-                ev.set_text(effective.to_owned());
-            }
-            return serialize_ass(&patched);
+            return serialize_ass_with_text_override(script, amended_idx, effective);
         }
         serialize_ass(script)
     }
@@ -616,7 +683,7 @@ impl EditorApp {
                     }
                     indexed.sort_unstable_by_key(|&(s, _, idx)| (s, idx));
                     let hi = indexed.partition_point(|&(s, _, _)| s <= frame_cs);
-                    let mut hits: Vec<usize> = Vec::with_capacity(8);
+                    let mut hits: Vec<usize> = Vec::new();
                     let mut min_start: Option<u32> = None;
                     let mut transitive_extra = 0usize;
                     for &(s, e, ev_idx) in indexed[..hi].iter().rev() {
@@ -640,7 +707,7 @@ impl EditorApp {
                         }
                     }
                     hits.sort_unstable();
-                    for ev_idx in hits {
+                    for &ev_idx in &hits {
                         if let Some(ev) = ev_sec.get_event(ev_idx) {
                             if let Some(eff) = doc.effective_event_text(ev_idx)
                                 && ev.text() != eff
@@ -983,6 +1050,7 @@ impl EditorApp {
             }
         } else if lower.contains("audio") {
             self.shell.audio_indexing_progress = None;
+            self.sync_live_audio_duration();
         } else if lower.contains("video")
             || lower.contains("opened")
             || lower.contains("ready")
@@ -1062,6 +1130,7 @@ impl EditorApp {
             MediaEvent::AudioDataChanged { start_ms, end_ms } => {
                 let _trace = perf_metrics::frame_trace::span("ui.audio_invalidate");
                 self.shell.audio.invalidate_decoded_range(start_ms, end_ms);
+                self.sync_live_audio_duration();
             }
             MediaEvent::HardwareFallback(reason) => {
                 let mut message = String::new();
@@ -1100,6 +1169,29 @@ impl EditorApp {
         self.poll_scene_detection();
         crate::tools_host::poll_background_frame_check(self);
         crate::tools_host::poll_background_update_check(self);
+        crate::file_menu::poll_fonts_collector(self);
+        self.poll_new_window_launchers();
+        if let Some(rx) = self.transport.vad_scan_rx.take() {
+            match rx.try_recv() {
+                Ok((key, mono, eff_sr)) => {
+                    self.transport.vad_scan_pending_key = None;
+                    if !mono.is_empty() {
+                        self.vad_cache.request_i16(
+                            key,
+                            mono,
+                            eff_sr,
+                            timing_controller::VadConfig::default(),
+                        );
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.transport.vad_scan_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.transport.vad_scan_pending_key = None;
+                }
+            }
+        }
         self.shell.file_menu.video_path_loaded = self.video_path.is_some();
         self.shell.video.frame_accuracy = if self
             .shell
@@ -1665,6 +1757,25 @@ impl EditorApp {
                 self.notify_status(format!("Imported {n} subtitle line(s) from video"));
                 self.transport.invalidate();
             }
+            "mkv/request_preview" => {
+                if let Some(track_num) = self.shell.pending_mkv_preview_track.take()
+                    && let Some(ref mkv_path) = self.mkv_source_path
+                    && let Ok(file) = std::fs::File::open(mkv_path)
+                {
+                    let _ = self.shell.mkv_dialog.picker.load_preview(
+                        std::io::BufReader::new(file),
+                        track_num,
+                        5,
+                    );
+                }
+            }
+            "mkv/cancel_reading" => {
+                self.shell
+                    .mkv_dialog
+                    .cancel_flag
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.shell.mkv_dialog.in_progress = false;
+            }
             "video/close" => {
                 self.close_video();
             }
@@ -1673,6 +1784,8 @@ impl EditorApp {
                 self.audio = None;
                 self.audio_path = None;
                 self.vad_cache.clear();
+                self.transport.vad_scan_rx = None;
+                self.transport.vad_scan_pending_key = None;
                 self.detach_audio_preserving_view_prefs();
             }
             "audio/play/selection" => {
@@ -1719,7 +1832,7 @@ impl EditorApp {
                 vp.scroll_ms = (centre - width_ms / 2.0).max(0.0);
                 vp.target_scroll_ms = vp.scroll_ms;
             }
-            "time/prev" => {
+            "time/prev" | "audio/prev" => {
                 self.handle_audio_action(AudioPanelAction::PrevLine, clock);
             }
             "time/next" => {
@@ -1785,12 +1898,30 @@ impl EditorApp {
             | "app/new_window"
             | "app/exit/force"
             | "file/fonts_collector/start"
+            | "file/fonts_collector/cancel"
+            | "file/fonts_collector/open_dest"
             | "file/fonts_collector/browse"
             | "file/unsaved/save_and_continue"
             | "file/microdvd_fps_confirmed"
             | "file/txt_import_confirmed"
             | "file/non_ass_save_confirmed" => {
                 crate::file_menu::run_file_menu_host_command(self, cmd, ctx)?;
+            }
+            "app/prefs/applied" => {
+                self.apply_settings_to_shell();
+                self.spell_sync.reset_keys();
+                self.ui_state_persist.mark_dirty_for_persist();
+            }
+            "internal/editbox_paste" => {
+                if self.shell.editbox.pending_paste_text.is_none() {
+                    if !self.clipboard.is_empty() {
+                        self.shell.editbox.pending_paste_text = Some(self.clipboard.clone());
+                    }
+                    // Always let the native desktop host override with fresh OS clipboard text
+                    // (`CF_UNICODETEXT`) if non-empty, while headless tests fall back cleanly.
+                    self.shell.editbox.needs_host_clipboard = true;
+                    ctx.request_repaint();
+                }
             }
             "dialog/styling/play_audio" | "dialog/translation/play_audio" => {
                 if let Some((_, s, e)) = self.active_event_times() {
@@ -2027,7 +2158,8 @@ impl EditorApp {
     }
 
     fn ensure_snippet_cache(&mut self) {
-        let rev = self.shell.doc.non_text_revision();
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
+        let rev = (self.active_video_doc().non_text_revision(), using_second);
         if self.transport.snippet_cache_rev == Some(rev) {
             return;
         }
@@ -2035,69 +2167,65 @@ impl EditorApp {
         self.transport.snippet_time_index.clear();
         self.transport.snippet_prefix_max_end.clear();
 
-        let script = self.shell.doc.script();
-        // Build cached header prefix containing all non-Events sections ([Script Info],
-        // [V4+ Styles], [Fonts], [Graphics]) plus the `[Events]` header and `Format:` line.
-        let mut sections = Vec::with_capacity(script.sections.len());
-        let mut events_header: Option<(String, Option<String>, Vec<String>, bool)> = None;
-        for sec in &script.sections {
-            match sec {
-                ass_core::Section::Events(ev_sec) => {
-                    events_header = Some((
-                        ev_sec.header.clone(),
-                        ev_sec.raw_format_line.clone(),
-                        ev_sec.format.clone(),
-                        ev_sec.should_emit_format_if_missing(),
-                    ));
-                    self.transport
-                        .snippet_time_index
-                        .reserve(ev_sec.event_count());
-                    for (idx, ev) in ev_sec.events().enumerate() {
-                        if ev.kind() != ass_core::EventKind::Comment {
-                            self.transport.snippet_time_index.push((
-                                ev.start().as_cs(),
-                                ev.end().as_cs(),
-                                idx,
-                            ));
+        let mut time_index = std::mem::take(&mut self.transport.snippet_time_index);
+        let prefix = {
+            let script = self.active_video_doc().script();
+            // Build cached header prefix containing all non-Events sections ([Script Info],
+            // [V4+ Styles], [Fonts], [Graphics]) plus the `[Events]` header and `Format:` line.
+            let mut sections = Vec::with_capacity(script.sections.len());
+            let mut events_header: Option<(String, Option<String>, Vec<String>, bool)> = None;
+            for sec in &script.sections {
+                match sec {
+                    ass_core::Section::Events(ev_sec) => {
+                        events_header = Some((
+                            ev_sec.header.clone(),
+                            ev_sec.raw_format_line.clone(),
+                            ev_sec.format.clone(),
+                            ev_sec.should_emit_format_if_missing(),
+                        ));
+                        time_index.reserve(ev_sec.event_count());
+                        for (idx, ev) in ev_sec.events().enumerate() {
+                            if ev.kind() != ass_core::EventKind::Comment {
+                                time_index.push((ev.start().as_cs(), ev.end().as_cs(), idx));
+                            }
                         }
                     }
+                    other => sections.push(other.clone()),
                 }
-                other => sections.push(other.clone()),
             }
-        }
-        let hdr_script = ass_core::ScriptFile {
-            line_ending: script.line_ending,
-            line_endings: None,
-            has_bom: script.has_bom,
-            trailing_newline: false,
-            sections,
-        };
-        let mut prefix = serialize_ass(&hdr_script);
-        let nl = script.line_ending.as_str();
-        if let Some((header, raw_fmt, format, emit_fmt)) = events_header {
-            if !prefix.is_empty() && (!script.has_bom || prefix != "\u{FEFF}") {
-                prefix.push_str(nl);
-            }
-            prefix.push_str(&header);
-            if let Some(raw_f) = raw_fmt {
-                prefix.push_str(nl);
-                prefix.push_str(&raw_f);
-            } else if emit_fmt && !format.is_empty() {
-                prefix.push_str(nl);
-                prefix.push_str("Format: ");
-                for (i, col) in format.iter().enumerate() {
-                    if i > 0 {
-                        prefix.push_str(", ");
+            let hdr_script = ass_core::ScriptFile {
+                line_ending: script.line_ending,
+                line_endings: None,
+                has_bom: script.has_bom,
+                trailing_newline: false,
+                sections,
+            };
+            let mut prefix = serialize_ass(&hdr_script);
+            let nl = script.line_ending.as_str();
+            if let Some((header, raw_fmt, format, emit_fmt)) = events_header {
+                if !prefix.is_empty() && (!script.has_bom || prefix != "\u{FEFF}") {
+                    prefix.push_str(nl);
+                }
+                prefix.push_str(&header);
+                if let Some(raw_f) = raw_fmt {
+                    prefix.push_str(nl);
+                    prefix.push_str(&raw_f);
+                } else if emit_fmt && !format.is_empty() {
+                    prefix.push_str(nl);
+                    prefix.push_str("Format: ");
+                    for (i, col) in format.iter().enumerate() {
+                        if i > 0 {
+                            prefix.push_str(", ");
+                        }
+                        prefix.push_str(col);
                     }
-                    prefix.push_str(col);
                 }
             }
-        }
+            prefix
+        };
+        time_index.sort_unstable_by_key(|&(s, _, idx)| (s, idx));
         self.transport.snippet_header_prefix = prefix;
-
-        self.transport
-            .snippet_time_index
-            .sort_unstable_by_key(|&(s, _, idx)| (s, idx));
+        self.transport.snippet_time_index = time_index;
         self.transport
             .snippet_prefix_max_end
             .reserve(self.transport.snippet_time_index.len());
@@ -2115,8 +2243,7 @@ impl EditorApp {
     /// Returns `(ass_text, is_full_script)`.
     pub(crate) fn build_fast_snippet_for_time_cs(&mut self, frame_cs: u32) -> (String, bool) {
         let total_events = self
-            .shell
-            .doc
+            .active_video_doc()
             .script()
             .events_section()
             .map_or(0, ass_core::EventsSection::event_count);
@@ -2128,7 +2255,8 @@ impl EditorApp {
         let idx_slice = &self.transport.snippet_time_index;
         let max_ends = &self.transport.snippet_prefix_max_end;
         let hi = idx_slice.partition_point(|&(s, _, _)| s <= frame_cs);
-        let mut hits: Vec<usize> = Vec::with_capacity(8);
+        let mut hits = std::mem::take(&mut self.transport.snippet_hits_scratch);
+        hits.clear();
         let mut min_start: Option<u32> = None;
         let mut transitive_extra = 0usize;
         let mut i = hi;
@@ -2166,7 +2294,7 @@ impl EditorApp {
         }
         hits.sort_unstable();
 
-        let doc = &self.shell.doc;
+        let doc = self.active_video_doc();
         let script = doc.script();
         let nl = script.line_ending.as_str();
         let mut out = String::with_capacity(
@@ -2174,7 +2302,7 @@ impl EditorApp {
         );
         out.push_str(&self.transport.snippet_header_prefix);
         if let Some(ev_sec) = script.events_section() {
-            for ev_idx in hits {
+            for &ev_idx in &hits {
                 if let Some(ev) = ev_sec.get_event(ev_idx) {
                     out.push_str(nl);
                     let text_override = doc
@@ -2192,6 +2320,7 @@ impl EditorApp {
         if script.trailing_newline && !out.is_empty() {
             out.push_str(nl);
         }
+        self.transport.snippet_hits_scratch = hits;
         (out, false)
     }
 
@@ -2259,7 +2388,6 @@ impl EditorApp {
         // - On paused document edits: push a minimal per-frame snippet immediately (no debounce).
         // - On paused frame change after a snippet push: refresh the snippet for the new frame.
         let _ = (ctx, clock);
-        let using_second = crate::second_sub_bridge::video_target_is_second(self);
         let commit = self.active_video_doc().commit_id();
         let playing = self
             .shell
@@ -2296,15 +2424,9 @@ impl EditorApp {
             if has_video {
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
-                if using_second {
-                    let full = self.render_ass_text();
-                    self.video.set_subtitles_with_epoch(full, epoch);
-                    self.transport.renderer_has_full_script = true;
-                } else {
-                    let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
-                    self.video.set_subtitles_with_epoch(snippet, epoch);
-                    self.transport.renderer_has_full_script = is_full;
-                }
+                let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
+                self.video.set_subtitles_with_epoch(snippet, epoch);
+                self.transport.renderer_has_full_script = is_full;
             }
         } else if frame_changed {
             self.transport.last_snippet_frame_cs = Some(frame_cs);
@@ -2318,8 +2440,44 @@ impl EditorApp {
         }
     }
 
+    fn sync_live_audio_duration(&mut self) {
+        if let Some(ref audio) = self.audio {
+            let live_ms = audio.duration_ms().max(0);
+            if live_ms > 0 && live_ms != self.shell.audio.viewport.total_duration_ms {
+                self.shell.audio.viewport.total_duration_ms = live_ms;
+                self.shell.dialogue_timing.set_audio_duration_ms(live_ms);
+            }
+        }
+    }
+
+    fn poll_new_window_launchers(&mut self) {
+        let mut errs = Vec::new();
+        let mut idx = 0;
+        while idx < self.transport.new_window_launchers.len() {
+            match self.transport.new_window_launchers[idx].0.try_recv() {
+                Ok(res) => {
+                    let (_, handle) = self.transport.new_window_launchers.swap_remove(idx);
+                    let _ = handle.join();
+                    if let Err(err) = res {
+                        errs.push(err);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let (_, handle) = self.transport.new_window_launchers.swap_remove(idx);
+                    let _ = handle.join();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    idx += 1;
+                }
+            }
+        }
+        for err in errs {
+            self.notify_error(err);
+        }
+    }
+
     /// Starts background voice-activity detection for the currently loaded audio provider if
-    /// decoded samples are ready and not yet cached. Never blocks the UI thread.
+    /// decoding has finished and results are not yet cached. Never blocks the UI thread (`C-02`, `D-21`).
     pub fn maybe_kickoff_vad_for_audio(&mut self) {
         let Some(path) = self.audio_path.as_ref() else {
             return;
@@ -2333,58 +2491,53 @@ impl EditorApp {
         if !self.shell.settings.audio.smart_timing {
             return;
         }
-        if self.vad_cache.active_key() == Some(key.as_str()) {
+        if self.vad_cache.active_key() == Some(key.as_str())
+            || self.transport.vad_scan_pending_key.as_deref() == Some(key.as_str())
+        {
+            return;
+        }
+        if self.shell.audio_indexing_progress.is_some() {
             return;
         }
         let Some(audio) = self.audio.as_ref() else {
             return;
         };
+        if audio.is_decoding() {
+            return;
+        }
         let sr = audio.sample_rate();
         let dur_ms = audio.duration_ms();
         if sr == 0 || dur_ms <= 0 {
             return;
         }
-        // Probe first sample to ensure async decoding has actually populated PCM.
+        if let Some(reader) = audio.tile_pcm_reader() {
+            let mut probe = Vec::with_capacity(16);
+            reader(0, 16, &mut probe);
+            if probe.is_empty() {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.transport.vad_scan_pending_key = Some(key.clone());
+            self.transport.vad_scan_rx = Some(rx);
+            let _ = std::thread::Builder::new()
+                .name("hlouis-vad-scan".to_owned())
+                .spawn(move || {
+                    let (mono, eff_sr) = collect_mono_vad_samples(dur_ms, sr, |off, take, buf| {
+                        reader(off, take, buf);
+                    });
+                    let _ = tx.send((key, mono, eff_sr));
+                });
+            return;
+        }
+        // Fallback for synchronous test/procedural providers without a tile reader:
         let mut probe = Vec::with_capacity(16);
         audio.read_mono_i16(0, 16, &mut probe);
         if probe.is_empty() {
             return;
         }
-        // Downsample to <= 16 kHz stride and cap length to keep memory bounded on long movies.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let total_samples = ((dur_ms as u64).saturating_mul(u64::from(sr)) / 1000) as usize;
-        let stride = (sr / 16_000).max(1) as usize;
-        let eff_sr = (sr / u32::try_from(stride).unwrap_or(1)).max(1);
-        let max_out = 16_000usize * 60 * 45;
-        let cap = (total_samples / stride).min(max_out);
-        let mut mono = Vec::with_capacity(cap);
-        let mut chunk = Vec::with_capacity(65_536);
-        let mut offset = 0usize;
-        let mut phase = 0usize;
-        while offset < total_samples && mono.len() < max_out {
-            let take = (total_samples - offset).min(65_536);
-            audio.read_mono_i16(offset, take, &mut chunk);
-            if chunk.is_empty() {
-                break;
-            }
-            if stride == 1 {
-                let rem = max_out - mono.len();
-                let n = chunk.len().min(rem);
-                mono.extend_from_slice(&chunk[..n]);
-            } else if phase < chunk.len() {
-                for &s in chunk[phase..].iter().step_by(stride) {
-                    if mono.len() >= max_out {
-                        break;
-                    }
-                    mono.push(s);
-                }
-                let rem = (chunk.len() - phase) % stride;
-                phase = if rem == 0 { 0 } else { stride - rem };
-            } else {
-                phase -= chunk.len();
-            }
-            offset += chunk.len();
-        }
+        let (mono, eff_sr) = collect_mono_vad_samples(dur_ms, sr, |off, take, buf| {
+            audio.read_mono_i16(off, take, buf);
+        });
         if !mono.is_empty() {
             self.vad_cache
                 .request_i16(key, mono, eff_sr, timing_controller::VadConfig::default());
@@ -2443,6 +2596,188 @@ impl EditorApp {
             end_ms: i64::from(new_end.as_cs()) * 10,
         };
     }
+
+    /// Cached per-frame timestamp table (cs) for active video timecodes (`D-25`).
+    pub(crate) fn cached_video_frame_times_cs(
+        &mut self,
+        tc: &Timecodes,
+        frame_count: u32,
+    ) -> std::sync::Arc<Vec<u32>> {
+        let count = frame_count.max(1);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |acc: u64, val: u64| (acc ^ val).wrapping_mul(0x0100_0000_01b3);
+        if let Some((num, den)) = tc.cfr_rational() {
+            h = mix(h, 1);
+            h = mix(h, num);
+            h = mix(h, den);
+        } else {
+            h = mix(h, 2);
+            h = mix(h, u64::from(tc.frame_to_time_cs(0, TimeType::Exact)));
+            h = mix(
+                h,
+                u64::from(tc.frame_to_time_cs(count / 2, TimeType::Exact)),
+            );
+            h = mix(
+                h,
+                u64::from(tc.frame_to_time_cs(count - 1, TimeType::Exact)),
+            );
+        }
+        if let Some((c_cnt, c_hash, ref arc)) = self.transport.cached_frame_times
+            && c_cnt == count
+            && c_hash == h
+        {
+            return std::sync::Arc::clone(arc);
+        }
+        let vec: Vec<u32> = (0..count)
+            .map(|f| tc.frame_to_time_cs(f, TimeType::Exact))
+            .collect();
+        let arc = std::sync::Arc::new(vec);
+        self.transport.cached_frame_times = Some((count, h, std::sync::Arc::clone(&arc)));
+        arc
+    }
+}
+
+fn collect_mono_vad_samples(
+    dur_ms: i64,
+    sr: u32,
+    mut read_fn: impl FnMut(usize, usize, &mut Vec<i16>),
+) -> (Vec<i16>, u32) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let total_samples = ((dur_ms as u64).saturating_mul(u64::from(sr)) / 1000) as usize;
+    let stride = (sr / 16_000).max(1) as usize;
+    let eff_sr = (sr / u32::try_from(stride).unwrap_or(1)).max(1);
+    let max_out = 16_000usize * 60 * 45;
+    let cap = (total_samples / stride).min(max_out);
+    let mut mono = Vec::with_capacity(cap);
+    let mut chunk = Vec::with_capacity(65_536);
+    let mut offset = 0usize;
+    let mut phase = 0usize;
+    while offset < total_samples && mono.len() < max_out {
+        let take = (total_samples - offset).min(65_536);
+        chunk.clear();
+        read_fn(offset, take, &mut chunk);
+        if chunk.is_empty() {
+            break;
+        }
+        if stride == 1 {
+            let rem = max_out - mono.len();
+            let n = chunk.len().min(rem);
+            mono.extend_from_slice(&chunk[..n]);
+        } else if phase < chunk.len() {
+            for &s in chunk[phase..].iter().step_by(stride) {
+                if mono.len() >= max_out {
+                    break;
+                }
+                mono.push(s);
+            }
+            let rem = (chunk.len() - phase) % stride;
+            phase = if rem == 0 { 0 } else { stride - rem };
+        } else {
+            phase -= chunk.len();
+        }
+        offset += chunk.len();
+    }
+    (mono, eff_sr)
+}
+
+fn serialize_ass_with_text_override(
+    script: &ass_core::ScriptFile,
+    amended_idx: usize,
+    effective: &str,
+) -> String {
+    let ev_cap = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count)
+        .saturating_mul(148);
+    let mut out = String::with_capacity(ev_cap + 1024);
+    if script.has_bom {
+        out.push('\u{FEFF}');
+    }
+    let nl = script.line_ending.as_str();
+    let mut started = false;
+    let mut push_nl = |buf: &mut String| {
+        if started {
+            buf.push_str(nl);
+        }
+        started = true;
+    };
+
+    for sec in &script.sections {
+        match sec {
+            ass_core::Section::Events(ev_sec) => {
+                push_nl(&mut out);
+                out.push_str(&ev_sec.header);
+                for entry in ev_sec.pre_format_entries() {
+                    push_nl(&mut out);
+                    match entry {
+                        ass_core::EventEntry::Event(ev) => {
+                            ass_core::serializer::write_event_line_into(
+                                &mut out,
+                                ev,
+                                None,
+                                &ev_sec.format,
+                            );
+                        }
+                        ass_core::EventEntry::Comment(raw) | ass_core::EventEntry::Raw(raw) => {
+                            out.push_str(raw);
+                        }
+                        ass_core::EventEntry::Blank => {}
+                    }
+                }
+                if let Some(ref raw_fmt) = ev_sec.raw_format_line {
+                    push_nl(&mut out);
+                    out.push_str(raw_fmt);
+                } else if ev_sec.should_emit_format_if_missing() && !ev_sec.format.is_empty() {
+                    push_nl(&mut out);
+                    out.push_str("Format: ");
+                    for (i, col) in ev_sec.format.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(col);
+                    }
+                }
+                let mut logical = 0usize;
+                for entry in ev_sec.entries() {
+                    push_nl(&mut out);
+                    match entry {
+                        ass_core::EventEntry::Event(ev) => {
+                            let ov = (logical == amended_idx).then_some(effective);
+                            ass_core::serializer::write_event_line_into(
+                                &mut out,
+                                ev,
+                                ov,
+                                &ev_sec.format,
+                            );
+                            logical += 1;
+                        }
+                        ass_core::EventEntry::Comment(raw) | ass_core::EventEntry::Raw(raw) => {
+                            out.push_str(raw);
+                        }
+                        ass_core::EventEntry::Blank => {}
+                    }
+                }
+            }
+            other => {
+                let single = ass_core::ScriptFile {
+                    line_ending: script.line_ending,
+                    line_endings: None,
+                    has_bom: false,
+                    trailing_newline: false,
+                    sections: vec![other.clone()],
+                };
+                let sec_str = serialize_ass(&single);
+                if !sec_str.is_empty() {
+                    push_nl(&mut out);
+                    out.push_str(&sec_str);
+                }
+            }
+        }
+    }
+    if script.trailing_newline && started {
+        out.push_str(nl);
+    }
+    out
 }
 
 #[cfg(test)]

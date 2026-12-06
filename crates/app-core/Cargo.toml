@@ -2,7 +2,11 @@
 name = "app-core"
 version = "0.1.0"
 edition.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
+
+[features]
+default = []
+ui-demo = ["dep:eframe", "dep:egui_kittest"]
 
 [lints]
 workspace = true
@@ -22,9 +26,9 @@ edit-ops = { path = "../edit-ops" }
 frame-cache = { path = "../frame-cache" }
 frame-check = { path = "../frame-check" }
 frame-tools = { path = "../frame-tools" }
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts"], optional = true }
 egui = { workspace = true, features = ["default_fonts"] }
-egui_kittest = { version = "0.37.0", features = ["wgpu"] }
+egui_kittest = { version = "0.37.0", features = ["wgpu"], optional = true }
 fonts = { path = "../fonts" }
 hlouis-tools = { path = "../hlouis-tools" }
 hound = "3.5"
@@ -46,6 +50,7 @@ serde_json = "1"
 settings = { path = "../settings" }
 spellcheck = { path = "../spellcheck" }
 style-editor = { path = "../style-editor" }
+styles-catalog = { path = "../styles-catalog" }
 subtitle-formats = { path = "../subtitle-formats" }
 template-doctor = { path = "../template-doctor" }
 theme = { path = "../theme" }
@@ -67,12 +72,13 @@ video-geometry = { path = "../video-geometry" }
 
 [dev-dependencies]
 criterion.workspace = true
-styles-catalog = { path = "../styles-catalog" }
+egui_kittest = { version = "0.37.0", features = ["wgpu"] }
 tempfile = "3"
 
 [[bin]]
 name = "hlouis-ui-demo"
 path = "src/bin/hlouis-ui-demo.rs"
+required-features = ["ui-demo"]
 
 [[bench]]
 name = "open_save_20k"

@@ -109,6 +109,40 @@ fn populate_seeds(root: &Path) {
         "tpl.ass",
         b"[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,x = 1 + 2\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl\",0,0)!{\\pos($x,$y)}\n",
     );
+
+    write_seed(
+        root,
+        "fuzz_subtitle_formats",
+        "webvtt.vtt",
+        b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nSample line\n",
+    );
+    write_seed(
+        root,
+        "fuzz_subtitle_formats",
+        "ttxt.ttxt",
+        b"<TextStream version=\"1.1\">\n<TextStreamHeader width=\"400\" height=\"60\"/>\n<TextSample sampleTime=\"00:00:01.000\" text=\"Hello\"/>\n</TextStream>\n",
+    );
+
+    write_seed(
+        root,
+        "fuzz_spellcheck",
+        "mini.affdic",
+        b"SET UTF-8\nTRY esianrtolcd\nSFX Y 1\nSFX Y 0 s .\n\0 2\nword/Y\nho\xc3\xa0\n",
+    );
+
+    write_seed(
+        root,
+        "fuzz_perf_metrics",
+        "ceilings.json",
+        br#"{"find_replace_all": 500000, "_meta": {"calibration_runs": 5}, "u\u0041": 42}"#,
+    );
+
+    write_seed(
+        root,
+        "fuzz_dialogs_model",
+        "dialogs.json",
+        br#"{"shift_times":{"time_cs":250},"find_replace":{"query":"foo"}}"#,
+    );
 }
 
 fn main() {

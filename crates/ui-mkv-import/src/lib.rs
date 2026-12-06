@@ -10,7 +10,8 @@
 
 use egui::{ProgressBar, ScrollArea, Ui};
 use i18n_catalog::{Catalog, Locale};
-use mkv_import::{ImportError, ImportOutput, MultiTrackMode, TrackPickerModel, TrackPickerRow};
+pub use mkv_import::MultiTrackMode;
+use mkv_import::{ImportError, ImportOutput, TrackPickerModel, TrackPickerRow};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -548,42 +549,49 @@ pub fn show_mkv_import_dialog(
         // Right: 5-line preview for focused track (plus any non-fatal preview warnings)
         ui.vertical(|ui| {
             ui.set_min_width(260.0);
+            ui.set_max_width(360.0);
             ui.strong(
                 catalog
                     .get("mkv-import-preview-heading")
                     .unwrap_or("Preview (first 5 lines)"),
             );
-            if let Some(tn) = state.focused_track {
-                if let Some(row) = state.picker.rows().iter().find(|r| r.track_number == tn) {
-                    if row.preview_lines.is_empty() {
+            egui::ScrollArea::both()
+                .id_salt("mkv_track_preview")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    if let Some(tn) = state.focused_track {
+                        if let Some(row) = state.picker.rows().iter().find(|r| r.track_number == tn)
+                        {
+                            if row.preview_lines.is_empty() {
+                                ui.weak(
+                                    catalog
+                                        .get("mkv-import-preview-empty")
+                                        .unwrap_or("(No preview loaded yet)"),
+                                );
+                            } else {
+                                for line in row.preview_lines.iter().take(5) {
+                                    ui.monospace(line);
+                                }
+                            }
+                            let warnings = state.picker.preview_warnings(tn);
+                            for warn in warnings {
+                                ui.colored_label(ui.visuals().warn_fg_color, warn);
+                            }
+                        } else {
+                            ui.weak(
+                                catalog
+                                    .get("mkv-import-preview-select")
+                                    .unwrap_or("Select a track to preview."),
+                            );
+                        }
+                    } else {
                         ui.weak(
                             catalog
-                                .get("mkv-import-preview-empty")
-                                .unwrap_or("(No preview loaded yet)"),
+                                .get("mkv-import-preview-select")
+                                .unwrap_or("Select a track to preview."),
                         );
-                    } else {
-                        for line in row.preview_lines.iter().take(5) {
-                            ui.monospace(line);
-                        }
                     }
-                    let warnings = state.picker.preview_warnings(tn);
-                    for warn in warnings {
-                        ui.colored_label(ui.visuals().warn_fg_color, warn);
-                    }
-                } else {
-                    ui.weak(
-                        catalog
-                            .get("mkv-import-preview-select")
-                            .unwrap_or("Select a track to preview."),
-                    );
-                }
-            } else {
-                ui.weak(
-                    catalog
-                        .get("mkv-import-preview-select")
-                        .unwrap_or("Select a track to preview."),
-                );
-            }
+                });
         });
     });
 
@@ -1045,5 +1053,70 @@ mod tests {
         );
         assert!(harness.query_by_label_contains("tracks").is_none());
         assert!(harness.query_by_label_contains("[Default]").is_none());
+    }
+
+    #[test]
+    fn clicking_track_requests_preview_and_double_click_targets_unchecked_track() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let picker = TrackPickerModel::from_tracks(&tracks);
+        let st = Rc::new(RefCell::new((
+            MkvImportDialogState::from_picker(picker),
+            Vec::<MkvImportAction>::new(),
+        )));
+        let st_ui = Rc::clone(&st);
+        let cat = Catalog::for_locale(Locale::En);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(820.0, 540.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = st_ui.borrow_mut();
+                let (ref mut s, ref mut actions) = *g;
+                let act = show_mkv_import_dialog(ui, s, &cat);
+                if act != MkvImportAction::None {
+                    actions.push(act);
+                }
+            });
+        h.run();
+
+        // Click track 2 (unchecked by default) -> must emit RequestPreview(2).
+        let row2 = h.get_by_label("#2 S_TEXT/UTF8 | vie | Track 2 [Default]");
+        row2.click();
+        h.run();
+        assert!(
+            st.borrow().1.contains(&MkvImportAction::RequestPreview(2)),
+            "clicking track 2 must emit RequestPreview(2), got {:?}",
+            st.borrow().1
+        );
+
+        // Double-click track 2 -> must emit ImportSelected { track_numbers: [2], .. }.
+        st.borrow_mut().1.clear();
+        let row2 = h.get_by_label("#2 S_TEXT/UTF8 | vie | Track 2 [Default]");
+        let center = row2.rect().center();
+        let raw = h.input_mut();
+        raw.events.push(egui::Event::PointerMoved(center));
+        for _ in 0..2 {
+            raw.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            raw.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run();
+        assert!(
+            st.borrow().1.iter().any(|a| matches!(
+                a,
+                MkvImportAction::ImportSelected { track_numbers, .. } if track_numbers == &[2]
+            )),
+            "double-clicking unchecked track 2 must target [2], got {:?}",
+            st.borrow().1
+        );
     }
 }

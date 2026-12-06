@@ -115,6 +115,8 @@ pub struct ShiftHistoryEntry {
     pub target: ShiftTargetKind,
     pub affect: ShiftAffectKind,
     pub filename: String,
+    #[serde(default)]
+    pub affect_detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +210,15 @@ impl ShiftTimesDialog {
 
     /// Appends the current shift configuration to history (bounded to 32 items).
     pub fn record_history(&mut self, filename: impl Into<String>) {
+        self.record_history_with_detail(filename, "");
+    }
+
+    /// Appends the current shift configuration with formatted affect range detail to history.
+    pub fn record_history_with_detail(
+        &mut self,
+        filename: impl Into<String>,
+        affect_detail: impl Into<String>,
+    ) {
         let entry = ShiftHistoryEntry {
             mode: self.mode,
             amount_cs_or_frames: match self.mode {
@@ -218,6 +229,7 @@ impl ShiftTimesDialog {
             target: self.target,
             affect: self.affect,
             filename: filename.into(),
+            affect_detail: affect_detail.into(),
         };
         self.history.insert(0, entry);
         self.history.truncate(MAX_HISTORY_ITEMS);

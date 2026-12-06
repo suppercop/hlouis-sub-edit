@@ -22,13 +22,16 @@ pub use tone_marks::SCRIPT_INFO_TONE_STYLE_KEY;
 
 use ass_core::{EventKind, ScriptFile};
 use audio_view::TimelineMarkerIndex;
-use commands::{CommandRegistry, HotkeyContext, KeyChord};
+#[cfg(test)]
+use commands::KeyChord;
+use commands::{CommandRegistry, HotkeyContext};
 use document::DocumentController;
 use egui::{CursorIcon, Key, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use hlouis_tools::{build_style_counts, preview_clean, quick_select_by_style};
 use i18n_catalog::{Catalog, Locale};
 use keyframes::Timecodes;
 use layout::{ComputedLayout, LayoutState, ViewMode};
+use log_window::{LogWindowState, RingLogBuffer, show_log_window};
 use menus::CachedMenuLabels;
 use perf_metrics::PerfMetrics;
 use playback::{Clock, PlaybackConfig, PlaybackController};
@@ -45,6 +48,7 @@ use timing_controller::{
 };
 use toolbar::ToolbarStripCache;
 use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel_with_snap};
+use ui_dialogs::kanji_timer::KanjiTimerInputLine;
 use ui_dialogs::{ActiveDialog, DialogAction, DialogHostState, show_active_dialog};
 use ui_dialogs_extra::{
     AttachmentsAction, AttachmentsDialogState, ChooseEncodingAction, ChooseEncodingState,
@@ -67,7 +71,7 @@ use ui_style_manager::{
     StyleEditorAction, StyleEditorState, StyleManagerState, StyleManagerUiAction,
     StylePreviewTarget, show_style_editor, show_styles_manager,
 };
-use ui_theme::{FontConfig, ThemeController, rgba};
+use ui_theme::{FontConfig, ThemeController, clamp_window_pos, rgba};
 use ui_video::{VideoFrameSupplier, VideoPanelAction, VideoPanelState, show_video_panel};
 
 /// Snapshot of the last computed logical pane rectangles (used for layout & zero-overlap checks).
@@ -103,6 +107,7 @@ pub enum VideoSplit {
 
 /// Append-only UI bridge state for the optional second subtitle.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SecondSubShellUi {
     pub open: bool,
     pub editable: bool,
@@ -112,6 +117,10 @@ pub struct SecondSubShellUi {
     pub pending_second_style_edit: Option<(String, ass_core::EditCommand)>,
     /// Tracks whether `ActiveDialog::StyleEditor` is currently editing the second subtitle's styles.
     pub style_editor_targets_second: bool,
+    /// Queued Second-Sub sort options (`(key, reverse, selected_only)`) for `app-core` (`Part A #2`).
+    pub pending_second_sort: Option<(edit_ops::SortKey, bool, bool)>,
+    /// Set when main styles changed so `app-core` syncs any open `second_sub` style list (`E-12`).
+    pub styles_need_second_sync: bool,
 }
 
 #[inline]
@@ -240,6 +249,18 @@ pub struct AppShell {
     /// Set by host layers (e.g. `app-core` modal prompts) so global hotkeys are suspended while an
     /// external modal prompt is open.
     pub external_modal_open: bool,
+    /// Shared in-memory ring buffer rendered by `ActiveDialog::LogWindow` (`F-09`).
+    pub ring_log: Arc<RingLogBuffer>,
+    /// Cached render/filter state for `ActiveDialog::LogWindow` (`F-08`, `F-09`).
+    pub log_window_state: LogWindowState,
+    /// Clean Whitespace options forwarded to `app-core` when `hosted_by_app_core` is true (`E-02`).
+    pub pending_hlouis_clean: Option<hlouis_tools::CleanOptions>,
+    /// Selected MKV tracks and mode queued by `ActiveDialog::MkvImport` (`F-01`).
+    pub pending_mkv_import: Option<(Vec<u64>, ui_mkv_import::MultiTrackMode)>,
+    /// MKV track number whose 5-line preview was requested (`F-04`).
+    pub pending_mkv_preview_track: Option<u64>,
+    /// Most recently focused workspace pane for `HotkeyContext` routing (`E-06`).
+    pub focused_pane: HotkeyContext,
 }
 
 struct ShellInitParts {
@@ -251,6 +272,16 @@ struct ShellInitParts {
     cached_palette_rev: u64,
     catalog: Catalog,
     cached_menu_labels: CachedMenuLabels,
+    prefs_dialog: PreferencesDialogState,
+    mkv_dialog: MkvImportDialogState,
+    style_manager: StyleManagerState,
+    style_editor: StyleEditorState,
+    attachments_dialog: AttachmentsDialogState,
+    fonts_check: FontsCheckState,
+    choose_encoding: ChooseEncodingState,
+    paste_over: PasteOverState,
+    sort_dialog: SortDialogState,
+    export_dialog: ExportDialogState,
 }
 
 impl AppShell {
@@ -280,11 +311,22 @@ impl AppShell {
             cached_palette_rev,
             catalog,
             cached_menu_labels,
+            prefs_dialog: PreferencesDialogState::default(),
+            mkv_dialog: MkvImportDialogState::default(),
+            style_manager: StyleManagerState::default(),
+            style_editor: StyleEditorState::default(),
+            attachments_dialog: AttachmentsDialogState::default(),
+            fonts_check: FontsCheckState::default(),
+            choose_encoding: ChooseEncodingState::default(),
+            paste_over: PasteOverState::default(),
+            sort_dialog: SortDialogState::default(),
+            export_dialog: ExportDialogState::default(),
         }
     }
 
     /// Creates a new shell initialized with `script` and no media attached.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn new(script: ScriptFile) -> Self {
         let p = Self::init_parts(&script);
         let mut shell = Self {
@@ -318,19 +360,19 @@ impl AppShell {
             karaoke_sync_key: None,
             video: VideoPanelState::new(0, 0),
             dialogs: p.dialogs,
-            prefs_dialog: PreferencesDialogState::default(),
-            mkv_dialog: MkvImportDialogState::default(),
-            style_manager: StyleManagerState::default(),
-            style_editor: StyleEditorState::default(),
+            prefs_dialog: p.prefs_dialog,
+            mkv_dialog: p.mkv_dialog,
+            style_manager: p.style_manager,
+            style_editor: p.style_editor,
             available_fonts: Vec::new(),
-            attachments_dialog: AttachmentsDialogState::default(),
-            fonts_check: FontsCheckState::default(),
-            choose_encoding: ChooseEncodingState::default(),
-            paste_over: PasteOverState::default(),
-            sort_dialog: SortDialogState::default(),
+            attachments_dialog: p.attachments_dialog,
+            fonts_check: p.fonts_check,
+            choose_encoding: p.choose_encoding,
+            paste_over: p.paste_over,
+            sort_dialog: p.sort_dialog,
             video_details: VideoDetailsInfo::default(),
             ycbcr_mismatch: YCbCrMismatchInfo::default(),
-            export_dialog: ExportDialogState::default(),
+            export_dialog: p.export_dialog,
             loaded_timecodes: None,
             loaded_keyframes: Vec::new(),
             keyframes_path: None,
@@ -380,6 +422,12 @@ impl AppShell {
             show_main_toolbar: true,
             hosted_by_app_core: false,
             external_modal_open: false,
+            ring_log: Arc::new(RingLogBuffer::new(4096)),
+            log_window_state: LogWindowState::default(),
+            pending_hlouis_clean: None,
+            pending_mkv_import: None,
+            pending_mkv_preview_track: None,
+            focused_pane: HotkeyContext::SubtitleGrid,
         };
         shell.sync_autosave_interval_from_settings();
         shell.sync_audio_from_prefs();
@@ -421,11 +469,45 @@ impl AppShell {
     }
 
     fn sync_runtime_from_prefs(&mut self) {
+        if self
+            .settings
+            .general
+            .language
+            .to_ascii_lowercase()
+            .starts_with("vi")
+        {
+            self.set_locale(Locale::Vi);
+        } else {
+            self.set_locale(Locale::En);
+        }
         self.theme
             .sync_from_prefs(&self.settings.appearance, self.system_is_dark, 12 * 60);
-        self.grid
-            .apply_interface_prefs(&self.settings.interface, self.doc.script());
-        self.show_main_toolbar = self.settings.interface.show_toolbar;
+        let iface = &self.settings.interface;
+        self.grid.model.columns.actor = iface.show_col_actor;
+        self.grid.model.columns.effect = iface.show_col_effect;
+        self.grid.model.columns.cps = iface.show_col_cps;
+        self.grid.model.columns.margin_l = iface.show_col_margins;
+        self.grid.model.columns.margin_r = iface.show_col_margins;
+        self.grid.model.columns.margin_v = iface.show_col_margins;
+        self.grid.apply_interface_prefs(iface, self.doc.script());
+        self.show_main_toolbar = iface.show_toolbar;
+        let sc_enabled = self.settings.spellcheck.enabled;
+        if self.editbox.spellcheck_enabled != sc_enabled {
+            self.editbox.spellcheck_enabled = sc_enabled;
+            self.editbox.spell_errors_key = None;
+            if !sc_enabled {
+                self.editbox.spell_errors.clear();
+            }
+        }
+        self.grid.spell.enabled = sc_enabled;
+        if !sc_enabled {
+            self.grid.spell.clear();
+        }
+        let max_bytes = usize::try_from(self.settings.general.undo_memory_mb.max(1))
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024);
+        let min_steps = usize::try_from(self.settings.general.undo_levels.max(1)).unwrap_or(200);
+        self.doc.set_undo_budget(max_bytes, min_steps);
         self.sync_audio_from_prefs();
         self.sync_autosave_interval_from_settings();
     }
@@ -764,7 +846,8 @@ impl AppShell {
             return Err("no keyframes loaded".to_owned());
         }
         let content = keyframes::write_aegisub_keyframes(&self.loaded_keyframes, None);
-        fs::write(path, content.as_bytes()).map_err(|e| format!("save keyframes failed: {e}"))?;
+        write_bytes_atomic(path, content.as_bytes())
+            .map_err(|e| format!("save keyframes failed: {e}"))?;
         Ok(self.loaded_keyframes.len())
     }
 
@@ -817,7 +900,8 @@ impl AppShell {
         };
         let frames = frame_count.max(1) as usize;
         let content = tc.write_v2(frames);
-        fs::write(path, content.as_bytes()).map_err(|e| format!("save timecodes failed: {e}"))?;
+        write_bytes_atomic(path, content.as_bytes())
+            .map_err(|e| format!("save timecodes failed: {e}"))?;
         Ok(frames)
     }
 
@@ -939,8 +1023,73 @@ impl AppShell {
                     self.status_message = format!("Redo: {desc}");
                 }
             }
-            "time/shift" => self.dialogs.open = Some(ActiveDialog::ShiftTimes),
-            "tool/timing_processor" => self.dialogs.open = Some(ActiveDialog::TimingPostProcessor),
+            "time/shift" => {
+                self.dialogs.video_loaded = self.playback.is_some();
+                self.dialogs.open = Some(ActiveDialog::ShiftTimes);
+            }
+            "tool/timing_processor" => {
+                self.sync_script_style_names();
+                self.dialogs.keyframes_loaded = !self.loaded_keyframes.is_empty();
+                self.dialogs.video_loaded = self.playback.is_some();
+                self.dialogs.tpp_none_selected = self.doc.selection().is_empty();
+                self.dialogs.open = Some(ActiveDialog::TimingPostProcessor);
+            }
+            "tool/kanji_timer" => {
+                let lines: Vec<KanjiTimerInputLine> = self
+                    .doc
+                    .script()
+                    .events()
+                    .enumerate()
+                    .map(|(event_index, ev)| KanjiTimerInputLine {
+                        event_index,
+                        style: ev.style().to_owned(),
+                        start_cs: ev.start().as_cs(),
+                        end_cs: ev.end().as_cs(),
+                        text: ev.text().to_owned(),
+                        is_comment: ev.kind() == EventKind::Comment,
+                    })
+                    .collect();
+                self.dialogs.kanji_timer.load_lines(lines);
+                self.dialogs.open = Some(ActiveDialog::KanjiTimer);
+            }
+            "edit/style/bold"
+            | "edit/style/italic"
+            | "edit/style/underline"
+            | "edit/style/strikeout" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    self.toggle_inline_style_tag(cmd_id);
+                }
+            }
+            "time/length/decrease" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    self.adjust_selected_line_length_cs(-10);
+                }
+            }
+            "time/length/increase" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    self.adjust_selected_line_length_cs(10);
+                }
+            }
+            "time/length/decrease/shift" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    self.adjust_selected_line_length_cs(-100);
+                }
+            }
+            "time/length/increase/shift" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    self.adjust_selected_line_length_cs(100);
+                }
+            }
             "tool/transform_framerate" => {
                 let video_fps = self.playback.as_ref().map(|pb| {
                     let tc = pb.timecodes();
@@ -1166,39 +1315,52 @@ impl AppShell {
             "edit/line/join/concatenate"
             | "edit/line/join/keep_first"
             | "edit/line/join/as_karaoke" => {
-                let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
-                let mode = match cmd_id {
-                    "edit/line/join/keep_first" => ass_tools::JoinMode::KeepFirst,
-                    "edit/line/join/as_karaoke" => ass_tools::JoinMode::AsKaraoke,
-                    _ => ass_tools::JoinMode::Concatenate {
-                        separator: r"\N".to_owned(),
-                    },
-                };
-                if let Ok(cmd) = ass_tools::join_lines(self.doc.script(), &sel, &mode) {
-                    let _ = self
-                        .doc
-                        .commit("join lines", cmd, document::CommitType::ORDER);
-                    self.grid.sync_from_script(self.doc.script());
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    let _ = self.doc.flush_amend();
+                    let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
+                    let mode = match cmd_id {
+                        "edit/line/join/keep_first" => ass_tools::JoinMode::KeepFirst,
+                        "edit/line/join/as_karaoke" => ass_tools::JoinMode::AsKaraoke,
+                        _ => ass_tools::JoinMode::Concatenate {
+                            separator: r"\N".to_owned(),
+                        },
+                    };
+                    if let Ok(cmd) = ass_tools::join_lines(self.doc.script(), &sel, &mode) {
+                        let _ = self
+                            .doc
+                            .commit("join lines", cmd, document::CommitType::ORDER);
+                        self.sync_grid_after_structural_edit();
+                    }
                 }
             }
             "edit/line/split/by_karaoke" => {
-                let mut sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
-                if sel.is_empty() {
-                    sel.insert(self.doc.active_line().unwrap_or(0));
-                }
-                if let Ok(cmd) = ass_tools::split_selected_by_karaoke(self.doc.script(), &sel)
-                    && !matches!(&cmd, ass_core::EditCommand::Batch(v) if v.is_empty())
-                {
-                    let _ =
-                        self.doc
-                            .commit("split lines by karaoke", cmd, document::CommitType::ORDER);
-                    self.grid.sync_from_script(self.doc.script());
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    let _ = self.doc.flush_amend();
+                    let mut sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
+                    if sel.is_empty() {
+                        sel.insert(self.doc.active_line().unwrap_or(0));
+                    }
+                    if let Ok(cmd) = ass_tools::split_selected_by_karaoke(self.doc.script(), &sel)
+                        && !matches!(&cmd, ass_core::EditCommand::Batch(v) if v.is_empty())
+                    {
+                        let _ = self.doc.commit(
+                            "split lines by karaoke",
+                            cmd,
+                            document::CommitType::ORDER,
+                        );
+                        self.sync_grid_after_structural_edit();
+                    }
                 }
             }
             "edit/line/split/video" => {
                 if self.hosted_by_app_core {
                     self.pending_commands.push(cmd_id.to_owned());
                 } else if let Some(pb) = self.playback.as_ref() {
+                    let _ = self.doc.flush_amend();
                     let active = self.doc.active_line().unwrap_or(0);
                     let tc = self
                         .loaded_timecodes
@@ -1218,33 +1380,49 @@ impl AppShell {
                             cmd,
                             document::CommitType::ORDER,
                         );
-                        self.grid.sync_from_script(self.doc.script());
+                        self.sync_grid_after_structural_edit();
                     }
                 }
             }
             "edit/line/split/by_newline"
             | "edit/line/split/estimate"
             | "edit/line/split/preserve" => {
-                let active = self.doc.active_line().unwrap_or(0);
-                let mode = match cmd_id {
-                    "edit/line/split/estimate" | "edit/line/split/preserve" => {
-                        let text = self
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    let _ = self.doc.flush_amend();
+                    let active = self.doc.active_line().unwrap_or(0);
+                    let mode = match cmd_id {
+                        "edit/line/split/estimate" => {
+                            let text = self
+                                .doc
+                                .script()
+                                .events_section()
+                                .and_then(|s| s.get_event(active))
+                                .map_or("", ass_core::AssEvent::text);
+                            let byte_pos =
+                                resolve_split_byte_offset(text, self.editbox.cursor_char_index());
+                            ass_tools::SplitMode::AtCursor(byte_pos)
+                        }
+                        "edit/line/split/preserve" => {
+                            let text = self
+                                .doc
+                                .script()
+                                .events_section()
+                                .and_then(|s| s.get_event(active))
+                                .map_or("", ass_core::AssEvent::text);
+                            let byte_pos =
+                                resolve_split_byte_offset(text, self.editbox.cursor_char_index());
+                            ass_tools::SplitMode::PreserveTimes(byte_pos)
+                        }
+                        _ => ass_tools::SplitMode::ByHardNewline,
+                    };
+                    if let Ok(cmd) = ass_tools::split_line(self.doc.script(), active, mode) {
+                        let _ = self
                             .doc
-                            .script()
-                            .events_section()
-                            .and_then(|s| s.get_event(active))
-                            .map_or("", ass_core::AssEvent::text);
-                        let byte_pos =
-                            resolve_split_byte_offset(text, self.editbox.cursor_char_index());
-                        ass_tools::SplitMode::AtCursor(byte_pos)
+                            .commit("split line", cmd, document::CommitType::ORDER);
+                        self.sync_grid_after_structural_edit();
                     }
-                    _ => ass_tools::SplitMode::ByHardNewline,
-                };
-                if let Ok(cmd) = ass_tools::split_line(self.doc.script(), active, mode) {
-                    let _ = self
-                        .doc
-                        .commit("split line", cmd, document::CommitType::ORDER);
-                    self.grid.sync_from_script(self.doc.script());
                 }
             }
             "video/zoom/fit" => {
@@ -1309,6 +1487,7 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::JumpTo);
             }
             "app/options" => {
+                self.prefs_dialog.active_page = PrefsPage::General;
                 self.prefs_dialog
                     .begin_session(&self.settings, &self.commands);
                 self.dialogs.open = Some(ActiveDialog::Preferences);
@@ -1324,14 +1503,22 @@ impl AppShell {
                 self.layout_state.detached_video.detached = next;
                 self.settings.video.detached_video = next;
                 if next {
-                    self.layout_state.detached_video.x =
-                        self.settings.video.detached_video_x as f32;
-                    self.layout_state.detached_video.y =
-                        self.settings.video.detached_video_y as f32;
-                    self.layout_state.detached_video.w =
-                        self.settings.video.detached_video_w as f32;
-                    self.layout_state.detached_video.h =
-                        self.settings.video.detached_video_h as f32;
+                    let raw_x = self.settings.video.detached_video_x as f32;
+                    let raw_y = self.settings.video.detached_video_y as f32;
+                    let raw_w = (self.settings.video.detached_video_w as f32).max(240.0);
+                    let raw_h = (self.settings.video.detached_video_h as f32).max(180.0);
+                    self.layout_state.detached_video.x = if raw_x.is_finite() && raw_x > -30_000.0 {
+                        raw_x
+                    } else {
+                        60.0
+                    };
+                    self.layout_state.detached_video.y = if raw_y.is_finite() && raw_y > -30_000.0 {
+                        raw_y
+                    } else {
+                        60.0
+                    };
+                    self.layout_state.detached_video.w = raw_w;
+                    self.layout_state.detached_video.h = raw_h;
                 }
                 self.status_message = if next {
                     "Detached video window.".to_owned()
@@ -1447,15 +1634,20 @@ impl AppShell {
             | "subtitle/sort/selected/actor"
             | "subtitle/sort/selected/effect"
             | "subtitle/sort/selected/layer" => {
-                let (key, selected_only) = sort_spec_for_cmd(cmd_id);
-                let scope = selected_only.then_some(self.doc.selection());
-                if let Ok(cmd) = edit_ops::stable_sort(self.doc.script(), key, false, scope)
-                    && !matches!(&cmd, ass_core::EditCommand::Batch(v) if v.is_empty())
-                {
-                    let _ = self
-                        .doc
-                        .commit("sort lines", cmd, document::CommitType::ORDER);
-                    self.grid.sync_from_script(self.doc.script());
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    let _ = self.doc.flush_amend();
+                    let (key, selected_only) = sort_spec_for_cmd(cmd_id);
+                    let scope = selected_only.then_some(self.doc.selection());
+                    if let Ok(cmd) = edit_ops::stable_sort(self.doc.script(), key, false, scope)
+                        && !matches!(&cmd, ass_core::EditCommand::Batch(v) if v.is_empty())
+                    {
+                        let _ = self
+                            .doc
+                            .commit("sort lines", cmd, document::CommitType::ORDER);
+                        self.sync_grid_after_structural_edit();
+                    }
                 }
             }
             "subtitle/select/all" => {
@@ -1693,9 +1885,38 @@ impl AppShell {
             }
         });
 
+        if self.dialogs.open.is_none()
+            && !self.external_modal_open
+            && !egui::Popup::is_any_open(ui.ctx())
+            && let Some(pos) = ui.input(|i| {
+                (i.pointer.button_pressed(egui::PointerButton::Primary)
+                    || i.pointer.button_pressed(egui::PointerButton::Secondary))
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+            })
+        {
+            if self.last_pane_rects.video.is_some_and(|r| r.contains(pos)) {
+                self.focused_pane = HotkeyContext::Video;
+            } else if self.last_pane_rects.audio.is_some_and(|r| r.contains(pos)) {
+                self.focused_pane = HotkeyContext::Audio;
+            } else if self
+                .last_pane_rects
+                .edit_box
+                .is_some_and(|r| r.contains(pos))
+            {
+                self.focused_pane = HotkeyContext::SubtitleEditBox;
+            } else if self.last_pane_rects.grid.is_some_and(|r| r.contains(pos)) {
+                self.focused_pane = HotkeyContext::SubtitleGrid;
+            }
+        }
+        if self.editbox.text_has_focus {
+            self.focused_pane = HotkeyContext::SubtitleEditBox;
+        }
+
         // Global hotkey dispatch with Aegisub-like focus routing (only when events arrived).
         if has_input_events && (n_pressed > 0 || saw_copy || saw_cut || pasted_text.is_some()) {
             let in_text = ui.ctx().egui_wants_keyboard_input();
+            let in_editbox = self.editbox.text_has_focus;
             if !in_text {
                 if saw_copy {
                     self.execute_command("edit/line/copy");
@@ -1713,7 +1934,8 @@ impl AppShell {
                     self.command_palette_open = !self.command_palette_open;
                     continue;
                 }
-                let Some(chord) = egui_key_to_chord(mods, key) else {
+                let Some(chord) = ui_preferences::hotkeys_editor::egui_key_to_chord(key, mods)
+                else {
                     continue;
                 };
                 let cmd = if in_text {
@@ -1722,39 +1944,83 @@ impl AppShell {
                         && !mods.alt
                         && matches!(key, Key::A | Key::C | Key::X | Key::V);
                     let is_find_next_f3 = key == Key::F3 && !mods.alt;
-                    if ((mods.ctrl || mods.alt) || is_find_next_f3) && !is_text_clip_or_sel {
-                        self.commands
-                            .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
-                            .or_else(|| {
-                                self.commands
-                                    .lookup_in_context(HotkeyContext::Always, chord)
-                            })
-                            .or_else(|| {
-                                self.commands
-                                    .lookup_in_context(HotkeyContext::Default, chord)
-                            })
+                    if in_editbox {
+                        if ((mods.ctrl || mods.alt) || is_find_next_f3) && !is_text_clip_or_sel {
+                            self.commands
+                                .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
+                                .or_else(|| {
+                                    self.commands
+                                        .lookup_in_context(HotkeyContext::Always, chord)
+                                })
+                                .or_else(|| {
+                                    self.commands
+                                        .lookup_in_context(HotkeyContext::Default, chord)
+                                })
+                        } else {
+                            None
+                        }
+                    } else if (mods.ctrl || mods.alt) || is_find_next_f3 {
+                        let is_native_edit = mods.ctrl
+                            && !mods.alt
+                            && matches!(key, Key::A | Key::C | Key::X | Key::V | Key::Y | Key::Z);
+                        if is_native_edit {
+                            None
+                        } else {
+                            self.commands
+                                .lookup_in_context(HotkeyContext::Always, chord)
+                                .or_else(|| {
+                                    self.commands
+                                        .lookup_in_context(HotkeyContext::Default, chord)
+                                })
+                        }
                     } else {
                         None
                     }
                 } else {
+                    let audio_ok = audio_provider.is_some() && self.layout_state.mode.shows_audio();
+                    let video_ok = self.layout_state.mode.shows_video();
+                    let pane_allowed = |ctx: HotkeyContext| match ctx {
+                        HotkeyContext::Audio => audio_ok,
+                        HotkeyContext::Video => video_ok,
+                        _ => true,
+                    };
                     self.commands
-                        .lookup_in_context(HotkeyContext::Audio, chord)
+                        .lookup_in_context(HotkeyContext::Always, chord)
+                        .or_else(|| {
+                            pane_allowed(self.focused_pane)
+                                .then(|| self.commands.lookup_in_context(self.focused_pane, chord))
+                                .flatten()
+                        })
+                        .or_else(|| {
+                            audio_ok
+                                .then(|| {
+                                    self.commands.lookup_in_context(HotkeyContext::Audio, chord)
+                                })
+                                .flatten()
+                        })
                         .or_else(|| {
                             self.commands
                                 .lookup_in_context(HotkeyContext::SubtitleGrid, chord)
                         })
-                        .or_else(|| self.commands.lookup_in_context(HotkeyContext::Video, chord))
+                        .or_else(|| {
+                            video_ok
+                                .then(|| {
+                                    self.commands.lookup_in_context(HotkeyContext::Video, chord)
+                                })
+                                .flatten()
+                        })
                         .or_else(|| {
                             self.commands
                                 .lookup_in_context(HotkeyContext::Default, chord)
                         })
-                        .or_else(|| {
-                            self.commands
-                                .lookup_in_context(HotkeyContext::Always, chord)
-                        })
                 };
                 if let Some(cmd_id) = cmd {
                     let owned = cmd_id.to_owned();
+                    if in_editbox && matches!(owned.as_str(), "edit/undo" | "edit/redo") {
+                        ui.ctx().input_mut(|i| {
+                            let _ = i.consume_key(mods, key);
+                        });
+                    }
                     self.execute_command(&owned);
                 }
             }
@@ -2092,6 +2358,16 @@ impl AppShell {
                             && sec.edit_target == second_sub::EditTarget::Second
                     });
                     if edit_second {
+                        self.editbox.use_visible_row_hint = false;
+                        self.editbox.next_visible_row_hint = None;
+                    } else {
+                        self.editbox.use_visible_row_hint = true;
+                        self.editbox.next_visible_row_hint = self
+                            .doc
+                            .active_line()
+                            .and_then(|r| self.grid.model.next_visible_row(r));
+                    }
+                    if edit_second {
                         let prev_active_sec = second_sub.as_ref().and_then(|s| s.doc.active_line());
                         if let Some(ref mut sec) = second_sub
                             && show_edit_box(
@@ -2103,6 +2379,12 @@ impl AppShell {
                                 &self.catalog,
                             )
                         {
+                            if let Some(dirty_idx) =
+                                self.editbox.pending_dirty_time_commit_idx.take()
+                                && Some(dirty_idx) != prev_active_sec
+                            {
+                                sec.update_second_row(dirty_idx);
+                            }
                             if let Some(prev) = prev_active_sec {
                                 sec.update_second_row(prev);
                             }
@@ -2118,6 +2400,7 @@ impl AppShell {
                             }
                             self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
                         }
+                        self.editbox.commit_advance_requested = false;
                     } else {
                         let prev_active_main = self.doc.active_line();
                         if show_edit_box(
@@ -2129,42 +2412,78 @@ impl AppShell {
                             &self.catalog,
                         ) {
                             let cur_active_main = self.doc.active_line();
-                            let sync_one = |grid: &mut SubtitleGridState,
-                                            doc: &DocumentController,
-                                            sec_opt: &mut Option<
-                                &mut second_sub::SecondSubController,
-                            >,
-                                            row: usize| {
-                                if let Some(ev) =
-                                    doc.script().events_section().and_then(|s| s.get_event(row))
+                            if self.editbox.last_edit_kind
+                                == ui_editbox::EditBoxChangeKind::ActiveTextOnly
+                                && cur_active_main == prev_active_main
+                                && let Some(prev) = prev_active_main
+                            {
+                                if let Some(ev) = self
+                                    .doc
+                                    .script()
+                                    .events_section()
+                                    .and_then(|s| s.get_event(prev))
                                 {
-                                    let txt =
-                                        doc.effective_event_text(row).unwrap_or_else(|| ev.text());
-                                    grid.sync_row_with_text(row, ev, txt);
-                                    if let Some(sec) = sec_opt.as_deref_mut()
-                                        && let Some(cls) =
-                                            grid.model.line_class_index().class_of(row)
-                                    {
-                                        sec.update_main_row_class(row, cls);
+                                    let txt = self
+                                        .doc
+                                        .effective_event_text(prev)
+                                        .unwrap_or_else(|| ev.text());
+                                    self.grid.sync_row_text_only(prev, ev, txt);
+                                }
+                            } else {
+                                let sync_one =
+                                    |grid: &mut SubtitleGridState,
+                                     doc: &DocumentController,
+                                     sec_opt: &mut Option<&mut second_sub::SecondSubController>,
+                                     row: usize| {
+                                        if let Some(ev) = doc
+                                            .script()
+                                            .events_section()
+                                            .and_then(|s| s.get_event(row))
+                                        {
+                                            let txt = doc
+                                                .effective_event_text(row)
+                                                .unwrap_or_else(|| ev.text());
+                                            grid.sync_row_with_text(row, ev, txt);
+                                            if let Some(sec) = sec_opt.as_deref_mut()
+                                                && let Some(cls) =
+                                                    grid.model.line_class_index().class_of(row)
+                                            {
+                                                sec.update_main_row_class(row, cls);
+                                            }
+                                        }
+                                    };
+                                let dirty_idx = self.editbox.pending_dirty_time_commit_idx.take();
+                                if let Some(prev) = prev_active_main {
+                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, prev);
+                                }
+                                let sel_snapshot: Vec<usize> = self.doc.selection().to_vec();
+                                if let Some(dirty_row) = dirty_idx
+                                    && Some(dirty_row) != prev_active_main
+                                    && !sel_snapshot.contains(&dirty_row)
+                                {
+                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, dirty_row);
+                                }
+                                for row in sel_snapshot {
+                                    if Some(row) != prev_active_main {
+                                        sync_one(&mut self.grid, &self.doc, &mut second_sub, row);
                                     }
                                 }
-                            };
-                            if let Some(prev) = prev_active_main {
-                                sync_one(&mut self.grid, &self.doc, &mut second_sub, prev);
-                            }
-                            let sel_snapshot: Vec<usize> = self.doc.selection().to_vec();
-                            for row in sel_snapshot {
-                                if Some(row) != prev_active_main {
-                                    sync_one(&mut self.grid, &self.doc, &mut second_sub, row);
+                                if cur_active_main != prev_active_main
+                                    || self.editbox.commit_advance_requested
+                                {
+                                    self.grid
+                                        .model
+                                        .set_selection(cur_active_main, self.doc.selection());
+                                    self.grid.scroll_to_active();
                                 }
                             }
-                            if cur_active_main != prev_active_main {
-                                self.grid
-                                    .model
-                                    .set_selection(cur_active_main, self.doc.selection());
-                                self.grid.scroll_to_active();
-                            }
+                            self.editbox.commit_advance_requested = false;
                         }
+                    }
+                    if self.editbox.request_paste {
+                        self.editbox.request_paste = false;
+                        self.pending_commands
+                            .push("internal/editbox_paste".to_owned());
                     }
                     if self.editbox.edit_style_requested {
                         self.editbox.edit_style_requested = false;
@@ -2232,9 +2551,21 @@ impl AppShell {
                             }
                             GridAction::Command(cmd) => self.execute_command(cmd),
                             GridAction::FoldChanged => {
-                                self.doc.sync_folds_to_script(self.grid.model.folds());
-                                if let Some(act_row) = self.grid.model.active_row() {
-                                    self.doc.set_selection(Some(act_row), &[act_row]);
+                                if let Err(err) =
+                                    self.doc.sync_folds_to_script(self.grid.model.folds())
+                                {
+                                    self.record_dialog_error(format!("Fold sync failed: {err}"));
+                                }
+                                let sel = self.grid.model.selected_indices();
+                                let act_row = self
+                                    .grid
+                                    .model
+                                    .active_row()
+                                    .or_else(|| sel.first().copied());
+                                if !sel.is_empty() {
+                                    self.doc.set_selection(act_row, &sel);
+                                } else if let Some(row) = act_row {
+                                    self.doc.set_selection(Some(row), &[row]);
                                 }
                             }
                             GridAction::SetStyleClassOverride { row, mode } => {
@@ -2315,6 +2646,10 @@ impl AppShell {
         // 3b. Detached video OS window (multi-viewport) with in-canvas fallback for headless/kittest.
         if self.layout_state.detached_video.detached {
             let dv = self.layout_state.detached_video;
+            let modal_blocking = self.dialogs.open.is_some() || self.external_modal_open;
+            let win_size = Vec2::new(dv.w.max(240.0), dv.h.max(180.0));
+            let clamped_pos =
+                clamp_window_pos(ui.ctx().content_rect(), Pos2::new(dv.x, dv.y), win_size);
             if ui.ctx().embed_viewports() {
                 let mut detached_open = true;
                 let frame = egui::Frame::window(ui.style())
@@ -2324,70 +2659,11 @@ impl AppShell {
                     .id(ui.make_persistent_id("hlouis_detached_video_win"))
                     .open(&mut detached_open)
                     .frame(frame)
-                    .default_pos(Pos2::new(dv.x, dv.y))
+                    .default_pos(clamped_pos)
                     .default_size(Vec2::new(dv.w.min(640.0), dv.h.min(380.0)))
                     .resizable(true)
                     .show(ui.ctx(), |ui| {
-                        if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
-                            let act = show_video_panel(
-                                ui,
-                                &mut self.video,
-                                vs,
-                                pb,
-                                clock,
-                                &pal,
-                                &self.catalog,
-                            );
-                            self.on_video_panel_action(act, clock);
-                            if let Some(pb) = self.playback.as_mut()
-                                && pb.commit_scrub(clock).is_some()
-                            {
-                                self.audio.video_marker_ms = Some(pb.current_time_ms());
-                                ui.ctx().request_repaint();
-                            }
-                        } else {
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    self.catalog
-                                        .get("video-no-video")
-                                        .unwrap_or("No video loaded"),
-                                );
-                            });
-                        }
-                    });
-                if !detached_open {
-                    self.layout_state.detached_video.detached = false;
-                    self.settings.video.detached_video = false;
-                }
-            } else {
-                let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
-                let builder = egui::ViewportBuilder::default()
-                    .with_title("Video")
-                    .with_position(Pos2::new(dv.x, dv.y))
-                    .with_inner_size([dv.w.max(240.0), dv.h.max(180.0)])
-                    .with_min_inner_size([240.0, 180.0]);
-                let mut reattach = false;
-                let mut new_rect: Option<(f32, f32, f32, f32)> = None;
-                let mut scrub_committed = false;
-                ui.ctx()
-                    .show_viewport_immediate(vp_id, builder, |vp_ui, _class| {
-                        vp_ui.ctx().input(|i| {
-                            let vp = i.viewport();
-                            if vp.close_requested() {
-                                reattach = true;
-                            }
-                            if let Some(outer) = vp.outer_rect
-                                && let Some(inner) = vp.inner_rect
-                            {
-                                new_rect = Some((
-                                    outer.min.x,
-                                    outer.min.y,
-                                    inner.width().max(240.0),
-                                    inner.height().max(180.0),
-                                ));
-                            }
-                        });
-                        egui::CentralPanel::default().show(vp_ui, |ui| {
+                        ui.add_enabled_ui(!modal_blocking, |ui| {
                             if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
                                 let act = show_video_panel(
                                     ui,
@@ -2403,7 +2679,7 @@ impl AppShell {
                                     && pb.commit_scrub(clock).is_some()
                                 {
                                     self.audio.video_marker_ms = Some(pb.current_time_ms());
-                                    scrub_committed = true;
+                                    ui.ctx().request_repaint();
                                 }
                             } else {
                                 ui.centered_and_justified(|ui| {
@@ -2414,6 +2690,79 @@ impl AppShell {
                                     );
                                 });
                             }
+                        });
+                    });
+                if !detached_open && !modal_blocking {
+                    self.layout_state.detached_video.detached = false;
+                    self.settings.video.detached_video = false;
+                }
+            } else {
+                let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
+                let builder = egui::ViewportBuilder::default()
+                    .with_title("Video")
+                    .with_position(clamped_pos)
+                    .with_inner_size([win_size.x, win_size.y])
+                    .with_min_inner_size([240.0, 180.0]);
+                let mut reattach = false;
+                let mut new_rect: Option<(f32, f32, f32, f32)> = None;
+                let mut scrub_committed = false;
+                ui.ctx()
+                    .show_viewport_immediate(vp_id, builder, |vp_ui, _class| {
+                        vp_ui.ctx().input(|i| {
+                            let vp = i.viewport();
+                            if vp.close_requested() && !modal_blocking {
+                                reattach = true;
+                            }
+                            if vp.minimized != Some(true)
+                                && vp.maximized != Some(true)
+                                && let Some(outer) = vp.outer_rect
+                                && let Some(inner) = vp.inner_rect
+                                && outer.min.x.is_finite()
+                                && outer.min.y.is_finite()
+                                && outer.min.x > -30_000.0
+                                && outer.min.y > -30_000.0
+                                && inner.width().is_finite()
+                                && inner.height().is_finite()
+                            {
+                                new_rect = Some((
+                                    outer.min.x,
+                                    outer.min.y,
+                                    inner.width().max(240.0),
+                                    inner.height().max(180.0),
+                                ));
+                            }
+                        });
+                        egui::CentralPanel::default().show(vp_ui, |ui| {
+                            ui.add_enabled_ui(!modal_blocking, |ui| {
+                                if let (Some(vs), Some(pb)) =
+                                    (video_supplier, self.playback.as_mut())
+                                {
+                                    let act = show_video_panel(
+                                        ui,
+                                        &mut self.video,
+                                        vs,
+                                        pb,
+                                        clock,
+                                        &pal,
+                                        &self.catalog,
+                                    );
+                                    self.on_video_panel_action(act, clock);
+                                    if let Some(pb) = self.playback.as_mut()
+                                        && pb.commit_scrub(clock).is_some()
+                                    {
+                                        self.audio.video_marker_ms = Some(pb.current_time_ms());
+                                        scrub_committed = true;
+                                    }
+                                } else {
+                                    ui.centered_and_justified(|ui| {
+                                        ui.label(
+                                            self.catalog
+                                                .get("video-no-video")
+                                                .unwrap_or("No video loaded"),
+                                        );
+                                    });
+                                }
+                            });
                         });
                     });
                 if scrub_committed {
@@ -2475,140 +2824,164 @@ impl AppShell {
                 def_size,
                 active_dlg.is_resizable(),
                 &pal,
-                |ui| match active_dlg {
-                    ActiveDialog::Preferences => {
-                        prefs_action = show_preferences_dialog(
-                            ui,
-                            &mut self.prefs_dialog,
-                            &mut self.settings,
-                            &mut self.theme,
-                            &mut self.commands,
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::MkvImport => {
-                        mkv_action =
-                            show_mkv_import_dialog(ui, &mut self.mkv_dialog, &self.catalog);
-                    }
-                    ActiveDialog::StyleManager => {
-                        let style_script = if self.style_manager.second_sub_available
-                            && self.style_manager.target_second_sub
-                        {
-                            second_sub
-                                .as_deref()
-                                .map_or_else(|| self.doc.script(), |s| s.doc.script())
-                        } else {
-                            self.doc.script()
-                        };
-                        style_mgr_action = show_styles_manager(
-                            ui,
-                            &mut self.style_manager,
-                            style_script,
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::StyleEditor => {
-                        let ed_script = if self.second_sub_ui.style_editor_targets_second
-                            && self.second_sub_ui.open
-                        {
-                            second_sub
-                                .as_deref()
-                                .map_or_else(|| self.doc.script(), |s| s.doc.script())
-                        } else {
-                            self.doc.script()
-                        };
-                        style_ed_action = show_style_editor(
-                            ui,
-                            &mut self.style_editor,
-                            ed_script,
-                            &self.available_fonts,
-                            style_preview,
-                            &pal,
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::Attachments => {
-                        att_action = show_attachments_manager(
-                            ui,
-                            &mut self.attachments_dialog,
-                            self.doc.script(),
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::FontsCheck => {
-                        fonts_action = show_fonts_check(
-                            ui,
-                            &mut self.fonts_check,
-                            self.doc.script(),
-                            font_provider,
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::ChooseEncoding => {
-                        enc_action =
-                            show_choose_encoding(ui, &mut self.choose_encoding, &self.catalog);
-                    }
-                    ActiveDialog::PasteOver => {
-                        paste_over_action = show_paste_over(
-                            ui,
-                            &mut self.paste_over,
-                            self.clipboard_preview_lines,
-                            self.doc.selection().len(),
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::SortLines => {
-                        sort_action = show_sort_dialog(
-                            ui,
-                            &mut self.sort_dialog,
-                            self.doc.selection().len(),
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::VideoDetails => {
-                        video_details_close =
-                            show_video_details(ui, &self.video_details, &self.catalog);
-                    }
-                    ActiveDialog::DummyVideo => {
-                        dummy_video_action = show_dummy_video_dialog(
-                            ui,
-                            &mut self.dummy_video_dialog,
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::MismatchPrompt => {
-                        ycbcr_action = show_ycbcr_mismatch(ui, &self.ycbcr_mismatch, &self.catalog);
-                    }
-                    ActiveDialog::Export => {
-                        export_action = show_export_dialog(
-                            ui,
-                            &mut self.export_dialog,
-                            self.doc.script(),
-                            self.loaded_timecodes.as_ref(),
-                            &self.catalog,
-                        );
-                    }
-                    ActiveDialog::UnsavedChangesPrompt => {
-                        dialog_action = self.show_unsaved_prompt_in_shell(ui);
-                    }
-                    ActiveDialog::OpenAutosave => {
-                        open_autosave_action = self.show_open_autosave_in_shell(ui);
-                    }
-                    _ => {
-                        dialog_action = show_active_dialog(
-                            ui,
-                            &mut self.dialogs,
-                            &mut self.settings,
-                            &self.commands,
-                            None,
-                            &pal,
-                            &self.catalog,
-                        );
-                    }
+                |ui| {
+                    ui.add_enabled_ui(!self.external_modal_open, |ui| match active_dlg {
+                        ActiveDialog::Preferences => {
+                            prefs_action = show_preferences_dialog(
+                                ui,
+                                &mut self.prefs_dialog,
+                                &mut self.settings,
+                                &mut self.theme,
+                                &mut self.commands,
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::MkvImport => {
+                            mkv_action =
+                                show_mkv_import_dialog(ui, &mut self.mkv_dialog, &self.catalog);
+                        }
+                        ActiveDialog::StyleManager => {
+                            let style_script = if self.style_manager.second_sub_available
+                                && self.style_manager.target_second_sub
+                            {
+                                second_sub
+                                    .as_deref()
+                                    .map_or_else(|| self.doc.script(), |s| s.doc.script())
+                            } else {
+                                self.doc.script()
+                            };
+                            style_mgr_action = show_styles_manager(
+                                ui,
+                                &mut self.style_manager,
+                                style_script,
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::StyleEditor => {
+                            let ed_script = if self.second_sub_ui.style_editor_targets_second
+                                && self.second_sub_ui.open
+                            {
+                                second_sub
+                                    .as_deref()
+                                    .map_or_else(|| self.doc.script(), |s| s.doc.script())
+                            } else {
+                                self.doc.script()
+                            };
+                            style_ed_action = show_style_editor(
+                                ui,
+                                &mut self.style_editor,
+                                ed_script,
+                                &self.available_fonts,
+                                style_preview,
+                                &pal,
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::Attachments => {
+                            att_action = show_attachments_manager(
+                                ui,
+                                &mut self.attachments_dialog,
+                                self.doc.script(),
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::FontsCheck => {
+                            fonts_action = show_fonts_check(
+                                ui,
+                                &mut self.fonts_check,
+                                self.doc.script(),
+                                font_provider,
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::ChooseEncoding => {
+                            enc_action =
+                                show_choose_encoding(ui, &mut self.choose_encoding, &self.catalog);
+                        }
+                        ActiveDialog::PasteOver => {
+                            paste_over_action = show_paste_over(
+                                ui,
+                                &mut self.paste_over,
+                                self.clipboard_preview_lines,
+                                self.doc.selection().len(),
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::SortLines => {
+                            let sort_sel_count =
+                                if self.second_sub_ui.open && self.second_sub_ui.editable {
+                                    second_sub.as_deref().map_or(0, |s| s.doc.selection().len())
+                                } else {
+                                    self.doc.selection().len()
+                                };
+                            sort_action = show_sort_dialog(
+                                ui,
+                                &mut self.sort_dialog,
+                                sort_sel_count,
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::VideoDetails => {
+                            video_details_close =
+                                show_video_details(ui, &self.video_details, &self.catalog);
+                        }
+                        ActiveDialog::DummyVideo => {
+                            dummy_video_action = show_dummy_video_dialog(
+                                ui,
+                                &mut self.dummy_video_dialog,
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::MismatchPrompt => {
+                            ycbcr_action =
+                                show_ycbcr_mismatch(ui, &self.ycbcr_mismatch, &self.catalog);
+                        }
+                        ActiveDialog::Export => {
+                            export_action = show_export_dialog(
+                                ui,
+                                &mut self.export_dialog,
+                                self.doc.script(),
+                                self.loaded_timecodes.as_ref(),
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::UnsavedChangesPrompt => {
+                            dialog_action = self.show_unsaved_prompt_in_shell(ui);
+                        }
+                        ActiveDialog::OpenAutosave => {
+                            open_autosave_action = self.show_open_autosave_in_shell(ui);
+                        }
+                        ActiveDialog::LogWindow => {
+                            show_log_window(
+                                ui,
+                                &mut self.log_window_state,
+                                &self.ring_log,
+                                &self.settings,
+                                env!("CARGO_PKG_VERSION"),
+                                &self.catalog,
+                            );
+                            ui.add_space(6.0);
+                            let close_lbl = self.catalog.get("btn-close").unwrap_or("Close");
+                            if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+                                dialog_action = Some(DialogAction::Close);
+                            }
+                        }
+                        _ => {
+                            dialog_action = show_active_dialog(
+                                ui,
+                                &mut self.dialogs,
+                                &mut self.settings,
+                                &self.commands,
+                                None,
+                                &pal,
+                                &self.catalog,
+                            );
+                        }
+                    });
                 },
             );
 
-            if closed_x {
+            if closed_x && !self.external_modal_open {
                 match active_dlg {
                     ActiveDialog::UnsavedChangesPrompt => {
                         self.file_menu.pending_unsaved_action = None;
@@ -2626,6 +2999,7 @@ impl AppShell {
             match prefs_action {
                 PrefsDialogAction::ApplyAndClose => {
                     self.sync_runtime_from_prefs();
+                    self.pending_commands.push("app/prefs/applied".to_owned());
                     self.dialogs.open = None;
                 }
                 PrefsDialogAction::Cancel => {
@@ -2635,17 +3009,26 @@ impl AppShell {
                 PrefsDialogAction::None => {}
             }
             match mkv_action {
-                MkvImportAction::ImportSelected { track_numbers, .. } => {
+                MkvImportAction::ImportSelected {
+                    track_numbers,
+                    mode,
+                } => {
                     self.status_message = format!("Imported {} MKV track(s)", track_numbers.len());
+                    self.pending_mkv_import = Some((track_numbers, mode));
                     self.pending_commands.push("mkv/import".to_owned());
                     self.dialogs.open = None;
                 }
                 MkvImportAction::Close => {
                     self.dialogs.open = None;
                 }
-                MkvImportAction::None
-                | MkvImportAction::RequestPreview(_)
-                | MkvImportAction::CancelReading => {}
+                MkvImportAction::RequestPreview(track_num) => {
+                    self.pending_mkv_preview_track = Some(track_num);
+                    self.pending_commands.push("mkv/request_preview".to_owned());
+                }
+                MkvImportAction::CancelReading => {
+                    self.pending_commands.push("mkv/cancel_reading".to_owned());
+                }
+                MkvImportAction::None => {}
             }
             if let Some(act) = dialog_action {
                 self.handle_dialog_action(&act);
@@ -2795,6 +3178,7 @@ impl AppShell {
             self.handle_export_dialog_action(export_action);
             self.handle_open_autosave_action(open_autosave_action);
             if self.dialogs.open.is_some()
+                && !self.external_modal_open
                 && !popup_was_open
                 && !was_capturing_hotkey
                 && ui
@@ -3093,84 +3477,194 @@ fn sort_spec_for_cmd(cmd_id: &str) -> (edit_ops::SortKey, bool) {
     }
 }
 
-fn egui_key_to_chord(mods: egui::Modifiers, key: Key) -> Option<KeyChord> {
-    let mut mask = 0u8;
-    if mods.ctrl || mods.command {
-        mask |= KeyChord::CTRL;
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
-    if mods.shift {
-        mask |= KeyChord::SHIFT;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hlouis_out");
+    let pid = std::process::id();
+    for attempt in 0u32..64 {
+        let tmp = parent.join(format!(".{stem}.tmp.{pid}.{attempt}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                let res = file
+                    .write_all(bytes)
+                    .and_then(|()| file.sync_all())
+                    .and_then(|()| {
+                        drop(file);
+                        fs::rename(&tmp, path)
+                    });
+                if res.is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                return res;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
     }
-    if mods.alt {
-        mask |= KeyChord::ALT;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary file",
+    ))
+}
+
+impl AppShell {
+    fn sync_grid_after_structural_edit(&mut self) {
+        self.grid.sync_from_script(self.doc.script());
+        self.grid
+            .model
+            .set_folds(ass_core::extract_folds(self.doc.script()));
+        self.grid
+            .model
+            .set_selection(self.doc.active_line(), self.doc.selection());
+        self.editbox.active_line = None;
     }
-    let name = match key {
-        Key::A => "A",
-        Key::B => "B",
-        Key::C => "C",
-        Key::D => "D",
-        Key::E => "E",
-        Key::F => "F",
-        Key::G => "G",
-        Key::H => "H",
-        Key::I => "I",
-        Key::J => "J",
-        Key::K => "K",
-        Key::L => "L",
-        Key::M => "M",
-        Key::N => "N",
-        Key::O => "O",
-        Key::P => "P",
-        Key::Q => "Q",
-        Key::R => "R",
-        Key::S => "S",
-        Key::T => "T",
-        Key::U => "U",
-        Key::V => "V",
-        Key::W => "W",
-        Key::X => "X",
-        Key::Y => "Y",
-        Key::Z => "Z",
-        Key::Num0 => "0",
-        Key::Num1 => "1",
-        Key::Num2 => "2",
-        Key::Num3 => "3",
-        Key::Num4 => "4",
-        Key::Num5 => "5",
-        Key::Num6 => "6",
-        Key::Num7 => "7",
-        Key::Num8 => "8",
-        Key::Num9 => "9",
-        Key::Space => "Space",
-        Key::Enter => "Return",
-        Key::Escape => "Escape",
-        Key::Tab => "Tab",
-        Key::Backspace => "Back",
-        Key::Delete => "Delete",
-        Key::Insert => "Insert",
-        Key::Home => "Home",
-        Key::End => "End",
-        Key::PageUp => "PageUp",
-        Key::PageDown => "PageDown",
-        Key::ArrowLeft => "Left",
-        Key::ArrowRight => "Right",
-        Key::ArrowUp => "Up",
-        Key::ArrowDown => "Down",
-        Key::F1 => "F1",
-        Key::F2 => "F2",
-        Key::F3 => "F3",
-        Key::F4 => "F4",
-        Key::F5 => "F5",
-        Key::F6 => "F6",
-        Key::F7 => "F7",
-        Key::F8 => "F8",
-        Key::F9 => "F9",
-        Key::F10 => "F10",
-        Key::F11 => "F11",
-        Key::F12 => "F12",
-        Key::OpenBracket => "[",
-        Key::CloseBracket => "]",
+
+    fn toggle_inline_style_tag(&mut self, cmd_id: &str) {
+        let _ = self.doc.flush_amend();
+        let Some(active) = self.doc.active_line() else {
+            return;
+        };
+        let Some((cmd, sel_start, sel_end, after_char)) = build_inline_style_tag_edit(
+            self.doc.script(),
+            active,
+            cmd_id,
+            self.editbox.last_sel_start_byte,
+            self.editbox.last_sel_end_byte,
+        ) else {
+            return;
+        };
+        if self
+            .doc
+            .commit("toggle style tag", cmd, document::CommitType::TEXT)
+            .is_ok()
+        {
+            self.editbox.last_sel_start_byte = sel_start;
+            self.editbox.last_sel_end_byte = sel_end;
+            self.editbox.last_cursor_byte = sel_end;
+            self.editbox.set_cursor_char_index(Some(after_char));
+            self.editbox.active_line = None;
+            if let Some(ev) = self
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(active))
+            {
+                let eff = self
+                    .doc
+                    .effective_event_text(active)
+                    .unwrap_or_else(|| ev.text());
+                self.grid.sync_row_text_only(active, ev, eff);
+            }
+        }
+    }
+
+    fn adjust_selected_line_length_cs(&mut self, delta_cs: i64) {
+        let _ = self.doc.flush_amend();
+        let sel = self.doc.selection();
+        let active = self.doc.active_line();
+        let indices: &[usize] = if !sel.is_empty() {
+            sel
+        } else if let Some(ref a) = active {
+            std::slice::from_ref(a)
+        } else {
+            &[]
+        };
+        let Some(cmd) = build_adjust_length_cmd(self.doc.script(), indices, delta_cs) else {
+            return;
+        };
+        if self
+            .doc
+            .commit("adjust line length", cmd, document::CommitType::TIMES)
+            .is_ok()
+        {
+            self.sync_grid_after_structural_edit();
+            self.sync_audio_selection_on_undo_redo();
+        }
+    }
+}
+
+/// Builds an atomic [`ass_core::EditCommand::ModifyEventText`] toggling `\b`/`\i`/`\u`/`\s`
+/// on `index` inside `script`, returning `(command, new_sel_start, new_sel_end, after_char)`.
+#[must_use]
+pub fn build_inline_style_tag_edit(
+    script: &ScriptFile,
+    index: usize,
+    cmd_id: &str,
+    sel_start_byte: usize,
+    sel_end_byte: usize,
+) -> Option<(ass_core::EditCommand, usize, usize, usize)> {
+    let styles: Vec<ass_core::AssStyle> = script.styles().cloned().collect();
+    let ev = script.events_section().and_then(|s| s.get_event(index))?;
+    let before = ev.text().to_owned();
+    let style_name = ev.style().to_owned();
+    let sel = edit_box_ops::TextSelection::clamped(sel_start_byte, sel_end_byte, &before);
+    let res = match cmd_id {
+        "edit/style/bold" => edit_box_ops::toggle_bold(&before, sel, &style_name, &styles),
+        "edit/style/italic" => edit_box_ops::toggle_italic(&before, sel, &style_name, &styles),
+        "edit/style/underline" => {
+            edit_box_ops::toggle_underline(&before, sel, &style_name, &styles)
+        }
+        "edit/style/strikeout" => {
+            edit_box_ops::toggle_strikeout(&before, sel, &style_name, &styles)
+        }
         _ => return None,
     };
-    KeyChord::from_parts(mask, name)
+    if res.text == before {
+        return None;
+    }
+    let after_char = res.text[..res.selection.end.min(res.text.len())]
+        .chars()
+        .count();
+    let cmd = ass_core::EditCommand::ModifyEventText {
+        index,
+        before,
+        after: res.text,
+    };
+    Some((cmd, res.selection.start, res.selection.end, after_char))
+}
+
+/// Builds an atomic [`ass_core::EditCommand::ModifyEventTimes`] adjusting line durations by
+/// `delta_cs` centiseconds across `indices` (clamped at start time).
+#[must_use]
+pub fn build_adjust_length_cmd(
+    script: &ScriptFile,
+    indices: &[usize],
+    delta_cs: i64,
+) -> Option<ass_core::EditCommand> {
+    let sec = script.events_section()?;
+    let mut changes = Vec::new();
+    for &idx in indices {
+        if let Some(ev) = sec.get_event(idx) {
+            let start = ev.start().as_cs();
+            let old_end = ev.end().as_cs();
+            let new_end = u32::try_from((i64::from(old_end) + delta_cs).max(i64::from(start)))
+                .unwrap_or(start);
+            if new_end != old_end {
+                changes.push(ass_core::EventTimeChange {
+                    index: idx,
+                    before_start: ev.start(),
+                    before_end: ev.end(),
+                    after_start: ev.start(),
+                    after_end: ass_core::AssTime::from_cs(new_end),
+                });
+            }
+        }
+    }
+    (!changes.is_empty()).then_some(ass_core::EditCommand::ModifyEventTimes(changes))
 }

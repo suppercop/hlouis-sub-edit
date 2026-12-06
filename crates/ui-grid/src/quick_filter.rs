@@ -79,6 +79,16 @@ impl AsciiBmhNeedle {
     }
 }
 
+#[inline]
+fn fold_lowercase_into(haystack: &str, out: &mut String) {
+    out.clear();
+    for ch in haystack.chars() {
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+    }
+}
+
 impl FilterNeedle {
     /// Compiles a raw filter input string (trims whitespace; returns `None` if empty).
     #[must_use]
@@ -95,12 +105,39 @@ impl FilterNeedle {
         }
     }
 
+    /// Returns `true` if `haystack` contains the needle (case-insensitive), reusing `scratch`
+    /// with zero per-call heap allocations once warmed up.
+    #[inline]
+    #[must_use]
+    pub(crate) fn matches_with_scratch(&self, haystack: &str, scratch: &mut String) -> bool {
+        match self {
+            Self::Ascii(bmh) => bmh.matches(haystack),
+            Self::Utf8(lower) => {
+                // Fast reject: an all-ASCII haystack converted via `to_lowercase()` stays all-ASCII,
+                // so it can never contain a substring that still has non-ASCII bytes.
+                if haystack.is_ascii() && !lower.is_ascii() {
+                    return false;
+                }
+                fold_lowercase_into(haystack, scratch);
+                scratch.contains(lower.as_str())
+            }
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn matches(&self, haystack: &str) -> bool {
         match self {
             Self::Ascii(bmh) => bmh.matches(haystack),
-            Self::Utf8(lower) => haystack.to_lowercase().contains(lower.as_str()),
+            Self::Utf8(lower) => {
+                if haystack.is_ascii() && !lower.is_ascii() {
+                    return false;
+                }
+                let mut scratch = String::new();
+                fold_lowercase_into(haystack, &mut scratch);
+                scratch.contains(lower.as_str())
+            }
         }
     }
 }
@@ -166,5 +203,20 @@ mod tests {
         let compiled = FilterNeedle::compile(&long_needle).expect("compiled");
         assert!(compiled.matches(&haystack));
         assert!(!compiled.matches("prefix short suffix"));
+    }
+
+    #[test]
+    fn utf8_matches_with_scratch_reuses_buffer_and_handles_ascii_fast_reject() {
+        let compiled = FilterNeedle::compile("Tiếng Việt").expect("utf8 needle");
+        let mut scratch = String::with_capacity(128);
+        let ptr_before = scratch.as_ptr();
+        let cap_before = scratch.capacity();
+
+        assert!(!compiled.matches_with_scratch("Plain ASCII dialogue line", &mut scratch));
+        assert!(compiled.matches_with_scratch("TIẾNG VIỆT subtitle", &mut scratch));
+        assert!(!compiled.matches_with_scratch("Khác hẳn hoàn toàn", &mut scratch));
+
+        assert_eq!(scratch.as_ptr(), ptr_before);
+        assert_eq!(scratch.capacity(), cap_before);
     }
 }

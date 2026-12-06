@@ -673,6 +673,83 @@ fn skip_ws(b: &[u8], i: &mut usize) {
     }
 }
 
+fn parse_hex4(b: &[u8], start: usize) -> Option<u32> {
+    let slice = b.get(start..start + 4)?;
+    let mut val = 0u32;
+    for &byte in slice {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a' + 10),
+            b'A'..=b'F' => u32::from(byte - b'A' + 10),
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+fn parse_json_unicode_escape(b: &[u8], i: &mut usize) -> Option<char> {
+    // On entry `b[*i] == b'u'`; consume the 4 hex digits and optional low surrogate.
+    let u1 = parse_hex4(b, *i + 1)?;
+    *i += 4;
+    if (0xD800..=0xDBFF).contains(&u1) {
+        if b.get(*i + 1..*i + 3) != Some(b"\\u") {
+            return None;
+        }
+        let u2 = parse_hex4(b, *i + 3)?;
+        if !(0xDC00..=0xDFFF).contains(&u2) {
+            return None;
+        }
+        *i += 6;
+        let cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
+        return char::from_u32(cp);
+    }
+    if (0xDC00..=0xDFFF).contains(&u1) {
+        return None;
+    }
+    char::from_u32(u1)
+}
+
+fn is_valid_json_number(token: &str) -> bool {
+    let b = token.as_bytes();
+    let mut idx = 0usize;
+    if b.get(idx) == Some(&b'-') {
+        idx += 1;
+    }
+    match b.get(idx) {
+        Some(b'0') => idx += 1,
+        Some(b'1'..=b'9') => {
+            idx += 1;
+            while matches!(b.get(idx), Some(b'0'..=b'9')) {
+                idx += 1;
+            }
+        }
+        _ => return false,
+    }
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        if !matches!(b.get(idx), Some(b'0'..=b'9')) {
+            return false;
+        }
+        while matches!(b.get(idx), Some(b'0'..=b'9')) {
+            idx += 1;
+        }
+    }
+    if matches!(b.get(idx), Some(b'e' | b'E')) {
+        idx += 1;
+        if matches!(b.get(idx), Some(b'+' | b'-')) {
+            idx += 1;
+        }
+        if !matches!(b.get(idx), Some(b'0'..=b'9')) {
+            return false;
+        }
+        while matches!(b.get(idx), Some(b'0'..=b'9')) {
+            idx += 1;
+        }
+    }
+    idx == b.len()
+}
+
 fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
     if *i >= b.len() || b[*i] != b'"' {
         return None;
@@ -705,14 +782,24 @@ fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
                     b'"' => out.push('"'),
                     b'\\' => out.push('\\'),
                     b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
                     b'n' => out.push('\n'),
                     b'r' => out.push('\r'),
                     b't' => out.push('\t'),
-                    other => out.push(char::from(other)),
+                    b'u' => {
+                        let ch = parse_json_unicode_escape(b, i)?;
+                        out.push(ch);
+                        seg_start = *i + 1;
+                    }
+                    _ => return None,
                 }
                 *i += 1;
-                seg_start = *i;
+                if *i < b.len() && b[*i - 1] != b'u' {
+                    seg_start = *i;
+                }
             }
+            byte if byte < 0x20 => return None,
             _ => {
                 *i += 1;
             }
@@ -728,6 +815,9 @@ fn skip_nested_json_value(b: &[u8], i: &mut usize) -> Result<(), String> {
         let ch = b[*i];
         if in_str {
             if ch == b'\\' {
+                if *i + 1 >= b.len() {
+                    return Err("unterminated escape in nested JSON string".to_owned());
+                }
                 *i += 2;
                 continue;
             }
@@ -771,7 +861,11 @@ pub fn try_load_ceilings_json(path: &Path) -> Result<BTreeMap<String, u64>, Stri
     parse_flat_ceilings_json(&raw)
 }
 
-fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> {
+/// Parses a flat JSON object string `{ "scenario": ceiling_us, ... }` while skipping nested objects/arrays.
+///
+/// # Errors
+/// Returns a descriptive error when the input is not a syntactically valid top-level JSON object.
+pub fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> {
     let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let b = clean.as_bytes();
     let mut i = 0usize;
@@ -782,6 +876,7 @@ fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> 
     i += 1;
 
     let mut map = BTreeMap::new();
+    let mut expect_comma = false;
     loop {
         skip_ws(b, &mut i);
         if i >= b.len() {
@@ -791,10 +886,24 @@ fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> 
             i += 1;
             break;
         }
-        if b[i] == b',' {
+        if expect_comma {
+            if b[i] != b',' {
+                return Err(format!("expected `,` or `}}` at byte {i}"));
+            }
             i += 1;
-            continue;
+            skip_ws(b, &mut i);
+            if i >= b.len() {
+                return Err("unterminated JSON object after `,`".to_owned());
+            }
+            if b[i] == b'}' {
+                return Err(format!("trailing comma in JSON object at byte {i}"));
+            }
+        } else if b[i] == b',' {
+            return Err(format!(
+                "unexpected comma before first JSON key at byte {i}"
+            ));
         }
+
         let Some(key) = parse_json_string(b, &mut i) else {
             return Err(format!("expected JSON string key at byte {i}"));
         };
@@ -827,14 +936,23 @@ fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> 
                 while i < b.len() && !matches!(b[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
                     i += 1;
                 }
+                if start == i {
+                    return Err(format!("missing value for key `{key}` at byte {i}"));
+                }
+                let token = std::str::from_utf8(&b[start..i])
+                    .map_err(|_| format!("invalid UTF-8 scalar for key `{key}`"))?;
                 if !key.is_empty()
-                    && let Ok(token) = std::str::from_utf8(&b[start..i])
                     && let Ok(us) = token.parse::<u64>()
                 {
                     map.insert(key, us);
+                } else if !matches!(token, "true" | "false" | "null")
+                    && !is_valid_json_number(token)
+                {
+                    return Err(format!("invalid JSON value `{token}` for key `{key}`"));
                 }
             }
         }
+        expect_comma = true;
     }
     skip_ws(b, &mut i);
     if i < b.len() {
@@ -1035,5 +1153,21 @@ mod tests {
         assert!(parse_flat_ceilings_json(r#"{"a": 1} trailing"#).is_err());
         assert!(parse_flat_ceilings_json(r#"{"nested": {"a": 1}"#).is_err());
         assert!(parse_flat_ceilings_json(r#"{"a": "unterminated}"#).is_err());
+
+        // Regression (I-18): \uXXXX, surrogate pairs, \b/\f, missing commas, empty/invalid scalars.
+        let esc = parse_flat_ceilings_json(
+            r#"{"\u0041\b\f": 77, "\uD83D\uDE00": 88, "f": 1.5, "flag": null}"#,
+        )
+        .expect("unicode escapes and valid scalars");
+        assert_eq!(esc.get("A\u{0008}\u{000C}"), Some(&77));
+        assert_eq!(esc.get("😀"), Some(&88));
+        assert_eq!(esc.len(), 2);
+
+        assert!(parse_flat_ceilings_json(r#"{"a":1 "b":2}"#).is_err());
+        assert!(parse_flat_ceilings_json(r#"{"a":,}"#).is_err());
+        assert!(parse_flat_ceilings_json(r#"{"a": 1,}"#).is_err());
+        assert!(parse_flat_ceilings_json(r#"{"\x41": 1}"#).is_err());
+        assert!(parse_flat_ceilings_json(r#"{"\uD800": 1}"#).is_err());
+        assert!(parse_flat_ceilings_json("{\"a\n\": 1}").is_err());
     }
 }

@@ -1,0 +1,1119 @@
+//! Aegisub-inspired Kanji Timer engine and dialog UI.
+//!
+//! Pairs karaoke-timed source lines (typically romaji or kana) with untimed
+//! destination lines (typically kanji/mixed lyrics), letting the user link
+//! source syllables to destination character spans interactively with keyboard
+//! shortcuts or automatic kanji/kana interpolation and commit all updated lines
+//! as one atomic undo batch.
+
+use ass_core::{KaraokeKind, OverrideItem, TagArgs, TextBlock, parse_text_blocks};
+use egui::{Color32, Key, RichText, Stroke, Ui, Vec2};
+use i18n_catalog::Catalog;
+use std::collections::BTreeMap;
+use theme::Palette;
+use ui_theme::rgba;
+
+/// Single subtitle line imported into the Kanji Timer dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanjiTimerInputLine {
+    /// Index inside `ScriptFile::events` (`events.len()` coordinate space).
+    pub event_index: usize,
+    /// Style name of the event.
+    pub style: String,
+    /// Start time in centiseconds.
+    pub start_cs: u32,
+    /// End time in centiseconds.
+    pub end_cs: u32,
+    /// Raw ASS `Text` field.
+    pub text: String,
+    /// Whether this event is a Comment line.
+    pub is_comment: bool,
+}
+
+/// A parsed karaoke syllable from a source line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KaraokeSyllable {
+    /// Karaoke override tag kind (`\k`, `\kf`, `\K`, `\ko`).
+    pub kind: KaraokeKind,
+    /// Duration in centiseconds.
+    pub duration_cs: u32,
+    /// Syllable text following the tag.
+    pub text: String,
+}
+
+/// One linked pair `(source syllable range -> destination character range)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairedGroup {
+    pub src_start: usize,
+    pub src_end: usize,
+    pub dst_start: usize,
+    pub dst_end: usize,
+}
+
+/// Single destination line text modification produced by Kanji Timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KanjiTimerLineEdit {
+    pub event_index: usize,
+    pub new_text: String,
+}
+
+/// Pending actions emitted from the Kanji Timer dialog UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KanjiTimerUiResult {
+    None,
+    ApplyAndClose,
+    Cancel,
+}
+
+/// Stateful controller for the Kanji Timer dialog.
+#[derive(Debug, Clone)]
+pub struct KanjiTimerState {
+    pub all_lines: Vec<KanjiTimerInputLine>,
+    pub styles: Vec<String>,
+    pub source_style_idx: usize,
+    pub dest_style_idx: usize,
+    pub interpolate_kanji: bool,
+    pub current_pair: usize,
+    pub groups: Vec<PairedGroup>,
+    pub src_len: usize,
+    pub dst_len: usize,
+    /// Staged output ASS `Text` strings keyed by `event_index`.
+    pub staged_updates: BTreeMap<usize, String>,
+    pub status_message: String,
+    /// Cached parsed source syllables for the active pair.
+    cached_pair_key: Option<(usize, usize)>,
+    cached_src_syllables: Vec<KaraokeSyllable>,
+    cached_dst_prefix: String,
+    cached_dst_plain: String,
+    cached_dst_chars: Vec<char>,
+}
+
+impl Default for KanjiTimerState {
+    fn default() -> Self {
+        Self {
+            all_lines: Vec::new(),
+            styles: Vec::new(),
+            source_style_idx: 0,
+            dest_style_idx: 0,
+            interpolate_kanji: true,
+            current_pair: 0,
+            groups: Vec::new(),
+            src_len: 1,
+            dst_len: 1,
+            staged_updates: BTreeMap::new(),
+            status_message: String::new(),
+            cached_pair_key: None,
+            cached_src_syllables: Vec::new(),
+            cached_dst_prefix: String::new(),
+            cached_dst_plain: String::new(),
+            cached_dst_chars: Vec::new(),
+        }
+    }
+}
+
+impl KanjiTimerState {
+    /// Loads script events into the Kanji Timer dialog and selects sensible default styles.
+    pub fn load_lines(&mut self, lines: Vec<KanjiTimerInputLine>) {
+        self.all_lines = lines;
+        self.styles.clear();
+        for line in &self.all_lines {
+            if !line.is_comment && !self.styles.iter().any(|s| s == &line.style) {
+                self.styles.push(line.style.clone());
+            }
+        }
+        if self.styles.is_empty() {
+            for line in &self.all_lines {
+                if !self.styles.iter().any(|s| s == &line.style) {
+                    self.styles.push(line.style.clone());
+                }
+            }
+        }
+
+        // Prefer a style whose dialogue lines contain karaoke tags as source, and a different
+        // style as destination when more than one style is present.
+        self.source_style_idx = self
+            .styles
+            .iter()
+            .position(|st| {
+                self.all_lines.iter().any(|l| {
+                    !l.is_comment && l.style == *st && !parse_karaoke_syllables(&l.text).is_empty()
+                })
+            })
+            .unwrap_or(0);
+        self.dest_style_idx = if self.styles.len() > 1 {
+            (0..self.styles.len())
+                .find(|&idx| idx != self.source_style_idx)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        self.current_pair = 0;
+        self.groups.clear();
+        self.staged_updates.clear();
+        self.status_message.clear();
+        self.cached_pair_key = None;
+        self.refresh_active_pair();
+    }
+
+    /// Returns indices into `all_lines` matching the currently selected source style.
+    #[must_use]
+    pub fn source_indices(&self) -> Vec<usize> {
+        let Some(style) = self.styles.get(self.source_style_idx) else {
+            return Vec::new();
+        };
+        self.all_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| (!line.is_comment && &line.style == style).then_some(idx))
+            .collect()
+    }
+
+    /// Returns indices into `all_lines` matching the currently selected destination style.
+    #[must_use]
+    pub fn dest_indices(&self) -> Vec<usize> {
+        let Some(style) = self.styles.get(self.dest_style_idx) else {
+            return Vec::new();
+        };
+        self.all_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| (!line.is_comment && &line.style == style).then_some(idx))
+            .collect()
+    }
+
+    /// Returns total number of pairable lines (`min(src.len(), dst.len())`).
+    #[must_use]
+    pub fn pair_count(&self) -> usize {
+        self.source_indices().len().min(self.dest_indices().len())
+    }
+
+    /// Ensures active-pair syllable & character caches reflect `current_pair` and chosen styles.
+    pub fn refresh_active_pair(&mut self) {
+        let src_list = self.source_indices();
+        let dst_list = self.dest_indices();
+        let count = src_list.len().min(dst_list.len());
+        if count == 0 {
+            self.current_pair = 0;
+            self.cached_pair_key = None;
+            self.cached_src_syllables.clear();
+            self.cached_dst_prefix.clear();
+            self.cached_dst_plain.clear();
+            self.cached_dst_chars.clear();
+            self.groups.clear();
+            self.src_len = 0;
+            self.dst_len = 0;
+            return;
+        }
+        if self.current_pair >= count {
+            self.current_pair = count - 1;
+        }
+        let src_line_idx = src_list[self.current_pair];
+        let dst_line_idx = dst_list[self.current_pair];
+        let key = (src_line_idx, dst_line_idx);
+        if self.cached_pair_key == Some(key) {
+            return;
+        }
+        self.cached_pair_key = Some(key);
+        self.cached_src_syllables = parse_karaoke_syllables(&self.all_lines[src_line_idx].text);
+        let (prefix, plain) = split_leading_override_and_plain(&self.all_lines[dst_line_idx].text);
+        self.cached_dst_prefix = prefix;
+        self.cached_dst_chars = plain.chars().collect();
+        self.cached_dst_plain = plain;
+        self.groups.clear();
+        self.reset_default_selection();
+    }
+
+    fn force_reload_pair(&mut self) {
+        self.cached_pair_key = None;
+        self.refresh_active_pair();
+    }
+
+    /// Current cursor inside `cached_src_syllables`.
+    #[must_use]
+    pub fn src_cursor(&self) -> usize {
+        self.groups.last().map_or(0, |g| g.src_end)
+    }
+
+    /// Current cursor inside `cached_dst_chars`.
+    #[must_use]
+    pub fn dst_cursor(&self) -> usize {
+        self.groups.last().map_or(0, |g| g.dst_end)
+    }
+
+    /// Remaining ungrouped source syllables.
+    #[must_use]
+    pub fn src_remaining(&self) -> usize {
+        self.cached_src_syllables
+            .len()
+            .saturating_sub(self.src_cursor())
+    }
+
+    /// Remaining ungrouped destination characters.
+    #[must_use]
+    pub fn dst_remaining(&self) -> usize {
+        self.cached_dst_chars
+            .len()
+            .saturating_sub(self.dst_cursor())
+    }
+
+    /// Resets `src_len` and `dst_len` for the next ungrouped segment.
+    fn reset_default_selection(&mut self) {
+        let src_rem = self.src_remaining();
+        let dst_rem = self.dst_remaining();
+        self.src_len = usize::from(src_rem > 0);
+        if dst_rem == 0 {
+            self.dst_len = 0;
+        } else if self.interpolate_kanji && src_rem > 0 {
+            let src_idx = self.src_cursor();
+            let dst_idx = self.dst_cursor();
+            self.dst_len = suggest_dst_len(
+                &self.cached_src_syllables[src_idx..],
+                &self.cached_dst_chars[dst_idx..],
+            );
+        } else {
+            self.dst_len = 1;
+        }
+    }
+
+    /// Adjusts `src_len` by `delta` clamped to `[min(1, remaining), remaining]`.
+    pub fn adjust_src_len(&mut self, delta: isize) {
+        let rem = self.src_remaining();
+        if rem == 0 {
+            self.src_len = 0;
+            return;
+        }
+        let min_len = 0usize;
+        let next = self
+            .src_len
+            .saturating_add_signed(delta)
+            .clamp(min_len, rem);
+        if next == 0 && self.dst_len == 0 && rem > 0 {
+            self.src_len = 1;
+        } else {
+            self.src_len = next;
+        }
+    }
+
+    /// Adjusts `dst_len` by `delta` clamped to `[0, remaining]`.
+    pub fn adjust_dst_len(&mut self, delta: isize) {
+        let rem = self.dst_remaining();
+        if rem == 0 {
+            self.dst_len = 0;
+            return;
+        }
+        let next = self.dst_len.saturating_add_signed(delta).clamp(0, rem);
+        if next == 0 && self.src_len == 0 && rem > 0 {
+            self.dst_len = 1;
+        } else {
+            self.dst_len = next;
+        }
+    }
+
+    /// Accepts the currently highlighted group link `(src_len -> dst_len)`.
+    ///
+    /// Returns `true` if a group was added or the completed pair was committed/advanced.
+    pub fn accept_current_link(&mut self) -> bool {
+        self.refresh_active_pair();
+        let src_start = self.src_cursor();
+        let dst_start = self.dst_cursor();
+        let src_rem = self.src_remaining();
+        let dst_rem = self.dst_remaining();
+
+        if src_rem == 0 && dst_rem == 0 {
+            return self.commit_current_pair_and_advance();
+        }
+
+        let take_src = self.src_len.min(src_rem);
+        let take_dst = self.dst_len.min(dst_rem);
+        if take_src == 0 && take_dst == 0 {
+            return false;
+        }
+
+        self.groups.push(PairedGroup {
+            src_start,
+            src_end: src_start + take_src,
+            dst_start,
+            dst_end: dst_start + take_dst,
+        });
+        self.reset_default_selection();
+
+        // If everything on this pair is now linked, stage the line result right away.
+        if self.src_remaining() == 0 && self.dst_remaining() == 0 {
+            let _ = self.stage_current_pair();
+        }
+        true
+    }
+
+    /// Unlinks the most recently added group on the current line (`Backspace`).
+    pub fn unlink_last_group(&mut self) -> bool {
+        self.refresh_active_pair();
+        let Some(last) = self.groups.pop() else {
+            return false;
+        };
+        self.src_len = last.src_end - last.src_start;
+        self.dst_len = last.dst_end - last.dst_start;
+        true
+    }
+
+    /// Auto-interpolates the entire remaining portion of the active line pair and stages it.
+    pub fn auto_match_current_line(&mut self) -> bool {
+        self.refresh_active_pair();
+        while self.src_remaining() > 0 || self.dst_remaining() > 0 {
+            let src_start = self.src_cursor();
+            let dst_start = self.dst_cursor();
+            let src_rem = self.src_remaining();
+            let dst_rem = self.dst_remaining();
+            if src_rem == 0 {
+                // Attach trailing destination text as a final zero-duration segment.
+                self.groups.push(PairedGroup {
+                    src_start,
+                    src_end: src_start,
+                    dst_start,
+                    dst_end: dst_start + dst_rem,
+                });
+                break;
+            }
+            if dst_rem == 0 {
+                // Fold remaining trailing source syllables into one trailing empty group or previous.
+                self.groups.push(PairedGroup {
+                    src_start,
+                    src_end: src_start + src_rem,
+                    dst_start,
+                    dst_end: dst_start,
+                });
+                break;
+            }
+            let take_src = 1usize;
+            let take_dst = if src_rem == 1 {
+                dst_rem
+            } else {
+                suggest_dst_len(
+                    &self.cached_src_syllables[src_start..],
+                    &self.cached_dst_chars[dst_start..],
+                )
+                .clamp(1, dst_rem)
+            };
+            self.groups.push(PairedGroup {
+                src_start,
+                src_end: src_start + take_src,
+                dst_start,
+                dst_end: dst_start + take_dst,
+            });
+        }
+        self.reset_default_selection();
+        self.stage_current_pair()
+    }
+
+    /// Builds the ASS text string from current groups for the active pair.
+    #[must_use]
+    pub fn preview_output_text(&self) -> String {
+        if self.groups.is_empty() && self.cached_src_syllables.is_empty() {
+            return format!("{}{}", self.cached_dst_prefix, self.cached_dst_plain);
+        }
+        let mut out = self.cached_dst_prefix.clone();
+        for g in &self.groups {
+            let sum_dur: u32 = self.cached_src_syllables[g.src_start..g.src_end]
+                .iter()
+                .map(|s| s.duration_cs)
+                .fold(0u32, u32::saturating_add);
+            let kind = self
+                .cached_src_syllables
+                .get(g.src_start)
+                .map_or(KaraokeKind::K, |s| s.kind);
+            let tag = karaoke_tag_name(kind);
+            out.push('{');
+            out.push('\\');
+            out.push_str(tag);
+            out.push_str(&sum_dur.to_string());
+            out.push('}');
+            for &ch in &self.cached_dst_chars[g.dst_start..g.dst_end] {
+                out.push(ch);
+            }
+        }
+        if self.dst_cursor() < self.cached_dst_chars.len() {
+            for &ch in &self.cached_dst_chars[self.dst_cursor()..] {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Stages the active pair's output into `staged_updates` if any groups exist.
+    pub fn stage_current_pair(&mut self) -> bool {
+        let dst_list = self.dest_indices();
+        let Some(&dst_event_idx) = dst_list.get(self.current_pair) else {
+            return false;
+        };
+        if self.groups.is_empty() {
+            return false;
+        }
+        let event_index = self.all_lines[dst_event_idx].event_index;
+        let rendered = self.preview_output_text();
+        self.staged_updates.insert(event_index, rendered);
+        true
+    }
+
+    /// Stages the current pair (if any groups were linked) and moves to the next pair.
+    pub fn commit_current_pair_and_advance(&mut self) -> bool {
+        let staged = self.stage_current_pair();
+        let total = self.pair_count();
+        if total > 0 && self.current_pair + 1 < total {
+            self.current_pair += 1;
+            self.force_reload_pair();
+            true
+        } else {
+            staged
+        }
+    }
+
+    /// Navigates to the previous pair without discarding already staged lines.
+    pub fn prev_pair(&mut self) {
+        if self.current_pair > 0 {
+            self.current_pair -= 1;
+            self.force_reload_pair();
+        }
+    }
+
+    /// Navigates to the next pair without discarding already staged lines.
+    pub fn next_pair(&mut self) {
+        let total = self.pair_count();
+        if total > 0 && self.current_pair + 1 < total {
+            self.current_pair += 1;
+            self.force_reload_pair();
+        }
+    }
+
+    /// Collects staged edits and clears the internal staging map for atomic batch commit.
+    pub fn take_staged_edits(&mut self) -> Vec<KanjiTimerLineEdit> {
+        let mut edits = Vec::with_capacity(self.staged_updates.len());
+        let taken = std::mem::take(&mut self.staged_updates);
+        for (event_index, new_text) in taken {
+            edits.push(KanjiTimerLineEdit {
+                event_index,
+                new_text,
+            });
+        }
+        edits
+    }
+}
+
+/// Returns the canonical ASS tag prefix string for a [`KaraokeKind`].
+#[must_use]
+pub const fn karaoke_tag_name(kind: KaraokeKind) -> &'static str {
+    match kind {
+        KaraokeKind::K => "k",
+        KaraokeKind::Kf => "kf",
+        KaraokeKind::CapitalK => "K",
+        KaraokeKind::Ko => "ko",
+        KaraokeKind::Kt => "kt",
+    }
+}
+
+/// Parses karaoke syllables (`\k`, `\kf`, `\K`, `\ko`) from an ASS dialogue `Text` field.
+#[must_use]
+pub fn parse_karaoke_syllables(text: &str) -> Vec<KaraokeSyllable> {
+    let blocks = parse_text_blocks(text);
+    let mut syllables: Vec<KaraokeSyllable> = Vec::new();
+    let mut current: Option<KaraokeSyllable> = None;
+
+    for block in blocks {
+        match block {
+            TextBlock::Override { items, .. } => {
+                for item in items {
+                    if let OverrideItem::Tag(tag) = item
+                        && let TagArgs::Karaoke { kind, duration_cs } = tag.args
+                        && kind != KaraokeKind::Kt
+                    {
+                        if let Some(prev) = current.take() {
+                            syllables.push(prev);
+                        }
+                        let dur = u32::try_from(duration_cs.max(0)).unwrap_or(u32::MAX);
+                        current = Some(KaraokeSyllable {
+                            kind,
+                            duration_cs: dur,
+                            text: String::new(),
+                        });
+                    }
+                }
+            }
+            TextBlock::Plain(s) => {
+                if let Some(cur) = current.as_mut() {
+                    cur.text.push_str(&s);
+                }
+            }
+            TextBlock::Escape(esc) => {
+                if let Some(cur) = current.as_mut() {
+                    cur.text.push_str(esc.as_str());
+                }
+            }
+            TextBlock::Drawing { .. } => {}
+        }
+    }
+    if let Some(last) = current.take() {
+        syllables.push(last);
+    }
+    syllables
+}
+
+/// Splits an untimed destination line into any leading non-karaoke override tags plus plain text.
+#[must_use]
+pub fn split_leading_override_and_plain(text: &str) -> (String, String) {
+    let blocks = parse_text_blocks(text);
+    let mut leading_prefix = String::new();
+    let mut plain = String::new();
+    let mut seen_plain = false;
+
+    for block in blocks {
+        match block {
+            TextBlock::Override { items, closed } => {
+                let mut kept = String::new();
+                for item in items {
+                    match item {
+                        OverrideItem::Tag(tag) => {
+                            if !matches!(tag.args, TagArgs::Karaoke { .. }) {
+                                kept.push('\\');
+                                kept.push_str(&tag.name);
+                                kept.push_str(&tag.raw_args);
+                            }
+                        }
+                        OverrideItem::Comment(c) => kept.push_str(&c),
+                    }
+                }
+                if !kept.is_empty() && !seen_plain {
+                    leading_prefix.push('{');
+                    leading_prefix.push_str(&kept);
+                    if closed {
+                        leading_prefix.push('}');
+                    }
+                }
+            }
+            TextBlock::Plain(s) => {
+                seen_plain = true;
+                plain.push_str(&s);
+            }
+            TextBlock::Escape(esc) => {
+                seen_plain = true;
+                plain.push_str(esc.as_str());
+            }
+            TextBlock::Drawing { .. } => {}
+        }
+    }
+    (leading_prefix, plain)
+}
+
+/// Estimates destination character span length for the next source syllable using kanji/kana
+/// heuristics and proportional remaining counts.
+#[must_use]
+pub fn suggest_dst_len(remaining_src: &[KaraokeSyllable], remaining_dst: &[char]) -> usize {
+    if remaining_dst.is_empty() {
+        return 0;
+    }
+    if remaining_src.len() <= 1 {
+        return remaining_dst.len();
+    }
+    let first_ch = remaining_dst[0];
+    // Leading whitespace attaches to the next token or consumes 1 space+char if matched.
+    if first_ch.is_whitespace() && remaining_dst.len() > 1 {
+        let mut count = 1usize;
+        while count < remaining_dst.len() && remaining_dst[count].is_whitespace() {
+            count += 1;
+        }
+        if count < remaining_dst.len() {
+            count += 1;
+        }
+        return count.min(remaining_dst.len());
+    }
+    // Check if the syllable starts with kana (e.g., hiragana/katakana + small yoon/sokuon).
+    if is_kana(first_ch) {
+        let mut count = 1usize;
+        while count < remaining_dst.len() && is_small_kana(remaining_dst[count]) {
+            count += 1;
+        }
+        return count.min(remaining_dst.len());
+    }
+    // If source syllable matches a longer romaji cluster than 1 char on CJK kanji, default 1
+    // unless remaining destination is much larger than remaining source (multi-kana / multi-kanji).
+    let src_len = remaining_src.len();
+    let dst_len = remaining_dst.len();
+    if is_cjk_ideograph(first_ch) {
+        // Kanji typically absorb 1..2 kana syllables unless ratio is inverted; start with 1 char.
+        let ratio = dst_len / src_len;
+        return ratio.clamp(1, 2).min(dst_len);
+    }
+    let avg = dst_len / src_len;
+    avg.max(1).min(dst_len)
+}
+
+const fn is_kana(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x30FF)
+}
+
+const fn is_small_kana(c: char) -> bool {
+    matches!(
+        c,
+        'ぁ' | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'っ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'ゎ'
+            | 'ァ'
+            | 'ィ'
+            | 'ゥ'
+            | 'ェ'
+            | 'ォ'
+            | 'ッ'
+            | 'ャ'
+            | 'ュ'
+            | 'ョ'
+            | 'ヮ'
+            | 'ー'
+    )
+}
+
+const fn is_cjk_ideograph(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+fn tr(catalog: &Catalog, key: &str, fallback: &str) -> String {
+    catalog.get(key).unwrap_or(fallback).to_owned()
+}
+
+fn handle_kanji_timer_keys(ui: &Ui, state: &mut KanjiTimerState) {
+    if ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let (left, right, up, down, enter, back) = ui.ctx().input_mut(|inp| {
+        (
+            inp.consume_key(egui::Modifiers::NONE, Key::ArrowLeft),
+            inp.consume_key(egui::Modifiers::NONE, Key::ArrowRight),
+            inp.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+            inp.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+            inp.consume_key(egui::Modifiers::NONE, Key::Enter),
+            inp.consume_key(egui::Modifiers::NONE, Key::Backspace),
+        )
+    });
+    if left {
+        state.adjust_src_len(-1);
+    }
+    if right {
+        state.adjust_src_len(1);
+    }
+    if up {
+        state.adjust_dst_len(-1);
+    }
+    if down {
+        state.adjust_dst_len(1);
+    }
+    if enter {
+        let _ = state.accept_current_link();
+    }
+    if back {
+        let _ = state.unlink_last_group();
+    }
+}
+
+fn show_kanji_style_row(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Catalog) {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.columns(2, |cols| {
+                for (col_idx, (salt, lbl_key, lbl_fb, is_source)) in [
+                    (
+                        "kanji_src_style",
+                        "dlg-kanji-source-style",
+                        "Source style:",
+                        true,
+                    ),
+                    (
+                        "kanji_dst_style",
+                        "dlg-kanji-dest-style",
+                        "Destination style:",
+                        false,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let idx_ref = if is_source {
+                        &mut state.source_style_idx
+                    } else {
+                        &mut state.dest_style_idx
+                    };
+                    let cur = state.styles.get(*idx_ref).cloned().unwrap_or_default();
+                    let mut changed = false;
+                    cols[col_idx].horizontal(|ui| {
+                        ui.label(tr(catalog, lbl_key, lbl_fb));
+                        egui::ComboBox::from_id_salt(salt)
+                            .selected_text(&cur)
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, st) in state.styles.iter().enumerate() {
+                                    if ui.selectable_value(idx_ref, idx, st).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    if changed {
+                        state.current_pair = 0;
+                        state.force_reload_pair();
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut state.interpolate_kanji,
+                    tr(
+                        catalog,
+                        "dlg-kanji-interpolate",
+                        "Attempt to interpolate kanji/kana",
+                    ),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let total = state.pair_count();
+                    let label = if total == 0 {
+                        tr(catalog, "dlg-kanji-no-pairs", "No matching pairs")
+                    } else {
+                        format!(
+                            "{} {}/{}",
+                            tr(catalog, "dlg-kanji-line-pair", "Line"),
+                            state.current_pair + 1,
+                            total
+                        )
+                    };
+                    ui.label(RichText::new(label).strong());
+                });
+            });
+        });
+}
+
+fn show_kanji_pairing_workspace(
+    ui: &mut Ui,
+    state: &KanjiTimerState,
+    palette: &Palette,
+    catalog: &Catalog,
+) {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            let src_cursor = state.src_cursor();
+            let dst_cursor = state.dst_cursor();
+
+            ui.label(
+                RichText::new(tr(
+                    catalog,
+                    "dlg-kanji-source-syllables",
+                    "Source timed syllables (Left/Right):",
+                ))
+                .strong(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if state.cached_src_syllables.is_empty() {
+                    ui.label(RichText::new("—").weak());
+                } else {
+                    for (idx, syl) in state.cached_src_syllables.iter().enumerate() {
+                        let is_done = idx < src_cursor;
+                        let is_sel = idx >= src_cursor && idx < src_cursor + state.src_len;
+                        let (fill, border, fg) = chip_colors(palette, is_done, is_sel);
+                        let chip_text = if syl.text.is_empty() {
+                            format!("[{}]", syl.duration_cs)
+                        } else {
+                            format!("{} ({})", syl.text, syl.duration_cs)
+                        };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(chip_text).color(fg));
+                            });
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(tr(
+                    catalog,
+                    "dlg-kanji-dest-chars",
+                    "Destination characters (Up/Down):",
+                ))
+                .strong(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if state.cached_dst_chars.is_empty() {
+                    ui.label(RichText::new("—").weak());
+                } else {
+                    for (idx, ch) in state.cached_dst_chars.iter().enumerate() {
+                        let is_done = idx < dst_cursor;
+                        let is_sel = idx >= dst_cursor && idx < dst_cursor + state.dst_len;
+                        let (fill, border, fg) = chip_colors(palette, is_done, is_sel);
+                        let disp = if ch.is_whitespace() {
+                            "␣".to_string()
+                        } else {
+                            ch.to_string()
+                        };
+                        egui::Frame::new()
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(5, 3))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(disp).color(fg).strong());
+                            });
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(RichText::new(tr(catalog, "dlg-kanji-preview-label", "Preview:")).strong());
+            let preview = state.preview_output_text();
+            egui::Frame::new()
+                .fill(rgba(palette.audio_bg))
+                .stroke(Stroke::new(1.0, rgba(palette.border)))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new(preview).monospace());
+                });
+        });
+}
+
+fn show_kanji_toolbar_and_footer(
+    ui: &mut Ui,
+    state: &mut KanjiTimerState,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> KanjiTimerUiResult {
+    let mut result = KanjiTimerUiResult::None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(tr(catalog, "dlg-kanji-accept", "Accept (Enter)"))
+            .clicked()
+        {
+            let _ = state.accept_current_link();
+        }
+        if ui
+            .button(tr(catalog, "dlg-kanji-unlink", "Unlink (Backspace)"))
+            .clicked()
+        {
+            let _ = state.unlink_last_group();
+        }
+        if ui
+            .button(tr(catalog, "dlg-kanji-auto-line", "Auto-Match Line"))
+            .clicked()
+        {
+            let _ = state.auto_match_current_line();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                state.current_pair > 0,
+                egui::Button::new(tr(catalog, "dlg-kanji-prev", "Prev Line")),
+            )
+            .clicked()
+        {
+            state.prev_pair();
+        }
+        let total = state.pair_count();
+        if ui
+            .add_enabled(
+                total > 0 && state.current_pair + 1 < total,
+                egui::Button::new(tr(catalog, "dlg-kanji-next", "Accept & Next")),
+            )
+            .clicked()
+        {
+            let _ = state.commit_current_pair_and_advance();
+        }
+    });
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new(tr(
+            catalog,
+            "dlg-kanji-shortcut-hint",
+            "Shortcuts: Left/Right = source syllables | Up/Down = dest chars | Enter = accept | Backspace = unlink",
+        ))
+        .small()
+        .color(rgba(palette.text_secondary)),
+    );
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    let staged_count = state.staged_updates.len();
+    ui.horizontal(|ui| {
+        ui.label(format!(
+            "{}: {}",
+            tr(catalog, "dlg-kanji-staged-count", "Staged lines"),
+            staged_count
+        ));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_sized(
+                    Vec2::new(88.0, 26.0),
+                    egui::Button::new(tr(catalog, "dlg-common-cancel", "Cancel")),
+                )
+                .clicked()
+            {
+                result = KanjiTimerUiResult::Cancel;
+            }
+            let can_apply = staged_count > 0 || !state.groups.is_empty();
+            if ui
+                .add_enabled_ui(can_apply, |ui| {
+                    ui.add_sized(
+                        Vec2::new(108.0, 26.0),
+                        egui::Button::new(tr(catalog, "dlg-kanji-apply", "Apply & Close")),
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                let _ = state.stage_current_pair();
+                result = KanjiTimerUiResult::ApplyAndClose;
+            }
+        });
+    });
+    result
+}
+
+/// Renders the Kanji Timer dialog body inside the modal window.
+pub fn show_kanji_timer_dialog(
+    ui: &mut Ui,
+    state: &mut KanjiTimerState,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> KanjiTimerUiResult {
+    state.refresh_active_pair();
+    handle_kanji_timer_keys(ui, state);
+
+    let mut result = KanjiTimerUiResult::None;
+    ui.vertical(|ui| {
+        ui.set_min_width(620.0);
+        show_kanji_style_row(ui, state, catalog);
+        ui.add_space(6.0);
+        show_kanji_pairing_workspace(ui, state, palette, catalog);
+        ui.add_space(6.0);
+        result = show_kanji_toolbar_and_footer(ui, state, palette, catalog);
+    });
+
+    result
+}
+
+fn chip_colors(palette: &Palette, done: bool, selected: bool) -> (Color32, Color32, Color32) {
+    if selected {
+        (
+            rgba(palette.selection_bg).linear_multiply(0.35),
+            rgba(palette.focus_ring),
+            rgba(palette.text_primary),
+        )
+    } else if done {
+        (
+            rgba(palette.panel_bg),
+            rgba(palette.border),
+            rgba(palette.text_secondary),
+        )
+    } else {
+        (
+            rgba(palette.toolbar_bg),
+            rgba(palette.border),
+            rgba(palette.text_primary),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(idx: usize, style: &str, text: &str) -> KanjiTimerInputLine {
+        KanjiTimerInputLine {
+            event_index: idx,
+            style: style.to_string(),
+            start_cs: 0,
+            end_cs: 200,
+            text: text.to_string(),
+            is_comment: false,
+        }
+    }
+
+    #[test]
+    fn parses_all_karaoke_tag_variants() {
+        let syllables = parse_karaoke_syllables(r"{\pos(10,20)\k15}a{\kf25}ri{\ko10}ga{\K30}tou");
+        assert_eq!(syllables.len(), 4);
+        assert_eq!(syllables[0].kind, KaraokeKind::K);
+        assert_eq!(syllables[0].duration_cs, 15);
+        assert_eq!(syllables[0].text, "a");
+        assert_eq!(syllables[1].kind, KaraokeKind::Kf);
+        assert_eq!(syllables[1].duration_cs, 25);
+        assert_eq!(syllables[1].text, "ri");
+        assert_eq!(syllables[2].kind, KaraokeKind::Ko);
+        assert_eq!(syllables[2].duration_cs, 10);
+        assert_eq!(syllables[2].text, "ga");
+        assert_eq!(syllables[3].kind, KaraokeKind::CapitalK);
+        assert_eq!(syllables[3].duration_cs, 30);
+        assert_eq!(syllables[3].text, "tou");
+    }
+
+    #[test]
+    fn link_unlink_and_stage_produces_exact_ass_karaoke_tags() {
+        let mut st = KanjiTimerState {
+            interpolate_kanji: false,
+            ..Default::default()
+        };
+        st.load_lines(vec![
+            line(0, "Romaji", r"{\k20}a{\k30}ka{\k40}ri"),
+            line(1, "Kanji", r"{\an8}明かり"),
+        ]);
+
+        assert_eq!(st.pair_count(), 1);
+        assert_eq!(st.cached_src_syllables.len(), 3);
+        assert_eq!(st.cached_dst_chars, vec!['明', 'か', 'り']);
+
+        // Link 2 source syllables ("a"+"ka" = 50cs) to 1 kanji ("明"), then unlink and redo 1:1.
+        st.adjust_src_len(1);
+        assert_eq!(st.src_len, 2);
+        assert!(st.accept_current_link());
+        assert_eq!(st.groups.len(), 1);
+        assert!(st.unlink_last_group());
+        assert_eq!(st.groups.len(), 0);
+
+        st.src_len = 1;
+        st.dst_len = 1;
+        assert!(st.accept_current_link()); // {\k20}明
+        st.src_len = 1;
+        st.dst_len = 1;
+        assert!(st.accept_current_link()); // {\k30}か
+        st.src_len = 1;
+        st.dst_len = 1;
+        assert!(st.accept_current_link()); // {\k40}り
+
+        let edits = st.take_staged_edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].event_index, 1);
+        assert_eq!(edits[0].new_text, r"{\an8}{\k20}明{\k30}か{\k40}り");
+    }
+
+    #[test]
+    fn auto_match_current_line_links_entire_line_and_handles_uneven_counts() {
+        let mut st = KanjiTimerState::default();
+        st.load_lines(vec![
+            line(2, "Romaji", r"{\kf15}ko{\kf25}re"),
+            line(5, "Kanji", "これ!"),
+        ]);
+        assert!(st.auto_match_current_line());
+        let edits = st.take_staged_edits();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].event_index, 5);
+        assert_eq!(edits[0].new_text, r"{\kf15}こ{\kf25}れ!");
+    }
+}
