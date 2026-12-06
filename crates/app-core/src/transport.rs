@@ -83,6 +83,9 @@ pub struct TransportState {
     pub(crate) last_composited_key: Option<(u32, u64, bool)>,
     /// Display prefs & frame index to restore once a switched video track emits `VideoReady`.
     pub(crate) pending_track_restore: Option<PendingVideoTrackRestore>,
+    /// True once `open_video` begins loading audio from the same video container so discovering
+    /// 2+ audio tracks triggers the Aegisub-style "Choose audio track" modal once.
+    pub(crate) pending_video_audio_track_prompt: bool,
     /// Background `frame-check` report receiver (polled cleanly off the UI thread).
     pub(crate) frame_check_rx:
         Option<std::sync::mpsc::Receiver<Result<frame_check::FrameCheckReport, String>>>,
@@ -130,6 +133,7 @@ impl Default for TransportState {
             manual_rotation_override: false,
             last_composited_key: None,
             pending_track_restore: None,
+            pending_video_audio_track_prompt: false,
             frame_check_rx: None,
             update_check_rx: None,
             fonts_collect_job: None,
@@ -275,8 +279,13 @@ impl EditorApp {
         self.frame_cache.clear();
         self.scene_detect.cancel();
         self.video = video;
+        self.video
+            .set_hdr_display_mode(self.shell.settings.video.hdr_mode);
+        self.video
+            .set_deinterlace_mode(self.shell.settings.video.deinterlace_mode);
         self.video_path = Some(path.to_path_buf());
         self.shell.file_menu.video_path_loaded = true;
+        self.shell.record_recent_video(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
         self.shell.video_indexing_progress = None;
         self.stage1_tracker.clear();
@@ -284,6 +293,7 @@ impl EditorApp {
         self.pending_reconcile = None;
         self.transport.manual_rotation_override = false;
         self.transport.pending_track_restore = None;
+        self.transport.pending_video_audio_track_prompt = false;
         self.shell.detach_video();
         self.transport.invalidate();
         self.ensure_default_untitled_line();
@@ -299,6 +309,7 @@ impl EditorApp {
                     self.audio_path = Some(path.to_path_buf());
                     self.vad_cache.clear();
                     self.detach_audio_preserving_view_prefs();
+                    self.transport.pending_video_audio_track_prompt = true;
                     self.sync_or_defer_audio_tracks(path);
                 }
                 Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
@@ -315,8 +326,10 @@ impl EditorApp {
             self.stop_audio_only();
             self.audio = Some(audio);
             self.audio_path = Some(path.to_path_buf());
+            self.shell.record_recent_audio(path.to_path_buf());
             self.vad_cache.clear();
             self.detach_audio_preserving_view_prefs();
+            self.transport.pending_video_audio_track_prompt = false;
             self.sync_or_defer_audio_tracks(path);
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 self.notify_status(format!("Decoding audio {name} ..."));
@@ -411,6 +424,7 @@ impl EditorApp {
         self.stage1_timeline = None;
         self.pending_reconcile = None;
         self.transport.manual_rotation_override = false;
+        self.transport.pending_video_audio_track_prompt = false;
         self.shell.detach_video();
         self.shell.video_tracks = tracks;
         self.shell.active_video_track = Some(stream_index);
@@ -537,6 +551,36 @@ impl EditorApp {
         true
     }
 
+    fn open_choose_audio_track_modal(
+        &mut self,
+        entries: &[crate::media::AudioTrackEntry],
+        active_stream_index: Option<i32>,
+    ) {
+        if entries.len() < 2 {
+            return;
+        }
+        let selected_idx = entries
+            .iter()
+            .position(|e| Some(e.stream_index) == active_stream_index)
+            .or_else(|| entries.iter().position(|e| e.is_default))
+            .unwrap_or(0);
+        let tracks = entries
+            .iter()
+            .map(|e| ui_dialogs::ChooseAudioTrackItem {
+                stream_index: e.stream_index,
+                codec: e.codec.clone(),
+                language: e.language.clone(),
+                title: e.title.clone(),
+                fallback_label: e.label.clone(),
+            })
+            .collect();
+        self.shell.dialogs.choose_audio_track = ui_dialogs::ChooseAudioTrackState {
+            tracks,
+            selected_idx,
+        };
+        self.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::ChooseAudioTrack);
+    }
+
     fn sync_or_defer_audio_tracks(&mut self, path: &Path) {
         if self
             .factory
@@ -557,14 +601,27 @@ impl EditorApp {
             .map(|f| f.list_audio_tracks(path))
             .transpose()
         else {
+            self.transport.pending_video_audio_track_prompt = false;
             return;
         };
         if let Some(entries) = tracks {
+            let prompt = self.transport.pending_video_audio_track_prompt;
+            self.transport.pending_video_audio_track_prompt = false;
+            let default_idx = entries
+                .iter()
+                .find(|entry| entry.is_default)
+                .or_else(|| entries.first())
+                .map(|entry| entry.stream_index);
             self.shell.audio_tracks = entries
-                .into_iter()
-                .map(|entry| (entry.stream_index, entry.label))
+                .iter()
+                .map(|entry| (entry.stream_index, entry.label.clone()))
                 .collect();
-            self.shell.active_audio_track = self.shell.audio_tracks.first().map(|(idx, _)| *idx);
+            self.shell.active_audio_track = default_idx;
+            if prompt && entries.len() >= 2 {
+                self.open_choose_audio_track_modal(&entries, default_idx);
+            }
+        } else {
+            self.transport.pending_video_audio_track_prompt = false;
         }
     }
 
@@ -1120,12 +1177,23 @@ impl EditorApp {
                 entries,
                 active_stream_index,
             } => {
+                let prompt = self.transport.pending_video_audio_track_prompt;
+                self.transport.pending_video_audio_track_prompt = false;
+                let resolved_active = active_stream_index.or_else(|| {
+                    entries
+                        .iter()
+                        .find(|e| e.is_default)
+                        .or_else(|| entries.first())
+                        .map(|e| e.stream_index)
+                });
                 self.shell.audio_tracks = entries
-                    .into_iter()
-                    .map(|entry| (entry.stream_index, entry.label))
+                    .iter()
+                    .map(|entry| (entry.stream_index, entry.label.clone()))
                     .collect();
-                self.shell.active_audio_track = active_stream_index
-                    .or_else(|| self.shell.audio_tracks.first().map(|(idx, _)| *idx));
+                self.shell.active_audio_track = resolved_active;
+                if prompt && entries.len() >= 2 {
+                    self.open_choose_audio_track_modal(&entries, resolved_active);
+                }
             }
             MediaEvent::AudioDataChanged { start_ms, end_ms } => {
                 let _trace = perf_metrics::frame_trace::span("ui.audio_invalidate");
@@ -1663,11 +1731,25 @@ impl EditorApp {
         self.pending_reconcile = None;
         self.video_path = None;
         self.shell.file_menu.video_path_loaded = false;
+        self.shell.file_menu.video_has_subtitles = false;
         self.keyframe_ms.clear();
         self.transport.manual_rotation_override = false;
         self.transport.pending_track_restore = None;
+        self.transport.pending_video_audio_track_prompt = false;
         self.transport.invalidate();
         self.rebuild_markers();
+    }
+
+    /// Detaches any loaded audio provider and track state while preserving open video playback.
+    pub fn close_audio(&mut self) {
+        self.stop_audio_only();
+        self.audio = None;
+        self.audio_path = None;
+        self.shell.audio_indexing_progress = None;
+        self.vad_cache.clear();
+        self.transport.vad_scan_rx = None;
+        self.transport.vad_scan_pending_key = None;
+        self.detach_audio_preserving_view_prefs();
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1737,6 +1819,23 @@ impl EditorApp {
                     self.open_video(&p, ctx)?;
                 }
             }
+            "video/open/recent" => {
+                if let Some(p) = self.shell.file_menu.pending_recent_video_open.take() {
+                    self.open_video(&p, ctx)?;
+                }
+            }
+            "dialog/choose_audio/confirm" => {
+                self.transport.pending_video_audio_track_prompt = false;
+                if let Some(track_idx) = self.shell.pending_audio_track_select.take()
+                    && Some(track_idx) != self.shell.active_audio_track
+                {
+                    self.select_audio_track(track_idx, ctx)?;
+                }
+            }
+            "dialog/choose_audio/cancel" => {
+                self.transport.pending_video_audio_track_prompt = false;
+                self.close_audio();
+            }
             "audio/open" => {
                 if let Some(p) = crate::file_menu::pick_file_localized_filtered(
                     self,
@@ -1744,6 +1843,11 @@ impl EditorApp {
                     "dlg-pick-open-audio",
                     "Open audio",
                 ) {
+                    self.open_audio(&p, ctx)?;
+                }
+            }
+            "audio/open/recent" => {
+                if let Some(p) = self.shell.file_menu.pending_recent_audio_open.take() {
                     self.open_audio(&p, ctx)?;
                 }
             }
@@ -1780,13 +1884,7 @@ impl EditorApp {
                 self.close_video();
             }
             "audio/close" => {
-                self.stop_playback();
-                self.audio = None;
-                self.audio_path = None;
-                self.vad_cache.clear();
-                self.transport.vad_scan_rx = None;
-                self.transport.vad_scan_pending_key = None;
-                self.detach_audio_preserving_view_prefs();
+                self.close_audio();
             }
             "audio/play/selection" => {
                 self.handle_audio_action(AudioPanelAction::Play(PlayRangeKind::Selection), clock);

@@ -338,6 +338,9 @@ pub struct EditBoxState {
     pub text_has_focus: bool,
     /// Active UI locale (synced from `AppShell`).
     pub locale: Locale,
+    /// Right edge X coordinate (in logical points) of the `Comment` checkbox + label,
+    /// updated each frame so docked `Recent` submenus can align cleanly to it.
+    pub comment_label_right_x: Option<f32>,
     dirty_time_field: Option<TimeFieldKind>,
     secondary_click_byte: Option<(usize, usize)>,
     pending_paste_span: Option<(usize, usize)>,
@@ -405,6 +408,7 @@ impl Default for EditBoxState {
             text_has_focus: false,
             locale: Locale::En,
             dirty_time_field: None,
+            comment_label_right_x: None,
             secondary_click_byte: None,
             pending_paste_span: None,
             cached_event: None,
@@ -1675,13 +1679,12 @@ pub fn show_edit_box(
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if ui
-                .checkbox(
-                    &mut is_comment,
-                    catalog.get("panel-edit-comment").unwrap_or("Comment"),
-                )
-                .changed()
-            {
+            let comment_resp = ui.checkbox(
+                &mut is_comment,
+                catalog.get("panel-edit-comment").unwrap_or("Comment"),
+            );
+            state.comment_label_right_x = Some(comment_resp.rect.right());
+            if comment_resp.changed() {
                 let kind = if is_comment {
                     EventKind::Comment
                 } else {

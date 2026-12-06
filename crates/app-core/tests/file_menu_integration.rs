@@ -381,6 +381,8 @@ fn w7_autosave_keep_count_seed_12_prunes_to_10_and_discard_deletes_stale_files()
     let dir = tempdir().expect("tempdir");
     let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
     app.autosave_cfg = autosave::AutosaveConfig::from_base_dir(dir.path());
+    app.shell.settings.paths.autosave_dir =
+        app.autosave_cfg.autosave_dir.to_string_lossy().into_owned();
     app.shell.settings.autosave.keep_count = 10;
     app.apply_settings_to_shell();
     assert_eq!(app.autosave_cfg.max_keep, 10);

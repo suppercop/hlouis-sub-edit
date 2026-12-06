@@ -1237,6 +1237,22 @@ fn parse_ui_state(sc: &mut Scanner<'_>, dst: &mut UiStatePrefs) -> Option<()> {
                 mark_seen_u64(&mut seen, 34)?;
                 s.set_string(&mut dst.layout_view_mode)?;
             }
+            "recent_videos" => {
+                mark_seen_u64(&mut seen, 35)?;
+                s.parse_string_vec(&mut dst.recent_videos)?;
+            }
+            "recent_timecodes" => {
+                mark_seen_u64(&mut seen, 36)?;
+                s.parse_string_vec(&mut dst.recent_timecodes)?;
+            }
+            "recent_keyframes" => {
+                mark_seen_u64(&mut seen, 37)?;
+                s.parse_string_vec(&mut dst.recent_keyframes)?;
+            }
+            "recent_audios" => {
+                mark_seen_u64(&mut seen, 38)?;
+                s.parse_string_vec(&mut dst.recent_audios)?;
+            }
             "_recent_video_for_sub_mru" | "_recent_line_filter_for_sub_mru" => {
                 s.skip_string_array()?;
             }
@@ -1317,7 +1333,7 @@ fn empty_strings_default() -> AppSettings {
             scene_detection: false,
             frame_cache_max_mb: 256,
             hdr_mode: HdrDisplayMode::Auto,
-            deinterlace_mode: DeinterlaceMode::Auto,
+            deinterlace_mode: DeinterlaceMode::Off,
         },
         timing: TimingPrefs::default(),
         autosave: AutosavePrefs::default(),
@@ -1370,6 +1386,10 @@ fn empty_strings_default() -> AppSettings {
             audio_link_zoom_volume: true,
             grid_column_widths: None,
             layout_view_mode: String::new(),
+            recent_videos: Vec::new(),
+            recent_timecodes: Vec::new(),
+            recent_keyframes: Vec::new(),
+            recent_audios: Vec::new(),
         },
         unknown: Map::new(),
         playback_speed: 1.0,
@@ -1984,6 +2004,30 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
                 s.set_string(&mut out.ui_state.layout_view_mode)?;
             } else {
                 s.pos = pos_before_layout;
+            }
+            let recent_vid_pos = s.pos;
+            if s.comma_key_colon(br#""recent_videos""#) {
+                s.parse_string_vec(&mut out.ui_state.recent_videos)?;
+            } else {
+                s.pos = recent_vid_pos;
+            }
+            let recent_tc_pos = s.pos;
+            if s.comma_key_colon(br#""recent_timecodes""#) {
+                s.parse_string_vec(&mut out.ui_state.recent_timecodes)?;
+            } else {
+                s.pos = recent_tc_pos;
+            }
+            let recent_kf_pos = s.pos;
+            if s.comma_key_colon(br#""recent_keyframes""#) {
+                s.parse_string_vec(&mut out.ui_state.recent_keyframes)?;
+            } else {
+                s.pos = recent_kf_pos;
+            }
+            let recent_aud_pos = s.pos;
+            if s.comma_key_colon(br#""recent_audios""#) {
+                s.parse_string_vec(&mut out.ui_state.recent_audios)?;
+            } else {
+                s.pos = recent_aud_pos;
             }
             if !s.eat(b'}') {
                 return None;

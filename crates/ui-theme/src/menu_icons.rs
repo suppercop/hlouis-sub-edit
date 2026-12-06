@@ -1,5 +1,5 @@
 //! Unified Futuristic Sci-Fi / Cyber-HUD vector icon atlas covering `File`, `Edit`,
-//! `Subtitle`, and `Timing` dropdown menu items, rasterized lazily per `(theme_rev, slot_px)`
+//! `Subtitle`, `Timing`, `Video`, and `Audio` dropdown menu items, rasterized lazily per `(theme_rev, slot_px)`
 //! from [`theme::Palette`] tokens (zero hard-coded colors, crisp at 100%–200% DPI).
 
 use crate::file_icons::{
@@ -11,9 +11,9 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use theme::Palette;
 
 /// Number of icons in [`MenuIcon`].
-pub const MENU_ICON_COUNT: usize = 52;
+pub const MENU_ICON_COUNT: usize = 81;
 
-/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), and `Timing` (44..52).
+/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), and `Audio` (72..81).
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenuIcon {
@@ -73,10 +73,41 @@ pub enum MenuIcon {
     SnapToScene = 49,
     ShiftToCurrentFrame = 50,
     JumpToNextSpeech = 51,
+    // Video (20)
+    OpenVideo = 52,
+    CloseVideo = 53,
+    UseDummyVideo = 54,
+    ShowVideoDetails = 55,
+    VideoTrack = 56,
+    JumpTo = 57,
+    Timecodes = 58,
+    OpenTimecodes = 59,
+    SaveTimecodes = 60,
+    Keyframes = 61,
+    OpenKeyframes = 62,
+    SaveKeyframes = 63,
+    CheckFrameAccuracy = 64,
+    CheckYcbcrMatrix = 65,
+    DetachVideo = 66,
+    OverrideAspectRatio = 67,
+    ShowOverscanMask = 68,
+    HdrMode = 69,
+    Deinterlaced = 70,
+    AlignSubtitleToVideo = 71,
+    // Audio (9)
+    OpenAudio = 72,
+    OpenAudioFromVideo = 73,
+    CloseAudio = 74,
+    AudioTrack = 75,
+    BlankAudio = 76,
+    NoiseAudio = 77,
+    AudioEqualizer = 78,
+    SpeedUp = 79,
+    SpeedDown = 80,
 }
 
 impl MenuIcon {
-    /// All 52 menu icons in atlas slot order.
+    /// All 81 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,
         Self::OpenSubtitles,
@@ -130,6 +161,35 @@ impl MenuIcon {
         Self::SnapToScene,
         Self::ShiftToCurrentFrame,
         Self::JumpToNextSpeech,
+        Self::OpenVideo,
+        Self::CloseVideo,
+        Self::UseDummyVideo,
+        Self::ShowVideoDetails,
+        Self::VideoTrack,
+        Self::JumpTo,
+        Self::Timecodes,
+        Self::OpenTimecodes,
+        Self::SaveTimecodes,
+        Self::Keyframes,
+        Self::OpenKeyframes,
+        Self::SaveKeyframes,
+        Self::CheckFrameAccuracy,
+        Self::CheckYcbcrMatrix,
+        Self::DetachVideo,
+        Self::OverrideAspectRatio,
+        Self::ShowOverscanMask,
+        Self::HdrMode,
+        Self::Deinterlaced,
+        Self::AlignSubtitleToVideo,
+        Self::OpenAudio,
+        Self::OpenAudioFromVideo,
+        Self::CloseAudio,
+        Self::AudioTrack,
+        Self::BlankAudio,
+        Self::NoiseAudio,
+        Self::AudioEqualizer,
+        Self::SpeedUp,
+        Self::SpeedDown,
     ];
 
     /// Atlas slot index (`0..MENU_ICON_COUNT`).
@@ -190,7 +250,7 @@ impl MenuIcon {
     }
 }
 
-/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 40 [`MenuIcon`] glyphs
+/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 72 [`MenuIcon`] glyphs
 /// at `slot_px × slot_px` resolution (crisp at 100%–200% DPI) themed strictly from `palette`.
 #[must_use]
 pub fn build_menu_icon_atlas(slot_px: usize, palette: &Palette) -> ColorImage {
@@ -248,6 +308,35 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::SnapToScene => draw_snap_to_scene(slot, &c),
         MenuIcon::ShiftToCurrentFrame => draw_shift_to_current_frame(slot, &c),
         MenuIcon::JumpToNextSpeech => draw_jump_to_next_speech(slot, &c),
+        MenuIcon::OpenVideo => draw_open_video(slot, &c),
+        MenuIcon::CloseVideo => draw_close_video(slot, &c),
+        MenuIcon::UseDummyVideo => draw_dummy_video(slot, &c),
+        MenuIcon::ShowVideoDetails => draw_video_details(slot, &c),
+        MenuIcon::VideoTrack => draw_video_track(slot, &c),
+        MenuIcon::JumpTo => draw_jump_to(slot, &c),
+        MenuIcon::Timecodes => draw_timecodes(slot, &c),
+        MenuIcon::OpenTimecodes => draw_open_timecodes(slot, &c),
+        MenuIcon::SaveTimecodes => draw_save_timecodes(slot, &c),
+        MenuIcon::Keyframes => draw_keyframes(slot, &c),
+        MenuIcon::OpenKeyframes => draw_open_keyframes(slot, &c),
+        MenuIcon::SaveKeyframes => draw_save_keyframes(slot, &c),
+        MenuIcon::CheckFrameAccuracy => draw_check_frame_accuracy(slot, &c),
+        MenuIcon::CheckYcbcrMatrix => draw_check_ycbcr_matrix(slot, &c),
+        MenuIcon::DetachVideo => draw_detach_video(slot, &c),
+        MenuIcon::OverrideAspectRatio => draw_override_ar(slot, &c),
+        MenuIcon::ShowOverscanMask => draw_overscan_mask(slot, &c),
+        MenuIcon::HdrMode => draw_hdr_mode(slot, &c),
+        MenuIcon::Deinterlaced => draw_deinterlaced(slot, &c),
+        MenuIcon::AlignSubtitleToVideo => draw_align_subtitle_to_video(slot, &c),
+        MenuIcon::OpenAudio => draw_open_audio(slot, &c),
+        MenuIcon::OpenAudioFromVideo => draw_open_audio_from_video(slot, &c),
+        MenuIcon::CloseAudio => draw_close_audio(slot, &c),
+        MenuIcon::AudioTrack => draw_audio_track(slot, &c),
+        MenuIcon::BlankAudio => draw_blank_audio(slot, &c),
+        MenuIcon::NoiseAudio => draw_noise_audio(slot, &c),
+        MenuIcon::AudioEqualizer => draw_audio_equalizer(slot, &c),
+        MenuIcon::SpeedUp => draw_speed_up(slot, &c),
+        MenuIcon::SpeedDown => draw_speed_down(slot, &c),
         _ => {}
     }
 }
@@ -650,6 +739,331 @@ fn draw_jump_to_next_speech(s: &mut IconSlot<'_>, c: &IconColors) {
     s.line(9.2, 8.0, 12.2, 8.0, 1.35, c.cyber);
     s.fill_tri([14.0, 8.0], [10.8, 5.2], [10.8, 10.8], c.cyber);
     s.line(14.2, 3.4, 14.2, 12.6, 1.2, c.fg);
+}
+
+fn draw_open_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Wide Cyber-HUD viewport frame + sprocket notches + luminous cyan play aperture
+    s.fill_rect(1.8, 3.0, 14.2, 13.0, 1.0, c.panel_fill);
+    s.stroke_rect(1.8, 3.0, 14.2, 13.0, 1.0, 1.1, c.fg);
+    for x in [4.0, 8.0, 12.0] {
+        s.line(x, 3.2, x, 4.4, 0.9, c.muted);
+        s.line(x, 11.6, x, 12.8, 0.9, c.muted);
+    }
+    s.fill_tri([6.4, 5.6], [6.4, 10.4], [10.8, 8.0], c.cyber);
+}
+
+fn draw_close_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Dimmed viewport + high-contrast error X badge bottom-right
+    s.fill_rect(1.8, 3.2, 12.2, 11.4, 0.9, c.panel_fill);
+    s.stroke_rect(1.8, 3.2, 12.2, 11.4, 0.9, 1.05, c.muted);
+    s.line(4.4, 7.3, 8.2, 7.3, 1.0, c.muted);
+    s.fill_circle(11.4, 11.2, 3.2, c.err_fill);
+    s.stroke_circle(11.4, 11.2, 3.2, 1.05, c.err);
+    s.line(9.8, 9.6, 13.0, 12.8, 1.25, c.err);
+    s.line(13.0, 9.6, 9.8, 12.8, 1.25, c.err);
+}
+
+fn draw_dummy_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Synthetic calibration canvas: HUD corner brackets + checkerboard grid tiles
+    draw_hud_brackets(s, [1.8, 2.6, 14.2, 13.4], 2.6, 1.15, c.fg);
+    s.fill_rect(4.2, 4.6, 7.8, 7.8, 0.4, c.cyber_fill);
+    s.stroke_rect(4.2, 4.6, 7.8, 7.8, 0.4, 0.85, c.cyber);
+    s.fill_rect(8.2, 8.2, 11.8, 11.4, 0.4, c.cyber_fill);
+    s.stroke_rect(8.2, 8.2, 11.8, 11.4, 0.4, 0.85, c.cyber);
+    s.fill_rect(8.2, 4.6, 11.8, 7.8, 0.4, c.panel_fill);
+    s.fill_rect(4.2, 8.2, 7.8, 11.4, 0.4, c.panel_fill);
+}
+
+fn draw_video_details(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Chamfered monitor telemetry panel + cyan "i" beacon + metadata bars
+    s.fill_rect(1.8, 2.6, 14.2, 13.4, 1.0, c.panel_fill);
+    s.stroke_rect(1.8, 2.6, 14.2, 13.4, 1.0, 1.1, c.fg);
+    s.fill_circle(5.0, 5.4, 1.05, c.cyber);
+    s.line(5.0, 7.4, 5.0, 11.2, 1.45, c.cyber);
+    s.line(7.8, 5.6, 12.4, 5.6, 1.1, c.fg);
+    s.line(7.8, 8.2, 12.4, 8.2, 1.1, c.cyber);
+    s.line(7.8, 10.8, 11.4, 10.8, 1.1, c.muted);
+}
+
+fn draw_video_track(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Stacked video stream lanes with illuminated active channel selector node
+    s.fill_rect(2.0, 3.0, 14.0, 6.2, 0.7, c.panel_fill);
+    s.stroke_rect(2.0, 3.0, 14.0, 6.2, 0.7, 0.95, c.muted);
+    s.fill_rect(2.0, 8.8, 14.0, 13.0, 0.7, c.cyber_fill);
+    s.stroke_rect(2.0, 8.8, 14.0, 13.0, 0.7, 1.1, c.cyber);
+    s.fill_tri([4.0, 9.7], [4.0, 12.1], [6.2, 10.9], c.cyber);
+    s.line(7.8, 10.9, 12.4, 10.9, 1.1, c.fg);
+}
+
+fn draw_jump_to(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Precision targeting arrow leaping straight onto a frame gate bar
+    s.line(12.4, 2.6, 12.4, 13.4, 1.6, c.fg);
+    s.stroke_circle(12.4, 8.0, 2.0, 0.95, c.cyber);
+    s.line(2.0, 8.0, 8.2, 8.0, 1.45, c.cyber);
+    s.fill_tri([10.4, 8.0], [7.2, 5.2], [7.2, 10.8], c.cyber);
+}
+
+fn draw_timecodes(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Cyber chronometer ring with VFR tick notches + bottom timestamp rail
+    s.fill_circle(8.0, 6.8, 4.4, c.panel_fill);
+    s.stroke_circle(8.0, 6.8, 4.4, 1.1, c.fg);
+    s.line(8.0, 6.8, 8.0, 3.8, 1.2, c.cyber);
+    s.line(8.0, 6.8, 10.4, 8.2, 1.1, c.cyber);
+    s.line(2.2, 13.4, 13.8, 13.4, 1.15, c.muted);
+    for x in [3.2, 8.0, 12.8] {
+        s.line(x, 12.0, x, 13.8, 1.0, c.cyber);
+    }
+}
+
+fn draw_open_timecodes(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Chamfered timecode document sheet + glowing cyan clock dial badge
+    draw_chamfer_sheet(
+        s,
+        [2.0, 2.0, 10.6, 12.2],
+        2.2,
+        c.panel_fill,
+        c.fg,
+        c.cyber_fill,
+    );
+    s.line(3.8, 5.2, 7.6, 5.2, 1.0, c.muted);
+    s.line(3.8, 7.6, 6.8, 7.6, 1.0, c.muted);
+    s.fill_circle(11.0, 10.8, 3.2, c.cyber_fill);
+    s.stroke_circle(11.0, 10.8, 3.2, 1.1, c.cyber);
+    s.line(11.0, 10.8, 11.0, 8.8, 1.1, c.fg);
+    s.line(11.0, 10.8, 12.6, 10.8, 1.1, c.cyber);
+}
+
+fn draw_save_timecodes(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Clock dial top + downward cyan write vector onto timecode bar
+    s.stroke_circle(6.2, 5.6, 3.4, 1.1, c.fg);
+    s.line(6.2, 5.6, 6.2, 3.4, 1.05, c.cyber);
+    s.line(6.2, 5.6, 8.0, 5.6, 1.05, c.fg);
+    s.line(11.8, 3.2, 11.8, 9.6, 1.35, c.cyber);
+    s.fill_tri([11.8, 11.6], [9.4, 8.4], [14.2, 8.4], c.cyber);
+    s.fill_rect(2.2, 12.2, 13.8, 14.2, 0.5, c.cyber_fill);
+    s.stroke_rect(2.2, 12.2, 13.8, 14.2, 0.5, 0.95, c.cyber);
+}
+
+fn draw_keyframes(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Timeline rail studded with 3 diamond keyframe markers (center highlighted)
+    s.line(1.8, 8.0, 14.2, 8.0, 1.1, c.muted);
+    for (cx, r, col) in [(3.4, 1.8, c.fg), (12.6, 1.8, c.fg)] {
+        s.fill_tri([cx, 8.0 - r], [cx - r, 8.0], [cx + r, 8.0], col);
+        s.fill_tri([cx, 8.0 + r], [cx - r, 8.0], [cx + r, 8.0], col);
+    }
+    s.fill_tri([8.0, 3.8], [4.8, 8.0], [11.2, 8.0], c.cyber);
+    s.fill_tri([8.0, 12.2], [4.8, 8.0], [11.2, 8.0], c.cyber);
+    s.fill_circle(8.0, 8.0, 1.1, c.fg);
+}
+
+fn draw_open_keyframes(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Chamfered sheet + glowing cyan keyframe diamond foreground badge
+    draw_chamfer_sheet(
+        s,
+        [2.0, 2.0, 10.6, 12.2],
+        2.2,
+        c.panel_fill,
+        c.fg,
+        c.cyber_fill,
+    );
+    s.line(3.8, 6.2, 7.0, 6.2, 1.0, c.muted);
+    s.fill_tri([11.2, 6.4], [7.6, 10.4], [14.8, 10.4], c.cyber);
+    s.fill_tri([11.2, 14.4], [7.6, 10.4], [14.8, 10.4], c.cyber_fill);
+    s.line(11.2, 6.4, 14.6, 10.4, 0.9, c.fg);
+    s.line(14.6, 10.4, 11.2, 14.4, 0.9, c.fg);
+}
+
+fn draw_save_keyframes(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Upper diamond keyframe + downward cyan save arrow into slot
+    s.fill_tri([5.8, 2.4], [2.4, 6.0], [9.2, 6.0], c.fg);
+    s.fill_tri([5.8, 9.6], [2.4, 6.0], [9.2, 6.0], c.cyber_fill);
+    s.line(11.8, 3.0, 11.8, 9.6, 1.35, c.cyber);
+    s.fill_tri([11.8, 11.6], [9.4, 8.4], [14.2, 8.4], c.cyber);
+    s.fill_rect(2.2, 12.2, 13.8, 14.2, 0.5, c.panel_fill);
+    s.stroke_rect(2.2, 12.2, 13.8, 14.2, 0.5, 1.0, c.fg);
+}
+
+fn draw_check_frame_accuracy(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Film caliper brackets + center frame cell + bold cyan calibration check
+    draw_hud_brackets(s, [1.8, 2.2, 14.2, 13.8], 2.6, 1.1, c.fg);
+    s.fill_rect(3.6, 4.0, 12.4, 12.0, 0.7, c.cyber_fill);
+    s.line(4.8, 8.2, 7.2, 10.8, 1.45, c.cyber);
+    s.line(7.2, 10.8, 11.6, 5.2, 1.45, c.cyber);
+    s.fill_circle(11.6, 5.2, 0.95, c.fg);
+}
+
+fn draw_check_ycbcr_matrix(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Tri-channel Y/Cb/Cr colorimetry prism nodes + matrix grid links
+    s.line(8.0, 4.0, 4.2, 11.4, 1.15, c.muted);
+    s.line(8.0, 4.0, 11.8, 11.4, 1.15, c.muted);
+    s.line(4.2, 11.4, 11.8, 11.4, 1.15, c.muted);
+    s.fill_circle(8.0, 4.0, 2.2, c.fg);
+    s.fill_circle(4.2, 11.4, 2.2, c.cyber);
+    s.fill_circle(11.8, 11.4, 2.2, c.warn);
+    s.stroke_circle(8.0, 4.0, 2.2, 0.85, c.cyber);
+}
+
+fn draw_detach_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Base dock window bottom-left + floating popped-out cyan frame top-right
+    s.fill_rect(1.8, 6.2, 9.8, 14.0, 0.8, c.panel_fill);
+    s.stroke_rect(1.8, 6.2, 9.8, 14.0, 0.8, 1.05, c.muted);
+    s.fill_rect(6.2, 2.0, 14.2, 9.2, 0.8, c.cyber_fill);
+    s.stroke_rect(6.2, 2.0, 14.2, 9.2, 0.8, 1.15, c.cyber);
+    s.line(4.2, 11.6, 10.8, 5.0, 1.35, c.fg);
+    s.fill_tri([12.2, 3.6], [8.6, 3.8], [12.0, 7.2], c.cyber);
+}
+
+fn draw_override_ar(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Outer wide 16:9 box crossed by highlighted tall/4:3 proportion frame
+    s.stroke_rect(1.8, 4.4, 14.2, 11.6, 0.7, 1.05, c.fg);
+    s.fill_rect(4.4, 2.2, 11.6, 13.8, 0.7, c.cyber_fill);
+    s.stroke_rect(4.4, 2.2, 11.6, 13.8, 0.7, 1.1, c.cyber);
+    s.fill_circle(8.0, 8.0, 1.1, c.fg);
+}
+
+fn draw_overscan_mask(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Outer frame + concentric action/title-safe HUD overscan zone
+    s.stroke_rect(1.8, 2.6, 14.2, 13.4, 0.8, 1.1, c.fg);
+    s.fill_rect(4.2, 4.8, 11.8, 11.2, 0.5, c.cyber_fill);
+    s.stroke_rect(4.2, 4.8, 11.8, 11.2, 0.5, 1.0, c.cyber);
+    draw_hud_brackets(s, [3.0, 3.6, 13.0, 12.4], 1.8, 0.85, c.muted);
+}
+
+fn draw_hdr_mode(s: &mut IconSlot<'_>, c: &IconColors) {
+    // High-dynamic-range luminance star & wide-gamut outer aura
+    s.fill_circle(8.0, 8.0, 2.6, c.cyber);
+    s.stroke_circle(8.0, 8.0, 4.6, 1.05, c.warn);
+    for angle in [0.0, FRAC_PI_4, FRAC_PI_2, 3.0 * FRAC_PI_4] {
+        let (sin_a, cos_a) = angle.sin_cos();
+        s.line(
+            8.0 - cos_a * 6.4,
+            8.0 - sin_a * 6.4,
+            8.0 + cos_a * 6.4,
+            8.0 + sin_a * 6.4,
+            1.1,
+            c.fg,
+        );
+    }
+    s.fill_circle(8.0, 8.0, 1.5, c.cyber);
+}
+
+fn draw_deinterlaced(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Left comb scanlines resolving across center divider into smooth progressive field
+    for y in [3.4, 5.8, 8.2, 10.6, 13.0] {
+        s.line(2.0, y, 7.2, y, 1.15, c.fg);
+    }
+    s.line(8.0, 2.4, 8.0, 13.6, 1.2, c.cyber);
+    s.fill_rect(9.0, 3.2, 14.0, 12.8, 0.7, c.cyber_fill);
+    s.stroke_rect(9.0, 3.2, 14.0, 12.8, 0.7, 1.05, c.cyber);
+    s.line(10.2, 10.6, 12.8, 5.4, 1.2, c.fg);
+}
+
+fn draw_align_subtitle_to_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Upper video frame viewport + aligned glowing subtitle bar flush underneath
+    s.fill_rect(2.2, 2.2, 13.8, 9.4, 0.8, c.panel_fill);
+    s.stroke_rect(2.2, 2.2, 13.8, 9.4, 0.8, 1.05, c.fg);
+    s.line(8.0, 9.4, 8.0, 11.4, 1.2, c.cyber);
+    s.fill_rect(2.8, 11.4, 13.2, 14.0, 0.6, c.cyber_fill);
+    s.stroke_rect(2.8, 11.4, 13.2, 14.0, 0.6, 1.1, c.cyber);
+}
+
+fn draw_open_audio(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Folder backplate + glowing stereo waveform bars inside open audio frame
+    s.fill_rect(1.8, 4.4, 14.2, 13.4, 0.9, c.panel_fill);
+    s.stroke_rect(1.8, 4.4, 14.2, 13.4, 0.9, 1.05, c.fg);
+    s.fill_rect(2.2, 2.6, 7.6, 4.6, 0.6, c.cyber_fill);
+    s.stroke_rect(2.2, 2.6, 7.6, 4.6, 0.6, 1.0, c.cyber);
+    for (x, h) in [(4.8, 2.6), (7.0, 4.6), (9.2, 3.4), (11.4, 2.2)] {
+        s.line(x, 8.9 - h * 0.5, x, 8.9 + h * 0.5, 1.25, c.cyber);
+    }
+}
+
+fn draw_open_audio_from_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Upper video reel + downward arrow extracting cyan audio waveform bar
+    s.fill_rect(2.0, 2.0, 14.0, 8.4, 0.8, c.panel_fill);
+    s.stroke_rect(2.0, 2.0, 14.0, 8.4, 0.8, 1.05, c.fg);
+    s.fill_tri([6.4, 3.6], [10.4, 5.2], [6.4, 6.8], c.fg);
+    s.line(8.0, 8.6, 8.0, 11.2, 1.15, c.cyber);
+    s.line(3.2, 12.6, 12.8, 12.6, 1.0, c.muted);
+    for (x, dy) in [(4.6, 1.8), (6.8, 2.6), (9.2, 2.6), (11.4, 1.6)] {
+        s.line(x, 12.6 - dy, x, 12.6 + dy, 1.2, c.cyber);
+    }
+}
+
+fn draw_close_audio(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Audio speaker silhouette + crisp error X eject badge
+    s.fill_rect(2.0, 6.0, 4.6, 10.0, 0.5, c.panel_fill);
+    s.stroke_rect(2.0, 6.0, 4.6, 10.0, 0.5, 1.0, c.fg);
+    s.fill_tri([4.6, 6.0], [8.2, 3.2], [8.2, 12.8], c.fg);
+    s.fill_tri([4.6, 10.0], [4.6, 6.0], [8.2, 12.8], c.fg);
+    s.fill_circle(11.8, 8.0, 3.1, c.err_fill);
+    s.stroke_circle(11.8, 8.0, 3.1, 1.0, c.err);
+    s.line(10.5, 6.7, 13.1, 9.3, 1.15, c.err);
+    s.line(13.1, 6.7, 10.5, 9.3, 1.15, c.err);
+}
+
+fn draw_audio_track(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Stacked multi-channel timeline strips with highlighted active audio lane
+    s.stroke_rect(2.2, 2.6, 13.8, 5.4, 0.6, 1.0, c.muted);
+    s.fill_rect(2.2, 6.6, 13.8, 9.8, 0.6, c.cyber_fill);
+    s.stroke_rect(2.2, 6.6, 13.8, 9.8, 0.6, 1.15, c.cyber);
+    s.line(4.4, 8.2, 11.6, 8.2, 1.2, c.fg);
+    s.stroke_rect(2.2, 11.0, 13.8, 13.8, 0.6, 1.0, c.muted);
+}
+
+fn draw_blank_audio(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Oscilloscope HUD frame with flat zero-amplitude center silence trace
+    s.fill_rect(2.0, 3.4, 14.0, 12.6, 0.9, c.panel_fill);
+    s.stroke_rect(2.0, 3.4, 14.0, 12.6, 0.9, 1.05, c.fg);
+    s.line(3.2, 8.0, 12.8, 8.0, 1.25, c.cyber);
+    s.fill_circle(8.0, 8.0, 1.35, c.muted);
+}
+
+fn draw_noise_audio(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Dense irregular stochastic waveform spikes inside oscilloscope HUD frame
+    s.fill_rect(2.0, 3.4, 14.0, 12.6, 0.9, c.panel_fill);
+    s.stroke_rect(2.0, 3.4, 14.0, 12.6, 0.9, 1.05, c.fg);
+    for (i, &(x, amp)) in [
+        (3.8, 3.2),
+        (5.5, 1.4),
+        (7.2, 3.6),
+        (8.9, 2.1),
+        (10.6, 3.4),
+        (12.2, 1.8),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let col = if i % 2 == 0 { c.cyber } else { c.warn };
+        s.line(x, 8.0 - amp, x, 8.0 + amp, 1.15, col);
+    }
+}
+
+fn draw_audio_equalizer(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Three vertical graphic EQ slider rails with staggered HUD fader caps
+    for &(x, knob_y, accent) in &[
+        (4.2, 5.6, c.cyber),
+        (8.0, 10.2, c.warn),
+        (11.8, 6.8, c.cyber),
+    ] {
+        s.line(x, 2.6, x, 13.4, 1.1, c.muted);
+        s.fill_rect(x - 1.6, knob_y - 1.4, x + 1.6, knob_y + 1.4, 0.5, accent);
+        s.stroke_rect(x - 1.6, knob_y - 1.4, x + 1.6, knob_y + 1.4, 0.5, 0.9, c.fg);
+    }
+}
+
+fn draw_speed_up(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Twin forward chevron triangles + HUD tempo rail
+    draw_hud_brackets(s, [1.8, 2.6, 14.2, 13.4], 2.0, 0.9, c.muted);
+    s.fill_tri([3.2, 4.4], [8.0, 8.0], [3.2, 11.6], c.fg);
+    s.fill_tri([8.0, 4.4], [12.8, 8.0], [8.0, 11.6], c.cyber);
+}
+
+fn draw_speed_down(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Twin left/decelerating chevrons + warm telemetry frame
+    draw_hud_brackets(s, [1.8, 2.6, 14.2, 13.4], 2.0, 0.9, c.muted);
+    s.fill_tri([8.0, 4.4], [3.2, 8.0], [8.0, 11.6], c.warn);
+    s.fill_tri([12.8, 4.4], [8.0, 8.0], [12.8, 11.6], c.fg);
 }
 
 #[cfg(test)]

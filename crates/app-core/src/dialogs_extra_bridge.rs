@@ -39,6 +39,35 @@ pub fn apply_ycbcr_matrix(app: &mut EditorApp, matrix: YCbCrMatrix) -> Result<()
     Ok(())
 }
 
+fn resolve_track_codec(app: &EditorApp, tech_codec: String) -> String {
+    if !tech_codec.is_empty() {
+        return tech_codec;
+    }
+    let track_codec = app.shell.active_video_track.and_then(|active_idx| {
+        app.shell
+            .video_tracks
+            .iter()
+            .find(|(idx, _)| *idx == active_idx)
+            .map(|(_, lbl)| lbl.as_str())
+    });
+    if let Some(lbl) = track_codec {
+        lbl.rsplit_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .unwrap_or("N/A")
+            .to_owned()
+    } else {
+        "N/A".to_owned()
+    }
+}
+
+fn non_empty_owned(primary: String, fallback: &str) -> String {
+    if primary.is_empty() {
+        fallback.to_owned()
+    } else {
+        primary
+    }
+}
+
 /// Populates `app.shell.video_details` from the currently attached `VideoProvider`.
 pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     let w = app.video.width();
@@ -55,32 +84,66 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     } else {
         24_000.0 / 1_001.0
     };
-    let source_name = app
-        .video_path
-        .as_deref()
-        .and_then(Path::file_name)
-        .and_then(|s| s.to_str())
-        .map_or_else(
-            || {
-                if app.video.needs_host_subtitle_compositing() {
-                    format!("Dummy ({w}x{h})")
-                } else {
-                    "Loaded Video".to_owned()
-                }
-            },
-            str::to_owned,
-        );
+    let source_name = app.video_path.as_deref().map_or_else(
+        || {
+            if app.video.needs_host_subtitle_compositing() {
+                format!("Dummy ({w}x{h})")
+            } else {
+                "Loaded Video".to_owned()
+            }
+        },
+        |p| p.display().to_string(),
+    );
     let matrix = VideoDetailsInfo::infer_matrix_from_dimensions(w, h);
+    let props = script_props::ScriptProperties::from_script(app.shell.doc.script());
+    let tech = app.video.technical_details().unwrap_or_default();
+    let codec_name = resolve_track_codec(app, tech.codec_name);
+    let actual_color_matrix = non_empty_owned(tech.actual_color_matrix, matrix.as_str());
+    let forced_color_matrix = props
+        .ycbcr_matrix
+        .filter(|m| *m != YCbCrMatrix::None)
+        .map_or_else(|| actual_color_matrix.clone(), |m| m.as_str().to_owned());
+    let actual_color_range = non_empty_owned(tech.actual_color_range, "Limited");
+    let forced_color_range = actual_color_range.clone();
+    let default_decoder = if app.video.needs_host_subtitle_compositing() {
+        "Dummy Video"
+    } else {
+        "FFmpegSource"
+    };
+    let decoder_name = if tech.decoder_name.is_empty() {
+        default_decoder.to_owned()
+    } else {
+        tech.decoder_name.to_owned()
+    };
+    let pixel_format = non_empty_owned(tech.pixel_format, "N/A");
+    let default_primaries = format!("ITU-R ({})", matrix.as_str());
+    let color_primaries_transfer =
+        non_empty_owned(tech.color_primaries_transfer, &default_primaries);
+    let hdr_mode_label = match app.shell.settings.video.hdr_mode {
+        settings::HdrDisplayMode::Auto => "Auto",
+        settings::HdrDisplayMode::HdrPassthrough => "HDR Passthrough",
+        settings::HdrDisplayMode::ToneMapSdr => "Tone-map to SDR",
+    }
+    .to_owned();
     app.shell.video_details = VideoDetailsInfo {
         source_name,
         width: w,
         height: h,
         frame_count: frames,
         duration_ms,
-        fps_label: format!("{fps:.3} fps"),
+        fps_label: format!("{fps:.3}"),
         keyframe_count: app.video.keyframes().len(),
-        color_space: format!("ITU-R ({})", matrix.as_str()),
+        color_space: default_primaries,
         ycbcr_matrix: matrix,
+        actual_color_matrix,
+        forced_color_matrix,
+        actual_color_range,
+        forced_color_range,
+        decoder_name,
+        codec_name,
+        pixel_format,
+        color_primaries_transfer,
+        hdr_mode_label,
     };
 }
 

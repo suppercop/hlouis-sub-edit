@@ -1,9 +1,10 @@
-//! Aegisub Video Details dialog (`Video -> Video Details...`) displaying resolution, aspect
-//! ratio, frame count, duration, FPS/VFR status, keyframes, and YCbCr colour space.
+//! Aegisub Video Details dialog (`Video -> Show Video Details`) displaying the 9 core
+//! Aegisub properties in selectable read-only boxes plus technical stream diagnostics.
 
-use egui::{Grid, RichText, Ui};
+use egui::{Grid, TextEdit, Ui};
 use i18n_catalog::Catalog;
 use script_props::YCbCrMatrix;
+use std::fmt::Write as _;
 
 /// Read-only video metadata snapshot shown in the Video Details dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +18,15 @@ pub struct VideoDetailsInfo {
     pub keyframe_count: usize,
     pub color_space: String,
     pub ycbcr_matrix: YCbCrMatrix,
+    pub actual_color_matrix: String,
+    pub forced_color_matrix: String,
+    pub actual_color_range: String,
+    pub forced_color_range: String,
+    pub decoder_name: String,
+    pub codec_name: String,
+    pub pixel_format: String,
+    pub color_primaries_transfer: String,
+    pub hdr_mode_label: String,
 }
 
 impl Default for VideoDetailsInfo {
@@ -27,10 +37,19 @@ impl Default for VideoDetailsInfo {
             height: 1080,
             frame_count: 24_000,
             duration_ms: 1_001_000,
-            fps_label: "23.976 fps (CFR 24000/1001)".to_owned(),
+            fps_label: "23.976".to_owned(),
             keyframe_count: 1000,
             color_space: "BT.709 (TV.709)".to_owned(),
             ycbcr_matrix: YCbCrMatrix::Tv709,
+            actual_color_matrix: "BT.709".to_owned(),
+            forced_color_matrix: "BT.709".to_owned(),
+            actual_color_range: "Limited".to_owned(),
+            forced_color_range: "Limited".to_owned(),
+            decoder_name: "BestSource".to_owned(),
+            codec_name: "N/A".to_owned(),
+            pixel_format: "N/A".to_owned(),
+            color_primaries_transfer: "BT.709 / BT.709".to_owned(),
+            hdr_mode_label: "Auto".to_owned(),
         }
     }
 }
@@ -44,6 +63,18 @@ impl VideoDetailsInfo {
         } else {
             YCbCrMatrix::Tv601
         }
+    }
+
+    /// Formats the reduced integer aspect ratio (e.g. `"16:9"`).
+    #[must_use]
+    pub fn short_aspect_label(&self) -> String {
+        if self.width == 0 || self.height == 0 {
+            return "N/A".to_owned();
+        }
+        let g = gcd(self.width, self.height).max(1);
+        let rw = self.width / g;
+        let rh = self.height / g;
+        format!("{rw}:{rh}")
     }
 
     /// Formats the reduced integer aspect ratio and decimal ratio (e.g. `"16:9 (1.778)"`).
@@ -70,6 +101,18 @@ impl VideoDetailsInfo {
         let s = total_s % 60;
         format!("{h:02}:{m:02}:{s:02}.{rem_ms:03}")
     }
+
+    /// Formats total duration in Aegisub Video Details style (`H:MM:SS.mmm`).
+    #[must_use]
+    pub fn short_duration_label(&self) -> String {
+        let ms = self.duration_ms.max(0).cast_unsigned();
+        let total_s = ms / 1_000;
+        let rem_ms = ms % 1_000;
+        let h = total_s / 3_600;
+        let m = (total_s % 3_600) / 60;
+        let s = total_s % 60;
+        format!("{h}:{m:02}:{s:02}.{rem_ms:03}")
+    }
 }
 
 const fn gcd(mut a: u32, mut b: u32) -> u32 {
@@ -81,113 +124,292 @@ const fn gcd(mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-/// Renders the Video Details dialog into `ui`. Returns `true` when Close is clicked.
-pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalog) -> bool {
-    ui.label(
-        RichText::new(
-            catalog
-                .get("dlg-vdetails-heading")
-                .unwrap_or("Loaded Video Properties"),
+fn readonly_detail_row(ui: &mut Ui, label: &str, value: &str, field_w: f32) {
+    let lbl = ui.label(label);
+    let mut ro = value;
+    ui.add(
+        TextEdit::singleline(&mut ro)
+            .desired_width(field_w)
+            .clip_text(true),
+    )
+    .labelled_by(lbl.id);
+    ui.end_row();
+}
+
+fn non_empty_or<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
+    if primary.is_empty() {
+        fallback
+    } else {
+        primary
+    }
+}
+
+fn format_resolution_label(info: &VideoDetailsInfo) -> String {
+    if info.width > 0 && info.height > 0 {
+        let g = gcd(info.width, info.height).max(1);
+        format!(
+            "{}x{} ({}:{})",
+            info.width,
+            info.height,
+            info.width / g,
+            info.height / g
         )
-        .strong(),
-    );
-    ui.separator();
+    } else {
+        "N/A".to_owned()
+    }
+}
 
-    Grid::new("hlouis_video_details_grid")
+fn format_length_label(info: &VideoDetailsInfo, catalog: &Catalog) -> String {
+    let frames_str = info.frame_count.to_string();
+    let dur_str = info.short_duration_label();
+    let mut length_buf = String::with_capacity(40);
+    if !catalog.format_into(
+        "dlg-vdetails-frames-value",
+        &[("frames", &frames_str), ("duration", &dur_str)],
+        &mut length_buf,
+    ) {
+        let _ = write!(length_buf, "{frames_str} frames ({dur_str})");
+    }
+    length_buf
+}
+
+fn paint_video_details_core_group(
+    ui: &mut Ui,
+    info: &VideoDetailsInfo,
+    catalog: &Catalog,
+    field_w: f32,
+) {
+    let res_buf = format_resolution_label(info);
+    let length_buf = format_length_label(info, catalog);
+    let actual_matrix = non_empty_or(&info.actual_color_matrix, info.ycbcr_matrix.as_str());
+    let forced_matrix = non_empty_or(&info.forced_color_matrix, actual_matrix);
+    let actual_range = non_empty_or(&info.actual_color_range, "Limited");
+    let forced_range = non_empty_or(&info.forced_color_range, actual_range);
+    let decoder = non_empty_or(&info.decoder_name, "N/A");
+
+    let rows = [
+        (
+            "dlg-vdetails-filename",
+            "File name:",
+            info.source_name.as_str(),
+        ),
+        ("dlg-vdetails-fps", "FPS:", info.fps_label.as_str()),
+        ("dlg-vdetails-resolution", "Resolution:", res_buf.as_str()),
+        ("dlg-vdetails-length", "Length:", length_buf.as_str()),
+        (
+            "dlg-vdetails-actual-matrix",
+            "Actual color matrix:",
+            actual_matrix,
+        ),
+        (
+            "dlg-vdetails-forced-matrix",
+            "Forced color matrix:",
+            forced_matrix,
+        ),
+        (
+            "dlg-vdetails-actual-range",
+            "Actual color range:",
+            actual_range,
+        ),
+        (
+            "dlg-vdetails-forced-range",
+            "Forced color range:",
+            forced_range,
+        ),
+        ("dlg-vdetails-decoder", "Decoder:", decoder),
+    ];
+
+    Grid::new("hlouis_video_details_core_grid")
         .num_columns(2)
-        .spacing([14.0, 6.0])
-        .striped(true)
+        .spacing([10.0, 5.0])
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(catalog.get("dlg-vdetails-source").unwrap_or("Source:")).strong(),
-            );
-            ui.label(&info.source_name);
-            ui.end_row();
-
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-vdetails-resolution")
-                        .unwrap_or("Resolution:"),
-                )
-                .strong(),
-            );
-            ui.label(format!("{} x {}", info.width, info.height));
-            ui.end_row();
-
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-vdetails-aspect-ratio")
-                        .unwrap_or("Aspect Ratio:"),
-                )
-                .strong(),
-            );
-            ui.label(info.aspect_ratio_label());
-            ui.end_row();
-
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-vdetails-framerate")
-                        .unwrap_or("Frame Rate:"),
-                )
-                .strong(),
-            );
-            ui.label(&info.fps_label);
-            ui.end_row();
-
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-vdetails-frames-duration")
-                        .unwrap_or("Frames / Duration:"),
-                )
-                .strong(),
-            );
-            let frames_str = info.frame_count.to_string();
-            let dur_str = info.duration_label();
-            let mut frames_line = String::new();
-            if !catalog.format_into(
-                "dlg-vdetails-frames-value",
-                &[("frames", &frames_str), ("duration", &dur_str)],
-                &mut frames_line,
-            ) {
-                frames_line = format!("{frames_str} frames ({dur_str})");
+            for (key, fallback, value) in rows {
+                readonly_detail_row(ui, catalog.get(key).unwrap_or(fallback), value, field_w);
             }
-            ui.label(frames_line);
-            ui.end_row();
-
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-vdetails-keyframes")
-                        .unwrap_or("Keyframes:"),
-                )
-                .strong(),
-            );
-            ui.label(format!("{}", info.keyframe_count));
-            ui.end_row();
-
-            ui.label(
-                RichText::new(
-                    catalog
-                        .get("dlg-vdetails-color-space")
-                        .unwrap_or("Colour Space:"),
-                )
-                .strong(),
-            );
-            ui.label(&info.color_space);
-            ui.end_row();
-
-            ui.label(
-                RichText::new(catalog.get("dlg-vdetails-ycbcr").unwrap_or("YCbCr Matrix:"))
-                    .strong(),
-            );
-            ui.label(info.ycbcr_matrix.as_str());
-            ui.end_row();
         });
+}
 
-    let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-    ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0]
+fn paint_video_details_tech_group(
+    ui: &mut Ui,
+    info: &VideoDetailsInfo,
+    catalog: &Catalog,
+    field_w: f32,
+) {
+    let mut kf_buf = String::with_capacity(24);
+    if info.keyframe_count == 0 {
+        kf_buf.push_str(catalog.get("dlg-vdetails-kf-none").unwrap_or("None"));
+    } else {
+        let kf_str = info.keyframe_count.to_string();
+        if !catalog.format_into(
+            "dlg-vdetails-kf-summary",
+            &[("count", &kf_str)],
+            &mut kf_buf,
+        ) {
+            let _ = write!(kf_buf, "{kf_str} keyframes");
+        }
+    }
+    let primaries_transfer = if info.color_primaries_transfer.is_empty() {
+        info.color_space.as_str()
+    } else {
+        info.color_primaries_transfer.as_str()
+    };
+    Grid::new("hlouis_video_details_tech_grid")
+        .num_columns(2)
+        .spacing([10.0, 5.0])
+        .show(ui, |ui| {
+            readonly_detail_row(
+                ui,
+                catalog.get("dlg-vdetails-codec").unwrap_or("Codec:"),
+                if info.codec_name.is_empty() {
+                    "N/A"
+                } else {
+                    &info.codec_name
+                },
+                field_w,
+            );
+            readonly_detail_row(
+                ui,
+                catalog
+                    .get("dlg-vdetails-pixel-format")
+                    .unwrap_or("Pixel format:"),
+                if info.pixel_format.is_empty() {
+                    "N/A"
+                } else {
+                    &info.pixel_format
+                },
+                field_w,
+            );
+            readonly_detail_row(
+                ui,
+                catalog
+                    .get("dlg-vdetails-color-transfer")
+                    .unwrap_or("Color primaries / transfer:"),
+                primaries_transfer,
+                field_w,
+            );
+            readonly_detail_row(
+                ui,
+                catalog.get("dlg-vdetails-hdr").unwrap_or("HDR mode:"),
+                if info.hdr_mode_label.is_empty() {
+                    "Auto"
+                } else {
+                    &info.hdr_mode_label
+                },
+                field_w,
+            );
+            readonly_detail_row(
+                ui,
+                catalog
+                    .get("dlg-vdetails-keyframes")
+                    .unwrap_or("Keyframes:"),
+                &kf_buf,
+                field_w,
+            );
+        });
+}
+
+/// Renders the Video Details dialog into `ui`. Returns `true` when `OK` is clicked or Escape/Enter pressed.
+pub fn show_video_details(ui: &mut Ui, info: &VideoDetailsInfo, catalog: &Catalog) -> bool {
+    let field_w = (ui.available_width() - 165.0).max(180.0);
+
+    let video_title = catalog.get("dlg-vdetails-group-video").unwrap_or("Video");
+    ui_theme::titled_group_box(ui, video_title, |ui| {
+        paint_video_details_core_group(ui, info, catalog, field_w);
+    });
+
+    ui.add_space(6.0);
+    let tech_title = catalog
+        .get("dlg-vdetails-group-tech")
+        .unwrap_or("Technical Details");
+    ui_theme::titled_group_box(ui, tech_title, |ui| {
+        paint_video_details_tech_group(ui, info, catalog, field_w);
+    });
+
+    ui.add_space(6.0);
+    let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+    ui_theme::dialog_footer_buttons(ui, [(ok_lbl, true, true)])[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use i18n_catalog::Locale;
+
+    #[test]
+    fn video_details_renders_nine_aegisub_fields_and_ok_footer() {
+        let info = VideoDetailsInfo {
+            source_name: "sample_clip.mkv".to_owned(),
+            width: 1920,
+            height: 1080,
+            frame_count: 35751,
+            duration_ms: 1_491_073,
+            fps_label: "23.976".to_owned(),
+            keyframe_count: 312,
+            color_space: "BT.709 (TV.709)".to_owned(),
+            ycbcr_matrix: YCbCrMatrix::Tv709,
+            actual_color_matrix: "BT.709".to_owned(),
+            forced_color_matrix: "BT.709".to_owned(),
+            actual_color_range: "Limited".to_owned(),
+            forced_color_range: "Limited".to_owned(),
+            decoder_name: "BestSource".to_owned(),
+            codec_name: "hevc".to_owned(),
+            pixel_format: "yuv420p10le".to_owned(),
+            color_primaries_transfer: "BT.709 / BT.709".to_owned(),
+            hdr_mode_label: "Auto".to_owned(),
+        };
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let closed_ui = closed.clone();
+        let mut harness = Harness::builder()
+            .with_size(egui::Vec2::new(500.0, 520.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                if show_video_details(ui, &info, &cat) {
+                    closed_ui.set(true);
+                }
+            });
+        harness.run();
+
+        for expected_lbl in [
+            "File name:",
+            "FPS:",
+            "Resolution:",
+            "Length:",
+            "Actual color matrix:",
+            "Forced color matrix:",
+            "Actual color range:",
+            "Forced color range:",
+            "Decoder:",
+            "Technical Details",
+        ] {
+            assert!(
+                harness.query_by_label(expected_lbl).is_some(),
+                "missing Video Details field/group {expected_lbl:?}"
+            );
+        }
+        assert!(
+            harness
+                .query_all_by_value("1920x1080 (16:9)")
+                .next()
+                .is_some()
+        );
+        assert!(
+            harness
+                .query_all_by_value("35751 frames (0:24:51.073)")
+                .next()
+                .is_some()
+        );
+
+        harness.get_by_label("OK").click();
+        harness.run();
+        assert!(closed.get());
+    }
 }

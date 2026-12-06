@@ -92,10 +92,12 @@ const ALL_DIALOGS: &[(ActiveDialog, &str)] = &[
     (ActiveDialog::ChooseEncoding, "Cancel"),
     (ActiveDialog::PasteOver, "Cancel"),
     (ActiveDialog::SortLines, "Cancel"),
-    (ActiveDialog::VideoDetails, "Close"),
+    (ActiveDialog::VideoDetails, "OK"),
     (ActiveDialog::DummyVideo, "Cancel"),
     (ActiveDialog::Export, "Cancel"),
     (ActiveDialog::AudioEqualizer, "Close"),
+    (ActiveDialog::ChooseAudioTrack, "Cancel"),
+    (ActiveDialog::CustomAspectRatio, "Cancel"),
 ];
 
 #[test]

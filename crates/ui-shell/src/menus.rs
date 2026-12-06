@@ -606,6 +606,42 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
         .max(120.0)
 }
 
+#[derive(Clone, Copy)]
+enum RecentMenuKind {
+    Subtitle,
+    Video,
+    Timecodes,
+    Keyframes,
+    Audio,
+}
+
+fn render_recent_entries_list(
+    ui: &mut Ui,
+    kind: RecentMenuKind,
+    entries: &[crate::file_menu_state::RecentMenuEntry],
+    empty_lbl: &str,
+    width: f32,
+) -> Option<(RecentMenuKind, PathBuf, bool)> {
+    let mut clicked = None;
+    ui.set_min_width(width);
+    ui.set_max_width(width);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    if entries.is_empty() {
+        let _ = styled_menu_item_w(ui, None, None, empty_lbl, "", false, width);
+    } else {
+        for entry in entries {
+            if styled_menu_item_w(ui, None, None, &entry.label, "", entry.exists, width)
+                .on_hover_text(entry.path.to_string_lossy().as_ref())
+                .clicked()
+            {
+                clicked = Some((kind, entry.path.clone(), entry.exists));
+                ui.close();
+            }
+        }
+    }
+    clicked
+}
+
 impl AppShell {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn show_menu_bar(
@@ -625,7 +661,7 @@ impl AppShell {
             let mut cmd_to_run: Option<&'static str> = None;
             let mut chosen_auto_macro: Option<String> = None;
             let mut auto_menu_open = false;
-            let mut recent_clicked: Option<(PathBuf, bool)> = None;
+            let mut recent_clicked: Option<(RecentMenuKind, PathBuf, bool)> = None;
             let mut next_help: Option<HelpTopic> = None;
             let btn_rects = self.menu_bar_btn_rects;
             let popup_margin_h =
@@ -635,9 +671,12 @@ impl AppShell {
             let file_w = (auto_mid_x - file_btn_left).max(210.0);
             let file_inner_w = (file_w - popup_margin_h).max(180.0);
             let help_right_x = btn_rects[8].map_or(file_btn_left + 290.0, |r| r.right());
+            let edit_box_comment_right_x = self.editbox.comment_label_right_x.unwrap_or(help_right_x);
             let edit_inner_w = file_inner_w;
             let sub_inner_w = file_inner_w;
             let timing_inner_w = file_inner_w;
+            let video_inner_w = file_inner_w;
+            let audio_inner_w = file_inner_w;
 
             // 1. FILE MENU (Exact 14 items matching FILE-MENU-SPEC)
             self.menu_bar_btn_rects[0] = Some(
@@ -818,36 +857,19 @@ impl AppShell {
                                 .default_video_pane_right_x
                                 .unwrap_or(auto_mid_x + 220.0);
                             let recent_w = flush_submenu_inner_w(ui, def_right_x, 180.0);
-                            ui.set_min_width(recent_w);
-                            ui.set_max_width(recent_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
                             let entries = self.file_menu.build_recent_entries();
-                            if entries.is_empty() {
-                                let empty_lbl = self
-                                    .catalog
-                                    .get("menu-file-recent-empty")
-                                    .unwrap_or("(No recent files)");
-                                let _ = styled_menu_item_w(
-                                    ui, None, None, empty_lbl, "", false, recent_w,
-                                );
-                            } else {
-                                for entry in entries {
-                                    if styled_menu_item_w(
-                                        ui,
-                                        None,
-                                        None,
-                                        &entry.label,
-                                        "",
-                                        entry.exists,
-                                        recent_w,
-                                    )
-                                    .on_hover_text(entry.path.to_string_lossy().as_ref())
-                                    .clicked()
-                                    {
-                                        recent_clicked = Some((entry.path, entry.exists));
-                                        ui.close();
-                                    }
-                                }
+                            let empty_lbl = self
+                                .catalog
+                                .get("menu-file-recent-empty")
+                                .unwrap_or("(No recent files)");
+                            if let Some(hit) = render_recent_entries_list(
+                                ui,
+                                RecentMenuKind::Subtitle,
+                                &entries,
+                                empty_lbl,
+                                recent_w,
+                            ) {
+                                recent_clicked = Some(hit);
                             }
                         },
                     );
@@ -1932,48 +1954,144 @@ impl AppShell {
                 .rect,
             );
 
-            // 5. VIDEO MENU
+            // 5. VIDEO MENU (6 groups, 21 top-level items, matching VIDEO-MENU-SPEC)
             self.menu_bar_btn_rects[4] = Some(
                 ui.menu_button(self.cached_menu_labels.title(4), |ui| {
-                    ui.set_min_width(255.0);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let has_video = self.playback.is_some();
+                    ui.set_min_width(video_inner_w);
+                    ui.set_max_width(video_inner_w);
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let pal = Arc::clone(&self.cached_palette);
+                    let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
+                    let has_video = self.has_loaded_video() || self.playback.is_some();
+                    let has_active = self.doc.active_line().is_some();
+                    let empty_recent_lbl = self
+                        .catalog
+                        .get("menu-file-recent-empty")
+                        .unwrap_or("(No recent files)");
 
+                    // Group 1: Open Video, Close Video, Recent >, Use Dummy Video, Show Video Details, Video Track >
                     let vopen_lbl = self.catalog.get("menu-vid-open").unwrap_or("Open Video...");
-                    if styled_menu_item(ui, None, None, vopen_lbl, "", true).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::OpenVideo),
+                        vopen_lbl,
+                        "",
+                        true,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("video/open");
                         ui.close();
                     }
+                    let vclose_lbl = self.catalog.get("menu-vid-close").unwrap_or("Close Video");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::CloseVideo),
+                        vclose_lbl,
+                        "",
+                        has_video,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("video/close");
+                        ui.close();
+                    }
+                    let vrecent_lbl = self.catalog.get("menu-vid-recent").unwrap_or("Recent");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        None,
+                        vrecent_lbl,
+                        true,
+                        Some(video_inner_w),
+                        |ui| {
+                            let def_right_x = self
+                                .default_video_pane_right_x
+                                .unwrap_or(auto_mid_x + 220.0);
+                            let recent_w = flush_submenu_inner_w(ui, def_right_x, 180.0);
+                            let entries = self.file_menu.build_recent_video_entries();
+                            if let Some(hit) = render_recent_entries_list(
+                                ui,
+                                RecentMenuKind::Video,
+                                &entries,
+                                empty_recent_lbl,
+                                recent_w,
+                            ) {
+                                recent_clicked = Some(hit);
+                            }
+                        },
+                    );
                     let vdummy_lbl = self
                         .catalog
                         .get("menu-vid-dummy")
                         .unwrap_or("Use Dummy Video...");
-                    if styled_menu_item(ui, None, None, vdummy_lbl, "", true).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::UseDummyVideo),
+                        vdummy_lbl,
+                        "",
+                        true,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("video/open/dummy");
                         ui.close();
                     }
-                    let vclose_lbl = self.catalog.get("menu-vid-close").unwrap_or("Close Video");
-                    if styled_menu_item(ui, None, None, vclose_lbl, "", true).clicked() {
-                        cmd_to_run = Some("video/close");
+                    let vdet_lbl = self
+                        .catalog
+                        .get("menu-vid-details")
+                        .unwrap_or("Show Video Details");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::ShowVideoDetails),
+                        vdet_lbl,
+                        "",
+                        has_video,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("video/details");
                         ui.close();
                     }
                     let vtrack_menu_lbl = self
                         .catalog
                         .get("menu-vid-track")
                         .unwrap_or("Video Track");
-                    styled_submenu_button(
+                    styled_submenu_button_w(
                         ui,
-                        None,
-                        None,
+                        tex_id,
+                        Some(MenuIcon::VideoTrack),
                         vtrack_menu_lbl,
                         self.video_tracks.len() > 1,
+                        Some(video_inner_w),
                         |ui| {
-                            ui.set_min_width(260.0);
+                            let track_labels: Vec<&str> =
+                                self.video_tracks.iter().map(|(_, l)| l.as_str()).collect();
+                            let sub_w = tight_submenu_inner_w(ui, &track_labels, true);
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
                             for (idx, (stream_idx, label)) in self.video_tracks.iter().enumerate() {
                                 let mut checked = self.active_video_track == Some(*stream_idx)
                                     || (self.active_video_track.is_none() && idx == 0);
-                                if styled_menu_checkbox(ui, None, None, &mut checked, label, true).0
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut checked,
+                                    label,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
                                 {
                                     self.pending_video_track_select = Some(*stream_idx);
                                     ui.close();
@@ -1984,8 +2102,19 @@ impl AppShell {
 
                     ui.separator();
 
-                    let vjump_lbl = self.catalog.get("menu-vid-jump").unwrap_or("Jump To...");
-                    if styled_menu_item(ui, None, None, vjump_lbl, "Ctrl+G", true).clicked() {
+                    // Group 2: Jump to..., Jump Video to Start, Jump Video to End
+                    let vjump_lbl = self.catalog.get("menu-vid-jump").unwrap_or("Jump to...");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::JumpTo),
+                        vjump_lbl,
+                        "Ctrl+G",
+                        has_video,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("video/jump");
                         ui.close();
                     }
@@ -1993,7 +2122,17 @@ impl AppShell {
                         .catalog
                         .get("menu-vid-jump-start")
                         .unwrap_or("Jump Video to Start");
-                    if styled_menu_item(ui, None, None, jstart_lbl, "", has_video).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        None,
+                        jstart_lbl,
+                        "Ctrl+1",
+                        has_video && has_active,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("video/jump/start");
                         ui.close();
                     }
@@ -2001,46 +2140,260 @@ impl AppShell {
                         .catalog
                         .get("menu-vid-jump-end")
                         .unwrap_or("Jump Video to End");
-                    if styled_menu_item(ui, None, None, jend_lbl, "", has_video).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        None,
+                        jend_lbl,
+                        "Ctrl+2",
+                        has_video && has_active,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("video/jump/end");
-                        ui.close();
-                    }
-                    let mut vauto_chk = self.video.auto_scroll_video;
-                    let vauto_lbl = self
-                        .catalog
-                        .get("menu-vid-autoscroll")
-                        .unwrap_or("Auto-Scroll Video");
-                    if styled_menu_checkbox(ui, None, None, &mut vauto_chk, vauto_lbl, true).0 {
-                        cmd_to_run = Some("video/opt/autoscroll");
                         ui.close();
                     }
 
                     ui.separator();
 
-                    let vdet_lbl = self
+                    // Group 3: Timecodes >, Keyframes >, Check Frame Accuracy..., Check YCbCr Matrix...
+                    let tc_menu_lbl = self
                         .catalog
-                        .get("menu-vid-details")
-                        .unwrap_or("Video Details...");
-                    if styled_menu_item(ui, None, None, vdet_lbl, "", true).clicked() {
-                        cmd_to_run = Some("video/details");
+                        .get("menu-vid-timecodes")
+                        .unwrap_or("Timecodes");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::Timecodes),
+                        tc_menu_lbl,
+                        true,
+                        Some(video_inner_w),
+                        |ui| {
+                            let tc_open_lbl = self
+                                .catalog
+                                .get("menu-vid-tc-open")
+                                .unwrap_or("Open Timecodes File...");
+                            let tc_save_lbl = self
+                                .catalog
+                                .get("menu-vid-tc-save")
+                                .unwrap_or("Save Timecodes File...");
+                            let tc_close_lbl = self
+                                .catalog
+                                .get("menu-vid-tc-close")
+                                .unwrap_or("Close Timecodes File");
+                            let sub_w = tight_submenu_inner_w(
+                                ui,
+                                &[tc_open_lbl, tc_save_lbl, tc_close_lbl, vrecent_lbl],
+                                false,
+                            );
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            if styled_menu_item_w(
+                                ui,
+                                tex_id,
+                                Some(MenuIcon::OpenTimecodes),
+                                tc_open_lbl,
+                                "",
+                                true,
+                                sub_w,
+                            )
+                            .clicked()
+                            {
+                                cmd_to_run = Some("video/timecodes/open");
+                                ui.close();
+                            }
+                            if styled_menu_item_w(
+                                ui,
+                                tex_id,
+                                Some(MenuIcon::SaveTimecodes),
+                                tc_save_lbl,
+                                "",
+                                self.loaded_timecodes.is_some(),
+                                sub_w,
+                            )
+                            .clicked()
+                            {
+                                cmd_to_run = Some("video/timecodes/save");
+                                ui.close();
+                            }
+                            if styled_menu_item_w(
+                                ui,
+                                tex_id,
+                                None,
+                                tc_close_lbl,
+                                "",
+                                self.loaded_timecodes.is_some() || self.timecodes_path.is_some(),
+                                sub_w,
+                            )
+                            .clicked()
+                            {
+                                cmd_to_run = Some("video/timecodes/close");
+                                ui.close();
+                            }
+                            styled_submenu_button_w(
+                                ui,
+                                tex_id,
+                                None,
+                                vrecent_lbl,
+                                true,
+                                Some(sub_w),
+                                |ui| {
+                                    let tc_rec_w =
+                                        flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
+                                    let entries = self.file_menu.build_recent_timecodes_entries();
+                                    if let Some(hit) = render_recent_entries_list(
+                                        ui,
+                                        RecentMenuKind::Timecodes,
+                                        &entries,
+                                        empty_recent_lbl,
+                                        tc_rec_w,
+                                    ) {
+                                        recent_clicked = Some(hit);
+                                    }
+                                },
+                            );
+                        },
+                    );
+                    let kf_menu_lbl = self
+                        .catalog
+                        .get("menu-vid-keyframes")
+                        .unwrap_or("Keyframes");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::Keyframes),
+                        kf_menu_lbl,
+                        true,
+                        Some(video_inner_w),
+                        |ui| {
+                            let kf_open_lbl = self
+                                .catalog
+                                .get("menu-vid-kf-open")
+                                .unwrap_or("Open Keyframes...");
+                            let kf_save_lbl = self
+                                .catalog
+                                .get("menu-vid-kf-save")
+                                .unwrap_or("Save Keyframes...");
+                            let kf_close_lbl = self
+                                .catalog
+                                .get("menu-vid-kf-close")
+                                .unwrap_or("Close Keyframes");
+                            let sub_w = tight_submenu_inner_w(
+                                ui,
+                                &[kf_open_lbl, kf_save_lbl, kf_close_lbl, vrecent_lbl],
+                                false,
+                            );
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            if styled_menu_item_w(
+                                ui,
+                                tex_id,
+                                Some(MenuIcon::OpenKeyframes),
+                                kf_open_lbl,
+                                "",
+                                true,
+                                sub_w,
+                            )
+                            .clicked()
+                            {
+                                cmd_to_run = Some("video/keyframes/open");
+                                ui.close();
+                            }
+                            if styled_menu_item_w(
+                                ui,
+                                tex_id,
+                                Some(MenuIcon::SaveKeyframes),
+                                kf_save_lbl,
+                                "",
+                                !self.loaded_keyframes.is_empty(),
+                                sub_w,
+                            )
+                            .clicked()
+                            {
+                                cmd_to_run = Some("video/keyframes/save");
+                                ui.close();
+                            }
+                            if styled_menu_item_w(
+                                ui,
+                                tex_id,
+                                None,
+                                kf_close_lbl,
+                                "",
+                                !self.loaded_keyframes.is_empty() || self.keyframes_path.is_some(),
+                                sub_w,
+                            )
+                            .clicked()
+                            {
+                                cmd_to_run = Some("video/keyframes/close");
+                                ui.close();
+                            }
+                            styled_submenu_button_w(
+                                ui,
+                                tex_id,
+                                None,
+                                vrecent_lbl,
+                                true,
+                                Some(sub_w),
+                                |ui| {
+                                    let kf_rec_w =
+                                        flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
+                                    let entries = self.file_menu.build_recent_keyframes_entries();
+                                    if let Some(hit) = render_recent_entries_list(
+                                        ui,
+                                        RecentMenuKind::Keyframes,
+                                        &entries,
+                                        empty_recent_lbl,
+                                        kf_rec_w,
+                                    ) {
+                                        recent_clicked = Some(hit);
+                                    }
+                                },
+                            );
+                        },
+                    );
+                    let frame_check_lbl = self
+                        .catalog
+                        .get("menu-vid-frame-check")
+                        .unwrap_or("Check Frame Accuracy...");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::CheckFrameAccuracy),
+                        frame_check_lbl,
+                        "",
+                        true,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("video/frame_check");
                         ui.close();
                     }
                     let ycbcr_lbl = self
                         .catalog
                         .get("menu-vid-ycbcr")
                         .unwrap_or("Check YCbCr Matrix...");
-                    if styled_menu_item(ui, None, None, ycbcr_lbl, "", true).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::CheckYcbcrMatrix),
+                        ycbcr_lbl,
+                        "",
+                        true,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("video/ycbcr_check");
                         ui.close();
                     }
-                    let frame_check_lbl = self
-                        .catalog
-                        .get("menu-vid-frame-check")
-                        .unwrap_or("Check Frame Accuracy...");
-                    if styled_menu_item(ui, None, None, frame_check_lbl, "", true).clicked() {
-                        cmd_to_run = Some("video/frame_check");
-                        ui.close();
-                    }
+
+                    ui.separator();
+
+                    // Group 4: Detach/Re-attach Video, Override Aspect Ratio >, Show Overscan Mask, Reset Video Pan
                     let detach_lbl = if self.layout_state.detached_video.detached {
                         self.catalog
                             .get("menu-vid-reattach")
@@ -2050,267 +2403,277 @@ impl AppShell {
                             .get("menu-vid-detach")
                             .unwrap_or("Detach Video")
                     };
-                    if styled_menu_item(ui, None, None, detach_lbl, "", true).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::DetachVideo),
+                        detach_lbl,
+                        "",
+                        true,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("video/detach");
-                        ui.close();
-                    }
-
-                    ui.separator();
-
-                    let snap_lbl = self
-                        .catalog
-                        .get("menu-vid-save-snapshot")
-                        .unwrap_or("Save Snapshot...");
-                    if styled_menu_item(ui, None, None, snap_lbl, "", has_video).clicked() {
-                        cmd_to_run = Some("video/frame/save");
-                        ui.close();
-                    }
-                    let raw_frame_lbl = self
-                        .catalog
-                        .get("menu-vid-save-raw")
-                        .unwrap_or("Save Raw Frame...");
-                    if styled_menu_item(ui, None, None, raw_frame_lbl, "", has_video).clicked() {
-                        cmd_to_run = Some("video/frame/save/raw");
                         ui.close();
                     }
                     let ar_lbl = self
                         .catalog
                         .get("menu-vid-override-ar")
                         .unwrap_or("Override Aspect Ratio");
-                    styled_submenu_button(ui, None, None, ar_lbl, true, |ui| {
-                        ui.set_min_width(195.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        for (mode, key, fb, cmd) in [
-                            (
-                                AspectRatioMode::Default,
-                                "menu-vid-ar-default",
-                                "Default",
-                                "video/opt/ar/default",
-                            ),
-                            (
-                                AspectRatioMode::Fullscreen4x3,
-                                "menu-vid-ar-full",
-                                "Fullscreen (4:3)",
-                                "video/opt/ar/full",
-                            ),
-                            (
-                                AspectRatioMode::Widescreen16x9,
-                                "menu-vid-ar-wide",
-                                "Widescreen (16:9)",
-                                "video/opt/ar/wide",
-                            ),
-                            (
-                                AspectRatioMode::Cinematic235,
-                                "menu-vid-ar-cinematic",
-                                "Cinematic (2.35:1)",
-                                "video/opt/ar/cinematic",
-                            ),
-                        ] {
-                            let mut checked = self.video.display.aspect_mode == mode;
-                            let lbl = self.catalog.get(key).unwrap_or(fb);
-                            if styled_menu_checkbox(ui, None, None, &mut checked, lbl, true).0 {
-                                cmd_to_run = Some(cmd);
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::OverrideAspectRatio),
+                        ar_lbl,
+                        true,
+                        Some(video_inner_w),
+                        |ui| {
+                            let lbl_def =
+                                self.catalog.get("menu-vid-ar-default").unwrap_or("Default");
+                            let lbl_full = self
+                                .catalog
+                                .get("menu-vid-ar-full")
+                                .unwrap_or("Fullscreen (4:3)");
+                            let lbl_wide = self
+                                .catalog
+                                .get("menu-vid-ar-wide")
+                                .unwrap_or("Widescreen (16:9)");
+                            let lbl_cin = self
+                                .catalog
+                                .get("menu-vid-ar-cinematic")
+                                .unwrap_or("Cinematic (2.35:1)");
+                            let lbl_custom =
+                                self.catalog.get("menu-vid-ar-custom").unwrap_or("Custom...");
+                            let sub_w = tight_submenu_inner_w(
+                                ui,
+                                &[lbl_def, lbl_full, lbl_wide, lbl_cin, lbl_custom],
+                                true,
+                            );
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (mode, lbl, cmd) in [
+                                (AspectRatioMode::Default, lbl_def, "video/opt/ar/default"),
+                                (AspectRatioMode::Fullscreen4x3, lbl_full, "video/opt/ar/full"),
+                                (AspectRatioMode::Widescreen16x9, lbl_wide, "video/opt/ar/wide"),
+                                (
+                                    AspectRatioMode::Cinematic235,
+                                    lbl_cin,
+                                    "video/opt/ar/cinematic",
+                                ),
+                            ] {
+                                let mut checked = self.video.display.aspect_mode == mode;
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut checked,
+                                    lbl,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
+                                {
+                                    cmd_to_run = Some(cmd);
+                                    ui.close();
+                                }
+                            }
+                            let mut custom_chk =
+                                matches!(self.video.display.aspect_mode, AspectRatioMode::Custom(_));
+                            if styled_menu_checkbox_w(
+                                ui,
+                                None,
+                                None,
+                                &mut custom_chk,
+                                lbl_custom,
+                                true,
+                                Some(sub_w),
+                            )
+                            .0
+                            {
+                                cmd_to_run = Some("video/opt/ar/custom");
                                 ui.close();
                             }
-                        }
-                    });
+                        },
+                    );
                     let mut overscan_chk = self.video.show_overscan;
                     let overscan_lbl = self
                         .catalog
                         .get("menu-vid-overscan")
                         .unwrap_or("Show Overscan Mask");
-                    if styled_menu_checkbox(ui, None, None, &mut overscan_chk, overscan_lbl, true).0
+                    if styled_menu_checkbox_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::ShowOverscanMask),
+                        &mut overscan_chk,
+                        overscan_lbl,
+                        true,
+                        Some(video_inner_w),
+                    )
+                    .0
                     {
                         cmd_to_run = Some("video/show_overscan");
                         ui.close();
                     }
+                    let pan_reset_lbl = self
+                        .catalog
+                        .get("menu-vid-pan-reset")
+                        .unwrap_or("Reset Video Pan");
+                    if styled_menu_item_w(ui, tex_id, None, pan_reset_lbl, "", true, video_inner_w)
+                        .clicked()
+                    {
+                        cmd_to_run = Some("video/pan/reset");
+                        ui.close();
+                    }
+
+                    ui.separator();
+
+                    // Group 5: HDR Mode >, Deinterlaced >
                     let hdr_lbl = self
                         .catalog
                         .get("menu-vid-hdr-mode")
                         .unwrap_or("HDR Mode");
-                    styled_submenu_button(ui, None, None, hdr_lbl, true, |ui| {
-                        ui.set_min_width(195.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        for (mode, key, fb, cmd) in [
-                            (
-                                HdrDisplayMode::Auto,
-                                "menu-vid-hdr-auto",
-                                "Auto",
-                                "video/hdr_mode/auto",
-                            ),
-                            (
-                                HdrDisplayMode::HdrPassthrough,
-                                "menu-vid-hdr-passthrough",
-                                "HDR Passthrough",
-                                "video/hdr_mode/passthrough",
-                            ),
-                            (
-                                HdrDisplayMode::ToneMapSdr,
-                                "menu-vid-hdr-tonemap",
-                                "Tone-map to SDR",
-                                "video/hdr_mode/tone_map",
-                            ),
-                        ] {
-                            let mut checked = self.settings.video.hdr_mode == mode;
-                            let lbl = self.catalog.get(key).unwrap_or(fb);
-                            if styled_menu_checkbox(ui, None, None, &mut checked, lbl, true).0 {
-                                cmd_to_run = Some(cmd);
-                                ui.close();
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::HdrMode),
+                        hdr_lbl,
+                        true,
+                        Some(video_inner_w),
+                        |ui| {
+                            let lbl_auto =
+                                self.catalog.get("menu-vid-hdr-auto").unwrap_or("Auto");
+                            let lbl_pass = self
+                                .catalog
+                                .get("menu-vid-hdr-passthrough")
+                                .unwrap_or("HDR Passthrough");
+                            let lbl_tone = self
+                                .catalog
+                                .get("menu-vid-hdr-tonemap")
+                                .unwrap_or("Tone-map to SDR");
+                            let sub_w = tight_submenu_inner_w(
+                                ui,
+                                &[lbl_auto, lbl_pass, lbl_tone],
+                                true,
+                            );
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (mode, lbl, cmd) in [
+                                (HdrDisplayMode::Auto, lbl_auto, "video/hdr_mode/auto"),
+                                (
+                                    HdrDisplayMode::HdrPassthrough,
+                                    lbl_pass,
+                                    "video/hdr_mode/passthrough",
+                                ),
+                                (
+                                    HdrDisplayMode::ToneMapSdr,
+                                    lbl_tone,
+                                    "video/hdr_mode/tone_map",
+                                ),
+                            ] {
+                                let mut checked = self.settings.video.hdr_mode == mode;
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut checked,
+                                    lbl,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
+                                {
+                                    cmd_to_run = Some(cmd);
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                     let deint_lbl = self
                         .catalog
                         .get("menu-vid-deinterlace")
-                        .unwrap_or("Deinterlace");
-                    styled_submenu_button(ui, None, None, deint_lbl, true, |ui| {
-                        ui.set_min_width(210.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        for (mode, key, fb, cmd) in [
-                            (
-                                DeinterlaceMode::Auto,
-                                "menu-vid-deint-auto",
-                                "Auto",
-                                "video/deinterlace/auto",
-                            ),
-                            (
-                                DeinterlaceMode::TopFieldFirst,
-                                "menu-vid-deint-tff",
-                                "Top Field First (TFF)",
-                                "video/deinterlace/tff",
-                            ),
-                            (
-                                DeinterlaceMode::BottomFieldFirst,
-                                "menu-vid-deint-bff",
-                                "Bottom Field First (BFF)",
-                                "video/deinterlace/bff",
-                            ),
-                            (
-                                DeinterlaceMode::Off,
-                                "menu-vid-deint-off",
-                                "Off",
-                                "video/deinterlace/off",
-                            ),
-                        ] {
-                            let mut checked = self.settings.video.deinterlace_mode == mode;
-                            let lbl = self.catalog.get(key).unwrap_or(fb);
-                            if styled_menu_checkbox(ui, None, None, &mut checked, lbl, true).0 {
-                                cmd_to_run = Some(cmd);
-                                ui.close();
+                        .unwrap_or("Deinterlaced");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::Deinterlaced),
+                        deint_lbl,
+                        true,
+                        Some(video_inner_w),
+                        |ui| {
+                            let off_label = self.catalog.get("menu-vid-deint-off").unwrap_or("Off");
+                            let tff_label = self
+                                .catalog
+                                .get("menu-vid-deint-tff")
+                                .unwrap_or("Top Field First (TFF)");
+                            let bff_label = self
+                                .catalog
+                                .get("menu-vid-deint-bff")
+                                .unwrap_or("Bottom Field First (BFF)");
+                            let auto_label =
+                                self.catalog.get("menu-vid-deint-auto").unwrap_or("Auto");
+                            let sub_w = tight_submenu_inner_w(
+                                ui,
+                                &[off_label, tff_label, bff_label, auto_label],
+                                true,
+                            );
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (mode, lbl, cmd) in [
+                                (DeinterlaceMode::Off, off_label, "video/deinterlace/off"),
+                                (
+                                    DeinterlaceMode::TopFieldFirst,
+                                    tff_label,
+                                    "video/deinterlace/tff",
+                                ),
+                                (
+                                    DeinterlaceMode::BottomFieldFirst,
+                                    bff_label,
+                                    "video/deinterlace/bff",
+                                ),
+                                (DeinterlaceMode::Auto, auto_label, "video/deinterlace/auto"),
+                            ] {
+                                let mut checked = self.settings.video.deinterlace_mode == mode;
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut checked,
+                                    lbl,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
+                                {
+                                    cmd_to_run = Some(cmd);
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
+
                     ui.separator();
-                    let kf_menu_lbl = self
-                        .catalog
-                        .get("menu-vid-keyframes")
-                        .unwrap_or("Keyframes");
-                    styled_submenu_button(ui, None, None, kf_menu_lbl, true, |ui| {
-                        ui.set_min_width(210.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        let kf_open_lbl = self
-                            .catalog
-                            .get("menu-vid-kf-open")
-                            .unwrap_or("Open Keyframes...");
-                        if styled_menu_item(ui, None, None, kf_open_lbl, "", true).clicked() {
-                            cmd_to_run = Some("video/keyframes/open");
-                            ui.close();
-                        }
-                        let kf_save_lbl = self
-                            .catalog
-                            .get("menu-vid-kf-save")
-                            .unwrap_or("Save Keyframes...");
-                        if styled_menu_item(
-                            ui,
-                            None,
-                            None,
-                            kf_save_lbl,
-                            "",
-                            !self.loaded_keyframes.is_empty(),
-                        )
-                        .clicked()
-                        {
-                            cmd_to_run = Some("video/keyframes/save");
-                            ui.close();
-                        }
-                        let kf_close_lbl = self
-                            .catalog
-                            .get("menu-vid-kf-close")
-                            .unwrap_or("Close Keyframes");
-                        if styled_menu_item(
-                            ui,
-                            None,
-                            None,
-                            kf_close_lbl,
-                            "",
-                            !self.loaded_keyframes.is_empty() || self.keyframes_path.is_some(),
-                        )
-                        .clicked()
-                        {
-                            cmd_to_run = Some("video/keyframes/close");
-                            ui.close();
-                        }
-                    });
-                    let tc_menu_lbl = self
-                        .catalog
-                        .get("menu-vid-timecodes")
-                        .unwrap_or("Timecodes");
-                    styled_submenu_button(ui, None, None, tc_menu_lbl, true, |ui| {
-                        ui.set_min_width(210.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        let tc_open_lbl = self
-                            .catalog
-                            .get("menu-vid-tc-open")
-                            .unwrap_or("Open Timecodes...");
-                        if styled_menu_item(ui, None, None, tc_open_lbl, "", true).clicked() {
-                            cmd_to_run = Some("video/timecodes/open");
-                            ui.close();
-                        }
-                        let tc_save_lbl = self
-                            .catalog
-                            .get("menu-vid-tc-save")
-                            .unwrap_or("Save Timecodes...");
-                        if styled_menu_item(ui, None, None, tc_save_lbl, "", true).clicked() {
-                            cmd_to_run = Some("video/timecodes/save");
-                            ui.close();
-                        }
-                        let tc_close_lbl = self
-                            .catalog
-                            .get("menu-vid-tc-close")
-                            .unwrap_or("Close Timecodes");
-                        if styled_menu_item(ui, None, None, tc_close_lbl, "", true).clicked() {
-                            cmd_to_run = Some("video/timecodes/close");
-                            ui.close();
-                        }
-                    });
-                    ui.separator();
-                    let zfit_lbl = self.catalog.get("menu-vid-zoom-fit").unwrap_or("Zoom Fit");
-                    if styled_menu_item(ui, None, None, zfit_lbl, "", true).clicked() {
-                        cmd_to_run = Some("video/zoom/fit");
-                        ui.close();
-                    }
-                    let zoom_pfx = self.catalog.get("menu-vid-zoom-prefix").unwrap_or("Zoom");
-                    for (label, cmd) in [
-                        ("25%", "video/zoom/25"),
-                        ("37.5%", "video/zoom/37.5"),
-                        ("50%", "video/zoom/50"),
-                        ("75%", "video/zoom/75"),
-                        ("100%", "video/zoom/100"),
-                        ("200%", "video/zoom/200"),
-                    ] {
-                        let zoom_item_lbl = format!("{zoom_pfx} {label}");
-                        if styled_menu_item(ui, None, None, &zoom_item_lbl, "", true).clicked() {
-                            cmd_to_run = Some(cmd);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
+
+                    // Group 6: Background Scene Detection, Align Subtitle to Video
                     let mut sd_enabled = self.settings.video.scene_detection;
                     let sd_lbl = self
                         .catalog
                         .get("menu-vid-scene-detect")
                         .unwrap_or("Background Scene Detection");
-                    if styled_menu_checkbox(ui, None, None, &mut sd_enabled, sd_lbl, true).0 {
+                    if styled_menu_checkbox_w(
+                        ui,
+                        tex_id,
+                        None,
+                        &mut sd_enabled,
+                        sd_lbl,
+                        true,
+                        Some(video_inner_w),
+                    )
+                    .0
+                    {
                         cmd_to_run = Some("video/scene_detection/toggle");
                         ui.close();
                     }
@@ -2318,7 +2681,17 @@ impl AppShell {
                         .catalog
                         .get("menu-vid-align")
                         .unwrap_or("Align Subtitle to Video");
-                    if styled_menu_item(ui, None, None, align_lbl, "", true).clicked() {
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::AlignSubtitleToVideo),
+                        align_lbl,
+                        "",
+                        true,
+                        video_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("video/align");
                         ui.close();
                     }
@@ -2327,246 +2700,267 @@ impl AppShell {
                 .rect,
             );
 
-            // 6. AUDIO MENU
+            // 6. AUDIO MENU (Exact 3 groups / 12 top-level items matching File/Edit/Subtitle/Video width)
             self.menu_bar_btn_rects[5] = Some(
                 ui.menu_button(self.cached_menu_labels.title(5), |ui| {
-                ui.set_min_width(250.0);
-                ui.spacing_mut().item_spacing.y = 1.0;
-                let has_audio = self.audio.viewport.total_duration_ms > 0;
-                let aopen_lbl = self.catalog.get("menu-aud-open").unwrap_or("Open Audio...");
-                if styled_menu_item(ui, None, None, aopen_lbl, "", true).clicked() {
-                    cmd_to_run = Some("audio/open");
-                    ui.close();
-                }
-                let aopen_vid_lbl = self
-                    .catalog
-                    .get("menu-aud-open-video")
-                    .unwrap_or("Open Audio from Video");
-                if styled_menu_item(
-                    ui,
-                    None,
-                    None,
-                    aopen_vid_lbl,
-                    "",
-                    self.file_menu.video_path_loaded,
-                )
-                .clicked()
-                {
-                    cmd_to_run = Some("audio/open/video");
-                    ui.close();
-                }
-                let ablank_lbl = self
-                    .catalog
-                    .get("menu-aud-open-blank")
-                    .unwrap_or("Open 2h30m Blank Audio");
-                if styled_menu_item(ui, None, None, ablank_lbl, "", true).clicked() {
-                    cmd_to_run = Some("audio/open/blank");
-                    ui.close();
-                }
-                let anoise_lbl = self
-                    .catalog
-                    .get("menu-aud-open-noise")
-                    .unwrap_or("Open 2h30m Noise Audio");
-                if styled_menu_item(ui, None, None, anoise_lbl, "", true).clicked() {
-                    cmd_to_run = Some("audio/open/noise");
-                    ui.close();
-                }
-                let aclose_lbl = self.catalog.get("menu-aud-close").unwrap_or("Close Audio");
-                if styled_menu_item(ui, None, None, aclose_lbl, "", true).clicked() {
-                    cmd_to_run = Some("audio/close");
-                    ui.close();
-                }
-                let track_menu_lbl = self.catalog.get("menu-aud-track").unwrap_or("Audio Track");
-                styled_submenu_button(
-                    ui,
-                    None,
-                    None,
-                    track_menu_lbl,
-                    self.audio_tracks.len() > 1,
-                    |ui| {
-                        ui.set_min_width(280.0);
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        for (idx, (stream_idx, label)) in self.audio_tracks.iter().enumerate() {
-                            let mut checked = self.active_audio_track == Some(*stream_idx)
-                                || (self.active_audio_track.is_none() && idx == 0);
-                            if styled_menu_checkbox(ui, None, None, &mut checked, label, true).0 {
-                                self.pending_audio_track_select = Some(*stream_idx);
-                                ui.close();
-                            }
-                        }
-                    },
-                );
-                let save_clip_lbl = self
-                    .catalog
-                    .get("menu-aud-save-clip")
-                    .unwrap_or("Save Audio Clip...");
-                if styled_menu_item(ui, None, None, save_clip_lbl, "", has_audio).clicked() {
-                    cmd_to_run = Some("audio/save/clip");
-                    ui.close();
-                }
-                ui.separator();
-                let mut wf_checked = !self.audio.spectrum_mode;
-                let wf_lbl = self
-                    .catalog
-                    .get("menu-aud-waveform")
-                    .unwrap_or("Waveform Mode");
-                if styled_menu_checkbox(ui, None, None, &mut wf_checked, wf_lbl, true).0 {
-                    self.audio.spectrum_mode = false;
-                    self.settings.audio.spectrum = false;
-                    ui.close();
-                }
-                let mut sp_checked = self.audio.spectrum_mode;
-                let sp_lbl = self
-                    .catalog
-                    .get("menu-aud-spectrum")
-                    .unwrap_or("Spectrum Mode");
-                if styled_menu_checkbox(ui, None, None, &mut sp_checked, sp_lbl, true).0 {
-                    self.audio.spectrum_mode = true;
-                    self.settings.audio.spectrum = true;
-                    ui.close();
-                }
-                let mut kara_checked = self.audio.karaoke_mode;
-                let kara_lbl = self
-                    .catalog
-                    .get("menu-aud-karaoke")
-                    .unwrap_or("Toggle Karaoke Mode");
-                if styled_menu_checkbox(ui, None, None, &mut kara_checked, kara_lbl, true).0 {
-                    self.audio.karaoke_mode = kara_checked;
-                    ui.close();
-                }
-                ui.separator();
-                let auto_commit_lbl = self
-                    .catalog
-                    .get("menu-aud-auto-commit")
-                    .unwrap_or("Auto-Commit Timing Changes");
-                if styled_menu_checkbox(
-                    ui,
-                    None,
-                    None,
-                    &mut self.audio.auto_commit,
-                    auto_commit_lbl,
-                    true,
-                )
-                .0
-                {
-                    self.settings.audio.auto_commit = self.audio.auto_commit;
-                    self.dialogue_timing.config.auto_commit = self.audio.auto_commit;
-                    ui.close();
-                }
-                let next_on_commit_lbl = self
-                    .catalog
-                    .get("menu-aud-next-commit")
-                    .unwrap_or("Next Line on Commit");
-                if styled_menu_checkbox(
-                    ui,
-                    None,
-                    None,
-                    &mut self.audio.auto_next,
-                    next_on_commit_lbl,
-                    true,
-                )
-                .0
-                {
-                    ui.close();
-                }
-                let auto_scroll_lbl = self
-                    .catalog
-                    .get("menu-aud-auto-scroll")
-                    .unwrap_or("Auto-Scroll Audio");
-                if styled_menu_checkbox(
-                    ui,
-                    None,
-                    None,
-                    &mut self.audio.auto_scroll,
-                    auto_scroll_lbl,
-                    true,
-                )
-                .0
-                {
-                    ui.close();
-                }
-                let lv_lbl = self
-                    .catalog
-                    .get("menu-aud-link-zoom-vol")
-                    .unwrap_or("Vertical Zoom/Volume Link");
-                if styled_menu_checkbox(
-                    ui,
-                    None,
-                    None,
-                    &mut self.audio.link_zoom_volume,
-                    lv_lbl,
-                    true,
-                )
-                .0
-                {
-                    self.settings.ui_state.audio_link_zoom_volume = self.audio.link_zoom_volume;
-                    ui.close();
-                }
-                ui.separator();
-                let spd_menu_lbl = self
-                    .catalog
-                    .get("menu-playback-speed")
-                    .unwrap_or("Playback Speed");
-                styled_submenu_button(ui, None, None, spd_menu_lbl, true, |ui| {
-                    ui.set_min_width(205.0);
+                    ui.set_min_width(audio_inner_w);
+                    ui.set_max_width(audio_inner_w);
                     ui.spacing_mut().item_spacing.y = 1.0;
+                    let pal = Arc::clone(&self.cached_palette);
+                    let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
+                    let has_audio = self.has_loaded_audio();
+                    let empty_recent_lbl = self
+                        .catalog
+                        .get("menu-file-recent-empty")
+                        .unwrap_or("(No recent files)");
+
+                    // Group 1: Open Audio File..., Open Audio from Video, Close Audio, Recent >
+                    let aopen_lbl = self
+                        .catalog
+                        .get("menu-aud-open")
+                        .unwrap_or("Open Audio File...");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::OpenAudio),
+                        aopen_lbl,
+                        "",
+                        true,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("audio/open");
+                        ui.close();
+                    }
+                    let aopen_vid_lbl = self
+                        .catalog
+                        .get("menu-aud-open-video")
+                        .unwrap_or("Open Audio from Video");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::OpenAudioFromVideo),
+                        aopen_vid_lbl,
+                        "",
+                        self.file_menu.video_path_loaded,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("audio/open/video");
+                        ui.close();
+                    }
+                    let aclose_lbl = self.catalog.get("menu-aud-close").unwrap_or("Close Audio");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::CloseAudio),
+                        aclose_lbl,
+                        "",
+                        has_audio,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("audio/close");
+                        ui.close();
+                    }
+                    let arecent_lbl = self.catalog.get("menu-aud-recent").unwrap_or("Recent");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        None,
+                        arecent_lbl,
+                        true,
+                        Some(audio_inner_w),
+                        |ui| {
+                            let recent_w =
+                                flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
+                            let entries = self.file_menu.build_recent_audio_entries();
+                            if let Some(hit) = render_recent_entries_list(
+                                ui,
+                                RecentMenuKind::Audio,
+                                &entries,
+                                empty_recent_lbl,
+                                recent_w,
+                            ) {
+                                recent_clicked = Some(hit);
+                            }
+                        },
+                    );
+
+                    ui.separator();
+
+                    // Group 2: Audio Track >, Open 2h30 Blank Audio, Open 2h30 Noise Audio, Save Selected Line Audio...
+                    let track_menu_lbl =
+                        self.catalog.get("menu-aud-track").unwrap_or("Audio Track");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::AudioTrack),
+                        track_menu_lbl,
+                        self.audio_tracks.len() > 1,
+                        Some(audio_inner_w),
+                        |ui| {
+                            let sub_w = flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (idx, (stream_idx, label)) in self.audio_tracks.iter().enumerate() {
+                                let mut checked = self.active_audio_track == Some(*stream_idx)
+                                    || (self.active_audio_track.is_none() && idx == 0);
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut checked,
+                                    label,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
+                                {
+                                    self.pending_audio_track_select = Some(*stream_idx);
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+                    let ablank_lbl = self
+                        .catalog
+                        .get("menu-aud-open-blank")
+                        .unwrap_or("Open 2h30 Blank Audio");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::BlankAudio),
+                        ablank_lbl,
+                        "",
+                        true,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("audio/open/blank");
+                        ui.close();
+                    }
+                    let anoise_lbl = self
+                        .catalog
+                        .get("menu-aud-open-noise")
+                        .unwrap_or("Open 2h30 Noise Audio");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::NoiseAudio),
+                        anoise_lbl,
+                        "",
+                        true,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("audio/open/noise");
+                        ui.close();
+                    }
+                    let save_clip_lbl = self
+                        .catalog
+                        .get("menu-aud-save-clip")
+                        .unwrap_or("Save Selected Line Audio...");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        None,
+                        save_clip_lbl,
+                        "",
+                        has_audio,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("audio/save/clip");
+                        ui.close();
+                    }
+
+                    ui.separator();
+
+                    // Group 3: Audio Equalizer..., Playback Speed Up, Playback Speed Down, Reset Playback Speed
+                    let eq_lbl = self
+                        .catalog
+                        .get("menu-audio-equalizer")
+                        .unwrap_or("Audio Equalizer...");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::AudioEqualizer),
+                        eq_lbl,
+                        "",
+                        true,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
+                        cmd_to_run = Some("audio/equalizer");
+                        ui.close();
+                    }
                     let up_lbl = self
                         .catalog
                         .get("menu-playback-speed-up")
-                        .unwrap_or("Speed Up");
-                    if styled_menu_item(ui, None, None, up_lbl, "Ctrl+]", true).clicked() {
+                        .unwrap_or("Playback Speed Up");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::SpeedUp),
+                        up_lbl,
+                        "Ctrl+]",
+                        true,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("playback/speed_up");
                         ui.close();
                     }
                     let dn_lbl = self
                         .catalog
                         .get("menu-playback-speed-down")
-                        .unwrap_or("Speed Down");
-                    if styled_menu_item(ui, None, None, dn_lbl, "Ctrl+[", true).clicked() {
+                        .unwrap_or("Playback Speed Down");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::SpeedDown),
+                        dn_lbl,
+                        "Ctrl+[",
+                        true,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("playback/speed_down");
                         ui.close();
                     }
                     let rs_lbl = self
                         .catalog
                         .get("menu-playback-speed-reset")
-                        .unwrap_or("Reset Speed (1.0x)");
-                    if styled_menu_item(ui, None, None, rs_lbl, "Ctrl+0", true).clicked() {
+                        .unwrap_or("Reset Playback Speed");
+                    if styled_menu_item_w(
+                        ui,
+                        tex_id,
+                        None,
+                        rs_lbl,
+                        "Ctrl+0",
+                        true,
+                        audio_inner_w,
+                    )
+                    .clicked()
+                    {
                         cmd_to_run = Some("playback/speed_reset");
                         ui.close();
                     }
-                    ui.separator();
-                    for &(spd, lbl) in &[
-                        (0.25f64, "0.25x"),
-                        (0.5, "0.5x"),
-                        (0.75, "0.75x"),
-                        (1.0, "1.0x"),
-                        (1.25, "1.25x"),
-                        (1.5, "1.5x"),
-                        (2.0, "2.0x"),
-                        (3.0, "3.0x"),
-                        (4.0, "4.0x"),
-                    ] {
-                        let mut chk = (self.settings.playback_speed - spd).abs() < 0.02;
-                        if styled_menu_checkbox(ui, None, None, &mut chk, lbl, true).0 {
-                            self.settings.playback_speed = spd;
-                            self.video.playback_speed = spd;
-                            cmd_to_run = Some("playback/speed_sync");
-                            ui.close();
-                        }
-                    }
-                });
-                let eq_lbl = self
-                    .catalog
-                    .get("menu-audio-equalizer")
-                    .unwrap_or("Audio Equalizer...");
-                if styled_menu_item(ui, None, None, eq_lbl, "", true).clicked() {
-                    cmd_to_run = Some("audio/equalizer");
-                    ui.close();
-                }
-            })
-            .response
-            .rect,
-        );
+                })
+                .response
+                .rect,
+            );
 
             // 7. AUTOMATION MENU (Uniform airy spacing)
             self.menu_bar_btn_rects[6] = Some(
@@ -3006,15 +3400,39 @@ impl AppShell {
             if let Some(loc) = next_locale {
                 self.set_locale(loc);
             }
-            if let Some((path, exists)) = recent_clicked {
+            if let Some((kind, path, exists)) = recent_clicked {
                 if exists {
-                    self.file_menu.pending_recent_open = Some(path);
-                    if !self.try_handle_file_menu_command("subtitle/open/recent") {
-                        self.pending_commands
-                            .push("subtitle/open/recent".to_owned());
+                    match kind {
+                        RecentMenuKind::Subtitle => {
+                            self.file_menu.pending_recent_open = Some(path);
+                            if !self.try_handle_file_menu_command("subtitle/open/recent") {
+                                self.pending_commands
+                                    .push("subtitle/open/recent".to_owned());
+                            }
+                        }
+                        RecentMenuKind::Video => {
+                            self.file_menu.pending_recent_video_open = Some(path);
+                            self.pending_commands.push("video/open/recent".to_owned());
+                        }
+                        RecentMenuKind::Timecodes => {
+                            let _ = self.open_timecodes_from_path(&path);
+                        }
+                        RecentMenuKind::Keyframes => {
+                            let _ = self.open_keyframes_from_path(&path);
+                        }
+                        RecentMenuKind::Audio => {
+                            self.file_menu.pending_recent_audio_open = Some(path);
+                            self.pending_commands.push("audio/open/recent".to_owned());
+                        }
                     }
                 } else {
-                    self.file_menu.remove_recent(&path);
+                    match kind {
+                        RecentMenuKind::Subtitle => self.file_menu.remove_recent(&path),
+                        RecentMenuKind::Video => self.file_menu.remove_recent_video(&path),
+                        RecentMenuKind::Timecodes => self.file_menu.remove_recent_timecodes(&path),
+                        RecentMenuKind::Keyframes => self.file_menu.remove_recent_keyframes(&path),
+                        RecentMenuKind::Audio => self.file_menu.remove_recent_audio(&path),
+                    }
                     let path_str = path.display().to_string();
                     let mut msg = String::new();
                     if !self.catalog.format_into(

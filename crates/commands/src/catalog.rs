@@ -1503,6 +1503,12 @@ pub const COMMANDS: &[CommandMeta] = &[
         "hlouis/video",
     ),
     cmd(
+        "video/pan/reset",
+        "cmd-video-pan-reset",
+        "cmd-video-pan-reset-help",
+        "hlouis/video",
+    ),
+    cmd(
         "automation/manager",
         "cmd-auto-manager",
         "cmd-auto-manager-help",

@@ -735,6 +735,34 @@ impl AppShell {
                 self.dialogs.open = None;
                 self.forward_dialog_command("dialog/automation_lua/cancel", false);
             }
+            DialogAction::ConfirmAudioTrack(stream_idx) => {
+                self.pending_audio_track_select = Some(*stream_idx);
+                self.dialogs.open = None;
+                self.pending_commands
+                    .push("dialog/choose_audio/confirm".to_owned());
+            }
+            DialogAction::CancelAudioTrack => {
+                self.dialogs.open = None;
+                if !self.hosted_by_app_core {
+                    self.detach_audio();
+                }
+                self.pending_commands
+                    .push("dialog/choose_audio/cancel".to_owned());
+            }
+            DialogAction::ApplyCustomAspectRatio(ratio) => {
+                self.video.display.aspect_mode = ui_video::AspectRatioMode::Custom(*ratio);
+                self.dialogs.open = None;
+                let ratio_lbl = format!("{ratio:.3}:1");
+                let mut msg = String::new();
+                if !self.catalog.format_into(
+                    "status-ar-override",
+                    &[("mode", ratio_lbl.as_str())],
+                    &mut msg,
+                ) {
+                    msg = format!("Aspect ratio override: {ratio_lbl}");
+                }
+                self.status_message = msg;
+            }
         }
     }
 }

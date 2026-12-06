@@ -3,7 +3,7 @@
 
 use crate::audio_control::{FastPlayTarget, FastTrigger, NativeAudioControl, frames_for_ms_u64};
 use crate::video::{AudioGate, GateState};
-use app_core::media::{AudioProvider, MediaEvent};
+use app_core::media::{AudioProvider, ClipFrameReader, ClipSourceSpec, MediaEvent};
 use audio_cache::{
     AudioCache, AudioCacheConfig, BlockState, PlayStartDecision, PlayStartWaitPolicy,
     PriorityCoalescer, PriorityRequest,
@@ -405,6 +405,8 @@ struct Scratch {
 
 /// Decoded audio with waveform, spectrum and speaker output.
 pub struct NativeAudio {
+    source_path: PathBuf,
+    source_track: i32,
     rx: Receiver<Msg>,
     cancel: Arc<AtomicBool>,
     streaming: bool,
@@ -1391,6 +1393,8 @@ impl NativeAudio {
         let volume = control.volume();
         let fast_play_owner = control.alloc_fast_play_owner();
         Ok(Self {
+            source_path: path.to_path_buf(),
+            source_track: track,
             rx,
             cancel,
             streaming: stream,
@@ -2133,6 +2137,119 @@ impl AudioProvider for NativeAudio {
         }
         true
     }
+    fn open_clip_reader(&self) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
+        let mut opts = BestSourceOptions {
+            track: self.source_track,
+            threads: 2,
+            ..BestSourceOptions::default()
+        };
+        if let Some(store) = IndexStore::default_location()
+            && let Ok(cache) = store.cache_for(&self.source_path)
+        {
+            opts.cache = cache;
+        }
+        if let Ok(bs) = BestSourceAudio::open_cached_only(&self.source_path, &opts) {
+            return Some(Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 })));
+        }
+        match StreamingAudio::open_track(&self.source_path, self.source_track) {
+            Ok(stream) => {
+                let info = stream.info();
+                if info.bytes_per_sample == 4
+                    && !info.is_float
+                    && is_lossless_depth_container(&self.source_path)
+                    && let Ok(bs) = BestSourceAudio::open_with_progress(
+                        &self.source_path,
+                        &opts,
+                        &AtomicBool::new(false),
+                        |_, _| {},
+                    )
+                {
+                    return Some(Ok(Box::new(BestSourceClipReader { audio: bs, pos: 0 })));
+                }
+                Some(Ok(Box::new(StreamingClipReader(stream))))
+            }
+            Err(stream_err) => {
+                let cancel = AtomicBool::new(false);
+                Some(
+                    BestSourceAudio::open_with_progress(
+                        &self.source_path,
+                        &opts,
+                        &cancel,
+                        |_, _| {},
+                    )
+                    .map(|bs| {
+                        Box::new(BestSourceClipReader { audio: bs, pos: 0 })
+                            as Box<dyn ClipFrameReader>
+                    })
+                    .map_err(|bs_err| format!("{stream_err}; {bs_err}")),
+                )
+            }
+        }
+    }
+}
+
+fn clip_spec_from_media(info: &media::AudioInfo) -> ClipSourceSpec {
+    ClipSourceSpec {
+        sample_rate: info.sample_rate.max(1),
+        channels: u16::try_from(info.channels.max(1)).unwrap_or(2),
+        bits_per_sample: info.bits_per_sample.max(8),
+        bytes_per_sample: info.bytes_per_sample.max(1),
+        is_float: info.is_float,
+        num_samples: info.num_samples,
+    }
+}
+
+fn is_lossless_depth_container(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "wav" | "flac" | "aif" | "aiff" | "alac" | "wv" | "ape" | "tta" | "m4a" | "mka"
+    )
+}
+
+struct StreamingClipReader(StreamingAudio);
+
+impl ClipFrameReader for StreamingClipReader {
+    fn spec(&self) -> ClipSourceSpec {
+        clip_spec_from_media(self.0.info())
+    }
+    fn seek(&mut self, start_frame: u64) -> Result<(), String> {
+        self.0.seek(start_frame).map_err(|e| e.to_string())
+    }
+    fn read_frames(&mut self, frames: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+        self.0.read(frames, out).map_err(|e| e.to_string())
+    }
+}
+
+struct BestSourceClipReader {
+    audio: BestSourceAudio,
+    pos: u64,
+}
+
+impl ClipFrameReader for BestSourceClipReader {
+    fn spec(&self) -> ClipSourceSpec {
+        clip_spec_from_media(self.audio.audio_info())
+    }
+    fn seek(&mut self, start_frame: u64) -> Result<(), String> {
+        self.pos = start_frame.min(self.audio.audio_info().num_samples);
+        Ok(())
+    }
+    fn read_frames(&mut self, frames: usize, out: &mut Vec<u8>) -> Result<usize, String> {
+        let total = self.audio.audio_info().num_samples;
+        let remaining = total.saturating_sub(self.pos);
+        let take = frames.min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        if take == 0 {
+            out.clear();
+            return Ok(0);
+        }
+        self.audio
+            .samples_into(self.pos, take, out)
+            .map_err(|e| e.to_string())?;
+        self.pos = self.pos.saturating_add(take as u64);
+        Ok(take)
+    }
 }
 
 #[cfg(test)]
@@ -2366,6 +2483,8 @@ mod tests {
         let ctx = egui::Context::default();
         let (spec_tx, spec_rx) = mpsc::channel();
         NativeAudio {
+            source_path: PathBuf::new(),
+            source_track: -1,
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             streaming: false,
@@ -2694,6 +2813,8 @@ mod tests {
             pending_play: None,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            source_path: PathBuf::new(),
+            source_track: -1,
         };
         let blocks = TOTAL.div_ceil(65_536);
         // Only the first block is decoded; the view (4.0 - 5.0 s) is still undecoded.
@@ -2827,6 +2948,8 @@ mod tests {
             pending_play: None,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            source_path: PathBuf::new(),
+            source_track: -1,
         };
 
         assert_eq!(audio.frames_for_ms(-10), 0);
@@ -2882,6 +3005,8 @@ mod tests {
             pending_play: None,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            source_path: PathBuf::new(),
+            source_track: -1,
         };
 
         audio.play(100, 400);
@@ -3154,6 +3279,8 @@ mod tests {
             pending_play: None,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            source_path: PathBuf::new(),
+            source_track: -1,
         };
 
         // At frontier == 0 and frontier < INITIAL_WAVEFORM_BLOCKS, initial waveform preview does
@@ -3296,6 +3423,8 @@ mod tests {
 
         if let Ok(output) = AudioOutput::open_default(source) {
             let mut audio = NativeAudio {
+                source_path: PathBuf::new(),
+                source_track: -1,
                 rx,
                 cancel: Arc::new(AtomicBool::new(false)),
                 streaming: false,
@@ -3612,6 +3741,8 @@ mod tests {
             pending_play: None,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            source_path: PathBuf::new(),
+            source_track: -1,
         };
         let reader = audio.tile_pcm_reader().expect("tile_pcm_reader");
         let mut mono = Vec::new();
@@ -3658,6 +3789,8 @@ mod tests {
             pending_play: None,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            source_path: PathBuf::new(),
+            source_track: -1,
         };
 
         tx.send(Msg::Loaded {
@@ -3762,6 +3895,8 @@ mod tests {
             pending_play: None,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            source_path: PathBuf::new(),
+            source_track: -1,
         };
 
         // Give `fill_priority` time to park inside `Condvar::wait`, then drop `NativeAudio`.

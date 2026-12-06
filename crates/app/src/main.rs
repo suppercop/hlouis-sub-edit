@@ -128,10 +128,12 @@ struct EditorShell {
 
 impl EditorShell {
     fn new(cfg: EditorShellConfig) -> Self {
+        let gpu_target_format = cfg.gpu.as_ref().map(|rs| rs.target_format);
         let (mut app, audio_ctrl, problems) =
             native_editor_with_gpu_and_control(EditorApp::default_untitled_script(), cfg.gpu);
         app.shell.system_is_dark = cfg.os_is_dark;
         app.shell.audio.use_gpu_spectrum = true;
+        app.shell.audio.gpu_target_format = gpu_target_format;
         app.shell.enable_fast_startup_fonts();
         let first_run = cfg
             .preloaded_settings
@@ -1393,5 +1395,47 @@ mod tests {
 
         app.audio = None;
         assert_eq!(compute_fast_play_target(&app, 42, false, 1.5), None);
+    }
+
+    #[test]
+    fn gpu_target_format_and_use_gpu_spectrum_preserved_across_attach_and_detach_audio() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        app.shell.audio.use_gpu_spectrum = true;
+        app.shell.audio.gpu_target_format = Some(wgpu::TextureFormat::Bgra8UnormSrgb);
+
+        let dir = std::env::temp_dir().join(format!("hlouis-gpu-fmt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let wav_path = dir.join("tiny.wav");
+        // Minimal valid 44-byte header + 8 bytes (4 stereo 16-bit frames) PCM WAV.
+        let mut wav = Vec::with_capacity(52);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&44u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // channels
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 8]);
+        std::fs::write(&wav_path, &wav).expect("write wav");
+
+        app.open_wav_audio(&wav_path).expect("open wav");
+        assert!(app.shell.audio.use_gpu_spectrum);
+        assert_eq!(
+            app.shell.audio.gpu_target_format,
+            Some(wgpu::TextureFormat::Bgra8UnormSrgb)
+        );
+
+        app.shell.detach_audio();
+        assert!(app.shell.audio.use_gpu_spectrum);
+        assert_eq!(
+            app.shell.audio.gpu_target_format,
+            Some(wgpu::TextureFormat::Bgra8UnormSrgb)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
