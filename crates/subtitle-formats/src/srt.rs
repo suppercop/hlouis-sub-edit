@@ -16,7 +16,7 @@
 use crate::SubtitleFormatError;
 use ass_core::tags::{EscapeKind, OverrideItem, TextBlock, parse_text_blocks};
 use ass_core::{AssEvent, AssTime, EventKind, LineEnding, ScriptFile};
-use mkv_import::srt_text_to_ass_into;
+use mkv_import::srt_plain_text_to_ass_into;
 use std::fmt::Write as _;
 
 /// Parses an SRT timestamp (`H:MM:SS,mmm`, `HH:MM:SS.mmm`, 1–3+ fractional digits) with half-up
@@ -218,7 +218,7 @@ pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         }
 
         preprocess_srt_br(&raw_buf, &mut pre_buf);
-        srt_text_to_ass_into(&pre_buf, &mut ass_buf);
+        srt_plain_text_to_ass_into(&pre_buf, &mut ass_buf);
         sec.push_event(AssEvent::dialogue(start, end, ass_buf.as_str()));
     }
 
@@ -286,6 +286,10 @@ impl OpenHtmlTag {
 #[derive(Default)]
 struct SrtWriteState {
     stack: Vec<OpenHtmlTag>,
+    font_color: Option<String>,
+    font_face: Option<String>,
+    font_size: Option<String>,
+    font_dirty: bool,
 }
 
 impl SrtWriteState {
@@ -323,8 +327,26 @@ impl SrtWriteState {
         }
     }
 
-    fn open_font(&mut self, open_tag: String, out: &mut String) {
+    fn sync_font(&mut self, out: &mut String) {
+        if !self.font_dirty {
+            return;
+        }
+        self.font_dirty = false;
         self.close_kind(&HtmlTagKind::Font, out);
+        if self.font_color.is_none() && self.font_face.is_none() && self.font_size.is_none() {
+            return;
+        }
+        let mut open_tag = String::from("<font");
+        if let Some(ref color) = self.font_color {
+            let _ = write!(open_tag, " color=\"{color}\"");
+        }
+        if let Some(ref face) = self.font_face {
+            let _ = write!(open_tag, " face=\"{face}\"");
+        }
+        if let Some(ref size) = self.font_size {
+            let _ = write!(open_tag, " size=\"{size}\"");
+        }
+        open_tag.push('>');
         out.push_str(&open_tag);
         self.stack.push(OpenHtmlTag {
             kind: HtmlTagKind::Font,
@@ -333,6 +355,10 @@ impl SrtWriteState {
     }
 
     fn close_all(&mut self, out: &mut String) {
+        self.font_color = None;
+        self.font_face = None;
+        self.font_size = None;
+        self.font_dirty = false;
         while let Some(top) = self.stack.pop() {
             out.push_str(top.close_str());
         }
@@ -355,11 +381,20 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
 
     for block in parse_text_blocks(text) {
         match block {
-            TextBlock::Plain(s) => out.push_str(&s),
+            TextBlock::Plain(s) => {
+                if !s.is_empty() {
+                    state.sync_font(out);
+                    out.push_str(&s);
+                }
+            }
             TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
+                state.sync_font(out);
                 out.push_str(nl);
             }
-            TextBlock::Escape(EscapeKind::HardSpace) => out.push(' '),
+            TextBlock::Escape(EscapeKind::HardSpace) => {
+                state.sync_font(out);
+                out.push(' ');
+            }
             TextBlock::Drawing { .. } => {}
             TextBlock::Override { items, closed: _ } => {
                 for item in items {
@@ -377,7 +412,9 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
                             }
                         }
                         "b" => {
-                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
+                            let is_bold = raw_arg == "1"
+                                || raw_arg.parse::<i32>().is_ok_and(|w| !(0..600).contains(&w));
+                            if is_bold {
                                 state.open_simple(HtmlTagKind::Bold, "<b>", out);
                             } else {
                                 state.close_kind(&HtmlTagKind::Bold, out);
@@ -405,24 +442,26 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
                             }
                         }
                         "c" | "1c" => {
-                            if let Some(hex) = ass_bgr_to_html_hex(raw_arg) {
-                                state.open_font(format!("<font color=\"{hex}\">"), out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Font, out);
+                            let next_color = ass_bgr_to_html_hex(raw_arg);
+                            if state.font_color != next_color {
+                                state.font_color = next_color;
+                                state.font_dirty = true;
                             }
                         }
                         "fn" => {
-                            if raw_arg.is_empty() {
-                                state.close_kind(&HtmlTagKind::Font, out);
-                            } else {
-                                state.open_font(format!("<font face=\"{raw_arg}\">"), out);
+                            let next_face = (!raw_arg.is_empty()).then(|| raw_arg.to_owned());
+                            if state.font_face != next_face {
+                                state.font_face = next_face;
+                                state.font_dirty = true;
                             }
                         }
                         "fs" => {
-                            if !raw_arg.is_empty() && raw_arg.bytes().all(|b| b.is_ascii_digit()) {
-                                state.open_font(format!("<font size=\"{raw_arg}\">"), out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Font, out);
+                            let next_size = (!raw_arg.is_empty()
+                                && raw_arg.bytes().all(|b| b.is_ascii_digit()))
+                            .then(|| raw_arg.to_owned());
+                            if state.font_size != next_size {
+                                state.font_size = next_size;
+                                state.font_dirty = true;
                             }
                         }
                         "r" => state.close_all(out),

@@ -1088,7 +1088,7 @@ fn parse_single_combo(s: &mut JsonScanner<'_>) -> Option<Parsed<KeyCombo>> {
         "key" => {
             if let Parsed::Value(v) = s.tolerant_str()?
                 && !v.is_empty()
-                && (v.as_bytes()[0] > b' ' || !v.trim().is_empty())
+                && ((v.is_ascii() && v.as_bytes()[0] > b' ') || !v.trim().is_empty())
             {
                 key = Some(v);
             }
@@ -1151,5 +1151,15 @@ mod tests {
         // Out-of-range integer alpha (> 255) must be rejected, not silently clamped to 255.
         assert_eq!(parse_aegisub_color("rgba(10, 20, 30, 256)"), None);
         assert_eq!(parse_aegisub_color("rgba(10, 20, 30, 9999)"), None);
+    }
+
+    #[test]
+    fn g26_hotkey_non_ascii_whitespace_matches_serde_trim() {
+        let json = "{\"Default\":{\"cmd\":[{\"modifiers\":[],\"key\":\"\u{00A0}\"},{\"modifiers\":[\"Ctrl\"],\"key\":\"A\"}]}}";
+        let fast = try_parse_hotkey(json).expect("fast parse");
+        let via_serde = crate::import_hotkey_json_serde(json).expect("serde hotkey");
+        assert_eq!(fast, via_serde);
+        assert_eq!(fast.unmapped[0].combos.len(), 1);
+        assert_eq!(fast.unmapped[0].combos[0].key, "A");
     }
 }

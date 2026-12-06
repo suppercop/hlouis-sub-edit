@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use mlua::{Function, Lua, MultiValue, Table, Value, Variadic};
@@ -19,6 +20,15 @@ struct SystemFontIndex {
 }
 
 static SYSTEM_FONT_INDEX: OnceLock<Mutex<SystemFontIndex>> = OnceLock::new();
+static FONT_SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct ScanFlagGuard;
+
+impl Drop for ScanFlagGuard {
+    fn drop(&mut self) {
+        FONT_SCAN_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
 
 fn system_font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -89,7 +99,11 @@ fn known_font_candidates(family_lower: &str, bold: bool, italic: bool) -> &'stat
     }
 }
 
-fn index_font_dir_recursive(dir: &Path, idx: &mut SystemFontIndex, depth: u8) {
+fn index_font_dir_recursive(
+    dir: &Path,
+    faces: &mut HashMap<(String, bool, bool), (PathBuf, u32)>,
+    depth: u8,
+) {
     if depth > 4 {
         return;
     }
@@ -99,7 +113,7 @@ fn index_font_dir_recursive(dir: &Path, idx: &mut SystemFontIndex, depth: u8) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            index_font_dir_recursive(&path, idx, depth + 1);
+            index_font_dir_recursive(&path, faces, depth + 1);
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -128,13 +142,44 @@ fn index_font_dir_recursive(dir: &Path, idx: &mut SystemFontIndex, depth: u8) {
                 ) && let Some(s) = name.to_string()
                 {
                     let key = (s.trim().to_ascii_lowercase(), bold, italic);
-                    idx.faces
-                        .entry(key)
-                        .or_insert_with(|| (path.clone(), face_idx));
+                    faces.entry(key).or_insert_with(|| (path.clone(), face_idx));
                 }
             }
         }
     }
+}
+
+fn find_indexed_face(
+    idx: &SystemFontIndex,
+    fam_lower: &str,
+    bold: bool,
+    italic: bool,
+) -> Option<(PathBuf, u32)> {
+    let key = (fam_lower.to_owned(), bold, italic);
+    idx.faces
+        .get(&key)
+        .or_else(|| idx.faces.get(&(fam_lower.to_owned(), bold, false)))
+        .or_else(|| idx.faces.get(&(fam_lower.to_owned(), false, italic)))
+        .or_else(|| idx.faces.get(&(fam_lower.to_owned(), false, false)))
+        .cloned()
+}
+
+fn load_cached_path_uncontended(
+    lock: &Mutex<SystemFontIndex>,
+    path: PathBuf,
+    face_idx: u32,
+) -> Option<(Arc<Vec<u8>>, u32)> {
+    if let Ok(guard) = lock.lock()
+        && let Some(bytes) = guard.loaded.get(&path)
+    {
+        return Some((Arc::clone(bytes), face_idx));
+    }
+    let raw = std::fs::read(&path).ok()?;
+    let arc = Arc::new(raw);
+    if let Ok(mut guard) = lock.lock() {
+        guard.loaded.insert(path, Arc::clone(&arc));
+    }
+    Some((arc, face_idx))
 }
 
 fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u8>>, u32)> {
@@ -144,29 +189,20 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
     }
     let fam_lower = clean.to_ascii_lowercase();
     let lock = SYSTEM_FONT_INDEX.get_or_init(|| Mutex::new(SystemFontIndex::default()));
-    let mut guard = lock.lock().ok()?;
 
-    let lookup_in_cache = |g: &mut SystemFontIndex| -> Option<(Arc<Vec<u8>>, u32)> {
-        let hit = g
-            .faces
-            .get(&(fam_lower.clone(), bold, italic))
-            .or_else(|| g.faces.get(&(fam_lower.clone(), bold, false)))
-            .or_else(|| g.faces.get(&(fam_lower.clone(), false, italic)))
-            .or_else(|| g.faces.get(&(fam_lower.clone(), false, false)))
-            .cloned()?;
-        if let Some(bytes) = g.loaded.get(&hit.0) {
-            return Some((Arc::clone(bytes), hit.1));
-        }
-        let bytes = Arc::new(std::fs::read(&hit.0).ok()?);
-        g.loaded.insert(hit.0, Arc::clone(&bytes));
-        Some((bytes, hit.1))
+    // Phase 1: fast in-memory lookup under brief lock; perform any disk I/O outside lock.
+    let (cached_hit, already_scanned) = {
+        let guard = lock.lock().ok()?;
+        (
+            find_indexed_face(&guard, &fam_lower, bold, italic),
+            guard.scanned,
+        )
     };
-
-    if let Some(found) = lookup_in_cache(&mut guard) {
-        return Some(found);
+    if let Some((path, face_idx)) = cached_hit {
+        return load_cached_path_uncontended(lock, path, face_idx);
     }
 
-    // Fast path: check well-known and direct filenames in system font dirs.
+    // Phase 2: uncontended candidate path probing (zero Mutex held during filesystem checks/reads).
     let dirs = system_font_dirs();
     for dir in &dirs {
         for cand in known_font_candidates(&fam_lower, bold, italic) {
@@ -175,10 +211,10 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
                 && let Ok(raw) = std::fs::read(&p)
             {
                 let arc = Arc::new(raw);
-                guard.loaded.insert(p.clone(), Arc::clone(&arc));
-                guard
-                    .faces
-                    .insert((fam_lower.clone(), bold, italic), (p, 0));
+                if let Ok(mut guard) = lock.lock() {
+                    guard.loaded.insert(p.clone(), Arc::clone(&arc));
+                    guard.faces.insert((fam_lower, bold, italic), (p, 0));
+                }
                 return Some((arc, 0));
             }
         }
@@ -189,23 +225,38 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
                     && let Ok(raw) = std::fs::read(&p)
                 {
                     let arc = Arc::new(raw);
-                    guard.loaded.insert(p.clone(), Arc::clone(&arc));
-                    guard
-                        .faces
-                        .insert((fam_lower.clone(), false, false), (p, 0));
+                    if let Ok(mut guard) = lock.lock() {
+                        guard.loaded.insert(p.clone(), Arc::clone(&arc));
+                        guard.faces.insert((fam_lower, false, false), (p, 0));
+                    }
                     return Some((arc, 0));
                 }
             }
         }
     }
 
-    if !guard.scanned {
-        guard.scanned = true;
+    // Phase 3: run fallback directory index walk completely outside `SYSTEM_FONT_INDEX` Mutex.
+    if !already_scanned
+        && FONT_SCAN_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let _scan_guard = ScanFlagGuard;
+        let mut discovered = HashMap::new();
         for dir in &dirs {
-            index_font_dir_recursive(dir, &mut guard, 0);
+            index_font_dir_recursive(dir, &mut discovered, 0);
         }
-        if let Some(found) = lookup_in_cache(&mut guard) {
-            return Some(found);
+        let hit = if let Ok(mut guard) = lock.lock() {
+            guard.scanned = true;
+            for (k, v) in discovered {
+                guard.faces.entry(k).or_insert(v);
+            }
+            find_indexed_face(&guard, &fam_lower, bold, italic)
+        } else {
+            None
+        };
+        if let Some((path, face_idx)) = hit {
+            return load_cached_path_uncontended(lock, path, face_idx);
         }
     }
 

@@ -498,6 +498,23 @@ fn apply_override_block_to_state<'a>(
     }
 }
 
+#[inline]
+fn adjust_offset_after_span(
+    pos: usize,
+    span_start: usize,
+    span_end: usize,
+    emitted_end: usize,
+) -> usize {
+    if pos < span_start {
+        pos
+    } else if pos <= span_end {
+        emitted_end
+    } else {
+        let delta = emitted_end.cast_signed() - span_end.cast_signed();
+        pos.saturating_add_signed(delta)
+    }
+}
+
 /// Inserts or merges `\tag_name<value>` at `pos` following Aegisub `SubsEditBox::SetOverrideTag`:
 /// - If `pos` lies inside an existing `{...}` block (or immediately after `}`), replaces any
 ///   existing `tag_name` in that block or appends right before `}`.
@@ -509,11 +526,24 @@ pub fn set_tag(
     tag_name: &str,
     value: &str,
 ) -> TextEditResult {
+    set_tag_with_styles(text, selection, tag_name, value, &[])
+}
+
+/// Like [`set_tag`] but resolves `\rStyle` vs `VSFilterMod` `\rnd*` using `styles`.
+#[must_use]
+pub fn set_tag_with_styles(
+    text: &str,
+    selection: TextSelection,
+    tag_name: &str,
+    value: &str,
+    styles: &[AssStyle],
+) -> TextEditResult {
     let sel = TextSelection::clamped(selection.start, selection.end, text);
     let clean_name = tag_name.strip_prefix('\\').unwrap_or(tag_name);
-    let (new_text, delta_at_start) = insert_or_merge_tag_at(text, sel.start, clean_name, value);
-    let new_start = sel.start.saturating_add_signed(delta_at_start);
-    let new_end = sel.end.saturating_add_signed(delta_at_start);
+    let (new_text, span_start, span_end, emitted_end) =
+        insert_or_merge_tag_at_with_styles(text, sel.start, clean_name, value, styles);
+    let new_start = adjust_offset_after_span(sel.start, span_start, span_end, emitted_end);
+    let new_end = adjust_offset_after_span(sel.end, span_start, span_end, emitted_end);
     let selection = TextSelection::clamped(new_start, new_end, &new_text);
     TextEditResult {
         text: new_text,
@@ -629,7 +659,6 @@ const fn build_ass_color_wrapped(ch_digit: u8, r: u8, g: u8, b: u8) -> [u8; 14] 
 ///
 /// # Errors
 /// Returns [`EditBoxError::InvalidColorChannel`] if `channel` is not in `1..=4`.
-#[allow(clippy::too_many_lines)]
 pub fn set_color(
     text: &str,
     selection: TextSelection,
@@ -637,6 +666,24 @@ pub fn set_color(
     r: u8,
     g: u8,
     b: u8,
+) -> Result<TextEditResult, EditBoxError> {
+    set_color_with_styles(text, selection, channel, r, g, b, &[])
+}
+
+/// Sets colour channel 1..=4 (`\1c`..`\4c`) while distinguishing `\rStyle` resets from
+/// `VSFilterMod` `\rnd*` tags using `styles`.
+///
+/// # Errors
+/// Returns [`EditBoxError::InvalidColorChannel`] if `channel` is not in `1..=4`.
+#[allow(clippy::too_many_lines)]
+pub fn set_color_with_styles(
+    text: &str,
+    selection: TextSelection,
+    channel: u8,
+    r: u8,
+    g: u8,
+    b: u8,
+    styles: &[AssStyle],
 ) -> Result<TextEditResult, EditBoxError> {
     let (tag, ch_digit) = match channel {
         1 => ("1c", b'1'),
@@ -654,7 +701,7 @@ pub fn set_color(
     let tag_str = &wrapped_str[1..13];
     let val_str = &wrapped_str[4..13];
 
-    let (new_text, delta_at_start) =
+    let (new_text, span_start, span_end, emitted_end) =
         if let Some((open_idx, close_idx)) = find_enclosing_or_adjacent_block(bytes, pos) {
             let block_start = open_idx + 1;
             let block_bytes = &bytes[block_start..close_idx];
@@ -674,7 +721,7 @@ pub fn set_color(
                 let tag_end = find_tag_end(block_bytes, cur + 1);
                 let rem = tag_end - (cur + 1);
                 // Preserve any colour tags before a `\r` reset in the same block.
-                if rem >= 1 && is_r_reset_tag(&block_bytes[cur + 1..tag_end], &[]) {
+                if rem >= 1 && is_r_reset_tag(&block_bytes[cur + 1..tag_end], styles) {
                     first_span = None;
                     has_duplicate = false;
                 } else {
@@ -698,34 +745,45 @@ pub fn set_color(
             if has_duplicate {
                 let mut out = String::with_capacity(text.len() + 12);
                 out.push_str(&text[..=open_idx]);
-                write_block_with_tag(&mut out, &text[block_start..close_idx], tag, Some(val_str));
-                out.push_str(&text[close_idx..]);
-                let delta = out.len().cast_signed() - text.len().cast_signed();
-                (out, delta)
+                write_block_with_tag_with_styles(
+                    &mut out,
+                    &text[block_start..close_idx],
+                    tag,
+                    Some(val_str),
+                    styles,
+                );
+                out.push('}');
+                let emitted_end = out.len();
+                out.push_str(&text[close_idx + 1..]);
+                (out, open_idx, close_idx + 1, emitted_end)
             } else if let Some((s, e)) = first_span {
                 let mut out = String::with_capacity(text.len() - (e - s) + 12);
                 out.push_str(&text[..s]);
                 out.push_str(tag_str);
+                let delta = out.len().cast_signed() - e.cast_signed();
+                let emitted_block_end = (close_idx + 1).saturating_add_signed(delta);
                 out.push_str(&text[e..]);
-                let delta = out.len().cast_signed() - text.len().cast_signed();
-                (out, delta)
+                (out, open_idx, close_idx + 1, emitted_block_end)
             } else {
                 let mut out = String::with_capacity(text.len() + 12);
                 out.push_str(&text[..close_idx]);
                 out.push_str(tag_str);
-                out.push_str(&text[close_idx..]);
-                (out, 12isize)
+                out.push('}');
+                let emitted_end = out.len();
+                out.push_str(&text[close_idx + 1..]);
+                (out, open_idx, close_idx + 1, emitted_end)
             }
         } else {
             let mut out = String::with_capacity(text.len() + 14);
             out.push_str(&text[..pos]);
             out.push_str(wrapped_str);
+            let emitted_end = out.len();
             out.push_str(&text[pos..]);
-            (out, 14isize)
+            (out, pos, pos, emitted_end)
         };
 
-    let new_start = sel.start.saturating_add_signed(delta_at_start);
-    let new_end = sel.end.saturating_add_signed(delta_at_start);
+    let new_start = adjust_offset_after_span(sel.start, span_start, span_end, emitted_end);
+    let new_end = adjust_offset_after_span(sel.end, span_start, span_end, emitted_end);
     let selection = TextSelection::clamped(new_start, new_end, &new_text);
     Ok(TextEditResult {
         text: new_text,
@@ -1599,11 +1657,13 @@ fn toggle_binary_tag(
     // Fast path / early exit: collapsed caret does not need to scan past `eff_pos`.
     if sel.is_empty() {
         let mut out = String::with_capacity(text.len() + 6);
-        out.push_str(&text[..start_edit.span_start()]);
+        let span_start = start_edit.span_start();
+        let span_end = start_edit.span_end();
+        out.push_str(&text[..span_start]);
         emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
-        let delta = out.len().cast_signed() - start_edit.span_end().cast_signed();
-        out.push_str(&text[start_edit.span_end()..]);
-        let new_start = sel.start.saturating_add_signed(delta);
+        let emitted_end = out.len();
+        out.push_str(&text[span_end..]);
+        let new_start = adjust_offset_after_span(sel.start, span_start, span_end, emitted_end);
         let selection = TextSelection::clamped(new_start, new_start, &out);
         return TextEditResult {
             text: out,
@@ -1633,12 +1693,14 @@ fn toggle_binary_tag(
     if eff_pos > end_span_start {
         // Degenerate case: selection is strictly inside a single `{...}` block.
         let mut out = String::with_capacity(text.len() + 6);
-        out.push_str(&text[..start_edit.span_start()]);
+        let span_start = start_edit.span_start();
+        let span_end = start_edit.span_end();
+        out.push_str(&text[..span_start]);
         emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
-        let delta = out.len().cast_signed() - start_edit.span_end().cast_signed();
-        out.push_str(&text[start_edit.span_end()..]);
-        let new_start = sel.start.saturating_add_signed(delta);
-        let new_end = sel.end.saturating_add_signed(delta);
+        let emitted_end = out.len();
+        out.push_str(&text[span_end..]);
+        let new_start = adjust_offset_after_span(sel.start, span_start, span_end, emitted_end);
+        let new_end = adjust_offset_after_span(sel.end, span_start, span_end, emitted_end);
         let selection = TextSelection::clamped(new_start, new_end, &out);
         return TextEditResult {
             text: out,
@@ -1871,7 +1933,7 @@ fn write_block_with_tag_with_styles(
         let raw = &bytes[start + 1..j];
         let is_exact = raw.starts_with(target) && {
             let rest = &raw[target.len()..];
-            (takes_text && (target != b"r" || is_r_reset_tag(raw, &[])))
+            (takes_text && (target != b"r" || is_r_reset_tag(raw, styles)))
                 || rest.is_empty()
                 || !rest[0].is_ascii_alphabetic()
         };
@@ -1918,13 +1980,14 @@ fn replace_selection(text: &str, selection: TextSelection, insert: &str) -> Text
     }
 }
 
-/// Core Aegisub tag insertion/merging helper. Returns `(new_text, byte_delta_at_pos)`.
-fn insert_or_merge_tag_at(
+/// Core Aegisub tag insertion/merging helper. Returns `(new_text, span_start, span_end, emitted_end)`.
+fn insert_or_merge_tag_at_with_styles(
     text: &str,
     pos: usize,
     clean_name: &str,
     value: &str,
-) -> (String, isize) {
+    styles: &[AssStyle],
+) -> (String, usize, usize, usize) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let pos = pos.min(len);
@@ -1935,15 +1998,17 @@ fn insert_or_merge_tag_at(
     if let Some((open_idx, close_idx)) = block_bounds {
         let mut out = String::with_capacity(text.len() + 1 + clean_name.len() + value.len());
         out.push_str(&text[..=open_idx]);
-        write_block_with_tag(
+        write_block_with_tag_with_styles(
             &mut out,
             &text[open_idx + 1..close_idx],
             clean_name,
             Some(value),
+            styles,
         );
-        out.push_str(&text[close_idx..]);
-        let delta = out.len().cast_signed() - text.len().cast_signed();
-        return (out, delta);
+        out.push('}');
+        let emitted_end = out.len();
+        out.push_str(&text[close_idx + 1..]);
+        return (out, open_idx, close_idx + 1, emitted_end);
     }
 
     // Insert a brand-new `{\clean_name<value>}` at `pos`.
@@ -1954,9 +2019,9 @@ fn insert_or_merge_tag_at(
     out.push_str(clean_name);
     out.push_str(value);
     out.push('}');
+    let emitted_end = out.len();
     out.push_str(&text[pos..]);
-    let delta = (3 + clean_name.len() + value.len()).cast_signed();
-    (out, delta)
+    (out, pos, pos, emitted_end)
 }
 
 #[inline]
@@ -2369,5 +2434,41 @@ mod tests {
             .text,
             r"{\b1\rnd10\b1}Hi"
         );
+    }
+
+    #[test]
+    fn h08_h09_shrinking_block_caret_clamped_and_nd2_style_threaded() {
+        // H-08: caret inside/before deleted override block never jumps backwards before block start.
+        let r_at_start = toggle_bold(r"ab{\b1}cd", TextSelection::caret(2), "Default", &[]);
+        assert_eq!(r_at_start.text, "abcd");
+        assert_eq!(r_at_start.selection, TextSelection::caret(2));
+
+        let r_inside = toggle_bold(r"ab{\b1}cd", TextSelection::caret(3), "Default", &[]);
+        assert_eq!(r_inside.text, "abcd");
+        assert_eq!(r_inside.selection, TextSelection::caret(2));
+
+        // H-09: style named "nd2" triggers `\rnd2` as style reset in set_color_with_styles & set_tag_with_styles.
+        let mut nd2 = AssStyle::default();
+        nd2.set_name("nd2".to_owned());
+        let colored = set_color_with_styles(
+            r"{\1c&HFF0000&\rnd2}a",
+            TextSelection::caret(15),
+            1,
+            0x00,
+            0xFF,
+            0x00,
+            std::slice::from_ref(&nd2),
+        )
+        .expect("color with styles");
+        assert_eq!(colored.text, r"{\1c&HFF0000&\rnd2\1c&H00FF00&}a");
+
+        let reset = set_tag_with_styles(
+            r"{\rnd2}a",
+            TextSelection::caret(3),
+            "r",
+            "Default",
+            std::slice::from_ref(&nd2),
+        );
+        assert_eq!(reset.text, r"{\rDefault}a");
     }
 }

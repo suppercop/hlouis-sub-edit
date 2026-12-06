@@ -351,6 +351,34 @@ fn is_known_section_header(trimmed: &[u8]) -> bool {
         || trimmed.eq_ignore_ascii_case(b"[Aegisub Extradata]")
 }
 
+fn step_ass_event_count_line(
+    line: &[u8],
+    in_events: &mut bool,
+    in_uuencoded: &mut bool,
+    count: &mut usize,
+) {
+    let Some(&first) = line.first() else {
+        return;
+    };
+    if first == b'[' || first.is_ascii_whitespace() {
+        let trimmed = line.trim_ascii();
+        if trimmed.len() >= 2 && trimmed[0] == b'[' && trimmed[trimmed.len() - 1] == b']' {
+            let valid_header = !*in_uuencoded
+                || is_known_section_header(trimmed)
+                || trimmed.iter().any(|b| b.is_ascii_lowercase() || *b == b' ');
+            if valid_header {
+                *in_events = trimmed.eq_ignore_ascii_case(b"[Events]");
+                *in_uuencoded = trimmed.eq_ignore_ascii_case(b"[Fonts]")
+                    || trimmed.eq_ignore_ascii_case(b"[Graphics]");
+                return;
+            }
+        }
+    }
+    if *in_events && is_event_line(line) {
+        *count += 1;
+    }
+}
+
 /// Counts `Dialogue:` / `Comment:` lines inside `[Events]` sections without allocating an AST,
 /// matching `ass_core::parse_ass` section and prefix rules.
 fn count_ass_events_str(text: &str) -> usize {
@@ -361,26 +389,7 @@ fn count_ass_events_str(text: &str) -> usize {
 
     for raw in body.as_bytes().split(|&b| b == b'\n') {
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-        let Some(&first) = line.first() else {
-            continue;
-        };
-        if first == b'[' || first.is_ascii_whitespace() {
-            let trimmed = line.trim_ascii();
-            if trimmed.len() >= 2 && trimmed[0] == b'[' && trimmed[trimmed.len() - 1] == b']' {
-                let valid_header = !in_uuencoded
-                    || is_known_section_header(trimmed)
-                    || trimmed.iter().any(|b| b.is_ascii_lowercase() || *b == b' ');
-                if valid_header {
-                    in_events = trimmed.eq_ignore_ascii_case(b"[Events]");
-                    in_uuencoded = trimmed.eq_ignore_ascii_case(b"[Fonts]")
-                        || trimmed.eq_ignore_ascii_case(b"[Graphics]");
-                    continue;
-                }
-            }
-        }
-        if in_events && is_event_line(line) {
-            count += 1;
-        }
+        step_ass_event_count_line(line, &mut in_events, &mut in_uuencoded, &mut count);
     }
     count
 }
@@ -397,12 +406,63 @@ fn is_event_line(line: &[u8]) -> bool {
 /// Validates encoding and counts ASS event lines without full AST construction.
 /// Uses zero-allocation SIMD UTF-8 validation on the common UTF-8 path and falls back to
 /// [`ass_core::decode_bytes`] for UTF-16 / legacy encodings and corruption detection.
-fn validate_and_count_ass_events(bytes: &[u8]) -> Result<usize, &'static str> {
-    let (decoded, enc) = ass_core::decode_bytes_cow(bytes);
-    if enc.had_errors {
-        return Err("encoding contained invalid byte sequences");
+enum StreamCountError {
+    Io(std::io::Error),
+    Corrupt(&'static str),
+}
+
+fn stream_validate_and_count_ass_events(path: &Path) -> Result<usize, StreamCountError> {
+    use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+
+    let file = fs::File::open(path).map_err(StreamCountError::Io)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf = Vec::with_capacity(512);
+    let mut in_events = false;
+    let mut in_uuencoded = false;
+    let mut count = 0usize;
+    let mut first_line = true;
+
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(StreamCountError::Io)?;
+        if n == 0 {
+            break;
+        }
+        let mut slice: &[u8] = &line_buf;
+        if first_line {
+            first_line = false;
+            // Non-UTF-8 BOMs (UTF-16/UTF-32) need full-file transcoding fallback.
+            if slice.starts_with(&[0xFF, 0xFE]) || slice.starts_with(&[0xFE, 0xFF]) {
+                let mut rest = Vec::new();
+                rest.extend_from_slice(&line_buf);
+                reader
+                    .read_to_end(&mut rest)
+                    .map_err(StreamCountError::Io)?;
+                return validate_and_count_ass_events(&rest).map_err(StreamCountError::Corrupt);
+            }
+            if let Some(stripped) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                slice = stripped;
+            }
+        }
+        let trimmed = slice.strip_suffix(b"\n").unwrap_or(slice);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        if std::str::from_utf8(trimmed).is_err() {
+            // Fall back to encoding detector (Shift_JIS / CP1252 / BOM-less UTF-16) from offset 0.
+            let mut full_file = reader.into_inner();
+            full_file
+                .seek(SeekFrom::Start(0))
+                .map_err(StreamCountError::Io)?;
+            let mut bytes = Vec::new();
+            full_file
+                .read_to_end(&mut bytes)
+                .map_err(StreamCountError::Io)?;
+            return validate_and_count_ass_events(&bytes).map_err(StreamCountError::Corrupt);
+        }
+        step_ass_event_count_line(trimmed, &mut in_events, &mut in_uuencoded, &mut count);
     }
-    Ok(count_ass_events_str(&decoded))
+    Ok(count)
 }
 
 /// Returns `true` if `path` / `file_name` looks like a temporary crash remnant or hidden dotfile.
@@ -487,16 +547,13 @@ fn inspect_recoverable_entry(
             0
         }
     };
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
-        Err(e) => {
+    let event_line_count = match stream_validate_and_count_ass_events(&path) {
+        Ok(c) => c,
+        Err(StreamCountError::Io(e)) => {
             warnings.push(format!("could not read autosave {}: {e}", path.display()));
             return None;
         }
-    };
-    let event_line_count = match validate_and_count_ass_events(&bytes) {
-        Ok(c) => c,
-        Err(reason) => {
+        Err(StreamCountError::Corrupt(reason)) => {
             warnings.push(format!(
                 "skipped corrupt autosave {} ({reason})",
                 path.display()
@@ -605,7 +662,16 @@ pub enum DiffLine {
 }
 
 /// Zero-allocation byte-level line iterator matching `str::lines()` semantics (`\n` and `\r\n`).
+#[derive(Clone)]
 struct ByteLines<'a>(&'a [u8]);
+
+fn validate_and_count_ass_events(bytes: &[u8]) -> Result<usize, &'static str> {
+    let (decoded, enc) = ass_core::decode_bytes_cow(bytes);
+    if enc.had_errors {
+        return Err("encoding contained invalid byte sequences");
+    }
+    Ok(count_ass_events_str(&decoded))
+}
 
 impl<'a> Iterator for ByteLines<'a> {
     type Item = &'a [u8];
@@ -647,13 +713,13 @@ fn count_byte_lines(bytes: &[u8]) -> usize {
 fn common_line_prefix_offset(a: &[u8], b: &[u8]) -> usize {
     let min_len = a.len().min(b.len());
     let mut i = 0usize;
-    let (chunks_a, _) = a[..min_len].as_chunks::<8>();
-    let (chunks_b, _) = b[..min_len].as_chunks::<8>();
+    let (chunks_a, _) = a[..min_len].as_chunks::<32>();
+    let (chunks_b, _) = b[..min_len].as_chunks::<32>();
     for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
         if ca != cb {
             break;
         }
-        i += 8;
+        i += 32;
     }
     while i < min_len && a[i] == b[i] {
         i += 1;
@@ -664,6 +730,36 @@ fn common_line_prefix_offset(a: &[u8], b: &[u8]) -> usize {
         Some(nl) => nl + 1,
         None => 0,
     }
+}
+
+/// Computes the byte length of the longest common trailing whole-line suffix between `a` and `b`.
+#[inline]
+fn common_line_suffix_len(a: &[u8], b: &[u8]) -> usize {
+    let a_len = a.len();
+    let b_len = b.len();
+    let min_len = a_len.min(b_len);
+    let mut s = 0usize;
+    while s + 32 <= min_len && a[a_len - s - 32..a_len - s] == b[b_len - s - 32..b_len - s] {
+        s += 32;
+    }
+    while s < min_len && a[a_len - 1 - s] == b[b_len - 1 - s] {
+        s += 1;
+    }
+    if s == 0 {
+        return 0;
+    }
+    let cut_a = a_len - s;
+    let cut_b = b_len - s;
+    let aligned_a = cut_a == 0 || a[cut_a - 1] == b'\n';
+    let aligned_b = cut_b == 0 || b[cut_b - 1] == b'\n';
+    if aligned_a && aligned_b {
+        return s;
+    }
+    // Advance past the partial differing line to the next whole line boundary shared by both slices.
+    a[cut_a..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(0, |nl| s - (nl + 1))
 }
 
 /// Computes a concise line-by-line diff preview between `disk_text` and `autosave_text`.
@@ -771,6 +867,10 @@ pub fn compute_line_diff(disk_text: &str, autosave_text: &str) -> Vec<DiffLine> 
 }
 
 /// Counts changed lines without allocating (hot-path summary helper).
+///
+/// Trims common leading/trailing lines in SIMD-sized chunks and uses bounded lookahead
+/// resynchronization on the changed middle span so single-line insertions or deletions do not
+/// cascade across trailing lines.
 #[must_use]
 pub fn count_diff_lines(disk_text: &str, autosave_text: &str) -> usize {
     if disk_text == autosave_text {
@@ -779,14 +879,90 @@ pub fn count_diff_lines(disk_text: &str, autosave_text: &str) -> usize {
     let a_bytes = disk_text.as_bytes();
     let b_bytes = autosave_text.as_bytes();
     let start = common_line_prefix_offset(a_bytes, b_bytes);
-    let mut a = ByteLines(&a_bytes[start..]);
-    let mut b = ByteLines(&b_bytes[start..]);
+    let a_tail = &a_bytes[start..];
+    let b_tail = &b_bytes[start..];
+    if a_tail.is_empty() {
+        return count_byte_lines(b_tail);
+    }
+    if b_tail.is_empty() {
+        return count_byte_lines(a_tail);
+    }
+    count_diff_lines_mid(a_tail, b_tail)
+}
+
+#[cold]
+#[inline(never)]
+fn count_diff_lines_mid(a_tail: &[u8], b_tail: &[u8]) -> usize {
+    const LOOKAHEAD: usize = 32;
+
+    let suf = common_line_suffix_len(a_tail, b_tail);
+    let a_mid = &a_tail[..a_tail.len() - suf];
+    let b_mid = &b_tail[..b_tail.len() - suf];
+    if a_mid.is_empty() {
+        return count_byte_lines(b_mid);
+    }
+    if b_mid.is_empty() {
+        return count_byte_lines(a_mid);
+    }
+
+    let mut a = ByteLines(a_mid);
+    let mut b = ByteLines(b_mid);
     let mut changed = 0usize;
     loop {
+        let a_snap = a.clone();
+        let b_snap = b.clone();
         match (a.next(), b.next()) {
             (Some(la), Some(lb)) => {
-                if la != lb {
-                    changed += 1;
+                if la == lb {
+                    continue;
+                }
+                let mut found_in_b = None;
+                let mut peek_b = b.clone();
+                for db in 0..LOOKAHEAD {
+                    let Some(lb_ahead) = peek_b.next() else {
+                        break;
+                    };
+                    if lb_ahead == la {
+                        found_in_b = Some(db);
+                        break;
+                    }
+                }
+                let mut found_in_a = None;
+                let mut peek_a = a.clone();
+                for da in 0..LOOKAHEAD {
+                    let Some(la_ahead) = peek_a.next() else {
+                        break;
+                    };
+                    if la_ahead == lb {
+                        found_in_a = Some(da);
+                        break;
+                    }
+                }
+                match (found_in_a, found_in_b) {
+                    (Some(da), Some(db)) if da <= db => {
+                        for _ in 0..da {
+                            let _ = a.next();
+                        }
+                        b = b_snap;
+                        changed += da + 1;
+                    }
+                    (_, Some(db)) => {
+                        for _ in 0..db {
+                            let _ = b.next();
+                        }
+                        a = a_snap;
+                        changed += db + 1;
+                    }
+                    (Some(da), None) => {
+                        for _ in 0..da {
+                            let _ = a.next();
+                        }
+                        b = b_snap;
+                        changed += da + 1;
+                    }
+                    (None, None) => {
+                        changed += 1;
+                    }
                 }
             }
             (Some(_), None) => {
@@ -1183,6 +1359,40 @@ mod tests {
             "expected Unix epoch milliseconds (>= 2020-09-13), got {ts_val}"
         );
         sentinel.mark_clean_shutdown().expect("clean");
+    }
+
+    #[test]
+    fn g18_count_diff_lines_insertion_in_large_script_counts_one_change() {
+        let mut disk = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        let mut auto = disk.clone();
+        auto.push_str("Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Inserted\n");
+        for i in 0..1000 {
+            let line = format!("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line {i}\n");
+            disk.push_str(&line);
+            auto.push_str(&line);
+        }
+        assert_eq!(count_diff_lines(&disk, &auto), 1);
+        assert_eq!(count_diff_lines(&auto, &disk), 1);
+    }
+
+    #[test]
+    fn g21_stream_scan_handles_large_fonts_section_without_buffering_font_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ass_path = dir.path().join("huge_fonts.ass");
+        let mut content =
+            String::from("[Script Info]\nScriptType: v4.00+\n\n[Fonts]\nfontname: test.ttf\n");
+        for _ in 0..2000 {
+            content.push_str("MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6\n");
+        }
+        content.push_str("\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,World\n");
+        fs::write(&ass_path, content).expect("write");
+
+        let report = scan_recoverable_scripts(dir.path()).expect("scan");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].event_line_count, 2);
     }
 }
 

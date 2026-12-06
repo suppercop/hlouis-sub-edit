@@ -27,6 +27,40 @@ pub struct SemVer {
     pub patch: u32,
 }
 
+/// Zero-allocation `SemVer` including whether the tag carried a `-prerelease` suffix so callers
+/// can distinguish `1.0.0-rc.1 < 1.0.0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SemVerWithPre {
+    pub core: SemVer,
+    pub is_prerelease: bool,
+}
+
+impl Ord for SemVerWithPre {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.core
+            .cmp(&other.core)
+            .then_with(|| (!self.is_prerelease).cmp(&!other.is_prerelease))
+    }
+}
+
+impl PartialOrd for SemVerWithPre {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for SemVerWithPre {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_prerelease {
+            write!(f, "{}-pre", self.core)
+        } else {
+            fmt::Display::fmt(&self.core, f)
+        }
+    }
+}
+
 #[inline]
 fn parse_u32_bytes(b: &[u8], i: &mut usize) -> Option<u32> {
     let start = *i;
@@ -48,6 +82,13 @@ impl SemVer {
     #[inline]
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
+        Self::parse_with_prerelease(raw).map(|(core, _)| core)
+    }
+
+    /// Parses `raw` into `(SemVer, is_prerelease)` with **0 heap allocations**.
+    #[inline]
+    #[must_use]
+    pub fn parse_with_prerelease(raw: &str) -> Option<(Self, bool)> {
         let mut b = raw.as_bytes();
         // Fast ASCII trim (falls back to Unicode trim only if non-ASCII bytes are at edges).
         while let Some(&first) = b.first() {
@@ -92,17 +133,34 @@ impl SemVer {
             0
         };
 
+        let mut is_prerelease = false;
         if i < b.len() {
             // Only a non-empty `-prerelease` or `+build` suffix is permitted after core version.
             if !matches!(b[i], b'-' | b'+') || i + 1 >= b.len() {
                 return None;
             }
+            is_prerelease = b[i] == b'-';
         }
 
-        Some(Self {
-            major,
-            minor,
-            patch,
+        Some((
+            Self {
+                major,
+                minor,
+                patch,
+            },
+            is_prerelease,
+        ))
+    }
+}
+
+impl SemVerWithPre {
+    /// Parses a `SemVer` string preserving whether a `-prerelease` suffix is present (`0` heap allocs).
+    #[inline]
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        SemVer::parse_with_prerelease(raw).map(|(core, is_prerelease)| Self {
+            core,
+            is_prerelease,
         })
     }
 }
@@ -197,24 +255,48 @@ pub fn check_for_updates(
     timeout: Duration,
     transport: &dyn ReleaseTransport,
 ) -> Result<UpdateStatus, UpdateError> {
+    check_for_updates_semver(
+        SemVerWithPre {
+            core: current,
+            is_prerelease: false,
+        },
+        opt_in_enabled,
+        timeout,
+        transport,
+    )
+}
+
+/// Checks for updates using full [`SemVerWithPre`] comparison so pre-release builds (such as
+/// `"1.0.0-rc.1"`) are notified when matching stable `"1.0.0"` is released.
+///
+/// # Errors
+/// Returns [`UpdateError::OptInDisabled`] when `opt_in_enabled == false`, or transport/parse errors.
+pub fn check_for_updates_semver(
+    current: SemVerWithPre,
+    opt_in_enabled: bool,
+    timeout: Duration,
+    transport: &dyn ReleaseTransport,
+) -> Result<UpdateStatus, UpdateError> {
     if !opt_in_enabled {
         return Err(UpdateError::OptInDisabled);
     }
     let raw = transport.fetch_latest_json(RELEASES_API_URL, timeout)?;
     let dto: GitHubReleaseDto =
         serde_json::from_str(&raw).map_err(|e| UpdateError::InvalidPayload(e.to_string()))?;
-    if dto.draft || dto.prerelease {
-        return Ok(UpdateStatus::UpToDate { current });
-    }
-    let latest_ver = SemVer::parse(&dto.tag_name)
+    let latest_ver = SemVerWithPre::parse(&dto.tag_name)
         .ok_or_else(|| UpdateError::InvalidVersion(dto.tag_name.clone()))?;
+    if dto.draft || dto.prerelease || latest_ver.is_prerelease {
+        return Ok(UpdateStatus::UpToDate {
+            current: current.core,
+        });
+    }
 
     if latest_ver > current {
         let name = dto.name.unwrap_or_default();
         Ok(UpdateStatus::UpdateAvailable {
-            current,
+            current: current.core,
             latest: ReleaseInfo {
-                version: latest_ver,
+                version: latest_ver.core,
                 tag_name: dto.tag_name,
                 name,
                 html_url: dto.html_url.unwrap_or_default(),
@@ -223,8 +305,21 @@ pub fn check_for_updates(
             },
         })
     } else {
-        Ok(UpdateStatus::UpToDate { current })
+        Ok(UpdateStatus::UpToDate {
+            current: current.core,
+        })
     }
+}
+
+/// Non-blocking variant of [`show_update_dialog`]: renders the dialog without performing HTTP I/O
+/// on the UI thread, returning `true` when the user clicked "Check Now".
+pub fn show_update_dialog_nonblocking(
+    ui: &mut Ui,
+    state: &mut UpdateDialogState,
+    current: SemVer,
+    catalog: &Catalog,
+) -> bool {
+    show_update_dialog_inner(ui, state, current, catalog)
 }
 
 /// UI state for the egui update / release-notes dialog.
@@ -242,6 +337,21 @@ pub fn show_update_dialog(
     transport: &dyn ReleaseTransport,
     catalog: &Catalog,
 ) {
+    if show_update_dialog_inner(ui, state, current, catalog) {
+        state.status = Some(
+            check_for_updates(current, state.opt_in, DEFAULT_TIMEOUT, transport)
+                .map_err(|e| e.to_string()),
+        );
+    }
+}
+
+fn show_update_dialog_inner(
+    ui: &mut Ui,
+    state: &mut UpdateDialogState,
+    current: SemVer,
+    catalog: &Catalog,
+) -> bool {
+    let mut check_clicked = false;
     ui.heading(catalog.get("update-title").unwrap_or("Check for Updates"));
     ui.checkbox(
         &mut state.opt_in,
@@ -259,10 +369,7 @@ pub fn show_update_dialog(
             )
             .clicked()
         {
-            state.status = Some(
-                check_for_updates(current, state.opt_in, DEFAULT_TIMEOUT, transport)
-                    .map_err(|e| e.to_string()),
-            );
+            check_clicked = true;
         }
         if catalog.format_into("update-current-version", &[("version", &cur_str)], &mut buf) {
             ui.label(&buf);
@@ -318,6 +425,7 @@ pub fn show_update_dialog(
             });
         }
     }
+    check_clicked
 }
 
 #[cfg(test)]
@@ -440,5 +548,34 @@ mod tests {
             check_for_updates(cur, true, DEFAULT_TIMEOUT, &pre_rel).expect("ok"),
             UpdateStatus::UpToDate { current: cur }
         );
+    }
+
+    #[test]
+    fn g19_prerelease_semver_ordering_and_nonblocking_dialog() {
+        let pre = SemVerWithPre::parse("1.0.0-rc.1").expect("pre");
+        let stable = SemVerWithPre::parse("1.0.0").expect("stable");
+        assert!(stable > pre);
+
+        let stable_rel = MockTransport {
+            response: Ok(r#"{"tag_name":"v1.0.0","prerelease":false,"draft":false}"#.to_owned()),
+        };
+        let status = check_for_updates_semver(pre, true, DEFAULT_TIMEOUT, &stable_rel).expect("ok");
+        assert!(matches!(status, UpdateStatus::UpdateAvailable { .. }));
+
+        // Non-blocking dialog never calls network transport synchronously inside Ui.
+        let mut state = UpdateDialogState {
+            opt_in: true,
+            status: None,
+        };
+        let cat = Catalog::for_locale(Locale::En);
+        let cur = SemVer::parse("1.0.0").expect("cur");
+        let mut clicked = false;
+        let builder = Harness::builder().with_accessibility_check(false);
+        let mut harness = builder.build_ui(|ui| {
+            clicked = show_update_dialog_nonblocking(ui, &mut state, cur, &cat);
+        });
+        harness.run();
+        drop(harness);
+        assert!(!clicked);
     }
 }

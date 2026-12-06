@@ -279,7 +279,7 @@ impl ScriptFile {
     /// Returns a reference to the `[Script Info]` section, if present.
     #[must_use]
     pub fn script_info(&self) -> Option<&KeyValueSection> {
-        self.sections.iter().find_map(|s| match s {
+        self.sections.iter().rev().find_map(|s| match s {
             Section::ScriptInfo(sec) => Some(sec),
             _ => None,
         })
@@ -287,7 +287,7 @@ impl ScriptFile {
 
     /// Returns a mutable reference to the `[Script Info]` section, if present.
     pub fn script_info_mut(&mut self) -> Option<&mut KeyValueSection> {
-        self.sections.iter_mut().find_map(|s| match s {
+        self.sections.iter_mut().rev().find_map(|s| match s {
             Section::ScriptInfo(sec) => Some(sec),
             _ => None,
         })
@@ -298,7 +298,7 @@ impl ScriptFile {
         let pos = self
             .sections
             .iter()
-            .position(|s| matches!(s, Section::ScriptInfo(_)));
+            .rposition(|s| matches!(s, Section::ScriptInfo(_)));
         let idx = if let Some(i) = pos {
             i
         } else {
@@ -322,7 +322,7 @@ impl ScriptFile {
     /// Returns a reference to the `[Aegisub Project Garbage]` section, if present.
     #[must_use]
     pub fn aegisub_garbage(&self) -> Option<&KeyValueSection> {
-        self.sections.iter().find_map(|s| match s {
+        self.sections.iter().rev().find_map(|s| match s {
             Section::AegisubGarbage(sec) => Some(sec),
             _ => None,
         })
@@ -331,7 +331,7 @@ impl ScriptFile {
     /// Returns a reference to the `[V4+ Styles]` section, if present.
     #[must_use]
     pub fn styles_section(&self) -> Option<&StylesSection> {
-        self.sections.iter().find_map(|s| match s {
+        self.sections.iter().rev().find_map(|s| match s {
             Section::Styles(sec) => Some(sec),
             _ => None,
         })
@@ -339,7 +339,7 @@ impl ScriptFile {
 
     /// Returns a mutable reference to the `[V4+ Styles]` section, if present.
     pub fn styles_section_mut(&mut self) -> Option<&mut StylesSection> {
-        self.sections.iter_mut().find_map(|s| match s {
+        self.sections.iter_mut().rev().find_map(|s| match s {
             Section::Styles(sec) => Some(sec),
             _ => None,
         })
@@ -388,7 +388,7 @@ impl ScriptFile {
         let pos = self
             .sections
             .iter()
-            .position(|s| matches!(s, Section::Styles(_)));
+            .rposition(|s| matches!(s, Section::Styles(_)));
         let idx = if let Some(i) = pos {
             i
         } else {

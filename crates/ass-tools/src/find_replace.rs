@@ -230,20 +230,12 @@ fn normalize_perl_replacement(replacement: &str) -> Cow<'_, str> {
     let mut needs_edit = false;
     let mut scan = 0usize;
     while scan < bytes.len() {
-        if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
-            if matches!(bytes[scan + 1], b'1'..=b'9')
-                || (bytes[scan + 1] == b'\\'
-                    && bytes
-                        .get(scan + 2)
-                        .is_some_and(|b| matches!(b, b'1'..=b'9')))
-            {
-                needs_edit = true;
-                break;
-            }
-            if bytes[scan + 1] == b'\\' {
-                scan += 2;
-                continue;
-            }
+        if bytes[scan] == b'\\'
+            && scan + 1 < bytes.len()
+            && (matches!(bytes[scan + 1], b'1'..=b'9') || bytes[scan + 1] == b'\\')
+        {
+            needs_edit = true;
+            break;
         }
         scan += 1;
     }
@@ -265,15 +257,11 @@ fn normalize_perl_replacement(replacement: &str) -> Cow<'_, str> {
                 i += 2;
                 chunk_start = i;
                 continue;
-            } else if next == b'\\' && bytes.get(i + 2).is_some_and(|b| matches!(b, b'1'..=b'9')) {
+            } else if next == b'\\' {
                 out.push_str(&replacement[chunk_start..i]);
                 out.push('\\');
-                out.push(char::from(bytes[i + 2]));
-                i += 3;
-                chunk_start = i;
-                continue;
-            } else if next == b'\\' {
                 i += 2;
+                chunk_start = i;
                 continue;
             }
         }
@@ -1110,5 +1098,59 @@ mod tests {
         assert_eq!(evs[0].text(), r"{\i1}word 42 end");
         // Dialogue replaced with backrefs expanded and tags intact.
         assert_eq!(evs[1].text(), r"{\c&H00FF00&}42:word0\1 7:word0\1");
+    }
+
+    #[test]
+    fn h17_perl_replacement_handles_escaped_backslash_before_group_and_pairs() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .set_entries(vec![EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "a",
+            ))]);
+        let (cmd1, count1) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "(a)",
+                replacement: r"\\\1",
+                field: SearchField::Text,
+                case_sensitive: true,
+                use_regex: true,
+                skip_tags: false,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("replace1");
+        assert_eq!(count1, 1);
+        cmd1.apply(&mut script).expect("apply1");
+        assert_eq!(script.events().next().unwrap().text(), r"\a");
+
+        // Four backslashes in replacement (`\\\\`) represent two escaped backslashes -> `\\`,
+        // and two backslashes (`\\`) represent one literal `\`.
+        let mut script2 = ScriptFile::new_default();
+        script2
+            .ensure_events_section_mut()
+            .set_entries(vec![EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "a",
+            ))]);
+        let (cmd2, _) = find_and_replace(
+            &script2,
+            FindReplaceOptions {
+                query: "(a)",
+                replacement: r"\\",
+                field: SearchField::Text,
+                case_sensitive: true,
+                use_regex: true,
+                skip_tags: false,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("replace2");
+        cmd2.apply(&mut script2).expect("apply2");
+        assert_eq!(script2.events().next().unwrap().text(), r"\");
     }
 }

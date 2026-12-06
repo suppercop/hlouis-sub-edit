@@ -559,9 +559,12 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         .ensure_events_section_mut()
         .reserve_entries(total_events);
 
-    let mut style_idx = merged
-        .styles_section()
-        .map_or(0, ass_core::StylesSection::style_count);
+    let mut style_idx = 0usize;
+    if !tracks.is_empty() {
+        merged.ensure_styles_section_mut().entries.clear();
+    }
+    let mut style_key_buf = String::new();
+    let mut r_tag_buf = String::new();
 
     for ext in tracks {
         let track_num = ext.track.number;
@@ -590,7 +593,7 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
             if first_renamed.is_none() {
                 first_renamed = Some(new_name.clone());
             }
-            style_rename_map.insert(orig_name, new_name);
+            style_rename_map.insert(orig_name.to_ascii_lowercase(), new_name);
         }
         if first_renamed.is_none() {
             let mut st = ass_core::AssStyle::default();
@@ -606,12 +609,85 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         let ev_sec = merged.ensure_events_section_mut();
         for ev in ext.script.events() {
             let mut cloned = ev.clone();
-            let mapped_style = style_rename_map.get(ev.style()).unwrap_or(&fallback_style);
+            style_key_buf.clear();
+            style_key_buf.push_str(ev.style());
+            style_key_buf.make_ascii_lowercase();
+            let mapped_style = style_rename_map
+                .get(&style_key_buf)
+                .unwrap_or(&fallback_style);
             cloned.set_style(mapped_style.clone());
+            if rewrite_r_tags_in_text(
+                cloned.text(),
+                &style_rename_map,
+                &mut style_key_buf,
+                &mut r_tag_buf,
+            ) {
+                cloned.set_text_str(&r_tag_buf);
+            }
             ev_sec.push_event(cloned);
         }
     }
     merged
+}
+
+fn rewrite_r_tags_in_text(
+    text: &str,
+    rename_map: &HashMap<String, String>,
+    key_buf: &mut String,
+    out: &mut String,
+) -> bool {
+    if !text.as_bytes().windows(2).any(|w| w == b"\\r") || !text.contains('{') {
+        return false;
+    }
+    out.clear();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut copied_up_to = 0usize;
+    let mut changed = false;
+
+    while i < len {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let Some(rel_close) = bytes[i + 1..].iter().position(|&b| b == b'}') else {
+            break;
+        };
+        let block_end = i + 1 + rel_close;
+        let mut j = i + 1;
+        while j < block_end {
+            if bytes[j] == b'\\' && j + 1 < block_end && bytes[j + 1] == b'r' {
+                let arg_start = j + 2;
+                let mut arg_end = arg_start;
+                while arg_end < block_end && bytes[arg_end] != b'\\' {
+                    arg_end += 1;
+                }
+                let raw_arg = &text[arg_start..arg_end];
+                let trimmed = raw_arg.trim();
+                if !trimmed.is_empty() {
+                    key_buf.clear();
+                    key_buf.push_str(trimmed);
+                    key_buf.make_ascii_lowercase();
+                    if let Some(new_style) = rename_map.get(key_buf) {
+                        out.push_str(&text[copied_up_to..arg_start]);
+                        out.push_str(new_style);
+                        copied_up_to = arg_end;
+                        changed = true;
+                    }
+                }
+                j = arg_end;
+            } else {
+                j += 1;
+            }
+        }
+        i = block_end + 1;
+    }
+
+    if changed {
+        out.push_str(&text[copied_up_to..]);
+    }
+    changed
 }
 
 /// Converts a slice of `(start, end, raw_srt_text)` entries into an ASS [`ScriptFile`] in one
@@ -647,6 +723,12 @@ pub fn convert_srt_events_to_ass(
 /// - `\r\n` / `\n` → `\N`
 pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
     srt_text_to_ass_into_opts::<true, false>(input, out);
+}
+
+/// Converts pure SRT formatted cue text (without stripping `WebVTT` `<c>`/`<v>`/`<ruby>` tags)
+/// into ASS dialogue text, writing into `out`.
+pub fn srt_plain_text_to_ass_into(input: &str, out: &mut String) {
+    srt_text_to_ass_into_opts::<false, false>(input, out);
 }
 
 /// 256-byte LUT marking bytes that require special handling in SRT->ASS conversion.
@@ -794,12 +876,12 @@ impl<'a> FontStack<'a> {
     }
 
     fn open_font(&mut self, attrs: &'a str, out: &mut String) {
-        if self.depth < MAX_FONT_STACK {
-            self.stack[self.depth] = self.cur;
-            self.depth += 1;
-        } else {
+        if self.depth >= MAX_FONT_STACK {
             self.overflow_depth = self.overflow_depth.saturating_add(1);
+            return;
         }
+        self.stack[self.depth] = self.cur;
+        self.depth += 1;
         let parsed = parse_font_attrs(attrs);
         let start_len = out.len();
         out.push('{');
@@ -1560,5 +1642,99 @@ mod tests {
         let mut bare = String::new();
         srt_text_to_ass_into_opts::<false, true>("<i>a</i> <b>b</b> {u}c{/u} <s>d</s>", &mut bare);
         assert_eq!(bare, r"{\i1}a{\i} {\b1}b{\b} {\u1}c{\u} {\s1}d{\s}");
+    }
+
+    #[test]
+    fn g22_font_stack_overflow_does_not_corrupt_cur_state() {
+        let mut s = String::new();
+        for _ in 0..16 {
+            s.push_str(r##"<font color="#FF0000">"##);
+        }
+        s.push_str(r##"<font color="#00FF00" size="99">Overflow</font>StillRed"##);
+        for _ in 0..16 {
+            s.push_str("</font>");
+        }
+        let mut out = String::new();
+        srt_plain_text_to_ass_into(&s, &mut out);
+        assert!(
+            !out.contains(r"\fs99"),
+            "overflowing nested <font> must not mutate active state or emit tags: {out}"
+        );
+        assert!(
+            out.contains("OverflowStillRed"),
+            "closing overflowed <font> must restore cleanly without emitting stale reset: {out}"
+        );
+    }
+
+    #[test]
+    fn g08_merge_extracted_case_insensitive_styles_rewrites_reset_tags_and_drops_seed_default() {
+        let mut s1 = ScriptFile::new_default();
+        s1.styles_section_mut()
+            .expect("styles")
+            .get_style_mut(0)
+            .expect("default")
+            .set_name("Main");
+        let mut sign_st = ass_core::AssStyle::default();
+        sign_st.set_name("Sign");
+        s1.ensure_styles_section_mut().insert_style(1, sign_st);
+        let mut ev1 = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r"{\rSign\rnd10}Hi");
+        ev1.set_style("sign");
+        s1.ensure_events_section_mut().push_event(ev1);
+
+        let mut s2 = ScriptFile::new_default();
+        s2.styles_section_mut()
+            .expect("styles")
+            .get_style_mut(0)
+            .expect("default")
+            .set_name("Alt");
+        s2.ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "Two",
+            ));
+
+        let t1 = TrackInfo {
+            number: 1,
+            track_type: TrackType::Subtitle,
+            codec_id: "S_TEXT/ASS".to_owned(),
+            subtitle_codec: SubtitleCodec::Ass,
+            language: Some("eng".to_owned()),
+            language_bcp47: None,
+            name: None,
+            is_default: true,
+            is_forced: false,
+            codec_private: None,
+            encodings: Vec::new(),
+        };
+        let mut t2 = t1.clone();
+        t2.number = 2;
+
+        let merged = merge_extracted(vec![
+            ExtractedTrack {
+                track: t1,
+                script: s1,
+                event_count: 1,
+                warnings: Vec::new(),
+            },
+            ExtractedTrack {
+                track: t2,
+                script: s2,
+                event_count: 1,
+                warnings: Vec::new(),
+            },
+        ]);
+        let style_names: Vec<&str> = merged.styles().map(ass_core::AssStyle::name).collect();
+        assert!(
+            !style_names.contains(&"Default"),
+            "seed Default must not remain when tracks supply styles: {style_names:?}"
+        );
+        assert_eq!(
+            style_names,
+            vec!["Track1_Main", "Track1_Sign", "Track2_Alt"]
+        );
+        let evs: Vec<&AssEvent> = merged.events().collect();
+        assert_eq!(evs[0].style(), "Track1_Sign");
+        assert_eq!(evs[0].text(), r"{\rTrack1_Sign\rnd10}Hi");
     }
 }

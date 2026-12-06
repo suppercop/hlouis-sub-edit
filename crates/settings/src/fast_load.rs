@@ -104,6 +104,22 @@ impl<'a> Scanner<'a> {
         Some(())
     }
 
+    fn skip_string_array(&mut self) -> Option<()> {
+        if !self.eat(b'[') {
+            return None;
+        }
+        if self.eat(b']') {
+            return Some(());
+        }
+        loop {
+            let _ = self.str_slice()?;
+            if self.eat(b',') {
+                continue;
+            }
+            return self.eat(b']').then_some(());
+        }
+    }
+
     #[inline]
     fn bool_val(&mut self) -> Option<bool> {
         self.skip_ws();
@@ -1183,6 +1199,9 @@ fn parse_ui_state(sc: &mut Scanner<'_>, dst: &mut UiStatePrefs) -> Option<()> {
             "layout_view_mode" => {
                 mark_seen_u64(&mut seen, 34)?;
                 s.set_string(&mut dst.layout_view_mode)?;
+            }
+            "_recent_video_for_sub_mru" | "_recent_line_filter_for_sub_mru" => {
+                s.skip_string_array()?;
             }
             _ => return None,
         }

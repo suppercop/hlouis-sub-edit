@@ -67,6 +67,42 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
     (cow.into_owned(), enc)
 }
 
+fn detect_bomless_utf16_endianness(bytes: &[u8], sample: &[u8]) -> Option<bool> {
+    let sample_pairs = sample.as_chunks::<2>().0;
+    let pairs = sample_pairs.len();
+    let mut even_nul = 0usize;
+    let mut odd_nul = 0usize;
+    for &pair in sample_pairs {
+        if pair[0] == 0 && pair[1] != 0 {
+            even_nul += 1;
+        } else if pair[1] == 0 && pair[0] != 0 {
+            odd_nul += 1;
+        }
+    }
+    let even_len = bytes.len().is_multiple_of(2);
+    if even_len && odd_nul * 3 >= pairs && even_nul * 10 <= pairs {
+        return Some(false);
+    }
+    if even_len && even_nul * 3 >= pairs && odd_nul * 10 <= pairs {
+        return Some(true);
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return None;
+    }
+    let even_prefix = &bytes[..bytes.len() & !1];
+    if ((odd_nul >= 2 && even_nul * 10 <= odd_nul) || (odd_nul == 1 && even_nul == 0))
+        && (even_len || !UTF_16LE.decode_without_bom_handling(even_prefix).1)
+    {
+        return Some(false);
+    }
+    if ((even_nul >= 2 && odd_nul * 10 <= even_nul) || (even_nul == 1 && odd_nul == 0))
+        && (even_len || !UTF_16BE.decode_without_bom_handling(even_prefix).1)
+    {
+        return Some(true);
+    }
+    None
+}
+
 /// Zero-copy variant of [`decode_bytes`] that borrows valid UTF-8 inputs (with or without UTF-8
 /// BOM) directly without allocating a full-file copy.
 #[must_use]
@@ -128,41 +164,23 @@ pub fn decode_bytes_cow(bytes: &[u8]) -> (Cow<'_, str>, DetectedEncoding) {
     }
 
     // Detect BOM-less UTF-16LE / UTF-16BE before `str::from_utf8` because ASCII UTF-16 with NUL
-    // padding bytes is technically valid UTF-8.
-    let sample = &bytes[..bytes.len().min(512)];
-    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && sample.contains(&0) {
-        let pairs = sample.len() / 2;
-        let mut even_nul = 0usize;
-        let mut odd_nul = 0usize;
-        for &pair in sample.as_chunks::<2>().0 {
-            if pair[0] == 0 && pair[1] != 0 {
-                even_nul += 1;
-            } else if pair[1] == 0 && pair[0] != 0 {
-                odd_nul += 1;
-            }
-        }
-        if odd_nul * 3 >= pairs && even_nul * 10 <= pairs {
-            let (cow, had_errors) = UTF_16LE.decode_without_bom_handling(bytes);
-            return (
-                cow,
-                DetectedEncoding {
-                    name: UTF_16LE.name(),
-                    has_bom: false,
-                    had_errors,
-                },
-            );
-        }
-        if even_nul * 3 >= pairs && odd_nul * 10 <= pairs {
-            let (cow, had_errors) = UTF_16BE.decode_without_bom_handling(bytes);
-            return (
-                cow,
-                DetectedEncoding {
-                    name: UTF_16BE.name(),
-                    has_bom: false,
-                    had_errors,
-                },
-            );
-        }
+    // padding bytes is technically valid UTF-8, while CJK-heavy BOM-less UTF-16 may have fewer
+    // than 30% NUL bytes or fail `str::from_utf8`.
+    let sample = &bytes[..bytes.len().min(4096)];
+    if bytes.len() >= 4
+        && sample.contains(&0)
+        && let Some(is_be) = detect_bomless_utf16_endianness(bytes, sample)
+    {
+        let enc = if is_be { UTF_16BE } else { UTF_16LE };
+        let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
+        return (
+            cow,
+            DetectedEncoding {
+                name: enc.name(),
+                has_bom: false,
+                had_errors,
+            },
+        );
     }
 
     // 2. Valid UTF-8 without BOM.

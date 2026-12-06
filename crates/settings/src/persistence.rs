@@ -33,9 +33,6 @@ pub fn merge_settings_file(
         .open(lock_path)?;
     lock.lock()?;
 
-    let mut sanitized = current.clone();
-    sanitized.validate_and_clamp();
-    let json = sanitized.save_json()?;
     let merged = match fs::read_to_string(path) {
         Ok(raw) => {
             let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
@@ -44,14 +41,31 @@ pub fn merge_settings_file(
             if current == baseline {
                 return Ok(());
             }
+            let mut sanitized = current.clone();
+            sanitized.validate_and_clamp();
             let mut disk: Value = serde_json::from_str(clean)?;
-            let old: Value = serde_json::from_str(&baseline.save_json()?)?;
-            let new: Value = serde_json::from_str(&json)?;
+            let old = serde_json::to_value(baseline)?;
+            let new = serde_json::to_value(&sanitized)?;
             merge_fields(&mut disk, &old, &new);
-            cap_recent_sub_maps(&mut disk);
+            cap_recent_sub_maps(&mut disk, &old, &new);
             serde_json::to_string_pretty(&disk)?
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => json,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut sanitized = current.clone();
+            sanitized.validate_and_clamp();
+            let json = sanitized.save_json()?;
+            if sanitized.ui_state.recent_video_for_sub.len() > MAX_RECENT_VIDEO_FOR_SUB
+                || sanitized.ui_state.recent_line_filter_for_sub.len() > MAX_RECENT_VIDEO_FOR_SUB
+            {
+                let mut disk: Value = serde_json::to_value(&sanitized)?;
+                let snapshot = disk.clone();
+                let empty = Value::Object(serde_json::Map::new());
+                cap_recent_sub_maps(&mut disk, &empty, &snapshot);
+                serde_json::to_string_pretty(&disk)?
+            } else {
+                json
+            }
+        }
         Err(e) => return Err(e.into()),
     };
     let mut temp = tempfile::Builder::new().make_in(dir, |path| {
@@ -131,6 +145,24 @@ fn merge_fields_with_key(field_key: Option<&str>, disk: &mut Value, old: &Value,
                 *disk = new.clone();
             }
         }
+        (Value::Null, Value::String(new_s)) => {
+            if let Value::String(disk_s) = disk
+                && let (Ok(mut disk_obj), Ok(new_obj)) = (
+                    serde_json::from_str::<Value>(disk_s),
+                    serde_json::from_str::<Value>(new_s),
+                )
+                && disk_obj.is_object()
+                && new_obj.is_object()
+            {
+                let old_empty = Value::Object(serde_json::Map::new());
+                merge_fields_with_key(field_key, &mut disk_obj, &old_empty, &new_obj);
+                if let Ok(reencoded) = serde_json::to_string(&disk_obj) {
+                    *disk_s = reencoded;
+                    return;
+                }
+            }
+            *disk = new.clone();
+        }
         (Value::String(old_s), Value::String(new_s)) => {
             if let Value::String(disk_s) = disk
                 && let (Ok(mut disk_obj), Ok(old_obj), Ok(new_obj)) = (
@@ -156,21 +188,84 @@ fn merge_fields_with_key(field_key: Option<&str>, disk: &mut Value, old: &Value,
     }
 }
 
-fn cap_recent_sub_maps(disk: &mut Value) {
-    let Some(ui_state) = disk.get_mut("ui_state") else {
-        return;
+fn collect_touched_sub_keys(old: &Value, new: &Value, field: &str) -> Vec<String> {
+    let Some(new_map) = new
+        .get("ui_state")
+        .and_then(|u| u.get(field))
+        .and_then(Value::as_object)
+    else {
+        return Vec::new();
     };
-    for field in ["recent_video_for_sub", "recent_line_filter_for_sub"] {
-        let Some(map) = ui_state.get_mut(field).and_then(Value::as_object_mut) else {
+    let old_map = old
+        .get("ui_state")
+        .and_then(|u| u.get(field))
+        .and_then(Value::as_object);
+    let mut touched = Vec::new();
+    for (k, v) in new_map {
+        if old_map.and_then(|m| m.get(k)) != Some(v) {
+            touched.push(k.clone());
+        }
+    }
+    touched
+}
+
+fn cap_recent_sub_maps(disk: &mut Value, old: &Value, new: &Value) {
+    for (field, mru_key) in [
+        ("recent_video_for_sub", "_recent_video_for_sub_mru"),
+        (
+            "recent_line_filter_for_sub",
+            "_recent_line_filter_for_sub_mru",
+        ),
+    ] {
+        let touched = collect_touched_sub_keys(old, new, field);
+        let Some(ui_state) = disk.get_mut("ui_state").and_then(Value::as_object_mut) else {
             continue;
         };
-        if map.len() <= MAX_RECENT_VIDEO_FOR_SUB {
+        let mut mru: Vec<String> = ui_state
+            .get(mru_key)
+            .and_then(Value::as_array)
+            .map_or_default(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            });
+
+        let Some(map) = ui_state.get_mut(field).and_then(Value::as_object_mut) else {
+            ui_state.remove(mru_key);
             continue;
+        };
+
+        mru.retain(|k| map.contains_key(k));
+        let mut seen = std::collections::HashSet::with_capacity(map.len());
+        mru.retain(|k| seen.insert(k.clone()));
+
+        for k in map.keys() {
+            if !seen.contains(k) && !touched.contains(k) {
+                mru.push(k.clone());
+                seen.insert(k.clone());
+            }
         }
-        let excess = map.len() - MAX_RECENT_VIDEO_FOR_SUB;
-        let to_remove: Vec<String> = map.keys().take(excess).cloned().collect();
-        for key in to_remove {
-            map.remove(&key);
+        for k in &touched {
+            if map.contains_key(k) {
+                if let Some(pos) = mru.iter().position(|existing| existing == k) {
+                    mru.remove(pos);
+                }
+                mru.push(k.clone());
+            }
+        }
+
+        while map.len() > MAX_RECENT_VIDEO_FOR_SUB && !mru.is_empty() {
+            let oldest = mru.remove(0);
+            map.remove(&oldest);
+        }
+
+        if mru.is_empty() {
+            ui_state.remove(mru_key);
+        } else {
+            ui_state.insert(
+                mru_key.to_owned(),
+                Value::Array(mru.into_iter().map(Value::String).collect()),
+            );
         }
     }
 }
@@ -298,6 +393,66 @@ mod tests {
                 .cloned(),
             Some(next_list),
             "ordered MRU recent_files must overwrite cleanly rather than unioning stale tail"
+        );
+    }
+
+    #[test]
+    fn g09_merges_dialogs_json_when_baseline_was_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut base = AppSettings::default();
+        base.ui_state.dialogs_json = None;
+        merge_settings_file(&path, &base, &base).unwrap();
+
+        let mut inst_a = base.clone();
+        inst_a.ui_state.dialogs_json = Some(r#"{"find":"alpha"}"#.to_owned());
+        merge_settings_file(&path, &base, &inst_a).unwrap();
+
+        let mut inst_b = base.clone();
+        inst_b.ui_state.dialogs_json = Some(r#"{"shift":25}"#.to_owned());
+        merge_settings_file(&path, &base, &inst_b).unwrap();
+
+        let loaded = AppSettings::load_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        let dialogs: Value =
+            serde_json::from_str(loaded.ui_state.dialogs_json.as_deref().unwrap()).unwrap();
+        assert_eq!(dialogs["find"], json!("alpha"));
+        assert_eq!(dialogs["shift"], json!(25));
+    }
+
+    #[test]
+    fn g20_lru_eviction_keeps_lexicographically_smallest_recent_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut base = AppSettings::default();
+        for i in 0..64 {
+            base.ui_state
+                .recent_video_for_sub
+                .insert(format!("sub_{i:02}.ass"), format!("vid_{i:02}.mkv"));
+        }
+        // Create initial file with the 64 entries seeded.
+        let mut init_base = AppSettings::default();
+        merge_settings_file(&path, &init_base, &base).unwrap();
+        init_base = base.clone();
+
+        // Insert "A_newest.ass" (lexicographically smallest!) and ensure it survives capping.
+        let mut updated = init_base.clone();
+        updated
+            .ui_state
+            .recent_video_for_sub
+            .insert("A_newest.ass".to_owned(), "A_vid.mkv".to_owned());
+        merge_settings_file(&path, &init_base, &updated).unwrap();
+
+        let loaded = AppSettings::load_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.ui_state.recent_video_for_sub.len(), 64);
+        assert_eq!(
+            loaded
+                .ui_state
+                .recent_video_for_sub
+                .get("A_newest.ass")
+                .map(String::as_str),
+            Some("A_vid.mkv")
         );
     }
 }

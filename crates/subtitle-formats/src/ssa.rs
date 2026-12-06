@@ -184,7 +184,18 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim();
 
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        let in_uuencoded = matches!(sec, SsaSection::Fonts | SsaSection::Graphics);
+        if trimmed.starts_with('[')
+            && trimmed.ends_with(']')
+            && (!in_uuencoded
+                || trimmed.eq_ignore_ascii_case("[Script Info]")
+                || trimmed.eq_ignore_ascii_case("[V4 Styles]")
+                || trimmed.eq_ignore_ascii_case("[V4+ Styles]")
+                || trimmed.eq_ignore_ascii_case("[Events]")
+                || trimmed.eq_ignore_ascii_case("[Fonts]")
+                || trimmed.eq_ignore_ascii_case("[Graphics]")
+                || trimmed.bytes().any(|b| b.is_ascii_lowercase() || b == b' '))
+        {
             if trimmed.eq_ignore_ascii_case("[Script Info]") {
                 sec = SsaSection::ScriptInfo;
                 has_script_info = true;
@@ -358,13 +369,11 @@ fn parse_ssa_style(
         }
     };
 
-    let has_outline_col = if format.is_empty() {
-        false
-    } else {
-        format.iter().any(|c| c == "outlinecolour")
-    };
+    let has_outline_col = !format.is_empty() && format.iter().any(|c| c == "outlinecolour");
+    let has_back_col = format.is_empty() || format.iter().any(|c| c == "backcolour");
 
     let mut alpha_level: Option<u8> = None;
+    let mut saw_nonzero_tertiary = false;
     for (i, &val) in fields.iter().enumerate() {
         if get_col(i) == Some("alphalevel")
             && let Ok(a) = val.parse::<i32>()
@@ -396,13 +405,17 @@ fn parse_ssa_style(
                 style.set_outline_colour(ssa_color_to_ass(val, alpha_level));
             }
             "tertiarycolour" => {
-                if has_outline_col {
+                let is_zero = val.trim() == "0" || val.trim().eq_ignore_ascii_case("&H0");
+                if !has_outline_col && (!has_back_col || !is_zero) {
                     style.set_outline_colour(ssa_color_to_ass(val, alpha_level));
+                    if !is_zero {
+                        saw_nonzero_tertiary = true;
+                    }
                 }
             }
             "backcolour" => {
                 let converted = ssa_color_to_ass(val, alpha_level);
-                if !has_outline_col {
+                if !has_outline_col && !saw_nonzero_tertiary {
                     style.set_outline_colour(converted.clone());
                 }
                 style.set_back_colour(converted);

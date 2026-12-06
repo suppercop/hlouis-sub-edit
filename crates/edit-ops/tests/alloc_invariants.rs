@@ -60,7 +60,8 @@ mod ffi {
 #[global_allocator]
 static GLOBAL: ffi::CountingAlloc = ffi::CountingAlloc;
 
-use ass_core::{AssEvent, AssTime};
+use ass_core::{AssEvent, AssTime, ScriptFile};
+use edit_ops::visual::{ScriptCoords, VisualEditOp, apply_visual_op_into};
 use edit_ops::{CpsOptions, event_metrics};
 
 #[test]
@@ -82,4 +83,97 @@ fn event_metrics_zero_allocations() {
     });
     assert!(total_chars > 0);
     assert_eq!(allocs, 0, "event_metrics allocated {allocs} times");
+}
+
+#[test]
+fn visual_rotate_xy_and_scale_zero_allocations() {
+    let script = ScriptFile::new_default();
+    let coords = ScriptCoords::from_script(&script, 1920.0, 1080.0, 16.0 / 9.0);
+    let rot_ev = AssEvent::dialogue(
+        AssTime::from_cs(0),
+        AssTime::from_cs(200),
+        r"{\frx10\fry20}Hello",
+    );
+    let scale_ev = AssEvent::dialogue(
+        AssTime::from_cs(0),
+        AssTime::from_cs(200),
+        r"{\fscx100\fscy100}Hello",
+    );
+    let mut tag_scratch = String::with_capacity(64);
+    let mut out = String::with_capacity(128);
+
+    // Warm buffers once, then verify single-pass fused tag updates allocate 0 times.
+    apply_visual_op_into(
+        &script,
+        &rot_ev,
+        rot_ev.text(),
+        true,
+        &coords,
+        500,
+        &VisualEditOp::RotateXY {
+            abs_x: 25.0,
+            abs_y: -15.0,
+            delta_x: 0.0,
+            delta_y: 0.0,
+        },
+        &mut tag_scratch,
+        &mut out,
+    );
+    apply_visual_op_into(
+        &script,
+        &scale_ev,
+        scale_ev.text(),
+        true,
+        &coords,
+        500,
+        &VisualEditOp::Scale {
+            scale_x: 150.0,
+            scale_y: 120.0,
+            ratio_x: 1.0,
+            ratio_y: 1.0,
+        },
+        &mut tag_scratch,
+        &mut out,
+    );
+
+    let ((), allocs) = ffi::measure(|| {
+        for _ in 0..100 {
+            apply_visual_op_into(
+                &script,
+                &rot_ev,
+                rot_ev.text(),
+                true,
+                &coords,
+                500,
+                &VisualEditOp::RotateXY {
+                    abs_x: 25.0,
+                    abs_y: -15.0,
+                    delta_x: 0.0,
+                    delta_y: 0.0,
+                },
+                &mut tag_scratch,
+                &mut out,
+            );
+            apply_visual_op_into(
+                &script,
+                &scale_ev,
+                scale_ev.text(),
+                true,
+                &coords,
+                500,
+                &VisualEditOp::Scale {
+                    scale_x: 150.0,
+                    scale_y: 120.0,
+                    ratio_x: 1.0,
+                    ratio_y: 1.0,
+                },
+                &mut tag_scratch,
+                &mut out,
+            );
+        }
+    });
+    assert_eq!(
+        allocs, 0,
+        "RotateXY/Scale hot path allocated {allocs} times"
+    );
 }

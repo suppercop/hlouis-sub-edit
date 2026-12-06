@@ -92,6 +92,18 @@ fn parse_microdvd_line(line: &str) -> Option<(u64, u64, &str)> {
     Some((f1, f2, &line[close2 + 1..]))
 }
 
+fn parse_microdvd_fps_header(f1: u64, f2: u64, payload: &str) -> Option<f64> {
+    if f1 != f2 || f1 > 1 {
+        return None;
+    }
+    let fps = payload.trim().parse::<f64>().ok()?;
+    if fps.is_finite() && (1.0..=1000.0).contains(&fps) {
+        Some(fps)
+    } else {
+        None
+    }
+}
+
 /// Returns `true` if `text` begins with a valid `MicroDVD` `{1}{1}<fps>` header line.
 #[must_use]
 pub fn has_fps_header(text: &str) -> bool {
@@ -101,13 +113,10 @@ pub fn has_fps_header(text: &str) -> bool {
         if line.is_empty() {
             continue;
         }
-        let Some((_f1, _f2, payload)) = parse_microdvd_line(line) else {
+        let Some((f1, f2, payload)) = parse_microdvd_line(line) else {
             continue;
         };
-        return payload
-            .trim()
-            .parse::<f64>()
-            .is_ok_and(|fps| fps.is_finite() && fps > 0.0);
+        return parse_microdvd_fps_header(f1, f2, payload).is_some();
     }
     false
 }
@@ -338,10 +347,7 @@ pub fn open_microdvd(
 
         if is_first_valid {
             is_first_valid = false;
-            if let Ok(parsed_fps) = payload.trim().parse::<f64>()
-                && parsed_fps.is_finite()
-                && parsed_fps > 0.0
-            {
+            if let Some(parsed_fps) = parse_microdvd_fps_header(f1, f2, payload) {
                 if fps_override.is_none() {
                     fps = parsed_fps;
                 }

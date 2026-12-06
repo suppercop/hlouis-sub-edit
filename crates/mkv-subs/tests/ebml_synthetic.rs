@@ -521,3 +521,166 @@ fn extract_real_multisub_mkv() {
         );
     }
 }
+
+#[test]
+fn g06_chained_unknown_size_segments_and_reused_track_number_header_stripping() {
+    // Segment 1 (unknown size): Track 1 ASS with HeaderStripping prefix "0,0,SegOne,,0,0,0,,"
+    let mut te1 = elem_uint(id::TRACK_NUMBER, 1);
+    te1.extend(elem_uint(id::TRACK_TYPE, 17));
+    te1.extend(elem_str(id::CODEC_ID, "S_TEXT/ASS"));
+    te1.extend(elem(id::CODEC_PRIVATE, SAMPLE_ASS_HEADER.as_bytes()));
+    let mut comp1 = elem_uint(id::CONTENT_COMP_ALGO, 3);
+    comp1.extend(elem(id::CONTENT_COMP_SETTINGS, b"0,0,SegOne,,0,0,0,,"));
+    te1.extend(elem(
+        id::CONTENT_ENCODINGS,
+        &elem(id::CONTENT_ENCODING, &elem(id::CONTENT_COMPRESSION, &comp1)),
+    ));
+
+    let mut c1_body = elem_uint(id::CLUSTER_TIMESTAMP, 100);
+    let mut bg1 = elem(id::BLOCK, &build_block_payload(1, 0, 0, b"FromSeg1"));
+    bg1.extend(elem_uint(id::BLOCK_DURATION, 500));
+    c1_body.extend(elem(id::BLOCK_GROUP, &bg1));
+
+    let mut seg1_body = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    seg1_body.extend(elem(id::TRACKS, &elem(id::TRACK_ENTRY, &te1)));
+    seg1_body.extend(elem_unknown_size(id::CLUSTER, &c1_body));
+    let seg1 = elem_unknown_size(id::SEGMENT, &seg1_body);
+
+    // Segment 2 (chained after unknown-size Segment 1): reuses TrackNumber = 1 with DIFFERENT
+    // HeaderStripping prefix and a new style SegTwo!
+    let s2_header = SAMPLE_ASS_HEADER.replace(
+        "Style: Default,",
+        "Style: SegTwo,Arial,36,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\nStyle: Default,",
+    );
+    let mut te2 = elem_uint(id::TRACK_NUMBER, 1);
+    te2.extend(elem_uint(id::TRACK_TYPE, 17));
+    te2.extend(elem_str(id::CODEC_ID, "S_TEXT/ASS"));
+    te2.extend(elem(id::CODEC_PRIVATE, s2_header.as_bytes()));
+    let mut comp2 = elem_uint(id::CONTENT_COMP_ALGO, 3);
+    comp2.extend(elem(id::CONTENT_COMP_SETTINGS, b"0,0,SegTwo,,0,0,0,,"));
+    te2.extend(elem(
+        id::CONTENT_ENCODINGS,
+        &elem(id::CONTENT_ENCODING, &elem(id::CONTENT_COMPRESSION, &comp2)),
+    ));
+
+    let mut c2_body = elem_uint(id::CLUSTER_TIMESTAMP, 1000);
+    let mut bg2 = elem(id::BLOCK, &build_block_payload(1, 0, 0, b"FromSeg2"));
+    bg2.extend(elem_uint(id::BLOCK_DURATION, 500));
+    c2_body.extend(elem(id::BLOCK_GROUP, &bg2));
+
+    let mut seg2_body = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    seg2_body.extend(elem(id::TRACKS, &elem(id::TRACK_ENTRY, &te2)));
+    seg2_body.extend(elem(id::CLUSTER, &c2_body));
+    let seg2 = elem(id::SEGMENT, &seg2_body);
+
+    let mut chained = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    chained.extend(&seg1);
+    chained.extend(&seg2);
+
+    let extracted = extract_tracks(Cursor::new(&chained), &[1], None, |_, _| {})
+        .expect("extract chained unknown-size segments");
+    let t1 = &extracted[&1];
+    let evs: Vec<_> = t1.script.events().collect();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].style(), "SegOne");
+    assert_eq!(evs[0].text(), "FromSeg1");
+    assert_eq!(evs[1].style(), "SegTwo");
+    assert_eq!(evs[1].text(), "FromSeg2");
+    assert!(t1.script.styles().any(|s| s.name() == "SegTwo"));
+}
+
+#[test]
+fn g07_ssa_codec_private_upgrades_v4_styles_colors_and_alignment() {
+    let ssa_priv = "[Script Info]\nScriptType: v4.00\n\n\
+        [V4 Styles]\n\
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\n\
+        Style: Top,Arial,24,16777215,255,65280,0,-1,0,1,2,1,6,10,10,20,0,1\n";
+
+    let mut te = elem_uint(id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(id::TRACK_TYPE, 17));
+    te.extend(elem_str(id::CODEC_ID, "S_TEXT/SSA"));
+    te.extend(elem(id::CODEC_PRIVATE, ssa_priv.as_bytes()));
+
+    let mut c_body = elem_uint(id::CLUSTER_TIMESTAMP, 0);
+    let mut bg = elem(
+        id::BLOCK,
+        &build_block_payload(1, 0, 0, b"1,Marked=0,Top,,0,0,0,,Hello SSA"),
+    );
+    bg.extend(elem_uint(id::BLOCK_DURATION, 1000));
+    c_body.extend(elem(id::BLOCK_GROUP, &bg));
+
+    let mut seg = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    seg.extend(elem(id::TRACKS, &elem(id::TRACK_ENTRY, &te)));
+    seg.extend(elem(id::CLUSTER, &c_body));
+
+    let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv.extend(elem(id::SEGMENT, &seg));
+
+    let extracted = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {}).expect("extract SSA");
+    let script = &extracted[&1].script;
+    assert_eq!(
+        script.script_info().and_then(|s| s.get("ScriptType")),
+        Some("v4.00+")
+    );
+    let top = script.styles().find(|s| s.name() == "Top").expect("Top");
+    assert_eq!(top.alignment(), 8, "SSA alignment 6 must map to ASS 8");
+    assert_eq!(top.primary_colour(), "&H00FFFFFF");
+    assert_eq!(top.outline_colour(), "&H0000FF00");
+}
+
+#[test]
+fn g14_preview_track_does_not_skip_uncued_cluster_zero() {
+    let mut te = elem_uint(id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(id::TRACK_TYPE, 17));
+    te.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+    let info_el = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    let tracks_el = elem(id::TRACKS, &elem(id::TRACK_ENTRY, &te));
+
+    // Cluster 0 (t=1s): NOT indexed in Cues!
+    let mut c0_body = elem_uint(id::CLUSTER_TIMESTAMP, 1000);
+    let mut bg0 = elem(
+        id::BLOCK,
+        &build_block_payload(1, 0, 0, b"Earliest Cluster 0"),
+    );
+    bg0.extend(elem_uint(id::BLOCK_DURATION, 500));
+    c0_body.extend(elem(id::BLOCK_GROUP, &bg0));
+    let cluster0 = elem(id::CLUSTER, &c0_body);
+
+    // Cluster 1 (t=60s): indexed in Cues with 2 lines (>= limit=2)
+    let mut c1_body = elem_uint(id::CLUSTER_TIMESTAMP, 60_000);
+    for (idx, txt) in [b"Late line 1", b"Late line 2"].iter().enumerate() {
+        let mut bg = elem(
+            id::BLOCK,
+            &build_block_payload(1, i16::try_from(idx * 500).expect("i16"), 0, *txt),
+        );
+        bg.extend(elem_uint(id::BLOCK_DURATION, 400));
+        c1_body.extend(elem(id::BLOCK_GROUP, &bg));
+    }
+    let cluster1 = elem(id::CLUSTER, &c1_body);
+
+    let c1_rel = (info_el.len() + tracks_el.len() + cluster0.len()) as u64;
+    let mut ctp = elem_uint(id::CUE_TRACK, 1);
+    ctp.extend(elem_uint(id::CUE_CLUSTER_POSITION, c1_rel));
+    let cues_el = elem(
+        id::CUES,
+        &elem(id::CUE_POINT, &elem(id::CUE_TRACK_POSITIONS, &ctp)),
+    );
+
+    let mut seg_body = Vec::new();
+    seg_body.extend(&info_el);
+    seg_body.extend(&tracks_el);
+    seg_body.extend(&cluster0);
+    seg_body.extend(&cluster1);
+    seg_body.extend(&cues_el);
+
+    let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv.extend(elem(id::SEGMENT, &seg_body));
+
+    let preview = preview_track(Cursor::new(&mkv), 1, 2, None).expect("preview");
+    let texts: Vec<&str> = preview
+        .script
+        .events()
+        .map(ass_core::AssEvent::text)
+        .collect();
+    assert_eq!(texts, vec!["Earliest Cluster 0", "Late line 1"]);
+}

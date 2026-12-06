@@ -1192,6 +1192,7 @@ fn lint_override_block(
     // Fused single pass for paren balance + `\` tag walking (respecting `!expr!` strings).
     let mut paren_depth = 0i32;
     let mut last_open_paren = 0usize;
+    let mut last_open_is_transform = false;
     let mut i = 0usize;
     let mut in_bang = false;
 
@@ -1216,6 +1217,7 @@ fn lint_override_block(
             b'(' => {
                 if paren_depth == 0 {
                     last_open_paren = i;
+                    last_open_is_transform = false;
                 }
                 paren_depth += 1;
                 i += 1;
@@ -1283,6 +1285,7 @@ fn lint_override_block(
                             b'(' => {
                                 if paren_depth == 0 {
                                     last_open_paren = k;
+                                    last_open_is_transform = tag == "t";
                                 }
                                 paren_depth += 1;
                             }
@@ -1368,7 +1371,7 @@ fn lint_override_block(
                 }
                 if bytes[scan] == b'!' {
                     scan_bang = true;
-                } else if bytes[scan] == b'\\' {
+                } else if bytes[scan] == b'\\' && !last_open_is_transform {
                     insert_pos = scan;
                     while insert_pos > last_open_paren + 1
                         && bytes[insert_pos - 1].is_ascii_whitespace()
@@ -2110,6 +2113,7 @@ fn check_unknown_lua_calls(
     let mut i = 0usize;
     let mut local_names: Vec<&str> = Vec::new();
     let mut after_local = false;
+    let mut after_for = false;
     let mut in_params = false;
 
     while i < len {
@@ -2117,6 +2121,7 @@ fn check_unknown_lua_calls(
         if is_lua_string_start(bytes, i) {
             i = skip_lua_string(bytes, i);
             after_local = false;
+            after_for = false;
             continue;
         }
         if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
@@ -2130,6 +2135,7 @@ fn check_unknown_lua_calls(
         }
         if b == b';' || b == b'\n' || b == b'=' {
             after_local = false;
+            after_for = false;
             i += 1;
             continue;
         }
@@ -2143,8 +2149,17 @@ fn check_unknown_lua_calls(
                 after_local = true;
                 continue;
             }
+            if ident == "for" {
+                after_for = true;
+                continue;
+            }
+            if matches!(ident, "in" | "do") {
+                after_for = false;
+                continue;
+            }
             if ident == "function" {
                 after_local = false;
+                after_for = false;
                 // Skip optional function name and enter parameter list if `(` follows.
                 let mut k = i;
                 while k < len && bytes[k].is_ascii_whitespace() {
@@ -2166,7 +2181,7 @@ fn check_unknown_lua_calls(
                 }
                 continue;
             }
-            if in_params || after_local {
+            if in_params || after_local || after_for {
                 local_names.push(ident);
                 continue;
             }
@@ -2186,7 +2201,14 @@ fn check_unknown_lua_calls(
             if next_non_ws == Some(b'(')
                 && !matches!(
                     ident,
-                    "if" | "elseif" | "while" | "return" | "not" | "and" | "or" | "function"
+                    "if" | "elseif"
+                        | "while"
+                        | "until"
+                        | "return"
+                        | "not"
+                        | "and"
+                        | "or"
+                        | "function"
                 )
                 && !KNOWN_LUA_GLOBALS.contains(&ident)
                 && !user_defined.contains(ident)
@@ -3035,6 +3057,34 @@ mod tests {
                 .filter(|d| d.code == "E_KARA_BAD_K")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn h13_h23_transform_paren_autofix_and_until_and_for_loop_lua_lint() {
+        // H-13: safe autofix on unclosed `\t(` closes after nested `\blur2` instead of before `\blur2`.
+        let mut t_script =
+            script_from_events(&[("Comment", "template syl", r"{\t(0,500,\blur2}a")]);
+        let diags = lint_script(&t_script);
+        assert!(diags.iter().any(|d| d.code == "E_UNBALANCED_PAREN"));
+        let fix_res = fix_all_safe(&t_script);
+        assert_eq!(fix_res.applied_fixes, 1);
+        fix_res.command.apply(&mut t_script).expect("apply fix");
+        assert_eq!(
+            t_script.events().next().expect("ev").text(),
+            r"{\t(0,500,\blur2)}a"
+        );
+
+        // H-23: `until(cond)` and callable `for _, f in ipairs(t) do f() end` emit 0 warnings.
+        let lua_script = script_from_events(&[(
+            "Comment",
+            "code once",
+            "function h23_check(t) local i = 0; repeat i = i + 1 until(i > 3); for _, f in ipairs(t) do f() end end",
+        )]);
+        let lua_diags = lint_script(&lua_script);
+        assert!(
+            lua_diags.is_empty(),
+            "expected zero warnings for until() and for-loop var call: {lua_diags:?}"
         );
     }
 }

@@ -15,7 +15,7 @@ pub use nfc::to_nfc;
 pub use tokenize::{WordToken, extract_words};
 pub use tone::{ToneChange, ToneStyle, convert_word, find_tone_changes, normalize_tone_marks};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -904,43 +904,67 @@ impl SpellChecker {
             if self.is_in_custom_lists(tok.text) {
                 return;
             }
-            let (is_ok, suggest_dict) = if line_is_vi {
+            let has_vi_marks = has_vietnamese_diacritics(tok.text);
+            let (is_ok, primary_dict, fallback_dict) = if line_is_vi {
                 match (vi_dict, en_dict) {
                     (Some(v), Some(e)) => {
                         let ok = Self::check_word_with_dict(v, tok.text)
-                            || (!has_vietnamese_diacritics(tok.text)
-                                && Self::check_word_with_dict(e, tok.text));
-                        (ok, Some(v))
-                    }
-                    (Some(v), None) => (Self::check_word_with_dict(v, tok.text), Some(v)),
-                    (None, Some(e)) => {
-                        if has_vietnamese_diacritics(tok.text) {
-                            (true, None)
+                            || (!has_vi_marks && Self::check_word_with_dict(e, tok.text));
+                        if has_vi_marks {
+                            (ok, Some(v), None)
                         } else {
-                            (Self::check_word_with_dict(e, tok.text), Some(e))
+                            (ok, Some(e), Some(v))
                         }
                     }
-                    (None, None) => (true, None),
+                    (Some(v), None) => (Self::check_word_with_dict(v, tok.text), Some(v), None),
+                    (None, Some(e)) => {
+                        if has_vi_marks {
+                            (true, None, None)
+                        } else {
+                            (Self::check_word_with_dict(e, tok.text), Some(e), None)
+                        }
+                    }
+                    (None, None) => (true, None, None),
                 }
             } else {
                 match en_dict {
-                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
-                    None => (true, None),
+                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d), None),
+                    None => (true, None, None),
                 }
             };
 
             if !is_ok {
                 let suggestions = if is_probable_foreign_name(tok.text) {
-                    let Some(s) = Self::classify_auto_capitalized_unknown(
+                    let first = Self::classify_auto_capitalized_unknown(
                         tok.text,
-                        suggest_dict,
+                        primary_dict,
                         max_suggestions,
-                    ) else {
+                    );
+                    if let Some(s) = first {
+                        s
+                    } else if let Some(s2) = fallback_dict.and_then(|fb| {
+                        Self::classify_auto_capitalized_unknown(tok.text, Some(fb), max_suggestions)
+                    }) {
+                        s2
+                    } else {
                         return;
-                    };
-                    s
+                    }
                 } else if max_suggestions > 0 {
-                    suggest_dict.map_or_default(|d| d.suggest(tok.text, max_suggestions))
+                    let mut out =
+                        primary_dict.map_or_default(|d| d.suggest(tok.text, max_suggestions));
+                    if out.len() < max_suggestions
+                        && let Some(fb) = fallback_dict
+                    {
+                        for cand in fb.suggest(tok.text, max_suggestions - out.len()) {
+                            if !out.contains(&cand) {
+                                out.push(cand);
+                                if out.len() >= max_suggestions {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    out
                 } else {
                     Vec::new()
                 };
@@ -1135,6 +1159,11 @@ struct CheckResponse {
     spans: Vec<MisspelledSpan>,
 }
 
+struct CachedLine {
+    spans: Vec<MisspelledSpan>,
+    stamp: u64,
+}
+
 /// Non-blocking off-UI-thread spell checker with a per-line cache keyed by
 /// `(line index, text hash, language)` so typing latency is unaffected.
 pub struct AsyncSpellChecker {
@@ -1142,7 +1171,9 @@ pub struct AsyncSpellChecker {
     bundled_loaded: Arc<AtomicBool>,
     req_tx: mpsc::Sender<CheckRequest>,
     res_rx: mpsc::Receiver<CheckResponse>,
-    cache: HashMap<SpellCacheKey, Vec<MisspelledSpan>>,
+    cache: HashMap<SpellCacheKey, CachedLine>,
+    lru_queue: VecDeque<(SpellCacheKey, u64)>,
+    cache_stamp: u64,
     in_flight: HashMap<usize, SpellCacheKey>,
     dict_rev: u64,
 }
@@ -1211,6 +1242,8 @@ impl AsyncSpellChecker {
             req_tx,
             res_rx,
             cache: HashMap::with_capacity(256),
+            lru_queue: VecDeque::with_capacity(256),
+            cache_stamp: 0,
             in_flight: HashMap::with_capacity(64),
             dict_rev: 1,
         }
@@ -1280,14 +1313,65 @@ impl AsyncSpellChecker {
                 self.in_flight.remove(&line_idx);
             }
             if res.key.dict_rev == self.dict_rev {
-                if self.cache.len() >= MAX_CACHE_ENTRIES {
-                    self.cache.clear();
-                }
-                self.cache.insert(res.key, res.spans);
+                self.insert_cache_entry(res.key, res.spans);
             }
             updated = true;
         }
         updated
+    }
+
+    fn touch_lru(&mut self, key: &SpellCacheKey) {
+        if let Some(entry) = self.cache.get_mut(key)
+            && entry.stamp != self.cache_stamp
+        {
+            self.cache_stamp = self.cache_stamp.wrapping_add(1);
+            entry.stamp = self.cache_stamp;
+            self.lru_queue.push_back((key.clone(), entry.stamp));
+            if self.lru_queue.len() > MAX_CACHE_ENTRIES * 2 {
+                let cache = &self.cache;
+                self.lru_queue
+                    .retain(|(k, s)| cache.get(k).is_some_and(|e| e.stamp == *s));
+            }
+        }
+    }
+
+    fn insert_cache_entry(&mut self, key: SpellCacheKey, spans: Vec<MisspelledSpan>) {
+        self.cache_stamp = self.cache_stamp.wrapping_add(1);
+        let stamp = self.cache_stamp;
+        if let Some(entry) = self.cache.get_mut(&key) {
+            entry.spans = spans;
+            entry.stamp = stamp;
+            self.lru_queue.push_back((key, stamp));
+            return;
+        }
+        while self.cache.len() >= MAX_CACHE_ENTRIES {
+            let mut evicted = false;
+            while let Some((old_key, old_stamp)) = self.lru_queue.pop_front() {
+                if self
+                    .cache
+                    .get(&old_key)
+                    .is_some_and(|e| e.stamp == old_stamp)
+                {
+                    self.cache.remove(&old_key);
+                    evicted = true;
+                    break;
+                }
+            }
+            if !evicted {
+                if let Some(fallback_key) = self.cache.keys().next().cloned() {
+                    self.cache.remove(&fallback_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.lru_queue.push_back((key.clone(), stamp));
+        if self.lru_queue.len() > MAX_CACHE_ENTRIES * 2 {
+            let cache = &self.cache;
+            self.lru_queue
+                .retain(|(k, s)| cache.get(k).is_some_and(|e| e.stamp == *s));
+        }
+        self.cache.insert(key, CachedLine { spans, stamp });
     }
 
     /// Looks up the cached misspelled spans for `line_idx` in O(1). If stale or missing, queues
@@ -1321,7 +1405,8 @@ impl AsyncSpellChecker {
             max_suggestions,
         };
         if self.cache.contains_key(&key) {
-            return self.cache.get(&key).map(Vec::as_slice);
+            self.touch_lru(&key);
+            return self.cache.get(&key).map(|e| e.spans.as_slice());
         }
         if self.in_flight.get(&line_idx) != Some(&key) {
             self.in_flight.insert(line_idx, key.clone());
@@ -1350,18 +1435,17 @@ impl AsyncSpellChecker {
             dict_rev: self.dict_rev,
             max_suggestions,
         };
-        if !self.cache.contains_key(&key) {
+        if self.cache.contains_key(&key) {
+            self.touch_lru(&key);
+        } else {
             let spans = self
                 .checker
                 .read()
                 .map_or_default(|c| c.check_line(ass_text, lang, max_suggestions));
             self.in_flight.remove(&line_idx);
-            if self.cache.len() >= MAX_CACHE_ENTRIES {
-                self.cache.clear();
-            }
-            self.cache.insert(key.clone(), spans);
+            self.insert_cache_entry(key.clone(), spans);
         }
-        self.cache.get(&key).map_or(&[], Vec::as_slice)
+        self.cache.get(&key).map_or(&[], |e| e.spans.as_slice())
     }
 
     /// Adds a word to the persistent user dictionary and invalidates the cache.
@@ -1424,6 +1508,7 @@ impl AsyncSpellChecker {
     pub fn invalidate_all(&mut self) {
         self.dict_rev = self.dict_rev.wrapping_add(1);
         self.cache.clear();
+        self.lru_queue.clear();
         self.in_flight.clear();
     }
 }
@@ -1729,5 +1814,76 @@ mod tests {
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].word, "Hoà");
         assert_eq!(errs[0].kind, SpanKind::ToneStyle);
+    }
+
+    #[test]
+    fn h01_h02_h21_dic_count_clamp_memoized_compound_and_long_suggest_cap() {
+        // H-01: huge .dic header count must clamp safely without OOM/panic.
+        let dict = HunspellDict::from_str("", &format!("{}\nhello\nworld\n", usize::MAX));
+        assert!(dict.check("hello"));
+        assert!(!dict.check("missing"));
+
+        // H-02: recursive COMPOUNDRULE with ZeroOrMore completes immediately via memoization.
+        let aff = "COMPOUNDRULE 1\nCOMPOUNDRULE A*B\n";
+        let dic = "1\na/A\n";
+        let cmp_dict = HunspellDict::from_str(aff, dic);
+        let start = std::time::Instant::now();
+        assert!(!cmp_dict.check("aaaaaaaaaaaaaaaaaaaaaaaaaaZ"));
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
+
+        // H-21: very long unknown token returns early from suggest instead of O(L*|TRY|) loop.
+        let checker = SpellChecker::with_bundled();
+        let huge_tok = "z".repeat(2000);
+        let t0 = std::time::Instant::now();
+        assert!(checker.suggest(&huge_tok, &SpellLanguage::En, 5).is_empty());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn h19_h22_mixed_vi_en_suggests_english_and_async_cache_evicts_lru_incrementally() {
+        // H-19: mixed Vietnamese + English Auto mode suggests English words for ASCII typo.
+        let checker = SpellChecker::with_bundled();
+        let errs = checker.check_line("Tôi thích speling", &SpellLanguage::Auto, 5);
+        let typo_err = errs
+            .iter()
+            .find(|e| e.word == "speling")
+            .expect("speling err");
+        assert!(
+            typo_err
+                .suggestions
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("spelling")),
+            "expected English suggestion 'spelling' in mixed Vi+En line, got {:?}",
+            typo_err.suggestions
+        );
+
+        // H-22: 4097th insertion evicts only oldest LRU entry, keeping touched entry #0 cached.
+        let mut async_chk = AsyncSpellChecker::with_bundled();
+        let _ = async_chk.check_sync_cached(0, "Hot line", &SpellLanguage::En, 0);
+        for idx in 1..=MAX_CACHE_ENTRIES {
+            let text = format!("Cached line {idx}");
+            let _ = async_chk.check_sync_cached(idx, &text, &SpellLanguage::En, 0);
+            if idx == 4000 {
+                // Touch entry 0 so it becomes fresher than entry 1.
+                assert!(
+                    async_chk
+                        .get_or_queue_ready(0, "Hot line", &SpellLanguage::En, 0)
+                        .is_some()
+                );
+            }
+        }
+        assert_eq!(async_chk.cache.len(), MAX_CACHE_ENTRIES);
+        assert!(
+            async_chk
+                .get_or_queue_ready(0, "Hot line", &SpellLanguage::En, 0)
+                .is_some(),
+            "hot entry 0 must survive LRU eviction"
+        );
+        assert!(
+            async_chk
+                .get_or_queue_ready(1, "Cached line 1", &SpellLanguage::En, 0)
+                .is_none(),
+            "oldest untouched entry 1 should be evicted"
+        );
     }
 }

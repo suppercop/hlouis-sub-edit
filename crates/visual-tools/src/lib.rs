@@ -525,12 +525,15 @@ pub fn hit_test_features(
 /// the first `{...}` block of `text`.
 #[must_use]
 pub fn upsert_leading_tag(text: &str, tag_name: &str, tag_with_value: &str) -> String {
-    if let Some(rest) = text.strip_prefix('{')
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    let (extradata_prefix, after_extradata) = text.split_at(prefix_len);
+    if let Some(rest) = after_extradata.strip_prefix('{')
         && let Some(close) = rest.find('}')
     {
         let body = &rest[..close];
         if let Some((s, e)) = find_last_tag_span(body, tag_name) {
             let mut out = String::with_capacity(text.len() + tag_with_value.len());
+            out.push_str(extradata_prefix);
             out.push('{');
             out.push_str(&body[..s]);
             out.push_str(tag_with_value);
@@ -539,6 +542,7 @@ pub fn upsert_leading_tag(text: &str, tag_name: &str, tag_with_value: &str) -> S
             return out;
         }
         let mut out = String::with_capacity(text.len() + tag_with_value.len());
+        out.push_str(extradata_prefix);
         out.push('{');
         out.push_str(body);
         out.push_str(tag_with_value);
@@ -546,10 +550,11 @@ pub fn upsert_leading_tag(text: &str, tag_name: &str, tag_with_value: &str) -> S
         return out;
     }
     let mut out = String::with_capacity(text.len() + tag_with_value.len() + 2);
+    out.push_str(extradata_prefix);
     out.push('{');
     out.push_str(tag_with_value);
     out.push('}');
-    out.push_str(text);
+    out.push_str(after_extradata);
     out
 }
 
@@ -758,8 +763,18 @@ fn find_exact_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
         let raw = &bytes[start + 1..j];
         if raw.starts_with(target) {
             let rest = &raw[target.len()..];
-            let matches_tag =
-                rest.is_empty() || !rest[0].is_ascii_alphabetic() || matches!(name, "r" | "fn");
+            let is_rnd = name == "r"
+                && raw.len() >= 3
+                && raw[1..3].eq_ignore_ascii_case(b"nd")
+                && (raw.len() == 3
+                    || matches!(
+                        raw[3],
+                        b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z' | b'0'..=b'9' | b'-' | b'+'
+                    ));
+            let matches_tag = !is_rnd
+                && (rest.is_empty()
+                    || !rest[0].is_ascii_alphabetic()
+                    || matches!(name, "r" | "fn"));
             if matches_tag {
                 return Some((start, j));
             }
@@ -1033,6 +1048,22 @@ mod tests {
             )
             .0,
             0.0
+        );
+    }
+
+    #[test]
+    fn h11_upsert_leading_tag_preserves_extradata_and_ignores_rnd() {
+        assert_eq!(
+            upsert_leading_tag(r"{=7}{\pos(1,2)}Hi", "pos", r"\pos(5,6)"),
+            r"{=7}{\pos(5,6)}Hi"
+        );
+        assert_eq!(
+            upsert_leading_tag(r"{=7}Hi", "pos", r"\pos(5,6)"),
+            r"{=7}{\pos(5,6)}Hi"
+        );
+        assert_eq!(
+            upsert_leading_tag(r"{\rnd10}Hi", "r", r"\rAlt"),
+            r"{\rnd10\rAlt}Hi"
         );
     }
 }

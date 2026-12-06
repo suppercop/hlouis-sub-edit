@@ -271,7 +271,7 @@ impl HunspellDict {
             && let Ok(n) = first.trim().parse::<usize>()
         {
             lines.next();
-            n
+            n.min(dic.len() / 2 + 1).min(2_000_000)
         } else {
             1024
         };
@@ -496,11 +496,29 @@ impl HunspellDict {
 
     #[cold]
     fn check_compound_rules(&self, word: &str) -> bool {
-        if word.len() < 2 {
+        const MAX_COMPOUND_WORD_BYTES: usize = 128;
+        if word.len() < 2 || word.len() > MAX_COMPOUND_WORD_BYTES {
             return false;
         }
+        let mut stack_memo = [0u64; 128];
+        let mut heap_memo: Vec<u64> = Vec::new();
         for rule in &self.compound_rules {
-            if self.match_compound_rule(word, 0, rule, 0, 0) {
+            if rule.is_empty() {
+                continue;
+            }
+            let total_states = (word.len() + 1)
+                .saturating_mul(rule.len())
+                .saturating_mul(16);
+            let words_needed = total_states.div_ceil(64);
+            let failed = if words_needed <= stack_memo.len() {
+                stack_memo[..words_needed].fill(0);
+                &mut stack_memo[..words_needed]
+            } else {
+                heap_memo.clear();
+                heap_memo.resize(words_needed, 0);
+                &mut heap_memo[..words_needed]
+            };
+            if self.match_compound_rule(word, 0, rule, 0, 0, failed) {
                 return true;
             }
         }
@@ -514,6 +532,7 @@ impl HunspellDict {
         rule: &[CompoundTerm],
         rule_idx: usize,
         parts: usize,
+        failed: &mut [u64],
     ) -> bool {
         if byte_pos == word.len() {
             return parts >= 2
@@ -524,9 +543,13 @@ impl HunspellDict {
         if rule_idx >= rule.len() || parts >= 16 {
             return false;
         }
+        let state_idx = (byte_pos * rule.len() + rule_idx) * 16 + parts;
+        if (failed[state_idx >> 6] & (1u64 << (state_idx & 63))) != 0 {
+            return false;
+        }
         let term = rule[rule_idx];
         if term.quant != CompoundQuant::One
-            && self.match_compound_rule(word, byte_pos, rule, rule_idx + 1, parts)
+            && self.match_compound_rule(word, byte_pos, rule, rule_idx + 1, parts, failed)
         {
             return true;
         }
@@ -543,11 +566,12 @@ impl HunspellDict {
                 } else {
                     rule_idx + 1
                 };
-                if self.match_compound_rule(word, end, rule, next_idx, parts + 1) {
+                if self.match_compound_rule(word, end, rule, next_idx, parts + 1, failed) {
                     return true;
                 }
             }
         }
+        failed[state_idx >> 6] |= 1u64 << (state_idx & 63);
         false
     }
 
@@ -822,13 +846,18 @@ impl HunspellDict {
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn suggest(&self, word: &str, max_suggestions: usize) -> Vec<String> {
+        const MAX_SUGGEST_WORD_CHARS: usize = 48;
         if max_suggestions == 0 || word.is_empty() {
             return Vec::new();
         }
         let norm = self.normalize(word);
+        let char_count = norm.chars().count();
+        if char_count > MAX_SUGGEST_WORD_CHARS {
+            return Vec::new();
+        }
         let lower = norm.to_lowercase();
         let preserve_title = is_title_case(&norm);
-        let preserve_upper = is_all_upper(&norm) && norm.chars().count() > 1;
+        let preserve_upper = is_all_upper(&norm) && char_count > 1;
 
         let mut seen: HashSet<String> = HashSet::with_capacity(max_suggestions * 2);
         let mut out: Vec<String> = Vec::with_capacity(max_suggestions);

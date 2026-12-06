@@ -197,6 +197,8 @@ pub fn canonical_path_hash(path: &Path) -> u64 {
     h
 }
 
+const SECOND_SUFFIX_BYTES: usize = ".second".len();
+
 /// Returns a path-namespaced autosave stem (`<safe_stem>.<hash16>`) when `doc_path` is `Some`,
 /// or `<safe_stem>` for unsaved/untitled documents, capped to `<= MAX_BASE_STEM_BYTES` (136 bytes)
 /// so adding a secondary-instance suffix (`.p<pid>-<seq>`) stays within `MAX_STEM_BYTES` (160)
@@ -214,6 +216,28 @@ pub fn namespaced_doc_stem(doc_path: Option<&Path>, fallback_stem: &str) -> Stri
             format!("{safe}.{hash:016x}")
         }
         None => sanitize_stem_with_limit(fallback_stem, MAX_BASE_STEM_BYTES).into_owned(),
+    }
+}
+
+/// Returns a path-namespaced autosave stem for a second subtitle (`<safe>.<hash16>.second` or
+/// `<safe>.second`), preserving the `.second` marker within `MAX_BASE_STEM_BYTES`.
+#[must_use]
+pub fn namespaced_second_sub_stem(doc_path: Option<&Path>, fallback_stem: &str) -> String {
+    if let Some(path) = doc_path {
+        let base = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fallback_stem);
+        let safe = sanitize_stem_with_limit(
+            base,
+            MAX_BASE_STEM_BYTES - HASH_SUFFIX_BYTES - SECOND_SUFFIX_BYTES,
+        );
+        let hash = canonical_path_hash(path);
+        format!("{safe}.{hash:016x}.second")
+    } else {
+        let safe =
+            sanitize_stem_with_limit(fallback_stem, MAX_BASE_STEM_BYTES - SECOND_SUFFIX_BYTES);
+        format!("{safe}.second")
     }
 }
 
@@ -1573,19 +1597,18 @@ fn sanitize_stem_with_limit(stem: &str, max_bytes: usize) -> Cow<'_, str> {
         cleaned.insert(0, '_');
     }
     if cleaned.len() > max_bytes {
-        // Preserve a trailing `.hash16` or `.p<pid>-<seq>` suffix when truncating a long stem.
-        if let Some((prefix, suffix)) = cleaned.rsplit_once('.')
-            && suffix.len() <= 24
-            && ((suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
-                || suffix.strip_prefix('p').is_some_and(is_instance_tag))
-        {
-            let budget = max_bytes.saturating_sub(suffix.len() + 1);
-            let short = truncate_utf8_prefix(prefix, budget)
+        // Preserve trailing `.hash16`, `.second`, and/or `.p<pid>-<seq>` tags when truncating.
+        let split_at = preserved_stem_tail_start(&cleaned, max_bytes);
+        if split_at < cleaned.len() {
+            let (prefix, tail) = cleaned.split_at(split_at);
+            let prefix_no_dot = prefix.strip_suffix('.').unwrap_or(prefix);
+            let budget = max_bytes.saturating_sub(tail.len());
+            let short = truncate_utf8_prefix(prefix_no_dot, budget)
                 .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
             cleaned = if short.is_empty() {
-                format!("untitled.{suffix}")
+                format!("untitled{tail}")
             } else {
-                format!("{short}.{suffix}")
+                format!("{short}{tail}")
             };
         } else {
             let short = truncate_utf8_prefix(&cleaned, max_bytes)
@@ -1598,6 +1621,28 @@ fn sanitize_stem_with_limit(stem: &str, max_bytes: usize) -> Cow<'_, str> {
         }
     }
     Cow::Owned(cleaned)
+}
+
+fn preserved_stem_tail_start(cleaned: &str, max_bytes: usize) -> usize {
+    let mut tail_start = cleaned.len();
+    for _ in 0..3 {
+        let head = &cleaned[..tail_start];
+        let Some((before, suffix)) = head.rsplit_once('.') else {
+            break;
+        };
+        let is_preserved = suffix == "second"
+            || (suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+            || (suffix.len() <= 24 && suffix.strip_prefix('p').is_some_and(is_instance_tag));
+        if !is_preserved {
+            break;
+        }
+        let next_start = before.len();
+        if cleaned.len() - next_start >= max_bytes {
+            break;
+        }
+        tail_start = next_start;
+    }
+    tail_start
 }
 
 fn timestamp_millis() -> Result<u64, AutosaveError> {
@@ -2054,6 +2099,34 @@ mod tests {
         let p3 = r3.expect("job3 enqueued after cancel must succeed");
         assert_eq!(fs::read(&p3).expect("read p3"), b"job3");
         drop(worker);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn g12_long_utf8_second_sub_stem_preserves_second_and_hash_suffix() {
+        let base = temp_test_dir("g12_second");
+        let dir1 = base.join("dir1");
+        let dir2 = base.join("dir2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+
+        let long_name = format!("{}.ass", "日本語字幕".repeat(25));
+        let p1 = dir1.join(&long_name);
+        let p2 = dir2.join(&long_name);
+        let stem1 = namespaced_second_sub_stem(Some(&p1), "second_sub");
+        let stem2 = namespaced_second_sub_stem(Some(&p2), "second_sub");
+        assert_ne!(stem1, stem2);
+        assert!(stem1.ends_with(".second"));
+        assert!(stem2.ends_with(".second"));
+        assert!(stem1.len() <= MAX_BASE_STEM_BYTES);
+
+        let with_instance = format!("{stem1}.p1234-1");
+        let truncated_instance = sanitize_stem(&with_instance);
+        assert!(truncated_instance.contains(".second."));
+        assert!(truncated_instance.ends_with(".p1234-1"));
+
+        let raw_long_second = format!("{}.second", "TiếngViệt".repeat(30));
+        assert!(sanitize_stem(&raw_long_second).ends_with(".second"));
         let _ = fs::remove_dir_all(&base);
     }
 }

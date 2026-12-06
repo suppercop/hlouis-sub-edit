@@ -177,6 +177,8 @@ pub enum SubtitleFormatError {
     EmptyInput,
     #[error("invalid or unsupported text encoding: {0}")]
     InvalidEncoding(String),
+    #[error("text contains characters that cannot be represented in `{encoding}`")]
+    UnmappableCharacters { encoding: String },
     #[error("MicroDVD file has no FPS header; please choose a framerate")]
     MicroDvdFpsRequired,
     #[error("subtitle parse error: {0}")]
@@ -312,22 +314,37 @@ fn has_bom_prefix(bytes: &[u8]) -> bool {
 }
 
 fn looks_like_bomless_utf16(bytes: &[u8]) -> bool {
-    let sample = &bytes[..bytes.len().min(512)];
-    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) || !sample.contains(&0) {
+    let sample = &bytes[..bytes.len().min(4096)];
+    if bytes.len() < 4 || !sample.contains(&0) {
         return false;
     }
-    let pairs = sample.len() / 2;
+    let sample_pairs = sample.as_chunks::<2>().0;
+    let pairs = sample_pairs.len();
     let mut even_nul = 0usize;
     let mut odd_nul = 0usize;
-    for &pair in sample.as_chunks::<2>().0 {
+    for &pair in sample_pairs {
         if pair[0] == 0 && pair[1] != 0 {
             even_nul += 1;
         } else if pair[1] == 0 && pair[0] != 0 {
             odd_nul += 1;
         }
     }
-    (odd_nul * 3 >= pairs && even_nul * 10 <= pairs)
-        || (even_nul * 3 >= pairs && odd_nul * 10 <= pairs)
+    let even_len = bytes.len().is_multiple_of(2);
+    if even_len
+        && ((odd_nul * 3 >= pairs && even_nul * 10 <= pairs)
+            || (even_nul * 3 >= pairs && odd_nul * 10 <= pairs))
+    {
+        return true;
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return false;
+    }
+    let even_prefix = &bytes[..bytes.len() & !1];
+    let le_cjk = ((odd_nul >= 2 && even_nul * 10 <= odd_nul) || (odd_nul == 1 && even_nul == 0))
+        && (even_len || !UTF_16LE.decode_without_bom_handling(even_prefix).1);
+    let be_cjk = ((even_nul >= 2 && odd_nul * 10 <= even_nul) || (even_nul == 1 && odd_nul == 0))
+        && (even_len || !UTF_16BE.decode_without_bom_handling(even_prefix).1);
+    le_cjk || be_cjk
 }
 
 fn map_iconv_alias(trimmed: &str) -> &str {
@@ -497,7 +514,14 @@ pub fn decode_subtitle_with_label<'a>(
     } else {
         (bytes, false)
     };
-    let (cow, had_errors) = enc.decode_without_bom_handling(rest);
+    let (mut cow, had_errors) = enc.decode_without_bom_handling(rest);
+    if enc == WINDOWS_1258
+        && rest
+            .iter()
+            .any(|&b| matches!(b, 0xCC | 0xD2 | 0xDE | 0xEC | 0xF2))
+    {
+        cow = Cow::Owned(compose_vn_tones(&cow));
+    }
     Ok((
         cow,
         enc.name().to_owned(),
@@ -624,47 +648,333 @@ pub fn write_subtitle_text(
     }
 }
 
-/// Serializes `script` to bytes in the specified [`SubtitleFormat`] and `opts.encoding`.
-///
-/// Supports UTF-8, UTF-16LE/BE (with BOM), Windows-1258, Windows-1252, `Shift_JIS`, GB18030,
-/// Big5, EUC-KR, and all WHATWG encodings supported by `encoding_rs`.
-pub fn write_subtitle_bytes(
+#[derive(Clone, Copy)]
+enum TargetWriteEncoding {
+    Whatwg(&'static Encoding),
+    Utf32Le,
+    Utf32Be,
+    Viscii,
+}
+
+fn resolve_write_encoding(label: &str) -> Result<TargetWriteEncoding, SubtitleFormatError> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return Err(SubtitleFormatError::InvalidEncoding(label.to_owned()));
+    }
+    if trimmed.eq_ignore_ascii_case("UTF-32LE") || trimmed.eq_ignore_ascii_case("UTF-32") {
+        return Ok(TargetWriteEncoding::Utf32Le);
+    }
+    if trimmed.eq_ignore_ascii_case("UTF-32BE") {
+        return Ok(TargetWriteEncoding::Utf32Be);
+    }
+    if trimmed.eq_ignore_ascii_case("VISCII") {
+        return Ok(TargetWriteEncoding::Viscii);
+    }
+    resolve_encoding(trimmed).map(TargetWriteEncoding::Whatwg)
+}
+
+fn encode_viscii(text: &str, allow_lossy: bool) -> Result<Vec<u8>, SubtitleFormatError> {
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch as u8);
+            continue;
+        }
+        let mapped = match ch {
+            '\u{1EB2}' => Some(0x02),
+            '\u{1EB4}' => Some(0x05),
+            '\u{1EAA}' => Some(0x06),
+            '\u{1EF6}' => Some(0x14),
+            '\u{1EF8}' => Some(0x19),
+            '\u{1EF4}' => Some(0x1E),
+            _ => VISCII_HIGH_TABLE
+                .iter()
+                .position(|&c| c == ch)
+                .and_then(|idx| u8::try_from(idx + 0x80).ok()),
+        };
+        if let Some(byte) = mapped {
+            out.push(byte);
+        } else if allow_lossy {
+            out.push(b'?');
+        } else {
+            return Err(SubtitleFormatError::UnmappableCharacters {
+                encoding: "VISCII".to_owned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn write_subtitle_bytes_inner(
     script: &ScriptFile,
     format: SubtitleFormat,
     opts: &WriteOptions,
+    allow_lossy: bool,
 ) -> Result<Vec<u8>, SubtitleFormatError> {
     if format == SubtitleFormat::EbuStl {
         return ebu_stl::write_ebu_stl(script, &ebu_stl::EbuStlOptions::default());
     }
 
-    let enc = resolve_encoding(&opts.encoding)?;
+    let target = resolve_write_encoding(&opts.encoding)?;
     let text = write_subtitle_text(script, format, opts)?;
 
-    if enc == UTF_8 {
-        return Ok(text.into_bytes());
-    }
-    if enc == UTF_16LE {
-        let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-        let mut out = Vec::with_capacity(2 + stripped.len() * 2);
-        out.extend_from_slice(&[0xFF, 0xFE]);
-        for unit in stripped.encode_utf16() {
-            out.extend_from_slice(&unit.to_le_bytes());
+    match target {
+        TargetWriteEncoding::Utf32Le => {
+            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+            let mut out = Vec::with_capacity(4 + stripped.len() * 4);
+            out.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x00]);
+            for ch in stripped.chars() {
+                out.extend_from_slice(&(ch as u32).to_le_bytes());
+            }
+            Ok(out)
         }
-        return Ok(out);
-    }
-    if enc == UTF_16BE {
-        let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-        let mut out = Vec::with_capacity(2 + stripped.len() * 2);
-        out.extend_from_slice(&[0xFE, 0xFF]);
-        for unit in stripped.encode_utf16() {
-            out.extend_from_slice(&unit.to_be_bytes());
+        TargetWriteEncoding::Utf32Be => {
+            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+            let mut out = Vec::with_capacity(4 + stripped.len() * 4);
+            out.extend_from_slice(&[0x00, 0x00, 0xFE, 0xFF]);
+            for ch in stripped.chars() {
+                out.extend_from_slice(&(ch as u32).to_be_bytes());
+            }
+            Ok(out)
         }
-        return Ok(out);
-    }
+        TargetWriteEncoding::Viscii => {
+            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+            encode_viscii(stripped, allow_lossy)
+        }
+        TargetWriteEncoding::Whatwg(enc) => {
+            if enc == UTF_8 {
+                return Ok(text.into_bytes());
+            }
+            if enc == UTF_16LE {
+                let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+                let mut out = Vec::with_capacity(2 + stripped.len() * 2);
+                out.extend_from_slice(&[0xFF, 0xFE]);
+                for unit in stripped.encode_utf16() {
+                    out.extend_from_slice(&unit.to_le_bytes());
+                }
+                return Ok(out);
+            }
+            if enc == UTF_16BE {
+                let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+                let mut out = Vec::with_capacity(2 + stripped.len() * 2);
+                out.extend_from_slice(&[0xFE, 0xFF]);
+                for unit in stripped.encode_utf16() {
+                    out.extend_from_slice(&unit.to_be_bytes());
+                }
+                return Ok(out);
+            }
 
-    let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-    let (encoded, _actual_enc, _had_unmappable) = enc.encode(stripped);
-    Ok(encoded.into_owned())
+            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+            let (encoded, actual_enc, had_unmappable) = enc.encode(stripped);
+            if had_unmappable {
+                if enc == WINDOWS_1258 {
+                    let decomposed = decompose_vn_for_windows_1258(stripped);
+                    let (re_encoded, re_enc, still_unmappable) = enc.encode(&decomposed);
+                    if still_unmappable && !allow_lossy {
+                        return Err(SubtitleFormatError::UnmappableCharacters {
+                            encoding: re_enc.name().to_owned(),
+                        });
+                    }
+                    return Ok(re_encoded.into_owned());
+                }
+                if !allow_lossy {
+                    return Err(SubtitleFormatError::UnmappableCharacters {
+                        encoding: actual_enc.name().to_owned(),
+                    });
+                }
+            }
+            Ok(encoded.into_owned())
+        }
+    }
+}
+
+/// Serializes `script` to bytes in the specified [`SubtitleFormat`] and `opts.encoding`.
+///
+/// Supports UTF-8, UTF-16LE/BE, UTF-32LE/BE (with BOM), VISCII, Windows-1258, Windows-1252,
+/// `Shift_JIS`, GB18030, Big5, EUC-KR, and all WHATWG encodings supported by `encoding_rs`.
+/// Returns [`SubtitleFormatError::UnmappableCharacters`] rather than silently corrupting characters
+/// into HTML numeric entities when `opts.encoding` cannot represent all characters in `script`.
+pub fn write_subtitle_bytes(
+    script: &ScriptFile,
+    format: SubtitleFormat,
+    opts: &WriteOptions,
+) -> Result<Vec<u8>, SubtitleFormatError> {
+    write_subtitle_bytes_inner(script, format, opts, false)
+}
+
+/// Lossy variant of [`write_subtitle_bytes`] that substitutes unmappable characters rather than
+/// failing with [`SubtitleFormatError::UnmappableCharacters`].
+pub fn write_subtitle_bytes_lossy(
+    script: &ScriptFile,
+    format: SubtitleFormat,
+    opts: &WriteOptions,
+) -> Result<Vec<u8>, SubtitleFormatError> {
+    write_subtitle_bytes_inner(script, format, opts, true)
+}
+
+// `[Acute, Grave, Hook Above, Tilde, Dot Below]` per Vietnamese base vowel.
+const VN_VOWEL_TONES: [(char, [char; 5]); 24] = [
+    (
+        'A',
+        ['\u{00C1}', '\u{00C0}', '\u{1EA2}', '\u{00C3}', '\u{1EA0}'],
+    ),
+    (
+        'a',
+        ['\u{00E1}', '\u{00E0}', '\u{1EA3}', '\u{00E3}', '\u{1EA1}'],
+    ),
+    (
+        '\u{0102}',
+        ['\u{1EAE}', '\u{1EB0}', '\u{1EB2}', '\u{1EB4}', '\u{1EB6}'],
+    ),
+    (
+        '\u{0103}',
+        ['\u{1EAF}', '\u{1EB1}', '\u{1EB3}', '\u{1EB5}', '\u{1EB7}'],
+    ),
+    (
+        '\u{00C2}',
+        ['\u{1EA4}', '\u{1EA6}', '\u{1EA8}', '\u{1EAA}', '\u{1EAC}'],
+    ),
+    (
+        '\u{00E2}',
+        ['\u{1EA5}', '\u{1EA7}', '\u{1EA9}', '\u{1EAB}', '\u{1EAD}'],
+    ),
+    (
+        'E',
+        ['\u{00C9}', '\u{00C8}', '\u{1EBA}', '\u{1EBC}', '\u{1EB8}'],
+    ),
+    (
+        'e',
+        ['\u{00E9}', '\u{00E8}', '\u{1EBB}', '\u{1EBD}', '\u{1EB9}'],
+    ),
+    (
+        '\u{00CA}',
+        ['\u{1EBE}', '\u{1EC0}', '\u{1EC2}', '\u{1EC4}', '\u{1EC6}'],
+    ),
+    (
+        '\u{00EA}',
+        ['\u{1EBF}', '\u{1EC1}', '\u{1EC3}', '\u{1EC5}', '\u{1EC7}'],
+    ),
+    (
+        'I',
+        ['\u{00CD}', '\u{00CC}', '\u{1EC8}', '\u{0128}', '\u{1ECA}'],
+    ),
+    (
+        'i',
+        ['\u{00ED}', '\u{00EC}', '\u{1EC9}', '\u{0129}', '\u{1ECB}'],
+    ),
+    (
+        'O',
+        ['\u{00D3}', '\u{00D2}', '\u{1ECE}', '\u{00D5}', '\u{1ECC}'],
+    ),
+    (
+        'o',
+        ['\u{00F3}', '\u{00F2}', '\u{1ECF}', '\u{00F5}', '\u{1ECD}'],
+    ),
+    (
+        '\u{00D4}',
+        ['\u{1ED0}', '\u{1ED2}', '\u{1ED4}', '\u{1ED6}', '\u{1ED8}'],
+    ),
+    (
+        '\u{00F4}',
+        ['\u{1ED1}', '\u{1ED3}', '\u{1ED5}', '\u{1ED7}', '\u{1ED9}'],
+    ),
+    (
+        '\u{01A0}',
+        ['\u{1EDA}', '\u{1EDC}', '\u{1EDE}', '\u{1EE0}', '\u{1EE2}'],
+    ),
+    (
+        '\u{01A1}',
+        ['\u{1EDB}', '\u{1EDD}', '\u{1EDF}', '\u{1EE1}', '\u{1EE3}'],
+    ),
+    (
+        'U',
+        ['\u{00DA}', '\u{00D9}', '\u{1EE6}', '\u{0168}', '\u{1EE4}'],
+    ),
+    (
+        'u',
+        ['\u{00FA}', '\u{00F9}', '\u{1EE7}', '\u{0169}', '\u{1EE5}'],
+    ),
+    (
+        '\u{01AF}',
+        ['\u{1EE8}', '\u{1EEA}', '\u{1EEC}', '\u{1EEE}', '\u{1EF0}'],
+    ),
+    (
+        '\u{01B0}',
+        ['\u{1EE9}', '\u{1EEB}', '\u{1EED}', '\u{1EEF}', '\u{1EF1}'],
+    ),
+    (
+        'Y',
+        ['\u{00DD}', '\u{1EF2}', '\u{1EF6}', '\u{1EF8}', '\u{1EF4}'],
+    ),
+    (
+        'y',
+        ['\u{00FD}', '\u{1EF3}', '\u{1EF7}', '\u{1EF9}', '\u{1EF5}'],
+    ),
+];
+
+const VN_COMBINING_TONES: [char; 5] = [
+    '\u{0301}', // Acute
+    '\u{0300}', // Grave
+    '\u{0309}', // Hook above
+    '\u{0303}', // Tilde
+    '\u{0323}', // Dot below
+];
+
+fn decompose_vn_tone(c: char) -> Option<(char, char)> {
+    for &(base, variants) in &VN_VOWEL_TONES {
+        for (idx, &variant) in variants.iter().enumerate() {
+            if c == variant {
+                return Some((base, VN_COMBINING_TONES[idx]));
+            }
+        }
+    }
+    None
+}
+
+fn compose_vn_tone(base: char, tone: char) -> Option<char> {
+    let tone_idx = VN_COMBINING_TONES.iter().position(|&t| t == tone)?;
+    for &(b, variants) in &VN_VOWEL_TONES {
+        if b == base {
+            return Some(variants[tone_idx]);
+        }
+    }
+    None
+}
+
+fn decompose_vn_for_windows_1258(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut buf = [0u8; 4];
+    for c in text.chars() {
+        if !c.is_ascii()
+            && WINDOWS_1258.encode(c.encode_utf8(&mut buf)).2
+            && let Some((base, tone)) = decompose_vn_tone(c)
+        {
+            out.push(base);
+            out.push(tone);
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn compose_vn_tones(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev: Option<char> = None;
+    for c in text.chars() {
+        if let Some(p) = prev {
+            if let Some(composed) = compose_vn_tone(p, c) {
+                prev = Some(composed);
+                continue;
+            }
+            out.push(p);
+        }
+        prev = Some(c);
+    }
+    if let Some(p) = prev {
+        out.push(p);
+    }
+    out
 }
 
 #[inline]

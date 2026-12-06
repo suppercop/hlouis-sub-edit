@@ -1313,6 +1313,18 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
         let mz = event_metrics(&zero_dur, CpsOptions::default());
         assert_eq!(mz.char_count, 5);
         assert_eq!(mz.cps, 0.0);
+
+        // H-14: `\p1` inside `\t(...)` does not trigger drawing mode, while `\p+1` does.
+        let t_p1 = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\t(0,500,\p1)}Hello",
+        );
+        assert_eq!(event_metrics(&t_p1, CpsOptions::default()).char_count, 5);
+
+        let p_plus =
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r"{\p+1}m 0 0 l 10 10");
+        assert_eq!(event_metrics(&p_plus, CpsOptions::default()).char_count, 0);
     }
 
     #[test]

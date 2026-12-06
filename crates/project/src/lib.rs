@@ -284,8 +284,10 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
         return;
     }
 
+    let initial_sections = script.sections.len();
     let sec = ensure_garbage_section_mut(script);
     let mut seen: u16 = 0;
+    let before_retain = sec.entries.len();
 
     // Single-pass in-place update, deduplication, legacy `Audio URI` removal, and removal of
     // cleared parseable keys.
@@ -348,6 +350,7 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
             }
         }
     });
+    let before_inserts = sec.entries.len();
 
     insert_missing_str(
         sec,
@@ -438,6 +441,7 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
         links.export_encoding.as_deref(),
     );
 
+    let line_count_changed = before_retain != before_inserts || sec.entries.len() != before_inserts;
     let has_content = sec
         .entries
         .iter()
@@ -446,6 +450,8 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
         script
             .sections
             .retain(|s| !matches!(s, Section::AegisubGarbage(_)));
+        script.line_endings = None;
+    } else if script.sections.len() != initial_sections || line_count_changed {
         script.line_endings = None;
     }
 }
@@ -553,7 +559,7 @@ fn ensure_garbage_section_mut(script: &mut ScriptFile) -> &mut KeyValueSection {
     if let Some(pos) = script
         .sections
         .iter()
-        .position(|s| matches!(s, Section::AegisubGarbage(_)))
+        .rposition(|s| matches!(s, Section::AegisubGarbage(_)))
     {
         match &mut script.sections[pos] {
             Section::AegisubGarbage(sec) => return sec,
@@ -564,7 +570,7 @@ fn ensure_garbage_section_mut(script: &mut ScriptFile) -> &mut KeyValueSection {
     let insert_pos = script
         .sections
         .iter()
-        .position(|s| matches!(s, Section::ScriptInfo(_)))
+        .rposition(|s| matches!(s, Section::ScriptInfo(_)))
         .map_or(0, |i| i + 1);
     script.sections.insert(
         insert_pos,
@@ -728,12 +734,26 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
     if is_aegisub_marker(target_path) {
         return target_path.to_owned();
     }
-    let Some((base_root, base_parts)) = split_win_path(script_dir) else {
+    let Some((mut base_root, mut base_parts)) = split_win_path(script_dir) else {
         return target_path.to_owned();
     };
-    let Some((tgt_root, tgt_parts)) = split_win_path(target_path) else {
+    let Some((mut tgt_root, mut tgt_parts)) = split_win_path(target_path) else {
         return target_path.to_owned();
     };
+
+    if matches!(base_root, PathRoot::Unc { .. })
+        && matches!(tgt_root, PathRoot::Posix)
+        && let Some((u_root, u_parts)) = split_forward_unc_path(target_path)
+    {
+        tgt_root = u_root;
+        tgt_parts = u_parts;
+    } else if matches!(tgt_root, PathRoot::Unc { .. })
+        && matches!(base_root, PathRoot::Posix)
+        && let Some((u_root, u_parts)) = split_forward_unc_path(script_dir)
+    {
+        base_root = u_root;
+        base_parts = u_parts;
+    }
 
     if !base_root.eq_root(tgt_root) {
         return target_path.to_owned();
@@ -799,7 +819,7 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
     } else if is_aegisub_marker(trimmed) || parse_path_root(trimmed).is_some() {
         return trimmed.to_owned();
     } else {
-        stored
+        trimmed
     };
 
     let Some((root, mut parts)) = split_win_path(script_dir) else {
@@ -912,6 +932,16 @@ fn split_win_path(path: &str) -> Option<(PathRoot<'_>, SmallParts<'_>)> {
         }
     }
     Some((root, parts))
+}
+
+fn split_forward_unc_path(path: &str) -> Option<(PathRoot<'_>, SmallParts<'_>)> {
+    let rest = path.strip_prefix("//")?;
+    let (server, share, tail) = split_unc_root(rest)?;
+    let mut parts = SmallParts::new();
+    for seg in tail.split(['\\', '/']) {
+        apply_segment(&mut parts, seg);
+    }
+    Some((PathRoot::Unc { server, share }, parts))
 }
 
 #[cfg(test)]
@@ -1055,6 +1085,50 @@ Audio URI: ep01.mka
         assert_eq!(
             read_project_links(&script2).audio_file.as_deref(),
             Some("new.mka")
+        );
+    }
+
+    #[test]
+    fn g02_g13_g23_mixed_line_endings_invalidation_last_section_and_forward_unc() {
+        // G-02: mixed CRLF/LF script stays aligned after inserting/removing entries in Project Garbage.
+        let raw = "[Script Info]\r\nScriptType: v4.00+\r\n\r\n[Aegisub Project Garbage]\nAudio File: old.mka\r\n\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line\r\n";
+        let mut script = parse_ass(raw).value;
+        let mut links = read_project_links(&script);
+        links.video_file = Some("vid.mkv".to_owned());
+        links.active_line = Some(1);
+        write_project_links(&mut script, &links);
+        assert!(script.line_endings.is_none());
+        let reparsed = parse_ass(&serialize_ass(&script)).value;
+        let links_after = read_project_links(&reparsed);
+        assert_eq!(links_after.video_file.as_deref(), Some("vid.mkv"));
+        assert_eq!(links_after.active_line, Some(1));
+        assert_eq!(reparsed.events().count(), 1);
+
+        // G-13: duplicate [Aegisub Project Garbage] sections target LAST section on read & write.
+        let dup = "[Script Info]\nScriptType: v4.00+\n\n[Aegisub Project Garbage]\nActive Line: 1\n\n[Aegisub Project Garbage]\nActive Line: 2\n";
+        let mut dup_script = parse_ass(dup).value;
+        assert_eq!(read_project_links(&dup_script).active_line, Some(2));
+        let mut upd = read_project_links(&dup_script);
+        upd.active_line = Some(99);
+        write_project_links(&mut dup_script, &upd);
+        assert_eq!(read_project_links(&dup_script).active_line, Some(99));
+
+        // G-23: forward-slash UNC path vs UNC base, plus whitespace around relative path trimmed.
+        assert_eq!(
+            make_relative_to_script(r"\\NAS\anime\subs", "//nas/anime/ep01.mkv"),
+            "../ep01.mkv"
+        );
+        assert_eq!(
+            make_relative_to_script("//NAS/anime/subs", r"\\nas\anime\ep01.mkv"),
+            "../ep01.mkv"
+        );
+        assert_eq!(
+            resolve_project_path(r"D:\Fansub\Ep01", "//server/share/sub.mkv"),
+            "//server/share/sub.mkv"
+        );
+        assert_eq!(
+            resolve_project_path(r"D:\Fansub\Ep01", "  video.mkv  "),
+            r"D:\Fansub\Ep01\video.mkv"
         );
     }
 }

@@ -428,8 +428,11 @@ impl ScriptProperties {
             }
         };
 
+        let mut removals: Vec<(&'static str, String)> = Vec::new();
         if let Some(ref title) = self.title {
             push_str_if_changed(0, "Title", title);
+        } else if let Some(old_title) = existing[0] {
+            removals.push(("Title", old_title.to_owned()));
         }
         for (slot, key, val) in [
             (1, "Original Script", self.original_script.as_str()),
@@ -450,7 +453,7 @@ impl ScriptProperties {
         }
 
         let mut num_buf = [0u8; 10];
-        if self.play_res_x > 0 {
+        if self.play_res_x > 0 || existing[8].is_some() {
             push_u32_if_changed(
                 &mut changes,
                 existing[8],
@@ -459,7 +462,7 @@ impl ScriptProperties {
                 &mut num_buf,
             );
         }
-        if self.play_res_y > 0 {
+        if self.play_res_y > 0 || existing[9].is_some() {
             push_u32_if_changed(
                 &mut changes,
                 existing[9],
@@ -468,11 +471,22 @@ impl ScriptProperties {
                 &mut num_buf,
             );
         }
+        self.push_optional_layout_and_render_changes(&existing, &mut changes, &mut num_buf);
+
+        Ok(ScriptInfoEdit { changes, removals })
+    }
+
+    fn push_optional_layout_and_render_changes(
+        &self,
+        existing: &[Option<&str>; 16],
+        changes: &mut Vec<ScriptInfoChange>,
+        num_buf: &mut [u8; 10],
+    ) {
         if let Some(lx) = self.layout_res_x {
-            push_u32_if_changed(&mut changes, existing[10], "LayoutResX", lx, &mut num_buf);
+            push_u32_if_changed(changes, existing[10], "LayoutResX", lx, num_buf);
         }
         if let Some(ly) = self.layout_res_y {
-            push_u32_if_changed(&mut changes, existing[11], "LayoutResY", ly, &mut num_buf);
+            push_u32_if_changed(changes, existing[11], "LayoutResY", ly, num_buf);
         }
         if let Some(ws) = self.wrap_style
             && existing[12].and_then(WrapStyle::try_from_str_ass) != Some(ws)
@@ -510,8 +524,6 @@ impl ScriptProperties {
                 after: if self.kerning { "yes" } else { "no" }.to_owned(),
             });
         }
-
-        Ok(ScriptInfoEdit { changes })
     }
 }
 
@@ -527,19 +539,26 @@ pub struct ScriptInfoChange {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScriptInfoEdit {
     pub changes: Vec<ScriptInfoChange>,
+    removals: Vec<(&'static str, String)>,
 }
 
 impl ScriptInfoEdit {
+    /// Returns `true` when there are neither value changes nor key removals.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.removals.is_empty()
+    }
+
     /// Converts this edit into an undoable [`ass_core::EditCommand`] (a `Batch` of
     /// `SetScriptInfo`), so header edits go through the normal undo/redo history.
     ///
     /// Returns `None` when there is nothing to change.
     #[must_use]
     pub fn to_command(&self) -> Option<EditCommand> {
-        if self.changes.is_empty() {
+        if self.is_empty() {
             return None;
         }
-        let cmds: Vec<EditCommand> = self
+        let mut cmds: Vec<EditCommand> = self
             .changes
             .iter()
             .map(|ch| EditCommand::SetScriptInfo {
@@ -548,6 +567,13 @@ impl ScriptInfoEdit {
                 after: Some(ch.after.clone()),
             })
             .collect();
+        for (key, prev) in &self.removals {
+            cmds.push(EditCommand::SetScriptInfo {
+                key: (*key).to_owned(),
+                before: Some(prev.clone()),
+                after: None,
+            });
+        }
         Some(EditCommand::Batch(cmds))
     }
 
@@ -570,6 +596,11 @@ impl ScriptInfoEdit {
                 count_changed = true;
             }
         }
+        for (key, _) in &self.removals {
+            if info.remove(key).is_some() {
+                count_changed = true;
+            }
+        }
         if count_changed {
             script.line_endings = None;
         }
@@ -588,6 +619,13 @@ impl ScriptInfoEdit {
             .script_info_mut()
             .ok_or(ScriptPropsError::MissingScriptInfo)?;
         let mut count_changed = false;
+        for (key, prev) in self.removals.iter().rev() {
+            let before_len = info.entries.len();
+            info.set(*key, prev.as_str());
+            if info.entries.len() != before_len {
+                count_changed = true;
+            }
+        }
         for ch in self.changes.iter().rev() {
             let before_len = info.entries.len();
             match &ch.before {
@@ -913,5 +951,33 @@ mod tests {
         let edit = props.build_edit(&script).expect("edit");
         assert_eq!(edit.changes.len(), 1);
         assert_eq!(edit.changes[0].after, "Line1 Line2!");
+    }
+
+    #[test]
+    fn g27_build_edit_resets_play_res_zero_and_clears_title() {
+        let raw = "[Script Info]\nTitle: Old\nPlayResX: 1280\nPlayResY: 720\n";
+        let mut script = ass_core::parse_ass(raw).value;
+        let mut props = ScriptProperties::from_script(&script);
+        props.title = None;
+        props.play_res_x = 0;
+        props.play_res_y = 0;
+
+        let edit = props.build_edit(&script).expect("build edit");
+        edit.apply(&mut script).expect("apply");
+        let after = ScriptProperties::from_script(&script);
+        assert_eq!(after.title, None);
+        assert_eq!(after.play_res_x, 0);
+        assert_eq!(after.play_res_y, 0);
+        assert!(
+            script
+                .script_info()
+                .is_some_and(|i| i.get("Title").is_none())
+        );
+
+        edit.revert(&mut script).expect("revert");
+        let reverted = ScriptProperties::from_script(&script);
+        assert_eq!(reverted.title.as_deref(), Some("Old"));
+        assert_eq!(reverted.play_res_x, 1280);
+        assert_eq!(reverted.play_res_y, 720);
     }
 }
