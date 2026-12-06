@@ -616,7 +616,7 @@ impl EditorApp {
         } else {
             ZoomMode::Fixed
         };
-        self.shell.video.zoom_tenths = u.video_zoom_tenths.clamp(125, 2000);
+        self.shell.video.zoom_tenths = u.video_zoom_tenths.clamp(125, 1000);
 
         if let Some(ref raw) = u.dialogs_json
             && let Ok(restored) = DialogsState::load_json(raw)
@@ -726,7 +726,7 @@ impl EditorApp {
         }
 
         u.video_zoom_fit = self.shell.video.zoom_mode == ZoomMode::Fit;
-        u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(125, 2000);
+        u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(125, 1000);
 
         // Keep `dialogs_json` as `None` on fresh default instances that never changed dialog state,
         // so exiting without opening dialogs never clobbers another instance's saved dialog state.

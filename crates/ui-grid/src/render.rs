@@ -6,9 +6,9 @@ use super::{
     KeyNav, Layout, Palette, Popup, PopupAnchor, PopupKind, Pos2, Rect, SPELL_ERROR_COLOUR,
     ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StyleClassOverride,
     SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii, fill_spell_underlines,
-    format_ass_time_bytes, format_i32_bytes, format_u32_bytes, is_light_palette, marker_advance,
-    marker_diameter, marker_text_job, one_px_stroke, populate_marker_xs, push_tag_marker_shapes,
-    rgba, snap_px,
+    format_ass_time_bytes, format_i32_bytes, format_u32_bytes, is_light_color32, is_light_palette,
+    marker_advance, marker_diameter, marker_text_job, one_px_stroke, populate_marker_xs,
+    push_tag_marker_shapes, rgba, snap_px,
 };
 
 /// Half-width (px) of the hit zone around a column header edge for drag-resize / auto-fit.
@@ -284,13 +284,19 @@ pub fn show_subtitle_grid_with_second_sub(
     }
     let active_cols = &vis_cols[..vis_col_count];
     let painter = ui.painter_at(header_rect);
-    let header_bg = if use_classic_light {
+    let header_bg = state.header_bg_override.unwrap_or(if use_classic_light {
         Color32::from_rgb(165, 207, 231)
     } else {
         rgba(palette.toolbar_bg)
-    };
+    });
     let header_text_col = if use_classic_light {
         Color32::from_rgb(20, 24, 30)
+    } else if state.header_bg_override.is_some() {
+        if is_light_color32(header_bg) {
+            rgba(palette.text_primary)
+        } else {
+            rgba(palette.text_inverse)
+        }
     } else {
         rgba(palette.text_secondary)
     };
@@ -1249,7 +1255,12 @@ pub fn show_subtitle_grid_with_second_sub(
                     Color32::from_rgb(16, 16, 16)
                 }
             } else if is_selected || is_active {
-                rgba(palette.selection_text)
+                let sel_fg = rgba(palette.selection_text);
+                if is_light_color32(bg) == is_light_color32(sel_fg) {
+                    rgba(palette.text_primary)
+                } else {
+                    sel_fg
+                }
             } else if is_comment {
                 dark_comment_text_color(palette)
             } else {
@@ -1307,7 +1318,18 @@ pub fn show_subtitle_grid_with_second_sub(
                 }
 
                 if col == GridColumn::LineNumber {
-                    if use_classic_light {
+                    if let Some(num_base) = state.line_num_bg_override {
+                        let num_bg = if is_active || is_selected {
+                            Color32::from_rgb(
+                                num_base.r().saturating_sub(24),
+                                num_base.g().saturating_sub(14),
+                                num_base.b().saturating_sub(18),
+                            )
+                        } else {
+                            num_base
+                        };
+                        shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
+                    } else if use_classic_light {
                         let num_bg = if is_active || is_selected {
                             Color32::from_rgb(156, 226, 180)
                         } else {

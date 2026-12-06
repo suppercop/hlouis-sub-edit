@@ -2066,3 +2066,84 @@ fn dark_comment_rows_meet_high_contrast_on_comment_bg() {
         "Dark comment row must render with dark_comment_text_color"
     );
 }
+
+#[test]
+fn aqua_splash_grid_uses_palette_selection_header_and_contrast_safe_text() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Selected \u{00C2}qua",
+        ),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(300), AssTime::from_cs(500), "Row Two"),
+    );
+
+    let mut state = SubtitleGridState {
+        classic_light_colors: false,
+        header_bg_override: Some(Color32::from_rgb(0xBB, 0xE4, 0xE6)),
+        line_num_bg_override: Some(Color32::from_rgb(0xE2, 0xE9, 0xC5)),
+        ..Default::default()
+    };
+    state.sync_from_script(&script);
+    state.model.set_selection(Some(0), &[0]);
+
+    let pal = theme::palette(ThemeSpec::AquaSplash);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let mut has_hdr = false;
+    let mut has_line_num = false;
+    let mut has_sel_row = false;
+    let mut sel_text_uses_primary = false;
+    let mut sel_text_is_light = false;
+    let primary_c32 = rgba(pal.text_primary);
+    let sel_text_c32 = rgba(pal.selection_text);
+    let mut stack: Vec<&Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
+    while let Some(shape) = stack.pop() {
+        match shape {
+            Shape::Rect(r) => {
+                if r.fill == Color32::from_rgb(0xBB, 0xE4, 0xE6) {
+                    has_hdr = true;
+                } else if r.fill == Color32::from_rgb(0xE2, 0xE9, 0xC5) {
+                    has_line_num = true;
+                } else if r.fill == rgba(pal.grid_active_bg) || r.fill == rgba(pal.grid_selected_bg)
+                {
+                    has_sel_row = true;
+                }
+            }
+            Shape::Text(t) if t.galley.text() == "Selected \u{00C2}qua" => {
+                let effective_col = t.override_text_color.unwrap_or(t.fallback_color);
+                if effective_col == primary_c32 {
+                    sel_text_uses_primary = true;
+                }
+                if effective_col == sel_text_c32 {
+                    sel_text_is_light = true;
+                }
+            }
+            Shape::Vec(v) => stack.extend(v.iter()),
+            _ => {}
+        }
+    }
+    assert!(has_hdr, "AquaSplash header #BBE4E6 must paint");
+    assert!(has_line_num, "AquaSplash line number #E2E9C5 must paint");
+    assert!(
+        has_sel_row,
+        "AquaSplash active/selected row fill must paint"
+    );
+    assert!(
+        sel_text_uses_primary && !sel_text_is_light,
+        "light grid selection bg must pair with dark text_primary, not light selection_text"
+    );
+}

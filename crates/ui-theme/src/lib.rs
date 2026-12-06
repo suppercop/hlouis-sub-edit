@@ -249,6 +249,7 @@ pub const fn resolve_theme_spec(
     let base = match prefs.theme_mode {
         ThemeMode::Light => BaseTheme::Light,
         ThemeMode::Dark => BaseTheme::Dark,
+        ThemeMode::AquaSplash => BaseTheme::AquaSplash,
         ThemeMode::System => {
             if system_is_dark {
                 BaseTheme::Dark
@@ -265,6 +266,12 @@ pub const fn resolve_theme_spec(
         ThemeMode::EyeComfortDark => {
             return ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
+                strength: prefs.eye_comfort_strength,
+            };
+        }
+        ThemeMode::EyeComfortAquaSplash => {
+            return ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
                 strength: prefs.eye_comfort_strength,
             };
         }
@@ -285,6 +292,7 @@ pub const fn resolve_theme_spec(
         match base {
             BaseTheme::Light => ThemeSpec::Light,
             BaseTheme::Dark => ThemeSpec::Dark,
+            BaseTheme::AquaSplash => ThemeSpec::AquaSplash,
         }
     }
 }
@@ -557,7 +565,7 @@ pub struct ThemeController {
 
 impl Default for ThemeController {
     fn default() -> Self {
-        Self::new(ThemeSpec::Dark, FontConfig::default())
+        Self::new(ThemeSpec::Light, FontConfig::default())
     }
 }
 
@@ -688,6 +696,7 @@ mod tests {
         let specs = [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
                 strength: 60,
@@ -695,6 +704,10 @@ mod tests {
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Light,
                 strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength: 60,
             },
         ];
 
@@ -733,6 +746,7 @@ mod tests {
         for spec in [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
                 strength: 60,
@@ -816,12 +830,17 @@ mod tests {
         for spec in [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Light,
                 strength: 50,
             },
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
                 strength: 50,
             },
         ] {
@@ -841,6 +860,38 @@ mod tests {
                 "hovered border must differ from idle for {spec:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_aqua_splash_and_light_default_controller() {
+        assert_eq!(ThemeController::default().spec(), ThemeSpec::Light);
+        let mut prefs = AppearancePrefs::default();
+        assert_eq!(prefs.theme_mode, ThemeMode::Light);
+        assert_eq!(resolve_theme_spec(&prefs, true, 12 * 60), ThemeSpec::Light);
+
+        prefs.theme_mode = ThemeMode::AquaSplash;
+        assert_eq!(
+            resolve_theme_spec(&prefs, true, 12 * 60),
+            ThemeSpec::AquaSplash
+        );
+        prefs.eye_comfort_schedule_enabled = true;
+        assert_eq!(
+            resolve_theme_spec(&prefs, true, 22 * 60),
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength: prefs.eye_comfort_strength,
+            }
+        );
+
+        prefs.eye_comfort_schedule_enabled = false;
+        prefs.theme_mode = ThemeMode::EyeComfortAquaSplash;
+        assert_eq!(
+            resolve_theme_spec(&prefs, false, 12 * 60),
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength: prefs.eye_comfort_strength,
+            }
+        );
     }
 
     #[test]

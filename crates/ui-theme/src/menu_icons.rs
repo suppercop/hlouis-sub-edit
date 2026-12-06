@@ -12,9 +12,9 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use theme::Palette;
 
 /// Number of icons in [`MenuIcon`].
-pub const MENU_ICON_COUNT: usize = 93;
+pub const MENU_ICON_COUNT: usize = 102;
 
-/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), `Audio` (72..81, 92), and `Automation` (81..92).
+/// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), `Audio` (72..81, 92), `Automation` (81..92), and `View` (93..102).
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MenuIcon {
@@ -119,10 +119,20 @@ pub enum MenuIcon {
     SvgImport = 91,
     // Audio Spatial Sound (tail slot preserving Automation indices 81..=91)
     SpatialSound = 92,
+    // View (9)
+    ViewMode = 93,
+    TagsDisplayMode = 94,
+    LayoutPresets = 95,
+    LineFilter = 96,
+    Theme = 97,
+    Language = 98,
+    CommandPalette = 99,
+    Hotkeys = 100,
+    Preferences = 101,
 }
 
 impl MenuIcon {
-    /// All 93 menu icons in atlas slot order.
+    /// All 102 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,
         Self::OpenSubtitles,
@@ -217,6 +227,15 @@ impl MenuIcon {
         Self::ClipShape,
         Self::SvgImport,
         Self::SpatialSound,
+        Self::ViewMode,
+        Self::TagsDisplayMode,
+        Self::LayoutPresets,
+        Self::LineFilter,
+        Self::Theme,
+        Self::Language,
+        Self::CommandPalette,
+        Self::Hotkeys,
+        Self::Preferences,
     ];
 
     /// Atlas slot index (`0..MENU_ICON_COUNT`).
@@ -376,6 +395,15 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::ClipShape => draw_clip_shape(slot, &c),
         MenuIcon::SvgImport => draw_svg_import(slot, &c),
         MenuIcon::SpatialSound => draw_spatial_sound(slot, &c),
+        MenuIcon::ViewMode => draw_view_mode(slot, &c),
+        MenuIcon::TagsDisplayMode => draw_tags_display_mode(slot, &c),
+        MenuIcon::LayoutPresets => draw_layout_presets(slot, &c),
+        MenuIcon::LineFilter => draw_line_filter(slot, &c),
+        MenuIcon::Theme => draw_theme_icon(slot, &c),
+        MenuIcon::Language => draw_language_icon(slot, &c),
+        MenuIcon::CommandPalette => draw_command_palette(slot, &c),
+        MenuIcon::Hotkeys => draw_hotkeys_icon(slot, &c),
+        MenuIcon::Preferences => draw_preferences_icon(slot, &c),
         _ => {}
     }
 }
@@ -1288,6 +1316,112 @@ fn draw_spatial_sound(s: &mut IconSlot<'_>, c: &IconColors) {
     );
 }
 
+fn draw_view_mode(s: &mut IconSlot<'_>, c: &IconColors) {
+    // 3-pane HUD workspace frame (video + audio + subtitle grid)
+    s.fill_rect(2.0, 2.2, 14.0, 13.8, 1.0, c.panel_fill);
+    s.stroke_rect(2.0, 2.2, 14.0, 13.8, 1.0, 1.15, c.fg);
+    s.fill_rect(2.8, 3.0, 7.6, 8.2, 0.4, c.cyber_fill);
+    s.line(8.0, 2.4, 8.0, 8.8, 1.0, c.cyber);
+    s.line(2.2, 8.8, 13.8, 8.8, 1.0, c.cyber);
+    s.fill_circle(5.2, 5.6, 1.15, c.warn);
+}
+
+fn draw_tags_display_mode(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Stylized `{ \t }` override tag braces with center diamond tag node
+    s.arc(5.4, 5.2, 2.0, 2.6, FRAC_PI_2, PI, 1.25, c.cyber);
+    s.arc(5.4, 10.8, 2.0, 2.6, PI, PI * 1.5, 1.25, c.cyber);
+    s.line(2.4, 8.0, 3.8, 8.0, 1.25, c.cyber);
+    s.arc(10.6, 5.2, 2.0, 2.6, 0.0, FRAC_PI_2, 1.25, c.cyber);
+    s.arc(10.6, 10.8, 2.0, 2.6, -FRAC_PI_2, 0.0, 1.25, c.cyber);
+    s.line(12.2, 8.0, 13.6, 8.0, 1.25, c.cyber);
+    s.line(6.6, 10.4, 9.4, 5.6, 1.2, c.fg);
+    s.fill_circle(8.0, 8.0, 1.2, c.warn);
+}
+
+fn draw_layout_presets(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Dockable asymmetric Cyber-HUD tile modules + save corner badge
+    s.fill_rect(2.2, 2.4, 7.4, 7.8, 0.7, c.cyber_fill);
+    s.stroke_rect(2.2, 2.4, 7.4, 7.8, 0.7, 1.05, c.cyber);
+    s.fill_rect(8.6, 2.4, 13.8, 7.8, 0.7, c.panel_fill);
+    s.stroke_rect(8.6, 2.4, 13.8, 7.8, 0.7, 1.05, c.fg);
+    s.fill_rect(2.2, 9.0, 13.8, 13.6, 0.7, c.panel_fill);
+    s.stroke_rect(2.2, 9.0, 13.8, 13.6, 0.7, 1.05, c.fg);
+    s.fill_circle(12.4, 11.3, 1.05, c.warn);
+}
+
+fn draw_line_filter(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Precision laser funnel + filtered stem
+    s.line(2.4, 3.2, 13.6, 3.2, 1.25, c.fg);
+    s.line(2.4, 3.2, 6.8, 8.2, 1.15, c.fg);
+    s.line(13.6, 3.2, 9.2, 8.2, 1.15, c.fg);
+    s.fill_tri([3.6, 3.8], [12.4, 3.8], [8.0, 8.0], c.cyber_fill);
+    s.line(6.8, 8.2, 6.8, 13.4, 1.15, c.cyber);
+    s.line(9.2, 8.2, 9.2, 12.2, 1.15, c.cyber);
+    s.line(6.8, 13.4, 9.2, 12.2, 1.15, c.cyber);
+    s.fill_circle(8.0, 5.2, 0.95, c.warn);
+}
+
+fn draw_theme_icon(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Polarity ring + sunlit core + cyber accent rays
+    s.fill_circle(8.0, 8.0, 4.4, c.cyber_fill);
+    s.stroke_circle(8.0, 8.0, 4.4, 1.25, c.fg);
+    s.arc(8.0, 8.0, 2.6, 2.6, -FRAC_PI_2, FRAC_PI_2, 1.35, c.warn);
+    s.line(8.0, 1.8, 8.0, 3.0, 1.1, c.cyber);
+    s.line(8.0, 13.0, 8.0, 14.2, 1.1, c.cyber);
+    s.line(1.8, 8.0, 3.0, 8.0, 1.1, c.cyber);
+    s.line(13.0, 8.0, 14.2, 8.0, 1.1, c.cyber);
+}
+
+fn draw_language_icon(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Cyber globe with meridian ellipse & bilingual beacon
+    s.fill_circle(8.0, 8.0, 5.6, c.panel_fill);
+    s.stroke_circle(8.0, 8.0, 5.6, 1.15, c.fg);
+    s.stroke_ellipse(8.0, 8.0, 2.7, 5.5, 1.0, c.cyber);
+    s.line(2.8, 6.4, 13.2, 6.4, 0.95, c.muted);
+    s.line(2.8, 9.6, 13.2, 9.6, 0.95, c.muted);
+    s.fill_circle(11.6, 4.4, 1.25, c.warn);
+}
+
+fn draw_command_palette(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Command terminal frame with `>_` cyber prompt
+    s.fill_rect(2.0, 2.6, 14.0, 13.4, 1.1, c.panel_fill);
+    s.stroke_rect(2.0, 2.6, 14.0, 13.4, 1.1, 1.15, c.fg);
+    s.line(4.4, 5.8, 7.2, 8.0, 1.3, c.cyber);
+    s.line(7.2, 8.0, 4.4, 10.2, 1.3, c.cyber);
+    s.line(8.2, 10.4, 11.8, 10.4, 1.35, c.warn);
+}
+
+fn draw_hotkeys_icon(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Compact HUD keycap deck + highlighted keycap + corner status
+    s.fill_rect(1.8, 3.6, 14.2, 12.6, 1.1, c.panel_fill);
+    s.stroke_rect(1.8, 3.6, 14.2, 12.6, 1.1, 1.15, c.fg);
+    s.fill_rect(3.4, 5.2, 6.0, 7.4, 0.4, c.cyber_fill);
+    s.stroke_rect(3.4, 5.2, 6.0, 7.4, 0.4, 0.85, c.cyber);
+    s.fill_rect(7.0, 5.2, 9.6, 7.4, 0.4, c.cyber_fill);
+    s.fill_rect(10.4, 5.2, 12.6, 7.4, 0.4, c.warn_fill);
+    s.line(4.0, 9.8, 12.0, 9.8, 1.5, c.cyber);
+}
+
+fn draw_preferences_icon(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Precision 6-spoke cyber gear ring + radiant core
+    s.fill_circle(8.0, 8.0, 4.4, c.cyber_fill);
+    s.stroke_circle(8.0, 8.0, 4.2, 1.35, c.fg);
+    s.stroke_circle(8.0, 8.0, 1.9, 1.1, c.cyber);
+    for idx in 0u8..6 {
+        let ang = f32::from(idx) * (PI / 3.0);
+        let (sin_a, cos_a) = ang.sin_cos();
+        s.line(
+            8.0 + 4.3 * cos_a,
+            8.0 + 4.3 * sin_a,
+            8.0 + 6.2 * cos_a,
+            8.0 + 6.2 * sin_a,
+            1.4,
+            c.fg,
+        );
+    }
+    s.fill_circle(8.0, 8.0, 1.1, c.warn);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,12 +1444,17 @@ mod tests {
         let themes = [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Light,
                 strength: 50,
             },
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
+                strength: 60,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
                 strength: 60,
             },
         ];

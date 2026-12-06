@@ -732,6 +732,7 @@ impl ActiveDialog {
     pub const fn default_size(self) -> Vec2 {
         match self {
             Self::StyleManager => Vec2::new(848.0, 477.0),
+            Self::Hotkeys => Vec2::new(780.0, 540.0),
             Self::Preferences | Self::MkvImport => Vec2::new(768.0, 432.0),
             Self::StyleEditor => Vec2::new(720.0, 405.0),
             Self::AudioEqualizer => Vec2::new(720.0, 440.0),
@@ -760,7 +761,6 @@ impl ActiveDialog {
             Self::VideoDetails => Vec2::new(520.0, 500.0),
             Self::ShiftTimes
             | Self::TemplateDoctor
-            | Self::Hotkeys
             | Self::LogWindow
             | Self::KaraokeTemplater
             | Self::Attachments => Vec2::new(640.0, 360.0),

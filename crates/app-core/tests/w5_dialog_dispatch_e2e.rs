@@ -542,7 +542,7 @@ fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach()
     app.shell.layout_state.audio_height_ratio = 0.61;
     app.shell.layout_state.mode = layout::ViewMode::AudioAndSubs;
     app.shell.video.zoom_mode = ui_video::ZoomMode::Fixed;
-    app.shell.video.zoom_tenths = 1500;
+    app.shell.video.zoom_tenths = 750;
     app.shell.grid.column_widths[0] = 54.0;
     app.shell.grid.column_widths[9] = 144.0;
 
@@ -569,7 +569,7 @@ fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach()
     assert!((app2.shell.layout_state.audio_height_ratio - 0.61).abs() < 1e-5);
     assert_eq!(app2.shell.layout_state.mode, layout::ViewMode::AudioAndSubs);
     assert_eq!(app2.shell.video.zoom_mode, ui_video::ZoomMode::Fixed);
-    assert_eq!(app2.shell.video.zoom_tenths, 1500);
+    assert_eq!(app2.shell.video.zoom_tenths, 750);
     assert!((app2.shell.grid.column_widths[0] - 54.0).abs() < 1e-4);
     assert!((app2.shell.grid.column_widths[9] - 144.0).abs() < 1e-4);
 

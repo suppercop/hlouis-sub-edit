@@ -17,11 +17,12 @@ pub use color::{
     simulate_cvd, srgb_u8_to_linear, warm,
 };
 
-/// Base theme polarity.
+/// Base theme polarity / variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseTheme {
     Light,
     Dark,
+    AquaSplash,
 }
 
 /// Selected theme specification (`System` is resolved to `Light`/`Dark` by the caller).
@@ -29,10 +30,22 @@ pub enum BaseTheme {
 pub enum ThemeSpec {
     Light,
     Dark,
+    AquaSplash,
     EyeComfort { base: BaseTheme, strength: u8 },
 }
 
 impl ThemeSpec {
+    /// Returns the underlying [`BaseTheme`] for this specification.
+    #[must_use]
+    pub const fn base_theme(self) -> BaseTheme {
+        match self {
+            Self::Light => BaseTheme::Light,
+            Self::Dark => BaseTheme::Dark,
+            Self::AquaSplash => BaseTheme::AquaSplash,
+            Self::EyeComfort { base, .. } => base,
+        }
+    }
+
     /// Returns `true` if the effective base theme is dark.
     #[must_use]
     pub const fn is_dark(self) -> bool {
@@ -56,7 +69,7 @@ impl ThemeSpec {
     #[must_use]
     pub const fn strength(self) -> u8 {
         match self {
-            Self::Light | Self::Dark => 0,
+            Self::Light | Self::Dark | Self::AquaSplash => 0,
             Self::EyeComfort { strength, .. } => {
                 if strength > 100 {
                     100
@@ -304,11 +317,13 @@ pub fn palette(theme: ThemeSpec) -> Palette {
     match theme {
         ThemeSpec::Light => enforce_rules(base_light(), BaseTheme::Light, false, 0),
         ThemeSpec::Dark => enforce_rules(base_dark(), BaseTheme::Dark, false, 0),
+        ThemeSpec::AquaSplash => enforce_rules(base_aqua_splash(), BaseTheme::AquaSplash, false, 0),
         ThemeSpec::EyeComfort { base, strength } => {
             let s = strength.min(100);
             let mut p = match base {
                 BaseTheme::Light => base_light(),
                 BaseTheme::Dark => base_dark(),
+                BaseTheme::AquaSplash => base_aqua_splash(),
             };
             if s > 0 {
                 apply_warm_to_palette(&mut p, s);
@@ -459,6 +474,77 @@ const fn base_dark() -> Palette {
     }
 }
 
+/// Pantone 2027 Aqua Splash theme (sunlit coastal ivory surfaces + calm aqua/teal accents).
+const fn base_aqua_splash() -> Palette {
+    Palette {
+        window_bg: Rgba8::rgb(245, 249, 247),
+        panel_bg: Rgba8::rgb(249, 250, 246),
+        menu_bg: Rgba8::rgb(233, 241, 240),
+        toolbar_bg: Rgba8::rgb(236, 243, 242),
+        dialog_bg: Rgba8::rgb(246, 249, 247),
+        border: Rgba8::rgb(184, 210, 209),
+        hover: Rgba8::rgb(218, 239, 239),
+        focus_ring: Rgba8::rgb(22, 118, 124),
+
+        text_primary: Rgba8::rgb(22, 44, 45),
+        text_secondary: Rgba8::rgb(64, 96, 98),
+        text_disabled: Rgba8::rgb(112, 134, 134),
+        text_inverse: Rgba8::rgb(255, 254, 249),
+
+        selection_bg: Rgba8::rgb(34, 126, 132),
+        selection_text: Rgba8::rgb(255, 254, 249),
+        active_line_bg: Rgba8::rgb(220, 242, 243),
+
+        grid_bg: Rgba8::rgb(250, 249, 244),
+        grid_zebra_bg: Rgba8::rgb(241, 245, 243),
+        grid_comment_bg: Rgba8::rgb(226, 234, 244),
+        grid_selected_bg: Rgba8::rgb(206, 236, 238),
+        grid_active_bg: Rgba8::rgb(218, 242, 243),
+
+        // Tuned via CVD-safe Lab coordinates inside `enforce_rules`.
+        grid_cps_ok: Rgba8::rgb(86, 108, 22),
+        grid_cps_warn: Rgba8::rgb(168, 104, 18),
+        grid_cps_error: Rgba8::rgb(121, 14, 30),
+        grid_overlap: Rgba8::rgb(82, 60, 156),
+
+        syntax_plain: Rgba8::rgb(22, 44, 45),
+        syntax_brace: Rgba8::rgb(106, 68, 144),
+        syntax_tag_name: Rgba8::rgb(18, 96, 152),
+        syntax_tag_value: Rgba8::rgb(22, 118, 86),
+        syntax_karaoke: Rgba8::rgb(162, 82, 14),
+        syntax_escape: Rgba8::rgb(142, 46, 116),
+        syntax_comment: Rgba8::rgb(94, 114, 114),
+        syntax_drawing: Rgba8::rgb(14, 112, 126),
+        syntax_error: Rgba8::rgb(178, 28, 38),
+
+        audio_bg: Rgba8::rgb(22, 34, 36),
+        audio_waveform: Rgba8::rgb(64, 186, 148),
+        audio_waveform_selected: Rgba8::rgb(236, 178, 72),
+        audio_selection: Rgba8::rgba(48, 156, 154, 72),
+        audio_inactive: Rgba8::rgba(118, 138, 140, 52),
+        audio_keyframe: Rgba8::rgb(228, 96, 198),
+        audio_line_boundary: Rgba8::rgb(98, 156, 206),
+        audio_play_cursor: Rgba8::rgb(245, 240, 224),
+        audio_video_marker: Rgba8::rgb(242, 196, 68),
+        audio_karaoke_label: Rgba8::rgb(40, 56, 58),
+
+        spectrum_stops: [
+            Rgba8::rgb(18, 26, 30),
+            Rgba8::rgb(24, 84, 116),
+            Rgba8::rgb(38, 152, 156),
+            Rgba8::rgb(214, 168, 56),
+            Rgba8::rgb(246, 240, 208),
+        ],
+
+        overlay_handle: Rgba8::rgb(42, 172, 186),
+        overlay_cross: Rgba8::rgb(242, 196, 68),
+        overlay_clip_outline: Rgba8::rgb(236, 96, 156),
+
+        warning: Rgba8::rgb(154, 92, 0),
+        error: Rgba8::rgb(176, 28, 38),
+    }
+}
+
 fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
     let tf = WarmTransform::new(strength);
     let w = |c: Rgba8| tf.apply(c);
@@ -532,7 +618,7 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
     // 2. Enforce grid zebra ΔL* in [2.3, 3.7] (strictly inside 2..=4).
     let g_lab = rgba_to_lab(p.grid_bg);
     let target_zebra_l = match base {
-        BaseTheme::Light => (g_lab.l - 3.0).max(60.0),
+        BaseTheme::Light | BaseTheme::AquaSplash => (g_lab.l - 3.0).max(60.0),
         BaseTheme::Dark => (g_lab.l + 3.0).min(40.0),
     };
     let z_lab = rgba_to_lab(p.grid_zebra_bg);
@@ -555,8 +641,17 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
     p.syntax_plain = p.text_primary;
     p.text_secondary = nudge_contrast(p.text_secondary, p.window_bg, 4.7, 7.5);
     p.text_disabled = nudge_contrast(p.text_disabled, p.window_bg, 3.2, 4.4);
-    p.selection_text = nudge_contrast(p.selection_text, p.selection_bg, 7.2, 13.0);
-    p.selection_text = nudge_contrast(p.selection_text, p.grid_selected_bg, 7.2, 13.0);
+    if base == BaseTheme::AquaSplash {
+        // Aqua Splash pairs light `#FFFEF9` selection text on mid-teal `#227E84`, while light
+        // `grid_selected_bg` (`#CEECEE`) renders grid text with `text_primary`.
+        p.selection_text = nudge_contrast(p.selection_text, p.selection_bg, 4.7, 13.0);
+        if contrast(p.selection_text, p.selection_bg) < 4.55 {
+            p.selection_bg = nudge_contrast(p.selection_bg, p.selection_text, 4.7, 13.0);
+        }
+    } else {
+        p.selection_text = nudge_contrast(p.selection_text, p.selection_bg, 7.2, 13.0);
+        p.selection_text = nudge_contrast(p.selection_text, p.grid_selected_bg, 7.2, 13.0);
+    }
 
     // 4. All syntax tokens & accents >= 3.2:1 on their background.
     for tok in [
@@ -579,7 +674,7 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
     // Every pair differs by >= 20 ΔE under normal vision, deuteranopia, AND protanopia while
     // keeping contrast >= 3.1:1 against `grid_bg`.
     let (ok_lab, warn_lab, err_lab, over_lab) = match base {
-        BaseTheme::Light => (
+        BaseTheme::Light | BaseTheme::AquaSplash => (
             Lab {
                 l: 48.0,
                 a: -24.0,
@@ -684,10 +779,22 @@ mod tests {
         let dis_c = contrast(p.text_disabled, p.window_bg);
         assert!(dis_c >= 3.0, "{spec:?}: disabled contrast {dis_c:.2} < 3.0");
         let selection_contrast = contrast(p.selection_text, p.selection_bg);
+        let selection_min = if spec.base_theme() == BaseTheme::AquaSplash {
+            4.5
+        } else {
+            7.0
+        };
         assert!(
-            selection_contrast >= 7.0,
-            "{spec:?}: selection contrast {selection_contrast:.2} < 7.0"
+            selection_contrast >= selection_min,
+            "{spec:?}: selection contrast {selection_contrast:.2} < {selection_min}"
         );
+        if spec.base_theme() == BaseTheme::AquaSplash {
+            let grid_sel_contrast = contrast(p.text_primary, p.grid_selected_bg);
+            assert!(
+                grid_sel_contrast >= 7.0,
+                "{spec:?}: grid_selected_bg text contrast {grid_sel_contrast:.2} < 7.0"
+            );
+        }
 
         for (name, tok) in [
             ("syntax_brace", p.syntax_brace),
@@ -763,11 +870,13 @@ mod tests {
     fn all_themes_and_eye_comfort_strengths_pass_every_rule() {
         assert_palette_rules(ThemeSpec::Light, false);
         assert_palette_rules(ThemeSpec::Dark, false);
+        assert_palette_rules(ThemeSpec::AquaSplash, false);
 
-        for base in [BaseTheme::Light, BaseTheme::Dark] {
+        for base in [BaseTheme::Light, BaseTheme::Dark, BaseTheme::AquaSplash] {
             let base_p = palette(match base {
                 BaseTheme::Light => ThemeSpec::Light,
                 BaseTheme::Dark => ThemeSpec::Dark,
+                BaseTheme::AquaSplash => ThemeSpec::AquaSplash,
             });
             let base_blue = base_p.mean_linear_blue();
 

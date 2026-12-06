@@ -13,27 +13,22 @@ use visual_tools::{CoordTransform, Vec2};
 /// Minimum allowed zoom multiplier (`12.5%`).
 pub const MIN_ZOOM_FACTOR: f64 = 0.125;
 
-/// Maximum allowed zoom multiplier (`800%`).
-pub const MAX_ZOOM_FACTOR: f64 = 8.0;
+/// Maximum allowed zoom multiplier (`100%`).
+pub const MAX_ZOOM_FACTOR: f64 = 1.0;
 
 /// Minimum allowed zoom preset in tenths of a percent (`12.5%`).
 pub const MIN_ZOOM_TENTHS: u16 = 125;
 
-/// Maximum allowed zoom preset in tenths of a percent (`800%`).
-pub const MAX_ZOOM_TENTHS: u16 = 8000;
+/// Maximum allowed zoom preset in tenths of a percent (`100%`).
+pub const MAX_ZOOM_TENTHS: u16 = 1000;
 
-/// Aegisub's standard zoom percentage presets (`src/video_display.cpp`).
-pub const AEGISUB_ZOOM_PERCENTAGES: &[f64] = &[
-    12.5, 25.0, 37.5, 50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 137.5, 150.0, 162.5, 175.0,
-    187.5, 200.0, 250.0, 300.0, 400.0, 600.0, 800.0,
-];
+/// Standard zoom percentage presets (`12.5% ..= 100%`).
+pub const AEGISUB_ZOOM_PERCENTAGES: &[f64] = &[12.5, 25.0, 37.5, 50.0, 62.5, 75.0, 87.5, 100.0];
 
-/// Primary zoom presets in tenths of a percent (`12.5%` ..= `800%`).
-pub const AEGISUB_ZOOM_TENTHS: &[u16] = &[
-    125, 250, 375, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000, 8000,
-];
+/// Primary zoom presets in tenths of a percent (`12.5%` ..= `100%`).
+pub const AEGISUB_ZOOM_TENTHS: &[u16] = &[125, 250, 375, 500, 750, 1000];
 
-/// Converts tenths of a percent (`125..=8000`) to zoom multiplier (`0.125..=8.0`).
+/// Converts tenths of a percent (`125..=1000`) to zoom multiplier (`0.125..=1.0`).
 #[inline]
 #[must_use]
 pub fn tenths_to_zoom_factor(tenths: u16) -> f64 {
@@ -41,7 +36,7 @@ pub fn tenths_to_zoom_factor(tenths: u16) -> f64 {
         .clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
 }
 
-/// Converts a zoom multiplier (`0.125..=8.0`) to clamped tenths of a percent (`125..=8000`).
+/// Converts a zoom multiplier (`0.125..=1.0`) to clamped tenths of a percent (`125..=1000`).
 #[inline]
 #[must_use]
 pub fn zoom_factor_to_tenths(zoom: f64) -> u16 {
@@ -56,7 +51,7 @@ pub fn zoom_factor_to_tenths(zoom: f64) -> u16 {
     }
 }
 
-/// Steps `current` zoom (in tenths of a percent, `125..=8000`) to the next preset up or down.
+/// Steps `current` zoom (in tenths of a percent, `125..=1000`) to the next preset up or down.
 #[inline]
 #[must_use]
 pub fn step_zoom_tenths(current: u16, zoom_in: bool) -> u16 {
@@ -424,7 +419,7 @@ impl VideoDisplayState {
         if !((new_zoom > 0.0) & (new_zoom + anchor_screen.x + anchor_screen.y).is_finite()) {
             return;
         }
-        let clamped = new_zoom.clamp(0.125, 8.0);
+        let clamped = new_zoom.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
         let old_zoom = self.zoom;
         // Fast algebraic path: when display dimensions are finite and in normal bounds,
         // `new_rect.w / old_rect.w == clamped / old_zoom` cancels `base_w` and `dpi` symbolically:
@@ -471,7 +466,7 @@ impl VideoDisplayState {
         let vp_h = Self::sanitize_viewport(self.viewport_h);
         let zx = vp_w * dpi / base_w.max(1e-6);
         let zy = vp_h * dpi / base_h.max(1e-6);
-        self.zoom = zx.min(zy).clamp(0.125, 8.0);
+        self.zoom = zx.min(zy).clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
     }
 
     /// Converts a screen-space coordinate to normalized video UV `(0..1, 0..1)` accounting for
@@ -617,7 +612,10 @@ mod tests {
                 let mut slow = fast;
 
                 fast.zoom_around_point(2.25, anchor);
-                slow.zoom_around_point_slow(2.25f64.clamp(0.125, 8.0), anchor);
+                slow.zoom_around_point_slow(
+                    2.25f64.clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR),
+                    anchor,
+                );
 
                 assert_eq!(fast.zoom, slow.zoom);
                 assert!(
@@ -780,14 +778,13 @@ mod tests {
     }
 
     #[test]
-    fn cursor_anchored_zoom_to_800pct_and_preset_stepping() {
-        assert_eq!(step_zoom_tenths(1000, true), 1500);
-        assert_eq!(step_zoom_tenths(6000, true), 8000);
-        assert_eq!(step_zoom_tenths(8000, true), 8000);
-        assert_eq!(step_zoom_tenths(8000, false), 6000);
+    fn cursor_anchored_zoom_to_100pct_and_preset_stepping() {
+        assert_eq!(step_zoom_tenths(750, true), 1000);
+        assert_eq!(step_zoom_tenths(1000, true), 1000);
+        assert_eq!(step_zoom_tenths(1000, false), 750);
         assert_eq!(step_zoom_tenths(125, false), 125);
-        assert!((tenths_to_zoom_factor(8000) - 8.0).abs() < 1e-12);
-        assert_eq!(zoom_factor_to_tenths(12.0), 8000);
+        assert!((tenths_to_zoom_factor(1000) - 1.0).abs() < 1e-12);
+        assert_eq!(zoom_factor_to_tenths(12.0), 1000);
         assert_eq!(zoom_factor_to_tenths(0.01), 125);
 
         let mut st = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 720.0);
@@ -803,6 +800,6 @@ mod tests {
                 "anchor drifted at {tenths} tenths: {initial_vid:?} -> {cur_vid:?}"
             );
         }
-        assert!((st.zoom - 8.0).abs() < 1e-12);
+        assert!((st.zoom - 1.0).abs() < 1e-12);
     }
 }

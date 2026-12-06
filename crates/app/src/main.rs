@@ -67,8 +67,10 @@ fn apply_preloaded_startup_settings(app: &mut EditorApp, pre: PreloadedSettings)
         false
     } else if pre.first_run {
         app.settings_path = Some(pre.path);
+        app.apply_settings_to_shell();
         true
     } else {
+        app.apply_settings_to_shell();
         if let Some(err) = pre.error {
             app.notify_error(err);
         }
@@ -1050,11 +1052,17 @@ fn main() -> anyhow::Result<()> {
         .map(|s| s.appearance.theme_mode)
     {
         Some(settings::ThemeMode::Dark | settings::ThemeMode::EyeComfortDark) => (true, true),
-        Some(settings::ThemeMode::Light | settings::ThemeMode::EyeComfortLight) => (false, false),
-        Some(settings::ThemeMode::System) | None => {
+        Some(
+            settings::ThemeMode::Light
+            | settings::ThemeMode::EyeComfortLight
+            | settings::ThemeMode::AquaSplash
+            | settings::ThemeMode::EyeComfortAquaSplash,
+        ) => (false, false),
+        Some(settings::ThemeMode::System) => {
             let sys_dark = detect_system_is_dark();
             (sys_dark, sys_dark)
         }
+        None => (detect_system_is_dark(), false),
     };
 
     let work_area = win32_window::primary_work_area();

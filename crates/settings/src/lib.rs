@@ -95,12 +95,14 @@ pub enum SettingsError {
 /// Top-level theme mode preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeMode {
-    #[default]
     System,
+    #[default]
     Light,
     Dark,
     EyeComfortLight,
     EyeComfortDark,
+    AquaSplash,
+    EyeComfortAquaSplash,
 }
 
 /// General preference page.
@@ -151,7 +153,7 @@ pub struct AppearancePrefs {
 impl Default for AppearancePrefs {
     fn default() -> Self {
         Self {
-            theme_mode: ThemeMode::System,
+            theme_mode: ThemeMode::Light,
             eye_comfort_strength: 60,
             eye_comfort_schedule_enabled: false,
             eye_comfort_from_min: 1200,
@@ -1033,7 +1035,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"save_on_close\": true\n",
     "  },\n",
     "  \"appearance\": {\n",
-    "    \"theme_mode\": \"System\",\n",
+    "    \"theme_mode\": \"Light\",\n",
     "    \"eye_comfort_strength\": 60,\n",
     "    \"eye_comfort_schedule_enabled\": false,\n",
     "    \"eye_comfort_from_min\": 1200,\n",
@@ -1240,7 +1242,9 @@ impl AppSettings {
             // v1 -> v2: ensure eye_comfort_strength defaults to 60 if unset/0 on EyeComfort mode.
             if matches!(
                 self.appearance.theme_mode,
-                ThemeMode::EyeComfortLight | ThemeMode::EyeComfortDark
+                ThemeMode::EyeComfortLight
+                    | ThemeMode::EyeComfortDark
+                    | ThemeMode::EyeComfortAquaSplash
             ) && self.appearance.eye_comfort_strength == 0
             {
                 self.appearance.eye_comfort_strength = 60;
@@ -1336,7 +1340,7 @@ impl AppSettings {
                 *opt = None;
             }
         }
-        self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 4000);
+        self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(125, 1000);
         self.ui_state.clamp_view_prefs();
 
         // Wave 2 — Playback speed & Audio Equalizer validation/clamping.
@@ -1652,7 +1656,7 @@ mod tests {
             video_width_ratio: 0.38,
             audio_height_ratio: 0.64,
             video_zoom_fit: false,
-            video_zoom_tenths: 1500,
+            video_zoom_tenths: 750,
             window_width: Some(1440.0),
             window_height: Some(900.0),
             window_x: Some(120.0),
@@ -1958,6 +1962,8 @@ mod tests {
             ThemeMode::Dark,
             ThemeMode::EyeComfortLight,
             ThemeMode::EyeComfortDark,
+            ThemeMode::AquaSplash,
+            ThemeMode::EyeComfortAquaSplash,
         ];
         let markers = [
             HiddenTagMarker::AegisubCircle,
@@ -2255,6 +2261,28 @@ mod tests {
             let back: AudioPrefs = serde_json::from_str(&json).expect("deserialize AudioPrefs");
             assert_eq!(back, prefs);
             assert_eq!(back.effective_spatial_mode(), mode);
+        }
+    }
+
+    #[test]
+    fn theme_mode_defaults_to_light_and_aqua_splash_roundtrips() {
+        assert_eq!(ThemeMode::default(), ThemeMode::Light);
+        let def = AppSettings::default();
+        assert_eq!(def.appearance.theme_mode, ThemeMode::Light);
+
+        for mode in [ThemeMode::AquaSplash, ThemeMode::EyeComfortAquaSplash] {
+            let mut s = AppSettings::default();
+            s.appearance.theme_mode = mode;
+            let saved = s.save_json().expect("save");
+            assert_eq!(
+                saved,
+                serde_json::to_string_pretty(&s).expect("serde"),
+                "pretty json mismatch for {mode:?}"
+            );
+            let fast = fast_load::try_parse(&saved).expect("fast_load");
+            assert_eq!(fast.appearance.theme_mode, mode);
+            let loaded = AppSettings::load_json(&saved).expect("load_json");
+            assert_eq!(loaded.appearance.theme_mode, mode);
         }
     }
 }

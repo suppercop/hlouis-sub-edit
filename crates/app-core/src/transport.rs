@@ -3750,7 +3750,7 @@ mod debounce_tests {
         }));
 
         app.shell.video.zoom_mode = ZoomMode::Fixed;
-        app.shell.video.zoom_tenths = 2000;
+        app.shell.video.zoom_tenths = 750;
         app.shell.video.display.flip_h = true;
         if let Some(pb) = app.shell.playback.as_mut() {
             pb.seek_frame(15);
@@ -3770,7 +3770,7 @@ mod debounce_tests {
         assert_eq!(*opened.lock().expect("lock"), vec![0, 2]);
         assert_eq!(app.shell.active_video_track, Some(2));
         assert_eq!(app.shell.video.zoom_mode, ZoomMode::Fixed);
-        assert_eq!(app.shell.video.zoom_tenths, 2000);
+        assert_eq!(app.shell.video.zoom_tenths, 750);
         assert!(app.shell.video.display.flip_h);
         assert_eq!(
             app.shell

@@ -352,6 +352,8 @@ fn close_dirty_save_untitled_cancelled_keeps_app_open() {
     }));
 
     assert!(!app.request_close());
+    assert!(app.close_prompt_open);
+    assert_eq!(*calls.lock().expect("lock"), 0);
     let sent_close = click_close_prompt_button(&mut app, "Save");
     assert!(!sent_close, "cancelled Save As must keep app open");
     assert_eq!(*calls.lock().expect("lock"), 1);
@@ -407,6 +409,31 @@ fn close_dirty_save_untitled_without_dialog_keeps_open_and_shows_error() {
         app.notice
     );
     assert!(!app.request_close());
+}
+
+#[test]
+fn close_dirty_untitled_with_auto_save_and_file_dialogs_allows_discard_without_save_as() {
+    let dir = tempdir().expect("tempdir");
+    let dest = dir.path().join("never_created.ass");
+    let calls = Arc::new(Mutex::new(0usize));
+
+    let mut app = dirty_app();
+    app.shell.settings.general.save_on_close = true;
+    app.file_dialogs = Some(Box::new(StubDialogs {
+        save_path: Some(dest.clone()),
+        save_calls: Arc::clone(&calls),
+    }));
+
+    assert!(!app.request_close());
+    assert!(app.close_prompt_open);
+    assert_eq!(*calls.lock().expect("lock"), 0);
+
+    let sent_close = click_close_prompt_button(&mut app, "Discard");
+    assert!(sent_close, "Discard must close immediately");
+    assert_eq!(*calls.lock().expect("lock"), 0);
+    assert!(!dest.exists());
+    assert!(app.close_confirmed);
+    assert!(app.request_close());
 }
 
 #[test]

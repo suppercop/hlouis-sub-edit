@@ -18,26 +18,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ui_theme::{GalleyEpoch, ThemeController, resolve_theme_spec};
 
-/// Navigation pages matching Aegisub 3.5.1's Preferences tree (minus legacy Automation).
+/// Navigation pages matching Aegisub 3.5.1's Preferences tree (minus legacy Automation and
+/// standalone Hotkeys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::manual_non_exhaustive)]
 pub enum PrefsPage {
     General,
     Audio,
     Video,
     InterfaceColours,
+    #[doc(hidden)]
     Hotkeys,
     Spelling,
     Advanced,
 }
 
 impl PrefsPage {
-    /// All pages in sidebar display order.
-    pub const ALL: [Self; 7] = [
+    /// All 6 visible pages in sidebar display order.
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Audio,
         Self::Video,
         Self::InterfaceColours,
-        Self::Hotkeys,
         Self::Spelling,
         Self::Advanced,
     ];
@@ -66,7 +68,7 @@ struct ChromeGalleyCache {
     generation: u64,
     locale: Option<Locale>,
     font_sizes: (u32, u32, u32),
-    sidebar: Option<[Arc<Galley>; 7]>,
+    sidebar: Option<[Arc<Galley>; 6]>,
     general_heading: Option<Arc<Galley>>,
     undo_label: Option<Arc<Galley>>,
     max_recent_label: Option<Arc<Galley>>,
@@ -89,7 +91,7 @@ struct ChromeGalleyCache {
 #[derive(Clone)]
 struct InterfaceGalleyCache {
     heading: Arc<Galley>,
-    theme_modes: [Arc<Galley>; 5],
+    theme_modes: [Arc<Galley>; 7],
     eye_strength_text: &'static str,
     eye_schedule: Arc<Galley>,
     perf_overlay: Arc<Galley>,
@@ -99,10 +101,11 @@ struct InterfaceGalleyCache {
     hide_karaoke_markers: Arc<Galley>,
 }
 
-const THEME_MODE_ITEMS: [(ThemeMode, &str, &str); 5] = [
+const THEME_MODE_ITEMS: [(ThemeMode, &str, &str); 7] = [
     (ThemeMode::System, "prefs-theme-system", "System"),
     (ThemeMode::Light, "theme-light", "Light"),
     (ThemeMode::Dark, "theme-dark", "Dark"),
+    (ThemeMode::AquaSplash, "theme-aqua-splash", "Aqua Splash"),
     (
         ThemeMode::EyeComfortLight,
         "prefs-theme-eye-light-paren",
@@ -112,6 +115,11 @@ const THEME_MODE_ITEMS: [(ThemeMode, &str, &str); 5] = [
         ThemeMode::EyeComfortDark,
         "prefs-theme-eye-dark-paren",
         "Eye Comfort (Dark)",
+    ),
+    (
+        ThemeMode::EyeComfortAquaSplash,
+        "prefs-theme-eye-aqua-paren",
+        "Eye Comfort (Aqua Splash)",
     ),
 ];
 
@@ -561,7 +569,12 @@ pub(crate) fn fast_button(ui: &mut Ui, galley: &Arc<Galley>) -> bool {
     resp.clicked()
 }
 
-/// Renders the full 7-page Preferences dialog into `ui`, applying live theme previews to `theme_ctl`.
+pub use hotkeys_editor::{
+    HotkeyFilterKind, HotkeysDialogAction, StandaloneHotkeysState, default_aegisub_hotkey_path,
+    import_aegisub_hotkeys_from_path, show_hotkeys_dialog,
+};
+
+/// Renders the 6-page Preferences dialog into `ui`, applying live theme previews to `theme_ctl`.
 pub fn show_preferences_dialog(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
@@ -1448,7 +1461,7 @@ mod tests {
     }
 
     #[test]
-    fn import_aegisub_config_and_render_all_7_pages() {
+    fn import_aegisub_config_and_render_all_6_pages() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
         fs::write(
@@ -1471,7 +1484,8 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(PrefsPage::ALL.len(), 7);
+        assert_eq!(PrefsPage::ALL.len(), 6);
+        assert!(!PrefsPage::ALL.contains(&PrefsPage::Hotkeys));
         for page in PrefsPage::ALL {
             state.active_page = page;
             let builder = Harness::builder().with_accessibility_check(false);

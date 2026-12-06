@@ -482,17 +482,28 @@ impl LayoutState {
         } else {
             self.mins.edit_h
         };
-        let max_top_h = (h - sp - self.mins.grid_h).max(min_top_h.min(h * 0.8));
+        let pref_size = if show_video
+            && let Some((pw, ph)) = self.preferred_video_size
+            && pw.is_finite()
+            && ph.is_finite()
+            && pw > 0.0
+            && ph > 0.0
+        {
+            Some((pw, ph))
+        } else {
+            None
+        };
+        let eff_grid_min_h = if pref_size.is_some() {
+            self.mins.grid_h.min(72.0)
+        } else {
+            self.mins.grid_h
+        };
+        let max_top_h = (h - sp - eff_grid_min_h).max(min_top_h.min(h * 0.8));
         let lo_top_h = min_top_h.min(max_top_h);
         let base_top_h = clamp_fast(h * self.top_height_ratio, lo_top_h, max_top_h);
-        let top_h = if show_video
-            && let Some((_, pref_h)) = self.preferred_video_size
-            && pref_h > 0.0
-            && pref_h < base_top_h
-        {
-            clamp_fast(pref_h, lo_top_h, max_top_h)
-        } else {
-            base_top_h
+        let top_h = match pref_size {
+            Some((_, pref_h)) => clamp_fast(pref_h, lo_top_h, max_top_h),
+            None => base_top_h,
         };
 
         let rem_h = (h - top_h).max(0.0);
@@ -512,12 +523,22 @@ impl LayoutState {
         };
 
         if show_video {
-            let right_min_w = if show_audio { self.mins.audio_w } else { 200.0 };
+            let right_min_w = if pref_size.is_some() {
+                if show_audio {
+                    self.mins.audio_w.min(220.0)
+                } else {
+                    180.0
+                }
+            } else if show_audio {
+                self.mins.audio_w
+            } else {
+                200.0
+            };
             let max_vid_w = (w - sp - right_min_w).max(self.mins.video_w.min(w * 0.7));
-            let (wanted_w, eff_min_vid_w) = match self.preferred_video_size {
-                Some((pref_w, _)) if pref_w.is_finite() && pref_w > 0.0 => {
+            let (wanted_w, eff_min_vid_w) = match pref_size {
+                Some((pref_w, _)) => {
                     // Allow shrinking below `mins.video_w` down to a compact chrome floor (160 pt)
-                    // so 25% video zoom gives freed horizontal space to audio + edit box.
+                    // so small video zooms give freed horizontal space to audio + edit box.
                     (pref_w, 160.0f32.min(self.mins.video_w))
                 }
                 _ => match self.video_aspect {
