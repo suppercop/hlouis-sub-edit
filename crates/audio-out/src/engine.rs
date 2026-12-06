@@ -524,6 +524,7 @@ pub(crate) struct Engine {
     cursor: u64,
     start: u64,
     end: u64,
+    requested_end: u64,
     target: u64,
     emitted: u64,
     src_emitted: f64,
@@ -660,6 +661,7 @@ impl Engine {
             cursor: 0,
             start: 0,
             end: 0,
+            requested_end: 0,
             target: 0,
             emitted: 0,
             src_emitted: 0.0,
@@ -702,6 +704,7 @@ impl Engine {
 
     fn restart(&mut self, start: u64, end: u64, speed: f64, target_gain: f32) {
         let was_playing = self.is_actively_playing();
+        self.requested_end = end;
         self.total_frames = self.total_frames.max(self.source.total_frames());
         let end = end.min(self.total_frames);
         self.start = start.min(end);
@@ -909,6 +912,35 @@ impl Engine {
         }
     }
 
+    fn update_playback_end(&mut self, requested_end: u64) {
+        self.total_frames = self.total_frames.max(self.source.total_frames());
+        let clamped_end = requested_end.min(self.total_frames).max(self.start);
+        if clamped_end != self.end {
+            let old_end = self.end;
+            self.end = clamped_end;
+            let src_rem = (self.end as f64 - self.src_emitted).max(0.0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rem_dev = ((src_rem / self.src_per_dev) / self.active_speed)
+                .round()
+                .clamp(0.0, u64::MAX as f64) as u64;
+            self.target = self.emitted.saturating_add(rem_dev);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let anchor = self
+                .src_emitted
+                .round()
+                .clamp(self.start as f64, clamped_end as f64) as u64;
+            if self.target <= self.emitted {
+                self.reanchor_buffers(anchor, true);
+            } else if clamped_end > old_end {
+                if self.tail_pad == TailPadState::FlushedEndZeros {
+                    self.reanchor_buffers(anchor, false);
+                } else {
+                    self.cursor = self.cursor.max(anchor);
+                }
+            }
+        }
+    }
+
     fn apply_commands(&mut self, shared: &Shared, cb_ns: u64, latency_ns: u64) {
         // Apply EQ changes BEFORE Play/Stop so changes made while stopped snap immediately
         // before `restart()` sets `self.playing = true`.
@@ -931,34 +963,11 @@ impl Engine {
                     self.crossfade_len = 0;
                 }
             } else if self.playing {
-                self.total_frames = self.total_frames.max(self.source.total_frames());
-                let clamped_end = end.min(self.total_frames).max(self.start);
-                if clamped_end != self.end {
-                    let old_end = self.end;
-                    self.end = clamped_end;
-                    let src_rem = (self.end as f64 - self.src_emitted).max(0.0);
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let rem_dev = ((src_rem / self.src_per_dev) / self.active_speed)
-                        .round()
-                        .clamp(0.0, u64::MAX as f64) as u64;
-                    self.target = self.emitted.saturating_add(rem_dev);
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let anchor = self
-                        .src_emitted
-                        .round()
-                        .clamp(self.start as f64, clamped_end as f64)
-                        as u64;
-                    if self.target <= self.emitted {
-                        self.reanchor_buffers(anchor, true);
-                    } else if clamped_end > old_end {
-                        if self.tail_pad == TailPadState::FlushedEndZeros {
-                            self.reanchor_buffers(anchor, false);
-                        } else {
-                            self.cursor = self.cursor.max(anchor);
-                        }
-                    }
-                }
+                self.requested_end = end;
             }
+        }
+        if self.playing {
+            self.update_playback_end(self.requested_end);
         }
         self.apply_speed_change(target_speed, cb_ns, latency_ns);
     }
@@ -2221,5 +2230,52 @@ mod tests {
             }
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn engine_picks_up_dynamic_cache_growth_during_active_playback() {
+        use audio_cache::{AudioCache, AudioCacheConfig};
+
+        let mut cfg = AudioCacheConfig::new(48_000, 2, 0, 1 << 20);
+        cfg.block_frames = 256;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let source: Arc<dyn PcmSource> = Arc::new(crate::LayoutPcmSource::new(
+            Arc::clone(&cache),
+            ChannelLayout::Stereo,
+        ));
+
+        let mut engine = Engine::new(Arc::clone(&source), 48_000, 2).expect("engine");
+        let shared = Arc::new(Shared::new());
+        // Play requested up to frame 512 before block 0 is even cached.
+        shared.play(0, 512);
+
+        let mut buf = vec![0.0f32; 128 * 2];
+        engine.render(&shared, &mut buf, 1_000_000, 0);
+        assert!(buf.iter().all(|&s| s == 0.0));
+
+        // Block 0 arrives after playback started.
+        cache
+            .put_block(0, vec![8_192i16; 256 * 2].into_boxed_slice())
+            .expect("put b0");
+        engine.render(&shared, &mut buf, 4_000_000, 0);
+        let b0_peak = buf.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            b0_peak > 0.2,
+            "expected engine to play dynamically decoded block 0 (peak={b0_peak})"
+        );
+
+        // Block 1 arrives mid-play; engine extends `end` to 512 without calling `set_end`.
+        cache
+            .put_block(1, vec![16_384i16; 256 * 2].into_boxed_slice())
+            .expect("put b1");
+        let mut b1_peak = 0.0f32;
+        for cb in 0..4u64 {
+            engine.render(&shared, &mut buf, 8_000_000 + cb * 3_000_000, 0);
+            b1_peak = buf.iter().fold(b1_peak, |m, &s| m.max(s.abs()));
+        }
+        assert!(
+            b1_peak > 0.4,
+            "expected engine to continue into newly decoded block 1 (peak={b1_peak})"
+        );
     }
 }

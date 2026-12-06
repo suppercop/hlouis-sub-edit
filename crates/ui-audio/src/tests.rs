@@ -2338,3 +2338,343 @@ fn p1_3_karaoke_bar_reuses_button_and_syllable_galleys() {
     assert!(Arc::ptr_eq(&syl0, &state.kara_syl_galleys[0].1));
     assert!(Arc::ptr_eq(&syl1, &state.kara_syl_galleys[1].1));
 }
+
+#[test]
+fn invalidate_decoded_range_invalidates_and_recomputes_gpu_spectrum_tiles() {
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    state.viewport.ms_per_px = 1.0; // bucket 0 (`tile_ms = 341.33 ms`)
+    let sr = 48_000u32;
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    let tile_ms = gpu_tile_ms(bucket, sr);
+    // Viewport at 0..800ms while decode completes further ahead at tile 20 (~6.8 s).
+    state.viewport.scroll_to_ms(0.0, true);
+    let vis = state.viewport.visible_range_ms();
+    assert!(vis.end_ms < 2_000);
+
+    let key = spectrum::GpuTileKey {
+        zoom_bucket: bucket,
+        tile_idx: 20,
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let tile_start_ms = (f64::from(key.tile_idx) * tile_ms) as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let tile_end_ms = tile_start_ms + tile_ms as i64 + 1;
+
+    // 1) Cache an all-zero GPU tile over uncached zeros.
+    let pcm_zeros: spectrum::TilePcmReader = Arc::new(|_, count, buf| {
+        buf.clear();
+        buf.resize(count, 0);
+    });
+    let zero_tile = spectrum::compute_gpu_tile_with(
+        &mut spectrum::RealtimeSpectrumRenderer::new(spectrum::GPU_TILE_BINS * 2),
+        key,
+        1,
+        sr,
+        |s0, count, buf| pcm_zeros(s0, count, buf),
+    );
+    state.gpu_tile_lru.insert(zero_tile);
+    state.gpu_sample_rate = sr;
+    assert!(state.gpu_tile_lru.contains(key));
+
+    // 2) Simulated background decode populates PCM for `tile 20` and notifies `invalidate_decoded_range`.
+    state.invalidate_decoded_range(tile_start_ms, tile_end_ms);
+    assert!(
+        !state.gpu_tile_lru.contains(key),
+        "stale blank GPU tile overlapping decoded range must be evicted"
+    );
+
+    // 3) Recomputing the invalidated tile now yields non-zero spectrogram data.
+    let pcm_sine: spectrum::TilePcmReader = Arc::new(move |s0, count, buf| {
+        buf.clear();
+        for i in 0..count {
+            let t = (s0 + i) as f32 / sr as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            buf.push(((2.0 * std::f32::consts::PI * 1_000.0 * t).sin() * 20_000.0) as i16);
+        }
+    });
+    state.viewport.scroll_to_ms(tile_start_ms as f64, true);
+    let vis_after = state.viewport.visible_range_ms();
+    let plan = plan_gpu_tile_draws(&mut state, vis_after, sr, Some(&pcm_sine)).expect("gpu plan");
+    assert!(plan.any_missing_exact);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !state.gpu_tile_lru.contains(key) && std::time::Instant::now() < deadline {
+        let _ = state.gpu_tile_worker.poll_ready(&mut state.gpu_tile_lru);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let recomputed = state.gpu_tile_lru.get(key).expect("recomputed GPU tile");
+    assert!(
+        recomputed.rg8.iter().any(|&v| v > 0),
+        "recomputed tile must reflect newly decoded non-zero PCM"
+    );
+}
+
+#[test]
+fn wide_4k_gpu_viewport_renders_all_visible_tiles_past_9_and_splits_finer_fallback() {
+    let mut state = AudioPanelState::new(300_000);
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    state.viewport.width_px = 3_840.0;
+    state.viewport.height_px = 180.0;
+    state.viewport.ms_per_px = 1.5; // 5760 ms visible -> 17 tiles at bucket 0 (`341.33 ms`)!
+    state.viewport.scroll_to_ms(0.0, true);
+    let sr = 48_000u32;
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    let vis = state.viewport.visible_range_ms();
+
+    for tidx in 0..17u32 {
+        state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+            key: spectrum::GpuTileKey {
+                zoom_bucket: bucket,
+                tile_idx: tidx,
+            },
+            revision: 0,
+            cols: 4,
+            bins: 4,
+            rg8: vec![42; 32],
+        });
+    }
+    let plan = plan_gpu_tile_draws(&mut state, vis, sr, None).expect("4k plan");
+    assert_eq!(plan.draws.len(), 17, "must draw all 17 tiles on 4K width");
+    assert!(plan.full_coverage);
+
+    // Finer-tile fallback for `(zoom_bucket = 1, tile_idx = 0)` using `(0, 0)` and `(0, 1)`.
+    let mut fine_state = AudioPanelState::new(60_000);
+    fine_state.use_gpu_spectrum = true;
+    fine_state.spectrum_mode = true;
+    fine_state.viewport.width_px = 800.0;
+    fine_state.viewport.height_px = 160.0;
+    fine_state.viewport.ms_per_px = 4.0; // zoom_bucket = 1 (`192 samples/px` -> `bucket 1`)
+    let coarse_bucket = spectrum::zoom_bucket_for(fine_state.viewport.ms_per_px, sr);
+    assert_eq!(coarse_bucket, 1);
+    #[allow(clippy::cast_possible_truncation)]
+    let coarse_ms = gpu_tile_ms(1, sr).round() as i64;
+    fine_state.viewport.scroll_to_ms(0.0, true);
+    let exact_coarse_vis = TimeRangeMs {
+        start_ms: 0,
+        end_ms: coarse_ms,
+    };
+    fine_state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+        key: spectrum::GpuTileKey {
+            zoom_bucket: 0,
+            tile_idx: 0,
+        },
+        revision: 0,
+        cols: 4,
+        bins: 4,
+        rg8: vec![10; 32],
+    });
+    fine_state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+        key: spectrum::GpuTileKey {
+            zoom_bucket: 0,
+            tile_idx: 1,
+        },
+        revision: 0,
+        cols: 4,
+        bins: 4,
+        rg8: vec![20; 32],
+    });
+    let fine_plan = plan_gpu_tile_draws(&mut fine_state, exact_coarse_vis, sr, None).expect("fine");
+    assert_eq!(fine_plan.draws.len(), 2);
+    assert!(fine_plan.full_coverage);
+    assert!((fine_plan.draws[0].x0_frac - 0.0).abs() < 1e-3);
+    assert!((fine_plan.draws[0].x1_frac - 0.5).abs() < 1e-3);
+    assert!((fine_plan.draws[1].x0_frac - 0.5).abs() < 1e-3);
+    assert!((fine_plan.draws[1].x1_frac - 1.0).abs() < 1e-3);
+    assert!((fine_plan.draws[0].uniforms.u_start - 0.0).abs() < 1e-4);
+    assert!((fine_plan.draws[0].uniforms.u_span - 1.0).abs() < 1e-4);
+    assert!((fine_plan.draws[1].uniforms.u_start - 0.0).abs() < 1e-4);
+    assert!((fine_plan.draws[1].uniforms.u_span - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn radial_gpu_precompute_queues_around_15min_viewport_on_24min_track() {
+    let duration_ms = 24 * 60 * 1_000i64;
+    let sr = 48_000u32;
+    let mut state = AudioPanelState::new(duration_ms);
+    state.viewport.width_px = 1_200.0;
+    state.viewport.height_px = 160.0;
+    state.viewport.ms_per_px = 1.0; // bucket 0 (`tile_ms = 341.33 ms`)
+    state
+        .viewport
+        .scroll_to_ms(f64::from(15 * 60 * 1_000), true);
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    let tile_ms = gpu_tile_ms(bucket, sr);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let expected_center = (((15.0 * 60.0 * 1_000.0 + 600.0) / tile_ms).floor()) as u32;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader: spectrum::TilePcmReader = Arc::new(move |s0, count, buf| {
+        let _ = tx.send(s0);
+        buf.clear();
+        buf.resize(count, 0);
+    });
+    state.ensure_background_tile_precompute(duration_ms, sr, &reader);
+    let mut lru = spectrum::TiledSpectrumLru::new(128);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !state.gpu_tile_lru.contains(spectrum::GpuTileKey {
+        zoom_bucket: bucket,
+        tile_idx: expected_center,
+    }) && std::time::Instant::now() < deadline
+    {
+        let _ = state.gpu_tile_worker.poll_ready(&mut state.gpu_tile_lru);
+        let _ = state.gpu_tile_worker.poll_ready(&mut lru);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        state.gpu_tile_lru.contains(spectrum::GpuTileKey {
+            zoom_bucket: bucket,
+            tile_idx: expected_center,
+        }),
+        "tile at 15 min (tile_idx={expected_center}) must be precomputed"
+    );
+    drop(rx);
+}
+
+fn karaoke_click_raw(screen: Rect, pos: Pos2, pressed: bool) -> egui::RawInput {
+    let mut raw = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    raw.events.push(egui::Event::PointerMoved(pos));
+    raw.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    });
+    raw
+}
+
+fn run_karaoke_panel_frame(
+    ctx: &egui::Context,
+    raw: egui::RawInput,
+    state: &mut AudioPanelState,
+    karaoke: &mut KaraokeTimingController,
+    markers: &TimelineMarkerIndex,
+    pal: &theme::Palette,
+    cat: &Catalog,
+) -> Option<AudioPanelAction> {
+    let mut act = None;
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                act = show_audio_panel_with_snap(
+                    ui,
+                    state,
+                    &SineProvider,
+                    markers,
+                    None,
+                    None,
+                    Some(karaoke),
+                    pal,
+                    1,
+                    cat,
+                );
+            });
+    });
+    out.textures_delta.clear();
+    act
+}
+
+#[test]
+fn karaoke_bar_click_split_and_join_emit_karaoke_commit_and_preserve_play() {
+    let mut ev = AssEvent::default();
+    ev.set_start(AssTime::from_ms_rounded(1_000));
+    ev.set_end(AssTime::from_ms_rounded(3_000));
+    ev.set_text(r"{\k100}tada{\k100}boutto");
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+    let mut state = AudioPanelState::new(10_000);
+    state.karaoke_mode = true;
+    state.viewport.scroll_to_ms(0.0, true);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    for _ in 0..2 {
+        let idle = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = run_karaoke_panel_frame(&ctx, idle, &mut state, &mut karaoke, &markers, &pal, &cat);
+    }
+
+    // 1) Click midpoint of first syllable ("tada") -> splits into "ta"+"da" AND emits KaraokeCommit,
+    //    then follow-up frame emits PlayRange for the newly split syllable.
+    let split_pos = state.kara_syl_rects[0].1.center();
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, split_pos, true),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let split_act = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, split_pos, false),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(split_act, Some(AudioPanelAction::KaraokeCommit));
+    assert_eq!(karaoke.syllable_count(), 3);
+    assert_eq!(
+        karaoke.syllable(0).expect("s0").text,
+        "ta",
+        "split must create 'ta' + 'da'"
+    );
+    assert!(
+        karaoke.commit(r"{\k100}tada{\k100}boutto").is_some(),
+        "controller must have uncommitted split command ready for commit"
+    );
+
+    // Next idle frame flushes the queued syllable PlayRange.
+    let idle = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let followup_play =
+        run_karaoke_panel_frame(&ctx, idle, &mut state, &mut karaoke, &markers, &pal, &cat);
+    assert!(matches!(
+        followup_play,
+        Some(AudioPanelAction::PlayRange(_))
+    ));
+
+    // 2) Click the first divider -> joins "ta" + "da" back to "tada" AND emits KaraokeCommit.
+    let div_x = state.kara_divider_xs[0].1;
+    let div_y = state.kara_syl_rects[0].1.center().y;
+    let join_pos = Pos2::new(div_x, div_y);
+    let _ = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, join_pos, true),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    let join_act = run_karaoke_panel_frame(
+        &ctx,
+        karaoke_click_raw(screen, join_pos, false),
+        &mut state,
+        &mut karaoke,
+        &markers,
+        &pal,
+        &cat,
+    );
+    assert_eq!(join_act, Some(AudioPanelAction::KaraokeCommit));
+    assert_eq!(karaoke.syllable_count(), 2);
+    assert_eq!(karaoke.syllable(0).expect("s0").text, "tada");
+}

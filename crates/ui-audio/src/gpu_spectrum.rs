@@ -30,6 +30,7 @@ pub struct SpectrumGpuCallback {
     pub palette_rev: u64,
     pub lut_rgba: Arc<[u8; 256 * 4]>,
     pub draws: Vec<GpuTileDraw>,
+    pub target_format: Option<wgpu::TextureFormat>,
 }
 
 impl SpectrumGpuCallback {
@@ -72,6 +73,7 @@ struct PreparedDraw {
 /// Persistent GPU pipeline, sampler, 1D LUT texture, and uploaded tile textures stored in
 /// `egui_wgpu::CallbackResources`.
 struct SpectrumGpuResources {
+    target_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -160,18 +162,21 @@ impl SpectrumGpuResources {
         })
     }
 
-    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+    fn create_pipeline(
+        device: &wgpu::Device,
+        bind_group_layout: &wgpu::BindGroupLayout,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("hlouis_spectrum_wgsl"),
             source: wgpu::ShaderSource::Wgsl(SPECTRUM_WGSL.into()),
         });
-        let bind_group_layout = Self::create_bind_group_layout(device);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hlouis_spectrum_pl"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+            bind_group_layouts: &[Some(bind_group_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("hlouis_spectrum_pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
@@ -195,7 +200,12 @@ impl SpectrumGpuResources {
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
-        });
+        })
+    }
+
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let bind_group_layout = Self::create_bind_group_layout(device);
+        let pipeline = Self::create_pipeline(device, &bind_group_layout, target_format);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("hlouis_spectrum_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -220,6 +230,7 @@ impl SpectrumGpuResources {
         });
         let lut_view = lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
+            target_format,
             pipeline,
             bind_group_layout,
             sampler,
@@ -229,6 +240,13 @@ impl SpectrumGpuResources {
             frame_counter: 0,
             tile_textures: HashMap::with_capacity(MAX_CACHED_GPU_TILES),
             prepared: Vec::with_capacity(8),
+        }
+    }
+
+    fn ensure_target_format(&mut self, device: &wgpu::Device, target_format: wgpu::TextureFormat) {
+        if self.target_format != target_format {
+            self.target_format = target_format;
+            self.pipeline = Self::create_pipeline(device, &self.bind_group_layout, target_format);
         }
     }
 
@@ -267,8 +285,9 @@ impl SpectrumGpuResources {
         }
         let current_frame = self.frame_counter;
         let lut_rev = self.lut_rev;
-        if let Some(cached) = self.tile_textures.get_mut(&tile.key)
-            && cached.revision == tile.revision
+        let cached_rev = self.tile_textures.get(&tile.key).map(|c| c.revision);
+        if !tile_needs_upload(cached_rev, tile.revision)
+            && let Some(cached) = self.tile_textures.get_mut(&tile.key)
         {
             cached.last_used_frame = current_frame;
             if cached.bind_group_lut_rev != lut_rev {
@@ -358,6 +377,25 @@ impl SpectrumGpuResources {
     }
 }
 
+#[inline]
+pub(crate) fn tile_needs_upload(cached_revision: Option<u64>, new_revision: u64) -> bool {
+    cached_revision != Some(new_revision)
+}
+
+pub(crate) fn resolve_target_format(
+    resources: &CallbackResources,
+    explicit: Option<wgpu::TextureFormat>,
+) -> wgpu::TextureFormat {
+    explicit
+        .or_else(|| resources.get::<wgpu::TextureFormat>().copied())
+        .or_else(|| {
+            resources
+                .get::<egui_wgpu::RenderState>()
+                .map(|rs| rs.target_format)
+        })
+        .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb)
+}
+
 impl CallbackTrait for SpectrumGpuCallback {
     fn prepare(
         &self,
@@ -367,15 +405,14 @@ impl CallbackTrait for SpectrumGpuCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        let target_format = resolve_target_format(resources, self.target_format);
         if resources.get::<SpectrumGpuResources>().is_none() {
-            resources.insert(SpectrumGpuResources::new(
-                device,
-                wgpu::TextureFormat::Bgra8UnormSrgb,
-            ));
+            resources.insert(SpectrumGpuResources::new(device, target_format));
         }
         let Some(res) = resources.get_mut::<SpectrumGpuResources>() else {
             return Vec::new();
         };
+        res.ensure_target_format(device, target_format);
         res.frame_counter = res.frame_counter.wrapping_add(1);
         if res.lut_rev != self.palette_rev {
             res.lut_rev = self.palette_rev;
@@ -466,5 +503,60 @@ impl CallbackTrait for SpectrumGpuCallback {
             render_pass.set_bind_group(0, &cached.bind_group, &[]);
             render_pass.draw(0..6, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spectrum::{GpuTileKey, TiledSpectrumLru};
+
+    #[test]
+    fn cross_lru_same_key_distinct_revisions_force_reupload_and_resolve_target_format() {
+        let mut first_lru = TiledSpectrumLru::new(8);
+        let mut second_lru = TiledSpectrumLru::new(8);
+        let key = GpuTileKey {
+            zoom_bucket: 2,
+            tile_idx: 0,
+        };
+        let first_tile = first_lru.insert(GpuSpectrumTile {
+            key,
+            revision: 0,
+            cols: 4,
+            bins: 4,
+            rg8: vec![1; 32],
+        });
+        let second_tile = second_lru.insert(GpuSpectrumTile {
+            key,
+            revision: 0,
+            cols: 4,
+            bins: 4,
+            rg8: vec![2; 32],
+        });
+
+        assert!(tile_needs_upload(None, first_tile.revision));
+        assert!(!tile_needs_upload(
+            Some(first_tile.revision),
+            first_tile.revision
+        ));
+        assert!(
+            tile_needs_upload(Some(first_tile.revision), second_tile.revision),
+            "second file tile with same GpuTileKey must trigger GPU texture re-upload"
+        );
+
+        let mut resources = CallbackResources::default();
+        assert_eq!(
+            resolve_target_format(&resources, None),
+            wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        resources.insert(wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert_eq!(
+            resolve_target_format(&resources, None),
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+        assert_eq!(
+            resolve_target_format(&resources, Some(wgpu::TextureFormat::Rgba16Float)),
+            wgpu::TextureFormat::Rgba16Float
+        );
     }
 }

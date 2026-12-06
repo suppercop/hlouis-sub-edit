@@ -237,8 +237,11 @@ pub struct AudioPanelState {
     pub gpu_tile_lru: spectrum::TiledSpectrumLru,
     pub gpu_tile_worker: spectrum::AsyncSpectrumTileWorker,
     pub use_gpu_spectrum: bool,
-    /// Last `(duration_ms, zoom_bucket)` queued for whole-file background tile precompute.
-    bg_precompute_key: Option<(i64, u8)>,
+    pub gpu_target_format: Option<egui_wgpu::wgpu::TextureFormat>,
+    gpu_sample_rate: u32,
+    pending_karaoke_play: Option<TimeRangeMs>,
+    /// Last `(duration_ms, zoom_bucket, center_tile)` queued for radial background tile precompute.
+    bg_precompute_key: Option<(i64, u8, u32)>,
     spectrum_lut: Option<(u64, ColorLut)>,
     theme_spectrum_lut: Option<(u64, ColorLut)>,
     gpu_lut_rgba: Option<(u64, Arc<[u8; 256 * 4]>)>,
@@ -392,6 +395,115 @@ pub(crate) fn expand_coarse_spectrum_rgba(
     }
 }
 
+const MAX_VISIBLE_GPU_TILES: u32 = 128;
+const MAX_RADIAL_BG_TILES: u32 = 128;
+
+struct GpuTileFramePlan {
+    draws: Vec<GpuTileDraw>,
+    full_coverage: bool,
+    any_missing_exact: bool,
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn plan_gpu_tile_draws(
+    state: &mut AudioPanelState,
+    vis: TimeRangeMs,
+    sr: u32,
+    background_pcm: Option<&spectrum::TilePcmReader>,
+) -> Option<GpuTileFramePlan> {
+    if !state.use_gpu_spectrum || !state.spectrum_mode || sr == 0 {
+        return None;
+    }
+    state.gpu_sample_rate = sr;
+    let _ready = state.gpu_tile_worker.poll_ready(&mut state.gpu_tile_lru);
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    let tile_ms = gpu_tile_ms(bucket, sr);
+    let span_ms_f = (vis.end_ms - vis.start_ms).max(1) as f64;
+    if tile_ms <= 0.0 {
+        return None;
+    }
+    let t0 = ((vis.start_ms.max(0) as f64) / tile_ms).floor() as u32;
+    let t1 = ((vis.end_ms.max(0) as f64) / tile_ms).floor() as u32;
+    let t_end = t1.min(t0.saturating_add(MAX_VISIBLE_GPU_TILES - 1));
+    let mut draws = Vec::with_capacity((t_end - t0 + 1) as usize);
+    let mut any_missing_exact = false;
+    let mut all_have_draw = true;
+    let (fl, cl) = state
+        .spectrum_renderer
+        .as_ref()
+        .map_or((-84.0, -16.0), RealtimeSpectrumRenderer::auto_db_range);
+    let vis_s0 = vis.start_ms as f64;
+    let vis_s1 = vis.end_ms as f64;
+
+    for tidx in t0..=t_end {
+        let tk = spectrum::GpuTileKey {
+            zoom_bucket: bucket,
+            tile_idx: tidx,
+        };
+        if !state.gpu_tile_lru.contains(tk) {
+            any_missing_exact = true;
+            if let Some(reader) = background_pcm {
+                state
+                    .gpu_tile_worker
+                    .request_tile(tk, sr, Arc::clone(reader));
+            }
+        }
+        let ts0 = f64::from(tidx) * tile_ms;
+        let ts1 = ts0 + tile_ms;
+        let req_vis0 = ts0.max(vis_s0);
+        let req_vis1 = ts1.min(vis_s1);
+        let req_dur = (req_vis1 - req_vis0).max(0.0);
+        let mut covered_ms = 0.0f64;
+
+        for slice in state
+            .gpu_tile_lru
+            .get_fallback_slices(tk)
+            .into_iter()
+            .flatten()
+        {
+            let slice_t0 = ts0 + f64::from(slice.dst_u0) * tile_ms;
+            let slice_t1 = ts0 + f64::from(slice.dst_u1) * tile_ms;
+            let slice_dur = (slice_t1 - slice_t0).max(1e-6);
+            let sub0 = slice_t0.max(vis_s0);
+            let sub1 = slice_t1.min(vis_s1);
+            if sub1 <= sub0 {
+                continue;
+            }
+            covered_ms += sub1 - sub0;
+            let rel_u0 = ((sub0 - slice_t0) / slice_dur).clamp(0.0, 1.0) as f32;
+            let rel_u_span = ((sub1 - sub0) / slice_dur).clamp(0.001, 1.0) as f32;
+            let u0 = (slice.src_u0 + rel_u0 * slice.src_u_span).clamp(0.0, 1.0);
+            let u_span = (rel_u_span * slice.src_u_span).clamp(0.0001, 1.0);
+            let x0_frac = ((sub0 - vis_s0) / span_ms_f).clamp(0.0, 1.0) as f32;
+            let x1_frac = ((sub1 - vis_s0) / span_ms_f).clamp(0.0, 1.0) as f32;
+            draws.push(GpuTileDraw {
+                tile: slice.tile,
+                uniforms: spectrum::SpectrumShaderUniforms::from_params(
+                    u0,
+                    u_span,
+                    state.v_zoom,
+                    fl,
+                    cl,
+                    state.spectrum_freq_scale,
+                    sr,
+                )
+                .with_cutoff_hz(state.spectrum_cutoff_hz),
+                x0_frac,
+                x1_frac,
+            });
+        }
+        if covered_ms + 0.5 < req_dur {
+            all_have_draw = false;
+        }
+    }
+    let full_coverage = !draws.is_empty() && all_have_draw && t_end >= t1;
+    Some(GpuTileFramePlan {
+        draws,
+        full_coverage,
+        any_missing_exact,
+    })
+}
+
 impl AudioPanelState {
     /// Clears all cached GPU spectrum tiles and cancels any pending background tile jobs.
     pub fn clear_gpu_tiles(&mut self) {
@@ -400,8 +512,33 @@ impl AudioPanelState {
         self.bg_precompute_key = None;
     }
 
-    /// Starts low-priority background precomputation of all spectrum tiles for the current zoom
-    /// bucket across the whole audio file (`0..duration_ms`). Cancels stale jobs on bucket change.
+    fn invalidate_gpu_tiles_range(&mut self, start_ms: i64, end_ms: i64) {
+        if end_ms <= start_ms {
+            return;
+        }
+        let sr = self.gpu_sample_rate;
+        if sr == 0 {
+            self.clear_gpu_tiles();
+            return;
+        }
+        let s0 = start_ms as f64;
+        let s1 = end_ms as f64;
+        let overlaps = |k: spectrum::GpuTileKey| -> bool {
+            let tile_ms = gpu_tile_ms(k.zoom_bucket, sr);
+            if tile_ms <= 0.0 {
+                return true;
+            }
+            let t0 = f64::from(k.tile_idx) * tile_ms;
+            let t1 = t0 + tile_ms;
+            t1 > s0 && t0 < s1
+        };
+        self.gpu_tile_lru.invalidate_where(overlaps);
+        self.gpu_tile_worker.invalidate_where(overlaps);
+        self.bg_precompute_key = None;
+    }
+
+    /// Starts low-priority background precomputation of spectrum tiles radiating outward from the
+    /// active viewport / playhead up to the LRU cache capacity for the current zoom bucket.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn ensure_background_tile_precompute(
         &mut self,
@@ -412,19 +549,35 @@ impl AudioPanelState {
         if duration_ms <= 0 || sample_rate == 0 {
             return;
         }
+        self.gpu_sample_rate = sample_rate;
         let bucket = spectrum::zoom_bucket_for(self.viewport.ms_per_px, sample_rate);
-        if self.bg_precompute_key == Some((duration_ms, bucket)) {
-            return;
-        }
-        self.gpu_tile_worker.cancel_pending();
-        self.bg_precompute_key = Some((duration_ms, bucket));
         let tile_ms = gpu_tile_ms(bucket, sample_rate);
         if tile_ms <= 0.0 {
             return;
         }
         let total_tiles = ((duration_ms as f64) / tile_ms).ceil() as u32;
-        let max_tiles = total_tiles.min(512);
-        for tidx in 0..max_tiles {
+        if total_tiles == 0 {
+            return;
+        }
+        let vis = self.viewport.visible_range_ms();
+        let anchor_ms = self
+            .play_cursor_ms
+            .filter(|&p| p >= vis.start_ms && p <= vis.end_ms)
+            .unwrap_or_else(|| vis.start_ms + (vis.end_ms - vis.start_ms) / 2)
+            .clamp(0, duration_ms);
+        let center_tile = (((anchor_ms as f64) / tile_ms).floor() as u32).min(total_tiles - 1);
+        if let Some((prev_dur, prev_bucket, prev_center)) = self.bg_precompute_key
+            && prev_dur == duration_ms
+            && prev_bucket == bucket
+            && center_tile.abs_diff(prev_center) <= 16
+        {
+            return;
+        }
+        self.gpu_tile_worker.cancel_background();
+        self.bg_precompute_key = Some((duration_ms, bucket, center_tile));
+        let budget = total_tiles.min(MAX_RADIAL_BG_TILES);
+        let mut enqueued = 0u32;
+        let mut queue_tile = |tidx: u32| {
             let key = spectrum::GpuTileKey {
                 zoom_bucket: bucket,
                 tile_idx: tidx,
@@ -436,6 +589,31 @@ impl AudioPanelState {
                     std::sync::Arc::clone(reader),
                 );
             }
+        };
+        queue_tile(center_tile);
+        enqueued += 1;
+        let mut offset = 1u32;
+        while enqueued < budget {
+            let mut pushed_any = false;
+            if let Some(right) = center_tile.checked_add(offset)
+                && right < total_tiles
+            {
+                queue_tile(right);
+                enqueued += 1;
+                pushed_any = true;
+                if enqueued >= budget {
+                    break;
+                }
+            }
+            if let Some(left) = center_tile.checked_sub(offset) {
+                queue_tile(left);
+                enqueued += 1;
+                pushed_any = true;
+            }
+            if !pushed_any {
+                break;
+            }
+            offset += 1;
         }
     }
 
@@ -477,6 +655,7 @@ impl AudioPanelState {
         self.cache_key = None;
         self.spectrum_refine_cursor = usize::MAX;
         self.spectrum_worker.invalidate();
+        self.clear_gpu_tiles();
         self.peak_tile_cache.clear();
         self.prev_columns_buf.clear();
         if let Some(ref mut renderer) = self.spectrum_renderer {
@@ -485,16 +664,17 @@ impl AudioPanelState {
         self.needs_spectrum_calibration = true;
     }
 
-    /// Invalidates only peak tiles overlapping `[start_ms, end_ms]`, and invalidates the visible
-    /// waveform/spectrum texture only if `[start_ms, end_ms]` intersects the visible viewport.
+    /// Invalidates peak and GPU spectrum tiles overlapping `[start_ms, end_ms]`, and invalidates
+    /// the visible waveform/spectrum texture only if `[start_ms, end_ms]` intersects the visible viewport.
     pub fn invalidate_decoded_range(&mut self, start_ms: i64, end_ms: i64) {
         let visible = self.viewport.visible_range_ms();
         let intersects_visible = end_ms > visible.start_ms && start_ms < visible.end_ms;
         if intersects_visible {
             self.invalidate_texture();
         } else {
-            // Keep unaffected waveform tiles cached so background decode in another part of a
-            // 24-min episode never wipes the visible region's peak cache.
+            // Keep unaffected waveform/GPU tiles cached so background decode in another part of a
+            // 24-min episode never wipes the visible region's peak or GPU tile caches.
+            self.invalidate_gpu_tiles_range(start_ms, end_ms);
             self.peak_tile_cache.retain(|((zoom_bits, tidx), _)| {
                 let ms_per_px = f64::from_bits(*zoom_bits);
                 if !ms_per_px.is_finite() || ms_per_px <= 0.0 {
@@ -650,9 +830,12 @@ impl AudioPanelState {
             partial_pixel_buf: Vec::new(),
             shapes_buf: Vec::new(),
             spectrum_renderer: None,
-            gpu_tile_lru: spectrum::TiledSpectrumLru::default(),
+            gpu_tile_lru: spectrum::TiledSpectrumLru::new(MAX_RADIAL_BG_TILES as usize),
             gpu_tile_worker: spectrum::AsyncSpectrumTileWorker::new(),
             use_gpu_spectrum: false,
+            gpu_target_format: None,
+            gpu_sample_rate: 0,
+            pending_karaoke_play: None,
             bg_precompute_key: None,
             spectrum_lut: None,
             theme_spectrum_lut: None,
@@ -1276,91 +1459,17 @@ pub fn show_audio_panel_with_snap(
             // full-viewport textures while GPU tiles are ready and covering the viewport.
             let mut gpu_draws: Option<Vec<GpuTileDraw>> = None;
             let mut gpu_full_coverage = false;
-            if state.use_gpu_spectrum && state.spectrum_mode && sr > 0 {
-                let _ready = state.gpu_tile_worker.poll_ready(&mut state.gpu_tile_lru);
-                let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
-                let tile_ms = gpu_tile_ms(bucket, sr);
-                let span_ms_f = (vis.end_ms - vis.start_ms).max(1) as f64;
-                if tile_ms > 0.0 {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let t0 = ((vis.start_ms.max(0) as f64) / tile_ms).floor() as u32;
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let t1 = ((vis.end_ms.max(0) as f64) / tile_ms).floor() as u32;
-                    let t_end = t1.min(t0.saturating_add(8));
-                    let mut draws = Vec::with_capacity((t_end - t0 + 1) as usize);
-                    let mut any_missing_exact = false;
-                    let mut all_have_draw = true;
-                    let (fl, cl) = state
-                        .spectrum_renderer
-                        .as_ref()
-                        .map_or((-84.0, -16.0), RealtimeSpectrumRenderer::auto_db_range);
-                    for tidx in t0..=t_end {
-                        let tk = spectrum::GpuTileKey {
-                            zoom_bucket: bucket,
-                            tile_idx: tidx,
-                        };
-                        if !state.gpu_tile_lru.contains(tk) {
-                            any_missing_exact = true;
-                            if let Some(reader) = background_pcm {
-                                state
-                                    .gpu_tile_worker
-                                    .request_tile(tk, sr, Arc::clone(reader));
-                            }
-                        }
-                        if let Some((tile, sub_u0, sub_u_span)) =
-                            state.gpu_tile_lru.get_with_fallback(tk)
-                        {
-                            let ts0 = f64::from(tidx) * tile_ms;
-                            let ts1 = ts0 + tile_ms;
-                            let vis0 = ts0.max(vis.start_ms as f64);
-                            let vis1 = ts1.min(vis.end_ms as f64);
-                            if vis1 > vis0 {
-                                #[allow(clippy::cast_possible_truncation)]
-                                let rel_u0 = ((vis0 - ts0) / tile_ms).clamp(0.0, 1.0) as f32;
-                                #[allow(clippy::cast_possible_truncation)]
-                                let rel_u_span = ((vis1 - vis0) / tile_ms).clamp(0.001, 1.0) as f32;
-                                let u0 = (sub_u0 + rel_u0 * sub_u_span).clamp(0.0, 1.0);
-                                let u_span = (rel_u_span * sub_u_span).clamp(0.0001, 1.0);
-                                #[allow(clippy::cast_possible_truncation)]
-                                let x0_frac = ((vis0 - vis.start_ms as f64) / span_ms_f)
-                                    .clamp(0.0, 1.0)
-                                    as f32;
-                                #[allow(clippy::cast_possible_truncation)]
-                                let x1_frac = ((vis1 - vis.start_ms as f64) / span_ms_f)
-                                    .clamp(0.0, 1.0)
-                                    as f32;
-                                draws.push(GpuTileDraw {
-                                    tile,
-                                    uniforms: spectrum::SpectrumShaderUniforms::from_params(
-                                        u0,
-                                        u_span,
-                                        state.v_zoom,
-                                        fl,
-                                        cl,
-                                        state.spectrum_freq_scale,
-                                        sr,
-                                    )
-                                    .with_cutoff_hz(state.spectrum_cutoff_hz),
-                                    x0_frac,
-                                    x1_frac,
-                                });
-                            }
-                        } else {
-                            all_have_draw = false;
-                        }
+            if let Some(plan) = plan_gpu_tile_draws(state, vis, sr, background_pcm) {
+                if plan.any_missing_exact {
+                    provider.request_spectrum_audio(vis.start_ms + (vis.end_ms - vis.start_ms) / 2);
+                    if state.gpu_tile_worker.pending_count() > 0 {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(16));
                     }
-                    if any_missing_exact {
-                        provider
-                            .request_spectrum_audio(vis.start_ms + (vis.end_ms - vis.start_ms) / 2);
-                        if state.gpu_tile_worker.pending_count() > 0 {
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_millis(16));
-                        }
-                    }
-                    if !draws.is_empty() {
-                        gpu_full_coverage = all_have_draw;
-                        gpu_draws = Some(draws);
-                    }
+                }
+                if !plan.draws.is_empty() {
+                    gpu_full_coverage = plan.full_coverage;
+                    gpu_draws = Some(plan.draws);
                 }
             }
 
@@ -1871,6 +1980,7 @@ pub fn show_audio_panel_with_snap(
                     palette_rev,
                     lut_rgba,
                     draws,
+                    target_format: state.gpu_target_format,
                 };
                 painter.add(cb.into_paint_callback(rect));
                 painted_gpu = true;
@@ -3040,8 +3150,10 @@ pub fn show_audio_panel_with_snap(
                     && let Some(cp) = kbar_resp.interact_pointer_pos()
                 {
                     if cancel_r.contains(cp) {
+                        state.pending_karaoke_play = None;
                         action = Some(AudioPanelAction::KaraokeCancel);
                     } else if accept_r.contains(cp) {
+                        state.pending_karaoke_play = None;
                         action = Some(AudioPanelAction::KaraokeCommit);
                     }
                 }
@@ -3127,7 +3239,9 @@ pub fn show_audio_panel_with_snap(
                         .copied()
                         .find(|&(_, dx)| (cp.x - dx).abs() <= 4.5)
                     {
-                        let _ = k.join_range(join_idx, join_idx + 1);
+                        if k.join_range(join_idx, join_idx + 1).is_ok() {
+                            action = Some(AudioPanelAction::KaraokeCommit);
+                        }
                     } else if let Some((idx, srect)) = state
                         .kara_syl_rects
                         .iter()
@@ -3140,14 +3254,20 @@ pub fn show_audio_panel_with_snap(
                         let frac = ((cp.x - (srect.left() + 4.0)) / inner_w).clamp(0.0, 1.0);
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         let split_char = (frac * chars as f32).round() as usize;
-                        if chars >= 2 && split_char >= 1 && split_char < chars {
-                            let _ = k.split_at(idx, split_char);
+                        if chars >= 2
+                            && split_char >= 1
+                            && split_char < chars
+                            && k.split_at(idx, split_char).is_ok()
+                        {
                             if let Some((ns, ne)) = k.play_syllable_range(idx) {
-                                action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                                state.active_selection = TimeRangeMs {
                                     start_ms: ns,
                                     end_ms: ne,
-                                }));
+                                };
+                                state.pending_karaoke_play = Some(state.active_selection);
+                                ui.ctx().request_repaint();
                             }
+                            action = Some(AudioPanelAction::KaraokeCommit);
                         } else {
                             k.set_active_syllable(idx);
                             if let Some((ns, ne)) = k.play_syllable_range(idx) {
@@ -3734,6 +3854,14 @@ pub fn show_audio_panel_with_snap(
         }
         ui.painter().extend(state.shapes_buf.drain(..));
     });
+
+    if !state.karaoke_mode {
+        state.pending_karaoke_play = None;
+    } else if action.is_none()
+        && let Some(range) = state.pending_karaoke_play.take()
+    {
+        action = Some(AudioPanelAction::PlayRange(range));
+    }
 
     action
 }
