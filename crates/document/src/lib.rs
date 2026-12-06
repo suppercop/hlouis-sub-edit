@@ -854,64 +854,27 @@ impl DocumentController {
         }
     }
 
-    fn commit_amend_cmd(
-        &mut self,
-        cmd: EditCommand,
-        commit_type: CommitType,
-        active: ActiveAmend,
-        text_idx: Option<usize>,
-    ) -> Result<(), DocumentError> {
-        self.undo.break_coalescing();
-        let prev_len = self.undo.undo_len();
-        let saved_before = self.saved_undo_depth;
-        if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
-            self.saved_undo_depth = None;
-        }
-        if let Err(err) = self.undo.execute(&mut self.script, cmd) {
-            self.saved_undo_depth = saved_before;
-            if let Some(index) = text_idx {
-                self.amend_text_idx = index;
-            }
-            self.amend_state = Some(active);
-            return Err(err.into());
-        }
-        let new_len = self.undo.undo_len();
-        if self.desc_cursor < self.descs.len() {
-            self.descs.truncate(self.desc_cursor);
-        }
-        self.descs.push_back(DescEntry {
-            desc: UndoDescription::from_str_slice(&self.amend_desc),
-            commit_type,
-        });
-        self.desc_cursor = self.descs.len();
-        if new_len <= prev_len {
-            self.trim_after_eviction(prev_len, new_len);
-        }
-        self.non_text_revision = self.non_text_revision.wrapping_add(1);
-        self.dirty = self.saved_undo_depth != Some(new_len);
-        self.autosave_dirty = self.dirty;
-        Ok(())
-    }
-
     #[inline(never)]
     fn flush_amend_slow(&mut self) -> Result<(), DocumentError> {
         self.amend_text_idx = usize::MAX;
         let Some(active) = self.amend_state.take() else {
             return Ok(());
         };
-        match active.field {
+        let (cmd, commit_type) = match active.field {
             AmendField::Text(index) => {
                 if self.amend_orig_text == self.amend_cur_text {
                     self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
                     self.autosave_dirty = self.dirty;
                     return Ok(());
                 }
-                let cmd = EditCommand::ModifyEventText {
-                    index,
-                    before: self.amend_orig_text.clone(),
-                    after: self.amend_cur_text.clone(),
-                };
-                self.commit_amend_cmd(cmd, CommitType::TEXT, active, Some(index))?;
+                (
+                    EditCommand::ModifyEventText {
+                        index,
+                        before: self.amend_orig_text.clone(),
+                        after: self.amend_cur_text.clone(),
+                    },
+                    CommitType::TEXT,
+                )
             }
             AmendField::StartTime(index) | AmendField::EndTime(index) => {
                 if active.orig_time == active.cur_time {
@@ -934,16 +897,47 @@ impl DocumentController {
                     ),
                     AmendField::Text(_) => unreachable!(),
                 };
-                let cmd = EditCommand::ModifyEventTime(EventTimeChange {
-                    index,
-                    before_start,
-                    before_end,
-                    after_start,
-                    after_end,
-                });
-                self.commit_amend_cmd(cmd, CommitType::TIMES, active, None)?;
+                (
+                    EditCommand::ModifyEventTime(EventTimeChange {
+                        index,
+                        before_start,
+                        before_end,
+                        after_start,
+                        after_end,
+                    }),
+                    CommitType::TIMES,
+                )
             }
+        };
+        self.undo.break_coalescing();
+        let prev_len = self.undo.undo_len();
+        let saved_before = self.saved_undo_depth;
+        if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
+            self.saved_undo_depth = None;
         }
+        if let Err(err) = self.undo.execute(&mut self.script, cmd) {
+            self.saved_undo_depth = saved_before;
+            if let AmendField::Text(index) = active.field {
+                self.amend_text_idx = index;
+            }
+            self.amend_state = Some(active);
+            return Err(err.into());
+        }
+        let new_len = self.undo.undo_len();
+        if self.desc_cursor < self.descs.len() {
+            self.descs.truncate(self.desc_cursor);
+        }
+        self.descs.push_back(DescEntry {
+            desc: UndoDescription::from_str_slice(&self.amend_desc),
+            commit_type,
+        });
+        self.desc_cursor = self.descs.len();
+        if new_len <= prev_len {
+            self.trim_after_eviction(prev_len, new_len);
+        }
+        self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        self.dirty = self.saved_undo_depth != Some(new_len);
+        self.autosave_dirty = self.dirty;
         Ok(())
     }
 
