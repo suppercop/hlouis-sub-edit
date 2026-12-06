@@ -427,6 +427,46 @@ fn find_byte3(haystack: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
     None
 }
 
+#[inline]
+fn advance_transform_parens(body: &[u8], mut scan: usize) -> usize {
+    let len = body.len();
+    let mut depth = 1usize;
+    while scan < len && depth > 0 {
+        let Some(rel) = find_byte2(&body[scan..], b'(', b')') else {
+            return len;
+        };
+        scan += rel;
+        if body[scan] == b'(' {
+            depth += 1;
+        } else {
+            depth -= 1;
+        }
+        scan += 1;
+    }
+    scan
+}
+
+#[inline]
+fn advance_non_transform_parens(body: &[u8], mut scan: usize) -> (usize, bool) {
+    let len = body.len();
+    let mut depth = 1usize;
+    while scan < len && depth > 0 {
+        match body[scan] {
+            b')' => {
+                depth -= 1;
+                scan += 1;
+            }
+            b'\\' | b'{' => return (scan, true),
+            b'(' => {
+                depth += 1;
+                scan += 1;
+            }
+            _ => scan += 1,
+        }
+    }
+    (scan, false)
+}
+
 /// Core single-pass zero-alloc ASS dialogue tokenizer. Returns final `in_drawing` state.
 #[allow(clippy::too_many_lines)]
 fn tokenize_slice_with_state(
@@ -596,74 +636,33 @@ fn tokenize_override_body(
             continue;
         }
 
-        // Starts with `\`: find end of this tag (next `\` or `{`, respecting balanced `(...)`).
-        // Only `\t(...)` may contain nested `\` override tags inside `(...)`.
+        // Starts with `\`: find end of this tag (next `\` or `{`, respecting balanced `(...)`
+        // for `\t(...)` transforms only — non-`\t` tags with unclosed `(` still stop at `\` or `{`).
         let tag_start = pos;
-        let is_transform = {
-            let mut k = pos + 1;
-            if k < len && body[k] == b't' {
-                k += 1;
-                while k < len && body[k].is_ascii_whitespace() {
-                    k += 1;
-                }
-                k < len && body[k] == b'('
-            } else {
-                false
-            }
-        };
         let mut scan = pos + 1;
-        let mut paren_depth = 0usize;
         while scan < len {
-            if paren_depth == 0 {
-                let Some(rel) = find_byte3(&body[scan..], b'\\', b'{', b'(') else {
-                    scan = len;
-                    break;
-                };
-                scan += rel;
-                if body[scan] == b'(' {
-                    paren_depth = 1;
-                    scan += 1;
-                } else {
+            let Some(rel) = find_byte3(&body[scan..], b'\\', b'{', b'(') else {
+                scan = len;
+                break;
+            };
+            scan += rel;
+            if body[scan] != b'(' {
+                break;
+            }
+            let is_transform = body.get(tag_start + 1) == Some(&b't')
+                && body[tag_start + 2..scan]
+                    .iter()
+                    .all(u8::is_ascii_whitespace);
+            if is_transform {
+                scan = advance_transform_parens(body, scan + 1);
+                if scan < len && matches!(body[scan], b'\\' | b'{') {
                     break;
                 }
-            } else if is_transform {
-                let Some(rel) = find_byte2(&body[scan..], b'(', b')') else {
-                    scan = len;
-                    break;
-                };
-                scan += rel;
-                if body[scan] == b'(' {
-                    paren_depth += 1;
-                } else {
-                    paren_depth -= 1;
-                }
-                scan += 1;
             } else {
-                // Non-`\t` tag: stop immediately on `\` or `{` even if `(` is unclosed.
-                let mut found = None;
-                let mut p = scan;
-                while p < len {
-                    if matches!(body[p], b'(' | b')' | b'\\' | b'{') {
-                        found = Some(p);
-                        break;
-                    }
-                    p += 1;
-                }
-                let Some(idx) = found else {
-                    scan = len;
+                let (next_scan, hit_break) = advance_non_transform_parens(body, scan + 1);
+                scan = next_scan;
+                if hit_break || (scan < len && matches!(body[scan], b'\\' | b'{')) {
                     break;
-                };
-                scan = idx;
-                match body[scan] {
-                    b'(' => {
-                        paren_depth += 1;
-                        scan += 1;
-                    }
-                    b')' => {
-                        paren_depth -= 1;
-                        scan += 1;
-                    }
-                    _ => break,
                 }
             }
         }
@@ -918,14 +917,14 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, TagSpecial)> {
         b'r' => {
             // VSFilterMod `\rnd` / `\rndx` / `\rndy` / `\rndz` takes numeric args;
             // otherwise `\r` resets style (arbitrary style name).
-            let is_rnd = raw.len() >= 3
-                && raw[1..3].eq_ignore_ascii_case(b"nd")
+            let name_len = if raw.len() >= 3
+                && (raw[1] | 0x20) == b'n'
+                && (raw[2] | 0x20) == b'd'
                 && (raw.len() == 3
                     || matches!(
                         raw[3],
                         b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z' | b'0'..=b'9' | b'-' | b'+'
-                    ));
-            let name_len = if is_rnd {
+                    )) {
                 if raw.len() >= 4 && matches!(raw[3], b'x' | b'y' | b'z' | b'X' | b'Y' | b'Z') {
                     4
                 } else {

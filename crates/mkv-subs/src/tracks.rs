@@ -137,8 +137,8 @@ pub(crate) struct MkvMetadata {
     pub timestamp_scale_ns: u64,
     /// Deduplicated track list exposed to `list_tracks` (prefers subtitle definitions on reused IDs).
     pub tracks: Vec<TrackInfo>,
-    /// Tracks belonging specifically to the primary (first) Segment.
-    pub primary_tracks: Vec<TrackInfo>,
+    /// Tracks belonging specifically to the primary (first) Segment when chained segments override `tracks`.
+    primary_tracks_override: Option<Vec<TrackInfo>>,
     /// Cluster byte offsets (absolute file offsets) indexed by track number from `Cues`.
     #[allow(dead_code)]
     pub cue_clusters_by_track: HashMap<u64, Vec<u64>>,
@@ -150,6 +150,23 @@ pub(crate) struct MkvMetadata {
     pub default_durations_ns: HashMap<u64, u64>,
     /// Additional chained `Segment`s after the primary segment, if any.
     pub extra_segments: Vec<SegmentSpan>,
+}
+
+impl MkvMetadata {
+    #[inline]
+    pub(crate) fn primary_tracks(&self) -> &[TrackInfo] {
+        self.primary_tracks_override
+            .as_deref()
+            .unwrap_or(&self.tracks)
+    }
+
+    #[inline]
+    pub(crate) fn primary_track_matches(&self, num: u64, track_type: TrackType) -> bool {
+        self.primary_tracks_override.as_ref().is_none_or(|pt| {
+            pt.iter()
+                .any(|t| t.number == num && t.track_type == track_type)
+        })
+    }
 }
 
 /// Lists all tracks in a Matroska stream with no track-count limit.
@@ -202,7 +219,7 @@ pub(crate) fn read_metadata<R: Read + Seek>(
     let seg = segment_hdr
         .ok_or_else(|| MkvError::InvalidFormat("missing Matroska Segment element".to_owned()))?;
 
-    let mut primary_tracks: Vec<TrackInfo> = Vec::new();
+    let mut tracks: Vec<TrackInfo> = Vec::new();
     let mut cue_clusters_by_track: HashMap<u64, Vec<u64>> = HashMap::new();
     let mut encrypted_tracks: HashSet<u64> = HashSet::new();
     let mut default_durations_ns: HashMap<u64, u64> = HashMap::new();
@@ -213,15 +230,15 @@ pub(crate) fn read_metadata<R: Read + Seek>(
         seg.end_pos().map_or(file_len, |e| e.min(file_len)),
         seg.size.is_none(),
         load_cues,
-        &mut primary_tracks,
+        &mut tracks,
         &mut cue_clusters_by_track,
         &mut encrypted_tracks,
         &mut default_durations_ns,
     )?;
 
-    let mut tracks = primary_tracks.clone();
+    let mut primary_tracks_override: Option<Vec<TrackInfo>> = None;
 
-    // Check for chained Segments after the primary Segment.
+    // Check for chained Segments after the primary Segment (skipped with 0 allocations on single-segment MKVs).
     let mut extra_segments = Vec::new();
     let mut next_pos = primary.actual_end;
     while next_pos < file_len {
@@ -238,6 +255,9 @@ pub(crate) fn read_metadata<R: Read + Seek>(
             break;
         }
         if hdr.id == id::SEGMENT {
+            if primary_tracks_override.is_none() {
+                primary_tracks_override = Some(tracks.clone());
+            }
             let mut seg_tracks = Vec::new();
             let mut seg_encrypted = HashSet::new();
             let mut seg_default_durations = HashMap::new();
@@ -299,7 +319,7 @@ pub(crate) fn read_metadata<R: Read + Seek>(
         segment_end: primary.actual_end,
         timestamp_scale_ns: primary.timestamp_scale_ns,
         tracks,
-        primary_tracks,
+        primary_tracks_override,
         cue_clusters_by_track,
         first_cluster_pos: primary.first_cluster_pos,
         encrypted_tracks,

@@ -665,26 +665,6 @@ pub enum DiffLine {
 #[derive(Clone)]
 struct ByteLines<'a>(&'a [u8]);
 
-impl<'a> ByteLines<'a> {
-    #[inline]
-    fn next_back_line(&mut self) -> Option<&'a [u8]> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let body = self.0.strip_suffix(b"\n").unwrap_or(self.0);
-        let body = body.strip_suffix(b"\r").unwrap_or(body);
-        if let Some(pos) = body.iter().rposition(|&b| b == b'\n') {
-            let line = &body[pos + 1..];
-            self.0 = &body[..=pos];
-            Some(line)
-        } else {
-            let line = body;
-            self.0 = &b""[..];
-            Some(line)
-        }
-    }
-}
-
 fn validate_and_count_ass_events(bytes: &[u8]) -> Result<usize, &'static str> {
     let (decoded, enc) = ass_core::decode_bytes_cow(bytes);
     if enc.had_errors {
@@ -733,13 +713,13 @@ fn count_byte_lines(bytes: &[u8]) -> usize {
 fn common_line_prefix_offset(a: &[u8], b: &[u8]) -> usize {
     let min_len = a.len().min(b.len());
     let mut i = 0usize;
-    let (chunks_a, _) = a[..min_len].as_chunks::<8>();
-    let (chunks_b, _) = b[..min_len].as_chunks::<8>();
+    let (chunks_a, _) = a[..min_len].as_chunks::<32>();
+    let (chunks_b, _) = b[..min_len].as_chunks::<32>();
     for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
         if ca != cb {
             break;
         }
-        i += 8;
+        i += 32;
     }
     while i < min_len && a[i] == b[i] {
         i += 1;
@@ -750,6 +730,36 @@ fn common_line_prefix_offset(a: &[u8], b: &[u8]) -> usize {
         Some(nl) => nl + 1,
         None => 0,
     }
+}
+
+/// Computes the byte length of the longest common trailing whole-line suffix between `a` and `b`.
+#[inline]
+fn common_line_suffix_len(a: &[u8], b: &[u8]) -> usize {
+    let a_len = a.len();
+    let b_len = b.len();
+    let min_len = a_len.min(b_len);
+    let mut s = 0usize;
+    while s + 32 <= min_len && a[a_len - s - 32..a_len - s] == b[b_len - s - 32..b_len - s] {
+        s += 32;
+    }
+    while s < min_len && a[a_len - 1 - s] == b[b_len - 1 - s] {
+        s += 1;
+    }
+    if s == 0 {
+        return 0;
+    }
+    let cut_a = a_len - s;
+    let cut_b = b_len - s;
+    let aligned_a = cut_a == 0 || a[cut_a - 1] == b'\n';
+    let aligned_b = cut_b == 0 || b[cut_b - 1] == b'\n';
+    if aligned_a && aligned_b {
+        return s;
+    }
+    // Advance past the partial differing line to the next whole line boundary shared by both slices.
+    a[cut_a..]
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .map_or(0, |nl| s - (nl + 1))
 }
 
 /// Computes a concise line-by-line diff preview between `disk_text` and `autosave_text`.
@@ -858,31 +868,45 @@ pub fn compute_line_diff(disk_text: &str, autosave_text: &str) -> Vec<DiffLine> 
 
 /// Counts changed lines without allocating (hot-path summary helper).
 ///
-/// Trims common leading/trailing lines and uses bounded lookahead resynchronization matching
-/// [`compute_line_diff`] so single-line insertions or deletions do not cascade across trailing lines.
+/// Trims common leading/trailing lines in SIMD-sized chunks and uses bounded lookahead
+/// resynchronization on the changed middle span so single-line insertions or deletions do not
+/// cascade across trailing lines.
 #[must_use]
 pub fn count_diff_lines(disk_text: &str, autosave_text: &str) -> usize {
-    const LOOKAHEAD: usize = 32;
-
     if disk_text == autosave_text {
         return 0;
     }
     let a_bytes = disk_text.as_bytes();
     let b_bytes = autosave_text.as_bytes();
     let start = common_line_prefix_offset(a_bytes, b_bytes);
-    let mut a_rev = ByteLines(&a_bytes[start..]);
-    let mut b_rev = ByteLines(&b_bytes[start..]);
-    let (a_end, b_end) = loop {
-        let disk_rem = a_rev.0.len();
-        let auto_rem = b_rev.0.len();
-        match (a_rev.next_back_line(), b_rev.next_back_line()) {
-            (Some(la), Some(lb)) if la == lb => {}
-            _ => break (start + disk_rem, start + auto_rem),
-        }
-    };
+    let a_tail = &a_bytes[start..];
+    let b_tail = &b_bytes[start..];
+    if a_tail.is_empty() {
+        return count_byte_lines(b_tail);
+    }
+    if b_tail.is_empty() {
+        return count_byte_lines(a_tail);
+    }
+    count_diff_lines_mid(a_tail, b_tail)
+}
 
-    let mut a = ByteLines(&a_bytes[start..a_end]);
-    let mut b = ByteLines(&b_bytes[start..b_end]);
+#[cold]
+#[inline(never)]
+fn count_diff_lines_mid(a_tail: &[u8], b_tail: &[u8]) -> usize {
+    const LOOKAHEAD: usize = 32;
+
+    let suf = common_line_suffix_len(a_tail, b_tail);
+    let a_mid = &a_tail[..a_tail.len() - suf];
+    let b_mid = &b_tail[..b_tail.len() - suf];
+    if a_mid.is_empty() {
+        return count_byte_lines(b_mid);
+    }
+    if b_mid.is_empty() {
+        return count_byte_lines(a_mid);
+    }
+
+    let mut a = ByteLines(a_mid);
+    let mut b = ByteLines(b_mid);
     let mut changed = 0usize;
     loop {
         let a_snap = a.clone();

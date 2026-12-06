@@ -892,16 +892,16 @@ fn scan_override_block<'a>(
             return len;
         }
         let tag_start = pos;
-        // Find end of this tag (next `\` or `}`, respecting balanced `(...)`).
-        // Always terminate at `}` so an unmatched `(` never swallows the rest of the ASS line.
-        let mut paren_depth = 0u32;
+        // Fast path when no `(` has appeared yet (almost all tags: `\fn`, `\b`, `\i`, `\r`, `\p`):
+        // only `\`, `}`, or `(` matter. Inside `(...)`, balance parens while always stopping on `}`.
         while pos < len {
-            match bytes[pos] {
-                b'}' => break,
-                b'(' => paren_depth = paren_depth.saturating_add(1),
-                b')' => paren_depth = paren_depth.saturating_sub(1),
-                b'\\' if paren_depth == 0 => break,
-                _ => {}
+            let c = bytes[pos];
+            if c == b'\\' || c == b'}' {
+                break;
+            }
+            if c == b'(' {
+                pos = skip_parenthesized_tag(bytes, pos + 1);
+                continue;
             }
             pos += 1;
         }
@@ -969,12 +969,34 @@ fn scan_override_block<'a>(
     len
 }
 
+#[cold]
+fn skip_parenthesized_tag(bytes: &[u8], mut pos: usize) -> usize {
+    let len = bytes.len();
+    let mut paren_depth = 1u32;
+    while pos < len {
+        let pc = bytes[pos];
+        if pc == b'}' {
+            return pos;
+        }
+        if pc == b'(' {
+            paren_depth = paren_depth.saturating_add(1);
+        } else if pc == b')' {
+            paren_depth -= 1;
+            if paren_depth == 0 {
+                return pos + 1;
+            }
+        }
+        pos += 1;
+    }
+    len
+}
+
+#[inline]
 const fn is_vsfiltermod_rnd_tag(raw_tag: &str) -> bool {
     let b = raw_tag.as_bytes();
     b.len() >= 3
-        && b[0].eq_ignore_ascii_case(&b'r')
-        && b[1].eq_ignore_ascii_case(&b'n')
-        && b[2].eq_ignore_ascii_case(&b'd')
+        && (b[1] | 0x20) == b'n'
+        && (b[2] | 0x20) == b'd'
         && (b.len() == 3
             || matches!(
                 b[3],

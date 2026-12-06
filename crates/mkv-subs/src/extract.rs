@@ -274,11 +274,13 @@ fn extract_tracks_inner<R: Read + Seek, F: FnMut(&str, &SubtitleCodec, &mut Stri
     let mut table = TrackPacketTable::new(selected, &meta.default_durations_ns);
     let total_len = ebml.len();
 
-    table.switch_segment(
-        &meta.primary_tracks,
-        &meta.encrypted_tracks,
-        &meta.default_durations_ns,
-    )?;
+    if !meta.extra_segments.is_empty() {
+        table.switch_segment(
+            meta.primary_tracks(),
+            &meta.encrypted_tracks,
+            &meta.default_durations_ns,
+        )?;
+    }
 
     let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
     scan_segment_clusters(
@@ -391,11 +393,13 @@ pub fn preview_track<R: Read + Seek>(
     let limit = max_events.max(1);
     let total_len = ebml.len();
 
-    table.switch_segment(
-        &meta.primary_tracks,
-        &meta.encrypted_tracks,
-        &meta.default_durations_ns,
-    )?;
+    if !meta.extra_segments.is_empty() {
+        table.switch_segment(
+            meta.primary_tracks(),
+            &meta.encrypted_tracks,
+            &meta.default_durations_ns,
+        )?;
+    }
     let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
     scan_segment_clusters(
         &mut ebml,
@@ -465,11 +469,7 @@ fn validate_selected_tracks(
             // Duplicate track number in `track_numbers`: already moved into `selected`.
             continue;
         };
-        if meta.encrypted_tracks.contains(&num)
-            && meta
-                .primary_tracks
-                .iter()
-                .any(|t| t.number == num && t.track_type == info.track_type)
+        if meta.encrypted_tracks.contains(&num) && meta.primary_track_matches(num, info.track_type)
         {
             return Err(MkvError::InvalidFormat(format!(
                 "track {num} uses Matroska encryption which is not supported"
