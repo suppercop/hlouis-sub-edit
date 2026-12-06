@@ -1546,7 +1546,8 @@ impl EditorApp {
             }
             VideoPanelAction::VisualOverlayEdited
             | VideoPanelAction::ShowVisualHelp
-            | VideoPanelAction::SetSecondSubVideo(_) => {}
+            | VideoPanelAction::SetSecondSubVideo(_)
+            | VideoPanelAction::SignTrackerQuadEdited => {}
         }
     }
 

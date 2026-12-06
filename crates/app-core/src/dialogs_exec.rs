@@ -3,6 +3,7 @@
 //! Crash Recovery, Resolution/YCbCr Mismatch, `HLouis` Select by Style, and Template Doctor
 //! single-fix).
 
+use crate::media::PickKind;
 use crate::{AppError, EditorApp};
 use ass_core::{AssEvent, AssStyle, AssTime, EditCommand, EventKind};
 use ass_tools::{
@@ -11,6 +12,10 @@ use ass_tools::{
 use dialogs_model::{JumpToMode, ShiftAffectKind, ShiftModeKind};
 use document::CommitType;
 use edit_ops::delete_selected;
+use hlouis_tools::{
+    apply_auto_leadin, apply_blur_and_glow, apply_clip_shape, apply_fadeworks, clean_override_tags,
+    find_overlapping_lines, import_svg_to_ass_events, strip_override_tags,
+};
 use script_props::{ScriptProperties, WrapStyle};
 use std::collections::BTreeSet;
 use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
@@ -118,6 +123,16 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
         }
         Some(ActiveDialog::FrameCheck) => {
             app.shell.dialogs.frame_check.video_loaded = app.shell.playback.is_some();
+        }
+        Some(ActiveDialog::FadeWorks) => {
+            app.shell.dialogs.fadeworks_fps = effective_app_video_fps(app);
+        }
+        Some(ActiveDialog::BlurGlow) => {
+            app.shell.dialogs.video_loaded =
+                app.shell.playback.is_some() && app.video.width() > 0 && app.video.height() > 0;
+        }
+        Some(ActiveDialog::MotionTracker) => {
+            crate::sign_tracker_host::sync_motion_tracker_on_open(app);
         }
         _ => {}
     }
@@ -339,14 +354,78 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         | "dialog/automation/add"
         | "dialog/automation/remove"
         | "dialog/automation/reload_one"
+        | "dialog/automation/open_folder"
         | "dialog/automation_lua/submit"
         | "dialog/automation_lua/cancel" => crate::automation_bridge::try_run_command(app, cmd_id),
+        "dialog/automation/fadeworks" => {
+            apply_fadeworks_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/automation/sample_blur" => {
+            crate::sign_tracker_host::estimate_blur_for_app(app)?;
+            Ok(true)
+        }
+        "dialog/automation/blur_glow" => {
+            apply_blur_glow_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/automation/run_sign_tracker" => {
+            crate::sign_tracker_host::start_sign_tracker_job(app)?;
+            Ok(true)
+        }
+        "dialog/automation/cancel_sign_tracker" => {
+            crate::sign_tracker_host::cancel_sign_tracker_job(app);
+            Ok(true)
+        }
+        "dialog/automation/tracker_region_from_selection" => {
+            crate::sign_tracker_host::set_region_from_selection(app);
+            Ok(true)
+        }
+        "dialog/automation/correct_frame_quad" => {
+            crate::sign_tracker_host::correct_inspected_frame_quad(app)?;
+            Ok(true)
+        }
+        "dialog/automation/apply_sign_track" => {
+            crate::sign_tracker_host::apply_sign_track_subtitles(app)?;
+            Ok(true)
+        }
+        "dialog/automation/copy_ae_keyframes" => {
+            crate::sign_tracker_host::copy_ae_keyframes(app)?;
+            Ok(true)
+        }
+        "dialog/automation/paste_motion" => {
+            crate::sign_tracker_host::paste_motion_from_clipboard(app);
+            Ok(true)
+        }
+        "dialog/automation/apply_motion_data" => {
+            crate::sign_tracker_host::apply_motion_data_cmd(app)?;
+            Ok(true)
+        }
+        "dialog/automation/clip_shape" => {
+            apply_clip_shape_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/automation/svg_import" => {
+            apply_svg_import_dialog(app)?;
+            Ok(true)
+        }
+        "dialog/automation/browse_svg" => {
+            browse_svg_dialog(app);
+            Ok(true)
+        }
         _ => {
             if let Some(rest) = cmd_id.strip_prefix("dialog/template_doctor/fix_one/") {
                 let idx = rest.parse::<usize>().map_err(|_| {
                     AppError::Edit(format!("invalid Template Doctor diagnostic index: {rest}"))
                 })?;
                 apply_template_doctor_fix_one(app, idx)?;
+                return Ok(true);
+            }
+            if let Some(rest) = cmd_id.strip_prefix("dialog/automation/inspect_frame/") {
+                let idx = rest
+                    .parse::<usize>()
+                    .map_err(|_| AppError::Edit(format!("invalid tracked frame index: {rest}")))?;
+                crate::sign_tracker_host::inspect_tracked_frame(app, idx);
                 return Ok(true);
             }
             Ok(false)
@@ -1289,4 +1368,217 @@ fn apply_translation_assistant_delete(app: &mut EditorApp) -> Result<(), AppErro
     }
     app.shell.sync_translation_assistant_from_doc(true);
     Ok(())
+}
+
+fn effective_app_video_fps(app: &EditorApp) -> f64 {
+    if app.shell.playback.is_none() {
+        return 24_000.0 / 1_001.0;
+    }
+    let tc = app.active_video_timecodes();
+    if let Some((num, den)) = tc.cfr_rational() {
+        (num as f64) / (den.max(1) as f64)
+    } else {
+        let d = (tc.frame_to_time_ms(1, keyframes::TimeType::Exact)
+            - tc.frame_to_time_ms(0, keyframes::TimeType::Exact))
+        .max(1) as f64;
+        1_000.0 / d
+    }
+}
+
+fn format_auto_count(app: &EditorApp, key: &str, prefix: &str, count: usize) -> String {
+    let cnt = count.to_string();
+    let mut msg = String::new();
+    if !app
+        .shell
+        .catalog
+        .format_into(key, &[("count", &cnt)], &mut msg)
+    {
+        msg = format!("{prefix}: {cnt} line(s)");
+    }
+    msg
+}
+
+pub(crate) fn execute_auto_leadin(app: &mut EditorApp) -> Result<(), AppError> {
+    let count = match apply_auto_leadin(app.shell.doc.script(), app.shell.doc.selection())
+        .map_err(AppError::Edit)?
+    {
+        Some((cmd, rep)) => {
+            app.commit_and_sync("Automatic karaoke lead-in", cmd, CommitType::TEXT)?;
+            rep.modified_lines
+        }
+        None => 0,
+    };
+    let msg = format_auto_count(app, "status-auto-leadin-done", "Auto Lead-in", count);
+    app.notify_status(msg);
+    Ok(())
+}
+
+pub(crate) fn execute_clean_tags(app: &mut EditorApp) -> Result<(), AppError> {
+    let count = match clean_override_tags(app.shell.doc.script(), app.shell.doc.selection())
+        .map_err(AppError::Edit)?
+    {
+        Some((cmd, n)) => {
+            app.commit_and_sync("Clean Tags", cmd, CommitType::TEXT)?;
+            n
+        }
+        None => 0,
+    };
+    let msg = format_auto_count(app, "status-auto-clean-done", "Clean Tags", count);
+    app.notify_status(msg);
+    Ok(())
+}
+
+pub(crate) fn execute_select_overlaps(app: &mut EditorApp) {
+    let sel = find_overlapping_lines(app.shell.doc.script(), app.shell.doc.selection());
+    if let Some(&first) = sel.first() {
+        app.shell.doc.set_selection(Some(first), &sel);
+        app.shell.grid.model.set_selection(Some(first), &sel);
+        app.shell.editbox.active_line = None;
+        let msg = format_auto_count(
+            app,
+            "status-auto-overlaps-found",
+            "Select Overlaps",
+            sel.len(),
+        );
+        app.notify_status(msg);
+    } else {
+        let msg = app
+            .shell
+            .catalog
+            .get("status-auto-overlaps-none")
+            .unwrap_or("Select Overlaps: no overlapping lines found")
+            .to_owned();
+        app.notify_status(msg);
+    }
+}
+
+pub(crate) fn execute_strip_tags(app: &mut EditorApp) -> Result<(), AppError> {
+    let count = match strip_override_tags(app.shell.doc.script(), app.shell.doc.selection())
+        .map_err(AppError::Edit)?
+    {
+        Some((cmd, n)) => {
+            app.commit_and_sync("Strip tags", cmd, CommitType::TEXT)?;
+            n
+        }
+        None => 0,
+    };
+    let msg = format_auto_count(app, "status-auto-strip-done", "Strip Tags", count);
+    app.notify_status(msg);
+    Ok(())
+}
+
+fn apply_fadeworks_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    let cfg = app.shell.dialogs.fadeworks;
+    let fps = effective_app_video_fps(app);
+    let count = match apply_fadeworks(app.shell.doc.script(), app.shell.doc.selection(), fps, &cfg)
+        .map_err(AppError::Edit)?
+    {
+        Some((cmd, n)) => {
+            app.commit_and_sync("FadeWorks", cmd, CommitType::TEXT)?;
+            n
+        }
+        None => 0,
+    };
+    let msg = format_auto_count(app, "status-auto-fadeworks-done", "FadeWorks", count);
+    app.notify_status(msg);
+    Ok(())
+}
+
+fn apply_blur_glow_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    let cfg = app.shell.dialogs.blur_glow;
+    let count = match apply_blur_and_glow(app.shell.doc.script(), app.shell.doc.selection(), &cfg)
+        .map_err(AppError::Edit)?
+    {
+        Some((cmd, rep)) => {
+            app.commit_and_sync("Blur & Glow", cmd, CommitType::ORDER)?;
+            rep.processed_lines
+        }
+        None => 0,
+    };
+    let msg = format_auto_count(app, "status-auto-blur-done", "Blur & Glow", count);
+    app.notify_status(msg);
+    Ok(())
+}
+
+fn apply_clip_shape_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    let cfg = app.shell.dialogs.clip_shape;
+    let count = match apply_clip_shape(app.shell.doc.script(), app.shell.doc.selection(), &cfg)
+        .map_err(AppError::Edit)?
+    {
+        Some((cmd, n)) => {
+            app.commit_and_sync("Clip <-> Shape", cmd, CommitType::ORDER)?;
+            n
+        }
+        None => 0,
+    };
+    let msg = format_auto_count(app, "status-auto-clip-done", "Clip <-> Shape", count);
+    app.notify_status(msg);
+    Ok(())
+}
+
+fn apply_svg_import_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    let active_ev = app
+        .shell
+        .doc
+        .active_line()
+        .and_then(|idx| app.shell.doc.script().events_section()?.get_event(idx));
+    let (start_cs, end_cs, style) = active_ev.map_or_else(
+        || (0, 500, "Default".to_owned()),
+        |ev| (ev.start().as_cs(), ev.end().as_cs(), ev.style().to_owned()),
+    );
+    let cfg = app
+        .shell
+        .dialogs
+        .svg_import
+        .to_config(start_cs, end_cs, style);
+    let xml = app.shell.dialogs.svg_import.svg_xml.clone();
+    let events = import_svg_to_ass_events(&xml, &cfg).map_err(AppError::Edit)?;
+    if events.is_empty() {
+        return Err(AppError::Edit(
+            "SVG contains no drawable shapes.".to_owned(),
+        ));
+    }
+    let insert_idx = app.shell.doc.active_line().map_or_else(
+        || {
+            app.shell
+                .doc
+                .script()
+                .events_section()
+                .map_or(0, ass_core::EventsSection::event_count)
+        },
+        |a| a + 1,
+    );
+    let cmds: Vec<EditCommand> = events
+        .iter()
+        .enumerate()
+        .map(|(off, ev)| EditCommand::InsertEvent {
+            index: insert_idx + off,
+            event: ev.clone(),
+        })
+        .collect();
+    let count = cmds.len();
+    app.commit_and_sync(
+        "SVG -> ASS Drawing",
+        EditCommand::Batch(cmds),
+        CommitType::ORDER,
+    )?;
+    let msg = format_auto_count(app, "status-auto-svg-done", "SVG Import", count);
+    app.notify_status(msg);
+    Ok(())
+}
+
+fn browse_svg_dialog(app: &mut EditorApp) {
+    let title = app
+        .shell
+        .catalog
+        .get("dlg-auto-svg-browse")
+        .unwrap_or("Browse .svg...")
+        .to_owned();
+    if let Some(path) = app.file_dialogs.as_mut().and_then(|d| {
+        d.pick_file_with_filters(PickKind::Subtitles, &title, &[("SVG Vector", &["svg"])])
+    }) && let Ok(xml) = std::fs::read_to_string(&path)
+    {
+        app.shell.dialogs.svg_import.source_path = Some(path.to_string_lossy().into_owned());
+        app.shell.dialogs.svg_import.svg_xml = xml;
+    }
 }

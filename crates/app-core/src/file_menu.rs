@@ -1227,9 +1227,9 @@ pub(crate) fn poll_fonts_collector(app: &mut EditorApp) {
     }
 }
 
-fn open_folder_in_explorer(dir: &str) {
+pub(crate) fn open_folder_in_explorer(dir: &str) {
     let trimmed = dir.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || cfg!(test) {
         return;
     }
     #[cfg(windows)]

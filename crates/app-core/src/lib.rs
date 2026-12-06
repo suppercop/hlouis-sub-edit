@@ -16,6 +16,7 @@ pub mod owner_defaults;
 pub mod reconcile;
 pub mod scene_detection;
 pub mod second_sub_bridge;
+mod sign_tracker_host;
 mod spell_sync;
 mod style_manager_bridge;
 mod text_extents;
@@ -53,6 +54,7 @@ use mkv_import::{ImportOutput, TrackPickerModel, import_tracks, srt_text_to_ass_
 use mkv_subs::list_tracks;
 use playback::Clock;
 use settings::AppSettings;
+pub use sign_tracker_host::wait_for_sign_tracker_job;
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::BufReader;
@@ -209,6 +211,7 @@ pub struct EditorApp {
     pub(crate) last_open_dialog: Option<ActiveDialog>,
     pub(crate) pending_post_open: Option<PendingPostOpen>,
     pub automation: automation_bridge::AutomationState,
+    pub(crate) sign_tracker: sign_tracker_host::SignTrackerHostState,
 }
 
 impl EditorApp {
@@ -289,6 +292,7 @@ impl EditorApp {
             last_open_dialog: None,
             pending_post_open: None,
             automation: automation_bridge::AutomationState::default(),
+            sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -362,6 +366,7 @@ impl EditorApp {
             last_open_dialog: None,
             pending_post_open: None,
             automation: automation_bridge::AutomationState::default(),
+            sign_tracker: sign_tracker_host::SignTrackerHostState::default(),
         };
         dialogs_exec::sync_properties_from_script(&mut app);
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
@@ -2011,6 +2016,18 @@ impl EditorApp {
                 self.shell.dialogs.template_diags = lint_script(self.shell.doc.script());
                 self.shell.dialogs.open = Some(ActiveDialog::TemplateDoctor);
             }
+            "automation/auto_leadin" => {
+                dialogs_exec::execute_auto_leadin(self)?;
+            }
+            "automation/clean_tags" => {
+                dialogs_exec::execute_clean_tags(self)?;
+            }
+            "automation/select_overlaps" => {
+                dialogs_exec::execute_select_overlaps(self);
+            }
+            "automation/strip_tags" => {
+                dialogs_exec::execute_strip_tags(self)?;
+            }
             "automation/template_doctor/fix_all" => {
                 let fixed = fix_all_safe(self.shell.doc.script());
                 if fixed.fixed_lines > 0 {
@@ -3071,6 +3088,7 @@ impl EditorApp {
         self.sync_spellcheck(active_idx, frame_now_ns);
         visual_tools_bridge::sync_video_overlay_from_doc(self);
         second_sub_bridge::sync_pre_show(self);
+        sign_tracker_host::poll_sign_tracker_job(self, Some(ui.ctx()));
         dialogs_exec::sync_dialog_on_open(self);
         let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
         let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);

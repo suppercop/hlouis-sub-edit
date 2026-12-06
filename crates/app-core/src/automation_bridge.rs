@@ -150,20 +150,22 @@ pub fn sync_ui_state(app: &mut EditorApp) {
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
 
-    app.shell
-        .dialogs
-        .automation_mgr
-        .sync(scripts, macros.clone(), dirs);
-
-    app.shell.automation_macros = macros
-        .into_iter()
+    let menu_entries: Vec<AutomationMenuEntry> = macros
+        .iter()
         .map(|m| AutomationMenuEntry {
-            macro_id: m.macro_id,
-            menu_path: m.name,
-            description: m.description,
+            macro_id: m.macro_id.clone(),
+            menu_path: m.name.clone(),
+            description: m.description.clone(),
             enabled: true,
+            is_bundled: scripts
+                .iter()
+                .any(|s| s.script_id == m.script_id && s.is_bundled),
         })
         .collect();
+
+    app.shell.dialogs.automation_mgr.sync(scripts, macros, dirs);
+
+    app.shell.automation_macros = menu_entries;
 }
 
 /// Called strictly on frames where the Automation menu popup is open (`lazy init + cached validation`).
@@ -213,6 +215,16 @@ pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool,
             }
             app.shell.dialogs.automation_mgr.status_msg = Some(msg.clone());
             app.notify_status(msg);
+            Ok(true)
+        }
+        "dialog/automation/open_folder" => {
+            ensure_loaded(app);
+            if let Some(dir) = app.automation.host.autoload_dirs().first().cloned() {
+                let _ = std::fs::create_dir_all(&dir);
+                let dir_str = dir.to_string_lossy().into_owned();
+                crate::file_menu::open_folder_in_explorer(&dir_str);
+                app.notify_status(format!("Opened autoload folder: {dir_str}"));
+            }
             Ok(true)
         }
         "dialog/automation/add" => {

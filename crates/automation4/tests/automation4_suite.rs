@@ -614,25 +614,71 @@ aegisub.register_macro("API/Test", "Test all APIs", run, validate)
 }
 
 #[test]
-fn bundled_examples_execute_cleanly_with_dialogs_and_validation() {
+fn bundled_scripts_use_hlouissub_author_and_default_autoload_excludes_appdata_user_dir() {
     let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), true);
+    if let Some(user_auto) = automation4::default_user_automation_dir() {
+        let user_autoload = user_auto.join("autoload");
+        assert!(
+            !host.autoload_dirs().contains(&user_autoload),
+            "default autoload dirs must not include AppData user directory: {:?}",
+            host.autoload_dirs()
+        );
+    }
+    if let Some(exe_auto) = automation4::default_exe_automation_dir() {
+        assert_eq!(host.autoload_dirs(), &[exe_auto.join("autoload")]);
+    }
+
     host.set_isolated_dirs(Vec::new(), Vec::new(), Vec::new());
     host.reload_all().expect("reload bundled");
-    assert_eq!(host.scripts().len(), 3);
-    assert_eq!(host.macros().len(), 3);
+    assert_eq!(host.scripts().len(), 11);
+    assert_eq!(host.macros().len(), 11);
+    for info in host.scripts() {
+        assert!(info.is_bundled);
+        assert_eq!(info.author, "HLouisSub");
+        assert_eq!(info.version, "1.0.0");
+        assert!(info.load_error.is_none());
+    }
 
-    let fade_id = host
-        .macros()
-        .iter()
-        .find(|m| m.name == "Examples/Add Fade...")
-        .expect("Add Fade macro")
-        .macro_id
-        .clone();
+    // External Lua script with interactive dialog + validation function still works end-to-end.
+    let tmp = TempDir::new().expect("tempdir");
+    let fade_lua = tmp.path().join("ext_fade.lua");
+    fs::write(
+        &fade_lua,
+        r#"
+script_name = "External Fade"
+script_author = "Tester"
+local function run_add_fade(subs, sel)
+    local cfg = {
+        { class = "intedit", name = "fade_in", x = 0, y = 0, width = 1, height = 1, value = 300 },
+        { class = "intedit", name = "fade_out", x = 1, y = 0, width = 1, height = 1, value = 300 },
+    }
+    local btn, res = aegisub.dialog.display(cfg, {"&Apply", "&Cancel"}, { ok = "&Apply", cancel = "&Cancel" })
+    if not btn then return end
+    local tag = string.format("{\\fad(%d,%d)}", res.fade_in or 0, res.fade_out or 0)
+    for _, idx in ipairs(sel) do
+        local line = subs[idx]
+        line.text = tag .. line.text
+        subs[idx] = line
+    end
+end
+aegisub.register_macro("Ext/Fade", "desc", run_add_fade, function(_, sel) return #sel > 0 end)
+"#,
+    )
+    .expect("write lua");
+
+    let mut ext_host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    ext_host.set_isolated_dirs(Vec::new(), Vec::new(), vec![fade_lua]);
+    ext_host.reload_all().expect("reload ext");
+    let fade_id = ext_host.macros()[0].macro_id.clone();
     let script = sample_script();
-    let val_empty = host.validate_all_macros(&script, &[], None);
-    assert_eq!(val_empty.get(&fade_id), Some(&false));
+    assert_eq!(
+        ext_host
+            .validate_all_macros(&script, &[], None)
+            .get(&fade_id),
+        Some(&false)
+    );
 
-    let s0 = host
+    let s0 = ext_host
         .start_macro(&fade_id, &script, &[1], Some(1), MacroRunContext::default())
         .expect("start fade");
     let (s1, step1) = s0.step_initial().expect("dialog");
@@ -644,7 +690,6 @@ fn bundled_examples_execute_cleanly_with_dialogs_and_validation() {
     let mut vals = HashMap::new();
     vals.insert("fade_in".to_owned(), LuaDialogValue::Int(250));
     vals.insert("fade_out".to_owned(), LuaDialogValue::Int(500));
-    vals.insert("skip_comments".to_owned(), LuaDialogValue::Bool(true));
 
     let (_, done) = s1
         .expect("session")

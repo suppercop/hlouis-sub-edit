@@ -13,8 +13,9 @@ use i18n_catalog::Catalog;
 use theme::Palette;
 
 use crate::DialogAction;
+use crate::properties_help::HelpTopic;
 
-/// Host-mirrored UI state for `Automation -> Automation...` ([`crate::ActiveDialog::AutomationManager`]).
+/// Host-mirrored UI state for `Automation -> Automation Manager` ([`crate::ActiveDialog::AutomationManager`]).
 #[derive(Debug, Clone, Default)]
 pub struct AutomationManagerUiState {
     pub scripts: Vec<AutomationScriptInfo>,
@@ -180,109 +181,168 @@ pub fn show_automation_manager(
     palette: &Palette,
     catalog: &Catalog,
 ) -> Option<DialogAction> {
+    const CONTENT_W: f32 = 600.0;
+    const INNER_W: f32 = CONTENT_W - 16.0;
     let mut action: Option<DialogAction> = None;
     let selected_info = state.selected_script.and_then(|i| state.scripts.get(i));
     let can_remove = selected_info.is_some_and(|s| !s.is_bundled && !s.is_autoload);
     let can_reload = selected_info.is_some();
     let selected_id = selected_info.map(|s| s.script_id.clone());
 
-    ui.horizontal_wrapped(|ui| {
-        if ui_theme::dialog_button(
-            ui,
-            catalog.get("dlg-auto-mgr-add").unwrap_or("Add..."),
-            false,
-        )
-        .clicked()
-        {
-            action = Some(DialogAction::AutomationAddScript);
-        }
-        if ui_theme::dialog_button_enabled(
-            ui,
-            can_remove,
-            catalog.get("dlg-auto-mgr-remove").unwrap_or("Remove"),
-            false,
-        )
-        .clicked()
-            && let Some(id) = selected_id.clone()
-        {
-            action = Some(DialogAction::AutomationRemoveScript(id));
-        }
-        if ui_theme::dialog_button_enabled(
-            ui,
-            can_reload,
-            catalog.get("dlg-auto-mgr-reload").unwrap_or("Reload"),
-            false,
-        )
-        .clicked()
-            && let Some(id) = selected_id.clone()
-        {
-            action = Some(DialogAction::AutomationReloadScript(id));
-        }
-        if ui_theme::dialog_button(
-            ui,
-            catalog
-                .get("dlg-auto-mgr-reload-all")
-                .unwrap_or("Reload All"),
-            false,
-        )
-        .clicked()
-        {
-            action = Some(DialogAction::AutomationReloadAll);
-        }
-    });
-    ui.add_space(4.0);
+    ui.vertical(|ui| {
+        ui.set_min_width(CONTENT_W);
+        ui.set_max_width(CONTENT_W);
 
-    ui_theme::titled_group_box(
-        ui,
-        catalog
-            .get("dlg-auto-mgr-scripts")
-            .unwrap_or("Loaded Scripts"),
-        |ui| {
-            render_scripts_table(ui, state, palette, catalog);
-        },
-    );
-    ui.add_space(4.0);
-
-    render_script_details(ui, state, palette, catalog);
-
-    if !state.autoload_dirs.is_empty() {
-        ui.add_space(4.0);
         ui_theme::titled_group_box(
             ui,
             catalog
-                .get("dlg-auto-mgr-autoload")
-                .unwrap_or("Autoload Folders"),
+                .get("dlg-auto-mgr-scripts")
+                .unwrap_or("Loaded Scripts"),
             |ui| {
-                for dir in &state.autoload_dirs {
-                    ui.label(
-                        RichText::new(dir)
-                            .small()
-                            .color(ui_theme::rgba(palette.text_secondary)),
-                    );
-                }
+                ui.set_min_width(INNER_W);
+                ui.set_max_width(INNER_W);
+                render_scripts_table(ui, state, INNER_W, palette, catalog);
             },
         );
-    }
+        ui.add_space(6.0);
 
-    if let Some(status) = &state.status_msg {
-        ui.add_space(2.0);
-        ui.label(
-            RichText::new(status)
-                .small()
-                .color(ui_theme::rgba(palette.focus_ring)),
+        ui.horizontal_wrapped(|ui| {
+            if ui_theme::dialog_button(
+                ui,
+                catalog.get("dlg-auto-mgr-add").unwrap_or("Add..."),
+                false,
+            )
+            .clicked()
+            {
+                action = Some(DialogAction::AutomationAddScript);
+            }
+            if ui_theme::dialog_button_enabled(
+                ui,
+                can_remove,
+                catalog.get("dlg-auto-mgr-remove").unwrap_or("Remove"),
+                false,
+            )
+            .clicked()
+                && let Some(id) = selected_id.clone()
+            {
+                action = Some(DialogAction::AutomationRemoveScript(id));
+            }
+            if ui_theme::dialog_button_enabled(
+                ui,
+                can_reload,
+                catalog.get("dlg-auto-mgr-reload").unwrap_or("Reload"),
+                false,
+            )
+            .clicked()
+                && let Some(id) = selected_id.clone()
+            {
+                action = Some(DialogAction::AutomationReloadScript(id));
+            }
+            if ui_theme::dialog_button(
+                ui,
+                catalog
+                    .get("dlg-auto-mgr-reload-all")
+                    .unwrap_or("Reload All"),
+                false,
+            )
+            .clicked()
+            {
+                action = Some(DialogAction::AutomationReloadAll);
+            }
+        });
+        ui.add_space(6.0);
+
+        render_script_details(ui, state, INNER_W, palette, catalog);
+        ui.add_space(6.0);
+
+        if let Some(act) = render_autoload_folder_group(ui, state, INNER_W, palette, catalog) {
+            action = Some(act);
+        }
+
+        if let Some(status) = &state.status_msg {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(status)
+                    .small()
+                    .color(ui_theme::rgba(palette.focus_ring)),
+            );
+        }
+
+        let help_lbl = catalog.get("btn-help").unwrap_or("Help");
+        let close_lbl = catalog.get("btn-close").unwrap_or("Close");
+        let [help_c, close_c] = ui_theme::dialog_footer_buttons(
+            ui,
+            [(help_lbl, true, false), (close_lbl, true, false)],
         );
-    }
+        if help_c {
+            action = Some(DialogAction::OpenHelp(HelpTopic::Automation));
+        } else if close_c {
+            action = Some(DialogAction::Close);
+        }
+    });
+    action
+}
 
-    let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-    if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
-        action = Some(DialogAction::Close);
-    }
+fn render_autoload_folder_group(
+    ui: &mut Ui,
+    state: &AutomationManagerUiState,
+    inner_w: f32,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> Option<DialogAction> {
+    let mut action = None;
+    ui_theme::titled_group_box(
+        ui,
+        catalog
+            .get("dlg-auto-mgr-autoload")
+            .unwrap_or("Autoload Folder"),
+        |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            let dir_str = state.autoload_dirs.first().map_or("-", String::as_str);
+            let open_lbl = catalog
+                .get("dlg-auto-mgr-open-folder")
+                .unwrap_or("Open Folder");
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 24.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if ui_theme::dialog_button_enabled(
+                        ui,
+                        !state.autoload_dirs.is_empty(),
+                        open_lbl,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        action = Some(DialogAction::AutomationOpenAutoloadFolder);
+                    }
+                    let rem_w = ui.available_width().max(40.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rem_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(dir_str)
+                                        .small()
+                                        .color(ui_theme::rgba(palette.text_secondary)),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                },
+            );
+        },
+    );
     action
 }
 
 fn render_scripts_table(
     ui: &mut Ui,
     state: &mut AutomationManagerUiState,
+    inner_w: f32,
     palette: &Palette,
     catalog: &Catalog,
 ) {
@@ -299,9 +359,10 @@ fn render_scripts_table(
         .unwrap_or("Manual");
 
     ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+        ui.set_min_width((inner_w - 8.0).max(120.0));
         ScrollArea::vertical()
             .id_salt("automation_scripts_scroll")
-            .max_height(145.0)
+            .max_height(135.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 egui::Grid::new("automation_scripts_grid")
@@ -353,6 +414,7 @@ fn render_scripts_table(
 fn render_script_details(
     ui: &mut Ui,
     state: &AutomationManagerUiState,
+    inner_w: f32,
     palette: &Palette,
     catalog: &Catalog,
 ) {
@@ -362,6 +424,8 @@ fn render_script_details(
             .get("dlg-auto-mgr-macros")
             .unwrap_or("Registered Macros"),
         |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             let Some(script) = state.selected_script.and_then(|i| state.scripts.get(i)) else {
                 ui.label(
                     RichText::new(
@@ -887,9 +951,21 @@ mod tests {
         h.get_by_label("Remove").click();
         h.run();
 
+        assert!(h.query_by_label("Autoload Folder").is_some());
+        assert!(h.query_by_label("Open Folder").is_some());
+        assert!(h.query_by_label("Help").is_some());
+        assert!(h.query_by_label("Close").is_some());
+
+        h.get_by_label("Open Folder").click();
+        h.run();
+        h.get_by_label("Help").click();
+        h.run();
+
         let actions = &state.borrow().2;
         assert!(actions.contains(&DialogAction::AutomationAddScript));
         assert!(actions.contains(&DialogAction::AutomationRemoveScript("manual:2".to_owned())));
+        assert!(actions.contains(&DialogAction::AutomationOpenAutoloadFolder));
+        assert!(actions.contains(&DialogAction::OpenHelp(HelpTopic::Automation)));
     }
 
     fn make_ctrl(

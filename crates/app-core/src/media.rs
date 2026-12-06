@@ -99,6 +99,14 @@ pub struct VideoTechDetails {
     pub color_primaries_transfer: String,
 }
 
+/// Background-thread raw unsubtitled RGBA8 frame decoder for tracking & blur sampling.
+pub trait RawFrameSource: Send {
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
+    fn frame_count(&self) -> u32;
+    fn read_raw_rgba_frame(&mut self, frame: u32, out_rgba: &mut Vec<u8>) -> bool;
+}
+
 pub trait VideoProvider {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
@@ -199,6 +207,11 @@ pub trait VideoProvider {
     }
     /// Optional fallback frame source for low-priority background scene detection.
     fn scene_detect_source(&self) -> Option<Box<dyn crate::scene_detection::SceneFrameSource>> {
+        None
+    }
+    /// Optional raw unsubtitled RGBA8 frame source for sign tracking and video blur sampling
+    /// (works even when live preview uses GPU YUV upload).
+    fn raw_frame_source(&self) -> Option<Box<dyn RawFrameSource>> {
         None
     }
     /// Optional content-addressed cache key for scene detection (overrides file hashing for synthetic videos).
@@ -681,6 +694,42 @@ impl VideoProvider for DummyVideoProvider {
     fn scene_cache_key(&self) -> Option<String> {
         self.custom_cache_key.clone()
     }
+    fn raw_frame_source(&self) -> Option<Box<dyn RawFrameSource>> {
+        Some(Box::new(DummyRawRgbaSource {
+            width: self.width,
+            height: self.height,
+            frame_count: self.frame_count,
+            ring: self.ring.clone(),
+        }))
+    }
+}
+
+struct DummyRawRgbaSource {
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    ring: Vec<Vec<u8>>,
+}
+
+impl RawFrameSource for DummyRawRgbaSource {
+    fn width(&self) -> u32 {
+        self.width
+    }
+    fn height(&self) -> u32 {
+        self.height
+    }
+    fn frame_count(&self) -> u32 {
+        self.frame_count
+    }
+    fn read_raw_rgba_frame(&mut self, frame: u32, out_rgba: &mut Vec<u8>) -> bool {
+        if frame >= self.frame_count || self.ring.is_empty() {
+            return false;
+        }
+        let idx = (frame as usize) % self.ring.len();
+        out_rgba.clear();
+        out_rgba.extend_from_slice(&self.ring[idx]);
+        true
+    }
 }
 
 struct DummySceneSource {
@@ -899,6 +948,15 @@ impl VideoProvider for ConfiguredDummyVideoProvider {
 
     fn needs_host_subtitle_compositing(&self) -> bool {
         true
+    }
+
+    fn raw_frame_source(&self) -> Option<Box<dyn RawFrameSource>> {
+        Some(Box::new(DummyRawRgbaSource {
+            width: self.config.width,
+            height: self.config.height,
+            frame_count: self.config.frame_count,
+            ring: vec![self.base_rgba.clone()],
+        }))
     }
 
     fn composite_subtitles_with(

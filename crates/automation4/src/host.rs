@@ -713,10 +713,6 @@ impl AutomationHost {
             clipboard: Arc::new(Mutex::new(String::new())),
             validation_cache: HashMap::new(),
         };
-        if let Some(user_dir) = default_user_automation_dir() {
-            host.autoload_dirs.push(user_dir.join("autoload"));
-            host.include_dirs.push(user_dir.join("include"));
-        }
         if let Some(exe_dir) = default_exe_automation_dir() {
             host.autoload_dirs.push(exe_dir.join("autoload"));
             host.include_dirs.push(exe_dir.join("include"));
@@ -752,10 +748,6 @@ impl AutomationHost {
     ) {
         self.autoload_dirs.clear();
         self.include_dirs.clear();
-        if let Some(user_dir) = default_user_automation_dir() {
-            self.autoload_dirs.push(user_dir.join("autoload"));
-            self.include_dirs.push(user_dir.join("include"));
-        }
         if let Some(exe_dir) = default_exe_automation_dir() {
             self.autoload_dirs.push(exe_dir.join("autoload"));
             self.include_dirs.push(exe_dir.join("include"));

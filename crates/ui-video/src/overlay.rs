@@ -653,6 +653,12 @@ pub(crate) fn handle_video_canvas_interaction(
         )
     });
 
+    if state.tracker_overlay.is_some()
+        && let Some(act) = handle_tracker_quad_interaction(resp, press_origin, video_rect, state)
+    {
+        return Some(act);
+    }
+
     match state.active_tool {
         ActiveVisualTool::Cross => {
             if resp.double_clicked()
@@ -2001,6 +2007,9 @@ pub(crate) fn paint_visual_overlay_impl(
         paint_overscan_mask(painter, video_rect, palette, inv_ppp);
     }
     paint_script_guides(painter, video_rect, state, palette, inv_ppp);
+    if state.tracker_overlay.is_some() {
+        paint_tracker_quad_overlay(painter, video_rect, state, palette, inv_ppp);
+    }
 
     match state.active_tool {
         ActiveVisualTool::Cross => {
@@ -2350,5 +2359,140 @@ pub(crate) fn paint_visual_overlay_impl(
                 painter.circle_filled(*p, r, handle_col);
             }
         }
+    }
+}
+
+fn point_in_quad_screen(p: Pos2, qs: [Pos2; 4]) -> bool {
+    let mut pos_sign = false;
+    let mut neg_sign = false;
+    for i in 0..4 {
+        let a = qs[i];
+        let b = qs[(i + 1) % 4];
+        let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if cross > 1e-3 {
+            pos_sign = true;
+        } else if cross < -1e-3 {
+            neg_sign = true;
+        }
+    }
+    !(pos_sign && neg_sign)
+}
+
+fn handle_tracker_quad_interaction(
+    resp: &Response,
+    press_origin: Option<Pos2>,
+    video_rect: Rect,
+    state: &mut VideoPanelState,
+) -> Option<VideoPanelAction> {
+    let mut ov = state.tracker_overlay?;
+    let aligned = display_aligned_to_rect(&state.display, video_rect);
+    let vw = state.display.video_w.max(1.0);
+    let vh = state.display.video_h.max(1.0);
+    let mut action = None;
+
+    if resp.drag_started()
+        && let Some(cur) = resp.interact_pointer_pos()
+    {
+        let pos = press_origin.unwrap_or(cur);
+        let qs: [Pos2; 4] = std::array::from_fn(|i| {
+            let sp = aligned.video_to_screen(V2::new(ov.quad[i][0], ov.quad[i][1]));
+            Pos2::new(sp.x as f32, sp.y as f32)
+        });
+        let mut hit = None;
+        for (i, &c) in qs.iter().enumerate() {
+            if pos.distance(c) <= 12.0 {
+                hit = Some(i);
+                break;
+            }
+        }
+        if hit.is_none() && point_in_quad_screen(pos, qs) {
+            hit = Some(4);
+        }
+        state.tracker_drag_idx = hit;
+        let vp = aligned.screen_to_video(V2::new(f64::from(pos.x), f64::from(pos.y)));
+        state.tracker_drag_last_video = Some([vp.x, vp.y]);
+    }
+
+    if resp.dragged()
+        && let Some(drag_idx) = state.tracker_drag_idx
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let vp = aligned.screen_to_video(V2::new(f64::from(pos.x), f64::from(pos.y)));
+        let vx = vp.x.clamp(0.0, vw);
+        let vy = vp.y.clamp(0.0, vh);
+        if drag_idx < 4 {
+            ov.quad[drag_idx] = [vx, vy];
+        } else if let Some([lx, ly]) = state.tracker_drag_last_video {
+            let dx = vx - lx;
+            let dy = vy - ly;
+            for pt in &mut ov.quad {
+                pt[0] = (pt[0] + dx).clamp(0.0, vw);
+                pt[1] = (pt[1] + dy).clamp(0.0, vh);
+            }
+        }
+        state.tracker_drag_last_video = Some([vx, vy]);
+        ov.confidence_tier = None;
+        state.tracker_overlay = Some(ov);
+        action = Some(VideoPanelAction::SignTrackerQuadEdited);
+    }
+
+    if resp.drag_stopped() && state.tracker_drag_idx.is_some() {
+        state.tracker_drag_idx = None;
+        state.tracker_drag_last_video = None;
+    }
+
+    action
+}
+
+fn paint_tracker_quad_overlay(
+    painter: &egui::Painter,
+    video_rect: Rect,
+    state: &VideoPanelState,
+    palette: &Palette,
+    inv_ppp: f32,
+) {
+    let Some(ov) = state.tracker_overlay else {
+        return;
+    };
+    let aligned = display_aligned_to_rect(&state.display, video_rect);
+    let qs: [Pos2; 4] = std::array::from_fn(|i| {
+        let sp = aligned.video_to_screen(V2::new(ov.quad[i][0], ov.quad[i][1]));
+        Pos2::new(sp.x as f32, sp.y as f32)
+    });
+    let col = match ov.confidence_tier {
+        Some(0) => rgba(palette.grid_cps_ok),
+        Some(1) => rgba(palette.warning),
+        Some(2) => rgba(palette.error),
+        _ => rgba(palette.focus_ring),
+    };
+    let mut fill_mesh = Mesh::default();
+    let fill_col = with_alpha(col, 24);
+    for p in qs {
+        fill_mesh.vertices.push(egui::epaint::Vertex {
+            pos: p,
+            uv: egui::epaint::WHITE_UV,
+            color: fill_col,
+        });
+    }
+    fill_mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(fill_mesh));
+
+    let edge_stroke = Stroke::new(1.75 * inv_ppp, col);
+    for i in 0..4 {
+        painter.line_segment([qs[i], qs[(i + 1) % 4]], edge_stroke);
+    }
+    for (i, &p) in qs.iter().enumerate() {
+        let r = if state.tracker_drag_idx == Some(i) {
+            5.5
+        } else {
+            4.2
+        };
+        painter.rect_filled(Rect::from_center_size(p, Vec2::splat(r * 2.0)), 1.5, col);
+        painter.rect_stroke(
+            Rect::from_center_size(p, Vec2::splat(r * 2.0)),
+            1.5,
+            Stroke::new(1.0 * inv_ppp, rgba(palette.text_primary)),
+            egui::StrokeKind::Inside,
+        );
     }
 }

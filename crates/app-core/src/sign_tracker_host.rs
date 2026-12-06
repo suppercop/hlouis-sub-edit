@@ -1,0 +1,879 @@
+//! Background runner, manual keyframe inspection/correction, rectified thumbnail preview,
+//! After Effects / Mocha data applier, and region blur sampler wiring `visual_tools` into `EditorApp`.
+
+use crate::{AppError, EditorApp};
+use ass_core::{RawOverrideItem, ScriptFile, scan_override_block};
+use document::CommitType;
+use keyframes::TimeType;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use ui_dialogs::{TrackedPoseRow, TrackerConfidenceTier, TrackerMotionMode, TrackerProfileKind};
+use ui_video::visual_tools::{
+    FrameConfidence, MotionApplyOptions, SignExportConfig, SignMaskConfig, SignTrackConfig,
+    SignTrackerSession, TrackModel, TrackProfile, TrackedFramePose, Vec2 as VtVec2,
+    apply_motion_data_to_script, apply_sign_track_to_script, estimate_region_blur_sigma,
+    export_after_effects_keyframe_data, parse_motion_data, rectify_quad_rgba,
+};
+
+pub(crate) struct SignTrackerJob {
+    pub(crate) progress_done: Arc<AtomicU32>,
+    pub(crate) total: u32,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) rx: mpsc::Receiver<Result<SignTrackJobOutcome, String>>,
+    pub(crate) join_handle: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct SignTrackJobOutcome {
+    pub(crate) poses: Vec<TrackedFramePose>,
+    pub(crate) forward_session: SignTrackerSession,
+    pub(crate) anchor_frame: u32,
+    pub(crate) anchor_rgba: (Vec<u8>, u32, u32),
+    pub(crate) frame_times_ms: Vec<(u32, i64, i64)>,
+    pub(crate) verify_thumb: (u32, u32, Vec<u8>),
+}
+
+/// Host-side session state for `Automation -> Motion Data Tracker`.
+#[derive(Default)]
+pub(crate) struct SignTrackerHostState {
+    pub(crate) active_job: Option<SignTrackerJob>,
+    pub(crate) forward_session: Option<SignTrackerSession>,
+    pub(crate) anchor_frame: u32,
+    pub(crate) anchor_rgba: Option<(Vec<u8>, u32, u32)>,
+    pub(crate) frame_times_ms: Vec<(u32, i64, i64)>,
+}
+
+#[inline]
+const fn to_vt_model(m: TrackerMotionMode) -> TrackModel {
+    match m {
+        TrackerMotionMode::Translation => TrackModel::Translation,
+        TrackerMotionMode::SimilarityScaleRotate => TrackModel::SimilarityScaleRotate,
+        TrackerMotionMode::PerspectiveQuad => TrackModel::PerspectiveQuad,
+    }
+}
+
+#[inline]
+const fn to_vt_profile(p: TrackerProfileKind) -> TrackProfile {
+    match p {
+        TrackerProfileKind::StaticSign => TrackProfile::StaticSign,
+        TrackerProfileKind::SmoothPan => TrackProfile::SmoothPan,
+        TrackerProfileKind::FastMotion => TrackProfile::FastMotion,
+        TrackerProfileKind::FadeTolerant => TrackProfile::FadeTolerant,
+    }
+}
+
+#[inline]
+fn to_vt_quad(q: [[f64; 2]; 4]) -> [VtVec2; 4] {
+    [
+        VtVec2::new(q[0][0], q[0][1]),
+        VtVec2::new(q[1][0], q[1][1]),
+        VtVec2::new(q[2][0], q[2][1]),
+        VtVec2::new(q[3][0], q[3][1]),
+    ]
+}
+
+#[inline]
+fn from_vt_quad(q: [VtVec2; 4]) -> [[f64; 2]; 4] {
+    [
+        [q[0].x, q[0].y],
+        [q[1].x, q[1].y],
+        [q[2].x, q[2].y],
+        [q[3].x, q[3].y],
+    ]
+}
+
+#[inline]
+fn pose_to_ui_row(p: TrackedFramePose) -> TrackedPoseRow {
+    let confidence = match p.confidence {
+        FrameConfidence::Tracked(sc) => TrackerConfidenceTier::Tracked(sc),
+        FrameConfidence::Estimated(sc) => TrackerConfidenceTier::Estimated(sc),
+        FrameConfidence::Occluded => TrackerConfidenceTier::Occluded,
+    };
+    TrackedPoseRow {
+        frame: p.frame,
+        time_ms: p.time_ms,
+        quad: from_vt_quad(p.quad),
+        center: [p.center.x, p.center.y],
+        scale_x: p.scale_x,
+        scale_y: p.scale_y,
+        rotation_deg: p.rotation_deg,
+        confidence,
+    }
+}
+
+#[inline]
+fn ui_row_to_pose(r: TrackedPoseRow) -> TrackedFramePose {
+    let confidence = match r.confidence {
+        TrackerConfidenceTier::Tracked(sc) => FrameConfidence::Tracked(sc),
+        TrackerConfidenceTier::Estimated(sc) => FrameConfidence::Estimated(sc),
+        TrackerConfidenceTier::Occluded => FrameConfidence::Occluded,
+    };
+    TrackedFramePose {
+        frame: r.frame,
+        time_ms: r.time_ms,
+        quad: to_vt_quad(r.quad),
+        center: VtVec2::new(r.center[0], r.center[1]),
+        scale_x: r.scale_x,
+        scale_y: r.scale_y,
+        rotation_deg: r.rotation_deg,
+        confidence,
+    }
+}
+
+/// Captures raw unsubtitled RGBA8 pixels `(rgba, width, height)` for `frame`, supporting
+/// dummy buffers, software frames, and GPU-accelerated `BestSource`/`FFMS2` streams.
+pub(crate) fn capture_raw_frame_rgba(app: &EditorApp, frame: u32) -> Option<(Vec<u8>, u32, u32)> {
+    let w = app.video.width();
+    let h = app.video.height();
+    if w == 0 || h == 0 || app.shell.playback.is_none() {
+        return None;
+    }
+    if let Some(raw) = app.video.raw_frame_rgba(frame) {
+        return Some((raw.to_vec(), w, h));
+    }
+    if let Some(mut src) = app.video.raw_frame_source() {
+        let mut buf = Vec::new();
+        if src.read_raw_rgba_frame(frame, &mut buf) && !buf.is_empty() {
+            return Some((buf, w, h));
+        }
+    }
+    app.video.frame_rgba(frame).map(|s| (s.to_vec(), w, h))
+}
+
+fn script_play_res(script: &ScriptFile, fallback_w: f64, fallback_h: f64) -> (f64, f64) {
+    let info = script.script_info();
+    let parse_dim = |k: &str, fb: f64| -> f64 {
+        info.and_then(|s| s.get(k))
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(fb)
+    };
+    (
+        parse_dim("PlayResX", fallback_w.max(384.0)),
+        parse_dim("PlayResY", fallback_h.max(288.0)),
+    )
+}
+
+fn parse_clip_bounds_in_script(text: &str) -> Option<[f64; 4]> {
+    let mut found: Option<[f64; 4]> = None;
+    let mut i = 0usize;
+    while let Some(rel_open) = text[i..].find('{') {
+        let open = i + rel_open;
+        let (after, _) = scan_override_block(text, open + 1, |item| {
+            if let RawOverrideItem::Tag { name, raw_args } = item
+                && (name == "clip" || name == "iclip")
+            {
+                let inner = raw_args
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')');
+                let nums: Vec<f64> = inner
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<f64>().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    let x0 = nums[0].min(nums[2]);
+                    let y0 = nums[1].min(nums[3]);
+                    let x1 = nums[0].max(nums[2]);
+                    let y1 = nums[1].max(nums[3]);
+                    if x1 > x0 + 2.0 && y1 > y0 + 2.0 {
+                        found = Some([x0, y0, x1, y1]);
+                    }
+                }
+            }
+        });
+        i = after;
+    }
+    found
+}
+
+fn parse_pos_in_script(text: &str) -> Option<[f64; 2]> {
+    let mut found = None;
+    let mut i = 0usize;
+    while let Some(rel_open) = text[i..].find('{') {
+        let open = i + rel_open;
+        let (after, _) = scan_override_block(text, open + 1, |item| {
+            if let RawOverrideItem::Tag { name, raw_args } = item
+                && name == "pos"
+            {
+                let inner = raw_args
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')');
+                let mut parts = inner.split(',');
+                if let (Some(x), Some(y)) = (
+                    parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+                    parts.next().and_then(|s| s.trim().parse::<f64>().ok()),
+                ) {
+                    found = Some([x, y]);
+                }
+            }
+        });
+        i = after;
+    }
+    found
+}
+
+fn compute_selection_quad_in_video(app: &EditorApp) -> [[f64; 2]; 4] {
+    let vw = f64::from(app.video.width().max(1));
+    let vh = f64::from(app.video.height().max(1));
+    let script = app.shell.doc.script();
+    let (rx, ry) = script_play_res(script, vw, vh);
+    let sx = vw / rx;
+    let sy = vh / ry;
+
+    let active_ev = app
+        .shell
+        .doc
+        .active_line()
+        .and_then(|idx| script.events_section()?.get_event(idx));
+    if let Some(ev) = active_ev {
+        if let Some([x0, y0, x1, y1]) = parse_clip_bounds_in_script(ev.text()) {
+            return [
+                [x0 * sx, y0 * sy],
+                [x1 * sx, y0 * sy],
+                [x1 * sx, y1 * sy],
+                [x0 * sx, y1 * sy],
+            ];
+        }
+        if let Some([px, py]) = parse_pos_in_script(ev.text()) {
+            let cx = (px * sx).clamp(24.0, (vw - 24.0).max(24.0));
+            let cy = (py * sy).clamp(16.0, (vh - 16.0).max(16.0));
+            let hw = (vw * 0.14).clamp(16.0, vw * 0.45);
+            let hh = (vh * 0.10).clamp(12.0, vh * 0.45);
+            return [
+                [(cx - hw).max(0.0), (cy - hh).max(0.0)],
+                [(cx + hw).min(vw), (cy - hh).max(0.0)],
+                [(cx + hw).min(vw), (cy + hh).min(vh)],
+                [(cx - hw).max(0.0), (cy + hh).min(vh)],
+            ];
+        }
+    }
+    [
+        [vw * 0.25, vh * 0.25],
+        [vw * 0.75, vh * 0.25],
+        [vw * 0.75, vh * 0.75],
+        [vw * 0.25, vh * 0.75],
+    ]
+}
+
+fn quad_bbox_valid(q: [[f64; 2]; 4], vw: f64, vh: f64) -> bool {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for [x, y] in q {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    max_x - min_x >= 4.0 && max_y - min_y >= 4.0 && max_x <= vw + 1.0 && max_y <= vh + 1.0
+}
+
+pub(crate) fn sync_motion_tracker_on_open(app: &mut EditorApp) {
+    let has_vid = app.shell.playback.is_some() && app.video.width() > 0 && app.video.height() > 0;
+    app.shell.dialogs.video_loaded = has_vid;
+    let total = app.video.frame_count();
+    let max_f = total.saturating_sub(1);
+    let cur = app
+        .shell
+        .playback
+        .as_ref()
+        .map_or(0, playback::PlaybackController::current_frame)
+        .min(max_f);
+    let tc = app.active_video_timecodes();
+    let active_span = app
+        .shell
+        .doc
+        .active_line()
+        .and_then(|idx| app.shell.doc.script().events_section()?.get_event(idx))
+        .map(|ev| {
+            let f0 = tc
+                .time_ms_to_frame(i64::from(ev.start().as_cs()) * 10, TimeType::Start)
+                .min(max_f);
+            let f1 = tc
+                .time_ms_to_frame(i64::from(ev.end().as_cs()) * 10, TimeType::End)
+                .min(max_f)
+                .max(f0);
+            (f0, f1)
+        });
+    let default_quad = compute_selection_quad_in_video(app);
+    let vw = f64::from(app.video.width().max(1));
+    let vh = f64::from(app.video.height().max(1));
+    let mt = &mut app.shell.dialogs.motion_tracker;
+    mt.total_frames = total;
+    mt.current_frame = cur;
+    if let Some((f0, f1)) = active_span {
+        mt.start_frame = f0;
+        mt.end_frame = f1;
+        mt.ref_frame = cur.clamp(f0, f1);
+    } else if has_vid {
+        mt.start_frame = 0;
+        mt.end_frame = max_f;
+        mt.ref_frame = cur;
+    }
+    if mt.tracked_poses.is_empty() && (!quad_bbox_valid(mt.region_quad, vw, vh) || has_vid) {
+        mt.region_quad = default_quad;
+    }
+}
+
+pub(crate) fn set_region_from_selection(app: &mut EditorApp) {
+    let q = compute_selection_quad_in_video(app);
+    app.shell.dialogs.motion_tracker.region_quad = q;
+    let msg = "Updated tracker quad from selected subtitle bounds / \\clip.";
+    app.shell.dialogs.motion_tracker.status_msg = Some(msg.to_owned());
+    app.notify_status(msg);
+}
+
+pub(crate) fn estimate_blur_for_app(app: &mut EditorApp) -> Result<(), AppError> {
+    let frame = app
+        .shell
+        .playback
+        .as_ref()
+        .map_or(0, playback::PlaybackController::current_frame);
+    let (rgba, w, h) = capture_raw_frame_rgba(app, frame)
+        .ok_or_else(|| AppError::Media("current video frame is not available".to_owned()))?;
+    let vw = f64::from(w.max(1));
+    let vh = f64::from(h.max(1));
+    let raw_quad = if quad_bbox_valid(app.shell.dialogs.motion_tracker.region_quad, vw, vh) {
+        app.shell.dialogs.motion_tracker.region_quad
+    } else {
+        compute_selection_quad_in_video(app)
+    };
+    let sigma = estimate_region_blur_sigma(&rgba, w, h, to_vt_quad(raw_quad));
+    app.shell.dialogs.blur_sampled_sigma = Some(sigma);
+    app.shell.dialogs.blur_glow.core_blur = sigma;
+    app.shell.dialogs.blur_glow.border_blur = (sigma * 1.25).clamp(0.4, 8.0);
+    let s_str = format!("{sigma:.2}");
+    let mut msg = String::new();
+    if !app
+        .shell
+        .catalog
+        .format_into("dlg-auto-blur-sampled-hint", &[("sigma", &s_str)], &mut msg)
+    {
+        msg = format!("Estimated video blur sigma: {s_str}");
+    }
+    app.notify_status(msg);
+    Ok(())
+}
+
+pub(crate) fn start_sign_tracker_job(app: &mut EditorApp) -> Result<(), AppError> {
+    if let Some(prev) = app.sign_tracker.active_job.take() {
+        prev.cancel.store(true, Ordering::Relaxed);
+    }
+    if app.shell.playback.is_none() || app.video.width() == 0 || app.video.height() == 0 {
+        return Err(AppError::Media("Load a video before tracking.".to_owned()));
+    }
+    let frame_count = app.video.frame_count();
+    let max_f = frame_count.saturating_sub(1);
+    let (start, end, anchor, anchor_quad, model, profile) = {
+        let mt = &app.shell.dialogs.motion_tracker;
+        let start = mt.start_frame.min(max_f);
+        let end = mt.end_frame.min(max_f).max(start);
+        let anchor = mt.ref_frame.clamp(start, end);
+        (
+            start,
+            end,
+            anchor,
+            to_vt_quad(mt.region_quad),
+            mt.model_kind(),
+            mt.profile,
+        )
+    };
+    let total = (end - start).saturating_add(1);
+    let cfg = SignTrackConfig {
+        model: to_vt_model(model),
+        profile: to_vt_profile(profile),
+        ..SignTrackConfig::default()
+    };
+
+    let mut raw_source = app
+        .video
+        .raw_frame_source()
+        .ok_or_else(|| AppError::Media("raw video frames unavailable for tracking".to_owned()))?;
+    let w = raw_source.width();
+    let h = raw_source.height();
+
+    let tc = app.active_video_timecodes();
+    let mut frame_times_ms = Vec::with_capacity(total as usize);
+    for f in start..=end {
+        let st_ms = tc.frame_to_time_ms(f, TimeType::Exact);
+        let nx_ms = tc
+            .frame_to_time_ms(f.saturating_add(1), TimeType::Exact)
+            .max(st_ms + 1);
+        frame_times_ms.push((f, st_ms, nx_ms));
+    }
+
+    let progress_done = Arc::new(AtomicU32::new(0));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let p_clone = Arc::clone(&progress_done);
+    let c_clone = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel();
+
+    let join = std::thread::Builder::new()
+        .name("hlouis-sign-tracker".to_owned())
+        .spawn(move || {
+            let outcome = run_tracker_worker(
+                raw_source.as_mut(),
+                w,
+                h,
+                start,
+                end,
+                anchor,
+                anchor_quad,
+                cfg,
+                &frame_times_ms,
+                &p_clone,
+                &c_clone,
+            );
+            let _ = tx.send(outcome);
+        })
+        .map_err(|e| AppError::Media(e.to_string()))?;
+
+    let mt = &mut app.shell.dialogs.motion_tracker;
+    mt.start_frame = start;
+    mt.end_frame = end;
+    mt.ref_frame = anchor;
+    mt.tracking_active = true;
+    mt.progress_done = 0;
+    mt.progress_total = total;
+    mt.tracked_poses.clear();
+    mt.status_msg = Some(format!("Tracking frames {start}..{end}..."));
+    app.sign_tracker.active_job = Some(SignTrackerJob {
+        progress_done,
+        total,
+        cancel,
+        rx,
+        join_handle: Some(join),
+    });
+    Ok(())
+}
+
+trait TrackerUiExt {
+    fn model_kind(&self) -> TrackerMotionMode;
+}
+
+impl TrackerUiExt for ui_dialogs::MotionTrackerUiState {
+    fn model_kind(&self) -> TrackerMotionMode {
+        self.motion_mode
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tracker_worker(
+    src: &mut dyn crate::media::RawFrameSource,
+    w: u32,
+    h: u32,
+    start: u32,
+    end: u32,
+    anchor: u32,
+    anchor_quad: [VtVec2; 4],
+    cfg: SignTrackConfig,
+    frame_times_ms: &[(u32, i64, i64)],
+    progress: &AtomicU32,
+    cancel: &AtomicBool,
+) -> Result<SignTrackJobOutcome, String> {
+    let mut anchor_rgba = Vec::new();
+    if !src.read_raw_rgba_frame(anchor, &mut anchor_rgba) {
+        return Err(format!("Failed to decode anchor frame {anchor}"));
+    }
+    let verify_pixels = rectify_quad_rgba(&anchor_rgba, w, h, anchor_quad, 160, 64);
+    let mut forward_session =
+        SignTrackerSession::new(anchor, anchor_quad, &anchor_rgba, w, h, cfg)?;
+    let time_of = |f: u32| -> i64 { frame_times_ms.get((f - start) as usize).map_or(0, |t| t.1) };
+
+    let mut poses = Vec::with_capacity((end - start + 1) as usize);
+    let mut scratch = Vec::with_capacity(anchor_rgba.len());
+
+    if start < anchor {
+        let mut back_sess = forward_session.clone();
+        let mut back_poses = Vec::with_capacity((anchor - start) as usize);
+        for f in (start..anchor).rev() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Tracking cancelled.".to_owned());
+            }
+            if src.read_raw_rgba_frame(f, &mut scratch) {
+                back_poses.push(back_sess.track_step(f, time_of(f), &scratch, w, h));
+            }
+            progress.fetch_add(1, Ordering::Relaxed);
+        }
+        back_poses.reverse();
+        poses.extend(back_poses);
+    }
+
+    let anchor_pose = forward_session.track_step(anchor, time_of(anchor), &anchor_rgba, w, h);
+    poses.push(anchor_pose);
+    progress.fetch_add(1, Ordering::Relaxed);
+
+    for f in (anchor + 1)..=end {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Tracking cancelled.".to_owned());
+        }
+        if src.read_raw_rgba_frame(f, &mut scratch) {
+            poses.push(forward_session.track_step(f, time_of(f), &scratch, w, h));
+        }
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+
+    Ok(SignTrackJobOutcome {
+        poses,
+        forward_session,
+        anchor_frame: anchor,
+        anchor_rgba: (anchor_rgba, w, h),
+        frame_times_ms: frame_times_ms.to_vec(),
+        verify_thumb: (160, 64, verify_pixels),
+    })
+}
+
+pub(crate) fn poll_sign_tracker_job(app: &mut EditorApp, ctx: Option<&egui::Context>) {
+    let Some(ref job) = app.sign_tracker.active_job else {
+        return;
+    };
+    app.shell.dialogs.motion_tracker.progress_done = job.progress_done.load(Ordering::Relaxed);
+    app.shell.dialogs.motion_tracker.progress_total = job.total;
+    match job.rx.try_recv() {
+        Ok(res) => {
+            app.sign_tracker.active_job = None;
+            apply_tracker_job_outcome(app, res);
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {
+            app.sign_tracker.active_job = None;
+            app.shell.dialogs.motion_tracker.tracking_active = false;
+            app.shell.dialogs.motion_tracker.status_msg =
+                Some("Sign tracker worker exited unexpectedly.".to_owned());
+        }
+    }
+}
+
+/// Blocks briefly until any running background sign-tracker job completes (for deterministic tests).
+pub fn wait_for_sign_tracker_job(app: &mut EditorApp) {
+    let Some(mut job) = app.sign_tracker.active_job.take() else {
+        return;
+    };
+    if let Some(j) = job.join_handle.take() {
+        let _ = j.join();
+    }
+    if let Ok(res) = job.rx.try_recv() {
+        apply_tracker_job_outcome(app, res);
+    } else {
+        app.shell.dialogs.motion_tracker.tracking_active = false;
+    }
+}
+
+fn apply_tracker_job_outcome(app: &mut EditorApp, res: Result<SignTrackJobOutcome, String>) {
+    let mt = &mut app.shell.dialogs.motion_tracker;
+    mt.tracking_active = false;
+    match res {
+        Ok(out) => {
+            let tracked = out
+                .poses
+                .iter()
+                .filter(|p| matches!(p.confidence, FrameConfidence::Tracked(_)))
+                .count();
+            let estimated = out
+                .poses
+                .iter()
+                .filter(|p| matches!(p.confidence, FrameConfidence::Estimated(_)))
+                .count();
+            let occluded = out
+                .poses
+                .iter()
+                .filter(|p| p.confidence.is_occluded())
+                .count();
+            let anchor_idx = out
+                .poses
+                .iter()
+                .position(|p| p.frame == out.anchor_frame)
+                .unwrap_or(0);
+            mt.tracked_poses = out.poses.into_iter().map(pose_to_ui_row).collect();
+            mt.inspected_idx = anchor_idx;
+            if let Some(row) = mt.tracked_poses.get(anchor_idx) {
+                mt.region_quad = row.quad;
+            }
+            mt.verify_thumb_rgba = Some(out.verify_thumb);
+            mt.verify_thumb_rev = mt.verify_thumb_rev.wrapping_add(1);
+            app.sign_tracker.forward_session = Some(out.forward_session);
+            app.sign_tracker.anchor_frame = out.anchor_frame;
+            app.sign_tracker.anchor_rgba = Some(out.anchor_rgba);
+            app.sign_tracker.frame_times_ms = out.frame_times_ms;
+            let msg = format!(
+                "Tracked {} frame(s): {tracked} tracked, {estimated} estimated, {occluded} occluded.",
+                mt.tracked_poses.len()
+            );
+            mt.status_msg = Some(msg.clone());
+            app.notify_status(msg);
+        }
+        Err(err) => {
+            mt.status_msg = Some(err.clone());
+            app.notify_status(err);
+        }
+    }
+}
+
+pub(crate) fn cancel_sign_tracker_job(app: &mut EditorApp) {
+    if let Some(ref job) = app.sign_tracker.active_job {
+        job.cancel.store(true, Ordering::Relaxed);
+    }
+    app.shell.dialogs.motion_tracker.tracking_active = false;
+    app.shell.dialogs.motion_tracker.status_msg = Some("Sign tracker cancelled.".to_owned());
+}
+
+pub(crate) fn inspect_tracked_frame(app: &mut EditorApp, idx: usize) {
+    let (frame, quad) = {
+        let mt = &mut app.shell.dialogs.motion_tracker;
+        if idx >= mt.tracked_poses.len() {
+            return;
+        }
+        mt.inspected_idx = idx;
+        let row = mt.tracked_poses[idx];
+        mt.region_quad = row.quad;
+        mt.current_frame = row.frame;
+        (row.frame, row.quad)
+    };
+    if let Some(pb) = app.shell.playback.as_mut() {
+        pb.seek_frame(frame);
+        let f = pb
+            .current_frame()
+            .min(app.video.frame_count().saturating_sub(1));
+        app.video.seek_and_present_frame(f);
+        app.transport.requested_frame = Some(f);
+    }
+    if let Some((rgba, w, h)) = capture_raw_frame_rgba(app, frame) {
+        let thumb = rectify_quad_rgba(&rgba, w, h, to_vt_quad(quad), 160, 64);
+        let mt = &mut app.shell.dialogs.motion_tracker;
+        mt.verify_thumb_rgba = Some((160, 64, thumb));
+        mt.verify_thumb_rev = mt.verify_thumb_rev.wrapping_add(1);
+    }
+}
+
+pub(crate) fn correct_inspected_frame_quad(app: &mut EditorApp) -> Result<(), AppError> {
+    let (idx, frame, new_quad) = {
+        let mt = &app.shell.dialogs.motion_tracker;
+        let Some(row) = mt.tracked_poses.get(mt.inspected_idx) else {
+            return Ok(());
+        };
+        (mt.inspected_idx, row.frame, mt.region_quad)
+    };
+    let (rgba, w, h) = capture_raw_frame_rgba(app, frame)
+        .ok_or_else(|| AppError::Media(format!("Frame {frame} RGBA pixels unavailable")))?;
+    let vt_q = to_vt_quad(new_quad);
+    if let Some(ref mut sess) = app.sign_tracker.forward_session {
+        sess.correct_frame_quad(frame, vt_q, &rgba, w, h);
+    }
+    let thumb = rectify_quad_rgba(&rgba, w, h, vt_q, 160, 64);
+    let mt = &mut app.shell.dialogs.motion_tracker;
+    if let Some(row) = mt.tracked_poses.get_mut(idx) {
+        let cx = (new_quad[0][0] + new_quad[1][0] + new_quad[2][0] + new_quad[3][0]) * 0.25;
+        let cy = (new_quad[0][1] + new_quad[1][1] + new_quad[2][1] + new_quad[3][1]) * 0.25;
+        row.quad = new_quad;
+        row.center = [cx, cy];
+        row.confidence = TrackerConfidenceTier::Tracked(1.0);
+    }
+    mt.verify_thumb_rgba = Some((160, 64, thumb));
+    mt.verify_thumb_rev = mt.verify_thumb_rev.wrapping_add(1);
+    let msg = format!("Updated quad at frame {frame}.");
+    mt.status_msg = Some(msg.clone());
+    app.notify_status(msg);
+    Ok(())
+}
+
+pub(crate) fn apply_sign_track_subtitles(app: &mut EditorApp) -> Result<(), AppError> {
+    let mt = &app.shell.dialogs.motion_tracker;
+    if mt.tracked_poses.is_empty() {
+        return Err(AppError::Edit("No tracked poses available.".to_owned()));
+    }
+    let poses: Vec<TrackedFramePose> = mt
+        .tracked_poses
+        .iter()
+        .copied()
+        .map(ui_row_to_pose)
+        .collect();
+    let (vw, vh) = if let Some((_, w, h)) = app.sign_tracker.anchor_rgba {
+        (w, h)
+    } else {
+        (app.video.width(), app.video.height())
+    };
+    let export = SignExportConfig {
+        export_text: mt.export_text,
+        export_mask: mt.export_mask,
+        mask: SignMaskConfig {
+            layer_offset: mt.mask.layer_offset,
+            padding_px: mt.mask.padding_px,
+            auto_blur: mt.mask.auto_blur,
+            blur_sigma: mt.mask.blur_sigma,
+            auto_perimeter_colors: mt.mask.auto_perimeter_colors,
+            gradient: mt.mask.gradient,
+            fallback_rgb: mt.mask.fallback_rgb,
+        },
+        track_clip_tags: mt.track_clip_tags,
+        include_estimated: mt.include_estimated,
+        video_width: vw,
+        video_height: vh,
+    };
+    let sel: Vec<usize> = if app.shell.doc.selection().is_empty() {
+        vec![app.shell.doc.active_line().unwrap_or(0)]
+    } else {
+        app.shell.doc.selection().to_vec()
+    };
+    let anchor_ref = app
+        .sign_tracker
+        .anchor_rgba
+        .as_ref()
+        .map(|(buf, w, h)| (buf.as_slice(), *w, *h));
+    let (cmd, rep) = apply_sign_track_to_script(
+        app.shell.doc.script(),
+        &sel,
+        &poses,
+        &app.sign_tracker.frame_times_ms,
+        anchor_ref,
+        &export,
+    )
+    .map_err(AppError::Edit)?;
+
+    app.commit_and_sync("Sign Tracker: apply to subtitles", cmd, CommitType::ORDER)?;
+    let msg = format!(
+        "Applied track: {} subtitle line(s), {} mask line(s) ({} tracked, {} estimated).",
+        rep.lines_emitted, rep.mask_lines_emitted, rep.frames_tracked, rep.frames_estimated
+    );
+    app.shell.dialogs.motion_tracker.status_msg = Some(msg.clone());
+    app.notify_status(msg);
+    Ok(())
+}
+
+pub(crate) fn copy_ae_keyframes(app: &mut EditorApp) -> Result<(), AppError> {
+    let fps = effective_video_fps_for_tracker(app);
+    let vid_w = app.video.width();
+    let vid_h = app.video.height();
+    let mt = &mut app.shell.dialogs.motion_tracker;
+    if mt.tracked_poses.is_empty() {
+        return Err(AppError::Edit("No tracked poses to export.".to_owned()));
+    }
+    let poses: Vec<TrackedFramePose> = mt
+        .tracked_poses
+        .iter()
+        .copied()
+        .map(ui_row_to_pose)
+        .collect();
+    let ae_data = export_after_effects_keyframe_data(&poses, vid_w, vid_h, fps);
+    app.clipboard.clone_from(&ae_data);
+    app.shell.pending_copy_text = Some(ae_data.clone());
+    mt.last_copied_ae_data = Some(ae_data);
+    let msg = format!(
+        "Copied After Effects keyframe data ({} frames).",
+        poses.len()
+    );
+    mt.status_msg = Some(msg.clone());
+    app.notify_status(msg);
+    Ok(())
+}
+
+pub(crate) fn paste_motion_from_clipboard(app: &mut EditorApp) {
+    if app
+        .shell
+        .dialogs
+        .motion_tracker
+        .paste_text
+        .trim()
+        .is_empty()
+        && !app.clipboard.is_empty()
+    {
+        app.shell.dialogs.motion_tracker.paste_text = app.clipboard.clone();
+    }
+}
+
+pub(crate) fn apply_motion_data_cmd(app: &mut EditorApp) -> Result<(), AppError> {
+    let mt = &app.shell.dialogs.motion_tracker;
+    let tc = app.active_video_timecodes();
+    let fps = effective_video_fps_for_tracker(app);
+    let origin = mt.start_frame;
+    let start_time_ms = tc.frame_to_time_ms(origin, TimeType::Exact);
+    let parsed =
+        parse_motion_data(&mt.paste_text, fps, origin, start_time_ms).map_err(AppError::Edit)?;
+
+    let min_f = parsed
+        .keyframes
+        .iter()
+        .map(|k| k.frame)
+        .min()
+        .unwrap_or(origin);
+    let max_f = parsed
+        .keyframes
+        .iter()
+        .map(|k| k.frame)
+        .max()
+        .unwrap_or(origin);
+    let mut frame_times_ms = Vec::with_capacity((max_f.saturating_sub(min_f) + 1) as usize);
+    for f in min_f..=max_f {
+        let st = tc.frame_to_time_ms(f, TimeType::Exact);
+        let en = tc
+            .frame_to_time_ms(f.saturating_add(1), TimeType::Exact)
+            .max(st + 1);
+        frame_times_ms.push((f, st, en));
+    }
+
+    let opts = MotionApplyOptions {
+        apply_position: mt.motion_opts.apply_position,
+        apply_scale: mt.motion_opts.apply_scale,
+        apply_rotation: mt.motion_opts.apply_rotation,
+        apply_perspective: mt.motion_opts.apply_perspective,
+        track_clip_tags: mt.motion_opts.track_clip_tags,
+        relative_to_first_keyframe: mt.motion_opts.relative_to_first_keyframe,
+        video_width: if app.shell.playback.is_some() {
+            app.video.width()
+        } else {
+            0
+        },
+        video_height: if app.shell.playback.is_some() {
+            app.video.height()
+        } else {
+            0
+        },
+    };
+    let sel: Vec<usize> = if app.shell.doc.selection().is_empty() {
+        vec![app.shell.doc.active_line().unwrap_or(0)]
+    } else {
+        app.shell.doc.selection().to_vec()
+    };
+
+    let (cmd, emitted) = apply_motion_data_to_script(
+        app.shell.doc.script(),
+        &sel,
+        &parsed,
+        &frame_times_ms,
+        &opts,
+    )
+    .map_err(AppError::Edit)?;
+    app.commit_and_sync("Apply Motion Data", cmd, CommitType::ORDER)?;
+    let msg = format!(
+        "Applied motion data ({} keyframe(s), {} line(s)).",
+        parsed.keyframes.len(),
+        emitted
+    );
+    app.shell.dialogs.motion_tracker.status_msg = Some(msg.clone());
+    app.notify_status(msg);
+    Ok(())
+}
+
+fn effective_video_fps_for_tracker(app: &EditorApp) -> f64 {
+    if app.shell.playback.is_none() {
+        return 24_000.0 / 1_001.0;
+    }
+    let tc = app.active_video_timecodes();
+    if let Some((num, den)) = tc.cfr_rational() {
+        (num as f64) / (den.max(1) as f64)
+    } else {
+        let d = (tc.frame_to_time_ms(1, TimeType::Exact) - tc.frame_to_time_ms(0, TimeType::Exact))
+            .max(1) as f64;
+        1_000.0 / d
+    }
+}
