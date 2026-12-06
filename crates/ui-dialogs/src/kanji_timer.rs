@@ -74,6 +74,9 @@ pub struct KanjiTimerState {
     pub dest_style_idx: usize,
     pub interpolate_kanji: bool,
     pub current_pair: usize,
+    pub source_line_idx: usize,
+    pub dest_line_idx: usize,
+    pair_history: Vec<(usize, usize)>,
     pub groups: Vec<PairedGroup>,
     pub src_len: usize,
     pub dst_len: usize,
@@ -97,6 +100,9 @@ impl Default for KanjiTimerState {
             dest_style_idx: 0,
             interpolate_kanji: true,
             current_pair: 0,
+            source_line_idx: 0,
+            dest_line_idx: 0,
+            pair_history: Vec::new(),
             groups: Vec::new(),
             src_len: 1,
             dst_len: 1,
@@ -109,6 +115,85 @@ impl Default for KanjiTimerState {
             cached_dst_chars: Vec::new(),
         }
     }
+}
+
+fn plain_text_has_cjk_or_kana(text: &str) -> bool {
+    let (_, plain) = split_leading_override_and_plain(text);
+    let mut in_tag = false;
+    for ch in plain.chars() {
+        if ch == '{' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '}' {
+            in_tag = false;
+            continue;
+        }
+        if !in_tag
+            && matches!(
+                ch,
+                '\u{3040}'..='\u{30FF}'
+                    | '\u{3400}'..='\u{4DBF}'
+                    | '\u{4E00}'..='\u{9FFF}'
+                    | '\u{FF66}'..='\u{FF9F}'
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::cast_possible_wrap)]
+fn score_dest_style(
+    style_name: &str,
+    src_lines: &[&KanjiTimerInputLine],
+    dst_lines: &[&KanjiTimerInputLine],
+) -> isize {
+    if dst_lines.is_empty() {
+        return isize::MIN / 2;
+    }
+    let mut score: isize = 0;
+    if dst_lines
+        .iter()
+        .any(|l| plain_text_has_cjk_or_kana(&l.text))
+    {
+        score += 1_000;
+    }
+    let lower = style_name.to_ascii_lowercase();
+    if [
+        "kanji", "jp", "nihon", "orig", "lyric", "vocal", "ruby", "furigana",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+    {
+        score += 400;
+    } else if ["default", "sign", "note", "trans", "eng"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+    {
+        score -= 100;
+    }
+    if dst_lines.len() == src_lines.len() {
+        score += 300;
+    } else {
+        let diff = (dst_lines.len() as isize - src_lines.len() as isize).abs();
+        score += (200 - diff * 15).max(0);
+    }
+    let time_matches = dst_lines
+        .iter()
+        .zip(src_lines.iter())
+        .filter(|(d, s)| d.start_cs < s.end_cs && s.start_cs < d.end_cs)
+        .count()
+        .min(6);
+    score += (time_matches as isize) * 50;
+    if dst_lines
+        .iter()
+        .all(|l| parse_karaoke_syllables(&l.text).is_empty())
+    {
+        score += 50;
+    }
+    score
 }
 
 impl KanjiTimerState {
@@ -129,26 +214,60 @@ impl KanjiTimerState {
             }
         }
 
-        // Prefer a style whose dialogue lines contain karaoke tags as source, and a different
-        // style as destination when more than one style is present.
+        // Prefer the style with the most karaoke-timed dialogue lines as source, and pick the
+        // best matching destination style (preferring CJK/kanji text, karaoke-dest naming,
+        // matching line count, and overlapping timestamps over unrelated styles like Default).
         self.source_style_idx = self
             .styles
             .iter()
-            .position(|st| {
-                self.all_lines.iter().any(|l| {
-                    !l.is_comment && l.style == *st && !parse_karaoke_syllables(&l.text).is_empty()
-                })
+            .enumerate()
+            .filter_map(|(idx, st)| {
+                let kara_count = self
+                    .all_lines
+                    .iter()
+                    .filter(|l| {
+                        !l.is_comment
+                            && l.style == *st
+                            && !parse_karaoke_syllables(&l.text).is_empty()
+                    })
+                    .count();
+                (kara_count > 0).then_some((idx, kara_count))
             })
-            .unwrap_or(0);
+            .max_by(|(idx_a, cnt_a), (idx_b, cnt_b)| {
+                cnt_a.cmp(cnt_b).then_with(|| idx_b.cmp(idx_a))
+            })
+            .map_or(0, |(idx, _)| idx);
+
         self.dest_style_idx = if self.styles.len() > 1 {
+            let src_style = &self.styles[self.source_style_idx];
+            let src_lines: Vec<&KanjiTimerInputLine> = self
+                .all_lines
+                .iter()
+                .filter(|l| !l.is_comment && &l.style == src_style)
+                .collect();
             (0..self.styles.len())
-                .find(|&idx| idx != self.source_style_idx)
-                .unwrap_or(0)
+                .filter(|&idx| idx != self.source_style_idx)
+                .map(|idx| {
+                    let st = &self.styles[idx];
+                    let dst_lines: Vec<&KanjiTimerInputLine> = self
+                        .all_lines
+                        .iter()
+                        .filter(|l| !l.is_comment && &l.style == st)
+                        .collect();
+                    (idx, score_dest_style(st, &src_lines, &dst_lines))
+                })
+                .max_by(|(idx_a, sc_a), (idx_b, sc_b)| {
+                    sc_a.cmp(sc_b).then_with(|| idx_b.cmp(idx_a))
+                })
+                .map_or(0, |(idx, _)| idx)
         } else {
             0
         };
 
         self.current_pair = 0;
+        self.source_line_idx = 0;
+        self.dest_line_idx = 0;
+        self.pair_history.clear();
         self.groups.clear();
         self.staged_updates.clear();
         self.status_message.clear();
@@ -182,19 +301,26 @@ impl KanjiTimerState {
             .collect()
     }
 
-    /// Returns total number of pairable lines (`min(src.len(), dst.len())`).
+    /// Returns total number of navigable pairs (`history_steps + min(src_remaining, dst_remaining)`).
     #[must_use]
     pub fn pair_count(&self) -> usize {
-        self.source_indices().len().min(self.dest_indices().len())
+        let src_rem = self
+            .source_indices()
+            .len()
+            .saturating_sub(self.source_line_idx);
+        let dst_rem = self.dest_indices().len().saturating_sub(self.dest_line_idx);
+        self.pair_history.len() + src_rem.min(dst_rem)
     }
 
-    /// Ensures active-pair syllable & character caches reflect `current_pair` and chosen styles.
+    /// Ensures active-pair syllable & character caches reflect `(source_line_idx, dest_line_idx)` and chosen styles.
     pub fn refresh_active_pair(&mut self) {
         let src_list = self.source_indices();
         let dst_list = self.dest_indices();
-        let count = src_list.len().min(dst_list.len());
-        if count == 0 {
+        if src_list.is_empty() || dst_list.is_empty() {
             self.current_pair = 0;
+            self.source_line_idx = 0;
+            self.dest_line_idx = 0;
+            self.pair_history.clear();
             self.cached_pair_key = None;
             self.cached_src_syllables.clear();
             self.cached_dst_prefix.clear();
@@ -205,11 +331,15 @@ impl KanjiTimerState {
             self.dst_len = 0;
             return;
         }
-        if self.current_pair >= count {
-            self.current_pair = count - 1;
+        if self.source_line_idx >= src_list.len() {
+            self.source_line_idx = src_list.len() - 1;
         }
-        let src_line_idx = src_list[self.current_pair];
-        let dst_line_idx = dst_list[self.current_pair];
+        if self.dest_line_idx >= dst_list.len() {
+            self.dest_line_idx = dst_list.len() - 1;
+        }
+        self.current_pair = self.pair_history.len();
+        let src_line_idx = src_list[self.source_line_idx];
+        let dst_line_idx = dst_list[self.dest_line_idx];
         let key = (src_line_idx, dst_line_idx);
         if self.cached_pair_key == Some(key) {
             return;
@@ -442,7 +572,7 @@ impl KanjiTimerState {
     /// Stages the active pair's output into `staged_updates` if any groups exist.
     pub fn stage_current_pair(&mut self) -> bool {
         let dst_list = self.dest_indices();
-        let Some(&dst_event_idx) = dst_list.get(self.current_pair) else {
+        let Some(&dst_event_idx) = dst_list.get(self.dest_line_idx) else {
             return false;
         };
         if self.groups.is_empty() {
@@ -454,12 +584,45 @@ impl KanjiTimerState {
         true
     }
 
+    /// Whether there is a previous pair/skip step in history to go back to.
+    #[must_use]
+    pub fn can_go_prev(&self) -> bool {
+        !self.pair_history.is_empty()
+    }
+
+    /// Whether both source and destination have another line after the current pair.
+    #[must_use]
+    pub fn can_go_next(&self) -> bool {
+        let src_len = self.source_indices().len();
+        let dst_len = self.dest_indices().len();
+        self.source_line_idx + 1 < src_len && self.dest_line_idx + 1 < dst_len
+    }
+
+    /// Whether advancing source alone (`Skip Source Line`) still leaves a valid source line.
+    #[must_use]
+    pub fn can_skip_source(&self) -> bool {
+        let src_len = self.source_indices().len();
+        let dst_len = self.dest_indices().len();
+        self.source_line_idx + 1 < src_len && self.dest_line_idx < dst_len
+    }
+
+    /// Whether advancing destination alone (`Skip Dest Line`) still leaves a valid destination line.
+    #[must_use]
+    pub fn can_skip_dest(&self) -> bool {
+        let src_len = self.source_indices().len();
+        let dst_len = self.dest_indices().len();
+        self.dest_line_idx + 1 < dst_len && self.source_line_idx < src_len
+    }
+
     /// Stages the current pair (if any groups were linked) and moves to the next pair.
     pub fn commit_current_pair_and_advance(&mut self) -> bool {
         let staged = self.stage_current_pair();
-        let total = self.pair_count();
-        if total > 0 && self.current_pair + 1 < total {
-            self.current_pair += 1;
+        if self.can_go_next() {
+            self.pair_history
+                .push((self.source_line_idx, self.dest_line_idx));
+            self.source_line_idx += 1;
+            self.dest_line_idx += 1;
+            self.current_pair = self.pair_history.len();
             self.force_reload_pair();
             true
         } else {
@@ -467,19 +630,53 @@ impl KanjiTimerState {
         }
     }
 
-    /// Navigates to the previous pair without discarding already staged lines.
+    /// Skips the current source line (`source_line_idx += 1`), keeping `dest_line_idx` unchanged
+    /// and preserving already-staged lines so mismatched line counts re-align cleanly.
+    pub fn skip_source_line(&mut self) -> bool {
+        if !self.can_skip_source() {
+            return false;
+        }
+        self.pair_history
+            .push((self.source_line_idx, self.dest_line_idx));
+        self.source_line_idx += 1;
+        self.current_pair = self.pair_history.len();
+        self.force_reload_pair();
+        true
+    }
+
+    /// Skips the current destination line (`dest_line_idx += 1`), keeping `source_line_idx`
+    /// unchanged and preserving already-staged lines so mismatched line counts re-align cleanly.
+    pub fn skip_dest_line(&mut self) -> bool {
+        if !self.can_skip_dest() {
+            return false;
+        }
+        self.pair_history
+            .push((self.source_line_idx, self.dest_line_idx));
+        self.dest_line_idx += 1;
+        self.current_pair = self.pair_history.len();
+        self.force_reload_pair();
+        true
+    }
+
+    /// Navigates to the previous pair (including across Skip Source / Skip Dest) without
+    /// discarding already staged lines.
     pub fn prev_pair(&mut self) {
-        if self.current_pair > 0 {
-            self.current_pair -= 1;
+        if let Some((prev_src, prev_dst)) = self.pair_history.pop() {
+            self.source_line_idx = prev_src;
+            self.dest_line_idx = prev_dst;
+            self.current_pair = self.pair_history.len();
             self.force_reload_pair();
         }
     }
 
     /// Navigates to the next pair without discarding already staged lines.
     pub fn next_pair(&mut self) {
-        let total = self.pair_count();
-        if total > 0 && self.current_pair + 1 < total {
-            self.current_pair += 1;
+        if self.can_go_next() {
+            self.pair_history
+                .push((self.source_line_idx, self.dest_line_idx));
+            self.source_line_idx += 1;
+            self.dest_line_idx += 1;
+            self.current_pair = self.pair_history.len();
             self.force_reload_pair();
         }
     }
@@ -761,6 +958,9 @@ fn show_kanji_style_row(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Cata
                     });
                     if changed {
                         state.current_pair = 0;
+                        state.source_line_idx = 0;
+                        state.dest_line_idx = 0;
+                        state.pair_history.clear();
                         state.force_reload_pair();
                     }
                 }
@@ -887,13 +1087,7 @@ fn show_kanji_pairing_workspace(
         });
 }
 
-fn show_kanji_toolbar_and_footer(
-    ui: &mut Ui,
-    state: &mut KanjiTimerState,
-    palette: &Palette,
-    catalog: &Catalog,
-) -> KanjiTimerUiResult {
-    let mut result = KanjiTimerUiResult::None;
+fn show_kanji_toolbar(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Catalog) {
     ui.horizontal_wrapped(|ui| {
         if ui
             .button(tr(catalog, "dlg-kanji-accept", "Accept (Enter)"))
@@ -913,20 +1107,39 @@ fn show_kanji_toolbar_and_footer(
         {
             let _ = state.auto_match_current_line();
         }
-        ui.separator();
+    });
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
-                state.current_pair > 0,
+                state.can_go_prev(),
                 egui::Button::new(tr(catalog, "dlg-kanji-prev", "Prev Line")),
             )
             .clicked()
         {
             state.prev_pair();
         }
-        let total = state.pair_count();
         if ui
             .add_enabled(
-                total > 0 && state.current_pair + 1 < total,
+                state.can_skip_source(),
+                egui::Button::new(tr(catalog, "dlg-kanji-skip-source", "Skip Source Line")),
+            )
+            .clicked()
+        {
+            let _ = state.skip_source_line();
+        }
+        if ui
+            .add_enabled(
+                state.can_skip_dest(),
+                egui::Button::new(tr(catalog, "dlg-kanji-skip-dest", "Skip Dest Line")),
+            )
+            .clicked()
+        {
+            let _ = state.skip_dest_line();
+        }
+        if ui
+            .add_enabled(
+                state.can_go_next(),
                 egui::Button::new(tr(catalog, "dlg-kanji-next", "Accept & Next")),
             )
             .clicked()
@@ -934,8 +1147,15 @@ fn show_kanji_toolbar_and_footer(
             let _ = state.commit_current_pair_and_advance();
         }
     });
+}
 
-    ui.add_space(4.0);
+fn show_kanji_footer(
+    ui: &mut Ui,
+    state: &mut KanjiTimerState,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> KanjiTimerUiResult {
+    let mut result = KanjiTimerUiResult::None;
     ui.label(
         RichText::new(tr(
             catalog,
@@ -1003,7 +1223,9 @@ pub fn show_kanji_timer_dialog(
         ui.add_space(6.0);
         show_kanji_pairing_workspace(ui, state, palette, catalog);
         ui.add_space(6.0);
-        result = show_kanji_toolbar_and_footer(ui, state, palette, catalog);
+        show_kanji_toolbar(ui, state, catalog);
+        ui.add_space(4.0);
+        result = show_kanji_footer(ui, state, palette, catalog);
     });
 
     result
@@ -1115,5 +1337,125 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].event_index, 5);
         assert_eq!(edits[0].new_text, r"{\kf15}こ{\kf25}れ!");
+    }
+
+    #[test]
+    fn smart_default_style_pairs_romaji_with_kanji_over_earlier_default_style() {
+        let mut st = KanjiTimerState::default();
+        st.load_lines(vec![
+            line(0, "Default", "English title line"),
+            line(1, "Default", "English second line"),
+            line(2, "Romaji", r"{\k20}sa{\k20}ku{\k20}ra"),
+            line(3, "Romaji", r"{\k25}ka{\k25}ze"),
+            line(4, "Kanji", "桜"),
+            line(5, "Kanji", "風"),
+            line(6, "Default", "More notes"),
+        ]);
+        assert_eq!(
+            st.styles.get(st.source_style_idx).map(String::as_str),
+            Some("Romaji")
+        );
+        assert_eq!(
+            st.styles.get(st.dest_style_idx).map(String::as_str),
+            Some("Kanji")
+        );
+    }
+
+    #[test]
+    fn skip_source_and_skip_dest_realign_pairs_preserve_staged_and_support_prev_line() {
+        let mut st = KanjiTimerState {
+            interpolate_kanji: false,
+            ..Default::default()
+        };
+        st.load_lines(vec![
+            line(0, "Romaji", r"{\k10}a"),
+            line(1, "Romaji", r"{\k20}extra"),
+            line(2, "Romaji", r"{\k30}b"),
+            line(10, "Kanji", "あ"),
+            line(11, "Kanji", "い"),
+            line(12, "Kanji", "う"),
+        ]);
+        // Pair 0: (src=0, dst=0) -> stage and advance to (1, 1).
+        assert!(st.accept_current_link());
+        assert!(st.commit_current_pair_and_advance());
+        assert_eq!(st.source_line_idx, 1);
+        assert_eq!(st.dest_line_idx, 1);
+        assert_eq!(st.staged_updates.len(), 1);
+
+        // Skip extra source line (src=1) -> realigns (src=2, dst=1) without losing staged line 0.
+        assert!(st.skip_source_line());
+        assert_eq!(st.source_line_idx, 2);
+        assert_eq!(st.dest_line_idx, 1);
+        assert_eq!(st.staged_updates.len(), 1);
+        assert_eq!(st.cached_src_syllables[0].text, "b");
+        assert_eq!(st.cached_dst_chars, vec!['い']);
+
+        // Prev Line steps back cleanly to (1, 1), and forward Skip Dest skips "い" to (1, 2) -> "う".
+        st.prev_pair();
+        assert_eq!(st.source_line_idx, 1);
+        assert_eq!(st.dest_line_idx, 1);
+        assert!(st.skip_dest_line());
+        assert_eq!(st.source_line_idx, 1);
+        assert_eq!(st.dest_line_idx, 2);
+        assert_eq!(st.cached_dst_chars, vec!['う']);
+
+        assert!(st.auto_match_current_line());
+        let edits = st.take_staged_edits();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].event_index, 10);
+        assert_eq!(edits[1].event_index, 12);
+    }
+
+    #[test]
+    fn kanji_timer_dialog_exposes_skip_buttons_in_en_and_vi() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        for (locale, skip_src_lbl, skip_dst_lbl) in [
+            (
+                i18n_catalog::Locale::En,
+                "Skip Source Line",
+                "Skip Dest Line",
+            ),
+            (
+                i18n_catalog::Locale::Vi,
+                "Bỏ qua dòng nguồn",
+                "Bỏ qua dòng đích",
+            ),
+        ] {
+            let cat = Catalog::for_locale(locale);
+            let mut st = KanjiTimerState::default();
+            st.load_lines(vec![
+                line(0, "Romaji", r"{\k10}a"),
+                line(1, "Romaji", r"{\k20}b"),
+                line(2, "Kanji", "あ"),
+                line(3, "Kanji", "い"),
+            ]);
+            let st_cell = std::rc::Rc::new(std::cell::RefCell::new(st));
+            let st_ui = std::rc::Rc::clone(&st_cell);
+            let pal_c = pal.clone();
+            let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+            let mut inited = false;
+            let mut h = Harness::builder()
+                .with_size(Vec2::new(660.0, 500.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    if !inited {
+                        ui.ctx().set_fonts(fonts.clone());
+                        ui.ctx()
+                            .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                        inited = true;
+                    }
+                    let mut st_ref = st_ui.borrow_mut();
+                    let _ = show_kanji_timer_dialog(ui, &mut st_ref, &pal_c, &cat);
+                });
+            h.run();
+            assert!(h.query_by_label(skip_src_lbl).is_some());
+            assert!(h.query_by_label(skip_dst_lbl).is_some());
+            h.get_by_label(skip_src_lbl).click();
+            h.run();
+            assert_eq!(st_cell.borrow().source_line_idx, 1);
+            assert_eq!(st_cell.borrow().dest_line_idx, 0);
+        }
     }
 }

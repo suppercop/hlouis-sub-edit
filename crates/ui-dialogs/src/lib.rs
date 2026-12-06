@@ -78,8 +78,13 @@ pub(crate) fn reserved_status_slot(ui: &mut Ui, height: f32, add_contents: impl 
     });
 }
 
-/// Focuses `resp` on the first frame `active` is opened (or re-opened after closing).
-pub(crate) fn focus_first_on_open(ui: &mut Ui, active: ActiveDialog, resp: &egui::Response) {
+/// Focuses `resp` on the first frame `active` is opened (or re-opened after closing),
+/// returning `true` when focus was requested on this frame.
+pub(crate) fn focus_first_on_open(
+    ui: &mut Ui,
+    active: ActiveDialog,
+    resp: &egui::Response,
+) -> bool {
     let id = ui.make_persistent_id("hlouis_dialog_last_open");
     let cur_pass = ui.ctx().cumulative_pass_nr();
     let prev = ui.data(|d| d.get_temp::<(ActiveDialog, u64)>(id));
@@ -91,6 +96,275 @@ pub(crate) fn focus_first_on_open(ui: &mut Ui, active: ActiveDialog, resp: &egui
         resp.request_focus();
     }
     ui.data_mut(|d| d.insert_temp(id, (active, cur_pass)));
+    should_focus
+}
+
+#[inline]
+const fn is_time_mask_sep(idx: usize) -> bool {
+    idx == 1 || idx == 4 || idx == 7
+}
+
+#[inline]
+fn next_time_digit_slot(from: usize) -> usize {
+    let mut s = from;
+    while s < 10 && is_time_mask_sep(s) {
+        s += 1;
+    }
+    s.min(10)
+}
+
+fn parse_or_restore_ass_time(prev: &str, buf: &mut String, fallback_caret: usize) -> usize {
+    if let Some(ms) = parse_ass_time_ms(buf) {
+        *buf = format_ass_time_ms(ms);
+        return buf.len().min(10);
+    }
+    prev.clone_into(buf);
+    fallback_caret
+}
+
+fn write_time_mask_bytes(out: &[u8; 10], buf: &mut String) {
+    if let Ok(s) = std::str::from_utf8(out) {
+        s.clone_into(buf);
+    }
+}
+
+fn zero_time_mask_range(out: &mut [u8; 10], start: usize, end: usize) {
+    for (i, byte) in out.iter_mut().enumerate().take(end).skip(start) {
+        if !is_time_mask_sep(i) {
+            *byte = b'0';
+        }
+    }
+}
+
+fn apply_ass_time_selection_edit(
+    pb: &[u8; 10],
+    prev: &str,
+    buf: &mut String,
+    sa: usize,
+    sb: usize,
+) -> usize {
+    let cb = buf.as_bytes();
+    let exp_suf_len = 10 - sb;
+    if cb.len() >= sa + exp_suf_len
+        && cb[..sa] == pb[..sa]
+        && cb[cb.len() - exp_suf_len..] == pb[sb..]
+    {
+        let mid = &cb[sa..cb.len() - exp_suf_len];
+        if mid.is_empty() {
+            let mut out = *pb;
+            zero_time_mask_range(&mut out, sa, sb);
+            write_time_mask_bytes(&out, buf);
+            return sa;
+        }
+        if mid.len() == 1 {
+            let d = mid[0];
+            if !d.is_ascii_digit() {
+                prev.clone_into(buf);
+                return sa;
+            }
+            let slot = next_time_digit_slot(sa);
+            if slot >= 10 || ((slot == 2 || slot == 5) && d > b'5') {
+                prev.clone_into(buf);
+                return slot;
+            }
+            let mut out = *pb;
+            zero_time_mask_range(&mut out, sa, sb);
+            out[slot] = d;
+            write_time_mask_bytes(&out, buf);
+            return next_time_digit_slot(slot + 1);
+        }
+    }
+    parse_or_restore_ass_time(prev, buf, sa)
+}
+
+fn apply_ass_time_insert_edit(
+    pb: &[u8; 10],
+    prev: &str,
+    buf: &mut String,
+    caret: Option<usize>,
+) -> usize {
+    let cb = buf.as_bytes();
+    let exact_caret = caret.filter(|&c| c <= 10 && cb[..c] == pb[..c] && cb[c + 1..] == pb[c..]);
+    let k = if let Some(c) = exact_caret {
+        c
+    } else {
+        let mut scan = 0usize;
+        while scan < 10 && pb[scan] == cb[scan] {
+            scan += 1;
+        }
+        if cb[scan + 1..] != pb[scan..] {
+            return parse_or_restore_ass_time(prev, buf, caret.unwrap_or(0));
+        }
+        scan
+    };
+    let inserted = cb[k];
+    if !inserted.is_ascii_digit() {
+        prev.clone_into(buf);
+        return k.min(10);
+    }
+    let slot = next_time_digit_slot(k);
+    if slot >= 10 || ((slot == 2 || slot == 5) && inserted > b'5') {
+        prev.clone_into(buf);
+        return slot;
+    }
+    let mut out = *pb;
+    out[slot] = inserted;
+    write_time_mask_bytes(&out, buf);
+    next_time_digit_slot(slot + 1)
+}
+
+fn apply_ass_time_delete_edit(
+    pb: &[u8; 10],
+    prev: &str,
+    buf: &mut String,
+    caret: Option<usize>,
+) -> usize {
+    let cb = buf.as_bytes();
+    let (del_idx, is_del_key) = match caret {
+        Some(c) if c > 0 && cb[..c - 1] == pb[..c - 1] && cb[c - 1..] == pb[c..] => (c - 1, false),
+        Some(c) if c < 10 && cb[..c] == pb[..c] && cb[c..] == pb[c + 1..] => (c, true),
+        _ => {
+            let mut scan = 0usize;
+            while scan < 9 && pb[scan] == cb[scan] {
+                scan += 1;
+            }
+            if cb[scan..] != pb[scan + 1..] {
+                prev.clone_into(buf);
+                return caret.unwrap_or(0);
+            }
+            (scan, false)
+        }
+    };
+    if is_time_mask_sep(del_idx) {
+        prev.clone_into(buf);
+        return if is_del_key {
+            (del_idx + 1).min(10)
+        } else {
+            del_idx
+        };
+    }
+    let mut out = *pb;
+    out[del_idx] = b'0';
+    write_time_mask_bytes(&out, buf);
+    if is_del_key {
+        next_time_digit_slot(del_idx + 1)
+    } else {
+        del_idx
+    }
+}
+
+/// Applies Aegisub fixed-mask overwrite editing to an `H:MM:SS.cc` (10-char) time buffer.
+///
+/// Overwrites single digits at the caret (or across a selection `prev_sel = Some((a, b))`),
+/// automatically skipping `:` and `.` separators, rejecting non-digits and `> '5'` at
+/// minute/second tens (indices `2` and `5`), replacing deleted digits with `'0'` on
+/// `Backspace` / `Delete`, and normalizing/restoring on multi-char paste.
+pub fn apply_ass_time_overwrite_edit(
+    prev: &str,
+    buf: &mut String,
+    prev_sel: Option<(usize, usize)>,
+) -> usize {
+    let Ok(pb): Result<&[u8; 10], _> = prev.as_bytes().try_into() else {
+        return parse_or_restore_ass_time(prev, buf, 0);
+    };
+    if pb[1] != b':' || pb[4] != b':' || pb[7] != b'.' {
+        return parse_or_restore_ass_time(prev, buf, 0);
+    }
+    let sel = prev_sel.map(|(a, b)| (a.min(b).min(10), a.max(b).min(10)));
+    if !buf.is_ascii() {
+        prev.clone_into(buf);
+        return sel.map_or(0, |(a, _)| a);
+    }
+    if let Some((sa, sb)) = sel
+        && sa < sb
+    {
+        return apply_ass_time_selection_edit(pb, prev, buf, sa, sb);
+    }
+    match buf.len() {
+        11 => apply_ass_time_insert_edit(pb, prev, buf, sel.map(|(c, _)| c)),
+        9 => apply_ass_time_delete_edit(pb, prev, buf, sel.map(|(c, _)| c)),
+        _ => parse_or_restore_ass_time(prev, buf, sel.map_or(0, |(c, _)| c)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_ass_time_overwrite_edit(
+    ui: &mut Ui,
+    buf: &mut String,
+    width: f32,
+    id_salt: &str,
+    enabled: bool,
+    labelled_by_id: Option<egui::Id>,
+    focus_on_open: Option<ActiveDialog>,
+) -> egui::Response {
+    let id = ui.make_persistent_id(id_salt);
+    let caret0_id = id.with("open_caret0");
+    let prev_bytes: Option<[u8; 10]> = (buf.len() == 10)
+        .then(|| buf.as_bytes().try_into().ok())
+        .flatten();
+    let prev_sel = egui::TextEdit::load_state(ui.ctx(), id).and_then(|st| {
+        st.cursor
+            .char_range()
+            .map(|r| (usize::from(r.primary.index), usize::from(r.secondary.index)))
+    });
+    let output = ui
+        .add_enabled_ui(enabled, |ui| {
+            egui::TextEdit::singleline(buf)
+                .id(id)
+                .desired_width(width)
+                .min_size(Vec2::new(width, 24.0))
+                .align(egui::Align2::LEFT_CENTER)
+                .margin(egui::Margin::symmetric(8, 3))
+                .font(egui::TextStyle::Monospace)
+                .show(ui)
+        })
+        .inner;
+
+    let mut resp = output.response.response;
+    if let Some(lbl_id) = labelled_by_id {
+        resp = resp.labelled_by(lbl_id);
+    }
+
+    let mut state = output.state;
+    let mut state_dirty = false;
+    if let Some(dlg) = focus_on_open
+        && focus_first_on_open(ui, dlg, &resp)
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(caret0_id, true));
+        let cc = egui::text::CCursor::new(0);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+        state_dirty = true;
+    } else if resp.gained_focus()
+        && ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<bool>(caret0_id))
+            .unwrap_or(false)
+    {
+        let cc = egui::text::CCursor::new(0);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+        state_dirty = true;
+    }
+
+    if resp.changed()
+        && let Some(ref bytes) = prev_bytes
+        && let Ok(prev_str) = std::str::from_utf8(bytes)
+    {
+        let next_caret = apply_ass_time_overwrite_edit(prev_str, buf, prev_sel);
+        let cc = egui::text::CCursor::new(next_caret);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+        state_dirty = true;
+    }
+
+    if state_dirty {
+        state.store(ui.ctx(), resp.id);
+    }
+    resp
 }
 
 fn format_ass_time_ms(ms: i64) -> String {
@@ -351,9 +625,8 @@ impl ActiveDialog {
             Self::UpdateChecker => Vec2::new(480.0, 340.0),
             Self::TransformFramerate => Vec2::new(400.0, 265.0),
             Self::Help(_) => Vec2::new(520.0, 380.0),
-            Self::ShiftTimes => Vec2::new(560.0, 315.0),
-            Self::TimingPostProcessor => Vec2::new(560.0, 415.0),
-            Self::KanjiTimer => Vec2::new(660.0, 480.0),
+            Self::TimingPostProcessor => Vec2::new(668.0, 390.0),
+            Self::KanjiTimer => Vec2::new(660.0, 500.0),
             Self::UnsavedChangesPrompt => Vec2::new(420.0, 160.0),
             Self::Export => Vec2::new(400.0, 390.0),
             Self::DummyVideo => Vec2::new(430.0, 275.0),
@@ -362,10 +635,11 @@ impl ActiveDialog {
             Self::Resample => Vec2::new(430.0, 405.0),
             Self::StylingAssistant => Vec2::new(470.0, 385.0),
             Self::TranslationAssistant => Vec2::new(500.0, 440.0),
-            Self::FontsCheck => Vec2::new(500.0, 465.0),
+            Self::FontsCheck => Vec2::new(560.0, 475.0),
             Self::ChooseEncoding => Vec2::new(420.0, 440.0),
             Self::JumpTo => Vec2::new(340.0, 175.0),
-            Self::TemplateDoctor
+            Self::ShiftTimes
+            | Self::TemplateDoctor
             | Self::Hotkeys
             | Self::LogWindow
             | Self::KaraokeTemplater
@@ -520,6 +794,7 @@ pub struct DialogHostState {
     pub keyframes_loaded: bool,
     pub tpp_selected_only: bool,
     pub tpp_none_selected: bool,
+    pub tpp_styles_none: bool,
     pub shift_time_text: String,
     pub shift_time_synced_cs: u32,
     pub shift_history_sel: Option<usize>,
@@ -593,6 +868,7 @@ impl DialogHostState {
             keyframes_loaded: false,
             tpp_selected_only: false,
             tpp_none_selected: true,
+            tpp_styles_none: false,
             shift_time_text: "0:00:00.00".to_owned(),
             shift_time_synced_cs: 0,
             shift_history_sel: None,
@@ -700,28 +976,30 @@ struct StaticTppData {
     group_options: Arc<Galley>,
     group_styles: Arc<Galley>,
     keyframes_missing_hint: Arc<Galley>,
-    all_styles_label: Arc<Galley>,
+    adj_max_gap_lbl: Arc<Galley>,
     adj_bias_prefix: Arc<Galley>,
+    adj_bias_start: Arc<Galley>,
+    adj_bias_end: Arc<Galley>,
     lead_in_a11y: &'static str,
     lead_out_a11y: &'static str,
     adj_thr_lbl: &'static str,
     adj_bias_lbl: &'static str,
-    kf_start_prev_prefix: &'static str,
-    kf_start_next_prefix: &'static str,
-    kf_end_prev_prefix: &'static str,
-    kf_end_next_prefix: &'static str,
+    kf_start_before_lbl: Arc<Galley>,
+    kf_start_after_lbl: Arc<Galley>,
+    kf_end_before_lbl: Arc<Galley>,
+    kf_end_after_lbl: Arc<Galley>,
     kf_start_prev_a11y: &'static str,
     kf_start_next_a11y: &'static str,
     kf_end_prev_a11y: &'static str,
     kf_end_next_a11y: &'static str,
     chk_lead_in: Arc<Galley>,
     chk_lead_out: Arc<Galley>,
-    chk_adjacent: Arc<Galley>,
-    chk_keyframes: Arc<Galley>,
+    chk_enable: Arc<Galley>,
     chk_skip_comments: Arc<Galley>,
     chk_selected_only: Arc<Galley>,
     chk_prevent_overlap: Arc<Galley>,
-    chk_filter_styles: Arc<Galley>,
+    btn_styles_all: Arc<Galley>,
+    btn_styles_none: Arc<Galley>,
     btn_help: Arc<Galley>,
     btn_ok: Arc<Galley>,
     btn_cancel: Arc<Galley>,
@@ -761,17 +1039,23 @@ fn build_static_tpp_data(
     let grp_font = egui::FontId::proportional(11.5);
     StaticTppData {
         group_lead: build("dlg-tpp-group-lead", "Lead-in / Lead-out", &grp_font),
-        group_adjacent: build("dlg-tpp-group-adjacent", "Make times continuous", &grp_font),
+        group_adjacent: build(
+            "dlg-tpp-group-adjacent",
+            "Make adjacent subtitles continuous",
+            &grp_font,
+        ),
         group_keyframes: build("dlg-tpp-group-keyframes", "Keyframe snapping", &grp_font),
         group_options: build("dlg-tpp-group-options", "Options", &grp_font),
-        group_styles: build("dlg-tpp-group-styles", "Styles", &grp_font),
+        group_styles: build("dlg-tpp-group-styles", "Apply to styles", &grp_font),
         keyframes_missing_hint: build(
             "dlg-tpp-no-keyframes",
             "Requires loaded keyframes or video.",
             small_font,
         ),
-        all_styles_label: build("dlg-tpp-all-styles", "All styles (no filter)", small_font),
-        adj_bias_prefix: build("dlg-tpp-adj-bias-prefix", "Bias: ", body_font),
+        adj_max_gap_lbl: build("dlg-tpp-max-gap", "Max gap:", body_font),
+        adj_bias_prefix: build("dlg-tpp-adj-bias-prefix", "Bias:", body_font),
+        adj_bias_start: build("dlg-tpp-bias-start", "Start <-", body_font),
+        adj_bias_end: build("dlg-tpp-bias-end", "-> End", body_font),
         lead_in_a11y: catalog
             .get("dlg-tpp-lead-in-a11y")
             .unwrap_or("Lead-in (ms)"),
@@ -784,16 +1068,10 @@ fn build_static_tpp_data(
         adj_bias_lbl: catalog
             .get("dlg-tpp-adj-bias-a11y")
             .unwrap_or("Adjacent bias"),
-        kf_start_prev_prefix: catalog
-            .get("dlg-tpp-kf-start-before")
-            .unwrap_or("Start before: "),
-        kf_start_next_prefix: catalog
-            .get("dlg-tpp-kf-start-after")
-            .unwrap_or("Start after: "),
-        kf_end_prev_prefix: catalog
-            .get("dlg-tpp-kf-end-before")
-            .unwrap_or("End before: "),
-        kf_end_next_prefix: catalog.get("dlg-tpp-kf-end-after").unwrap_or("End after: "),
+        kf_start_before_lbl: build("dlg-tpp-kf-start-before", "Starts before:", body_font),
+        kf_start_after_lbl: build("dlg-tpp-kf-start-after", "Starts after:", body_font),
+        kf_end_before_lbl: build("dlg-tpp-kf-end-before", "Ends before:", body_font),
+        kf_end_after_lbl: build("dlg-tpp-kf-end-after", "Ends after:", body_font),
         kf_start_prev_a11y: catalog
             .get("dlg-tpp-kf-start-before-a11y")
             .unwrap_or("Keyframe start before (ms)"),
@@ -808,24 +1086,16 @@ fn build_static_tpp_data(
             .unwrap_or("Keyframe end after (ms)"),
         chk_lead_in: build("dlg-tpp-add-lead-in", "Add lead-in (ms)", body_font),
         chk_lead_out: build("dlg-tpp-add-lead-out", "Add lead-out (ms)", body_font),
-        chk_adjacent: build(
-            "dlg-tpp-make-adjacent",
-            "Make times continuous (ms)",
-            body_font,
-        ),
-        chk_keyframes: build("dlg-tpp-kf-snapping", "Enable keyframe snapping", body_font),
+        chk_enable: build("dlg-tpp-enable", "Enable", body_font),
         chk_skip_comments: build("dlg-tpp-skip-comments", "Skip comment lines", body_font),
-        chk_selected_only: build("dlg-tpp-selected-only", "Only selected lines", body_font),
+        chk_selected_only: build("dlg-tpp-selected-only", "Affect selection only", body_font),
         chk_prevent_overlap: build(
             "dlg-tpp-prevent-overlap",
             "Enforce non-overlapping",
             body_font,
         ),
-        chk_filter_styles: build(
-            "dlg-tpp-filter-styles",
-            "Filter by selected styles",
-            body_font,
-        ),
+        btn_styles_all: build("dlg-tpp-styles-all", "All", btn_font),
+        btn_styles_none: build("dlg-tpp-styles-none", "None", btn_font),
         btn_help: build("btn-help", "Help", btn_font),
         btn_ok: build("btn-ok", "OK", btn_font),
         btn_cancel: build("btn-cancel", "Cancel", btn_font),
@@ -910,10 +1180,40 @@ fn prepare_ms_drag_slot(
     let pad = ui.spacing().button_padding;
     let g_size = slot.galley.as_ref().map_or(Vec2::ZERO, |g| g.size());
     let size = Vec2::new(
-        (g_size.x + pad.x * 2.0).max(ui.spacing().interact_size.x),
+        (g_size.x + pad.x * 2.0).max(62.0),
         (g_size.y + pad.y * 2.0).max(ui.spacing().interact_size.y),
     );
     (size, false)
+}
+
+fn fast_tpp_button_in_rect(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    galley: &Arc<Galley>,
+    a11y: bool,
+) -> bool {
+    let resp = ui.interact(rect, id, Sense::click());
+    if a11y || resp.clicked() || resp.gained_focus() {
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, galley.text()));
+    }
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+    resp.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1258,7 +1558,298 @@ fn fast_checkbox_drag_row(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fast_drag_pair_row(
+fn fast_checkbox_pair_or_stack(
+    ui: &mut Ui,
+    en_a: bool,
+    chk_a: &mut bool,
+    gal_a: &Arc<Galley>,
+    en_b: bool,
+    chk_b: &mut bool,
+    gal_b: &Arc<Galley>,
+    a11y: bool,
+) {
+    let sz_a = fast_checkbox_size(ui, gal_a);
+    let sz_b = fast_checkbox_size(ui, gal_b);
+    let gap = 16.0_f32;
+    let avail_w = ui.available_width();
+    if sz_a.x + gap + sz_b.x <= avail_w {
+        let row_h = sz_a.y.max(sz_b.y);
+        let (_, row_rect) = ui.allocate_space(Vec2::new(sz_a.x + gap + sz_b.x, row_h));
+        let ra = egui::Rect::from_min_size(
+            egui::pos2(row_rect.min.x, row_rect.center().y - sz_a.y * 0.5),
+            sz_a,
+        );
+        let rb = egui::Rect::from_min_size(
+            egui::pos2(ra.max.x + gap, row_rect.center().y - sz_b.y * 0.5),
+            sz_b,
+        );
+        let id_a = ui.auto_id_with(("tpp_chk_pair", gal_a.text()));
+        let id_b = ui.auto_id_with(("tpp_chk_pair", gal_b.text()));
+        fast_checkbox_in_rect(ui, ra, id_a, en_a, chk_a, gal_a, a11y);
+        fast_checkbox_in_rect(ui, rb, id_b, en_b, chk_b, gal_b, a11y);
+    } else {
+        fast_checkbox_enabled_a11y(ui, en_a, chk_a, gal_a, a11y);
+        fast_checkbox_enabled_a11y(ui, en_b, chk_b, gal_b, a11y);
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn fast_checkbox_drag_pair_or_stack(
+    ui: &mut Ui,
+    epoch: u64,
+    locale: Locale,
+    body_size_bits: u32,
+    editing_mask: &mut u8,
+    focus_slot: &mut Option<usize>,
+    chk_a: &mut bool,
+    gal_a: &Arc<Galley>,
+    slot_a: &mut CachedMsDragSlot,
+    val_a: &mut u32,
+    a11y_a: &str,
+    chk_b: &mut bool,
+    gal_b: &Arc<Galley>,
+    slot_b: &mut CachedMsDragSlot,
+    val_b: &mut u32,
+    a11y_b: &str,
+    a11y: bool,
+) {
+    let chk_sz_a = fast_checkbox_size(ui, gal_a);
+    let (drag_sz_a, edit_a) = prepare_ms_drag_slot(
+        ui,
+        slot_a,
+        *editing_mask,
+        0,
+        epoch,
+        locale,
+        body_size_bits,
+        *chk_a,
+        *val_a,
+        "",
+    );
+    let chk_sz_b = fast_checkbox_size(ui, gal_b);
+    let (drag_sz_b, edit_b) = prepare_ms_drag_slot(
+        ui,
+        slot_b,
+        *editing_mask,
+        1,
+        epoch,
+        locale,
+        body_size_bits,
+        *chk_b,
+        *val_b,
+        "",
+    );
+    let gap = 6.0_f32;
+    let item_gap = 14.0_f32;
+    let w_a = chk_sz_a.x + gap + drag_sz_a.x;
+    let w_b = chk_sz_b.x + gap + drag_sz_b.x;
+    if w_a + item_gap + w_b <= ui.available_width() {
+        let row_h = chk_sz_a.y.max(drag_sz_a.y).max(chk_sz_b.y).max(drag_sz_b.y);
+        let (_, row_rect) = ui.allocate_space(Vec2::new(w_a + item_gap + w_b, row_h));
+        let first_chk = egui::Rect::from_min_size(
+            egui::pos2(row_rect.min.x, row_rect.center().y - chk_sz_a.y * 0.5),
+            chk_sz_a,
+        );
+        let first_drag = egui::Rect::from_min_size(
+            egui::pos2(
+                first_chk.max.x + gap,
+                row_rect.center().y - drag_sz_a.y * 0.5,
+            ),
+            drag_sz_a,
+        );
+        let second_chk = egui::Rect::from_min_size(
+            egui::pos2(
+                first_drag.max.x + item_gap,
+                row_rect.center().y - chk_sz_b.y * 0.5,
+            ),
+            chk_sz_b,
+        );
+        let second_drag = egui::Rect::from_min_size(
+            egui::pos2(
+                second_chk.max.x + gap,
+                row_rect.center().y - drag_sz_b.y * 0.5,
+            ),
+            drag_sz_b,
+        );
+        fast_checkbox_in_rect(
+            ui,
+            first_chk,
+            ui.auto_id_with(0usize),
+            true,
+            chk_a,
+            gal_a,
+            a11y,
+        );
+        fast_ms_drag_at(
+            ui,
+            first_drag,
+            ui.auto_id_with(1usize),
+            slot_a,
+            editing_mask,
+            focus_slot,
+            0,
+            edit_a,
+            *chk_a,
+            val_a,
+            "",
+            a11y_a,
+            a11y,
+        );
+        fast_checkbox_in_rect(
+            ui,
+            second_chk,
+            ui.auto_id_with(2usize),
+            true,
+            chk_b,
+            gal_b,
+            a11y,
+        );
+        fast_ms_drag_at(
+            ui,
+            second_drag,
+            ui.auto_id_with(3usize),
+            slot_b,
+            editing_mask,
+            focus_slot,
+            1,
+            edit_b,
+            *chk_b,
+            val_b,
+            "",
+            a11y_b,
+            a11y,
+        );
+    } else {
+        fast_checkbox_drag_row(
+            ui,
+            chk_a,
+            gal_a,
+            slot_a,
+            editing_mask,
+            focus_slot,
+            0,
+            epoch,
+            locale,
+            body_size_bits,
+            val_a,
+            a11y_a,
+            a11y,
+        );
+        fast_checkbox_drag_row(
+            ui,
+            chk_b,
+            gal_b,
+            slot_b,
+            editing_mask,
+            focus_slot,
+            1,
+            epoch,
+            locale,
+            body_size_bits,
+            val_b,
+            a11y_b,
+            a11y,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fast_enable_labeled_drag_row(
+    ui: &mut Ui,
+    checked: &mut bool,
+    chk_galley: &Arc<Galley>,
+    lbl_galley: &Arc<Galley>,
+    slot: &mut CachedMsDragSlot,
+    editing_mask: &mut u8,
+    focus_slot: &mut Option<usize>,
+    slot_idx: usize,
+    epoch: u64,
+    locale: Locale,
+    body_size_bits: u32,
+    val: &mut u32,
+    a11y_label: &str,
+    text_color: Color32,
+    a11y: bool,
+) {
+    let chk_sz = fast_checkbox_size(ui, chk_galley);
+    let lbl_sz = lbl_galley.size();
+    let (drag_sz, is_editing) = prepare_ms_drag_slot(
+        ui,
+        slot,
+        *editing_mask,
+        slot_idx,
+        epoch,
+        locale,
+        body_size_bits,
+        *checked,
+        *val,
+        "",
+    );
+    let gap = 6.0_f32;
+    let group_gap = 16.0_f32;
+    let row_w = chk_sz.x + group_gap + lbl_sz.x + gap + drag_sz.x;
+    let row_h = chk_sz.y.max(lbl_sz.y).max(drag_sz.y);
+    let (_, row_rect) = ui.allocate_space(Vec2::new(row_w, row_h));
+    let chk_rect = egui::Rect::from_min_size(
+        egui::pos2(row_rect.min.x, row_rect.center().y - chk_sz.y * 0.5),
+        chk_sz,
+    );
+    let lbl_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            chk_rect.max.x + group_gap,
+            row_rect.center().y - lbl_sz.y * 0.5,
+        ),
+        lbl_sz,
+    );
+    let drag_rect = egui::Rect::from_min_size(
+        egui::pos2(lbl_rect.max.x + gap, row_rect.center().y - drag_sz.y * 0.5),
+        drag_sz,
+    );
+    fast_checkbox_in_rect(
+        ui,
+        chk_rect,
+        ui.auto_id_with(slot_idx * 2),
+        true,
+        checked,
+        chk_galley,
+        a11y,
+    );
+    if a11y {
+        let r = ui.interact(
+            lbl_rect,
+            ui.auto_id_with(("tpp_lbl", slot_idx)),
+            Sense::hover(),
+        );
+        r.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), lbl_galley.text()));
+    }
+    if ui.is_rect_visible(lbl_rect) {
+        let lbl_col = if *checked {
+            text_color
+        } else {
+            ui.visuals().widgets.noninteractive.text_color()
+        };
+        ui.painter()
+            .galley(lbl_rect.min, Arc::clone(lbl_galley), lbl_col);
+    }
+    fast_ms_drag_at(
+        ui,
+        drag_rect,
+        ui.auto_id_with(slot_idx * 2 + 1),
+        slot,
+        editing_mask,
+        focus_slot,
+        slot_idx,
+        is_editing,
+        *checked,
+        val,
+        "",
+        a11y_label,
+        a11y,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn fast_kf_grid_pair_row(
     ui: &mut Ui,
     enabled: bool,
     epoch: u64,
@@ -1266,16 +1857,19 @@ fn fast_drag_pair_row(
     body_size_bits: u32,
     editing_mask: &mut u8,
     focus_slot: &mut Option<usize>,
+    left_lbl_col_w: f32,
+    right_lbl_col_w: f32,
+    lbl_a: &Arc<Galley>,
     slot_a: &mut CachedMsDragSlot,
     idx_a: usize,
     val_a: &mut u32,
-    prefix_a: &str,
     a11y_a: &str,
+    lbl_b: &Arc<Galley>,
     slot_b: &mut CachedMsDragSlot,
     idx_b: usize,
     val_b: &mut u32,
-    prefix_b: &str,
     a11y_b: &str,
+    text_color: Color32,
     a11y: bool,
 ) {
     let (sz_a, edit_a) = prepare_ms_drag_slot(
@@ -1288,7 +1882,7 @@ fn fast_drag_pair_row(
         body_size_bits,
         enabled,
         *val_a,
-        prefix_a,
+        "",
     );
     let (sz_b, edit_b) = prepare_ms_drag_slot(
         ui,
@@ -1300,25 +1894,72 @@ fn fast_drag_pair_row(
         body_size_bits,
         enabled,
         *val_b,
-        prefix_b,
+        "",
     );
-    let gap = ui.spacing().item_spacing.x;
-    let row_h = sz_a.y.max(sz_b.y);
-    let (_, row_rect) = ui.allocate_space(Vec2::new(sz_a.x + gap + sz_b.x, row_h));
-    let rect_a = egui::Rect::from_min_size(
-        egui::pos2(row_rect.min.x, row_rect.center().y - sz_a.y * 0.5),
-        sz_a,
+    let avail_w = ui.available_width().max(260.0);
+    let col_gap = 14.0_f32;
+    let lbl_gap = 6.0_f32;
+    let sub_w = ((avail_w - col_gap) * 0.5).max(120.0);
+    let box_w_a = sz_a.x.min((sub_w - left_lbl_col_w - lbl_gap).max(52.0));
+    let box_w_b = sz_b.x.min((sub_w - right_lbl_col_w - lbl_gap).max(52.0));
+    let row_h = sz_a.y.max(sz_b.y).max(lbl_a.size().y).max(lbl_b.size().y);
+    let (_, row_rect) = ui.allocate_space(Vec2::new(avail_w, row_h));
+
+    let x_left = row_rect.min.x;
+    let x_right = row_rect.min.x + sub_w + col_gap;
+
+    let lbl_rect_a = egui::Rect::from_min_size(
+        egui::pos2(x_left, row_rect.center().y - lbl_a.size().y * 0.5),
+        lbl_a.size(),
     );
-    let rect_b = egui::Rect::from_min_size(
-        egui::pos2(rect_a.max.x + gap, row_rect.center().y - sz_b.y * 0.5),
-        sz_b,
+    let drag_rect_a = egui::Rect::from_min_size(
+        egui::pos2(
+            x_left + left_lbl_col_w + lbl_gap,
+            row_rect.center().y - sz_a.y * 0.5,
+        ),
+        Vec2::new(box_w_a, sz_a.y),
     );
-    let widget_id_a = ui.auto_id_with(idx_a);
-    let widget_id_b = ui.auto_id_with(idx_b);
+    let lbl_rect_b = egui::Rect::from_min_size(
+        egui::pos2(x_right, row_rect.center().y - lbl_b.size().y * 0.5),
+        lbl_b.size(),
+    );
+    let drag_rect_b = egui::Rect::from_min_size(
+        egui::pos2(
+            (x_right + right_lbl_col_w + lbl_gap).min(row_rect.max.x - box_w_b),
+            row_rect.center().y - sz_b.y * 0.5,
+        ),
+        Vec2::new(box_w_b, sz_b.y),
+    );
+
+    let paint_col_col = if enabled {
+        text_color
+    } else {
+        ui.visuals().widgets.noninteractive.text_color()
+    };
+    if a11y {
+        ui.interact(
+            lbl_rect_a,
+            ui.auto_id_with(("kf_lbl", idx_a)),
+            Sense::hover(),
+        )
+        .widget_info(|| WidgetInfo::labeled(Role::Label, enabled, lbl_a.text()));
+        ui.interact(
+            lbl_rect_b,
+            ui.auto_id_with(("kf_lbl", idx_b)),
+            Sense::hover(),
+        )
+        .widget_info(|| WidgetInfo::labeled(Role::Label, enabled, lbl_b.text()));
+    }
+    if ui.is_rect_visible(row_rect) {
+        ui.painter()
+            .galley(lbl_rect_a.min, Arc::clone(lbl_a), paint_col_col);
+        ui.painter()
+            .galley(lbl_rect_b.min, Arc::clone(lbl_b), paint_col_col);
+    }
     fast_ms_drag_at(
         ui,
-        rect_a,
-        widget_id_a,
+        drag_rect_a,
+        ui.auto_id_with(("tpp_kf_drag", idx_a)),
         slot_a,
         editing_mask,
         focus_slot,
@@ -1326,14 +1967,14 @@ fn fast_drag_pair_row(
         edit_a,
         enabled,
         val_a,
-        prefix_a,
+        "",
         a11y_a,
         a11y,
     );
     fast_ms_drag_at(
         ui,
-        rect_b,
-        widget_id_b,
+        drag_rect_b,
+        ui.auto_id_with(("tpp_kf_drag", idx_b)),
         slot_b,
         editing_mask,
         focus_slot,
@@ -1341,49 +1982,124 @@ fn fast_drag_pair_row(
         edit_b,
         enabled,
         val_b,
-        prefix_b,
+        "",
         a11y_b,
         a11y,
     );
 }
 
-fn fast_bias_row(
+#[allow(clippy::too_many_arguments)]
+fn fast_bias_row_aegisub(
     ui: &mut Ui,
     enabled: bool,
     value: &mut f64,
     prefix_galley: &Arc<Galley>,
+    start_galley: &Arc<Galley>,
+    end_galley: &Arc<Galley>,
     a11y_label: &str,
     text_color: Color32,
     a11y: bool,
 ) {
     let lbl_sz = prefix_galley.size();
-    let slider_sz = Vec2::new(ui.spacing().slider_width, ui.spacing().interact_size.y);
-    let gap = ui.spacing().item_spacing.x;
-    let row_h = lbl_sz.y.max(slider_sz.y);
-    let (_, row_rect) = ui.allocate_space(Vec2::new(lbl_sz.x + gap + slider_sz.x, row_h));
+    let start_sz = start_galley.size();
+    let end_sz = end_galley.size();
+    let gap = 6.0_f32;
+    let fixed_w = lbl_sz.x + gap * 3.0 + start_sz.x + end_sz.x + 4.0;
+    let slider_w = (ui.available_width() - fixed_w).clamp(90.0, 195.0);
+    let slider_sz = Vec2::new(slider_w, ui.spacing().interact_size.y);
+    let row_h = lbl_sz.y.max(start_sz.y).max(end_sz.y).max(slider_sz.y);
+    let (_, row_rect) = ui.allocate_space(Vec2::new(fixed_w + slider_w, row_h));
+
     let lbl_rect = egui::Rect::from_min_size(
         egui::pos2(row_rect.min.x, row_rect.center().y - lbl_sz.y * 0.5),
         lbl_sz,
     );
-    if a11y {
-        let lbl_resp = ui.interact(lbl_rect, ui.auto_id_with("bias_lbl"), Sense::hover());
-        lbl_resp.widget_info(|| {
-            WidgetInfo::labeled(Role::Label, ui.is_enabled(), prefix_galley.text())
-        });
-    }
-    if ui.is_rect_visible(lbl_rect) {
-        ui.painter()
-            .galley(lbl_rect.min, Arc::clone(prefix_galley), text_color);
-    }
+    let start_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            lbl_rect.max.x + 10.0,
+            row_rect.center().y - start_sz.y * 0.5,
+        ),
+        start_sz,
+    );
     let slider_rect = egui::Rect::from_min_size(
         egui::pos2(
-            lbl_rect.max.x + gap,
+            start_rect.max.x + gap,
             row_rect.center().y - slider_sz.y * 0.5,
         ),
         slider_sz,
     );
-    let slider_id = ui.auto_id_with("bias_slider");
-    fast_bias_slider_at(ui, slider_rect, slider_id, enabled, value, a11y_label, a11y);
+    let end_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            slider_rect.max.x + gap,
+            row_rect.center().y - end_sz.y * 0.5,
+        ),
+        end_sz,
+    );
+
+    if a11y {
+        ui.interact(lbl_rect, ui.auto_id_with("bias_lbl"), Sense::hover())
+            .widget_info(|| {
+                WidgetInfo::labeled(Role::Label, ui.is_enabled(), prefix_galley.text())
+            });
+    }
+    if ui.is_rect_visible(row_rect) {
+        let col = if enabled {
+            text_color
+        } else {
+            ui.visuals().widgets.noninteractive.text_color()
+        };
+        let painter = ui.painter();
+        painter.galley(lbl_rect.min, Arc::clone(prefix_galley), col);
+        painter.galley(start_rect.min, Arc::clone(start_galley), col);
+        painter.galley(end_rect.min, Arc::clone(end_galley), col);
+    }
+    fast_bias_slider_at(
+        ui,
+        slider_rect,
+        ui.auto_id_with("bias_slider"),
+        enabled,
+        value,
+        a11y_label,
+        a11y,
+    );
+}
+
+fn toggle_tpp_style(
+    tpp_styles_none: &mut bool,
+    styles_filter: &mut Vec<String>,
+    style_galleys: &[(String, Arc<Galley>)],
+    style_name: &str,
+    checked_now: bool,
+) {
+    if *tpp_styles_none {
+        *tpp_styles_none = false;
+        styles_filter.clear();
+        styles_filter.push(style_name.to_owned());
+    } else if styles_filter.is_empty() {
+        for (s, _) in style_galleys {
+            if s != style_name {
+                styles_filter.push(s.clone());
+            }
+        }
+        if styles_filter.is_empty() {
+            *tpp_styles_none = true;
+        }
+    } else if checked_now {
+        if !styles_filter.iter().any(|s| s == style_name) {
+            styles_filter.push(style_name.to_owned());
+        }
+        if style_galleys
+            .iter()
+            .all(|(s, _)| styles_filter.iter().any(|f| f == s))
+        {
+            styles_filter.clear();
+        }
+    } else {
+        styles_filter.retain(|s| s != style_name);
+        if styles_filter.is_empty() {
+            *tpp_styles_none = true;
+        }
+    }
 }
 
 /// Renders whichever dialog is currently open in `host.open`, returning any confirmed [`DialogAction`].
@@ -1413,165 +2129,200 @@ pub fn show_active_dialog(
                 host.shift_time_text = format_ass_time_ms(i64::from(d.time_cs) * 10);
                 host.shift_time_synced_cs = d.time_cs;
             }
-            ui.columns(2, |cols| {
-                // Left column: Shift by, Direction, Affect, Times
-                let by_hdr = catalog.get("dlg-shift-group-by").unwrap_or("Shift by");
-                ui_theme::titled_group_box(&mut cols[0], by_hdr, |ui| {
-                    ui.horizontal(|ui| {
+            let avail = ui.available_rect_before_wrap();
+            let col_gap = 10.0_f32;
+            let total_w = if avail.width().is_finite() {
+                avail.width().max(420.0)
+            } else {
+                556.0
+            };
+            let col0_w = ((total_w - col_gap) * 0.41).clamp(225.0, 255.0);
+            let col1_w = (total_w - col0_w - col_gap).max(160.0);
+            let col_layout = egui::Layout::top_down(egui::Align::Min);
+
+            let col0_left = avail.left();
+            let mut col0 = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_max(
+                        egui::pos2(col0_left, avail.top()),
+                        egui::pos2(col0_left + col0_w, avail.bottom()),
+                    ))
+                    .layout(col_layout),
+            );
+            // Left column: Shift by, Affect, Times (all stacked cleanly)
+            let by_hdr = catalog.get("dlg-shift-group-by").unwrap_or("Shift by");
+            ui_theme::titled_group_box(&mut col0, by_hdr, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut d.mode,
+                        ShiftModeKind::Time,
+                        catalog.get("dlg-shift-time").unwrap_or("Time:"),
+                    );
+                    let t_resp = show_ass_time_overwrite_edit(
+                        ui,
+                        &mut host.shift_time_text,
+                        122.0,
+                        "shift_times_time_input",
+                        d.mode == ShiftModeKind::Time,
+                        None,
+                        (d.mode == ShiftModeKind::Time).then_some(ActiveDialog::ShiftTimes),
+                    );
+                    if t_resp.changed()
+                        && let Some(ms) = parse_ass_time_ms(&host.shift_time_text)
+                    {
+                        let cs = u32::try_from(((ms.max(0) + 5) / 10).max(0)).unwrap_or(u32::MAX);
+                        d.time_cs = cs;
+                        host.shift_time_synced_cs = cs;
+                    } else if t_resp.lost_focus() {
+                        host.shift_time_text = format_ass_time_ms(i64::from(d.time_cs) * 10);
+                        host.shift_time_synced_cs = d.time_cs;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(host.video_loaded, |ui| {
                         ui.radio_value(
                             &mut d.mode,
-                            ShiftModeKind::Time,
-                            catalog.get("dlg-shift-time").unwrap_or("Time:"),
+                            ShiftModeKind::Frames,
+                            catalog.get("dlg-shift-frames").unwrap_or("Frames:"),
                         );
-                        let t_resp = ui.add_enabled(
-                            d.mode == ShiftModeKind::Time,
-                            egui::TextEdit::singleline(&mut host.shift_time_text)
-                                .desired_width(88.0)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        if d.mode == ShiftModeKind::Time {
-                            focus_first_on_open(ui, ActiveDialog::ShiftTimes, &t_resp);
-                        }
-                        if t_resp.changed()
-                            && let Some(ms) = parse_ass_time_ms(&host.shift_time_text)
-                        {
-                            let cs =
-                                u32::try_from(((ms.max(0) + 5) / 10).max(0)).unwrap_or(u32::MAX);
-                            d.time_cs = cs;
-                            host.shift_time_synced_cs = cs;
-                        } else if t_resp.lost_focus() {
-                            host.shift_time_text = format_ass_time_ms(i64::from(d.time_cs) * 10);
-                            host.shift_time_synced_cs = d.time_cs;
-                        }
                     });
-                    ui.horizontal(|ui| {
-                        ui.add_enabled_ui(host.video_loaded, |ui| {
-                            ui.radio_value(
-                                &mut d.mode,
-                                ShiftModeKind::Frames,
-                                catalog.get("dlg-shift-frames").unwrap_or("Frames:"),
-                            );
-                        });
-                        let f_resp = ui.add_enabled(
+                    let f_sz = Vec2::new(80.0, ui.spacing().interact_size.y);
+                    let f_resp = ui
+                        .add_enabled_ui(
                             host.video_loaded && d.mode == ShiftModeKind::Frames,
-                            egui::DragValue::new(&mut d.frames).range(0..=999_999),
-                        );
-                        let frames_a11y = catalog
-                            .get("dlg-shift-frames-a11y")
-                            .unwrap_or("Shift frames");
-                        f_resp.widget_info(|| {
-                            labeled_drag_info(
-                                host.video_loaded && d.mode == ShiftModeKind::Frames,
-                                f64::from(d.frames),
-                                frames_a11y,
-                            )
-                        });
-                        if d.mode == ShiftModeKind::Frames && d.frames == 0 {
-                            ui.label(
-                                RichText::new(
-                                    catalog
-                                        .get("dlg-shift-zero-frame-snap")
-                                        .unwrap_or("0 = snap"),
+                            |ui| {
+                                ui.add_sized(
+                                    f_sz,
+                                    egui::DragValue::new(&mut d.frames).range(0..=999_999),
                                 )
-                                .small()
-                                .color(rgba(palette.text_secondary)),
-                            );
-                        }
+                            },
+                        )
+                        .inner;
+                    let frames_a11y = catalog
+                        .get("dlg-shift-frames-a11y")
+                        .unwrap_or("Shift frames");
+                    f_resp.widget_info(|| {
+                        labeled_drag_info(
+                            host.video_loaded && d.mode == ShiftModeKind::Frames,
+                            f64::from(d.frames),
+                            frames_a11y,
+                        )
                     });
-                    ui.horizontal(|ui| {
-                        ui.radio_value(
-                            &mut d.direction,
-                            ShiftDirectionKind::Forward,
-                            catalog.get("dlg-shift-forward").unwrap_or("Forward"),
+                    if d.mode == ShiftModeKind::Frames && d.frames == 0 {
+                        ui.label(
+                            RichText::new(
+                                catalog
+                                    .get("dlg-shift-zero-frame-snap")
+                                    .unwrap_or("0 = snap"),
+                            )
+                            .small()
+                            .color(rgba(palette.text_secondary)),
                         );
-                        ui.radio_value(
-                            &mut d.direction,
-                            ShiftDirectionKind::Backward,
-                            catalog.get("dlg-shift-backward").unwrap_or("Backward"),
-                        );
-                    });
-                });
-
-                cols[0].add_space(4.0);
-                let affect_hdr = catalog.get("dlg-shift-group-affect").unwrap_or("Affect");
-                ui_theme::titled_group_box(&mut cols[0], affect_hdr, |ui| {
-                    ui.radio_value(
-                        &mut d.affect,
-                        ShiftAffectKind::All,
-                        catalog.get("dlg-shift-affect-all").unwrap_or("All rows"),
-                    );
-                    ui.radio_value(
-                        &mut d.affect,
-                        ShiftAffectKind::Selected,
-                        catalog
-                            .get("dlg-shift-affect-selected")
-                            .unwrap_or("Selected rows"),
-                    );
-                    ui.radio_value(
-                        &mut d.affect,
-                        ShiftAffectKind::SelectionOnward,
-                        catalog
-                            .get("dlg-shift-affect-onward")
-                            .unwrap_or("Selection onward"),
-                    );
-                });
-
-                cols[0].add_space(4.0);
-                let times_hdr = catalog.get("dlg-shift-group-times").unwrap_or("Times");
-                ui_theme::titled_group_box(&mut cols[0], times_hdr, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(
-                            &mut d.target,
-                            ShiftTargetKind::Both,
-                            catalog.get("dlg-shift-both").unwrap_or("Start & End"),
-                        );
-                        ui.radio_value(
-                            &mut d.target,
-                            ShiftTargetKind::Start,
-                            catalog.get("dlg-shift-start-only").unwrap_or("Start only"),
-                        );
-                        ui.radio_value(
-                            &mut d.target,
-                            ShiftTargetKind::End,
-                            catalog.get("dlg-shift-end-only").unwrap_or("End only"),
-                        );
-                    });
-                });
-
-                // Right column: Shift History + Clear
-                let hist_hdr = catalog
-                    .get("dlg-shift-group-history")
-                    .unwrap_or("Shift History");
-                ui_theme::titled_group_box(&mut cols[1], hist_hdr, |ui| {
-                    let count_str = d.history.len().to_string();
-                    let mut hist_cnt = String::new();
-                    if !catalog.format_into(
-                        "dlg-shift-history-entries",
-                        &[("count", &count_str)],
-                        &mut hist_cnt,
-                    ) {
-                        hist_cnt = format!("History ({} entries)", d.history.len());
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(hist_cnt).small());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let clr = catalog.get("dlg-shift-clear").unwrap_or("Clear");
-                            if ui
-                                .add_enabled(!d.history.is_empty(), egui::Button::new(clr))
-                                .clicked()
-                            {
-                                d.history.clear();
-                                host.shift_history_sel = None;
-                            }
-                        });
-                    });
-                    ui.separator();
-                    let mut restore_idx: Option<usize> = None;
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut d.direction,
+                        ShiftDirectionKind::Forward,
+                        catalog.get("dlg-shift-forward").unwrap_or("Forward"),
+                    );
+                    ui.radio_value(
+                        &mut d.direction,
+                        ShiftDirectionKind::Backward,
+                        catalog.get("dlg-shift-backward").unwrap_or("Backward"),
+                    );
+                });
+            });
+
+            col0.add_space(4.0);
+            let affect_hdr = catalog.get("dlg-shift-group-affect").unwrap_or("Affect");
+            ui_theme::titled_group_box(&mut col0, affect_hdr, |ui| {
+                ui.radio_value(
+                    &mut d.affect,
+                    ShiftAffectKind::All,
+                    catalog.get("dlg-shift-affect-all").unwrap_or("All rows"),
+                );
+                ui.radio_value(
+                    &mut d.affect,
+                    ShiftAffectKind::Selected,
+                    catalog
+                        .get("dlg-shift-affect-selected")
+                        .unwrap_or("Selected rows"),
+                );
+                ui.radio_value(
+                    &mut d.affect,
+                    ShiftAffectKind::SelectionOnward,
+                    catalog
+                        .get("dlg-shift-affect-onward")
+                        .unwrap_or("Selection onward"),
+                );
+            });
+
+            col0.add_space(4.0);
+            let times_hdr = catalog.get("dlg-shift-group-times").unwrap_or("Times");
+            ui_theme::titled_group_box(&mut col0, times_hdr, |ui| {
+                ui.radio_value(
+                    &mut d.target,
+                    ShiftTargetKind::Both,
+                    catalog
+                        .get("dlg-shift-target-both")
+                        .unwrap_or("Start and End times"),
+                );
+                ui.radio_value(
+                    &mut d.target,
+                    ShiftTargetKind::Start,
+                    catalog
+                        .get("dlg-shift-target-start")
+                        .unwrap_or("Start times only"),
+                );
+                ui.radio_value(
+                    &mut d.target,
+                    ShiftTargetKind::End,
+                    catalog
+                        .get("dlg-shift-target-end")
+                        .unwrap_or("End times only"),
+                );
+            });
+            let col0_bottom = col0.min_rect().max.y;
+
+            // Right column: Shift History stretching full height of left column + full-width Clear at bottom
+            let col1_left = col0_left + col0_w + col_gap;
+            let mut col1 = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_max(
+                        egui::pos2(col1_left, avail.top()),
+                        egui::pos2(col1_left + col1_w, avail.bottom()),
+                    ))
+                    .layout(col_layout),
+            );
+            let hist_hdr = catalog
+                .get("dlg-shift-group-history")
+                .unwrap_or("Shift History");
+            ui_theme::titled_group_box(&mut col1, hist_hdr, |ui| {
+                let count_str = d.history.len().to_string();
+                let mut hist_cnt = String::new();
+                if !catalog.format_into(
+                    "dlg-shift-history-entries",
+                    &[("count", &count_str)],
+                    &mut hist_cnt,
+                ) {
+                    hist_cnt = format!("History ({} entries)", d.history.len());
+                }
+                ui.label(RichText::new(hist_cnt).small());
+                ui.add_space(2.0);
+                let clear_h = ui.spacing().interact_size.y.max(24.0);
+                let scroll_h =
+                    (col0_bottom - ui.cursor().top() - 8.0 - 4.0 - clear_h - 8.0).max(96.0);
+                let mut restore_idx: Option<usize> = None;
+                ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                    ui.set_min_height(scroll_h);
                     ScrollArea::vertical()
                         .id_salt("shift_times_history_scroll")
-                        .min_scrolled_height(150.0)
-                        .max_height(155.0)
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(scroll_h)
+                        .max_height(scroll_h)
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             if d.history.is_empty() {
                                 ui.label(
                                     RichText::new(
@@ -1634,36 +2385,52 @@ pub fn show_active_dialog(
                                 }
                             }
                         });
-                    if let Some(idx) = restore_idx
-                        && let Some(entry) = d.history.get(idx)
-                    {
-                        host.shift_history_sel = Some(idx);
-                        d.mode = entry.mode;
-                        match entry.mode {
-                            ShiftModeKind::Time => {
-                                d.time_cs = entry.amount_cs_or_frames;
-                                host.shift_time_text =
-                                    format_ass_time_ms(i64::from(d.time_cs) * 10);
-                                host.shift_time_synced_cs = d.time_cs;
-                            }
-                            ShiftModeKind::Frames => d.frames = entry.amount_cs_or_frames,
-                        }
-                        d.direction = entry.direction;
-                        d.target = entry.target;
-                        d.affect = entry.affect;
-                    }
                 });
+                if let Some(idx) = restore_idx
+                    && let Some(entry) = d.history.get(idx)
+                {
+                    host.shift_history_sel = Some(idx);
+                    d.mode = entry.mode;
+                    match entry.mode {
+                        ShiftModeKind::Time => {
+                            d.time_cs = entry.amount_cs_or_frames;
+                            host.shift_time_text = format_ass_time_ms(i64::from(d.time_cs) * 10);
+                            host.shift_time_synced_cs = d.time_cs;
+                        }
+                        ShiftModeKind::Frames => d.frames = entry.amount_cs_or_frames,
+                    }
+                    d.direction = entry.direction;
+                    d.target = entry.target;
+                    d.affect = entry.affect;
+                }
+                ui.add_space(4.0);
+                let clr = catalog.get("dlg-shift-clear").unwrap_or("Clear");
+                if ui
+                    .add_enabled(
+                        !d.history.is_empty(),
+                        egui::Button::new(clr).min_size(Vec2::new(ui.available_width(), clear_h)),
+                    )
+                    .clicked()
+                {
+                    d.history.clear();
+                    host.shift_history_sel = None;
+                }
             });
+            let col1_bottom = col1.min_rect().max.y;
+            ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+                avail.min,
+                egui::pos2(col1_left + col1_w, col0_bottom.max(col1_bottom)),
+            ));
             ui.add_space(4.0);
             let help_lbl = catalog.get("btn-help").unwrap_or("Help");
             let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
             let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
-            let [help_c, ok_c, canc_c] = ui_theme::dialog_footer_buttons(
+            let [ok_c, canc_c, help_c] = ui_theme::dialog_footer_buttons(
                 ui,
                 [
-                    (help_lbl, true, false),
                     (ok_lbl, true, true),
                     (cancel_lbl, true, false),
+                    (help_lbl, true, false),
                 ],
             );
             if help_c {
@@ -1701,16 +2468,22 @@ pub fn show_active_dialog(
                 let text_col = ui.visuals().text_color();
 
                 let avail = ui.available_rect_before_wrap();
-                let col_gap = ui.spacing().item_spacing.x;
+                let col_gap = 8.0_f32;
                 let total_w = if avail.width().is_finite() {
-                    avail.width()
+                    avail.width().max(420.0)
                 } else {
-                    520.0
+                    644.0
                 };
-                let col_w = ((total_w - col_gap) * 0.5).max(120.0);
+                let col0_w = if total_w >= 560.0 {
+                    (total_w * 0.295).clamp(185.0, 200.0)
+                } else {
+                    (total_w * 0.34).max(145.0)
+                };
+                let col1_w = (total_w - col0_w - col_gap).max(220.0);
                 let col_layout = egui::Layout::top_down(egui::Align::Min);
                 let paint_inline_group = |ui: &mut Ui,
                                           outer_left: f32,
+                                          group_w: f32,
                                           title: &Arc<Galley>,
                                           body: &mut dyn FnMut(&mut Ui)|
                  -> f32 {
@@ -1721,7 +2494,7 @@ pub fn show_active_dialog(
                     let outer_bottom = ui.min_rect().max.y.max(y_top + top_pad) + 8.0;
                     let outer = egui::Rect::from_min_max(
                         egui::pos2(outer_left, y_top),
-                        egui::pos2(outer_left + col_w, outer_bottom),
+                        egui::pos2(outer_left + group_w, outer_bottom),
                     );
                     ui_theme::paint_titled_group_frame(ui, outer, title, text_col, a11y);
                     let dy = (outer_bottom - ui.cursor().top()).max(0.0);
@@ -1731,157 +2504,28 @@ pub fn show_active_dialog(
                     outer_bottom
                 };
 
+                // Render RIGHT column first to measure exact height for full-height left style box.
                 let col0_left = avail.left();
-                let mut col0 = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_min_max(
-                            egui::pos2(col0_left + 8.0, avail.top()),
-                            egui::pos2(col0_left + col_w - 8.0, avail.bottom()),
-                        ))
-                        .layout(col_layout),
-                );
-                // Left column: Lead-in/out, Continuous, Keyframe snapping
-                paint_inline_group(&mut col0, col0_left, &st.group_lead, &mut |ui| {
-                    fast_checkbox_drag_row(
-                        ui,
-                        &mut d.enable_lead_in,
-                        &st.chk_lead_in,
-                        s0,
-                        editing_mask,
-                        focus_edit_slot,
-                        0,
-                        epoch_gen,
-                        loc,
-                        body_size_bits,
-                        &mut d.lead_in_ms,
-                        st.lead_in_a11y,
-                        a11y,
-                    );
-                    fast_checkbox_drag_row(
-                        ui,
-                        &mut d.enable_lead_out,
-                        &st.chk_lead_out,
-                        s1,
-                        editing_mask,
-                        focus_edit_slot,
-                        1,
-                        epoch_gen,
-                        loc,
-                        body_size_bits,
-                        &mut d.lead_out_ms,
-                        st.lead_out_a11y,
-                        a11y,
-                    );
-                });
-
-                col0.add_space(4.0);
-                paint_inline_group(&mut col0, col0_left, &st.group_adjacent, &mut |ui| {
-                    fast_checkbox_drag_row(
-                        ui,
-                        &mut d.enable_adjacent,
-                        &st.chk_adjacent,
-                        s2,
-                        editing_mask,
-                        focus_edit_slot,
-                        2,
-                        epoch_gen,
-                        loc,
-                        body_size_bits,
-                        &mut d.adjacent_threshold_ms,
-                        st.adj_thr_lbl,
-                        a11y,
-                    );
-                    fast_bias_row(
-                        ui,
-                        d.enable_adjacent,
-                        &mut d.adjacent_bias,
-                        &st.adj_bias_prefix,
-                        st.adj_bias_lbl,
-                        text_col,
-                        a11y,
-                    );
-                });
-
-                col0.add_space(4.0);
-                let col0_bottom =
-                    paint_inline_group(&mut col0, col0_left, &st.group_keyframes, &mut |ui| {
-                        let kf_avail = host.keyframes_loaded;
-                        fast_checkbox_enabled_a11y(
-                            ui,
-                            kf_avail,
-                            &mut d.enable_keyframes,
-                            &st.chk_keyframes,
-                            a11y,
-                        );
-                        let kf_active = kf_avail && d.enable_keyframes;
-                        fast_drag_pair_row(
-                            ui,
-                            kf_active,
-                            epoch_gen,
-                            loc,
-                            body_size_bits,
-                            editing_mask,
-                            focus_edit_slot,
-                            s3,
-                            3,
-                            &mut d.kf_start_before_ms,
-                            st.kf_start_prev_prefix,
-                            st.kf_start_prev_a11y,
-                            s4,
-                            4,
-                            &mut d.kf_start_after_ms,
-                            st.kf_start_next_prefix,
-                            st.kf_start_next_a11y,
-                            a11y,
-                        );
-                        fast_drag_pair_row(
-                            ui,
-                            kf_active,
-                            epoch_gen,
-                            loc,
-                            body_size_bits,
-                            editing_mask,
-                            focus_edit_slot,
-                            s5,
-                            5,
-                            &mut d.kf_end_before_ms,
-                            st.kf_end_prev_prefix,
-                            st.kf_end_prev_a11y,
-                            s6,
-                            6,
-                            &mut d.kf_end_after_ms,
-                            st.kf_end_next_prefix,
-                            st.kf_end_next_a11y,
-                            a11y,
-                        );
-                        if !kf_avail {
-                            fast_galley_label_a11y(ui, &st.keyframes_missing_hint, sec_col, a11y);
-                        }
-                    });
-
-                let col1_left = col0_left + col_w + col_gap;
+                let col1_left = col0_left + col0_w + col_gap;
                 let mut col1 = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(egui::Rect::from_min_max(
                             egui::pos2(col1_left + 8.0, avail.top()),
-                            egui::pos2(col1_left + col_w - 8.0, avail.bottom()),
+                            egui::pos2(col1_left + col1_w - 8.0, avail.bottom()),
                         ))
                         .layout(col_layout),
                 );
-                // Right column: Options + Styles filter
-                paint_inline_group(&mut col1, col1_left, &st.group_options, &mut |ui| {
-                    fast_checkbox_enabled_a11y(
-                        ui,
-                        true,
-                        &mut d.skip_comments,
-                        &st.chk_skip_comments,
-                        a11y,
-                    );
-                    fast_checkbox_enabled_a11y(
+
+                // 1. Options
+                paint_inline_group(&mut col1, col1_left, col1_w, &st.group_options, &mut |ui| {
+                    fast_checkbox_pair_or_stack(
                         ui,
                         !host.tpp_none_selected,
                         &mut host.tpp_selected_only,
                         &st.chk_selected_only,
+                        true,
+                        &mut d.skip_comments,
+                        &st.chk_skip_comments,
                         a11y,
                     );
                     fast_checkbox_enabled_a11y(
@@ -1894,31 +2538,276 @@ pub fn show_active_dialog(
                 });
 
                 col1.add_space(4.0);
-                let col1_bottom =
-                    paint_inline_group(&mut col1, col1_left, &st.group_styles, &mut |ui| {
-                        let mut filter_active = !d.styles_filter.is_empty();
-                        if fast_checkbox_enabled_a11y(
+                // 2. Lead-in / Lead-out
+                paint_inline_group(&mut col1, col1_left, col1_w, &st.group_lead, &mut |ui| {
+                    fast_checkbox_drag_pair_or_stack(
+                        ui,
+                        epoch_gen,
+                        loc,
+                        body_size_bits,
+                        editing_mask,
+                        focus_edit_slot,
+                        &mut d.enable_lead_in,
+                        &st.chk_lead_in,
+                        s0,
+                        &mut d.lead_in_ms,
+                        st.lead_in_a11y,
+                        &mut d.enable_lead_out,
+                        &st.chk_lead_out,
+                        s1,
+                        &mut d.lead_out_ms,
+                        st.lead_out_a11y,
+                        a11y,
+                    );
+                });
+
+                col1.add_space(4.0);
+                // 3. Make adjacent subtitles continuous
+                paint_inline_group(
+                    &mut col1,
+                    col1_left,
+                    col1_w,
+                    &st.group_adjacent,
+                    &mut |ui| {
+                        fast_enable_labeled_drag_row(
                             ui,
-                            true,
-                            &mut filter_active,
-                            &st.chk_filter_styles,
+                            &mut d.enable_adjacent,
+                            &st.chk_enable,
+                            &st.adj_max_gap_lbl,
+                            s2,
+                            editing_mask,
+                            focus_edit_slot,
+                            2,
+                            epoch_gen,
+                            loc,
+                            body_size_bits,
+                            &mut d.adjacent_threshold_ms,
+                            st.adj_thr_lbl,
+                            text_col,
                             a11y,
-                        ) {
-                            if filter_active {
-                                if let Some(first) = host.script_styles.first() {
-                                    d.styles_filter.push(first.clone());
-                                }
-                            } else {
-                                d.styles_filter.clear();
+                        );
+                        fast_bias_row_aegisub(
+                            ui,
+                            d.enable_adjacent,
+                            &mut d.adjacent_bias,
+                            &st.adj_bias_prefix,
+                            &st.adj_bias_start,
+                            &st.adj_bias_end,
+                            st.adj_bias_lbl,
+                            text_col,
+                            a11y,
+                        );
+                    },
+                );
+
+                col1.add_space(4.0);
+                // 4. Keyframe snapping
+                let col1_bottom = paint_inline_group(
+                    &mut col1,
+                    col1_left,
+                    col1_w,
+                    &st.group_keyframes,
+                    &mut |ui| {
+                        let kf_avail = host.keyframes_loaded;
+                        let enable_sz = fast_checkbox_size(ui, &st.chk_enable);
+                        let hint_sz = st.keyframes_missing_hint.size();
+                        if !kf_avail && enable_sz.x + 12.0 + hint_sz.x <= ui.available_width() {
+                            let row_h = enable_sz.y.max(hint_sz.y);
+                            let (_, row_rect) =
+                                ui.allocate_space(Vec2::new(enable_sz.x + 12.0 + hint_sz.x, row_h));
+                            let chk_rect = egui::Rect::from_min_size(
+                                egui::pos2(row_rect.min.x, row_rect.center().y - enable_sz.y * 0.5),
+                                enable_sz,
+                            );
+                            let hint_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    chk_rect.max.x + 12.0,
+                                    row_rect.center().y - hint_sz.y * 0.5,
+                                ),
+                                hint_sz,
+                            );
+                            fast_checkbox_in_rect(
+                                ui,
+                                chk_rect,
+                                ui.auto_id_with("kf_enable"),
+                                false,
+                                &mut d.enable_keyframes,
+                                &st.chk_enable,
+                                a11y,
+                            );
+                            if a11y {
+                                ui.interact(hint_rect, ui.auto_id_with("kf_hint"), Sense::hover())
+                                    .widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::Label,
+                                            ui.is_enabled(),
+                                            st.keyframes_missing_hint.text(),
+                                        )
+                                    });
+                            }
+                            if ui.is_rect_visible(hint_rect) {
+                                ui.painter().galley(
+                                    hint_rect.min,
+                                    Arc::clone(&st.keyframes_missing_hint),
+                                    sec_col,
+                                );
+                            }
+                        } else {
+                            fast_checkbox_enabled_a11y(
+                                ui,
+                                kf_avail,
+                                &mut d.enable_keyframes,
+                                &st.chk_enable,
+                                a11y,
+                            );
+                            if !kf_avail {
+                                fast_galley_label_a11y(
+                                    ui,
+                                    &st.keyframes_missing_hint,
+                                    sec_col,
+                                    a11y,
+                                );
                             }
                         }
-                        if d.styles_filter.is_empty() {
-                            fast_galley_label_a11y(ui, &st.all_styles_label, sec_col, a11y);
+
+                        let kf_active = kf_avail && d.enable_keyframes;
+                        let left_lbl_col_w = st
+                            .kf_start_before_lbl
+                            .size()
+                            .x
+                            .max(st.kf_end_before_lbl.size().x);
+                        let right_lbl_col_w = st
+                            .kf_start_after_lbl
+                            .size()
+                            .x
+                            .max(st.kf_end_after_lbl.size().x);
+                        fast_kf_grid_pair_row(
+                            ui,
+                            kf_active,
+                            epoch_gen,
+                            loc,
+                            body_size_bits,
+                            editing_mask,
+                            focus_edit_slot,
+                            left_lbl_col_w,
+                            right_lbl_col_w,
+                            &st.kf_start_before_lbl,
+                            s3,
+                            3,
+                            &mut d.kf_start_before_ms,
+                            st.kf_start_prev_a11y,
+                            &st.kf_start_after_lbl,
+                            s4,
+                            4,
+                            &mut d.kf_start_after_ms,
+                            st.kf_start_next_a11y,
+                            text_col,
+                            a11y,
+                        );
+                        fast_kf_grid_pair_row(
+                            ui,
+                            kf_active,
+                            epoch_gen,
+                            loc,
+                            body_size_bits,
+                            editing_mask,
+                            focus_edit_slot,
+                            left_lbl_col_w,
+                            right_lbl_col_w,
+                            &st.kf_end_before_lbl,
+                            s5,
+                            5,
+                            &mut d.kf_end_before_ms,
+                            st.kf_end_prev_a11y,
+                            &st.kf_end_after_lbl,
+                            s6,
+                            6,
+                            &mut d.kf_end_after_ms,
+                            st.kf_end_next_a11y,
+                            text_col,
+                            a11y,
+                        );
+                    },
+                );
+
+                // Render LEFT column ("Apply to styles") matching exact full height of right column.
+                let col0_bottom = col1_bottom.max(avail.top() + 260.0);
+                let col0_outer = egui::Rect::from_min_max(
+                    egui::pos2(col0_left, avail.top()),
+                    egui::pos2(col0_left + col0_w, col0_bottom),
+                );
+                let title_pad = (st.group_styles.size().y.clamp(12.0, 32.0) + 4.0).ceil();
+                let inner_left = col0_left + 8.0;
+                let inner_right = col0_left + col0_w - 8.0;
+                let inner_w = (inner_right - inner_left).max(80.0);
+                let btn_h = ui.spacing().interact_size.y.max(24.0);
+                let btn_y = col0_bottom - 8.0 - btn_h;
+                let list_top = avail.top() + title_pad;
+                let list_bottom = (btn_y - 6.0).max(list_top + 48.0);
+                let list_rect = egui::Rect::from_min_max(
+                    egui::pos2(inner_left, list_top),
+                    egui::pos2(inner_right, list_bottom),
+                );
+
+                let visuals = ui.visuals();
+                ui.painter().rect(
+                    list_rect,
+                    egui::CornerRadius::same(2),
+                    visuals.extreme_bg_color,
+                    visuals.widgets.noninteractive.bg_stroke,
+                    egui::StrokeKind::Inside,
+                );
+
+                let row_h = ui.spacing().interact_size.y.max(18.0);
+                let list_inner = list_rect.shrink(4.0);
+                let needed_h = style_galleys.len() as f32 * row_h;
+                if needed_h <= list_inner.height() + 0.5 {
+                    let mut y = list_inner.min.y;
+                    for (idx, (style_name, style_galley)) in style_galleys.iter().enumerate() {
+                        let mut checked = !host.tpp_styles_none
+                            && (d.styles_filter.is_empty()
+                                || d.styles_filter.iter().any(|s| s == style_name));
+                        let sz = fast_checkbox_size(ui, style_galley);
+                        let row_rect = egui::Rect::from_min_size(
+                            egui::pos2(list_inner.min.x, y),
+                            Vec2::new(sz.x.min(list_inner.width()), row_h),
+                        );
+                        let id = ui.auto_id_with(("tpp_st_row", idx));
+                        if fast_checkbox_in_rect(
+                            ui,
+                            row_rect,
+                            id,
+                            true,
+                            &mut checked,
+                            style_galley,
+                            a11y,
+                        ) {
+                            toggle_tpp_style(
+                                &mut host.tpp_styles_none,
+                                &mut d.styles_filter,
+                                style_galleys,
+                                style_name,
+                                checked,
+                            );
                         }
-                        let mut render_styles_list = |ui: &mut Ui| {
+                        y += row_h;
+                    }
+                } else {
+                    let mut list_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(list_inner)
+                            .layout(col_layout),
+                    );
+                    ScrollArea::vertical()
+                        .id_salt("tpp_styles_scroll")
+                        .min_scrolled_height(list_inner.height())
+                        .max_height(list_inner.height())
+                        .show(&mut list_ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             for (style_name, style_galley) in style_galleys {
-                                let mut checked = d.styles_filter.is_empty()
-                                    || d.styles_filter.iter().any(|s| s == style_name);
+                                let mut checked = !host.tpp_styles_none
+                                    && (d.styles_filter.is_empty()
+                                        || d.styles_filter.iter().any(|s| s == style_name));
                                 if fast_checkbox_enabled_a11y(
                                     ui,
                                     true,
@@ -1926,53 +2815,73 @@ pub fn show_active_dialog(
                                     style_galley,
                                     a11y,
                                 ) {
-                                    if d.styles_filter.is_empty() {
-                                        d.styles_filter.push(style_name.clone());
-                                    } else if checked {
-                                        if !d.styles_filter.iter().any(|s| s == style_name) {
-                                            d.styles_filter.push(style_name.clone());
-                                        }
-                                    } else {
-                                        d.styles_filter.retain(|s| s != style_name);
-                                    }
+                                    toggle_tpp_style(
+                                        &mut host.tpp_styles_none,
+                                        &mut d.styles_filter,
+                                        style_galleys,
+                                        style_name,
+                                        checked,
+                                    );
                                 }
                             }
-                        };
-                        if style_galleys.is_empty() {
-                            let avail_w = ui.available_width();
-                            ui.allocate_space(Vec2::new(avail_w, 110.0));
-                        } else if style_galleys.len() <= 5 {
-                            let start_y = ui.cursor().top();
-                            render_styles_list(ui);
-                            let used_h = (ui.cursor().top() - start_y).max(0.0);
-                            if used_h < 110.0 {
-                                ui.add_space(110.0 - used_h);
-                            }
-                        } else {
-                            ScrollArea::vertical()
-                                .id_salt("tpp_styles_scroll")
-                                .min_scrolled_height(110.0)
-                                .max_height(125.0)
-                                .show(ui, render_styles_list);
-                        }
-                    });
+                        });
+                }
+
+                // Bottom "All" and "None" buttons inside Apply to styles
+                let btn_gap = 6.0_f32;
+                let btn_w = ((inner_w - btn_gap) * 0.5).max(40.0);
+                let all_rect = egui::Rect::from_min_size(
+                    egui::pos2(inner_left, btn_y),
+                    Vec2::new(btn_w, btn_h),
+                );
+                let none_rect = egui::Rect::from_min_size(
+                    egui::pos2(inner_left + btn_w + btn_gap, btn_y),
+                    Vec2::new(btn_w, btn_h),
+                );
+                if fast_tpp_button_in_rect(
+                    ui,
+                    all_rect,
+                    ui.auto_id_with("tpp_styles_all"),
+                    &st.btn_styles_all,
+                    a11y,
+                ) {
+                    host.tpp_styles_none = false;
+                    d.styles_filter.clear();
+                }
+                if fast_tpp_button_in_rect(
+                    ui,
+                    none_rect,
+                    ui.auto_id_with("tpp_styles_none"),
+                    &st.btn_styles_none,
+                    a11y,
+                ) {
+                    host.tpp_styles_none = true;
+                    d.styles_filter.clear();
+                }
+                ui_theme::paint_titled_group_frame(
+                    ui,
+                    col0_outer,
+                    &st.group_styles,
+                    text_col,
+                    a11y,
+                );
 
                 let used_bottom = col0_bottom.max(col1_bottom);
-                let used_right = col1_left + col_w;
+                let used_right = col1_left + col1_w;
                 ui.advance_cursor_after_rect(egui::Rect::from_min_max(
                     avail.min,
                     egui::pos2(used_right, used_bottom),
                 ));
 
                 ui.add_space(4.0);
-                let [help_clicked, ok_clicked, cancel_clicked] =
+                let [ok_clicked, cancel_clicked, help_clicked] =
                     ui_theme::fast_dialog_footer_buttons_a11y(
                         ui,
                         a11y,
                         [
-                            (&st.btn_help, true, false),
                             (&st.btn_ok, true, true),
                             (&st.btn_cancel, true, false),
+                            (&st.btn_help, true, false),
                         ],
                     );
                 if help_clicked {
@@ -2380,12 +3289,15 @@ pub fn show_active_dialog(
                     ui.end_row();
 
                     let tm_lbl = ui.label(catalog.get("dlg-jump-time").unwrap_or("Time:"));
-                    let tm_resp = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut host.jump_to_time_text)
-                                .desired_width(140.0),
-                        )
-                        .labelled_by(tm_lbl.id);
+                    let tm_resp = show_ass_time_overwrite_edit(
+                        ui,
+                        &mut host.jump_to_time_text,
+                        140.0,
+                        "jump_to_time_input",
+                        true,
+                        Some(tm_lbl.id),
+                        None,
+                    );
                     if let Some(parsed_ms) = parse_ass_time_ms(&host.jump_to_time_text) {
                         if tm_resp.changed() {
                             d.mode = JumpToMode::Time;
@@ -3168,7 +4080,7 @@ mod tests {
         let state_ui = Rc::clone(&state);
         let mut inited = false;
         let mut harness = Harness::builder()
-            .with_size(Vec2::new(560.0, 430.0))
+            .with_size(Vec2::new(668.0, 410.0))
             .with_accessibility_check(false)
             .build_ui(move |ui| {
                 if !inited {
@@ -3188,11 +4100,8 @@ mod tests {
         harness.run_steps(2);
         assert!(harness.query_by_label("Add lead-in (ms)").is_some());
         assert!(harness.query_by_label("Enforce non-overlapping").is_some());
-        assert!(
-            harness
-                .query_by_label("Filter by selected styles")
-                .is_some()
-        );
+        assert!(harness.query_by_label("All").is_some());
+        assert!(harness.query_by_label("None").is_some());
 
         // Keyframe snapping starts disabled until keyframes are loaded.
         assert!(!state.borrow().0.keyframes_loaded);
@@ -3207,10 +4116,146 @@ mod tests {
         harness.run();
         assert!(harness.query_by_label("Add lead-in (ms)").is_none());
         assert!(harness.query_by_label("Thêm khoảng dẫn đầu (ms)").is_some());
+        assert!(harness.query_by_label("Tất cả").is_some());
+        assert!(harness.query_by_label("Bỏ chọn").is_some());
 
         harness.get_by_label("Đồng ý").click();
         harness.run();
         assert_eq!(state.borrow().2, Some(DialogAction::ApplyTpp));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tpp_layout_columns_do_not_overlap_and_all_none_buttons_filter_styles() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::TimingPostProcessor);
+        host.script_styles = vec![
+            "Default".to_owned(),
+            "Romaji".to_owned(),
+            "Kanji".to_owned(),
+            "MissingFontStyle".to_owned(),
+        ];
+        let state = Rc::new(RefCell::new((host, AppSettings::default())));
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let def_sz = ActiveDialog::TimingPostProcessor.default_size();
+        let mut harness = Harness::builder()
+            .with_size(def_sz)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s) = *g;
+                let _ = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat);
+            });
+        harness.run_steps(2);
+
+        let left_widgets = [
+            "Default",
+            "Romaji",
+            "Kanji",
+            "MissingFontStyle",
+            "All",
+            "None",
+        ];
+        let right_widgets = [
+            "Affect selection only",
+            "Skip comment lines",
+            "Enforce non-overlapping",
+            "Add lead-in (ms)",
+            "Add lead-out (ms)",
+            "Max gap:",
+            "Starts before:",
+            "Starts after:",
+            "Ends before:",
+            "Ends after:",
+            "Keyframe start before (ms)",
+            "Keyframe start after (ms)",
+            "Keyframe end before (ms)",
+            "Keyframe end after (ms)",
+        ];
+        let left_max_x = left_widgets
+            .iter()
+            .map(|lbl| harness.get_by_label(lbl).rect().max.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let right_min_x = right_widgets
+            .iter()
+            .map(|lbl| harness.get_by_label(lbl).rect().min.x)
+            .fold(f32::INFINITY, f32::min);
+        let right_max_x = right_widgets
+            .iter()
+            .map(|lbl| harness.get_by_label(lbl).rect().max.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        assert!(
+            left_max_x < right_min_x,
+            "TPP left styles column ({left_max_x}) overlapped right column ({right_min_x})"
+        );
+        assert!(
+            right_max_x <= def_sz.x,
+            "TPP right controls overflowed dialog width: {right_max_x} > {}",
+            def_sz.x
+        );
+
+        let kf_labels = [
+            "Starts before:",
+            "Keyframe start before (ms)",
+            "Starts after:",
+            "Keyframe start after (ms)",
+            "Ends before:",
+            "Keyframe end before (ms)",
+            "Ends after:",
+            "Keyframe end after (ms)",
+        ];
+        let kf_rects: Vec<Rect> = kf_labels
+            .iter()
+            .map(|lbl| harness.get_by_label(lbl).rect())
+            .collect();
+        for (i, r) in kf_rects.iter().enumerate() {
+            assert!(
+                r.min.x >= right_min_x && r.max.x <= def_sz.x,
+                "Keyframe rect {i} out of right column bounds: {r:?}"
+            );
+            for (j, other) in kf_rects.iter().enumerate().skip(i + 1) {
+                assert!(
+                    !r.intersects(*other),
+                    "Keyframe rects {i} ({r:?}) and {j} ({other:?}) overlap"
+                );
+            }
+        }
+
+        // Clicking None clears selection; clicking Romaji selects only Romaji; clicking All clears filter.
+        harness.get_by_label("None").click();
+        harness.run();
+        assert!(state.borrow().0.tpp_styles_none);
+        assert_eq!(
+            state.borrow().0.models.tpp.styles_filter,
+            Vec::<String>::new()
+        );
+
+        harness.get_by_label("Romaji").click();
+        harness.run();
+        assert!(!state.borrow().0.tpp_styles_none);
+        assert_eq!(state.borrow().0.models.tpp.styles_filter, vec!["Romaji"]);
+
+        harness.get_by_label("All").click();
+        harness.run();
+        assert!(!state.borrow().0.tpp_styles_none);
+        assert_eq!(
+            state.borrow().0.models.tpp.styles_filter,
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -3223,7 +4268,7 @@ mod tests {
                 "Tiến tới",
                 "Lùi lại",
                 "Tất cả các dòng",
-                "Đầu & Cuối",
+                "Cả giờ đầu và giờ cuối",
                 "Lịch sử (0 mục)",
             ],
             &[
@@ -3232,10 +4277,197 @@ mod tests {
                 "Forward",
                 "Backward",
                 "All rows",
-                "Start & End",
+                "Start and End times",
                 "History (0 entries)",
             ],
         );
+    }
+
+    #[test]
+    fn shift_times_stacks_times_vertically_stretches_history_and_widens_time_input() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::ShiftTimes);
+        let state = Rc::new(RefCell::new((host, AppSettings::default())));
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let def_sz = ActiveDialog::ShiftTimes.default_size();
+        let mut harness = Harness::builder()
+            .with_size(def_sz)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s) = *g;
+                let _ = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat);
+            });
+        harness.run_steps(2);
+
+        let r_both = harness.get_by_label("Start and End times").rect();
+        let r_start = harness.get_by_label("Start times only").rect();
+        let r_end = harness.get_by_label("End times only").rect();
+        assert!(
+            r_both.max.y <= r_start.min.y + 1.0 && r_start.max.y <= r_end.min.y + 1.0,
+            "Shift Times target radios must stack vertically: both={r_both:?}, start={r_start:?}, end={r_end:?}"
+        );
+        assert!(
+            (r_both.min.x - r_start.min.x).abs() <= 2.0
+                && (r_start.min.x - r_end.min.x).abs() <= 2.0,
+            "Shift Times target radios misaligned horizontally"
+        );
+
+        let clr = harness.get_by_label("Clear").rect();
+        assert!(
+            clr.width() >= 200.0,
+            "Shift Times Clear button must span full right column width, got {}",
+            clr.width()
+        );
+        assert!(
+            (clr.max.y - r_end.max.y).abs() <= 30.0,
+            "Shift Times right history Clear button bottom ({}) must align near Times bottom ({})",
+            clr.max.y,
+            r_end.max.y
+        );
+
+        let time_input = harness
+            .get_by(|n| n.role() == Role::TextInput && n.value().as_deref() == Some("0:00:00.00"))
+            .rect();
+        assert!(
+            time_input.width() >= 118.0 && time_input.height() >= 23.0,
+            "Shift Times time input must be widened (>=118x23) to avoid clipping, got {:?}",
+            time_input.size()
+        );
+    }
+
+    #[test]
+    fn shift_times_overwrite_mask_handles_digits_ranges_rejects_backspace_and_paste() {
+        // 1. Overwrite typing from index 0: '1', '2', '3' -> "1:23:00.00" (skips ':')
+        let mut buf = "0:00:00.00".to_owned();
+        let prev = buf.clone();
+        buf.insert(0, '1');
+        let c1 = apply_ass_time_overwrite_edit(&prev, &mut buf, Some((0, 0)));
+        assert_eq!(buf, "1:00:00.00");
+        assert_eq!(c1, 2);
+
+        let prev = buf.clone();
+        buf.insert(c1, '2');
+        let c2 = apply_ass_time_overwrite_edit(&prev, &mut buf, Some((c1, c1)));
+        assert_eq!(buf, "1:20:00.00");
+        assert_eq!(c2, 3);
+
+        let prev = buf.clone();
+        buf.insert(c2, '3');
+        let c3 = apply_ass_time_overwrite_edit(&prev, &mut buf, Some((c2, c2)));
+        assert_eq!(buf, "1:23:00.00");
+        assert_eq!(c3, 5);
+
+        // 2. Typing '0' onto an existing '0' digit (e.g. idx 2) must stay at idx 2, not scan forward!
+        let prev = "1:00:00.00".to_owned();
+        let mut b0 = prev.clone();
+        b0.insert(2, '0');
+        let c_zero = apply_ass_time_overwrite_edit(&prev, &mut b0, Some((2, 2)));
+        assert_eq!(b0, "1:00:00.00");
+        assert_eq!(c_zero, 3);
+
+        // 3. Rejects > '5' at minute-tens (2) and second-tens (5), and rejects non-digits
+        for (idx, bad_ch) in [(2, '6'), (5, '9'), (0, 'a')] {
+            let prev = "1:23:45.67".to_owned();
+            let mut b = prev.clone();
+            b.insert(idx, bad_ch);
+            let c = apply_ass_time_overwrite_edit(&prev, &mut b, Some((idx, idx)));
+            assert_eq!(b, "1:23:45.67", "bad char `{bad_ch}` at {idx} mutated mask");
+            assert_eq!(c, idx);
+        }
+
+        // 4. Overwriting selected range [2..7] ("23:45") with single digit '4' resets range & places '4'
+        let prev = "1:23:45.67".to_owned();
+        let mut sel_buf = prev.clone();
+        sel_buf.replace_range(2..7, "4");
+        let sel_caret = apply_ass_time_overwrite_edit(&prev, &mut sel_buf, Some((2, 7)));
+        assert_eq!(sel_buf, "1:40:00.67");
+        assert_eq!(sel_caret, 3);
+
+        // 5. Backspace and Delete replace digits with '0' and keep separators intact
+        let prev = "1:23:45.67".to_owned();
+        let mut backspace_buf = prev.clone();
+        backspace_buf.remove(2); // Backspace from caret 3 deletes idx 2 ('2')
+        let backspace_caret =
+            apply_ass_time_overwrite_edit(&prev, &mut backspace_buf, Some((3, 3)));
+        assert_eq!(backspace_buf, "1:03:45.67");
+        assert_eq!(backspace_caret, 2);
+
+        let mut colon_buf = prev.clone();
+        colon_buf.remove(1); // Backspace right after ':' at caret 2 preserves ':'
+        let colon_caret = apply_ass_time_overwrite_edit(&prev, &mut colon_buf, Some((2, 2)));
+        assert_eq!(colon_buf, "1:23:45.67");
+        assert_eq!(colon_caret, 1);
+
+        let mut forward_del_buf = prev.clone();
+        forward_del_buf.remove(5); // Delete at caret 5 removes '4'
+        let forward_del_caret =
+            apply_ass_time_overwrite_edit(&prev, &mut forward_del_buf, Some((5, 5)));
+        assert_eq!(forward_del_buf, "1:23:05.67");
+        assert_eq!(forward_del_caret, 6);
+
+        // 6. Valid multi-char paste normalizes; invalid paste restores previous valid buffer
+        let mut paste_buf = "0:05:10.5".to_owned();
+        let _ = apply_ass_time_overwrite_edit("1:23:45.67", &mut paste_buf, Some((0, 10)));
+        assert_eq!(paste_buf, "0:05:10.50");
+
+        let mut invalid_paste_buf = "not_a_time".to_owned();
+        let _ = apply_ass_time_overwrite_edit("1:23:45.67", &mut invalid_paste_buf, Some((0, 10)));
+        assert_eq!(invalid_paste_buf, "1:23:45.67");
+    }
+
+    #[test]
+    fn shift_times_ui_opens_with_caret_at_0_and_overwrites_live_typing() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::ShiftTimes);
+        let state = Rc::new(RefCell::new((host, AppSettings::default())));
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(ActiveDialog::ShiftTimes.default_size())
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s) = *g;
+                let _ = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat);
+            });
+        harness.run_steps(3);
+
+        // Single-char typing from open caret index 0 overwrites "0:00:00.00" -> "1:23:00.00"
+        for ch in ["1", "2", "3"] {
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::Text(ch.to_owned()));
+            harness.run();
+        }
+        assert_eq!(state.borrow().0.shift_time_text, "1:23:00.00");
+        assert_eq!(state.borrow().0.models.shift_times.time_cs, 498_000);
     }
 
     #[test]

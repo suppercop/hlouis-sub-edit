@@ -625,7 +625,8 @@ fn render_catalog_group(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Ca
         ui.set_min_width(avail_w);
         let btn_w = 84.0_f32;
         let btn_h = 24.0_f32;
-        let combo_w = (avail_w - btn_w * 2.0 - 14.0).max(120.0);
+        let gap = ui.spacing().item_spacing.x;
+        let combo_w = (avail_w - btn_w * 2.0 - gap * 2.0 - 2.0).floor().max(120.0);
         ui.horizontal(|ui| {
             let mut switched_catalog: Option<String> = None;
             egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
@@ -690,7 +691,8 @@ fn render_storage_group(
         ui.set_min_width(pane_w);
         let storage_len = state.active_catalog_ref().map_or(0, |c| c.styles.len());
         let icon_col_w = 28.0_f32;
-        let list_w = (pane_w - icon_col_w - 6.0).max(110.0);
+        let gap = ui.spacing().item_spacing.x;
+        let list_w = (pane_w - icon_col_w - gap).floor().max(110.0);
 
         let mut clicked_storage: Option<usize> = None;
         let mut double_clicked_storage: Option<usize> = None;
@@ -727,7 +729,6 @@ fn render_storage_group(
                 });
             });
 
-            ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let can_up = state.selected_storage.is_some_and(|i| i > 0);
@@ -840,7 +841,7 @@ fn render_storage_group(
         }
 
         ui.add_space(4.0);
-        let btn_w = ((pane_w - 18.0) / 4.0).max(52.0);
+        let btn_w = ((pane_w - gap * 3.0) / 4.0).floor().max(52.0);
         let btn_size = Vec2::new(btn_w, 24.0);
         ui.horizontal(|ui| {
             if ui
@@ -964,7 +965,8 @@ fn render_script_group(
         }
 
         let icon_col_w = 28.0_f32;
-        let list_w = (pane_w - icon_col_w - 6.0).max(110.0);
+        let gap = ui.spacing().item_spacing.x;
+        let list_w = (pane_w - icon_col_w - gap).floor().max(110.0);
         let list_h = if state.second_sub_available {
             222.0
         } else {
@@ -1050,7 +1052,6 @@ fn render_script_group(
                 });
             });
 
-            ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 let script_len = script_styles.len();
@@ -1146,7 +1147,7 @@ fn render_script_group(
             .selected_script
             .is_some_and(|i| i < script_styles.len());
         ui.add_space(6.0);
-        let half_w = ((pane_w - 6.0) * 0.5).max(80.0);
+        let half_w = ((pane_w - gap) * 0.5).floor().max(80.0);
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -1220,7 +1221,7 @@ fn render_script_group(
         });
 
         ui.add_space(4.0);
-        let btn_w = ((pane_w - 18.0) / 4.0).max(52.0);
+        let btn_w = ((pane_w - gap * 3.0) / 4.0).floor().max(52.0);
         let btn_size = Vec2::new(btn_w, 24.0);
         ui.horizontal(|ui| {
             if ui

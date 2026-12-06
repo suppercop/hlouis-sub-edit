@@ -620,3 +620,32 @@ fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach()
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(tmp.with_extension("json.lock"));
 }
+
+#[test]
+fn e2e_tpp_none_styles_leaves_all_lines_unchanged() {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(make_dialogue(100, 300, "Default", "Alpha"));
+    let mut app = EditorApp::new_without_demo_media(script);
+    app.shell.dialogs.models.tpp.enable_lead_in = true;
+    app.shell.dialogs.models.tpp.lead_in_ms = 100;
+    app.shell.dialogs.models.tpp.enable_lead_out = false;
+    app.shell.dialogs.models.tpp.enable_adjacent = false;
+    app.shell.dialogs.models.tpp.enable_keyframes = false;
+    app.shell.dialogs.open = Some(ActiveDialog::TimingPostProcessor);
+    let app = click_button_and_pump(app, "None");
+    let app = click_button_and_pump(app, "OK");
+    assert!(app.shell.dialogs.tpp_styles_none);
+    assert_eq!(
+        app.shell
+            .doc
+            .script()
+            .events_section()
+            .expect("e")
+            .get_event(0)
+            .expect("r0")
+            .start(),
+        AssTime::from_cs(100)
+    );
+}

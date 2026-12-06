@@ -2321,3 +2321,43 @@ fn w11_audit_regressions_focus_filter_and_audio_routing() {
     );
     assert_ne!(shell.video.show_overscan, overscan_before);
 }
+
+#[test]
+fn modal_dialogs_keep_compact_width_on_1920x1080_and_style_manager_resizes() {
+    use ui_dialogs::ActiveDialog;
+
+    let script = ScriptFile::new_default();
+    let dialogs = [
+        ActiveDialog::StyleManager,
+        ActiveDialog::FontsCheck,
+        ActiveDialog::Preferences,
+        ActiveDialog::TimingPostProcessor,
+        ActiveDialog::ShiftTimes,
+    ];
+    for dlg in dialogs {
+        let mut shell = AppShell::new(script.clone());
+        shell.dialogs.open = Some(dlg);
+        let area_rect = std::rc::Rc::new(std::cell::Cell::new(egui::Rect::NOTHING));
+        let area_rect_ui = std::rc::Rc::clone(&area_rect);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1920.0, 1080.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                shell.show(ui, None, None, &ZeroClock);
+                let win_id = ui.make_persistent_id(("hlouis_dialog_win", dlg));
+                if let Some(r) = ui.ctx().memory(|m| m.area_rect(win_id)) {
+                    area_rect_ui.set(r);
+                }
+            });
+        harness.run_steps(10);
+        let r = area_rect.get();
+        let max_allowed = dlg.default_size().x + 24.0;
+        assert!(
+            r.width() > 200.0 && r.width() <= max_allowed && r.width() < 900.0,
+            "dialog {dlg:?} stretched horizontally on 1920x1080 viewport: rect={r:?}, def={:?}",
+            dlg.default_size()
+        );
+    }
+}

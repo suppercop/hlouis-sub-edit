@@ -96,6 +96,8 @@ pub struct FontsCheckState {
     pub cancel_requested: bool,
     /// Destination directory created/updated by the latest collection run.
     pub last_output_dir: Option<String>,
+    /// Locale used to format cached `log_lines` from `report` (`None` if populated manually).
+    pub report_locale: Option<Locale>,
 }
 
 impl FontsCheckState {
@@ -151,6 +153,7 @@ impl FontsCheckState {
         let adapter = FamilyOnlyAdapter(provider);
         let report = check_fonts(script, &adapter);
         self.rebuild_log_from_report_localized(&report, catalog);
+        self.report_locale = Some(catalog.locale());
         self.report = Some(report);
         self.bump_generation();
     }
@@ -279,6 +282,7 @@ struct DynamicCacheKey {
     missing_len: usize,
     missing_glyphs_len: usize,
     script_folder_hash: u64,
+    log_wrap_w_half: u32,
 }
 
 #[inline]
@@ -290,7 +294,12 @@ fn hash_str_quick(s: &str) -> u64 {
     h
 }
 
-fn compute_dynamic_key(state: &FontsCheckState, locale: Locale) -> DynamicCacheKey {
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn compute_dynamic_key(
+    state: &FontsCheckState,
+    locale: Locale,
+    log_wrap_w: f32,
+) -> DynamicCacheKey {
     let mut all_logs_hash = 0x517C_C1B7_2722_0A95u64;
     for l in &state.log_lines {
         all_logs_hash = all_logs_hash.wrapping_mul(0x0100_0000_01B3)
@@ -302,6 +311,7 @@ fn compute_dynamic_key(state: &FontsCheckState, locale: Locale) -> DynamicCacheK
         .as_ref()
         .map_or((0, 0), |r| (r.missing_fonts.len(), r.missing_glyphs.len()));
     let script_folder_hash = state.script_folder.as_deref().map_or(0, hash_str_quick);
+    let log_wrap_w_half = (log_wrap_w.max(100.0) * 2.0).round() as u32;
     DynamicCacheKey {
         locale,
         generation: state.generation,
@@ -310,6 +320,7 @@ fn compute_dynamic_key(state: &FontsCheckState, locale: Locale) -> DynamicCacheK
         missing_len,
         missing_glyphs_len,
         script_folder_hash,
+        log_wrap_w_half,
     }
 }
 
@@ -431,7 +442,7 @@ fn build_static_fonts_galleys(
 }
 
 impl FontsCheckUiCache {
-    fn sync(&mut self, ui: &Ui, state: &FontsCheckState, catalog: &Catalog) {
+    fn sync(&mut self, ui: &Ui, state: &FontsCheckState, catalog: &Catalog, log_wrap_w: f32) {
         let epoch_gen = self.epoch.sync(ui.ctx());
         let style = ui.style();
         let body_font = TextStyle::Body.resolve(style);
@@ -452,7 +463,7 @@ impl FontsCheckUiCache {
             weak_color,
             error_color,
         };
-        let dk = compute_dynamic_key(state, catalog.locale());
+        let dk = compute_dynamic_key(state, catalog.locale(), log_wrap_w);
 
         let static_dirty = self.static_key != Some(sk) || self.statics.is_none();
         let dynamic_dirty = static_dirty || self.dynamic_key != Some(dk);
@@ -488,10 +499,11 @@ impl FontsCheckUiCache {
                     } else {
                         text_color
                     };
-                    self.log_galleys.push(f.layout_no_wrap(
+                    self.log_galleys.push(f.layout(
                         line.text.clone(),
                         body_font.clone(),
                         color,
+                        log_wrap_w,
                     ));
                 }
 
@@ -714,16 +726,33 @@ pub fn show_fonts_check(
     if state.is_untitled && state.mode == FontsCollectorMode::CopyToScriptFolder {
         state.mode = FontsCollectorMode::CheckOnly;
     }
-    if state.report.is_none()
-        && state.mode == FontsCollectorMode::CheckOnly
-        && let Some(prov) = provider
+    if state.report.is_none() {
+        if state.mode == FontsCollectorMode::CheckOnly
+            && let Some(prov) = provider
+        {
+            state.run_check_localized(script, prov, catalog);
+        }
+    } else if state
+        .report_locale
+        .is_some_and(|loc| loc != catalog.locale())
+        && !state.running
+        && let Some(report) = state.report.clone()
     {
-        state.run_check(script, prov);
+        state.rebuild_log_from_report_localized(&report, catalog);
+        state.report_locale = Some(catalog.locale());
     }
+
+    let raw_avail = ui.available_width();
+    let avail_w = if raw_avail.is_finite() {
+        raw_avail.clamp(420.0, 640.0)
+    } else {
+        540.0
+    };
+    let log_wrap_w = (avail_w - 16.0).max(240.0);
 
     FONTS_CHECK_UI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        cache.sync(ui, state, catalog);
+        cache.sync(ui, state, catalog, log_wrap_w);
         let cur_pass = ui.ctx().cumulative_pass_nr();
         let just_opened = cur_pass.saturating_sub(cache.last_pass) > 1;
         cache.last_pass = cur_pass;
@@ -734,7 +763,6 @@ pub fn show_fonts_check(
         let a11y = cfg!(debug_assertions) || ui.ctx().has_accesskit_node(egui::accesskit_root_id());
         let group_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
         let group_radius = ui.visuals().widgets.noninteractive.corner_radius;
-        let avail_w = ui.available_width().max(420.0);
 
         // 1. Action radio group (flat painted frame, zero child Ui scopes)
         let bg_action = ui.painter().add(Shape::Noop);
@@ -823,9 +851,10 @@ pub fn show_fonts_check(
             | FontsCollectorMode::CopyToZip
             | FontsCollectorMode::SymlinkToFolder => {
                 ui.horizontal(|ui| {
+                    let edit_w = (avail_w - 190.0).clamp(180.0, 340.0);
                     ui.add_enabled(
                         !state.running,
-                        egui::TextEdit::singleline(&mut state.destination).desired_width(250.0),
+                        egui::TextEdit::singleline(&mut state.destination).desired_width(edit_w),
                     );
                     if fast_button(ui, dest_enabled, &st.browse_btn, a11y) {
                         action = FontsCheckAction::BrowseDestination;
@@ -849,11 +878,15 @@ pub fn show_fonts_check(
                 } else {
                     Some(&st.na_text)
                 };
-                let box_w = if box_galley.is_some() { 340.0 } else { 0.0 };
                 let box_h = box_galley.map_or(0.0, |g| (g.size().y + 6.0).max(22.0));
                 let browse_sz = fast_button_size(ui, &st.browse_btn);
                 let open_sz = fast_button_size(ui, &st.open_dest_btn);
                 let gap = ui.spacing().item_spacing.x;
+                let box_w = if box_galley.is_some() {
+                    (avail_w - browse_sz.x - open_sz.x - gap * 2.0).clamp(160.0, 380.0)
+                } else {
+                    0.0
+                };
                 let row_w = if box_galley.is_some() {
                     box_w + gap + browse_sz.x + gap + open_sz.x
                 } else {
@@ -930,7 +963,21 @@ pub fn show_fonts_check(
         let bg_log = ui.painter().add(Shape::Noop);
         let log_top = ui.cursor().min;
         let total_log_items = cache.log_galleys.len() + cache.jump_galleys.len();
-        if total_log_items <= 8 {
+        let line_gap = ui.spacing().item_spacing.y;
+        let mut total_log_h = 0.0_f32;
+        for (idx, g) in cache.log_galleys.iter().enumerate() {
+            if idx > 0 {
+                total_log_h += line_gap;
+            }
+            total_log_h += g.size().y;
+        }
+        if !cache.jump_galleys.is_empty() {
+            #[allow(clippy::cast_precision_loss)]
+            let jumps_h =
+                (cache.jump_galleys.len() as f32) * (ui.spacing().interact_size.y + line_gap);
+            total_log_h += 4.0 + jumps_h;
+        }
+        if total_log_items <= 8 && total_log_h <= 185.0 {
             if cache.log_galleys.is_empty() {
                 if state.report.is_none() {
                     paint_galley_line(ui, &st.ready_text);
@@ -956,9 +1003,10 @@ pub fn show_fonts_check(
             ScrollArea::vertical()
                 .id_salt("hlouis_missing_fonts_scroll")
                 .min_scrolled_height(135.0)
-                .max_height(190.0)
+                .max_height(185.0)
                 .show(ui, |ui| {
-                    ui.set_min_width(avail_w - 8.0);
+                    ui.set_min_width((avail_w - 8.0).min(log_wrap_w));
+                    ui.set_max_width(avail_w - 4.0);
                     for g in &cache.log_galleys {
                         paint_galley_line(ui, g);
                     }
@@ -1073,13 +1121,156 @@ mod tests {
         }];
         st.bump_generation();
         assert_ne!(st.generation, gen1);
-        let dk1 = compute_dynamic_key(&st, Locale::En);
+        let dk1 = compute_dynamic_key(&st, Locale::En, 520.0);
         st.log_lines = vec![FontsLogLine {
             text: "Line C".to_owned(),
             is_error: false,
         }];
         st.bump_generation();
-        let dk2 = compute_dynamic_key(&st, Locale::En);
+        let dk2 = compute_dynamic_key(&st, Locale::En, 520.0);
         assert_ne!(dk1, dk2);
+    }
+
+    #[test]
+    fn fonts_check_vi_auto_check_and_locale_switch_use_vietnamese_logs() {
+        struct MixedProv;
+        impl FontAvailability for MixedProv {
+            fn has_font(&self, family: &str) -> bool {
+                family.eq_ignore_ascii_case("Arial")
+            }
+            fn missing_glyphs(&self, _spec: &FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
+                glyphs.iter().copied().filter(|&c| c == '字').collect()
+            }
+        }
+
+        let mut script = ScriptFile::new_default();
+        let mut st_def = AssStyle::default();
+        st_def.set_name("Default");
+        st_def.set_fontname("Arial");
+        let mut st_miss = AssStyle::default();
+        st_miss.set_name("MissStyle");
+        st_miss.set_fontname("MissingCollectorFont");
+        script.ensure_styles_section_mut().insert_style(0, st_def);
+        script.ensure_styles_section_mut().insert_style(1, st_miss);
+        let evs = script.ensure_events_section_mut();
+        evs.push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "字",
+        ));
+        let mut ev2 = AssEvent::dialogue(
+            AssTime::from_cs(200),
+            AssTime::from_cs(400),
+            "Missing font line",
+        );
+        ev2.set_style("MissStyle");
+        evs.push_event(ev2);
+
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let cat_en = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(720.0, 540.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut state = FontsCheckState::default();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let _ = show_fonts_check(ui, &mut state, &script, Some(&MixedProv), &cat_vi);
+        });
+        out.textures_delta.clear();
+        let joined_vi: String = state
+            .log_lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined_vi.contains("Thiếu phông:") && joined_vi.contains("Thiếu ký tự trong"),
+            "expected Vietnamese missing font/glyph logs, got:\n{joined_vi}"
+        );
+        assert!(
+            !joined_vi.contains("Missing font:") && !joined_vi.contains("Missing glyphs in"),
+            "found English log leak in vi_VN:\n{joined_vi}"
+        );
+
+        // Switching locale EN -> VI re-localizes existing report logs immediately.
+        let mut state_en = FontsCheckState::default();
+        let mut out_en = ctx.run_ui(raw.clone(), |ui| {
+            let _ = show_fonts_check(ui, &mut state_en, &script, Some(&MixedProv), &cat_en);
+        });
+        out_en.textures_delta.clear();
+        assert!(
+            state_en
+                .log_lines
+                .iter()
+                .any(|l| l.text.contains("Missing font:"))
+        );
+        let mut out_vi2 = ctx.run_ui(raw, |ui| {
+            let _ = show_fonts_check(ui, &mut state_en, &script, Some(&MixedProv), &cat_vi);
+        });
+        out_vi2.textures_delta.clear();
+        assert!(
+            state_en
+                .log_lines
+                .iter()
+                .all(|l| !l.text.contains("Missing font:") && !l.text.contains("Missing glyphs in")),
+            "switching EN -> VI left English logs: {:?}",
+            state_en.log_lines
+        );
+    }
+
+    #[test]
+    fn fonts_check_wraps_long_log_lines_and_keeps_modal_width_compact() {
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1600.0, 900.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut state = FontsCheckState {
+            log_lines: vec![FontsLogLine {
+                text: format!("Missing glyphs in 'Arial': {}", "'字' U+5B57, ".repeat(28)),
+                is_error: true,
+            }],
+            ..FontsCheckState::default()
+        };
+        state.bump_generation();
+
+        let mut win_width = 0.0_f32;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let resp = egui::Window::new("Fonts Collector")
+                    .default_size(Vec2::new(560.0, 475.0))
+                    .resizable(false)
+                    .show(ui.ctx(), |ui| {
+                        let _ = show_fonts_check(ui, &mut state, &script, None, &cat);
+                    });
+                if let Some(inner) = resp {
+                    win_width = inner.response.rect.width();
+                }
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            win_width > 400.0 && win_width <= 720.0,
+            "Fonts Collector stretched modal to {win_width} px with 300+ char log line"
+        );
     }
 }

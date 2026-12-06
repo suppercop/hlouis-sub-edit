@@ -599,9 +599,12 @@ fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .map(|f| tc.frame_to_time_cs(f, keyframes::TimeType::Exact))
         .collect();
     let model = app.shell.dialogs.models.tpp.clone();
-    let opts = model
+    let mut opts = model
         .to_tpp_options(&keyframes_cs)
         .map_err(|e| AppError::Edit(e.to_string()))?;
+    if app.shell.dialogs.tpp_styles_none {
+        opts.styles_filter = Some(&[]);
+    }
     let rev_before = app.shell.doc.revision();
     if app.shell.dialogs.tpp_selected_only {
         let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();

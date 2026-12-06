@@ -119,7 +119,11 @@ fn paint_modal_title_bar(
     border_col: Color32,
     text_primary: Color32,
 ) -> (bool, Vec2) {
-    let bar_w = ui.available_width().max(def_width);
+    let bar_w = if ui.is_sizing_pass() {
+        def_width
+    } else {
+        ui.available_width().max(def_width)
+    };
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 30.0), Sense::hover());
 
     let close_rect = Rect::from_min_size(
@@ -222,6 +226,22 @@ fn paint_modal_title_bar(
     (closed_x, drag_delta)
 }
 
+fn paint_modal_backdrop(ctx: &egui::Context, id: Id, screen: egui::Rect, is_light: bool) {
+    egui::Area::new(id.with("backdrop"))
+        .order(Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let _ = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+            let dim = if is_light {
+                Color32::from_rgba_unmultiplied(0, 0, 0, 22)
+            } else {
+                Color32::from_rgba_unmultiplied(0, 0, 0, 48)
+            };
+            ui.painter().rect_filled(screen, 0.0, dim);
+        });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_modal_with_colors<R>(
     ctx: &egui::Context,
@@ -241,29 +261,24 @@ fn show_modal_with_colors<R>(
     let has_screen = screen.is_finite() && screen.width() > 0.0 && screen.height() > 0.0;
 
     if has_screen {
-        egui::Area::new(id.with("backdrop"))
-            .order(Order::Middle)
-            .fixed_pos(screen.min)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let _ = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-                let dim = if is_light {
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 22)
-                } else {
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 48)
-                };
-                ui.painter().rect_filled(screen, 0.0, dim);
-            });
+        paint_modal_backdrop(ctx, id, screen, is_light);
     }
+
+    let max_win = if has_screen {
+        clamped_modal_max_size(screen)
+    } else {
+        Vec2::new(1280.0, 720.0)
+    };
+    let init_size = def_size.min(max_win);
 
     let cur_pass = ctx.cumulative_pass_nr();
     let pos_id = id.with("modal_pos");
     let default_raw = if has_screen {
-        screen.center() - def_size * 0.5
+        screen.center() - init_size * 0.5
     } else {
         Pos2::new(60.0, 60.0)
     };
-    let clamped_default = clamp_window_pos(screen, default_raw, def_size);
+    let clamped_default = clamp_window_pos(screen, default_raw, init_size);
     let mut pos_state =
         ctx.data(|d| d.get_temp::<ModalPosState>(pos_id))
             .unwrap_or(ModalPosState {
@@ -273,7 +288,7 @@ fn show_modal_with_colors<R>(
     if cur_pass.saturating_sub(pos_state.last_pass) > 1 {
         pos_state.pos = clamped_default;
     }
-    let win_pos = clamp_window_pos(screen, pos_state.pos, def_size);
+    let win_pos = clamp_window_pos(screen, pos_state.pos, init_size);
 
     let frame = Frame::window(ctx.global_style().as_ref())
         .fill(dialog_bg)
@@ -289,11 +304,6 @@ fn show_modal_with_colors<R>(
 
     let mut closed_x = false;
     let mut drag_delta = Vec2::ZERO;
-    let max_win = if has_screen {
-        clamped_modal_max_size(screen)
-    } else {
-        Vec2::new(1280.0, 720.0)
-    };
 
     let win_resp = egui::Window::new(title)
         .id(id)
@@ -303,18 +313,21 @@ fn show_modal_with_colors<R>(
         .movable(false)
         .order(Order::Foreground)
         .current_pos(win_pos)
-        .default_size(def_size)
+        .default_size(init_size)
         .max_size(max_win)
         .frame(frame)
         .show(ctx, |ui| {
             ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+            if ui.is_sizing_pass() || !resizable {
+                ui.set_max_width(init_size.x);
+            }
 
             let (x_hit, bar_drag) = paint_modal_title_bar(
                 ui,
                 id,
                 title,
                 close_label,
-                def_size.x,
+                init_size.x,
                 panel_bg,
                 border_col,
                 text_primary,
@@ -338,7 +351,7 @@ fn show_modal_with_colors<R>(
         ctx.data_mut(|d| d.remove::<ModalPosState>(pos_id));
     } else {
         pos_state.last_pass = cur_pass;
-        pos_state.pos = clamp_window_pos(screen, win_pos + drag_delta, def_size);
+        pos_state.pos = clamp_window_pos(screen, win_pos + drag_delta, init_size);
         ctx.data_mut(|d| d.insert_temp(pos_id, pos_state));
     }
 
@@ -463,8 +476,9 @@ pub fn dialog_footer_right<R>(ui: &mut Ui, add_buttons: impl FnOnce(&mut Ui) -> 
     let strip_w = cached_w
         .unwrap_or_else(|| (avail * 0.4).clamp(78.0, 220.0))
         .min(avail);
+    let row_w = if ui.is_sizing_pass() { strip_w } else { avail };
     let outer =
-        ui.allocate_ui_with_layout(Vec2::new(avail, 27.0), Layout::top_down(Align::Max), |ui| {
+        ui.allocate_ui_with_layout(Vec2::new(row_w, 27.0), Layout::top_down(Align::Max), |ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(strip_w, 27.0),
                 Layout::left_to_right(Align::Center),
@@ -570,8 +584,9 @@ pub fn dialog_footer_buttons<const N: usize>(
             measured
         }
         .min(avail);
+    let row_w = if ui.is_sizing_pass() { strip_w } else { avail };
     let mut clicked = [false; N];
-    ui.allocate_ui_with_layout(Vec2::new(avail, 27.0), Layout::top_down(Align::Max), |ui| {
+    ui.allocate_ui_with_layout(Vec2::new(row_w, 27.0), Layout::top_down(Align::Max), |ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(strip_w, 27.0),
             Layout::left_to_right(Align::Center),
@@ -613,7 +628,11 @@ pub fn fast_dialog_footer_buttons_a11y<const N: usize>(
         btn_h = btn_h.max(galley.size().y + pad_y);
     }
     let row_h = btn_h.max(27.0);
-    let avail = ui.available_width().max(strip_w);
+    let avail = if ui.is_sizing_pass() {
+        strip_w
+    } else {
+        ui.available_width().max(strip_w)
+    };
     let (_, strip) = ui.allocate_space(Vec2::new(avail, row_h));
     let mut x = (strip.right() - strip_w).max(strip.left());
     let top = strip.center().y - btn_h * 0.5;
@@ -650,7 +669,11 @@ pub fn fast_dialog_footer_right<R>(
         }
         strip_w += (galley.size().x + pad_x).max(78.0);
     }
-    let avail = ui.available_width();
+    let avail = if ui.is_sizing_pass() {
+        strip_w
+    } else {
+        ui.available_width()
+    };
     ui.horizontal(|ui| {
         let lead = (avail - strip_w).max(0.0);
         if lead > 0.0 {

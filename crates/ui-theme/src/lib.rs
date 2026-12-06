@@ -968,6 +968,89 @@ mod tests {
             full.families
         );
     }
+
+    #[test]
+    fn resizable_modal_respects_default_width_on_1080p_and_remains_resizable() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let pal_c = pal.clone();
+        let win_id = egui::Id::unique("test_resizable_1080p_modal");
+        let win_rect = Rc::new(Cell::new(egui::Rect::NOTHING));
+        let win_rect_ui = Rc::clone(&win_rect);
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(1920.0, 1080.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let (_, _) = show_modal_dialog_window(
+                    ui.ctx(),
+                    win_id,
+                    "Styles Manager",
+                    "Close window",
+                    Vec2::new(740.0, 475.0),
+                    true,
+                    &pal_c,
+                    |ui| {
+                        let avail_w = ui.available_width().max(260.0);
+                        ui.set_min_width(avail_w);
+                        ui.label("Resizable body");
+                        ui.add_space(180.0);
+                        let _ = dialog_footer_buttons(ui, [("Close", true, true)]);
+                    },
+                );
+                if let Some(r) = ui.ctx().memory(|m| m.area_rect(win_id)) {
+                    win_rect_ui.set(r);
+                }
+            });
+        harness.run_steps(3);
+
+        let r0 = win_rect.get();
+        assert!(
+            r0.width() >= 720.0 && r0.width() <= 764.0,
+            "resizable modal must keep default width (~740 px) on 1080p viewport, got {r0:?}"
+        );
+        let close_r = harness.get_by_label("Close").rect();
+        assert!(
+            close_r.max.x <= r0.max.x + 1.0 && close_r.min.x >= r0.min.x,
+            "footer must stay inside modal bounds: close={close_r:?}, win={r0:?}"
+        );
+
+        // Resizable corner on bottom-right expands window cleanly on Frame 2+.
+        let corner = egui::pos2(r0.max.x - 2.0, r0.max.y - 2.0);
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(corner));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: corner,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run();
+        let moved = egui::pos2(corner.x + 120.0, corner.y + 40.0);
+        harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerMoved(moved));
+        harness.run();
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: moved,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(2);
+        let r1 = win_rect.get();
+        assert!(
+            r1.width() > r0.width() + 50.0,
+            "resizable modal failed to resize on drag: before={r0:?}, after={r1:?}"
+        );
+    }
 }
 
 /// Detects when egui invalidated every cached text layout, so widgets may keep `Arc<Galley>`
