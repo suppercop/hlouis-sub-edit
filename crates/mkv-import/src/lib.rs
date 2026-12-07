@@ -1001,51 +1001,44 @@ fn srt_text_to_ass_into_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
     srt_text_to_ass_append_opts::<STRIP_WEBVTT, BARE_CLOSE>(input, out);
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn consume_lt_in_srt<'a, const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
-    input: &'a str,
-    bytes: &[u8],
-    i: usize,
-    cached_gt: &mut Option<usize>,
-    no_more_gt: &mut bool,
-    styles: &mut StyleStack,
-    font_stack: &mut Option<FontStack<'a>>,
-    out: &mut String,
-) -> usize {
-    if bytes.get(i + 1) == Some(&b'<') {
-        let mut run_end = i + 2;
-        while bytes.get(run_end) == Some(&b'<') {
+#[cold]
+#[inline(never)]
+fn push_lt_run_or_single(input: &str, bytes: &[u8], start: usize, out: &mut String) -> usize {
+    let len = bytes.len();
+    if start + 1 < len && bytes[start + 1] == b'<' {
+        let mut run_end = start + 2;
+        while run_end < len && bytes[run_end] == b'<' {
             run_end += 1;
         }
-        out.push_str(&input[i..run_end - 1]);
+        if run_end == len {
+            out.push_str(&input[start..len]);
+            return len;
+        }
+        out.push_str(&input[start..run_end - 1]);
         return run_end - 1;
     }
-    if !*no_more_gt {
-        let gt_opt = match *cached_gt {
-            Some(g) if g > i => Some(g),
-            _ => {
-                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
-                    let g = i + 1 + rel_end;
-                    *cached_gt = Some(g);
-                    Some(g)
-                } else {
-                    *no_more_gt = true;
-                    None
-                }
-            }
-        };
-        if let Some(end) = gt_opt {
-            let trimmed = input[i + 1..end].trim_ascii();
-            if emit_html_tag_as_ass::<BARE_CLOSE>(trimmed, styles, font_stack, out)
-                || (STRIP_WEBVTT && is_webvtt_tag(trimmed))
-            {
-                return end + 1;
-            }
-        }
-    }
     out.push('<');
-    i + 1
+    start + 1
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn find_next_gt(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let fast_end = start.saturating_add(4).min(len);
+    let mut j = start;
+    while j < fast_end {
+        if bytes[j] == b'>' {
+            return j;
+        }
+        j += 1;
+    }
+    if j < len
+        && let Some(rel) = bytes[j..].iter().position(|&b| b == b'>')
+    {
+        return j + rel;
+    }
+    usize::MAX
 }
 
 #[inline]
@@ -1067,8 +1060,8 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
 
     let mut styles = StyleStack::default();
     let mut font_stack: Option<FontStack<'_>> = None;
-    let mut cached_gt: Option<usize> = None;
-    let mut no_more_gt = false;
+    // Monotonic next-`>` cache (`usize::MAX` = no more `>` in `input`) keeps `<` handling O(N).
+    let mut cached_gt: usize = 0;
     let mut i = first;
 
     while i < len {
@@ -1089,16 +1082,25 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
                 i += 1;
             }
             b'<' => {
-                i = consume_lt_in_srt::<STRIP_WEBVTT, BARE_CLOSE>(
-                    input,
-                    bytes,
-                    i,
-                    &mut cached_gt,
-                    &mut no_more_gt,
-                    &mut styles,
-                    &mut font_stack,
-                    out,
-                );
+                if cached_gt <= i {
+                    cached_gt = find_next_gt(bytes, i + 1);
+                }
+                if cached_gt != usize::MAX
+                    && let Some(sub) = input.get(i + 1..cached_gt)
+                {
+                    let trimmed = sub.trim_ascii();
+                    if emit_html_tag_as_ass::<BARE_CLOSE>(
+                        trimmed,
+                        &mut styles,
+                        &mut font_stack,
+                        out,
+                    ) || (STRIP_WEBVTT && is_webvtt_tag(trimmed))
+                    {
+                        i = cached_gt + 1;
+                        continue;
+                    }
+                }
+                i = push_lt_run_or_single(input, bytes, i, out);
             }
             b'{' => {
                 if let Some(rel_end) = bytes[i + 1..].iter().take(8).position(|&b| b == b'}') {
@@ -1898,5 +1900,24 @@ mod tests {
             "srt_text_to_ass_into min-of-3 took {min_ms}ms (expected < {budget_ms}ms)"
         );
         assert_eq!(out, s);
+
+        let mut spaced = "<x ".repeat(60_000);
+        spaced.push('>');
+        let min_spaced_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                srt_text_to_ass_into(&spaced, &mut out);
+                t0.elapsed().as_millis()
+            })
+            .min()
+            .unwrap_or_default();
+        assert!(
+            min_spaced_ms < budget_ms,
+            "srt_text_to_ass_into spaced `<x ` min-of-3 took {min_spaced_ms}ms (expected < {budget_ms}ms)"
+        );
+        assert_eq!(out, spaced);
+
+        srt_text_to_ass_into("<<<<b>bold</b><<<", &mut out);
+        assert_eq!(out, r"<<<{\b1}bold{\b0}<<<");
     }
 }
