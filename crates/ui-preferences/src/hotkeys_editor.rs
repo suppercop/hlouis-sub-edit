@@ -198,7 +198,7 @@ impl HotkeyGalleyCache {
             self.reset_btn = Some(layout(
                 catalog
                     .get("prefs-hotkeys-reset")
-                    .unwrap_or("Reset Defaults"),
+                    .unwrap_or("Reset All Defaults"),
                 &button_font,
             ));
             self.unbind_btn = Some(layout(
@@ -428,14 +428,17 @@ impl HotkeyEditorState {
             by_cmd.entry(id.as_str()).or_default().push(*chord);
         }
 
-        let q = filter.to_ascii_lowercase();
+        let trimmed = filter.trim();
+        let q = if trimmed.is_ascii() {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        };
         self.cached_rows.clear();
         for cmd in commands::COMMANDS {
             if !q.is_empty() {
-                let id_match = contains_ascii_ci(cmd.id, &q);
-                let name_match = catalog
-                    .get(cmd.ftl_name)
-                    .is_some_and(|n| contains_ascii_ci(n, &q));
+                let id_match = contains_ci(cmd.id, &q);
+                let name_match = contains_ci(resolve_command_label(cmd, catalog), &q);
                 if !id_match && !name_match {
                     continue;
                 }
@@ -574,6 +577,38 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
         i += 1;
     }
     false
+}
+
+#[inline]
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        if contains_ascii_ci(haystack, needle_lower) {
+            return true;
+        }
+        return !haystack.is_ascii() && haystack.to_lowercase().contains(needle_lower);
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+#[inline]
+fn resolve_command_label<'a>(cmd: &commands::CommandMeta, catalog: &'a Catalog) -> &'a str {
+    let is_vi = catalog.locale() == Locale::Vi;
+    catalog
+        .get(cmd.ftl_name)
+        .or_else(|| commands::ftl_get(cmd.ftl_name, is_vi))
+        .unwrap_or(cmd.id)
+}
+
+#[inline]
+fn resolve_command_help<'a>(cmd: &commands::CommandMeta, catalog: &'a Catalog) -> &'a str {
+    let is_vi = catalog.locale() == Locale::Vi;
+    catalog
+        .get(cmd.ftl_help)
+        .or_else(|| commands::ftl_get(cmd.ftl_help, is_vi))
+        .unwrap_or("")
 }
 
 /// Maps an `egui::Key` to its canonical Aegisub key name string.
@@ -1532,7 +1567,12 @@ impl StandaloneHotkeysState {
         self.cached_conflict_count = conflict_count;
         self.cached_rows.clear();
 
-        let q = self.search.trim().to_ascii_lowercase();
+        let trimmed = self.search.trim();
+        let q = if trimmed.is_ascii() {
+            trimmed.to_ascii_lowercase()
+        } else {
+            trimmed.to_lowercase()
+        };
         let all_contexts = self.selected_context.is_none();
 
         let mut active_by_cmd: HashMap<&str, [Vec<KeyChord>; 10]> = HashMap::new();
@@ -1570,16 +1610,16 @@ impl StandaloneHotkeysState {
                 return;
             }
 
-            let command_label = catalog.get(cmd.ftl_name).unwrap_or(cmd.id).to_owned();
+            let command_label = resolve_command_label(cmd, catalog).to_owned();
             let ctx_label = context_label(ctx, catalog).to_owned();
             let default_text = format_chord_list(&default, loc, "—");
             let current_text = format_chord_list(&active, loc, "—");
             if !q.is_empty()
-                && !contains_ascii_ci(cmd.id, &q)
-                && !contains_ascii_ci(&command_label, &q)
-                && !contains_ascii_ci(&ctx_label, &q)
-                && !contains_ascii_ci(&current_text, &q)
-                && !contains_ascii_ci(&default_text, &q)
+                && !contains_ci(cmd.id, &q)
+                && !contains_ci(&command_label, &q)
+                && !contains_ci(&ctx_label, &q)
+                && !contains_ci(&current_text, &q)
+                && !contains_ci(&default_text, &q)
             {
                 return;
             }
@@ -1722,7 +1762,8 @@ fn show_standalone_context_sidebar(
         ScrollArea::vertical()
             .id_salt("standalone_hotkeys_contexts")
             .auto_shrink([false, false])
-            .max_height((ui.available_height() - 40.0).max(160.0))
+            .min_scrolled_height(355.0)
+            .max_height(380.0)
             .show(ui, |ui| {
                 let all_lbl = catalog.get("dlg-hotkeys-ctx-all").unwrap_or("All Contexts");
                 if ui
@@ -1852,7 +1893,6 @@ fn show_standalone_command_table(
     }
 
     let row_h = 22.0;
-    let table_h = (ui.available_height() - 186.0).clamp(150.0, 260.0);
     let mut clicked_row: Option<(HotkeyContext, &'static str)> = None;
     let body_font = TextStyle::Body.resolve(ui.style());
     let small_font = TextStyle::Small.resolve(ui.style());
@@ -1863,7 +1903,8 @@ fn show_standalone_command_table(
     ScrollArea::vertical()
         .id_salt("standalone_hotkeys_rows")
         .auto_shrink([false, false])
-        .max_height(table_h)
+        .min_scrolled_height(235.0)
+        .max_height(245.0)
         .show_rows(ui, row_h, state.cached_rows.len(), |ui, range| {
             let row_w = ui.available_width().max(avail_w);
             for row in &state.cached_rows[range] {
@@ -1931,6 +1972,17 @@ fn show_standalone_command_table(
                 if resp.clicked() {
                     clicked_row = Some((row.context, row.command_id));
                 }
+                let _ = if let Some(cmd_meta) = commands.get(row.command_id) {
+                    let help = resolve_command_help(cmd_meta, catalog);
+                    resp.on_hover_ui(|ui| {
+                        ui.monospace(row.command_id);
+                        if !help.is_empty() {
+                            ui.label(help);
+                        }
+                    })
+                } else {
+                    resp.on_hover_text(row.command_id)
+                };
             }
         });
 
@@ -1957,18 +2009,36 @@ fn show_standalone_personalization_card(
             .is_empty()
     });
 
+    let target_meta = target_cmd.and_then(|id| commands.get(id));
+
     ui.group(|ui| {
-        ui.horizontal(|ui| {
-            let cmd_disp = target_cmd.unwrap_or_else(|| {
-                catalog
-                    .get("prefs-hotkeys-click-above")
-                    .unwrap_or("(click a command above)")
-            });
+        let sp = ui.spacing_mut();
+        sp.button_padding = Vec2::new(7.0, 3.0);
+        sp.item_spacing = Vec2::new(5.0, 4.0);
+        ui.horizontal_wrapped(|ui| {
+            let cmd_disp = target_meta.map_or_else(
+                || {
+                    target_cmd.unwrap_or_else(|| {
+                        catalog
+                            .get("prefs-hotkeys-click-above")
+                            .unwrap_or("(click a command above)")
+                    })
+                },
+                |meta| resolve_command_label(meta, catalog),
+            );
             let mut hdr = String::new();
             if !catalog.format_into("prefs-hotkeys-edit-for", &[("cmd", cmd_disp)], &mut hdr) {
                 hdr = format!("Edit binding for: {cmd_disp}");
             }
             ui.strong(hdr);
+            if let Some(cmd_id) = target_cmd {
+                ui.label(
+                    egui::RichText::new(cmd_id)
+                        .monospace()
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                );
+            }
             if is_custom {
                 ui.colored_label(
                     ui.visuals().hyperlink_color,
@@ -2042,7 +2112,7 @@ fn show_standalone_personalization_card(
                 .button(
                     catalog
                         .get("prefs-hotkeys-reset")
-                        .unwrap_or("Reset Defaults"),
+                        .unwrap_or("Reset All Defaults"),
                 )
                 .clicked()
             {
@@ -2148,15 +2218,17 @@ pub fn show_hotkeys_dialog(
     state.sync_rows(commands, catalog);
 
     let mut import_clicked = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         show_standalone_context_sidebar(ui, state, catalog);
-        ui.separator();
+        ui.allocate_ui(Vec2::new(6.0, 380.0), |ui| {
+            ui.separator();
+        });
         ui.vertical(|ui| {
             ui.set_min_width(480.0);
             show_standalone_filter_bar(ui, search_id, state, catalog);
             ui.add_space(4.0);
             show_standalone_command_table(ui, state, commands, catalog);
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             import_clicked = show_standalone_personalization_card(ui, state, commands, catalog);
         });
     });
@@ -2489,6 +2561,151 @@ mod tests {
             !cmds
                 .borrow()
                 .is_command_customized(HotkeyContext::Always, "subtitle/save")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn regression_standalone_hotkeys_height_contexts_localized_names_and_zero_overlap() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let state = Rc::new(RefCell::new(StandaloneHotkeysState::default()));
+        let cat = Rc::new(RefCell::new(Catalog::for_locale(Locale::En)));
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let dialog_rect = Rc::new(Cell::new(egui::Rect::NOTHING));
+        let content_rect = Rc::new(Cell::new(egui::Rect::NOTHING));
+        let pal = theme::palette(theme::ThemeSpec::Light);
+
+        let c_ui = Rc::clone(&cmds);
+        let s_ui = Rc::clone(&state);
+        let cat_ui = Rc::clone(&cat);
+        let r_ui = Rc::clone(&dialog_rect);
+        let u_ui = Rc::clone(&content_rect);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(900.0, 660.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                ui_theme::show_modal_dialog_window_with_min(
+                    ui.ctx(),
+                    egui::Id::unique("regression_hotkeys_modal"),
+                    "Hotkeys",
+                    "Close",
+                    Vec2::new(780.0, 540.0),
+                    Vec2::new(720.0, 500.0),
+                    true,
+                    &pal,
+                    |ui| {
+                        r_ui.set(ui.max_rect());
+                        let _ = show_hotkeys_dialog(
+                            ui,
+                            &mut s_ui.borrow_mut(),
+                            &mut c_ui.borrow_mut(),
+                            &cat_ui.borrow(),
+                        );
+                        u_ui.set(ui.min_rect());
+                    },
+                );
+            });
+        harness.run();
+
+        let body_rect = dialog_rect.get();
+        let used_rect = content_rect.get();
+        assert!(
+            body_rect.height() >= 480.0,
+            "standalone Hotkeys modal inner height must be >= 480.0, got {}",
+            body_rect.height()
+        );
+        assert!(
+            used_rect.height() >= 440.0,
+            "standalone Hotkeys content min height must not collapse, got {}",
+            used_rect.height()
+        );
+
+        let context_labels = [
+            "All Contexts",
+            "Default (Global)",
+            "Always",
+            "Main Frame",
+            "Audio",
+            "Video",
+            "Subtitle Grid",
+            "Edit Box",
+            "Timing",
+            "Karaoke",
+            "Styling Assistant",
+        ];
+        let mut visible_contexts = 0usize;
+        let mut max_ctx_bottom = 0.0_f32;
+        for lbl in context_labels {
+            if let Some(node) = harness.query_by_label(lbl) {
+                let r = node.rect();
+                if r.height() > 0.0 {
+                    visible_contexts += 1;
+                    max_ctx_bottom = max_ctx_bottom.max(r.bottom());
+                }
+            }
+        }
+        assert!(
+            visible_contexts >= 8,
+            "expected >= 8 context entries visible without scrolling, got {visible_contexts}"
+        );
+        assert_eq!(visible_contexts, 11, "all 11 contexts should fit cleanly");
+
+        let help_top = harness.get_by_label("Help").rect().top();
+        assert!(
+            max_ctx_bottom <= help_top,
+            "context sidebar bottom ({max_ctx_bottom}) overlapped footer Help ({help_top})"
+        );
+
+        assert!(harness.query_by_label("Reset All Defaults").is_some());
+        assert!(harness.query_by_label("Reset to Default").is_some());
+        assert!(harness.query_by_label("Reset Defaults").is_none());
+
+        // Search for Save Subtitles and verify human-readable localized name & 0 px overlap.
+        state.borrow_mut().search = "save subtitles".to_owned();
+        state.borrow_mut().invalidate_cache();
+        harness.run();
+
+        let save_row = harness
+            .query_by_label("Save Subtitles")
+            .expect("Save Subtitles row must display localized command name");
+        let save_rect = save_row.rect();
+        assert!(
+            harness.query_by_label("subtitle/save").is_none(),
+            "raw command ID must not replace localized command name in table"
+        );
+        save_row.click();
+        harness.run();
+
+        let personalize_top = harness.get_by_label("Press Shortcut...").rect().top();
+        let save_bottom = harness.get_by_label("Save Subtitles").rect().bottom();
+        assert!(
+            save_bottom <= personalize_top,
+            "table row bottom ({save_bottom}) must not overlap Personalize card top ({personalize_top})"
+        );
+        assert!(save_rect.height() > 0.0);
+        assert!(harness.query_by_label("subtitle/save").is_some());
+
+        // Vietnamese UTF-8 case-insensitive search + localized command name.
+        *cat.borrow_mut() = Catalog::for_locale(Locale::Vi);
+        {
+            let mut st = state.borrow_mut();
+            st.search = "LƯU PHỤ ĐỀ".to_owned();
+            st.invalidate_cache();
+        }
+        harness.run();
+        assert!(
+            harness.query_by_label("Lưu phụ đề").is_some(),
+            "Vietnamese UTF-8 CI search must match Lưu phụ đề"
         );
     }
 }

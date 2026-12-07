@@ -148,6 +148,36 @@ fn elide_label_to_width(
     (painter.layout_no_wrap(buf, font_id.clone(), color), true)
 }
 
+/// Restores theme borders and backgrounds for inputs/buttons embedded inside an egui menu.
+pub(crate) fn restore_submenu_control_visuals(
+    ui: &mut Ui,
+    border_col: Color32,
+    focus_col: Color32,
+) {
+    let global = ui.ctx().global_style();
+    let style = ui.style_mut();
+    style.visuals.widgets = global.visuals.widgets.clone();
+    style.visuals.extreme_bg_color = global.visuals.extreme_bg_color;
+    style.spacing.button_padding = Vec2::new(6.0, 2.0);
+    let base_stroke = Stroke::new(1.0, border_col);
+    let hover_stroke = Stroke::new(1.2, focus_col);
+    if style.visuals.widgets.inactive.bg_stroke == Stroke::NONE
+        || style.visuals.widgets.inactive.bg_stroke.width < 1.0
+    {
+        style.visuals.widgets.inactive.bg_stroke = base_stroke;
+    }
+    if style.visuals.widgets.hovered.bg_stroke == Stroke::NONE
+        || style.visuals.widgets.hovered.bg_stroke.width < 1.0
+    {
+        style.visuals.widgets.hovered.bg_stroke = hover_stroke;
+    }
+    if style.visuals.widgets.active.bg_stroke == Stroke::NONE
+        || style.visuals.widgets.active.bg_stroke.width < 1.0
+    {
+        style.visuals.widgets.active.bg_stroke = hover_stroke;
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn paint_menu_row_constrained(
     ui: &mut Ui,
@@ -3540,311 +3570,20 @@ impl AppShell {
                     let pal = Arc::clone(&self.cached_palette);
                     let tex_id = Some(self.file_menu.ensure_menu_icon_atlas(ui, theme_rev, &pal));
 
-                    // Group 1: View Mode, Tags Display Mode, Line Filter, Layout Presets, Show Main Toolbar
-                    let view_mode_lbl = self
-                        .catalog
-                        .get("menu-view-mode")
-                        .unwrap_or("View Mode");
-                    styled_submenu_button_w(
-                        ui,
-                        tex_id,
-                        Some(MenuIcon::ViewMode),
-                        view_mode_lbl,
-                        true,
-                        Some(view_inner_w),
-                        |ui| {
-                            let full_lbl = self
-                                .catalog
-                                .get("menu-view-full")
-                                .unwrap_or("Full View");
-                            let vid_subs_lbl = self
-                                .catalog
-                                .get("menu-view-standard")
-                                .unwrap_or("Video & Subs");
-                            let aud_subs_lbl = self
-                                .catalog
-                                .get("menu-view-audio-subs")
-                                .unwrap_or("Audio & Subs");
-                            let subs_lbl = self
-                                .catalog
-                                .get("menu-view-subs")
-                                .unwrap_or("Subs Only");
-                            let sub_w = tight_submenu_inner_w(
-                                ui,
-                                &[full_lbl, vid_subs_lbl, aud_subs_lbl, subs_lbl],
-                                true,
-                            );
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, cmd) in [
-                                (layout::ViewMode::Full, full_lbl, "app/display/full"),
-                                (
-                                    layout::ViewMode::VideoAndSubs,
-                                    vid_subs_lbl,
-                                    "app/display/standard",
-                                ),
-                                (
-                                    layout::ViewMode::AudioAndSubs,
-                                    aud_subs_lbl,
-                                    "app/display/audio_subs",
-                                ),
-                                (layout::ViewMode::SubsOnly, subs_lbl, "app/display/subs"),
-                            ] {
-                                let mut chk = self.layout_state.mode == mode;
-                                if styled_menu_checkbox_w(
-                                    ui,
-                                    None,
-                                    None,
-                                    &mut chk,
-                                    lbl,
-                                    true,
-                                    Some(sub_w),
-                                )
-                                .0
-                                {
-                                    cmd_to_run = Some(cmd);
-                                    ui.close();
-                                }
-                            }
-                        },
+                    let border_col = Color32::from_rgba_unmultiplied(
+                        pal.border.r,
+                        pal.border.g,
+                        pal.border.b,
+                        pal.border.a,
+                    );
+                    let focus_col = Color32::from_rgba_unmultiplied(
+                        pal.focus_ring.r,
+                        pal.focus_ring.g,
+                        pal.focus_ring.b,
+                        pal.focus_ring.a,
                     );
 
-                    let tags_lbl = self
-                        .catalog
-                        .get("menu-view-tags-mode")
-                        .unwrap_or("Tags Display Mode");
-                    styled_submenu_button_w(
-                        ui,
-                        tex_id,
-                        Some(MenuIcon::TagsDisplayMode),
-                        tags_lbl,
-                        true,
-                        Some(view_inner_w),
-                        |ui| {
-                            let s_lbl = self
-                                .catalog
-                                .get("menu-view-tags-show")
-                                .unwrap_or("Show Tags");
-                            let simp_lbl = self
-                                .catalog
-                                .get("menu-view-tags-simplify")
-                                .unwrap_or("Simplify Tags");
-                            let hide_lbl = self
-                                .catalog
-                                .get("menu-view-tags-hide")
-                                .unwrap_or("Hide Tags");
-                            let sub_w = tight_submenu_inner_w(ui, &[s_lbl, simp_lbl, hide_lbl], true);
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            for (mode, lbl, cmd) in [
-                                (TagDisplayMode::Show, s_lbl, "grid/tags/show"),
-                                (TagDisplayMode::Simplify, simp_lbl, "grid/tags/simplify"),
-                                (TagDisplayMode::Hide, hide_lbl, "grid/tags/hide"),
-                            ] {
-                                let mut chk = self.grid.display_cfg.mode == mode;
-                                if styled_menu_checkbox_w(
-                                    ui,
-                                    None,
-                                    None,
-                                    &mut chk,
-                                    lbl,
-                                    true,
-                                    Some(sub_w),
-                                )
-                                .0
-                                {
-                                    cmd_to_run = Some(cmd);
-                                    ui.close();
-                                }
-                            }
-                        },
-                    );
-
-                    let cur_filter = self.grid.model.line_filter();
-                    let filter_menu_lbl = self
-                        .catalog
-                        .get("menu-view-line-filter")
-                        .unwrap_or("Line Filter");
-                    styled_submenu_button_w(
-                        ui,
-                        tex_id,
-                        Some(MenuIcon::LineFilter),
-                        filter_menu_lbl,
-                        true,
-                        Some(view_inner_w),
-                        |ui| {
-                            let all_lbl = self
-                                .catalog
-                                .get("menu-view-line-filter-all")
-                                .unwrap_or("All Lines");
-                            let dlg_lbl = self
-                                .catalog
-                                .get("menu-view-line-filter-dialogue")
-                                .unwrap_or("Dialogue Only");
-                            let kara_lbl = self
-                                .catalog
-                                .get("menu-view-line-filter-karaoke")
-                                .unwrap_or("Karaoke Only");
-                            let sub_w = tight_submenu_inner_w(ui, &[all_lbl, dlg_lbl, kara_lbl], true);
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            for (flt, lbl, cmd) in [
-                                (ui_grid::LineFilter::All, all_lbl, "view/filter/all"),
-                                (
-                                    ui_grid::LineFilter::Dialogue,
-                                    dlg_lbl,
-                                    "view/filter/dialogue",
-                                ),
-                                (ui_grid::LineFilter::Karaoke, kara_lbl, "view/filter/karaoke"),
-                            ] {
-                                let mut chk = cur_filter == flt;
-                                if styled_menu_checkbox_w(
-                                    ui,
-                                    None,
-                                    None,
-                                    &mut chk,
-                                    lbl,
-                                    true,
-                                    Some(sub_w),
-                                )
-                                .0
-                                {
-                                    cmd_to_run = Some(cmd);
-                                    ui.close();
-                                }
-                            }
-                        },
-                    );
-
-                    let presets_lbl = self
-                        .catalog
-                        .get("menu-view-layout-presets")
-                        .unwrap_or("Layout Presets");
-                    styled_submenu_button_interactive_w(
-                        ui,
-                        tex_id,
-                        Some(MenuIcon::LayoutPresets),
-                        presets_lbl,
-                        true,
-                        view_inner_w,
-                        |ui| {
-                            let sub_w = 220.0_f32;
-                            ui.set_min_width(sub_w);
-                            ui.set_max_width(sub_w);
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            let presets: Vec<(String, bool)> = self
-                                .layout_presets
-                                .presets
-                                .iter()
-                                .map(|p| (p.name.clone(), p.builtin))
-                                .collect();
-                            let del_lbl = self.catalog.get("btn-delete").unwrap_or("Delete");
-                            for (raw_name, builtin) in presets {
-                                if builtin {
-                                    let disp = match raw_name.as_str() {
-                                        crate::layout_presets::BUILTIN_CLASSIC => self
-                                            .catalog
-                                            .get("menu-view-preset-classic")
-                                            .unwrap_or("Classic"),
-                                        crate::layout_presets::BUILTIN_TIMING_FOCUS => self
-                                            .catalog
-                                            .get("menu-view-preset-timing")
-                                            .unwrap_or("Timing Focus"),
-                                        crate::layout_presets::BUILTIN_TYPESETTING_FOCUS => self
-                                            .catalog
-                                            .get("menu-view-preset-typesetting")
-                                            .unwrap_or("Typesetting Focus"),
-                                        crate::layout_presets::BUILTIN_SUBS_ONLY => self
-                                            .catalog
-                                            .get("menu-view-preset-subs-only")
-                                            .unwrap_or("Subs Only"),
-                                        other => other,
-                                    };
-                                    if styled_menu_item_w(ui, None, None, disp, "", true, sub_w)
-                                        .clicked()
-                                    {
-                                        let _ = self
-                                            .layout_presets
-                                            .apply_preset(&raw_name, &mut self.layout_state);
-                                        ui.close();
-                                    }
-                                } else {
-                                    ui.horizontal(|ui| {
-                                        let item_w = (sub_w - 64.0).max(100.0);
-                                        if styled_menu_item_w(
-                                            ui,
-                                            None,
-                                            None,
-                                            &raw_name,
-                                            "",
-                                            true,
-                                            item_w,
-                                        )
-                                        .clicked()
-                                        {
-                                            let _ = self
-                                                .layout_presets
-                                                .apply_preset(&raw_name, &mut self.layout_state);
-                                            ui.close();
-                                        }
-                                        if ui.small_button(del_lbl).clicked() {
-                                            let _ = self.layout_presets.delete_preset(&raw_name);
-                                        }
-                                    });
-                                }
-                            }
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut self.layout_presets.new_preset_name,
-                                    )
-                                    .hint_text(
-                                        self.catalog
-                                            .get("menu-view-preset-hint")
-                                            .unwrap_or("Preset name..."),
-                                    )
-                                    .desired_width(136.0),
-                                );
-                                if ui
-                                    .button(self.catalog.get("btn-save").unwrap_or("Save"))
-                                    .clicked()
-                                {
-                                    let n = self.layout_presets.new_preset_name.clone();
-                                    if self.layout_presets.save_preset(&n, self.layout_state) {
-                                        self.layout_presets.new_preset_name.clear();
-                                    }
-                                }
-                            });
-                        },
-                    );
-
-                    let mut tb_chk = self.show_main_toolbar;
-                    let tb_lbl = self
-                        .catalog
-                        .get("menu-view-show-toolbar")
-                        .unwrap_or("Show Main Toolbar");
-                    if styled_menu_checkbox_w(
-                        ui,
-                        None,
-                        None,
-                        &mut tb_chk,
-                        tb_lbl,
-                        true,
-                        Some(view_inner_w),
-                    )
-                    .0
-                    {
-                        cmd_to_run = Some("app/toggle/toolbar");
-                        ui.close();
-                    }
-
-                    ui.separator();
-
-                    // Group 2: Theme, Language
+                    // Group 1: Theme, Language, Layout Presets
                     let theme_lbl = self.catalog.get("menu-view-theme").unwrap_or("Theme");
                     styled_submenu_button_interactive_w(
                         ui,
@@ -4013,17 +3752,336 @@ impl AppShell {
                         },
                     );
 
+                    let presets_lbl = self
+                        .catalog
+                        .get("menu-view-layout-presets")
+                        .unwrap_or("Layout Presets");
+                    styled_submenu_button_interactive_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::LayoutPresets),
+                        presets_lbl,
+                        true,
+                        view_inner_w,
+                        |ui| {
+                            let sub_w = 224.0_f32;
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            let presets: Vec<(String, bool)> = self
+                                .layout_presets
+                                .presets
+                                .iter()
+                                .map(|p| (p.name.clone(), p.builtin))
+                                .collect();
+                            let del_lbl = self.catalog.get("btn-delete").unwrap_or("Delete");
+                            let btn_stroke = Stroke::new(1.0, border_col);
+                            for (raw_name, builtin) in presets {
+                                if builtin {
+                                    let disp = match raw_name.as_str() {
+                                        crate::layout_presets::BUILTIN_CLASSIC => self
+                                            .catalog
+                                            .get("menu-view-preset-classic")
+                                            .unwrap_or("Classic"),
+                                        crate::layout_presets::BUILTIN_TIMING_FOCUS => self
+                                            .catalog
+                                            .get("menu-view-preset-timing")
+                                            .unwrap_or("Timing Focus"),
+                                        crate::layout_presets::BUILTIN_TYPESETTING_FOCUS => self
+                                            .catalog
+                                            .get("menu-view-preset-typesetting")
+                                            .unwrap_or("Typesetting Focus"),
+                                        crate::layout_presets::BUILTIN_SUBS_ONLY => self
+                                            .catalog
+                                            .get("menu-view-preset-subs-only")
+                                            .unwrap_or("Subs Only"),
+                                        other => other,
+                                    };
+                                    if styled_menu_item_w(ui, None, None, disp, "", true, sub_w)
+                                        .clicked()
+                                    {
+                                        let _ = self
+                                            .layout_presets
+                                            .apply_preset(&raw_name, &mut self.layout_state);
+                                        ui.close();
+                                    }
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        let item_w = (sub_w - 66.0).max(100.0);
+                                        if styled_menu_item_w(
+                                            ui,
+                                            None,
+                                            None,
+                                            &raw_name,
+                                            "",
+                                            true,
+                                            item_w,
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = self
+                                                .layout_presets
+                                                .apply_preset(&raw_name, &mut self.layout_state);
+                                            ui.close();
+                                        }
+                                        ui.scope(|ui| {
+                                            restore_submenu_control_visuals(
+                                                ui, border_col, focus_col,
+                                            );
+                                            if ui
+                                                .add(egui::Button::new(del_lbl).stroke(btn_stroke))
+                                                .clicked()
+                                            {
+                                                let _ =
+                                                    self.layout_presets.delete_preset(&raw_name);
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                            ui.separator();
+                            ui.scope(|ui| {
+                                restore_submenu_control_visuals(ui, border_col, focus_col);
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.layout_presets.new_preset_name,
+                                        )
+                                        .hint_text(
+                                            self.catalog
+                                                .get("menu-view-preset-hint")
+                                                .unwrap_or("Preset name..."),
+                                        )
+                                        .desired_width(140.0),
+                                    );
+                                    let save_lbl =
+                                        self.catalog.get("btn-save").unwrap_or("Save");
+                                    if ui
+                                        .add(egui::Button::new(save_lbl).stroke(btn_stroke))
+                                        .clicked()
+                                    {
+                                        let n = self.layout_presets.new_preset_name.clone();
+                                        if self.layout_presets.save_preset(&n, self.layout_state) {
+                                            self.layout_presets.new_preset_name.clear();
+                                        }
+                                    }
+                                });
+                            });
+                        },
+                    );
+
                     ui.separator();
 
-                    // Group 3: Command Palette..., Hotkeys..., Preferences...
+                    // Group 2: View Mode, Tags Mode, Show Main Toolbar, Line Filter
+                    let view_mode_lbl = self
+                        .catalog
+                        .get("menu-view-mode")
+                        .unwrap_or("View Mode");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::ViewMode),
+                        view_mode_lbl,
+                        true,
+                        Some(view_inner_w),
+                        |ui| {
+                            let full_lbl = self
+                                .catalog
+                                .get("menu-view-full")
+                                .unwrap_or("Full View");
+                            let vid_subs_lbl = self
+                                .catalog
+                                .get("menu-view-standard")
+                                .unwrap_or("Video & Subs");
+                            let aud_subs_lbl = self
+                                .catalog
+                                .get("menu-view-audio-subs")
+                                .unwrap_or("Audio & Subs");
+                            let subs_lbl = self
+                                .catalog
+                                .get("menu-view-subs")
+                                .unwrap_or("Subs Only");
+                            let sub_w = tight_submenu_inner_w(
+                                ui,
+                                &[full_lbl, vid_subs_lbl, aud_subs_lbl, subs_lbl],
+                                true,
+                            );
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (mode, lbl, cmd) in [
+                                (layout::ViewMode::Full, full_lbl, "app/display/full"),
+                                (
+                                    layout::ViewMode::VideoAndSubs,
+                                    vid_subs_lbl,
+                                    "app/display/standard",
+                                ),
+                                (
+                                    layout::ViewMode::AudioAndSubs,
+                                    aud_subs_lbl,
+                                    "app/display/audio_subs",
+                                ),
+                                (layout::ViewMode::SubsOnly, subs_lbl, "app/display/subs"),
+                            ] {
+                                let mut chk = self.layout_state.mode == mode;
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut chk,
+                                    lbl,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
+                                {
+                                    cmd_to_run = Some(cmd);
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+
+                    let tags_lbl = self
+                        .catalog
+                        .get("menu-view-tags-mode")
+                        .unwrap_or("Tags Mode");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::TagsMode),
+                        tags_lbl,
+                        true,
+                        Some(view_inner_w),
+                        |ui| {
+                            let s_lbl = self
+                                .catalog
+                                .get("menu-view-tags-show")
+                                .unwrap_or("Show Tags");
+                            let simp_lbl = self
+                                .catalog
+                                .get("menu-view-tags-simplify")
+                                .unwrap_or("Simplify Tags");
+                            let hide_lbl = self
+                                .catalog
+                                .get("menu-view-tags-hide")
+                                .unwrap_or("Hide Tags");
+                            let sub_w = tight_submenu_inner_w(ui, &[s_lbl, simp_lbl, hide_lbl], true);
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (mode, lbl, cmd) in [
+                                (TagDisplayMode::Show, s_lbl, "grid/tags/show"),
+                                (TagDisplayMode::Simplify, simp_lbl, "grid/tags/simplify"),
+                                (TagDisplayMode::Hide, hide_lbl, "grid/tags/hide"),
+                            ] {
+                                let mut chk = self.grid.display_cfg.mode == mode;
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut chk,
+                                    lbl,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
+                                {
+                                    cmd_to_run = Some(cmd);
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+
+                    let mut tb_chk = self.show_main_toolbar;
+                    let tb_lbl = self
+                        .catalog
+                        .get("menu-view-show-toolbar")
+                        .unwrap_or("Show Main Toolbar");
+                    if styled_menu_checkbox_w(
+                        ui,
+                        None,
+                        None,
+                        &mut tb_chk,
+                        tb_lbl,
+                        true,
+                        Some(view_inner_w),
+                    )
+                    .0
+                    {
+                        cmd_to_run = Some("app/toggle/toolbar");
+                        ui.close();
+                    }
+
+                    let cur_filter = self.grid.model.line_filter();
+                    let filter_menu_lbl = self
+                        .catalog
+                        .get("menu-view-line-filter")
+                        .unwrap_or("Line Filter");
+                    styled_submenu_button_w(
+                        ui,
+                        tex_id,
+                        Some(MenuIcon::LineFilter),
+                        filter_menu_lbl,
+                        true,
+                        Some(view_inner_w),
+                        |ui| {
+                            let all_lbl = self
+                                .catalog
+                                .get("menu-view-line-filter-all")
+                                .unwrap_or("All Lines");
+                            let dlg_lbl = self
+                                .catalog
+                                .get("menu-view-line-filter-dialogue")
+                                .unwrap_or("Dialogue Only");
+                            let kara_lbl = self
+                                .catalog
+                                .get("menu-view-line-filter-karaoke")
+                                .unwrap_or("Karaoke Only");
+                            let sub_w = tight_submenu_inner_w(ui, &[all_lbl, dlg_lbl, kara_lbl], true);
+                            ui.set_min_width(sub_w);
+                            ui.set_max_width(sub_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            for (flt, lbl, cmd) in [
+                                (ui_grid::LineFilter::All, all_lbl, "view/filter/all"),
+                                (
+                                    ui_grid::LineFilter::Dialogue,
+                                    dlg_lbl,
+                                    "view/filter/dialogue",
+                                ),
+                                (ui_grid::LineFilter::Karaoke, kara_lbl, "view/filter/karaoke"),
+                            ] {
+                                let mut chk = cur_filter == flt;
+                                if styled_menu_checkbox_w(
+                                    ui,
+                                    None,
+                                    None,
+                                    &mut chk,
+                                    lbl,
+                                    true,
+                                    Some(sub_w),
+                                )
+                                .0
+                                {
+                                    cmd_to_run = Some(cmd);
+                                    ui.close();
+                                }
+                            }
+                        },
+                    );
+
+                    ui.separator();
+
+                    // Group 3: Command Palette..., Hotkeys, Preferences
                     let cp_lbl = self
                         .catalog
                         .get("menu-view-command-palette")
                         .unwrap_or("Command Palette...");
                     if styled_menu_item_w(
                         ui,
-                        tex_id,
-                        Some(MenuIcon::CommandPalette),
+                        None,
+                        None,
                         cp_lbl,
                         "Ctrl+Shift+P",
                         true,
@@ -4037,7 +4095,7 @@ impl AppShell {
                     let hk_lbl = self
                         .catalog
                         .get("menu-view-hotkeys")
-                        .unwrap_or("Hotkeys...");
+                        .unwrap_or("Hotkeys");
                     if styled_menu_item_w(
                         ui,
                         tex_id,
@@ -4055,7 +4113,7 @@ impl AppShell {
                     let opt_lbl = self
                         .catalog
                         .get("menu-view-options")
-                        .unwrap_or("Preferences...");
+                        .unwrap_or("Preferences");
                     if styled_menu_item_w(
                         ui,
                         tex_id,

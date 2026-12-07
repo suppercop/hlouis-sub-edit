@@ -132,6 +132,10 @@ pub enum MenuIcon {
 }
 
 impl MenuIcon {
+    /// Alias of [`Self::TagsDisplayMode`] matching the compact `View -> Tags Mode` label.
+    #[allow(non_upper_case_globals)]
+    pub const TagsMode: Self = Self::TagsDisplayMode;
+
     /// All 102 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,

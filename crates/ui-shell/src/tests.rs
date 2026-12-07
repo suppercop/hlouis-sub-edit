@@ -1270,7 +1270,7 @@ fn all_9_menus_have_spacious_rows_and_aligned_gutter() {
         ("Video", "Detach Video"),
         ("Audio", "Audio Equalizer..."),
         ("Automation", "Template Doctor"),
-        ("View", "Preferences..."),
+        ("View", "Preferences"),
         ("Help", "About"),
     ];
     for &(menu_lbl, item_lbl) in checks {
@@ -1813,10 +1813,10 @@ fn w9_p3_audio_view_help_menus_and_vi_parity() {
     harness.run();
     assert!((shell_rc.borrow().settings.playback_speed - 1.25).abs() < 1e-6);
 
-    // View menu: Tags Display Mode, Show Main Toolbar, Command Palette
+    // View menu: Tags Mode, Show Main Toolbar, Command Palette
     harness.get_by_label("View").click();
     harness.run();
-    harness.get_by_label("Tags Display Mode").hover();
+    harness.get_by_label("Tags Mode").hover();
     harness.run();
     harness.get_by_label("Hide Tags").click();
     harness.run();
@@ -2219,14 +2219,19 @@ fn w11_edit_menu_checkbox_hover_and_equal_outer_menu_widths() {
         ("Edit", "Spell Check"),
         ("Subtitle", "Sort All Lines"),
         ("Timing", "Shift Times..."),
-        ("View", "Preferences..."),
+        ("View", "Preferences"),
     ]
     .iter()
     .enumerate()
     {
         harness.get_by_label(menu_lbl).click();
         harness.run();
-        widths[idx] = harness.get_by_label(sample_item).rect().width();
+        widths[idx] = harness
+            .query_all_by_label(sample_item)
+            .find(|n| n.rect().width() >= 80.0)
+            .unwrap_or_else(|| panic!("missing menu row {menu_lbl} -> {sample_item}"))
+            .rect()
+            .width();
         harness.key_press(Key::Escape);
         harness.run();
     }
@@ -3197,26 +3202,36 @@ fn w13_view_menu_3_groups_horizontal_submenus_and_aqua_splash_eye_comfort() {
 
     harness.get_by_label("View").click();
     harness.run();
-    for expected in [
-        "View Mode",
-        "Tags Display Mode",
-        "Line Filter",
-        "Layout Presets",
-        "Show Main Toolbar",
+    let expected_order = [
         "Theme",
         "Language",
+        "Layout Presets",
+        "View Mode",
+        "Tags Mode",
+        "Show Main Toolbar",
+        "Line Filter",
         "Command Palette...",
-        "Hotkeys...",
-        "Preferences...",
-    ] {
+        "Hotkeys",
+        "Preferences",
+    ];
+    let mut prev_top = f32::NEG_INFINITY;
+    let mut view_row_r = egui::Rect::NOTHING;
+    for expected in expected_order {
+        let row_rect = harness
+            .query_all_by_label(expected)
+            .find(|n| n.rect().height() >= 24.5 && n.rect().width() >= 80.0)
+            .unwrap_or_else(|| panic!("missing View menu item: {expected}"))
+            .rect();
         assert!(
-            harness
-                .query_all_by_label(expected)
-                .any(|n| n.rect().height() >= 24.5 && n.rect().width() >= 80.0),
-            "missing View menu item: {expected}"
+            row_rect.top() > prev_top,
+            "View menu item `{expected}` out of order: top {} <= prev {prev_top}",
+            row_rect.top()
         );
+        if expected == "Preferences" {
+            view_row_r = row_rect;
+        }
+        prev_top = row_rect.top();
     }
-    let view_row_r = harness.get_by_label("Preferences...").rect();
     assert!(
         (view_row_r.width() - file_w).abs() <= 4.0,
         "View width ({}) must match File ({file_w})",
@@ -3293,6 +3308,11 @@ fn w13_view_menu_3_groups_horizontal_submenus_and_aqua_splash_eye_comfort() {
     }
     shell_rc.borrow_mut().layout_presets.new_preset_name = "Stream Setup".to_owned();
     harness.run();
+    let save_r = harness.get_by_label("Save").rect();
+    assert!(
+        save_r.width() >= 30.0 && save_r.height() >= 18.0,
+        "Layout Presets Save button rect invalid: {save_r:?}"
+    );
     harness.get_by_label("Save").click();
     harness.run();
     assert!(harness.query_by_label("Stream Setup").is_some());
@@ -3301,12 +3321,37 @@ fn w13_view_menu_3_groups_horizontal_submenus_and_aqua_splash_eye_comfort() {
             > harness.get_by_label("Subs Only").rect().top(),
         "user preset must appear below Subs Only"
     );
+    let del_r = harness.get_by_label("Delete").rect();
+    assert!(
+        del_r.width() >= 30.0 && del_r.height() >= 18.0,
+        "Layout Presets Delete button rect invalid: {del_r:?}"
+    );
     harness.get_by_label("Delete").click();
     harness.run();
     assert!(harness.query_by_label("Stream Setup").is_none());
+
+    // 5. Verify submenu control visual restorer always sets visible 1px borders.
+    let mut restored_stroke_ok = false;
+    let probe_ctx = egui::Context::default();
+    let mut probe_out = probe_ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.style_mut().visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        crate::menus::restore_submenu_control_visuals(
+            ui,
+            egui::Color32::from_rgb(0x44, 0x55, 0x66),
+            egui::Color32::from_rgb(0x22, 0x88, 0xCC),
+        );
+        let s = ui.style().visuals.widgets.inactive.bg_stroke;
+        restored_stroke_ok = s.width >= 1.0 && s.color != egui::Color32::TRANSPARENT;
+    });
+    probe_out.textures_delta.clear();
+    assert!(
+        restored_stroke_ok,
+        "Layout Presets submenu control visuals must restore visible border stroke"
+    );
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn w13_standalone_hotkeys_modal_and_6_page_preferences_work() {
     let shell = AppShell::new(ScriptFile::new_default());
     let (shell_rc, mut harness) = build_w12_harness(shell);
@@ -3326,7 +3371,8 @@ fn w13_standalone_hotkeys_modal_and_6_page_preferences_work() {
     harness.run();
     assert_eq!(shell_rc.borrow().dialogs.open, None);
 
-    // 2. app/hotkeys opens standalone Hotkeys modal (780x540), supports Esc capture disarm & Cancel rollback.
+    // 2. app/hotkeys opens standalone Hotkeys modal (780x540, min >= 500), shows >= 8 contexts,
+    //    localized command names, 0px overlap, Esc capture disarm & Cancel rollback.
     shell_rc.borrow_mut().execute_command("app/hotkeys");
     harness.run();
     assert_eq!(shell_rc.borrow().dialogs.open, Some(ActiveDialog::Hotkeys));
@@ -3334,6 +3380,60 @@ fn w13_standalone_hotkeys_modal_and_6_page_preferences_work() {
         ActiveDialog::Hotkeys.default_size(),
         Vec2::new(780.0, 540.0)
     );
+    let visible_ctx = [
+        "All Contexts",
+        "Default (Global)",
+        "Always",
+        "Main Frame",
+        "Audio",
+        "Video",
+        "Subtitle Grid",
+        "Edit Box",
+        "Timing",
+        "Karaoke",
+        "Styling Assistant",
+    ]
+    .into_iter()
+    .filter(|lbl| {
+        harness
+            .query_all_by_label(lbl)
+            .any(|n| n.rect().height() > 0.0 && n.rect().top() > 35.0)
+    })
+    .count();
+    assert!(
+        visible_ctx >= 8,
+        "standalone Hotkeys modal must display >= 8 contexts without clipping, got {visible_ctx}"
+    );
+    assert!(harness.query_by_label("Reset All Defaults").is_some());
+    let span_h = harness.get_by_label("Cancel").rect().bottom()
+        - harness.get_by_label("Contexts").rect().top();
+    assert!(
+        span_h >= 425.0,
+        "standalone Hotkeys inner height span must not collapse (got {span_h})"
+    );
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.hotkeys_dialog.search = "save subtitles".to_owned();
+        s.hotkeys_dialog.invalidate_cache();
+    }
+    harness.run();
+    let save_row_rect = harness
+        .query_all_by_label("Save Subtitles")
+        .find(|n| n.rect().width() >= 100.0 && n.rect().top() > 80.0)
+        .expect("standalone Hotkeys must display localized Save Subtitles")
+        .rect();
+    let personalize_top = harness.get_by_label("Press Shortcut...").rect().top();
+    assert!(
+        save_row_rect.bottom() <= personalize_top,
+        "Hotkeys table bottom ({}) must not overlap Personalize card top ({personalize_top})",
+        save_row_rect.bottom()
+    );
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.hotkeys_dialog.search.clear();
+        s.hotkeys_dialog.invalidate_cache();
+    }
+    harness.run();
 
     // Arm capture and verify Esc disarms capture without closing standalone Hotkeys modal.
     {
@@ -3390,5 +3490,24 @@ fn w13_standalone_hotkeys_modal_and_6_page_preferences_work() {
         s.commands
             .lookup_in_context(commands::HotkeyContext::Always, c_f9),
         None
+    );
+    drop(s);
+
+    // 3. Audio Equalizer footer [Help] opens HelpTopic::AudioEqualizer.
+    shell_rc.borrow_mut().execute_command("audio/equalizer");
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ActiveDialog::AudioEqualizer)
+    );
+    harness
+        .query_all_by_label("Help")
+        .find(|n| n.rect().top() > 100.0)
+        .expect("Audio Equalizer footer Help button")
+        .click();
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ActiveDialog::Help(ui_dialogs::HelpTopic::AudioEqualizer))
     );
 }
