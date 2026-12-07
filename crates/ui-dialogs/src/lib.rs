@@ -109,59 +109,94 @@ pub(crate) fn focus_first_on_open(
 }
 
 #[inline]
-const fn is_time_mask_sep(idx: usize) -> bool {
-    idx == 1 || idx == 4 || idx == 7
+const fn is_time_mask_sep(idx: usize, colon1: usize, colon2: usize, dot: usize) -> bool {
+    idx == colon1 || idx == colon2 || idx == dot
 }
 
 #[inline]
-fn next_time_digit_slot(from: usize) -> usize {
+fn next_time_digit_slot(
+    from: usize,
+    len: usize,
+    colon1: usize,
+    colon2: usize,
+    dot: usize,
+) -> usize {
     let mut s = from;
-    while s < 10 && is_time_mask_sep(s) {
+    while s < len && is_time_mask_sep(s, colon1, colon2, dot) {
         s += 1;
     }
-    s.min(10)
+    s.min(len)
+}
+
+fn is_valid_ass_time_mask(bytes: &[u8]) -> Option<(usize, usize, usize)> {
+    let len = bytes.len();
+    if len < 10 || !bytes.is_ascii() {
+        return None;
+    }
+    let colon1 = len - 9;
+    let colon2 = len - 6;
+    let dot = len - 3;
+    if bytes[colon1] != b':' || bytes[colon2] != b':' || bytes[dot] != b'.' {
+        return None;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if !is_time_mask_sep(i, colon1, colon2, dot) && !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    Some((colon1, colon2, dot))
 }
 
 fn parse_or_restore_ass_time(prev: &str, buf: &mut String, fallback_caret: usize) -> usize {
     if let Some(ms) = parse_ass_time_ms(buf) {
         *buf = format_ass_time_ms(ms);
-        return buf.len().min(10);
+        return buf.len();
     }
     prev.clone_into(buf);
     fallback_caret
 }
 
-fn write_time_mask_bytes(out: &[u8; 10], buf: &mut String) {
+fn write_time_mask_bytes(out: &[u8], buf: &mut String) {
     if let Ok(s) = std::str::from_utf8(out) {
         s.clone_into(buf);
     }
 }
 
-fn zero_time_mask_range(out: &mut [u8; 10], start: usize, end: usize) {
+fn zero_time_mask_range(
+    out: &mut [u8],
+    start: usize,
+    end: usize,
+    colon1: usize,
+    colon2: usize,
+    dot: usize,
+) {
     for (i, byte) in out.iter_mut().enumerate().take(end).skip(start) {
-        if !is_time_mask_sep(i) {
+        if !is_time_mask_sep(i, colon1, colon2, dot) {
             *byte = b'0';
         }
     }
 }
 
 fn apply_ass_time_selection_edit(
-    pb: &[u8; 10],
+    pb: &[u8],
     prev: &str,
     buf: &mut String,
     sa: usize,
     sb: usize,
+    seps: (usize, usize, usize),
 ) -> usize {
+    let (colon1, colon2, dot) = seps;
+    let len = pb.len();
     let cb = buf.as_bytes();
-    let exp_suf_len = 10 - sb;
+    let exp_suf_len = len - sb;
     if cb.len() >= sa + exp_suf_len
         && cb[..sa] == pb[..sa]
         && cb[cb.len() - exp_suf_len..] == pb[sb..]
     {
         let mid = &cb[sa..cb.len() - exp_suf_len];
         if mid.is_empty() {
-            let mut out = *pb;
-            zero_time_mask_range(&mut out, sa, sb);
+            let mut out = pb.to_vec();
+            zero_time_mask_range(&mut out, sa, sb, colon1, colon2, dot);
             write_time_mask_bytes(&out, buf);
             return sa;
         }
@@ -171,34 +206,37 @@ fn apply_ass_time_selection_edit(
                 prev.clone_into(buf);
                 return sa;
             }
-            let slot = next_time_digit_slot(sa);
-            if slot >= 10 || ((slot == 2 || slot == 5) && d > b'5') {
+            let slot = next_time_digit_slot(sa, len, colon1, colon2, dot);
+            if slot >= len || ((slot == colon1 + 1 || slot == colon2 + 1) && d > b'5') {
                 prev.clone_into(buf);
                 return slot;
             }
-            let mut out = *pb;
-            zero_time_mask_range(&mut out, sa, sb);
+            let mut out = pb.to_vec();
+            zero_time_mask_range(&mut out, sa, sb, colon1, colon2, dot);
             out[slot] = d;
             write_time_mask_bytes(&out, buf);
-            return next_time_digit_slot(slot + 1);
+            return next_time_digit_slot(slot + 1, len, colon1, colon2, dot);
         }
     }
     parse_or_restore_ass_time(prev, buf, sa)
 }
 
 fn apply_ass_time_insert_edit(
-    pb: &[u8; 10],
+    pb: &[u8],
     prev: &str,
     buf: &mut String,
     caret: Option<usize>,
+    seps: (usize, usize, usize),
 ) -> usize {
+    let (colon1, colon2, dot) = seps;
+    let len = pb.len();
     let cb = buf.as_bytes();
-    let exact_caret = caret.filter(|&c| c <= 10 && cb[..c] == pb[..c] && cb[c + 1..] == pb[c..]);
+    let exact_caret = caret.filter(|&c| c <= len && cb[..c] == pb[..c] && cb[c + 1..] == pb[c..]);
     let k = if let Some(c) = exact_caret {
         c
     } else {
         let mut scan = 0usize;
-        while scan < 10 && pb[scan] == cb[scan] {
+        while scan < len && pb[scan] == cb[scan] {
             scan += 1;
         }
         if cb[scan + 1..] != pb[scan..] {
@@ -209,32 +247,35 @@ fn apply_ass_time_insert_edit(
     let inserted = cb[k];
     if !inserted.is_ascii_digit() {
         prev.clone_into(buf);
-        return k.min(10);
+        return k.min(len);
     }
-    let slot = next_time_digit_slot(k);
-    if slot >= 10 || ((slot == 2 || slot == 5) && inserted > b'5') {
+    let slot = next_time_digit_slot(k, len, colon1, colon2, dot);
+    if slot >= len || ((slot == colon1 + 1 || slot == colon2 + 1) && inserted > b'5') {
         prev.clone_into(buf);
         return slot;
     }
-    let mut out = *pb;
+    let mut out = pb.to_vec();
     out[slot] = inserted;
     write_time_mask_bytes(&out, buf);
-    next_time_digit_slot(slot + 1)
+    next_time_digit_slot(slot + 1, len, colon1, colon2, dot)
 }
 
 fn apply_ass_time_delete_edit(
-    pb: &[u8; 10],
+    pb: &[u8],
     prev: &str,
     buf: &mut String,
     caret: Option<usize>,
+    seps: (usize, usize, usize),
 ) -> usize {
+    let (colon1, colon2, dot) = seps;
+    let len = pb.len();
     let cb = buf.as_bytes();
     let (del_idx, is_del_key) = match caret {
         Some(c) if c > 0 && cb[..c - 1] == pb[..c - 1] && cb[c - 1..] == pb[c..] => (c - 1, false),
-        Some(c) if c < 10 && cb[..c] == pb[..c] && cb[c..] == pb[c + 1..] => (c, true),
+        Some(c) if c < len && cb[..c] == pb[..c] && cb[c..] == pb[c + 1..] => (c, true),
         _ => {
             let mut scan = 0usize;
-            while scan < 9 && pb[scan] == cb[scan] {
+            while scan < len - 1 && pb[scan] == cb[scan] {
                 scan += 1;
             }
             if cb[scan..] != pb[scan + 1..] {
@@ -244,42 +285,42 @@ fn apply_ass_time_delete_edit(
             (scan, false)
         }
     };
-    if is_time_mask_sep(del_idx) {
+    if is_time_mask_sep(del_idx, colon1, colon2, dot) {
         prev.clone_into(buf);
         return if is_del_key {
-            (del_idx + 1).min(10)
+            (del_idx + 1).min(len)
         } else {
             del_idx
         };
     }
-    let mut out = *pb;
+    let mut out = pb.to_vec();
     out[del_idx] = b'0';
     write_time_mask_bytes(&out, buf);
     if is_del_key {
-        next_time_digit_slot(del_idx + 1)
+        next_time_digit_slot(del_idx + 1, len, colon1, colon2, dot)
     } else {
         del_idx
     }
 }
 
-/// Applies Aegisub fixed-mask overwrite editing to an `H:MM:SS.cc` (10-char) time buffer.
+/// Applies Aegisub fixed-mask overwrite editing to an `H+:MM:SS.cc` (>=10-char) time buffer.
 ///
 /// Overwrites single digits at the caret (or across a selection `prev_sel = Some((a, b))`),
 /// automatically skipping `:` and `.` separators, rejecting non-digits and `> '5'` at
-/// minute/second tens (indices `2` and `5`), replacing deleted digits with `'0'` on
-/// `Backspace` / `Delete`, and normalizing/restoring on multi-char paste.
+/// minute/second tens, replacing deleted digits with `'0'` on `Backspace` / `Delete`, and
+/// normalizing/restoring on multi-char paste. Works for both single-digit (`H:MM:SS.cc`) and
+/// multi-digit (`HH+:MM:SS.cc`, `>= 10h`) hour timestamps.
 pub fn apply_ass_time_overwrite_edit(
     prev: &str,
     buf: &mut String,
     prev_sel: Option<(usize, usize)>,
 ) -> usize {
-    let Ok(pb): Result<&[u8; 10], _> = prev.as_bytes().try_into() else {
+    let pb = prev.as_bytes();
+    let Some(seps) = is_valid_ass_time_mask(pb) else {
         return parse_or_restore_ass_time(prev, buf, 0);
     };
-    if pb[1] != b':' || pb[4] != b':' || pb[7] != b'.' {
-        return parse_or_restore_ass_time(prev, buf, 0);
-    }
-    let sel = prev_sel.map(|(a, b)| (a.min(b).min(10), a.max(b).min(10)));
+    let len = pb.len();
+    let sel = prev_sel.map(|(a, b)| (a.min(b).min(len), a.max(b).min(len)));
     if !buf.is_ascii() {
         prev.clone_into(buf);
         return sel.map_or(0, |(a, _)| a);
@@ -287,12 +328,40 @@ pub fn apply_ass_time_overwrite_edit(
     if let Some((sa, sb)) = sel
         && sa < sb
     {
-        return apply_ass_time_selection_edit(pb, prev, buf, sa, sb);
+        return apply_ass_time_selection_edit(pb, prev, buf, sa, sb, seps);
     }
-    match buf.len() {
-        11 => apply_ass_time_insert_edit(pb, prev, buf, sel.map(|(c, _)| c)),
-        9 => apply_ass_time_delete_edit(pb, prev, buf, sel.map(|(c, _)| c)),
-        _ => parse_or_restore_ass_time(prev, buf, sel.map_or(0, |(c, _)| c)),
+    if buf.len() == len + 1 {
+        apply_ass_time_insert_edit(pb, prev, buf, sel.map(|(c, _)| c), seps)
+    } else if buf.len() == len - 1 {
+        apply_ass_time_delete_edit(pb, prev, buf, sel.map(|(c, _)| c), seps)
+    } else {
+        parse_or_restore_ass_time(prev, buf, sel.map_or(0, |(c, _)| c))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TimeMaskSnapshot {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl TimeMaskSnapshot {
+    fn from_str(s: &str) -> Option<Self> {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 32 && is_valid_ass_time_mask(bytes).is_some() {
+            let mut buf = [0u8; 32];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Some(Self {
+                bytes: buf,
+                len: bytes.len(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.bytes[..self.len]).ok()
     }
 }
 
@@ -308,9 +377,7 @@ fn show_ass_time_overwrite_edit(
 ) -> egui::Response {
     let id = ui.make_persistent_id(id_salt);
     let caret0_id = id.with("open_caret0");
-    let prev_bytes: Option<[u8; 10]> = (buf.len() == 10)
-        .then(|| buf.as_bytes().try_into().ok())
-        .flatten();
+    let prev_snapshot = TimeMaskSnapshot::from_str(buf);
     let prev_sel = egui::TextEdit::load_state(ui.ctx(), id).and_then(|st| {
         st.cursor
             .char_range()
@@ -359,8 +426,8 @@ fn show_ass_time_overwrite_edit(
     }
 
     if resp.changed()
-        && let Some(ref bytes) = prev_bytes
-        && let Ok(prev_str) = std::str::from_utf8(bytes)
+        && let Some(ref snap) = prev_snapshot
+        && let Some(prev_str) = snap.as_str()
     {
         let next_caret = apply_ass_time_overwrite_edit(prev_str, buf, prev_sel);
         let cc = egui::text::CCursor::new(next_caret);
@@ -388,7 +455,12 @@ fn format_ass_time_ms(ms: i64) -> String {
 
 fn parse_ass_time_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.is_empty() {
+    if s.is_empty()
+        || !s.is_ascii()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b':' || b == b'.')
+    {
         return None;
     }
     let (hms, cs_str) = match s.split_once('.') {
@@ -396,26 +468,39 @@ fn parse_ass_time_ms(raw: &str) -> Option<i64> {
         None => (s, None),
     };
     let cs: i64 = match cs_str {
-        Some(c) if c.len() == 1 => c.parse::<i64>().ok()? * 10,
+        Some(c) if !c.bytes().all(|b| b.is_ascii_digit()) => return None,
+        Some(c) if c.len() == 1 => c.parse::<i64>().ok()?.checked_mul(10)?,
         Some(c) if c.len() == 2 => c.parse::<i64>().ok()?,
         Some(c) if c.len() >= 3 => c[..2].parse::<i64>().ok()?,
         Some(_) | None => 0,
     };
-    let parts: Vec<&str> = hms.split(':').collect();
-    let (h, m, sec) = match parts.as_slice() {
-        [sec] => (0i64, 0i64, sec.parse::<i64>().ok()?),
-        [m, sec] => (0i64, m.parse::<i64>().ok()?, sec.parse::<i64>().ok()?),
-        [h, m, sec] => (
-            h.parse::<i64>().ok()?,
-            m.parse::<i64>().ok()?,
-            sec.parse::<i64>().ok()?,
-        ),
-        _ => return None,
+    let (h, m, sec) = match hms.split_once(':') {
+        None => (0i64, 0i64, hms.parse::<i64>().ok()?),
+        Some((a, rest)) => match rest.split_once(':') {
+            None => (0i64, a.parse::<i64>().ok()?, rest.parse::<i64>().ok()?),
+            Some((b, c)) => {
+                if c.contains(':') {
+                    return None;
+                }
+                (
+                    a.parse::<i64>().ok()?,
+                    b.parse::<i64>().ok()?,
+                    c.parse::<i64>().ok()?,
+                )
+            }
+        },
     };
     if h < 0 || !(0..60).contains(&m) || !(0..60).contains(&sec) || !(0..100).contains(&cs) {
         return None;
     }
-    Some(((h * 3600 + m * 60 + sec) * 100 + cs) * 10)
+    let hours_ms = h.checked_mul(3_600_000)?;
+    let mins_ms = m.checked_mul(60_000)?;
+    let secs_ms = sec.checked_mul(1_000)?;
+    let centis_ms = cs.checked_mul(10)?;
+    hours_ms
+        .checked_add(mins_ms)?
+        .checked_add(secs_ms)?
+        .checked_add(centis_ms)
 }
 
 fn frame_to_ms_fps(frame: u32, fps: f64) -> i64 {
@@ -1196,6 +1281,7 @@ struct TppUiCache {
     key: Option<StaticTppKey>,
     data: Option<StaticTppData>,
     drag_slots: [CachedMsDragSlot; 7],
+    drag_accum: [f32; 7],
     editing_mask: u8,
     focus_edit_slot: Option<usize>,
     styles_key: Option<(u64, Locale, u32)>,
@@ -1395,12 +1481,34 @@ fn fast_tpp_button_in_rect(
     resp.clicked()
 }
 
+fn accumulate_ms_drag(accum: &mut f32, val: &mut u32, delta_px: f32) -> bool {
+    if !delta_px.is_finite() {
+        return false;
+    }
+    *accum += delta_px;
+    #[allow(clippy::cast_possible_truncation)]
+    let step = accum.trunc() as i64;
+    if step == 0 {
+        return false;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    {
+        *accum -= step as f32;
+    }
+    let next = (i64::from(*val) + step).clamp(0, i64::from(u32::MAX));
+    let next_u32 = u32::try_from(next).unwrap_or(*val);
+    let changed = next_u32 != *val;
+    *val = next_u32;
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fast_ms_drag_at(
     ui: &mut Ui,
     rect: egui::Rect,
     id: egui::Id,
     slot: &CachedMsDragSlot,
+    drag_accum: &mut f32,
     editing_mask: &mut u8,
     focus_slot: &mut Option<usize>,
     slot_idx: usize,
@@ -1413,6 +1521,7 @@ fn fast_ms_drag_at(
 ) {
     let bit = 1u8 << slot_idx;
     if is_editing {
+        *drag_accum = 0.0;
         let resp = ui.put(rect, egui::DragValue::new(val).prefix(prefix).suffix(" ms"));
         if a11y || resp.clicked() || resp.gained_focus() || resp.changed() {
             resp.widget_info(|| labeled_drag_info(true, f64::from(*val), a11y_label));
@@ -1438,16 +1547,16 @@ fn fast_ms_drag_at(
         let mut changed = false;
         if enabled {
             if resp.clicked() {
+                *drag_accum = 0.0;
                 *editing_mask |= bit;
                 *focus_slot = Some(slot_idx);
             } else if resp.dragged() {
-                #[allow(clippy::cast_possible_truncation)]
-                let delta = resp.drag_delta().x.round() as i64;
-                let next = (i64::from(*val) + delta).clamp(0, i64::from(u32::MAX));
-                let next_u32 = u32::try_from(next).unwrap_or(*val);
-                changed = next_u32 != *val;
-                *val = next_u32;
+                changed = accumulate_ms_drag(drag_accum, val, resp.drag_delta().x);
+            } else {
+                *drag_accum = 0.0;
             }
+        } else {
+            *drag_accum = 0.0;
         }
         if a11y || resp.clicked() || resp.gained_focus() || changed {
             resp.widget_info(|| labeled_drag_info(enabled, f64::from(*val), a11y_label));
@@ -1679,6 +1788,7 @@ fn fast_checkbox_drag_row(
     checked: &mut bool,
     chk_galley: &Arc<Galley>,
     slot: &mut CachedMsDragSlot,
+    drag_accum: &mut f32,
     editing_mask: &mut u8,
     focus_slot: &mut Option<usize>,
     slot_idx: usize,
@@ -1724,6 +1834,7 @@ fn fast_checkbox_drag_row(
         drag_rect,
         drag_id,
         slot,
+        drag_accum,
         editing_mask,
         focus_slot,
         slot_idx,
@@ -1783,11 +1894,13 @@ fn fast_checkbox_drag_pair_or_stack(
     chk_a: &mut bool,
     gal_a: &Arc<Galley>,
     slot_a: &mut CachedMsDragSlot,
+    accum_a: &mut f32,
     val_a: &mut u32,
     a11y_a: &str,
     chk_b: &mut bool,
     gal_b: &Arc<Galley>,
     slot_b: &mut CachedMsDragSlot,
+    accum_b: &mut f32,
     val_b: &mut u32,
     a11y_b: &str,
     a11y: bool,
@@ -1864,6 +1977,7 @@ fn fast_checkbox_drag_pair_or_stack(
             first_drag,
             ui.auto_id_with(1usize),
             slot_a,
+            accum_a,
             editing_mask,
             focus_slot,
             0,
@@ -1888,6 +2002,7 @@ fn fast_checkbox_drag_pair_or_stack(
             second_drag,
             ui.auto_id_with(3usize),
             slot_b,
+            accum_b,
             editing_mask,
             focus_slot,
             1,
@@ -1904,6 +2019,7 @@ fn fast_checkbox_drag_pair_or_stack(
             chk_a,
             gal_a,
             slot_a,
+            accum_a,
             editing_mask,
             focus_slot,
             0,
@@ -1919,6 +2035,7 @@ fn fast_checkbox_drag_pair_or_stack(
             chk_b,
             gal_b,
             slot_b,
+            accum_b,
             editing_mask,
             focus_slot,
             1,
@@ -1939,6 +2056,7 @@ fn fast_enable_labeled_drag_row(
     chk_galley: &Arc<Galley>,
     lbl_galley: &Arc<Galley>,
     slot: &mut CachedMsDragSlot,
+    drag_accum: &mut f32,
     editing_mask: &mut u8,
     focus_slot: &mut Option<usize>,
     slot_idx: usize,
@@ -2015,6 +2133,7 @@ fn fast_enable_labeled_drag_row(
         drag_rect,
         ui.auto_id_with(slot_idx * 2 + 1),
         slot,
+        drag_accum,
         editing_mask,
         focus_slot,
         slot_idx,
@@ -2040,11 +2159,13 @@ fn fast_kf_grid_pair_row(
     right_lbl_col_w: f32,
     lbl_a: &Arc<Galley>,
     slot_a: &mut CachedMsDragSlot,
+    accum_a: &mut f32,
     idx_a: usize,
     val_a: &mut u32,
     a11y_a: &str,
     lbl_b: &Arc<Galley>,
     slot_b: &mut CachedMsDragSlot,
+    accum_b: &mut f32,
     idx_b: usize,
     val_b: &mut u32,
     a11y_b: &str,
@@ -2140,6 +2261,7 @@ fn fast_kf_grid_pair_row(
         drag_rect_a,
         ui.auto_id_with(("tpp_kf_drag", idx_a)),
         slot_a,
+        accum_a,
         editing_mask,
         focus_slot,
         idx_a,
@@ -2155,6 +2277,7 @@ fn fast_kf_grid_pair_row(
         drag_rect_b,
         ui.auto_id_with(("tpp_kf_drag", idx_b)),
         slot_b,
+        accum_b,
         editing_mask,
         focus_slot,
         idx_b,
@@ -2628,6 +2751,7 @@ pub fn show_active_dialog(
                     key: Some(sk),
                     data: Some(ref st),
                     ref mut drag_slots,
+                    ref mut drag_accum,
                     ref mut editing_mask,
                     ref mut focus_edit_slot,
                     ref style_galleys,
@@ -2637,6 +2761,7 @@ pub fn show_active_dialog(
                     return;
                 };
                 let [s0, s1, s2, s3, s4, s5, s6] = drag_slots;
+                let [a0, a1, a2, a3, a4, a5, a6] = drag_accum;
                 let epoch_gen = sk.epoch;
                 let body_size_bits = sk.body_size_bits;
                 let loc = catalog.locale();
@@ -2729,11 +2854,13 @@ pub fn show_active_dialog(
                         &mut d.enable_lead_in,
                         &st.chk_lead_in,
                         s0,
+                        a0,
                         &mut d.lead_in_ms,
                         st.lead_in_a11y,
                         &mut d.enable_lead_out,
                         &st.chk_lead_out,
                         s1,
+                        a1,
                         &mut d.lead_out_ms,
                         st.lead_out_a11y,
                         a11y,
@@ -2754,6 +2881,7 @@ pub fn show_active_dialog(
                             &st.chk_enable,
                             &st.adj_max_gap_lbl,
                             s2,
+                            a2,
                             editing_mask,
                             focus_edit_slot,
                             2,
@@ -2872,11 +3000,13 @@ pub fn show_active_dialog(
                             right_lbl_col_w,
                             &st.kf_start_before_lbl,
                             s3,
+                            a3,
                             3,
                             &mut d.kf_start_before_ms,
                             st.kf_start_prev_a11y,
                             &st.kf_start_after_lbl,
                             s4,
+                            a4,
                             4,
                             &mut d.kf_start_after_ms,
                             st.kf_start_next_a11y,
@@ -2895,11 +3025,13 @@ pub fn show_active_dialog(
                             right_lbl_col_w,
                             &st.kf_end_before_lbl,
                             s5,
+                            a5,
                             5,
                             &mut d.kf_end_before_ms,
                             st.kf_end_prev_a11y,
                             &st.kf_end_after_lbl,
                             s6,
+                            a6,
                             6,
                             &mut d.kf_end_after_ms,
                             st.kf_end_next_a11y,
@@ -3396,16 +3528,22 @@ pub fn show_active_dialog(
             let name_valid = !st.name.trim().is_empty();
             reserved_status_slot(ui, 18.0, |ui| {
                 if !name_valid {
-                    ui.colored_label(rgba(palette.error), "Style name cannot be empty.");
+                    ui.colored_label(
+                        rgba(palette.error),
+                        catalog
+                            .get("dlg-style-ed-invalid-name")
+                            .unwrap_or("Style name cannot be empty."),
+                    );
                 }
             });
             let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+            let apply_lbl = catalog.get("btn-apply").unwrap_or("Apply");
             let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
             let [ok_c, apply_c, canc_c] = ui_theme::dialog_footer_buttons(
                 ui,
                 [
                     (ok_lbl, name_valid, true),
-                    ("Apply", name_valid, false),
+                    (apply_lbl, name_valid, false),
                     (cancel_lbl, true, false),
                 ],
             );
@@ -3462,7 +3600,7 @@ pub fn show_active_dialog(
                             host.jump_to_synced_frame = d.frame;
                             host.jump_to_synced_ms = d.time_ms;
                         }
-                    } else if !fr_trimmed.is_empty() {
+                    } else {
                         parse_invalid = true;
                     }
                     ui.end_row();
@@ -3486,7 +3624,7 @@ pub fn show_active_dialog(
                             host.jump_to_synced_frame = d.frame;
                             host.jump_to_synced_ms = d.time_ms;
                         }
-                    } else if !host.jump_to_time_text.trim().is_empty() {
+                    } else {
                         parse_invalid = true;
                     }
                     ui.end_row();
@@ -4065,12 +4203,19 @@ pub fn show_active_dialog(
                         .validate()
                         .ok()
                         .map(|()| DialogAction::ApplyProperties),
-                    ActiveDialog::JumpTo => host
-                        .models
-                        .jump_to
-                        .validate()
-                        .ok()
-                        .map(|()| DialogAction::ApplyJumpTo),
+                    ActiveDialog::JumpTo => {
+                        let fr_ok = host.jump_to_frame_text.trim().parse::<u32>().is_ok();
+                        let tm_ok = parse_ass_time_ms(&host.jump_to_time_text).is_some();
+                        if fr_ok && tm_ok {
+                            host.models
+                                .jump_to
+                                .validate()
+                                .ok()
+                                .map(|()| DialogAction::ApplyJumpTo)
+                        } else {
+                            None
+                        }
+                    }
                     ActiveDialog::CrashRecovery => Some(DialogAction::RecoverCrashFiles),
                     ActiveDialog::HlouisSelectByStyle => {
                         Some(DialogAction::ApplyHlouisSelectByStyle {
@@ -5730,5 +5875,178 @@ mod tests {
         assert_eq!(parse_custom_aspect_ratio("-16:9"), None);
         assert_eq!(parse_custom_aspect_ratio("abc"), None);
         assert_eq!(parse_custom_aspect_ratio("16:0"), None);
+    }
+
+    #[test]
+    fn parse_ass_time_ms_guards_non_ascii_and_i64_overflow() {
+        // Non-ASCII multi-byte UTF-8 characters before separators must never panic on slicing.
+        assert_eq!(parse_ass_time_ms("á:00:00.00"), None);
+        assert_eq!(parse_ass_time_ms("0:á0:00.00"), None);
+        assert_eq!(parse_ass_time_ms("0:00:á0.00"), None);
+        assert_eq!(parse_ass_time_ms("0:00:00.0á"), None);
+        assert_eq!(parse_ass_time_ms("12:34:56.\u{20AC}0"), None);
+
+        // Overflowing hours must return None cleanly via checked arithmetic.
+        assert_eq!(parse_ass_time_ms("9999999999999999:00:00.00"), None);
+        assert_eq!(parse_ass_time_ms("2562047788015216:00:00.00"), None);
+
+        // Standard and >= 10h timestamps parse cleanly.
+        assert_eq!(parse_ass_time_ms("0:01:02.03"), Some(62_030));
+        assert_eq!(
+            parse_ass_time_ms("12:34:56.78"),
+            Some(12 * 3_600_000 + 34 * 60_000 + 56 * 1_000 + 780)
+        );
+    }
+
+    #[test]
+    fn ass_time_overwrite_edit_supports_ten_plus_hour_timestamps() {
+        let mut buf = "192:34:56.78".to_owned();
+        let caret = apply_ass_time_overwrite_edit("12:34:56.78", &mut buf, Some((1, 1)));
+        assert_eq!(buf, "19:34:56.78");
+        // Overwriting byte 1 auto-advances past `:` onto minutes (index 3).
+        assert_eq!(caret, 3);
+
+        // Editing centiseconds digit inside an 11-char >=10h timestamp keeps full length.
+        let mut buf_cs = "12:34:56.798".to_owned();
+        let caret_cs = apply_ass_time_overwrite_edit("12:34:56.78", &mut buf_cs, Some((10, 10)));
+        assert_eq!(buf_cs, "12:34:56.79");
+        assert_eq!(caret_cs, 11);
+    }
+
+    #[test]
+    fn jump_to_enter_with_invalid_input_stays_open_without_jumping() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::JumpTo);
+        host.models.jump_to.mode = dialogs_model::JumpToMode::Frame;
+        host.models.jump_to.frame = 42;
+        host.jump_to_synced_frame = 42;
+        host.jump_to_frame_text = "42".to_owned();
+
+        let state = Rc::new(RefCell::new((
+            host,
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        let st_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(420.0, 260.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = st_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut act) = *g;
+                if let Some(a) = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat) {
+                    *act = Some(a);
+                }
+            });
+        harness.run();
+
+        // Focus frame input, inject invalid text, and press Enter.
+        let frame_input = harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Frame:");
+        frame_input.click();
+        harness.run();
+        {
+            let mut g = state.borrow_mut();
+            g.0.jump_to_frame_text = "abc".to_owned();
+        }
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        {
+            let g = state.borrow();
+            assert_eq!(g.2, None, "invalid JumpTo Enter must not emit action");
+            assert_eq!(g.0.open, Some(ActiveDialog::JumpTo));
+        }
+
+        // Empty time input on Enter must also stay open without jumping to frame 0.
+        {
+            let mut g = state.borrow_mut();
+            g.0.models.jump_to.mode = dialogs_model::JumpToMode::Time;
+            g.0.jump_to_time_text.clear();
+        }
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        {
+            let g = state.borrow();
+            assert_eq!(g.2, None, "empty JumpTo time Enter must not emit action");
+            assert_eq!(g.0.open, Some(ActiveDialog::JumpTo));
+        }
+    }
+
+    #[test]
+    fn tpp_drag_accumulates_fractional_deltas() {
+        let mut accum = 0.0_f32;
+        let mut val = 100_u32;
+        // Multiple small sub-1ms steps (0.4 * 5 = 2.0 -> +2 ms total instead of 0!).
+        let mut any_changed = false;
+        for _ in 0..5 {
+            if accumulate_ms_drag(&mut accum, &mut val, 0.4_f32) {
+                any_changed = true;
+            }
+        }
+        assert!(any_changed);
+        assert_eq!(val, 102);
+
+        // Negative small steps subtract accurately across frames.
+        for _ in 0..5 {
+            let _ = accumulate_ms_drag(&mut accum, &mut val, -0.4_f32);
+        }
+        assert_eq!(val, 100);
+    }
+
+    #[test]
+    fn style_editor_localizes_apply_and_empty_name_warning_in_vi() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::StyleEditor);
+        host.style_editor.name.clear();
+
+        let state = Rc::new(RefCell::new((host, AppSettings::default())));
+        let st_ui = Rc::clone(&state);
+        let cat_c = cat_vi.clone();
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(620.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = st_ui.borrow_mut();
+                let (ref mut h, ref mut s) = *g;
+                let _ = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat_c);
+            });
+        harness.run();
+
+        let vi_apply = cat_vi.get("btn-apply").unwrap_or("Áp dụng");
+        assert!(harness.query_by_label("Apply").is_none());
+        harness.get_by_label(vi_apply).click();
+        harness.run();
+
+        let expected_err = cat_vi
+            .get("dlg-style-ed-invalid-name")
+            .unwrap_or("Tên kiểu không được để trống.");
+        assert!(harness.query_by_label(expected_err).is_some());
     }
 }

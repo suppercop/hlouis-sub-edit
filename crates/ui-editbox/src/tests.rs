@@ -1212,3 +1212,243 @@ fn colour_swatch_uses_script_styles_to_disambiguate_rnd_style_reset() {
         "style named 'nd2' must preserve \\1c before \\rnd2 reset and emit new colour after \\rnd2: {updated}"
     );
 }
+
+#[test]
+fn same_frame_row1_edit_and_time_focus_loss_preserves_row1_edit() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "0123456789abcdefghij",
+        ),
+    );
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    state.sync_active_line(&doc, None);
+    let stale_snapshot = state.cached_event.clone().expect("cached event");
+
+    // Simulate a Row 1 edit committed earlier in the same frame before time focus loss.
+    commit_field_for_selection(&mut doc, 0, "toggle comment", |ev| {
+        ev.set_kind(EventKind::Comment);
+        ev.set_name("Narrator");
+    });
+
+    // Time field commits using stale_snapshot; must re-read live event from doc so Comment/Actor survive.
+    state.start_buf = "0:00:02.00".to_owned();
+    assert!(commit_time_field(
+        &mut doc,
+        &mut state,
+        0,
+        &stale_snapshot,
+        TimeFieldKind::Start,
+        None,
+    ));
+
+    let live = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("live event");
+    assert_eq!(live.kind(), EventKind::Comment);
+    assert_eq!(live.name(), "Narrator");
+    assert_eq!(live.start(), AssTime::from_cs(200));
+}
+
+#[test]
+fn multiline_layouter_ignores_stale_spell_errors_when_text_differs() {
+    use std::cell::RefCell;
+
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(200), "wrld valid"),
+    );
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let state = EditBoxState {
+        spell_errors: vec![SpellErrorInfo {
+            start: 0,
+            end: 4,
+            word: "wrld".to_owned(),
+            suggestions: vec!["world".to_owned()],
+            soft: false,
+        }],
+        spell_errors_key: Some((0, spell_text_hash("wrld valid"))),
+        ..Default::default()
+    };
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let cell = RefCell::new((doc, state));
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 260.0));
+    let run_frame = |events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let mut g = cell.borrow_mut();
+                let (d, st) = &mut *g;
+                let _ = show_edit_box(ui, d, st, None, &pal, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        let mut stack: Vec<&egui::Shape> = out.shapes.iter().map(|c| &c.shape).collect();
+        while let Some(s) = stack.pop() {
+            match s {
+                egui::Shape::Text(t)
+                    if t.galley.text().contains("wrld")
+                        && t.galley
+                            .job
+                            .sections
+                            .iter()
+                            .any(|sec| sec.format.underline != egui::Stroke::NONE) =>
+                {
+                    return true;
+                }
+                egui::Shape::Vec(v) => stack.extend(v.iter()),
+                _ => {}
+            }
+        }
+        false
+    };
+
+    assert!(run_frame(Vec::new()), "initial text must paint underline");
+    let pos = Pos2::new(60.0, 160.0);
+    // Frame 2: click to focus TextEdit.
+    let _ = run_frame(vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    // Frame 3: type while stale spell_errors_key still reflects "wrld valid".
+    let has_underline_after_edit = run_frame(vec![egui::Event::Text("x".to_owned())]);
+    let txt_after = cell.borrow().1.text_buf.clone();
+    assert_ne!(txt_after, "wrld valid", "TextEdit must receive edit");
+    assert!(
+        !has_underline_after_edit,
+        "edited buffer {txt_after:?} must NOT apply stale spell underline offsets"
+    );
+}
+
+#[test]
+fn sync_active_line_resets_byte_offsets_on_line_switch() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "0123456789abcdefghij",
+        ),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Hi"),
+    );
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    state.sync_active_line(&doc, None);
+    state.last_cursor_byte = 18;
+    state.last_sel_start_byte = 10;
+    state.last_sel_end_byte = 18;
+
+    doc.set_selection(Some(1), &[1]);
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.last_cursor_byte, 0);
+    assert_eq!(state.last_sel_start_byte, 0);
+    assert_eq!(state.last_sel_end_byte, 0);
+
+    state.last_cursor_byte = 5;
+    doc.set_selection(None, &[]);
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.last_cursor_byte, 0);
+    assert_eq!(state.last_sel_start_byte, 0);
+    assert_eq!(state.last_sel_end_byte, 0);
+}
+
+#[test]
+fn build_highlighted_layout_job_with_spell_parity_and_utf8_edge_cases() {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let font = FontId::proportional(14.0);
+    let tok = |start, end, kind| TokenSpan {
+        start,
+        end,
+        kind,
+        drawing_after: false,
+    };
+    let err = |start, end, soft| SpellErrorInfo {
+        start,
+        end,
+        word: String::new(),
+        suggestions: Vec::new(),
+        soft,
+    };
+    let cases = [
+        ("", vec![], vec![]),
+        (
+            r"{\b1}wrld and teh end",
+            vec![
+                tok(0, 1, TokenKind::OverrideBrace),
+                tok(1, 3, TokenKind::TagName),
+                tok(3, 4, TokenKind::TagValue),
+                tok(4, 5, TokenKind::OverrideBrace),
+            ],
+            vec![
+                err(5, 9, false),
+                err(7, 12, true),
+                err(14, 17, false),
+                err(100, 200, false),
+            ],
+        ),
+        (
+            "Xin chào thế giới {\\i1}áé",
+            vec![tok(6, 7, TokenKind::TagName)], // invalid mid-UTF8 inside 'à'
+            vec![err(6, 7, false), err(4, 9, true)],
+        ),
+    ];
+
+    for (text, spans, errs) in cases {
+        let job = build_highlighted_layout_job_with_spell(text, &spans, &errs, &pal, &font, 400.0);
+        assert_eq!(job.text, text);
+        let mut prev_end = 0;
+        for sec in &job.sections {
+            let s = sec.byte_range.start.0;
+            let e = sec.byte_range.end.0;
+            assert!(s < e && e <= text.len(), "bad section range {s}..{e}");
+            assert!(s >= prev_end, "overlapping section {s} < {prev_end}");
+            assert!(text.is_char_boundary(s) && text.is_char_boundary(e));
+            prev_end = e;
+        }
+        for w in job.sections.windows(2) {
+            assert!(
+                !(w[0].byte_range.end == w[1].byte_range.start
+                    && w[0].format.color == w[1].format.color
+                    && w[0].format.underline == w[1].format.underline),
+                "adjacent identical sections must be merged"
+            );
+        }
+    }
+}

@@ -467,6 +467,7 @@ impl EditBoxState {
         let Some(idx) = active else {
             self.active_line = None;
             self.cursor_char_index = None;
+            self.reset_selection_bytes();
             self.cached_event = None;
             self.cached_event_key = None;
             self.cached_doc_rev = Some(doc_rev);
@@ -489,6 +490,7 @@ impl EditBoxState {
             {
                 self.text_buf.clear();
                 self.text_buf.push_str(text);
+                self.clamp_selection_bytes();
                 self.set_tokenizer_for_text_buf();
             }
             self.cached_doc_rev = Some(doc_rev);
@@ -502,6 +504,7 @@ impl EditBoxState {
         self.text_buf.clear();
         if line_changed {
             self.cursor_char_index = None;
+            self.reset_selection_bytes();
             self.original_snapshot.clear();
             self.dirty_time_field = None;
             self.secondary_click_byte = None;
@@ -520,6 +523,9 @@ impl EditBoxState {
         {
             let text = doc.effective_event_text(idx).unwrap_or(ev.text());
             self.text_buf.push_str(text);
+            if !line_changed {
+                self.clamp_selection_bytes();
+            }
             if line_changed {
                 self.original_snapshot.push_str(ev.text());
             }
@@ -562,6 +568,29 @@ impl EditBoxState {
     pub const fn event_lookups(&self) -> u64 {
         self.event_lookups
     }
+
+    #[inline]
+    fn reset_selection_bytes(&mut self) {
+        self.last_cursor_byte = 0;
+        self.last_sel_start_byte = 0;
+        self.last_sel_end_byte = 0;
+    }
+
+    #[inline]
+    fn clamp_selection_bytes(&mut self) {
+        let len = self.text_buf.len();
+        let clamp_boundary = |b: usize| -> usize {
+            let mut idx = b.min(len);
+            while idx > 0 && !self.text_buf.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            idx
+        };
+        self.last_cursor_byte = clamp_boundary(self.last_cursor_byte);
+        self.last_sel_start_byte = clamp_boundary(self.last_sel_start_byte);
+        self.last_sel_end_byte =
+            clamp_boundary(self.last_sel_end_byte).max(self.last_sel_start_byte);
+    }
 }
 
 /// Maps a [`syntax_highlight::TokenKind`] to its [`theme::Palette`] colour.
@@ -591,35 +620,313 @@ fn fast_clone_font_id(font_id: &FontId) -> FontId {
     }
 }
 
+const FONT_PROPORTIONAL: u8 = 0;
+const FONT_MONOSPACE: u8 = 1;
+const FONT_NAMED: u8 = 2;
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn make_font_id<const FONT_KIND: u8>(font_id: &FontId, font_size: f32) -> FontId {
+    match FONT_KIND {
+        FONT_PROPORTIONAL => FontId::proportional(font_size),
+        FONT_MONOSPACE => FontId::monospace(font_size),
+        _ => fast_clone_font_id(font_id),
+    }
+}
+
+struct SectionSink<'a, const FONT_KIND: u8> {
+    sections: &'a mut Vec<LayoutSection>,
+    font_id: &'a FontId,
+    font_size: f32,
+    last_end: usize,
+    last_col: Color32,
+    last_underline: Stroke,
+}
+
+impl<'a, const FONT_KIND: u8> SectionSink<'a, FONT_KIND> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn new(sections: &'a mut Vec<LayoutSection>, font_id: &'a FontId) -> Self {
+        Self {
+            sections,
+            font_id,
+            font_size: font_id.size,
+            last_end: usize::MAX,
+            last_col: Color32::TRANSPARENT,
+            last_underline: Stroke::NONE,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn push(&mut self, start: usize, end: usize, color: Color32, underline: Stroke) {
+        if end <= start {
+            return;
+        }
+        if self.last_end == start
+            && self.last_col == color
+            && self.last_underline == underline
+            && let Some(last) = self.sections.last_mut()
+        {
+            last.byte_range.end = ByteIndex(end);
+            self.last_end = end;
+            return;
+        }
+        let mut format = TextFormat::simple(
+            make_font_id::<FONT_KIND>(self.font_id, self.font_size),
+            color,
+        );
+        format.underline = underline;
+        self.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(start)..ByteIndex(end),
+            format,
+        });
+        self.last_end = end;
+        self.last_col = color;
+        self.last_underline = underline;
+    }
+}
+
 #[inline]
-fn push_layout_section(
-    sections: &mut Vec<LayoutSection>,
-    start: usize,
-    end: usize,
-    color: Color32,
-    underline: Stroke,
-    font_id: &FontId,
+fn is_valid_spell_err<const IS_ASCII: bool>(
+    err: &SpellErrorInfo,
+    text: &str,
+    text_len: usize,
+) -> bool {
+    err.start < err.end
+        && err.end <= text_len
+        && (IS_ASCII || (text.is_char_boundary(err.start) && text.is_char_boundary(err.end)))
+}
+
+#[inline]
+fn advance_valid_spell_err<const IS_ASCII: bool>(
+    spell_errors: &[SpellErrorInfo],
+    err_idx: &mut usize,
+    min_end: usize,
+    text: &str,
+    text_len: usize,
+) -> usize {
+    let n_errs = spell_errors.len();
+    while *err_idx < n_errs {
+        let err = &spell_errors[*err_idx];
+        if err.end <= min_end || !is_valid_spell_err::<IS_ASCII>(err, text, text_len) {
+            *err_idx += 1;
+        } else {
+            return err.start;
+        }
+    }
+    usize::MAX
+}
+
+#[inline]
+fn fill_sections_no_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
+    sink: &mut SectionSink<'_, FONT_KIND>,
+    text: &str,
+    text_len: usize,
+    spans: &[TokenSpan],
+    colors: &[Color32; 9],
 ) {
-    if end <= start {
+    let plain_col = colors[0];
+    let mut cursor = 0usize;
+    for span in spans {
+        let start = span.start.min(text_len).max(cursor);
+        let end = span.end.min(text_len);
+        if start > cursor
+            && (IS_ASCII || (text.is_char_boundary(cursor) && text.is_char_boundary(start)))
+        {
+            sink.push(cursor, start, plain_col, Stroke::NONE);
+            cursor = start;
+        }
+        if end > start && (IS_ASCII || (text.is_char_boundary(start) && text.is_char_boundary(end)))
+        {
+            let col = colors[token_kind_index(span.kind)];
+            sink.push(start, end, col, Stroke::NONE);
+            cursor = end;
+        }
+    }
+    if cursor < text_len && (IS_ASCII || text.is_char_boundary(cursor)) {
+        sink.push(cursor, text_len, plain_col, Stroke::NONE);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_seg_with_spell_overlap<const IS_ASCII: bool, const FONT_KIND: u8>(
+    sink: &mut SectionSink<'_, FONT_KIND>,
+    text: &str,
+    text_len: usize,
+    seg_s: usize,
+    seg_e: usize,
+    col: Color32,
+    spell_errors: &[SpellErrorInfo],
+    err_idx: &mut usize,
+    next_err_start: &mut usize,
+    hard_stroke: Stroke,
+    soft_stroke: Stroke,
+) {
+    let n_errs = spell_errors.len();
+    let mut pos = seg_s;
+    *next_err_start =
+        advance_valid_spell_err::<IS_ASCII>(spell_errors, err_idx, pos, text, text_len);
+    if *next_err_start >= seg_e {
+        sink.push(seg_s, seg_e, col, Stroke::NONE);
         return;
     }
-    let start_idx = ByteIndex(start);
-    let end_idx = ByteIndex(end);
-    if let Some(last) = sections.last_mut()
-        && last.byte_range.end == start_idx
-        && last.format.color == color
-        && last.format.underline == underline
-    {
-        last.byte_range.end = end_idx;
-        return;
+
+    while *err_idx < n_errs {
+        let err = &spell_errors[*err_idx];
+        if err.end <= pos || !is_valid_spell_err::<IS_ASCII>(err, text, text_len) {
+            *err_idx += 1;
+            continue;
+        }
+        if err.start >= seg_e {
+            *next_err_start = err.start;
+            break;
+        }
+        let ov_s = err.start.max(pos);
+        let ov_e = err.end.min(seg_e);
+        if ov_s > pos {
+            sink.push(pos, ov_s, col, Stroke::NONE);
+        }
+        if ov_e > ov_s {
+            let stroke = if err.soft { soft_stroke } else { hard_stroke };
+            sink.push(ov_s, ov_e, col, stroke);
+            pos = ov_e;
+        }
+        if err.end <= seg_e {
+            *err_idx += 1;
+        } else {
+            *next_err_start = err.start;
+            break;
+        }
     }
-    let mut format = TextFormat::simple(fast_clone_font_id(font_id), color);
-    format.underline = underline;
-    sections.push(LayoutSection {
-        leading_space: 0.0,
-        byte_range: start_idx..end_idx,
-        format,
-    });
+    if pos < seg_e {
+        sink.push(pos, seg_e, col, Stroke::NONE);
+    }
+    if *err_idx >= n_errs {
+        *next_err_start = usize::MAX;
+    } else if spell_errors[*err_idx].end <= seg_e {
+        *next_err_start =
+            advance_valid_spell_err::<IS_ASCII>(spell_errors, err_idx, seg_e, text, text_len);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_sections_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
+    sink: &mut SectionSink<'_, FONT_KIND>,
+    text: &str,
+    text_len: usize,
+    spans: &[TokenSpan],
+    spell_errors: &[SpellErrorInfo],
+    colors: &[Color32; 9],
+    hard_stroke: Stroke,
+    soft_stroke: Stroke,
+) {
+    let plain_col = colors[0];
+    let mut err_idx = 0usize;
+    let mut next_err_start =
+        advance_valid_spell_err::<IS_ASCII>(spell_errors, &mut err_idx, 0, text, text_len);
+    let mut cursor = 0usize;
+
+    for span in spans {
+        let start = span.start.min(text_len).max(cursor);
+        let end = span.end.min(text_len);
+        if start > cursor
+            && (IS_ASCII || (text.is_char_boundary(cursor) && text.is_char_boundary(start)))
+        {
+            if start <= next_err_start {
+                sink.push(cursor, start, plain_col, Stroke::NONE);
+            } else {
+                push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
+                    sink,
+                    text,
+                    text_len,
+                    cursor,
+                    start,
+                    plain_col,
+                    spell_errors,
+                    &mut err_idx,
+                    &mut next_err_start,
+                    hard_stroke,
+                    soft_stroke,
+                );
+            }
+            cursor = start;
+        }
+        if end > start && (IS_ASCII || (text.is_char_boundary(start) && text.is_char_boundary(end)))
+        {
+            let col = colors[token_kind_index(span.kind)];
+            if end <= next_err_start {
+                sink.push(start, end, col, Stroke::NONE);
+            } else {
+                push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
+                    sink,
+                    text,
+                    text_len,
+                    start,
+                    end,
+                    col,
+                    spell_errors,
+                    &mut err_idx,
+                    &mut next_err_start,
+                    hard_stroke,
+                    soft_stroke,
+                );
+            }
+            cursor = end;
+        }
+    }
+    if cursor < text_len && (IS_ASCII || text.is_char_boundary(cursor)) {
+        if text_len <= next_err_start {
+            sink.push(cursor, text_len, plain_col, Stroke::NONE);
+        } else {
+            push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
+                sink,
+                text,
+                text_len,
+                cursor,
+                text_len,
+                plain_col,
+                spell_errors,
+                &mut err_idx,
+                &mut next_err_start,
+                hard_stroke,
+                soft_stroke,
+            );
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_fill_sections<const IS_ASCII: bool, const FONT_KIND: u8>(
+    sections: &mut Vec<LayoutSection>,
+    text: &str,
+    text_len: usize,
+    spans: &[TokenSpan],
+    spell_errors: &[SpellErrorInfo],
+    colors: &[Color32; 9],
+    font_id: &FontId,
+    hard_stroke: Stroke,
+    soft_stroke: Stroke,
+) {
+    let mut sink = SectionSink::<FONT_KIND>::new(sections, font_id);
+    if spell_errors.is_empty() {
+        fill_sections_no_spell::<IS_ASCII, FONT_KIND>(&mut sink, text, text_len, spans, colors);
+    } else {
+        fill_sections_with_spell::<IS_ASCII, FONT_KIND>(
+            &mut sink,
+            text,
+            text_len,
+            spans,
+            spell_errors,
+            colors,
+            hard_stroke,
+            soft_stroke,
+        );
+    }
 }
 
 /// Builds an [`egui::text::LayoutJob`] from pre-tokenized ASS spans (fast single pass).
@@ -638,7 +945,6 @@ pub fn build_highlighted_layout_job(
 /// error spans (zero-overhead fast path when `spell_errors` is empty, `O(T + E)` two-pointer
 /// merge when spell errors are present, with adjacent identical-style sections merged).
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_highlighted_layout_job_with_spell(
     text: &str,
     spans: &[TokenSpan],
@@ -674,150 +980,77 @@ pub fn build_highlighted_layout_job_with_spell(
         rgba(palette.syntax_drawing),
         rgba(palette.syntax_error),
     ];
-    let plain_col = colors[0];
-    let is_ascii = text.is_ascii();
-
-    if spell_errors.is_empty() {
-        let mut cursor = 0usize;
-        for span in spans {
-            let start = span.start.min(text_len).max(cursor);
-            let end = span.end.min(text_len);
-            if start > cursor
-                && (is_ascii || (text.is_char_boundary(cursor) && text.is_char_boundary(start)))
-            {
-                push_layout_section(
-                    &mut job.sections,
-                    cursor,
-                    start,
-                    plain_col,
-                    Stroke::NONE,
-                    font_id,
-                );
-            }
-            if end > start
-                && (is_ascii || (text.is_char_boundary(start) && text.is_char_boundary(end)))
-            {
-                let col = colors[token_kind_index(span.kind)];
-                push_layout_section(&mut job.sections, start, end, col, Stroke::NONE, font_id);
-                cursor = end;
-            }
-        }
-        if cursor < text_len && (is_ascii || text.is_char_boundary(cursor)) {
-            push_layout_section(
-                &mut job.sections,
-                cursor,
-                text_len,
-                plain_col,
-                Stroke::NONE,
-                font_id,
-            );
-        }
-        return job;
-    }
-
     let hard_stroke = Stroke::new(1.5, Color32::from_rgb(224, 52, 52));
     let soft_stroke = Stroke::new(1.0, rgba(palette.warning));
-    let mut err_idx = 0usize;
-    while err_idx < spell_errors.len() {
-        let err = &spell_errors[err_idx];
-        if err.start >= err.end
-            || err.end > text_len
-            || (!is_ascii && (!text.is_char_boundary(err.start) || !text.is_char_boundary(err.end)))
-        {
-            err_idx += 1;
-        } else {
-            break;
-        }
-    }
+    let is_ascii = text.is_ascii();
 
-    let mut append_seg =
-        |sections: &mut Vec<LayoutSection>, seg_s: usize, seg_e: usize, col: Color32| {
-            if seg_e <= seg_s
-                || (!is_ascii && (!text.is_char_boundary(seg_s) || !text.is_char_boundary(seg_e)))
-            {
-                return;
-            }
-            if err_idx >= spell_errors.len() || spell_errors[err_idx].start >= seg_e {
-                push_layout_section(sections, seg_s, seg_e, col, Stroke::NONE, font_id);
-                return;
-            }
-            let mut pos = seg_s;
-            while err_idx < spell_errors.len() {
-                let err = &spell_errors[err_idx];
-                if err.end <= pos
-                    || err.start >= err.end
-                    || err.end > text_len
-                    || (!is_ascii
-                        && (!text.is_char_boundary(err.start) || !text.is_char_boundary(err.end)))
-                {
-                    err_idx += 1;
-                } else {
-                    break;
-                }
-            }
-            let mut k = err_idx;
-            while k < spell_errors.len() {
-                let err = &spell_errors[k];
-                if err.start >= err.end
-                    || err.end > text_len
-                    || (!is_ascii
-                        && (!text.is_char_boundary(err.start) || !text.is_char_boundary(err.end)))
-                {
-                    if k == err_idx {
-                        err_idx += 1;
-                    }
-                    k += 1;
-                    continue;
-                }
-                if err.end <= pos {
-                    if k == err_idx {
-                        err_idx += 1;
-                    }
-                    k += 1;
-                    continue;
-                }
-                if err.start >= seg_e {
-                    break;
-                }
-                let ov_s = err.start.max(pos);
-                let ov_e = err.end.min(seg_e);
-                if ov_s > pos {
-                    push_layout_section(sections, pos, ov_s, col, Stroke::NONE, font_id);
-                }
-                if ov_e > ov_s {
-                    let stroke = if err.soft { soft_stroke } else { hard_stroke };
-                    push_layout_section(sections, ov_s, ov_e, col, stroke, font_id);
-                    pos = ov_e;
-                }
-                if err.end <= seg_e {
-                    if k == err_idx {
-                        err_idx += 1;
-                    }
-                    k += 1;
-                } else {
-                    break;
-                }
-            }
-            if pos < seg_e {
-                push_layout_section(sections, pos, seg_e, col, Stroke::NONE, font_id);
-            }
-        };
-
-    let mut cursor = 0usize;
-    for span in spans {
-        let start = span.start.min(text_len).max(cursor);
-        let end = span.end.min(text_len);
-        if start > cursor {
-            append_seg(&mut job.sections, cursor, start, plain_col);
-        }
-        if end > start {
-            let col = colors[token_kind_index(span.kind)];
-            append_seg(&mut job.sections, start, end, col);
-            cursor = end;
-        }
-    }
-    if cursor < text_len {
-        append_seg(&mut job.sections, cursor, text_len, plain_col);
+    match (is_ascii, &font_id.family) {
+        (true, FontFamily::Monospace) => dispatch_fill_sections::<true, FONT_MONOSPACE>(
+            &mut job.sections,
+            text,
+            text_len,
+            spans,
+            spell_errors,
+            &colors,
+            font_id,
+            hard_stroke,
+            soft_stroke,
+        ),
+        (true, FontFamily::Proportional) => dispatch_fill_sections::<true, FONT_PROPORTIONAL>(
+            &mut job.sections,
+            text,
+            text_len,
+            spans,
+            spell_errors,
+            &colors,
+            font_id,
+            hard_stroke,
+            soft_stroke,
+        ),
+        (true, FontFamily::Name(_)) => dispatch_fill_sections::<true, FONT_NAMED>(
+            &mut job.sections,
+            text,
+            text_len,
+            spans,
+            spell_errors,
+            &colors,
+            font_id,
+            hard_stroke,
+            soft_stroke,
+        ),
+        (false, FontFamily::Monospace) => dispatch_fill_sections::<false, FONT_MONOSPACE>(
+            &mut job.sections,
+            text,
+            text_len,
+            spans,
+            spell_errors,
+            &colors,
+            font_id,
+            hard_stroke,
+            soft_stroke,
+        ),
+        (false, FontFamily::Proportional) => dispatch_fill_sections::<false, FONT_PROPORTIONAL>(
+            &mut job.sections,
+            text,
+            text_len,
+            spans,
+            spell_errors,
+            &colors,
+            font_id,
+            hard_stroke,
+            soft_stroke,
+        ),
+        (false, FontFamily::Name(_)) => dispatch_fill_sections::<false, FONT_NAMED>(
+            &mut job.sections,
+            text,
+            text_len,
+            spans,
+            spell_errors,
+            &colors,
+            font_id,
+            hard_stroke,
+            soft_stroke,
+        ),
     }
     job
 }
@@ -950,7 +1183,15 @@ fn commit_time_field_inner(
     timecodes: Option<&Timecodes>,
     active_line_only: bool,
 ) -> bool {
-    let mut after = ev_snapshot.clone();
+    // Read the live event from `doc.script()` so Row 1/2 edits committed earlier in the same
+    // frame (e.g. Style/Actor/Layer before time focus loss) are preserved cleanly.
+    let live_ev = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(line_idx))
+        .cloned()
+        .unwrap_or_else(|| ev_snapshot.clone());
+    let mut after = live_ev.clone();
     let mut duration_frames: Option<u32> = None;
     let desc = match field {
         TimeFieldKind::Start => {
@@ -960,11 +1201,11 @@ fn commit_time_field_inner(
                 TimeType::Start,
                 timecodes,
             ) else {
-                sync_time_buffers(state, ev_snapshot.start(), ev_snapshot.end(), timecodes);
+                sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
                 return false;
             };
-            if new_start == ev_snapshot.start() {
-                sync_time_buffers(state, ev_snapshot.start(), ev_snapshot.end(), timecodes);
+            if new_start == live_ev.start() {
+                sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
                 return false;
             }
             after.set_start(new_start);
@@ -977,11 +1218,11 @@ fn commit_time_field_inner(
             let Ok(new_end) =
                 parse_time_or_frame(&state.end_buf, state.frame_mode, TimeType::End, timecodes)
             else {
-                sync_time_buffers(state, ev_snapshot.start(), ev_snapshot.end(), timecodes);
+                sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
                 return false;
             };
-            if new_end == ev_snapshot.end() {
-                sync_time_buffers(state, ev_snapshot.start(), ev_snapshot.end(), timecodes);
+            if new_end == live_ev.end() {
+                sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
                 return false;
             }
             after.set_end(new_end);
@@ -1001,20 +1242,20 @@ fn commit_time_field_inner(
                         fallback = default_fallback_timecodes();
                         &fallback
                     };
-                    let sf = tc.time_cs_to_frame(ev_snapshot.start().as_cs(), TimeType::Start);
+                    let sf = tc.time_cs_to_frame(live_ev.start().as_cs(), TimeType::Start);
                     AssTime::from_cs(tc.frame_to_time_cs(sf.saturating_add(frames), TimeType::End))
                 })
             } else {
                 AssTime::parse_ass(state.dur_buf.trim()).map(|dur| {
-                    AssTime::from_cs(ev_snapshot.start().as_cs().saturating_add(dur.as_cs()))
+                    AssTime::from_cs(live_ev.start().as_cs().saturating_add(dur.as_cs()))
                 })
             };
             let Some(new_end) = parsed_end else {
-                sync_time_buffers(state, ev_snapshot.start(), ev_snapshot.end(), timecodes);
+                sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
                 return false;
             };
-            if new_end == ev_snapshot.end() {
-                sync_time_buffers(state, ev_snapshot.start(), ev_snapshot.end(), timecodes);
+            if new_end == live_ev.end() {
+                sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
                 return false;
             }
             after.set_end(new_end);
@@ -1023,8 +1264,8 @@ fn commit_time_field_inner(
     };
 
     let (new_start, new_end) = (after.start(), after.end());
-    let changed_start = new_start != ev_snapshot.start();
-    let changed_end = new_end != ev_snapshot.end();
+    let changed_start = new_start != live_ev.start();
+    let changed_end = new_end != live_ev.end();
 
     let mut targets: Vec<usize> = if active_line_only {
         vec![line_idx]
@@ -1037,7 +1278,7 @@ fn commit_time_field_inner(
     let cmd = if targets.len() <= 1 {
         EditCommand::ModifyEvent {
             index: line_idx,
-            before: Box::new(ev_snapshot.clone()),
+            before: Box::new(live_ev),
             after: Box::new(after),
         }
     } else {
@@ -1586,6 +1827,27 @@ fn commit_field_for_selection(
     let _ = doc.commit(desc, cmd, CommitType::TEXT);
 }
 
+fn commit_field_and_refresh_state(
+    doc: &mut DocumentController,
+    state: &mut EditBoxState,
+    line_idx: usize,
+    desc: &str,
+    mutate: impl FnMut(&mut AssEvent),
+) {
+    commit_field_for_selection(doc, line_idx, desc, mutate);
+    if state.active_line == Some(line_idx) {
+        state.cached_event = doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(line_idx))
+            .cloned();
+        if state.cached_event.is_some() {
+            state.cached_event_key = Some((doc.non_text_revision(), line_idx));
+            state.cached_doc_rev = Some(doc.revision());
+        }
+    }
+}
+
 /// Applies an `edit_box_ops::TextEditResult` to `state`, updating cursor/selection/tokenizer,
 /// amending `doc`, and returning the byte selection `(start, end)` to restore on `TextEditState`.
 fn apply_edit_result(
@@ -1690,7 +1952,7 @@ pub fn show_edit_box(
                 } else {
                     EventKind::Dialogue
                 };
-                commit_field_for_selection(doc, line_idx, "toggle comment", |ev| {
+                commit_field_and_refresh_state(doc, state, line_idx, "toggle comment", |ev| {
                     ev.set_kind(kind);
                 });
                 non_text_or_multi_changed = true;
@@ -1736,7 +1998,7 @@ pub fn show_edit_box(
             }
             if style_changed {
                 let new_style = state.style_buf.clone();
-                commit_field_for_selection(doc, line_idx, "change style", |ev| {
+                commit_field_and_refresh_state(doc, state, line_idx, "change style", |ev| {
                     ev.set_style(new_style.clone());
                 });
                 non_text_or_multi_changed = true;
@@ -1775,7 +2037,7 @@ pub fn show_edit_box(
                 a11y_enabled,
             ) {
                 let new_actor = state.actor_buf.clone();
-                commit_field_for_selection(doc, line_idx, "change actor", |ev| {
+                commit_field_and_refresh_state(doc, state, line_idx, "change actor", |ev| {
                     ev.set_name(new_actor.clone());
                 });
                 non_text_or_multi_changed = true;
@@ -1793,7 +2055,7 @@ pub fn show_edit_box(
                 a11y_enabled,
             ) {
                 let new_effect = state.effect_buf.clone();
-                commit_field_for_selection(doc, line_idx, "change effect", |ev| {
+                commit_field_and_refresh_state(doc, state, line_idx, "change effect", |ev| {
                     ev.set_effect(new_effect.clone());
                 });
                 non_text_or_multi_changed = true;
@@ -1870,7 +2132,7 @@ pub fn show_edit_box(
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().interact_size.y = 22.0;
             if layer_spin_box(ui, &mut layer, palette, a11y_enabled, catalog) {
-                commit_field_for_selection(doc, line_idx, "change layer", |ev| {
+                commit_field_and_refresh_state(doc, state, line_idx, "change layer", |ev| {
                     ev.set_layer(layer);
                 });
                 non_text_or_multi_changed = true;
@@ -1987,7 +2249,7 @@ pub fn show_edit_box(
             let right_changed = right_resp.changed();
             let vert_changed = vert_resp.changed();
             if left_changed || right_changed || vert_changed {
-                commit_field_for_selection(doc, line_idx, "change margins", |ev| {
+                commit_field_and_refresh_state(doc, state, line_idx, "change margins", |ev| {
                     if left_changed {
                         ev.set_margin_l(ml);
                     }
@@ -2267,6 +2529,7 @@ pub fn show_edit_box(
     let mut galley_cache = state.galley_cache.take();
     let mut tokenizer = std::mem::take(&mut state.tokenizer);
     let mut tokenizer_sig = state.tokenizer_sig;
+    let initial_text_len = state.text_buf.len();
     let initial_text_hash = spell_text_hash(&state.text_buf);
     let active_spell = active_spell_errors(
         state.spellcheck_enabled,
@@ -2295,10 +2558,15 @@ pub fn show_edit_box(
                 tokenizer.set_text(s);
                 tokenizer_sig = Some(s_sig);
             }
+            let (buf_spell, buf_spell_sig) = if s_sig == (initial_text_len, initial_text_hash) {
+                (active_spell, spell_sig)
+            } else {
+                (&[][..], 0)
+            };
             let job = build_highlighted_layout_job_with_spell(
                 s,
                 tokenizer.tokens(),
-                active_spell,
+                buf_spell,
                 palette,
                 &edit_font,
                 wrap_width,
@@ -2311,7 +2579,7 @@ pub fn show_edit_box(
                 old.use_monospace = use_monospace;
                 old.pal_sig = pal_sig;
                 old.generation = generation;
-                old.spell_sig = spell_sig;
+                old.spell_sig = buf_spell_sig;
                 old.galley = Arc::clone(&g);
                 old
             } else {
@@ -2321,7 +2589,7 @@ pub fn show_edit_box(
                     use_monospace,
                     pal_sig,
                     generation,
-                    spell_sig,
+                    spell_sig: buf_spell_sig,
                     galley: Arc::clone(&g),
                 }
             };

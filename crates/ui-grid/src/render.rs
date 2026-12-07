@@ -289,14 +289,10 @@ pub fn show_subtitle_grid_with_second_sub(
     } else {
         rgba(palette.toolbar_bg)
     });
-    let header_text_col = if use_classic_light {
+    let header_text_col = if state.header_bg_override.is_some() {
+        crate::contrast_ink_for_fill(header_bg, palette)
+    } else if use_classic_light {
         Color32::from_rgb(20, 24, 30)
-    } else if state.header_bg_override.is_some() {
-        if is_light_color32(header_bg) {
-            rgba(palette.text_primary)
-        } else {
-            rgba(palette.text_inverse)
-        }
     } else {
         rgba(palette.text_secondary)
     };
@@ -1281,7 +1277,9 @@ pub fn show_subtitle_grid_with_second_sub(
                         && let Some(sec_slot) = state.second_row_galley_cache.get(slot_idx)
                         && sec_slot.matches_key(row_idx, row, sec, font_bits, generation)
                     {
-                        let sec_col = if sec_slot.matched {
+                        let sec_col = if is_selected || is_active {
+                            crate::contrast_second_sub_col(bg, sec_slot.matched, palette)
+                        } else if sec_slot.matched {
                             second_matched_col
                         } else {
                             second_unmatched_col
@@ -1317,6 +1315,7 @@ pub fn show_subtitle_grid_with_second_sub(
                     continue;
                 }
 
+                let mut cell_text_col = text_col;
                 if col == GridColumn::LineNumber {
                     if let Some(num_base) = state.line_num_bg_override {
                         let num_bg = if is_active || is_selected {
@@ -1328,6 +1327,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         } else {
                             num_base
                         };
+                        cell_text_col = crate::contrast_ink_for_fill(num_bg, palette);
                         shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
                     } else if use_classic_light {
                         let num_bg = if is_active || is_selected {
@@ -1353,7 +1353,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 Pos2::new(mx, my + 3.0),
                             ]
                         };
-                        shapes.push(Shape::convex_polygon(tri, text_col, Stroke::NONE));
+                        shapes.push(Shape::convex_polygon(tri, cell_text_col, Stroke::NONE));
                     }
                 } else if col == GridColumn::Cps && !row.cps_exempt {
                     let cps = row.cps;
@@ -1381,7 +1381,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             shapes.push(Shape::galley(
                                 Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
-                                text_col,
+                                cell_text_col,
                             ));
                         }
                         GridColumn::Text => {
@@ -1565,7 +1565,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 cy,
                                 col_w,
                                 centered,
-                                text_col,
+                                cell_text_col,
                             );
                         }
                     }

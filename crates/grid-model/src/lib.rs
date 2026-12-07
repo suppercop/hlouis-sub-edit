@@ -1126,19 +1126,6 @@ impl GridModel {
         best
     }
 
-    /// Returns the fold nesting depth of `row` (`0` when not inside any fold).
-    #[inline]
-    #[must_use]
-    pub fn fold_depth_at(&self, row: usize) -> usize {
-        if self.folds.is_empty() {
-            return 0;
-        }
-        self.folds
-            .iter()
-            .filter(|f| row >= f.start && row <= f.end)
-            .count()
-    }
-
     /// Creates a new collapsed fold spanning the selected rows (`min..=max`).
     pub fn create_fold_from_selection(&mut self) -> bool {
         let sel = self.selected_indices();
@@ -1904,27 +1891,6 @@ impl GridModel {
         } else if row_bot > self.scroll_y + viewport_height {
             self.scroll_y = (row_bot - viewport_height).max(0.0);
         }
-    }
-
-    /// Computes auto-fitted widths for `Style`, `Actor`, and `Effect` columns using `measure`.
-    #[must_use]
-    pub fn auto_column_width<'a, I>(
-        &self,
-        samples: I,
-        measure: &dyn TextMeasure,
-        pad_px: f32,
-    ) -> f32
-    where
-        I: IntoIterator<Item = &'a str>,
-    {
-        let mut max_w = 0.0_f32;
-        for s in samples {
-            let w = measure.measure_width(s);
-            if w > max_w {
-                max_w = w;
-            }
-        }
-        max_w + pad_px
     }
 
     /// Finds the next visible row index (wrapping around) matching `predicate`, starting after
