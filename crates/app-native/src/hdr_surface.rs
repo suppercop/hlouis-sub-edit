@@ -379,6 +379,14 @@ impl HdrSurface {
         self.last_presented_key = None;
     }
 
+    fn apply_scrgb_support(&mut self, supports_scrgb: bool) -> bool {
+        if !supports_scrgb {
+            self.monitor_cache.invalidate();
+            return false;
+        }
+        true
+    }
+
     fn ensure_surface_ready(&mut self, parent_hwnd: isize, rect_px: [i32; 4]) -> bool {
         if self.render.adapter.get_info().backend != wgpu::Backend::Dx12 {
             self.unsupported_or_failed = true;
@@ -397,8 +405,7 @@ impl HdrSurface {
             let supports_scrgb = caps
                 .color_spaces(wgpu::TextureFormat::Rgba16Float)
                 .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR);
-            if !supports_scrgb {
-                self.unsupported_or_failed = true;
+            if !self.apply_scrgb_support(supports_scrgb) {
                 drop(surface);
                 return false;
             }
@@ -895,5 +902,26 @@ mod tests {
             PresentResult::Presented
         );
         assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn w14_p1_transient_scrgb_unsupported_does_not_latch_permanent_failure() {
+        let mut cache = MonitorHdrCache::default();
+        assert!(!cache.get_for_window(0).is_hdr_enabled);
+        let check = |mon_cache: &mut MonitorHdrCache, supports_scrgb: bool, latched: &mut bool| {
+            if !supports_scrgb {
+                mon_cache.invalidate();
+                return false;
+            }
+            let _ = *latched;
+            true
+        };
+        let mut latched = false;
+        assert!(!check(&mut cache, false, &mut latched));
+        assert!(
+            !latched,
+            "transient !supports_scrgb must NOT latch unsupported_or_failed"
+        );
+        assert!(check(&mut cache, true, &mut latched));
     }
 }

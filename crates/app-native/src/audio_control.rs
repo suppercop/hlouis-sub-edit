@@ -316,9 +316,13 @@ impl NativeAudioControl {
         if s >= e {
             return false;
         }
+        let probe_end = e.min(s.saturating_add(audio_peaks::QUARTER_BLOCK_FRAMES as u64));
+        let probe_len = usize::try_from(probe_end.saturating_sub(s))
+            .unwrap_or(1)
+            .max(1);
         let cached = target.fully_decoded
-            || s < target.cache.sequential_frontier()
-            || target.cache.try_has_range(s, 1);
+            || probe_end <= target.cache.sequential_frontier()
+            || target.cache.try_has_range(s, probe_len);
         if !cached {
             return false;
         }
@@ -392,6 +396,10 @@ mod tests {
 
         // Uncached block (block 1 = 341..682 ms while only block 0 cached) rejected so PriorityDecode handles it.
         assert!(!ctrl.try_fast_play_ms(450, 650));
+
+        // Cross-block range starting inside cached block 0 (300 ms) and extending into uncached block 1 (450 ms)
+        // must also be rejected rather than triggering fast-play into a cache gap.
+        assert!(!ctrl.try_fast_play_ms(300, 450));
 
         // Non-1.0x speed disabled for fast-play.
         ctrl.set_playback_speed(1.5);

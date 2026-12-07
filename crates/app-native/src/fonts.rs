@@ -5,7 +5,7 @@ use ass_core::{EventEntry, KeyValueEntry, ScriptFile, Section, StyleEntry, seria
 use fonts::FontSpec;
 use fonts_dwrite::DWriteFontProvider;
 use render::AssSubRenderer;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -13,6 +13,7 @@ use std::path::PathBuf;
 /// first query so application startup does not block enumerating every installed font).
 pub struct NativeFontProvider {
     inner: RefCell<Option<DWriteFontProvider>>,
+    init_warned: Cell<bool>,
 }
 
 impl NativeFontProvider {
@@ -20,15 +21,31 @@ impl NativeFontProvider {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             inner: RefCell::new(None),
+            init_warned: Cell::new(false),
         })
     }
 
-    fn with_provider<R>(&self, f: impl FnOnce(&DWriteFontProvider) -> R) -> Option<R> {
+    fn with_provider_using<E: std::fmt::Display, R>(
+        &self,
+        open: impl FnOnce() -> Result<DWriteFontProvider, E>,
+        f: impl FnOnce(&DWriteFontProvider) -> R,
+    ) -> Option<R> {
         let mut slot = self.inner.borrow_mut();
         if slot.is_none() {
-            *slot = DWriteFontProvider::new().ok();
+            match open() {
+                Ok(provider) => *slot = Some(provider),
+                Err(err) => {
+                    if !self.init_warned.replace(true) {
+                        eprintln!("DirectWrite font provider unavailable: {err}");
+                    }
+                }
+            }
         }
         slot.as_ref().map(f)
+    }
+
+    fn with_provider<R>(&self, f: impl FnOnce(&DWriteFontProvider) -> R) -> Option<R> {
+        self.with_provider_using(DWriteFontProvider::new, f)
     }
 }
 
@@ -430,5 +447,15 @@ mod tests {
             .set_fontname("Times New Roman");
         let d2 = script_digest128(&s);
         assert_ne!(d1, d2);
+    }
+
+    #[test]
+    fn w14_p2_dwrite_provider_init_failure_warns_and_sets_init_warned() {
+        let provider = NativeFontProvider::new().unwrap();
+        assert!(!provider.init_warned.get());
+        let res = provider
+            .with_provider_using::<String, _>(|| Err("synthetic dwrite error".to_owned()), |_| 42);
+        assert_eq!(res, None);
+        assert!(provider.init_warned.get());
     }
 }

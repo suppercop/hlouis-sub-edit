@@ -169,18 +169,8 @@ impl WsolaTimeStretcher {
         }
     }
 
-    /// Evaluates a signed, strictly monotonic similarity metric `dot * |dot| / energy` between
-    /// `prev_tail` and `in_buf[cand..cand + syn_hop]`. Because `sign(d) * (d / sqrt(e))^2` is
-    /// strictly increasing in `d / sqrt(e)` for all `e > 0`, its `argmax` is identical to
-    /// `dot / energy.sqrt()` without paying for `sqrt` on every candidate.
     #[inline]
-    fn similarity_score_monotonic(&self, cand: usize, sample_stride: usize) -> f32 {
-        let ch = self.channels;
-        let step = sample_stride * ch;
-        let end = self.syn_hop * ch;
-        let prev = &self.prev_tail[..end];
-        let cand_slice = &self.in_buf[cand * ch..cand * ch + end];
-
+    fn similarity_score_mono(prev: &[f32], cand_slice: &[f32], step: usize, end: usize) -> f32 {
         let mut dot0 = 0.0f32;
         let mut dot1 = 0.0f32;
         let mut dot2 = 0.0f32;
@@ -223,6 +213,322 @@ impl WsolaTimeStretcher {
         (dot * dot.abs()) / energy
     }
 
+    #[inline]
+    fn similarity_score_stereo(prev: &[f32], cand_slice: &[f32], step: usize, end: usize) -> f32 {
+        let mut dot0 = 0.0f32;
+        let mut dot1 = 0.0f32;
+        let mut dot2 = 0.0f32;
+        let mut dot3 = 0.0f32;
+        let mut eng0 = 0.0f32;
+        let mut eng1 = 0.0f32;
+        let mut eng2 = 0.0f32;
+        let mut eng3 = 0.0f32;
+
+        let step2 = step * 2;
+        let step3 = step * 3;
+        let step4 = step * 4;
+        let mut off = 0usize;
+        while off + step4 <= end {
+            let s1 = off + step;
+            let s2 = off + step2;
+            let s3 = off + step3;
+            let al0 = prev[off];
+            let ar0 = prev[off + 1];
+            let bl0 = cand_slice[off];
+            let br0 = cand_slice[off + 1];
+            let al1 = prev[s1];
+            let ar1 = prev[s1 + 1];
+            let bl1 = cand_slice[s1];
+            let br1 = cand_slice[s1 + 1];
+            let al2 = prev[s2];
+            let ar2 = prev[s2 + 1];
+            let bl2 = cand_slice[s2];
+            let br2 = cand_slice[s2 + 1];
+            let al3 = prev[s3];
+            let ar3 = prev[s3 + 1];
+            let bl3 = cand_slice[s3];
+            let br3 = cand_slice[s3 + 1];
+            dot0 += al0 * bl0 + ar0 * br0;
+            eng0 += bl0 * bl0 + br0 * br0;
+            dot1 += al1 * bl1 + ar1 * br1;
+            eng1 += bl1 * bl1 + br1 * br1;
+            dot2 += al2 * bl2 + ar2 * br2;
+            eng2 += bl2 * bl2 + br2 * br2;
+            dot3 += al3 * bl3 + ar3 * br3;
+            eng3 += bl3 * bl3 + br3 * br3;
+            off += step4;
+        }
+        let mut dot = (dot0 + dot1) + (dot2 + dot3);
+        let mut energy = 1e-12f32 + (eng0 + eng1) + (eng2 + eng3);
+        while off + 1 < end {
+            let al = prev[off];
+            let ar = prev[off + 1];
+            let bl = cand_slice[off];
+            let br = cand_slice[off + 1];
+            dot += al * bl + ar * br;
+            energy += bl * bl + br * br;
+            off += step;
+        }
+        (dot * dot.abs()) / energy
+    }
+
+    /// Evaluates a signed, strictly monotonic similarity metric `dot * |dot| / energy` between
+    /// `prev_tail` and `in_buf[cand..cand + syn_hop]`. Because `sign(d) * (d / sqrt(e))^2` is
+    /// strictly increasing in `d / sqrt(e)` for all `e > 0`, its `argmax` is identical to
+    /// `dot / energy.sqrt()` without paying for `sqrt` on every candidate.
+    #[inline]
+    fn similarity_score_monotonic(&self, cand: usize, sample_stride: usize) -> f32 {
+        let ch = self.channels;
+        let step = sample_stride * ch;
+        let end = self.syn_hop * ch;
+        let prev = &self.prev_tail[..end];
+        let cand_slice = &self.in_buf[cand * ch..cand * ch + end];
+
+        if ch == 1 {
+            return Self::similarity_score_mono(prev, cand_slice, step, end);
+        }
+        if ch == 2 {
+            return Self::similarity_score_stereo(prev, cand_slice, step, end);
+        }
+
+        let mut dot = 0.0f32;
+        let mut energy = 1e-12f32;
+        let mut off = 0usize;
+        while off + ch <= end {
+            let a = &prev[off..off + ch];
+            let b = &cand_slice[off..off + ch];
+            for c in 0..ch {
+                dot += a[c] * b[c];
+                energy += b[c] * b[c];
+            }
+            off += step;
+        }
+        (dot * dot.abs()) / energy
+    }
+
+    #[inline]
+    fn similarity_score_coarse16_stereo(&self, c0: usize) -> [f32; 16] {
+        // Evaluates 16 Stage-1 stereo candidates (`c0 + 4*lane`, lane 0..16) in one pass over
+        // `prev_tail`, sliding a 23-frame register/L1 window so each `(L, R)` sample and its
+        // energy are loaded/squared once across overlapping candidates instead of 16 times.
+        const STRIDE_SAMPLES: usize = 4;
+        const CH: usize = 2;
+        const STEP: usize = STRIDE_SAMPLES * CH;
+
+        let n_steps = self.syn_hop.div_ceil(STRIDE_SAMPLES);
+        if n_steps == 0 {
+            return [0.0; 16];
+        }
+        let prev_end = (n_steps - 1) * STEP + CH;
+        let in_start = c0 * CH;
+        let in_end = in_start + (n_steps + 14) * STEP + CH;
+        let prev = &self.prev_tail[..prev_end];
+        let in_slice = &self.in_buf[in_start..in_end];
+
+        let mut dot = [0.0f32; 16];
+        let mut eng = [1e-12f32; 16];
+        let mut buf_l = [0.0f32; 23];
+        let mut buf_r = [0.0f32; 23];
+        let mut buf_e = [0.0f32; 23];
+
+        let mut k = 0usize;
+        if n_steps >= 8 {
+            for i in 0..15 {
+                let off = i * STEP;
+                let cl = in_slice[off];
+                let cr = in_slice[off + 1];
+                buf_l[i] = cl;
+                buf_r[i] = cr;
+                buf_e[i] = cl * cl + cr * cr;
+            }
+            while k + 8 <= n_steps {
+                let load_base = (k + 15) * STEP;
+                for j in 0..8 {
+                    let off = load_base + j * STEP;
+                    let cl = in_slice[off];
+                    let cr = in_slice[off + 1];
+                    buf_l[15 + j] = cl;
+                    buf_r[15 + j] = cr;
+                    buf_e[15 + j] = cl * cl + cr * cr;
+                }
+                for step in 0..8 {
+                    let p_off = (k + step) * STEP;
+                    let al = prev[p_off];
+                    let ar = prev[p_off + 1];
+                    let wl = &buf_l[step..step + 16];
+                    let wr = &buf_r[step..step + 16];
+                    let we = &buf_e[step..step + 16];
+                    for lane in 0..16 {
+                        dot[lane] += al * wl[lane] + ar * wr[lane];
+                        eng[lane] += we[lane];
+                    }
+                }
+                buf_l.copy_within(8..23, 0);
+                buf_r.copy_within(8..23, 0);
+                buf_e.copy_within(8..23, 0);
+                k += 8;
+            }
+        }
+        while k < n_steps {
+            let p_off = k * STEP;
+            let al = prev[p_off];
+            let ar = prev[p_off + 1];
+            let base = k * STEP;
+            for lane in 0..16 {
+                let off = base + lane * STEP;
+                let cl = in_slice[off];
+                let cr = in_slice[off + 1];
+                dot[lane] += al * cl + ar * cr;
+                eng[lane] += cl * cl + cr * cr;
+            }
+            k += 1;
+        }
+
+        let mut out = [0.0f32; 16];
+        for lane in 0..16 {
+            out[lane] = (dot[lane] * dot[lane].abs()) / eng[lane];
+        }
+        out
+    }
+
+    #[inline]
+    fn similarity_score_coarse8_stereo(&self, c0: usize) -> [f32; 8] {
+        // Evaluates 8 Stage-1 stereo candidates (`c0 + 4*lane`, lane 0..8) in one pass over
+        // `prev_tail` with 8 independent vectorizable accumulator lanes.
+        const STRIDE_SAMPLES: usize = 4;
+        const CH: usize = 2;
+        const STEP: usize = STRIDE_SAMPLES * CH;
+
+        let n_steps = self.syn_hop.div_ceil(STRIDE_SAMPLES);
+        let prev_end = n_steps.saturating_sub(1) * STEP + CH;
+        let in_start = c0 * CH;
+        let in_end = in_start + (n_steps + 7) * STEP;
+        let prev = &self.prev_tail[..prev_end];
+        let in_slice = &self.in_buf[in_start..in_end];
+
+        let mut dot = [0.0f32; 8];
+        let mut eng = [1e-12f32; 8];
+        let mut k = 0usize;
+        while k + 1 < n_steps {
+            let p0 = k * STEP;
+            let p1 = p0 + STEP;
+            let al0 = prev[p0];
+            let ar0 = prev[p0 + 1];
+            let al1 = prev[p1];
+            let ar1 = prev[p1 + 1];
+
+            let mut bl0 = [0.0f32; 8];
+            let mut br0 = [0.0f32; 8];
+            let mut bl1 = [0.0f32; 8];
+            let mut br1 = [0.0f32; 8];
+            let base0 = k * STEP;
+            for lane in 0..8 {
+                let off0 = base0 + lane * STEP;
+                let off1 = off0 + STEP;
+                bl0[lane] = in_slice[off0];
+                br0[lane] = in_slice[off0 + 1];
+                bl1[lane] = in_slice[off1];
+                br1[lane] = in_slice[off1 + 1];
+            }
+            for lane in 0..8 {
+                let cl0 = bl0[lane];
+                let cr0 = br0[lane];
+                let cl1 = bl1[lane];
+                let cr1 = br1[lane];
+                dot[lane] += (al0 * cl0 + ar0 * cr0) + (al1 * cl1 + ar1 * cr1);
+                eng[lane] += (cl0 * cl0 + cr0 * cr0) + (cl1 * cl1 + cr1 * cr1);
+            }
+            k += 2;
+        }
+        if k < n_steps {
+            let p0 = k * STEP;
+            let al = prev[p0];
+            let ar = prev[p0 + 1];
+            let base = k * STEP;
+            for lane in 0..8 {
+                let off = base + lane * STEP;
+                let cl = in_slice[off];
+                let cr = in_slice[off + 1];
+                dot[lane] += al * cl + ar * cr;
+                eng[lane] += cl * cl + cr * cr;
+            }
+        }
+
+        let mut out = [0.0f32; 8];
+        for lane in 0..8 {
+            out[lane] = (dot[lane] * dot[lane].abs()) / eng[lane];
+        }
+        out
+    }
+
+    #[inline]
+    fn find_best_fine_stereo(&self, refine_lo: usize, refine_hi: usize) -> usize {
+        // Evaluates up to 8 contiguous Stage-2 candidates (`refine_lo..=refine_hi`, sample stride 2)
+        // in a single pass over `prev_tail`, loading each `in_buf` window contiguously.
+        const STRIDE_SAMPLES: usize = 2;
+        const CH: usize = 2;
+        const STEP: usize = STRIDE_SAMPLES * CH;
+
+        let count = refine_hi.saturating_sub(refine_lo) + 1;
+        if count == 0 || count > 8 {
+            let mut best = refine_lo;
+            let mut best_s = f32::NEG_INFINITY;
+            for cand in refine_lo..=refine_hi {
+                let s = self.similarity_score_monotonic(cand, STRIDE_SAMPLES);
+                if s > best_s {
+                    best_s = s;
+                    best = cand;
+                }
+            }
+            return best;
+        }
+        let n_steps = self.syn_hop.div_ceil(STRIDE_SAMPLES);
+        let prev_end = n_steps.saturating_sub(1) * STEP + CH;
+        let in_start = refine_lo * CH;
+        let in_end = in_start + n_steps.saturating_sub(1) * STEP + 8 * CH;
+        if in_end > self.in_buf.len() {
+            let mut best = refine_lo;
+            let mut best_s = f32::NEG_INFINITY;
+            for cand in refine_lo..=refine_hi {
+                let s = self.similarity_score_monotonic(cand, STRIDE_SAMPLES);
+                if s > best_s {
+                    best_s = s;
+                    best = cand;
+                }
+            }
+            return best;
+        }
+        let prev = &self.prev_tail[..prev_end];
+        let in_slice = &self.in_buf[in_start..in_end];
+
+        let mut dot = [0.0f32; 8];
+        let mut eng = [1e-12f32; 8];
+        for k in 0..n_steps {
+            let p_off = k * STEP;
+            let in_off = k * STEP;
+            let al = prev[p_off];
+            let ar = prev[p_off + 1];
+            let w = &in_slice[in_off..in_off + 16];
+            for lane in 0..8 {
+                let cl = w[lane * 2];
+                let cr = w[lane * 2 + 1];
+                dot[lane] += al * cl + ar * cr;
+                eng[lane] += cl * cl + cr * cr;
+            }
+        }
+
+        let mut fine_best = refine_lo;
+        let mut fine_score = f32::NEG_INFINITY;
+        for lane in 0..count {
+            let s = (dot[lane] * dot[lane].abs()) / eng[lane];
+            if s > fine_score {
+                fine_score = s;
+                fine_best = refine_lo + lane;
+            }
+        }
+        fine_best
+    }
+
     fn find_best_match(&self, lo: usize, hi: usize) -> usize {
         if lo >= hi {
             return lo;
@@ -231,6 +537,28 @@ impl WsolaTimeStretcher {
         let mut best_cand = lo;
         let mut best_score = f32::NEG_INFINITY;
         let mut c = lo;
+        if self.channels == 2 {
+            while c + 60 <= hi {
+                let scores = self.similarity_score_coarse16_stereo(c);
+                for (lane, &s) in scores.iter().enumerate() {
+                    if s > best_score {
+                        best_score = s;
+                        best_cand = c + lane * 4;
+                    }
+                }
+                c += 64;
+            }
+            while c + 28 <= hi {
+                let scores = self.similarity_score_coarse8_stereo(c);
+                for (lane, &s) in scores.iter().enumerate() {
+                    if s > best_score {
+                        best_score = s;
+                        best_cand = c + lane * 4;
+                    }
+                }
+                c += 32;
+            }
+        }
         while c <= hi {
             let s = self.similarity_score_monotonic(c, 4);
             if s > best_score {
@@ -242,6 +570,9 @@ impl WsolaTimeStretcher {
         // Stage 2: fine refinement around best coarse candidate (stride 1, sample stride 2).
         let refine_lo = best_cand.saturating_sub(3).max(lo);
         let refine_hi = (best_cand + 3).min(hi);
+        if self.channels == 2 {
+            return self.find_best_fine_stereo(refine_lo, refine_hi);
+        }
         let mut fine_best = best_cand;
         let mut fine_score = f32::NEG_INFINITY;
         for cand in refine_lo..=refine_hi {
@@ -683,6 +1014,47 @@ mod tests {
             assert!(s.max_refill_frames() >= s.max_latency_frames() * 8);
             s.set_speed(4.0);
             assert_eq!(s.latency_frames(), s.max_latency_frames());
+        }
+    }
+
+    #[test]
+    fn w14_p1_multichannel_similarity_correlates_non_fl_channels_when_fl_is_silent() {
+        const SR: u32 = 48_000;
+        const PERIOD: usize = 120; // 400 Hz period in samples at 48 kHz
+
+        for (ch, active_ch) in [(2usize, 1usize), (6usize, 2usize)] {
+            let mut s = WsolaTimeStretcher::new(SR, ch);
+            s.set_speed(1.5);
+            // Channel 0 (FL) is completely silent; only `active_ch` (FR or 5.1 FC) has signal.
+            let fill_wave = |buf: &mut [f32], frames: usize, start_phase_frame: usize| {
+                buf.fill(0.0);
+                for f in 0..frames {
+                    let phase = 2.0 * std::f32::consts::PI * ((f + start_phase_frame) as f32)
+                        / (PERIOD as f32);
+                    buf[f * ch + active_ch] = phase.sin() * 0.7;
+                }
+            };
+            let prev_len = s.syn_hop;
+            fill_wave(&mut s.prev_tail, prev_len, 0);
+            let in_frames = s.in_cap_frames;
+            fill_wave(&mut s.in_buf, in_frames, 37);
+
+            // Search window covering at least one full period starting slightly offset from `lo`.
+            let lo = 200usize;
+            let hi = lo + PERIOD * 2;
+            let best = s.find_best_match(lo, hi);
+
+            // True aligned phase: `(best + 37) % PERIOD == 0` -> `best` must match phase 0 within +/- 2 samples.
+            let phase_err = (best + 37) % PERIOD;
+            let wrapped_err = phase_err.min(PERIOD - phase_err);
+            assert!(
+                wrapped_err <= 2,
+                "ch={ch}, active_ch={active_ch}: find_best_match returned {best} (phase error {wrapped_err} samples; expected aligned period)"
+            );
+            assert!(
+                s.similarity_score_monotonic(best, 2) > 1.0,
+                "score must be strongly positive rather than tying at 0.0"
+            );
         }
     }
 }

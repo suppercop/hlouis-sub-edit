@@ -472,4 +472,52 @@ mod imp {
     }
 }
 
+pub(crate) struct OwnerHwnd(std::num::NonZeroIsize);
+
+impl OwnerHwnd {
+    pub(crate) fn new(hwnd: isize) -> Option<Self> {
+        std::num::NonZeroIsize::new(hwnd).map(Self)
+    }
+}
+
+impl egui_wgpu::wgpu::rwh::HasWindowHandle for OwnerHwnd {
+    fn window_handle(
+        &self,
+    ) -> Result<egui_wgpu::wgpu::rwh::WindowHandle<'_>, egui_wgpu::wgpu::rwh::HandleError> {
+        let mut win = egui_wgpu::wgpu::rwh::Win32WindowHandle::new(self.0);
+        #[cfg(windows)]
+        {
+            // SAFETY: `GetModuleHandleW(None)` retrieves the current process `HINSTANCE` cleanly.
+            if let Ok(module) = unsafe {
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(
+                    windows::core::PCWSTR::null(),
+                )
+            } {
+                win.hinstance = std::num::NonZeroIsize::new(module.0 as isize);
+            }
+        }
+        // SAFETY: `self.0` holds a live top-level Win32 `HWND` for the synchronous modal file
+        // dialog duration, matching the returned `WindowHandle<'_>` borrow lifetime.
+        Ok(unsafe {
+            egui_wgpu::wgpu::rwh::WindowHandle::borrow_raw(
+                egui_wgpu::wgpu::rwh::RawWindowHandle::Win32(win),
+            )
+        })
+    }
+}
+
+impl egui_wgpu::wgpu::rwh::HasDisplayHandle for OwnerHwnd {
+    fn display_handle(
+        &self,
+    ) -> Result<egui_wgpu::wgpu::rwh::DisplayHandle<'_>, egui_wgpu::wgpu::rwh::HandleError> {
+        let disp = egui_wgpu::wgpu::rwh::WindowsDisplayHandle::new();
+        // SAFETY: `WindowsDisplayHandle` carries zero borrowed pointers or OS handles.
+        Ok(unsafe {
+            egui_wgpu::wgpu::rwh::DisplayHandle::borrow_raw(
+                egui_wgpu::wgpu::rwh::RawDisplayHandle::Windows(disp),
+            )
+        })
+    }
+}
+
 pub(crate) use imp::{HdrChildHwnd, monitor_handle_for_window, query_monitor_hdr_info};

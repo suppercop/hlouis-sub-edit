@@ -4,9 +4,9 @@ use crate::{Point, Rect};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC, HBITMAP, HDC, HGDIOBJ,
-    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint, ReleaseDC,
-    SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GdiFlush, GetDC, HBITMAP, HDC,
+    HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint,
+    ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor,
@@ -264,8 +264,8 @@ impl ReusableCapture {
         f: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, &'static str> {
         self.ensure(r.width, r.height)?;
-        // SAFETY: `self.mem`, `self.screen`, and `self.bitmap` are live; `self.bits` points to
-        // `self.byte_len` readable bytes owned by `self.bitmap`.
+        // SAFETY: `self.mem`, `self.screen`, and `self.bitmap` are live; `GdiFlush()` ensures the
+        // GDI command queue completes `BitBlt` before reading `self.bits` (`self.byte_len` bytes).
         let slice = unsafe {
             BitBlt(
                 self.mem,
@@ -280,6 +280,7 @@ impl ReusableCapture {
                 SRCCOPY | CAPTUREBLT,
             )
             .map_err(|_| "BitBlt failed")?;
+            let _ = GdiFlush();
             std::slice::from_raw_parts(self.bits, self.byte_len)
         };
         Ok(f(slice))
@@ -306,4 +307,80 @@ pub fn capture_bgra(r: Rect, out: &mut [u8]) -> Result<(), &'static str> {
     }
     let mut cap = ReusableCapture::new();
     cap.capture_with(r, |src| out.copy_from_slice(src))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w14_p2_reusable_capture_with_gdi_flush_reads_4x4_bgra() {
+        let mut expected = Vec::with_capacity(4 * 4 * 4);
+        for i in 0..16u8 {
+            expected.extend_from_slice(&[0x40 + i, 0x30 + i, 0x20 + i, 0xFF]);
+        }
+        // SAFETY: Allocates an isolated memory DC + 4x4 32-bit DIB section as a deterministic
+        // `HDC` source for `ReusableCapture::capture_with` (`BitBlt` + `GdiFlush`), releasing all
+        // GDI objects cleanly before returning.
+        unsafe {
+            let src_dc = CreateCompatibleDC(None);
+            assert!(!src_dc.0.is_null(), "CreateCompatibleDC failed");
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(40),
+                    biWidth: 4,
+                    biHeight: -4,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut src_bits: *mut core::ffi::c_void = core::ptr::null_mut();
+            let src_bmp = CreateDIBSection(
+                Some(src_dc),
+                &raw const info,
+                DIB_RGB_COLORS,
+                &raw mut src_bits,
+                None,
+                0,
+            )
+            .expect("CreateDIBSection failed");
+            let old = SelectObject(src_dc, src_bmp.into());
+            core::ptr::copy_nonoverlapping(
+                expected.as_ptr(),
+                src_bits.cast::<u8>(),
+                expected.len(),
+            );
+            let _ = GdiFlush();
+
+            let mut cap = ReusableCapture::new();
+            cap.screen = src_dc;
+            let got = cap
+                .capture_with(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    },
+                    <[u8]>::to_vec,
+                )
+                .expect("BitBlt from memory DC with GdiFlush must succeed");
+            assert_eq!(got, expected);
+
+            // Clear borrowed memory DC before `ReusableCapture::drop` so it does not call `ReleaseDC`.
+            cap.release_bitmap();
+            if !cap.mem.0.is_null() {
+                let _ = DeleteDC(cap.mem);
+                cap.mem = HDC::default();
+            }
+            cap.screen = HDC::default();
+
+            SelectObject(src_dc, old);
+            let _ = DeleteObject(src_bmp.into());
+            let _ = DeleteDC(src_dc);
+        }
+    }
 }

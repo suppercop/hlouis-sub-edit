@@ -200,6 +200,7 @@ impl EditorShell {
             let hwnd = win32_window::find_main_hwnd();
             if hwnd != 0 {
                 self.win32_hwnd = hwnd;
+                app_native::set_file_dialog_owner_hwnd(hwnd);
                 win32_window::install_caption_subclass(hwnd);
                 if self.initial_maximized {
                     win32_window::sanitize_maximized_normal_placement(hwnd, self.normal_rect);
@@ -522,6 +523,7 @@ impl eframe::App for EditorShell {
         self.last_fast_play_target = None;
         win32_window::sync_fast_play_target(None);
         win32_window::set_fast_play_control(None);
+        app_native::set_file_dialog_owner_hwnd(0);
         if self.win32_hwnd != 0 {
             win32_window::sync_modal_caption_state(
                 self.win32_hwnd,
@@ -539,17 +541,29 @@ impl EditorShell {
             self.last_fast_play_control_hwnd = self.win32_hwnd;
             win32_window::set_fast_play_control(Some(self.audio_ctrl.clone()));
         }
-        let fast_target = compute_fast_play_target(
-            &self.app,
-            self.win32_hwnd,
-            modal_open,
-            ctx.pixels_per_point(),
-        );
+        let fast_target =
+            compute_fast_play_target_for_ctx(ctx, &self.app, self.win32_hwnd, modal_open);
         if fast_target != self.last_fast_play_target {
             self.last_fast_play_target = fast_target;
             win32_window::sync_fast_play_target(fast_target);
         }
     }
+}
+
+fn compute_fast_play_target_for_ctx(
+    ctx: &egui::Context,
+    app: &EditorApp,
+    hwnd: isize,
+    modal_open: bool,
+) -> Option<win32_window::FastPlayTargetConfig> {
+    let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+    let popup_open = egui::Popup::is_any_open(ctx);
+    compute_fast_play_target(
+        app,
+        hwnd,
+        modal_open || popup_open || minimized,
+        ctx.pixels_per_point(),
+    )
 }
 
 fn compute_fast_play_target(
@@ -1430,6 +1444,54 @@ mod tests {
 
         app.audio = None;
         assert_eq!(compute_fast_play_target(&app, 42, false, 1.5), None);
+    }
+
+    #[test]
+    fn w14_p1_fast_play_target_for_ctx_blocks_open_popup_and_minimized_viewport() {
+        let mut app = EditorApp::new(EditorApp::default_untitled_script());
+        app.shell.audio.play_selection_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(100.0, 200.0),
+            egui::vec2(19.0, 19.0),
+        ));
+        app.shell.audio.active_selection.start_ms = 100;
+        app.shell.audio.active_selection.end_ms = 500;
+        app.shell.settings.playback_speed = 1.0;
+
+        let ctx = egui::Context::default();
+        let mut target_normal = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            target_normal = compute_fast_play_target_for_ctx(ui.ctx(), &app, 42, false);
+        });
+        out.textures_delta.clear();
+        assert!(target_normal.is_some());
+
+        // An open egui Popup (menu / dropdown / context menu) must block Win32 fast-play.
+        let mut target_with_popup = Some(target_normal.expect("normal target"));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let popup_id = ui.make_persistent_id("w14_popup_block");
+            egui::Popup::open_id(ui.ctx(), popup_id);
+            target_with_popup = compute_fast_play_target_for_ctx(ui.ctx(), &app, 42, false);
+        });
+        out.textures_delta.clear();
+        assert_eq!(target_with_popup, None);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::Popup::close_all(ui.ctx());
+        });
+        out.textures_delta.clear();
+
+        // A minimized viewport must also block Win32 fast-play.
+        let mut raw_min = egui::RawInput::default();
+        raw_min
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .minimized = Some(true);
+        let mut target_minimized = Some(target_normal.expect("normal target"));
+        let mut out = ctx.run_ui(raw_min, |ui| {
+            target_minimized = compute_fast_play_target_for_ctx(ui.ctx(), &app, 42, false);
+        });
+        out.textures_delta.clear();
+        assert_eq!(target_minimized, None);
     }
 
     #[test]

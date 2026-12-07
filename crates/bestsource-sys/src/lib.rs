@@ -131,7 +131,6 @@ pub struct bs_frame_props {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
-    pub pts_origin: i64,
 }
 
 #[repr(C)]
@@ -230,7 +229,6 @@ pub struct bs_display_frame {
     pub max_fall: u32,
     pub mastering_max_nits: f64,
     pub rotation_deg: c_int,
-    pub pts_origin: i64,
 }
 
 unsafe extern "C" {
@@ -1090,6 +1088,29 @@ mod tests {
         }
         // SAFETY: Deterministic test entry point in `bs_shim.cpp` covering RAII worker join guard.
         let rc = unsafe { bs_test_hdr_worker_fallback_check() };
+        assert_eq!(rc, super::BS_OK);
+    }
+
+    #[test]
+    fn w14_p1_ffi_struct_layouts_and_converter_meta_match_c_abi() {
+        unsafe extern "C" {
+            fn bs_test_w14_abi_and_converter_check(
+                frame_props_sz: usize,
+                display_frame_sz: usize,
+                display_rot_off: usize,
+            ) -> c_int;
+        }
+        assert_eq!(std::mem::size_of::<super::bs_frame_props>(), 48);
+        assert_eq!(std::mem::size_of::<super::bs_display_frame>(), 120);
+        // SAFETY: Deterministic C++ test entry point in `bs_shim.cpp` checking ABI sizes/offsets
+        // and `RgbaConverter::Convert` stream colorimetry + unpack cache hygiene.
+        let rc = unsafe {
+            bs_test_w14_abi_and_converter_check(
+                std::mem::size_of::<super::bs_frame_props>(),
+                std::mem::size_of::<super::bs_display_frame>(),
+                std::mem::offset_of!(super::bs_display_frame, rotation_deg),
+            )
+        };
         assert_eq!(rc, super::BS_OK);
     }
 }

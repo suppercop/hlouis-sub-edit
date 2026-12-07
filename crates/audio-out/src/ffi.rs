@@ -940,6 +940,12 @@ unsafe fn release_spatial_resources(
     }
 }
 
+#[inline]
+const fn spatial_period_ns(frames: usize, dev_rate: u32) -> u64 {
+    let rate = if dev_rate == 0 { 1 } else { dev_rate };
+    (frames as u64).saturating_mul(1_000_000_000) / (rate as u64)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_spatial_pass(
     act: &mut ActivatedSpatialStream,
@@ -952,7 +958,7 @@ fn render_spatial_pass(
     let needed = frames * bed_ch_usize;
     if frames > 0 && needed <= interleaved.len() {
         let buf = &mut interleaved[..needed];
-        let period_ns = (u64::from(act.max_frames) * 1_000_000_000) / u64::from(act.dev_rate);
+        let period_ns = spatial_period_ns(frames, act.dev_rate);
         let now = shared.now_ns();
         act.engine.render(shared, buf, now, period_ns);
 
@@ -2241,5 +2247,11 @@ mod tests {
         let auto_hlouis =
             crate::select_wasapi_fallback_source(Arc::clone(&raw), auto_opts, || false);
         assert!(!Arc::ptr_eq(&auto_hlouis, &raw));
+    }
+
+    #[test]
+    fn w14_p2_spatial_period_ns_uses_actual_pass_frames_not_max_frames() {
+        assert_eq!(spatial_period_ns(240, 48_000), 5_000_000);
+        assert_eq!(spatial_period_ns(480, 48_000), 10_000_000);
     }
 }
