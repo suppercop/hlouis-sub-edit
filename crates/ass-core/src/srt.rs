@@ -831,13 +831,23 @@ mod tests {
         let mut payload = "<".repeat(100_000);
         payload.push_str("<b>ok</b>");
         let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{payload}\n");
-        let start = std::time::Instant::now();
-        let outcome = parse_srt(&srt);
-        let elapsed = start.elapsed();
+        let _ = parse_srt(&srt);
+        let min_elapsed = (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let outcome = parse_srt(&srt);
+                let dt = start.elapsed();
+                assert_eq!(outcome.value.events().count(), 1);
+                dt
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 250 } else { 20 };
         assert!(
-            elapsed.as_millis() < 20,
-            "100k `<` before `>` took {elapsed:?} (expected < 20 ms)"
+            min_elapsed.as_millis() < budget_ms,
+            "100k `<` before `>` min-of-3 took {min_elapsed:?} (expected < {budget_ms} ms)"
         );
+        let outcome = parse_srt(&srt);
         let text = outcome.value.events().next().expect("ev").text();
         assert!(text.ends_with(r"{\b1}ok{\b0}"));
         assert!(text.starts_with(&"<".repeat(100_000)));

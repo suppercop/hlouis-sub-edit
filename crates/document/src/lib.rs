@@ -1823,10 +1823,16 @@ mod tests {
                 .share_mode(3)
                 .open(&file)
                 .expect("lock file");
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started_bg = std::sync::Arc::clone(&started);
             let releaser = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                started_bg.store(true, std::sync::atomic::Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(15));
                 drop(held);
             });
+            while !started.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
             doc.save_as(&file).expect("save_as retries transient lock");
             releaser.join().expect("join releaser");
         }

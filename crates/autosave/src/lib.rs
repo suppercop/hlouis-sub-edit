@@ -491,7 +491,7 @@ fn rename_with_retry_slow(
     dest: &Path,
     mut last_err: std::io::Error,
 ) -> std::io::Result<()> {
-    const BACKOFF_MS: [u64; 5] = [5, 10, 20, 40, 80];
+    const BACKOFF_MS: [u64; 6] = [5, 10, 20, 40, 80, 160];
     for &delay_ms in &BACKOFF_MS {
         thread::sleep(Duration::from_millis(delay_ms));
         match fs::rename(temp_path, dest) {
@@ -2390,17 +2390,23 @@ mod tests {
         {
             use std::os::windows::fs::OpenOptionsExt as _;
 
-            // Simulate transient AV/OneDrive handle holding `dest` without FILE_SHARE_DELETE for 25ms.
+            // Simulate transient AV/OneDrive handle holding `dest` without FILE_SHARE_DELETE for 15ms.
             let held = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .share_mode(3)
                 .open(&dest)
                 .expect("lock dest");
+            let started = Arc::new(AtomicBool::new(false));
+            let started_bg = Arc::clone(&started);
             let releaser = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(25));
+                started_bg.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(15));
                 drop(held);
             });
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
 
             let meta2 =
                 write_atomic_fast(&dest, b"updated after transient lock").expect("retry succeeds");

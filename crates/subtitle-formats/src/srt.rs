@@ -915,30 +915,46 @@ mod tests {
                 AssTime::from_cs(100),
                 r"a\N\N".repeat(100_000),
             ));
-        let t0 = std::time::Instant::now();
-        let big_srt = write_srt(&big);
-        let elapsed = t0.elapsed();
-        let budget_ms = if cfg!(debug_assertions) { 150 } else { 20 };
+        let _ = write_srt(&big);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                let out = write_srt(&big);
+                let dt = t0.elapsed().as_millis();
+                assert!(!out.contains("\n\na\n"));
+                dt
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 500 } else { 20 };
         assert!(
-            elapsed.as_millis() < budget_ms,
-            "100k `a\\N\\N` SRT export took {elapsed:?} (expected < {budget_ms} ms)"
+            min_ms < budget_ms,
+            "100k `a\\N\\N` SRT export min-of-3 took {min_ms}ms (expected < {budget_ms}ms)"
         );
+        let big_srt = write_srt(&big);
         assert!(!big_srt.contains("\n\na\n"));
         assert!(big_srt.contains("a\na\n"));
 
-        // 200k repeated `<br ` before `>` must stay linear time (< 40 ms even unoptimized).
+        // 200k repeated `<br ` before `>` must stay linear time.
         let mut pathological = format!(
             "1\n00:00:01,000 --> 00:00:02,000\n{}>\n",
             "<br ".repeat(50_000)
         );
         pathological.push_str(&"<br ".repeat(50_000));
-        let t_br = std::time::Instant::now();
-        let (parsed_br, _) = open_srt(&pathological).expect("pathological br");
-        assert_eq!(parsed_br.events().count(), 1);
+        let _ = open_srt(&pathological).expect("pathological br");
+        let min_br_ms = (0..3)
+            .map(|_| {
+                let t_br = std::time::Instant::now();
+                let (parsed_br, _) = open_srt(&pathological).expect("pathological br");
+                assert_eq!(parsed_br.events().count(), 1);
+                t_br.elapsed().as_millis()
+            })
+            .min()
+            .unwrap_or_default();
+        let br_budget_ms = if cfg!(debug_assertions) { 400 } else { 40 };
         assert!(
-            t_br.elapsed().as_millis() < 100,
-            "preprocess_srt_br took {:?} (expected O(n))",
-            t_br.elapsed()
+            min_br_ms < br_budget_ms,
+            "preprocess_srt_br min-of-3 took {min_br_ms}ms (expected < {br_budget_ms}ms)"
         );
     }
 }

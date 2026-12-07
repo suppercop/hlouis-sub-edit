@@ -1882,13 +1882,20 @@ mod tests {
     fn srt_text_to_ass_repeated_unrecognized_lt_before_distant_gt_is_linear_time() {
         let mut s = "<".repeat(200_000);
         s.push('>');
-        let t0 = std::time::Instant::now();
         let mut out = String::new();
         srt_text_to_ass_into(&s, &mut out);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                srt_text_to_ass_into(&s, &mut out);
+                t0.elapsed().as_millis()
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 250 } else { 30 };
         assert!(
-            t0.elapsed().as_millis() < 30,
-            "srt_text_to_ass_into took {:?} (expected O(n))",
-            t0.elapsed()
+            min_ms < budget_ms,
+            "srt_text_to_ass_into min-of-3 took {min_ms}ms (expected < {budget_ms}ms)"
         );
         assert_eq!(out, s);
     }

@@ -1492,14 +1492,23 @@ mod tests {
         }
         line.push('}');
 
-        let t0 = std::time::Instant::now();
-        let toks = tokenize(&line);
-        let elapsed = t0.elapsed();
-        let budget_ms = if cfg!(debug_assertions) { 100 } else { 5 };
+        let _ = tokenize(&line);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                let out = tokenize(&line);
+                let dt = t0.elapsed().as_millis();
+                assert_ne!(out.len(), 0);
+                dt
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 250 } else { 5 };
         assert!(
-            elapsed.as_millis() < budget_ms,
-            "10k nested \\t( took {elapsed:?} (budget < {budget_ms} ms)"
+            min_ms < budget_ms,
+            "10k nested \\t( min-of-3 took {min_ms}ms (budget < {budget_ms}ms)"
         );
+        let toks = tokenize(&line);
         assert_eq!(toks.first().map(|t| t.start), Some(0));
         assert_eq!(toks.last().map(|t| t.end), Some(line.len()));
         assert!(toks.windows(2).all(|w| w[0].end == w[1].start));

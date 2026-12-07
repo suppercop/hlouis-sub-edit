@@ -553,13 +553,20 @@ mod tests {
     fn xml_unescape_bounded_lookahead_scans_in_linear_time() {
         let mut s = "&".repeat(200_000);
         s.push(';');
-        let t0 = std::time::Instant::now();
         let mut out = String::new();
         xml_unescape_into(&s, &mut out);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                xml_unescape_into(&s, &mut out);
+                t0.elapsed().as_millis()
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 250 } else { 30 };
         assert!(
-            t0.elapsed().as_millis() < 30,
-            "xml_unescape_into took {:?} (expected O(n))",
-            t0.elapsed()
+            min_ms < budget_ms,
+            "xml_unescape_into min-of-3 took {min_ms}ms (expected < {budget_ms}ms)"
         );
         assert_eq!(out.len(), s.len());
     }

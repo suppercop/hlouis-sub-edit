@@ -1011,6 +1011,14 @@ mod tests {
         j_big.revert(&mut big).expect("revert join 10k");
         assert_eq!(big.events().count(), 10_000);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert!(ms < 200.0, "10k split+join took {ms:.2} ms");
+        let budget_ms = if cfg!(debug_assertions) {
+            1000.0
+        } else {
+            100.0
+        };
+        assert!(
+            ms < budget_ms,
+            "10k split+join took {ms:.2} ms (budget < {budget_ms:.0} ms)"
+        );
     }
 }

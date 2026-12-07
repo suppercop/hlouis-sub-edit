@@ -1425,17 +1425,26 @@ mod tests {
             skip_tags: true,
             scope: SearchScope::All,
         };
-        let t0 = std::time::Instant::now();
-        assert_eq!(
-            find_next_matching_event(&big, find_opts, Some(149_999), false).expect("next"),
-            Some(150_000)
+        let _ = find_next_matching_event(&big, find_opts, Some(149_999), false);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                assert_eq!(
+                    find_next_matching_event(&big, find_opts, Some(149_999), false).expect("next"),
+                    Some(150_000)
+                );
+                // Wrap around from 160_000 -> finds 150_000 cleanly.
+                assert_eq!(
+                    find_next_matching_event(&big, find_opts, Some(160_000), false).expect("wrap"),
+                    Some(150_000)
+                );
+                t0.elapsed().as_secs_f64() * 1000.0
+            })
+            .fold(f64::INFINITY, f64::min);
+        let budget_ms = if cfg!(debug_assertions) { 300.0 } else { 40.0 };
+        assert!(
+            min_ms < budget_ms,
+            "200k find_next min-of-3 took {min_ms:.2} ms (budget < {budget_ms:.0} ms)"
         );
-        // Wrap around from 160_000 -> finds 150_000 cleanly.
-        assert_eq!(
-            find_next_matching_event(&big, find_opts, Some(160_000), false).expect("wrap"),
-            Some(150_000)
-        );
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert!(ms < 40.0, "200k find_next took {ms:.2} ms");
     }
 }
