@@ -436,9 +436,10 @@ pub(crate) fn start_sign_tracker_job(app: &mut EditorApp) -> Result<(), AppError
         ..SignTrackConfig::default()
     };
 
+    let cancel = Arc::new(AtomicBool::new(false));
     let mut raw_source = app
         .video
-        .raw_frame_source()
+        .raw_frame_source_with_cancel(Arc::clone(&cancel))
         .ok_or_else(|| AppError::Media("raw video frames unavailable for tracking".to_owned()))?;
     let w = raw_source.width();
     let h = raw_source.height();
@@ -454,7 +455,6 @@ pub(crate) fn start_sign_tracker_job(app: &mut EditorApp) -> Result<(), AppError
     }
 
     let progress_done = Arc::new(AtomicU32::new(0));
-    let cancel = Arc::new(AtomicBool::new(false));
     let p_clone = Arc::clone(&progress_done);
     let c_clone = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel();

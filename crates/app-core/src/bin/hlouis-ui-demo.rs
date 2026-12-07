@@ -768,6 +768,7 @@ fn run_bench_ui() -> ExitCode {
     app.shell.grid.model.click(active_row);
     app.shell.grid.scroll_to_active();
     app.shell.doc.set_selection(Some(active_row), &[active_row]);
+    let mut metrics = perf_metrics::PerfMetrics::default();
 
     for k in 0..220usize {
         if buf.len() > 160 {
@@ -789,12 +790,12 @@ fn run_bench_ui() -> ExitCode {
         let mut out = ctx.run_ui(raw, |ui| app.show(ui, &clock));
         out.textures_delta.clear();
         let us = t0.elapsed().as_micros() as u64;
-        app.shell.metrics.keystroke_to_present.histogram.record(us);
-        app.shell.metrics.record_frame_us(us, clock.now_ns());
+        metrics.keystroke_to_present.histogram.record(us);
+        metrics.record_frame_us(us, clock.now_ns());
     }
 
     let mut table = String::new();
-    app.shell.metrics.format_text_table(&mut table);
+    metrics.format_text_table(&mut table);
     println!("=== hlouis-ui-demo --bench-ui (200,000 lines via app-core::EditorApp) ===");
     println!("{table}");
     ExitCode::SUCCESS

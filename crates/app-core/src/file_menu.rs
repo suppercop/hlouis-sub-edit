@@ -9,15 +9,15 @@
 use crate::dialogs_extra_bridge::FontFileProviderBridge;
 use crate::media::PickKind;
 use crate::{AppError, EditorApp};
-use ass_core::{EditCommand, ScriptFile};
+use ass_core::ScriptFile;
 use ass_tools::{AspectRatioMode, ResampleOptions};
 use document::{CommitType, DiskStamp, DocumentController};
 use fonts::{
     CollectorAction, CollectorLogSeverity, FontFileProvider, FontProvider as CoreFontProvider,
-    FontSpec, run_fonts_collector_localized,
+    FontSpec, FontsCollectorError, run_fonts_collector_localized_cancellable,
 };
 use i18n_catalog::{Catalog, Locale};
-use mkv_import::{MultiTrackMode, TrackPickerModel, import_tracks};
+use mkv_import::{MultiTrackMode, TrackPickerModel};
 use mkv_subs::list_tracks;
 use script_props::{
     ResCheckPolicy, ResMismatchDecision, ScriptProperties, YCbCrMatrix, check_resolution_mismatch,
@@ -34,8 +34,8 @@ use subtitle_formats::{
 };
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{
-    AttachmentKind, ChooseEncodingState, FontsCollectorMode, FontsLogLine, build_attach_command,
-    inspect_charset,
+    AttachmentKind, ChooseEncodingState, FontsCollectorMode, FontsLogLine,
+    build_attach_many_command, inspect_charset,
 };
 use ui_shell::file_menu_state::{FileModal, UnsavedPendingAction};
 
@@ -232,7 +232,8 @@ pub fn show_error_loading_modal(app: &mut EditorApp, raw_err: &str) {
 pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
     let file = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
-    let tracks = list_tracks(&mut reader).map_err(|e| AppError::Mkv(e.to_string()))?;
+    let tracks = mkv_subs::list_tracks_cancellable(&mut reader, None)
+        .map_err(|e| AppError::Mkv(e.to_string()))?;
     let picker = TrackPickerModel::from_tracks(&tracks);
     let selectable: Vec<u64> = picker
         .rows()
@@ -242,53 +243,24 @@ pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Re
         .collect();
     if selectable.len() == 1 {
         reader.seek(SeekFrom::Start(0))?;
-        let out = import_tracks(reader, &selectable, MultiTrackMode::MergeSeparateStyles)
-            .map_err(|e| AppError::Mkv(e.to_string()))?;
-        let no_tracks_msg = app
-            .shell
-            .catalog
-            .get("err-mkv-no-tracks-imported")
-            .unwrap_or("no tracks imported")
-            .to_owned();
-        let script = match out {
-            mkv_import::ImportOutput::Merged(s) => s,
-            mkv_import::ImportOutput::Separate(mut list) => list
-                .drain(..)
-                .next()
-                .map(|(_, s)| s)
-                .ok_or(AppError::Mkv(no_tracks_msg))?,
-        };
-        let imported_lines = script.events().count();
-        app.shell.doc = DocumentController::new(script);
-        app.on_new_subtitle_doc_loaded();
-        app.transport.invalidate();
-        app.visual_drag.invalidate();
-        app.shell.video.overlay.pending_events.clear();
-        app.spell_sync.reset_keys();
-        app.close_confirmed = false;
-        app.stage1_tracker.reset_lines();
-        app.pending_reconcile = None;
-        app.pending_post_open = None;
-        app.current_path = None;
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("imported");
-        app.shell.script_name = format!("{stem}.ass");
-        app.acquire_session_lock_inner(false);
-        app.sync_ui_from_doc();
-        app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
-        let lines_str = imported_lines.to_string();
-        let path_disp = path.display().to_string();
-        let mut msg = String::new();
-        if !app.shell.catalog.format_into(
-            "status-imported-lines",
-            &[("lines", &lines_str), ("path", &path_disp)],
-            &mut msg,
+        let (out, warnings) = match mkv_import::import_tracks_with_warnings_cancellable(
+            reader,
+            &selectable,
+            MultiTrackMode::MergeSeparateStyles,
+            None,
+            |_, _| {},
         ) {
-            msg = format!("Imported {imported_lines} subtitle line(s) from '{path_disp}'");
-        }
-        app.notify_status(msg);
+            Ok(pair) => pair,
+            Err(err) => {
+                app.shell.mkv_dialog.record_import_result_with_warnings(
+                    Err(&err),
+                    &[],
+                    &app.shell.catalog,
+                );
+                return Err(AppError::Mkv(err.to_string()));
+            }
+        };
+        let _ = crate::mkv_host::apply_imported_mkv_output(app, path, out, &warnings)?;
         return Ok(());
     }
     let _ = app.open_mkv_subtitles(path)?;
@@ -1110,6 +1082,7 @@ fn run_standard_fonts_collect(
     dest_opt: Option<&Path>,
     script_path: Option<&Path>,
     is_vi: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<FontsCollectOutcome, String> {
     let action = match mode {
         FontsCollectorMode::CheckOnly => CollectorAction::CheckOnly,
@@ -1119,15 +1092,27 @@ fn run_standard_fonts_collect(
         FontsCollectorMode::CopyToZip => CollectorAction::CopyToZip,
         FontsCollectorMode::AttachToSubtitles => CollectorAction::AttachToSubtitles,
     };
-    let res = run_fonts_collector_localized(
+    let res = match run_fonts_collector_localized_cancellable(
         script,
         snapshot_provider,
         action,
         dest_opt,
         script_path,
         is_vi,
-    )
-    .map_err(|err| err.to_string())?;
+        cancel,
+    ) {
+        Ok(res) => res,
+        Err(FontsCollectorError::Cancelled) => {
+            return Ok(FontsCollectOutcome {
+                report: fonts::FontCheckReport::default(),
+                log_lines: Vec::new(),
+                attached_fonts: Vec::new(),
+                output_dir: None,
+                cancelled: true,
+            });
+        }
+        Err(err) => return Err(err.to_string()),
+    };
     let out_dir = match mode {
         FontsCollectorMode::CopyToFolder | FontsCollectorMode::SymlinkToFolder => {
             dest_opt.map(|p| p.to_string_lossy().into_owned())
@@ -1284,9 +1269,10 @@ fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
                     dest_opt.as_deref(),
                     script_path.as_deref(),
                     is_vi,
+                    Some(&worker_cancel),
                 )
                 .map(|mut outcome| {
-                    outcome.cancelled = worker_cancel.load(Ordering::Relaxed);
+                    outcome.cancelled = outcome.cancelled || worker_cancel.load(Ordering::Relaxed);
                     outcome
                 });
                 let _ = progress_tx.send(FontsCollectProgress {
@@ -1354,22 +1340,15 @@ pub(crate) fn poll_fonts_collector(app: &mut EditorApp) {
                         app.notify_status(msg);
                     } else {
                         if !out.attached_fonts.is_empty() {
-                            let cmds: Vec<EditCommand> = out
-                                .attached_fonts
-                                .iter()
-                                .map(|(filename, bytes)| {
-                                    build_attach_command(
-                                        app.shell.doc.script(),
-                                        AttachmentKind::Font,
-                                        filename,
-                                        bytes,
-                                    )
-                                })
-                                .collect();
-                            let count = cmds.len();
+                            let count = out.attached_fonts.len();
+                            let cmd = build_attach_many_command(
+                                app.shell.doc.script(),
+                                AttachmentKind::Font,
+                                &out.attached_fonts,
+                            );
                             if let Err(err) = app.commit_and_sync(
                                 &format!("attach {count} font(s)"),
-                                EditCommand::Batch(cmds),
+                                cmd,
                                 CommitType::ATTACHMENTS,
                             ) {
                                 app.notify_error(err.to_string());
@@ -1536,7 +1515,7 @@ pub(crate) fn run_file_menu_host_command(
                                 )
                             });
                         if let Some(p) = src {
-                            open_mkv_subtitles_or_auto_import(app, &p)?;
+                            crate::mkv_host::start_mkv_scan_job(app, &p);
                         }
                     }
                     UnsavedPendingAction::OpenRecent(path) => {

@@ -214,6 +214,13 @@ pub trait VideoProvider {
     fn raw_frame_source(&self) -> Option<Box<dyn RawFrameSource>> {
         None
     }
+    /// Optional raw unsubtitled RGBA8 frame source with cooperative cancellation wired in (`#80`).
+    fn raw_frame_source_with_cancel(
+        &self,
+        _cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Box<dyn RawFrameSource>> {
+        self.raw_frame_source()
+    }
     /// Optional content-addressed cache key for scene detection (overrides file hashing for synthetic videos).
     fn scene_cache_key(&self) -> Option<String> {
         None
@@ -239,6 +246,18 @@ pub trait VideoProvider {
         _script: &ScriptFile,
         _renderer: &dyn SubtitleRenderer,
     ) {
+    }
+
+    /// Samples a pixel `[r, g, b, a]` at normalized video UV `(u, v)` on the currently presented
+    /// frame (used by `VideoSupplierAdapter::sample_uv_rgba` for GPU/HDR/YUV frames, `#93`).
+    fn sample_current_uv_rgba(&self, _u: f32, _v: f32) -> Option<[u8; 4]> {
+        None
+    }
+
+    /// Samples a 9x9 RGBA pixel neighborhood centered at normalized video UV `(u, v)` on the
+    /// currently presented frame (used by `VideoSupplierAdapter::sample_uv_patch_9x9`, `#93`).
+    fn sample_current_uv_patch_9x9(&self, _u: f32, _v: f32) -> Option<[[u8; 4]; 81]> {
+        None
     }
 
     /// Samples a pixel `[r, g, b, a]` at normalized video UV `(u, v)` in `[0.0, 1.0)` on `frame`,
@@ -1097,6 +1116,12 @@ impl VideoFrameSupplier for VideoSupplierAdapter<'_> {
             height: self.0.height(),
             rgba,
         })
+    }
+    fn sample_uv_rgba(&self, u: f32, v: f32) -> Option<[u8; 4]> {
+        self.0.sample_current_uv_rgba(u, v)
+    }
+    fn sample_uv_patch_9x9(&self, u: f32, v: f32) -> Option<[[u8; 4]; 81]> {
+        self.0.sample_current_uv_patch_9x9(u, v)
     }
     fn sample_pixel_uv_rgba(&self, frame: u32, u: f64, v: f64) -> Option<[u8; 4]> {
         self.0.sample_pixel_uv_rgba(frame, u, v)

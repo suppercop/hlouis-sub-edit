@@ -448,37 +448,69 @@ impl NativeVideo {
     /// premultiplied subtitle overlay compositing when present). Returns `(rgba, width, height)`.
     #[must_use]
     pub fn sample_current_uv_rgba(&self, u: f32, v: f32) -> Option<([u8; 4], usize, usize)> {
-        if !u.is_finite() || !v.is_finite() {
-            return None;
-        }
         let frame = self.latest.as_ref()?;
-        let w = usize::try_from(frame.width).ok()?;
-        let h = usize::try_from(frame.height).ok()?;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let px = ((u.clamp(0.0, 1.0) * (w as f32)).floor() as usize).min(w - 1);
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let py = ((v.clamp(0.0, 1.0) * (h as f32)).floor() as usize).min(h - 1);
-
+        let (w, h, px, py) = uv_to_pixel_coords(frame.width, frame.height, u, v)?;
         if let Some(yuv) = frame.yuv.as_ref() {
             return sample_ready_yuv_rgba(frame, yuv, w, h, px, py).map(|rgba| (rgba, w, h));
         }
-
         let rgba = frame.software_rgba();
         let off = py.checked_mul(w)?.checked_add(px)?.checked_mul(4)?;
         let pixel = rgba.get(off..off + 4)?;
         Some(([pixel[0], pixel[1], pixel[2], pixel[3]], w, h))
     }
+
+    /// Samples a row-major `9x9` RGBA8 pixel neighborhood centered at normalized video UV `(u, v)`
+    /// on the most recently decoded frame (supporting software RGBA, NV12, and P010 HDR frames, `#93`).
+    #[must_use]
+    pub fn sample_current_uv_patch_9x9(&self, u: f32, v: f32) -> Option<[[u8; 4]; 81]> {
+        let frame = self.latest.as_ref()?;
+        let (w, h, cx, cy) = uv_to_pixel_coords(frame.width, frame.height, u, v)?;
+        let mut out = [[0u8; 4]; 81];
+        if let Some(yuv) = frame.yuv.as_ref() {
+            sample_ready_yuv_patch_9x9(frame, yuv, w, h, cx, cy, &mut out)?;
+            return Some(out);
+        }
+        let rgba = frame.software_rgba();
+        for (dy_idx, dy) in (-4isize..=4).enumerate() {
+            let py = cy.saturating_add_signed(dy).min(h - 1);
+            for (dx_idx, dx) in (-4isize..=4).enumerate() {
+                let px = cx.saturating_add_signed(dx).min(w - 1);
+                let off = py.checked_mul(w)?.checked_add(px)?.checked_mul(4)?;
+                let pixel = rgba.get(off..off + 4)?;
+                out[dy_idx * 9 + dx_idx] = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            }
+        }
+        Some(out)
+    }
+}
+
+fn uv_to_pixel_coords(
+    width: u32,
+    height: u32,
+    u: f32,
+    v: f32,
+) -> Option<(usize, usize, usize, usize)> {
+    if !u.is_finite() || !v.is_finite() {
+        return None;
+    }
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let px = ((u.clamp(0.0, 1.0) * (w as f32)).floor() as usize).min(w - 1);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let py = ((v.clamp(0.0, 1.0) * (h as f32)).floor() as usize).min(h - 1);
+    Some((w, h, px, py))
 }
 
 fn read_luma_raw(plane: &[u8], stride: usize, px: usize, py: usize, is_10bit: bool) -> Option<u32> {
@@ -991,6 +1023,53 @@ fn sample_ready_yuv_rgba(
     }
 }
 
+fn sample_ready_yuv_patch_9x9(
+    frame: &ReadyFrame,
+    yuv: &crate::video_player::ReadyYuv,
+    w: usize,
+    h: usize,
+    cx: usize,
+    cy: usize,
+    out: &mut [[u8; 4]; 81],
+) -> Option<()> {
+    let stride_y = usize::try_from(yuv.strides[0]).ok()?;
+    let stride_uv = usize::try_from(yuv.strides[1]).ok()?;
+    let mut scratch = [Vec::new(), Vec::new()];
+    let [luma, chroma] = frame.yuv_plane_slices(&mut scratch)?;
+    let ch_w = w.div_ceil(2);
+    let ch_h = h.div_ceil(2);
+    if ch_w == 0 || ch_h == 0 {
+        return None;
+    }
+    let planes = YuvPlaneView {
+        luma,
+        chroma,
+        stride_y,
+        stride_uv,
+        ch_w,
+        ch_h,
+        depth: yuv.depth,
+    };
+    let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
+    let overlay = yuv.overlay.as_deref();
+    let passthrough = matches!(
+        config.hdr_output,
+        render::yuv::HdrOutputMode::EncodedPassthrough
+    );
+    for (dy_idx, dy) in (-4isize..=4).enumerate() {
+        let py = cy.saturating_add_signed(dy).min(h - 1);
+        for (dx_idx, dx) in (-4isize..=4).enumerate() {
+            let px = cx.saturating_add_signed(dx).min(w - 1);
+            out[dy_idx * 9 + dx_idx] = if passthrough {
+                sample_yuv_sdr_passthrough(&planes, px, py, &config, overlay)?
+            } else {
+                sample_yuv_hdr_to_srgb(&planes, px, py, &config, overlay)?
+            };
+        }
+    }
+    Some(())
+}
+
 impl VideoProvider for NativeVideo {
     fn width(&self) -> u32 {
         self.width
@@ -1130,6 +1209,14 @@ impl VideoProvider for NativeVideo {
 
     fn set_frame_cache_max_mb(&mut self, max_mb: u64) {
         NativeVideo::set_frame_cache_max_mb(self, max_mb);
+    }
+
+    fn sample_current_uv_rgba(&self, u: f32, v: f32) -> Option<[u8; 4]> {
+        Self::sample_current_uv_rgba(self, u, v).map(|(px, _, _)| px)
+    }
+
+    fn sample_current_uv_patch_9x9(&self, u: f32, v: f32) -> Option<[[u8; 4]; 81]> {
+        Self::sample_current_uv_patch_9x9(self, u, v)
     }
 
     fn sample_pixel_uv_rgba(&self, frame: u32, u: f64, v: f64) -> Option<[u8; 4]> {
@@ -1276,6 +1363,22 @@ impl VideoProvider for NativeVideo {
         Some(Box::new(NativeSceneSourceAdapter(source, cancel)))
     }
     fn raw_frame_source(&self) -> Option<Box<dyn app_core::media::RawFrameSource>> {
+        self.build_raw_frame_source(None)
+    }
+
+    fn raw_frame_source_with_cancel(
+        &self,
+        cancel: Arc<AtomicBool>,
+    ) -> Option<Box<dyn app_core::media::RawFrameSource>> {
+        self.build_raw_frame_source(Some(cancel))
+    }
+}
+
+impl NativeVideo {
+    fn build_raw_frame_source(
+        &self,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Option<Box<dyn app_core::media::RawFrameSource>> {
         if self.width == 0 || self.height == 0 || self.frame_count == 0 {
             return None;
         }
@@ -1283,7 +1386,7 @@ impl VideoProvider for NativeVideo {
             s.set_max_bytes(self.index_cache_max_mb.saturating_mul(1024 * 1024));
             s
         });
-        let source = media::CachedRgbaSource::new(
+        let mut source = media::CachedRgbaSource::new(
             self.video_path.clone(),
             store,
             self.track,
@@ -1291,6 +1394,9 @@ impl VideoProvider for NativeVideo {
             self.height,
             self.frame_count,
         );
+        if let Some(flag) = cancel {
+            source = source.with_cancel(flag);
+        }
         Some(Box::new(NativeRawFrameAdapter(source)))
     }
 }
@@ -1626,6 +1732,61 @@ mod tests {
                 && p010_gray[3] == 255,
             "P010 neutral mid-gray should sample near 128, got {p010_gray:?}"
         );
+    }
+
+    #[test]
+    fn w14_6b_native_video_sample_uv_patch_9x9_and_provider_trait() {
+        use app_core::media::VideoProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing_patch.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            VideoProvider::sample_current_uv_patch_9x9(&provider, 0.5, 0.5),
+            None
+        );
+
+        let w = 12usize;
+        let h = 12usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * w + x) * 4;
+                rgba[off] = u8::try_from(x * 16).unwrap();
+                rgba[off + 1] = u8::try_from(y * 16).unwrap();
+                rgba[off + 2] = 77;
+                rgba[off + 3] = 255;
+            }
+        }
+        provider.latest = Some(ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 0,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: u32::try_from(w).unwrap(),
+            height: u32::try_from(h).unwrap(),
+            rgba,
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        });
+        let single = VideoProvider::sample_current_uv_rgba(&provider, 0.5, 0.5).unwrap();
+        let patch = VideoProvider::sample_current_uv_patch_9x9(&provider, 0.5, 0.5).unwrap();
+        assert_eq!(
+            patch[40], single,
+            "patch center (4,4) must match exact pixel"
+        );
+        // Verify neighbor gradient matches spatial X/Y strides.
+        assert_eq!(patch[41][0], single[0].saturating_add(16));
+        assert_eq!(patch[49][1], single[1].saturating_add(16));
     }
 
     #[test]

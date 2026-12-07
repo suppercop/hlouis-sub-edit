@@ -980,6 +980,7 @@ impl EditorApp {
     fn snapshot_recent_and_hotkey_overrides(&mut self) {
         let max_recent = usize::try_from(self.shell.settings.general.max_recent_files.clamp(1, 50))
             .unwrap_or(10);
+        self.shell.file_menu.max_recent_files = max_recent;
         let fm = &self.shell.file_menu;
         let u = &mut self.shell.settings.ui_state;
         u.recent_videos = fm

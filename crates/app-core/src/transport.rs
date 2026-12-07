@@ -114,12 +114,19 @@ pub struct TransportState {
     /// Active off-thread WAV clip export handle (`#35`).
     pub(crate) wav_export_job: Option<crate::tools_host::WavExportJob>,
     pub(crate) retired_wav_handles: Vec<std::thread::JoinHandle<()>>,
+    /// Non-blocking cancellable MKV scan, preview, and import workers (`#50` & `#53`).
+    pub(crate) mkv_scan_job: Option<crate::mkv_host::MkvScanJob>,
+    pub(crate) mkv_preview_job: Option<crate::mkv_host::MkvPreviewJob>,
+    pub(crate) mkv_import_job: Option<crate::mkv_host::MkvImportJob>,
+    pub(crate) retired_mkv_handles: Vec<std::thread::JoinHandle<()>>,
     /// Off-thread windowed VAD segment scan receiver (`#109`).
     pub(crate) vad_scan_rx:
         Option<std::sync::mpsc::Receiver<(String, Vec<timing_controller::SpeechSegment>)>>,
     pub(crate) vad_scan_pending_key: Option<String>,
     /// Cached `(frame_count, cfr_or_hash, frame_times_cs)` table for frame-shift operations (`D-25`).
     pub(crate) cached_frame_times: Option<(u32, u64, std::sync::Arc<Vec<u32>>)>,
+    /// Tracks whether playback/audio was active before a video seekbar drag started (`#94`).
+    pub(crate) seek_drag_resume: bool,
     /// Tracked launcher threads for `File -> New Window` (`I-11`).
     pub(crate) new_window_launchers: Vec<WindowLauncherHandle>,
 }
@@ -166,9 +173,14 @@ impl Default for TransportState {
             fonts_collect_job: None,
             wav_export_job: None,
             retired_wav_handles: Vec::new(),
+            mkv_scan_job: None,
+            mkv_preview_job: None,
+            mkv_import_job: None,
+            retired_mkv_handles: Vec::new(),
             vad_scan_rx: None,
             vad_scan_pending_key: None,
             cached_frame_times: None,
+            seek_drag_resume: false,
             new_window_launchers: Vec::new(),
         }
     }
@@ -194,6 +206,27 @@ impl Drop for TransportState {
             }
         }
         for h in self.retired_wav_handles.drain(..) {
+            let _ = h.join();
+        }
+        if let Some(mut job) = self.mkv_scan_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = job.handle.take() {
+                let _ = h.join();
+            }
+        }
+        if let Some(mut job) = self.mkv_preview_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = job.handle.take() {
+                let _ = h.join();
+            }
+        }
+        if let Some(mut job) = self.mkv_import_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = job.handle.take() {
+                let _ = h.join();
+            }
+        }
+        for h in self.retired_mkv_handles.drain(..) {
             let _ = h.join();
         }
         for (_, handle) in self.new_window_launchers.drain(..) {
@@ -292,6 +325,18 @@ impl EditorApp {
             self.shell.dialogs.log_lines.drain(..1_000);
         }
         self.notice = Some(msg);
+    }
+
+    /// Records an inline dialog validation/apply error (`#184`) without hiding the active dialog
+    /// behind an external notice modal.
+    pub fn notify_dialog_inline_error(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        self.shell.status_message.clone_from(&msg);
+        self.shell.pending_error = Some(msg.clone());
+        self.shell.dialogs.log_lines.push(format!("ERROR {msg}"));
+        if self.shell.dialogs.log_lines.len() > 2_000 {
+            self.shell.dialogs.log_lines.drain(..1_000);
+        }
     }
 
     /// Records an informational status line (status bar + event log).
@@ -1304,6 +1349,10 @@ impl EditorApp {
         crate::tools_host::poll_background_update_check(self);
         crate::tools_host::poll_wav_export(self);
         crate::file_menu::poll_fonts_collector(self);
+        crate::mkv_host::poll_mkv_jobs(self);
+        if let Err(err) = crate::automation_bridge::poll_running_macro(self) {
+            self.notify_error(err.to_string());
+        }
         self.poll_new_window_launchers();
         if let Some(rx) = self.transport.vad_scan_rx.take() {
             match rx.try_recv() {
@@ -1551,6 +1600,66 @@ impl EditorApp {
         self.shell.audio.play_cursor_ms = None;
     }
 
+    fn handle_seek_drag_action(&mut self, act: VideoPanelAction, clock: &dyn Clock) {
+        match act {
+            VideoPanelAction::SeekDragStart => {
+                let pb_playing = self
+                    .shell
+                    .playback
+                    .as_ref()
+                    .is_some_and(playback::PlaybackController::is_playing);
+                self.transport.seek_drag_resume =
+                    self.transport.was_playing || self.transport.audio_running || pb_playing;
+                if let Some(pb) = self.shell.playback.as_mut() {
+                    pb.pause();
+                }
+                self.stop_audio_only();
+            }
+            VideoPanelAction::SeekDrag(target_frame) => {
+                if let Some(pb) = self.shell.playback.as_mut() {
+                    pb.pause();
+                }
+                self.stop_audio_only();
+                if let Ok(f) = u32::try_from(target_frame)
+                    && let Some(pb) = self.shell.playback.as_mut()
+                {
+                    pb.scrub_to_frame_paused(f);
+                    let _ = pb.commit_scrub(clock);
+                }
+            }
+            VideoPanelAction::SeekDragEnd(target_frame) => {
+                let resume = std::mem::take(&mut self.transport.seek_drag_resume);
+                let target_f = u32::try_from(target_frame.max(0)).unwrap_or(0);
+                if let Some(pb) = self.shell.playback.as_mut() {
+                    pb.scrub_to_frame(target_f);
+                    let _ = pb.commit_scrub(clock);
+                }
+                if resume {
+                    let t = self
+                        .shell
+                        .playback
+                        .as_ref()
+                        .map_or(0, playback::PlaybackController::current_time_ms);
+                    let end = self.audio.as_ref().map_or(i64::MAX / 4, |a| {
+                        if a.is_decoding() {
+                            i64::MAX / 4
+                        } else {
+                            a.duration_ms()
+                        }
+                    });
+                    if let Some(pb) = self.shell.playback.as_mut() {
+                        pb.play(clock);
+                    }
+                    self.transport.active_line_play = None;
+                    self.start_audio(t, end);
+                } else {
+                    self.stop_audio_only();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_video_action(&mut self, act: VideoPanelAction, clock: &dyn Clock) {
         match act {
             VideoPanelAction::PlayToggle => {
@@ -1584,7 +1693,20 @@ impl EditorApp {
                     self.arm_active_line_play(idx, sid, s, e);
                 }
             }
-            VideoPanelAction::Stop | VideoPanelAction::StepFrame(_) => self.stop_audio_only(),
+            VideoPanelAction::Stop | VideoPanelAction::StepFrame(_) => {
+                self.transport.seek_drag_resume = false;
+                self.stop_audio_only();
+            }
+            VideoPanelAction::WheelStep(_) => {
+                self.transport.seek_drag_resume = false;
+                if let Some(pb) = self.shell.playback.as_mut() {
+                    pb.pause();
+                }
+                self.stop_audio_only();
+            }
+            VideoPanelAction::SeekDragStart
+            | VideoPanelAction::SeekDrag(_)
+            | VideoPanelAction::SeekDragEnd(_) => self.handle_seek_drag_action(act, clock),
             VideoPanelAction::SeekFrame(_) | VideoPanelAction::SeekKeyframe(_) => {
                 let playing = self
                     .shell
@@ -1806,6 +1928,8 @@ impl EditorApp {
                         | "file/txt_import_confirmed"
                 ) {
                     crate::file_menu::show_error_loading_modal(self, &e.to_string());
+                } else if cmd.starts_with("dialog/") && self.shell.dialogs.open.is_some() {
+                    self.notify_dialog_inline_error(format!("{cmd}: {e}"));
                 } else {
                     self.notify_error(format!("{cmd}: {e}"));
                 }
@@ -1906,7 +2030,7 @@ impl EditorApp {
                         )
                     };
                 if let Some(p) = src {
-                    crate::file_menu::open_mkv_subtitles_or_auto_import(self, &p)?;
+                    crate::mkv_host::start_mkv_scan_job(self, &p);
                 }
             }
             "video/open" => {
@@ -1957,28 +2081,15 @@ impl EditorApp {
                 }
             }
             "mkv/import" => {
-                let n = self.import_selected_mkv_tracks()?;
-                self.notify_status(format!("Imported {n} subtitle line(s) from video"));
-                self.transport.invalidate();
+                crate::mkv_host::start_mkv_import_job(self)?;
             }
             "mkv/request_preview" => {
-                if let Some(track_num) = self.shell.pending_mkv_preview_track.take()
-                    && let Some(ref mkv_path) = self.mkv_source_path
-                    && let Ok(file) = std::fs::File::open(mkv_path)
-                {
-                    let _ = self.shell.mkv_dialog.picker.load_preview(
-                        std::io::BufReader::new(file),
-                        track_num,
-                        5,
-                    );
+                if let Some(track_num) = self.shell.pending_mkv_preview_track.take() {
+                    crate::mkv_host::start_mkv_preview_job(self, track_num);
                 }
             }
             "mkv/cancel_reading" => {
-                self.shell
-                    .mkv_dialog
-                    .cancel_flag
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                self.shell.mkv_dialog.in_progress = false;
+                crate::mkv_host::cancel_mkv_jobs(self);
             }
             "video/close" => {
                 self.close_video();
@@ -2141,6 +2252,9 @@ impl EditorApp {
             }
             "dialog/audio_eq/changed" => {
                 self.ui_state_persist.mark_dirty_for_persist();
+            }
+            "app/export_problem_report" => {
+                self.export_problem_report()?;
             }
             other => {
                 // Remaining IDs are handled by the editing command layer.

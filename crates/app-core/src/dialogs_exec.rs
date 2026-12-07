@@ -11,7 +11,7 @@ use ass_tools::{
 };
 use dialogs_model::{JumpToMode, ShiftAffectKind, ShiftModeKind};
 use document::CommitType;
-use edit_ops::delete_selected;
+use edit_ops::{delete_selected, stable_sort};
 use hlouis_tools::{
     apply_auto_leadin, apply_blur_and_glow, apply_clip_shape, apply_fadeworks, clean_override_tags,
     find_overlapping_lines, import_svg_to_ass_events, strip_override_tags,
@@ -155,14 +155,17 @@ pub(crate) fn try_run_dialog_command_with_ctx(
     match cmd_id {
         "dialog/shift_times/apply" => {
             apply_shift_times_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/tpp/apply" => {
             apply_tpp_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/kanji_timer/apply" => {
             apply_kanji_timer_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/hlouis_clean/apply" => {
@@ -181,6 +184,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             } else {
                 rep.message_en
             };
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/template_doctor/fix_all_safe" => {
@@ -197,6 +201,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
         }
         "dialog/transform_framerate/apply" => {
             crate::tools_host::apply_transform_framerate_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/frame_check/run" => {
@@ -219,7 +224,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             apply_replace_all_dialog(app)?;
             Ok(true)
         }
-        "dialog/select_lines/apply" => {
+        "dialog/select_lines/apply" | "dialog/select_lines/apply_and_close" => {
             let model = app.shell.dialogs.models.select_lines.clone();
             let opts = model
                 .to_select_lines_options()
@@ -233,6 +238,9 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             } else {
                 "Select Lines: no matching lines".to_owned()
             };
+            if cmd_id == "dialog/select_lines/apply_and_close" {
+                app.shell.dialogs.open = None;
+            }
             Ok(true)
         }
         "dialog/resample/apply" => {
@@ -255,6 +263,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             };
             app.apply_resample_with_source_matrix(&opts, Some(&source_ycbcr_matrix))?;
             app.shell.status_message = format!("Resampled script to {dx}x{dy}");
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/properties/apply" => {
@@ -265,10 +274,12 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             } else {
                 "Script properties unchanged.".clone_into(&mut app.shell.status_message);
             }
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/jump_to/apply" => {
             apply_jump_to_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/recovery/recover" => {
@@ -328,6 +339,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
             app.apply_resample(&opts)?;
             app.shell.status_message =
                 format!("Resampled script to {}x{}", opts.dest_x, opts.dest_y);
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/mismatch/header_only" => {
@@ -346,10 +358,17 @@ pub(crate) fn try_run_dialog_command_with_ctx(
                 )?;
             }
             "Updated script header to match video.".clone_into(&mut app.shell.status_message);
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/hlouis_select_by_style/apply" => {
             apply_hlouis_select_by_style(app);
+            app.shell.dialogs.open = None;
+            Ok(true)
+        }
+        "dialog/sort/apply" => {
+            apply_sort_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/style_editor/apply" => {
@@ -387,6 +406,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
         "automation/manager"
         | "automation/reload"
         | "automation/run_macro"
+        | "automation/cancel_running"
         | "dialog/automation/add"
         | "dialog/automation/remove"
         | "dialog/automation/reload_one"
@@ -395,6 +415,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
         | "dialog/automation_lua/cancel" => crate::automation_bridge::try_run_command(app, cmd_id),
         "dialog/automation/fadeworks" => {
             apply_fadeworks_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/automation/sample_blur" => {
@@ -403,6 +424,7 @@ pub(crate) fn try_run_dialog_command_with_ctx(
         }
         "dialog/automation/blur_glow" => {
             apply_blur_glow_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/automation/run_sign_tracker" => {
@@ -439,10 +461,18 @@ pub(crate) fn try_run_dialog_command_with_ctx(
         }
         "dialog/automation/clip_shape" => {
             apply_clip_shape_dialog(app)?;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/automation/svg_import" => {
-            apply_svg_import_dialog(app)?;
+            if let Err(err) = apply_svg_import_dialog(app) {
+                let msg = err.to_string();
+                app.shell.dialogs.svg_import.status_msg = Some(msg.clone());
+                app.shell.status_message.clone_from(&msg);
+                return Err(AppError::Edit(msg));
+            }
+            app.shell.dialogs.svg_import.status_msg = None;
+            app.shell.dialogs.open = None;
             Ok(true)
         }
         "dialog/automation/browse_svg" => {
@@ -689,31 +719,6 @@ fn count_cmd_events(cmd: &EditCommand) -> usize {
     }
 }
 
-fn filter_cmd_to_selected(cmd: EditCommand, selected: &BTreeSet<usize>) -> EditCommand {
-    match cmd {
-        EditCommand::ModifyEventTimes(v) => EditCommand::ModifyEventTimes(
-            v.into_iter()
-                .filter(|c| selected.contains(&c.index))
-                .collect(),
-        ),
-        EditCommand::ModifyEventTime(c) => {
-            if selected.contains(&c.index) {
-                EditCommand::ModifyEventTime(c)
-            } else {
-                EditCommand::Batch(Vec::new())
-            }
-        }
-        EditCommand::Batch(items) => EditCommand::Batch(
-            items
-                .into_iter()
-                .map(|it| filter_cmd_to_selected(it, selected))
-                .filter(|it| !matches!(it, EditCommand::Batch(v) if v.is_empty()))
-                .collect(),
-        ),
-        other => other,
-    }
-}
-
 fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let tc = app.active_video_timecodes();
     let keyframes_cs: Vec<u32> = app
@@ -729,31 +734,98 @@ fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         opts.styles_filter = Some(&[]);
     }
     let rev_before = app.shell.doc.revision();
-    if app.shell.dialogs.tpp_selected_only {
-        let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
-        if !sel_set.is_empty() {
-            let raw_cmd = ass_tools::timing_post_process(app.shell.doc.script(), opts);
-            let cmd = filter_cmd_to_selected(raw_cmd, &sel_set);
-            if count_cmd_events(&cmd) > 0 {
-                let tracked = app.collect_time_edits_for_cmd(&cmd, |_, _, _| {
-                    crate::reconcile::TimingProvenance::AudioOrTyped
-                });
-                app.commit_and_sync_tracked(
-                    "timing post-processor",
-                    cmd,
-                    CommitType::TIMES,
-                    &tracked,
-                )?;
-            }
-        }
-    } else {
-        app.apply_tpp(opts)?;
-    }
+    let selected_only = app.shell.dialogs.tpp_selected_only;
+    app.apply_tpp_selected(opts, selected_only)?;
     if app.shell.doc.revision() == rev_before {
         "Timing Post-Processor: no lines changed.".clone_into(&mut app.shell.status_message);
     } else {
         "Timing Post-Processor applied.".clone_into(&mut app.shell.status_message);
     }
+    Ok(())
+}
+
+fn apply_sort_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    let (key, reverse, selected_only, target_second) =
+        app.shell.pending_sort_request.take().unwrap_or((
+            app.shell.sort_dialog.key,
+            app.shell.sort_dialog.reverse,
+            app.shell.sort_dialog.selected_only,
+            app.shell.sort_targets_second,
+        ));
+    app.shell.sort_targets_second = false;
+    if target_second {
+        let Some(ref mut sec) = app.second_sub else {
+            return Err(AppError::Document("no second subtitle is open".to_owned()));
+        };
+        if sec.mode != second_sub::SecondSubMode::Editable {
+            return Err(AppError::Document(
+                "second subtitle is read-only (enable Editable mode first)".to_owned(),
+            ));
+        }
+        sec.doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        let sel: Vec<usize> = sec.doc.selection().to_vec();
+        let scope = selected_only.then_some(sel.as_slice());
+        let cmd = stable_sort(sec.doc.script(), key, reverse, scope)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+            let active_sid = sec.doc.active_line().and_then(|idx| {
+                sec.doc
+                    .script()
+                    .events_section()?
+                    .get_event(idx)
+                    .map(AssEvent::stable_id)
+            });
+            let mut sel_sids = Vec::with_capacity(sel.len());
+            if let Some(ev_sec) = sec.doc.script().events_section() {
+                for &idx in &sel {
+                    if let Some(ev) = ev_sec.get_event(idx) {
+                        sel_sids.push(ev.stable_id());
+                    }
+                }
+            }
+            let wrapped = ass_core::wrap_permute_command_preserving_folds(sec.doc.script(), cmd);
+            sec.commit_edit(wrapped, CommitType::ORDER, "sort second subtitle lines")
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+            let mut new_active = None;
+            let mut new_sel = Vec::with_capacity(sel_sids.len());
+            if let Some(ev_sec) = sec.doc.script().events_section() {
+                for (i, ev) in ev_sec.events().enumerate() {
+                    let sid = ev.stable_id();
+                    if active_sid == Some(sid) {
+                        new_active = Some(i);
+                    }
+                    if sel_sids.contains(&sid) {
+                        new_sel.push(i);
+                    }
+                }
+            }
+            if new_active.is_some() || !new_sel.is_empty() {
+                sec.doc.set_selection_presorted(new_active, new_sel);
+            }
+            if crate::second_sub_bridge::video_target_is_second(app) {
+                app.transport.invalidate();
+            }
+        }
+        crate::second_sub_bridge::update_second_sub_dirty_menu_flags(app);
+    } else {
+        app.shell
+            .doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        let sel: Vec<usize> = app.shell.doc.selection().to_vec();
+        let scope = selected_only.then_some(sel.as_slice());
+        let cmd = stable_sort(app.shell.doc.script(), key, reverse, scope)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        app.apply_sort_preserving_folds_and_selection("sort lines", cmd, &sel)?;
+    }
+    app.shell.status_message = app
+        .shell
+        .catalog
+        .get("status-sorted-lines")
+        .unwrap_or("Sorted subtitle lines.")
+        .to_owned();
     Ok(())
 }
 

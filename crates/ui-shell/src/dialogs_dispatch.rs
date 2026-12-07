@@ -654,7 +654,7 @@ impl AppShell {
                 self.forward_dialog_command("dialog/find/replace_all", false);
             }
             DialogAction::ApplySelectLines => {
-                self.forward_dialog_command("dialog/select_lines/apply", true);
+                self.forward_dialog_command("dialog/select_lines/apply_and_close", true);
             }
             DialogAction::ApplySelectLinesKeepOpen => {
                 self.forward_dialog_command("dialog/select_lines/apply", false);

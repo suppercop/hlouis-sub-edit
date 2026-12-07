@@ -214,6 +214,107 @@ fn verify_validation_and_error_log(s: &mut EditorApp) {
     );
 }
 
+fn wait_until(h: &mut Harness<'_>, mut pred: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        h.run_steps(1);
+        if pred() {
+            h.run_steps(2);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn verify_seq_edit_cancel_and_commit(h: &mut Harness<'_>, shared: &Rc<RefCell<EditorApp>>) {
+    // Run Seq Edit -> submit Dialog 1 -> press Escape on Dialog 2 -> 0 changes!
+    h.get_by_label("Seq Edit").click();
+    wait_until(h, || {
+        shared.borrow().shell.dialogs.open == Some(ActiveDialog::AutomationLuaDialog)
+    });
+    assert_eq!(
+        shared.borrow().shell.dialogs.open,
+        Some(ActiveDialog::AutomationLuaDialog)
+    );
+
+    h.get_by_label("OK").click();
+    wait_until(h, || {
+        shared
+            .borrow()
+            .shell
+            .dialogs
+            .lua_dialog
+            .spec
+            .buttons
+            .iter()
+            .any(|b| b.display_label.contains("Commit"))
+    });
+    assert_eq!(
+        shared.borrow().shell.dialogs.open,
+        Some(ActiveDialog::AutomationLuaDialog)
+    );
+    assert!(h.query_by_label("Confirm applying edits?").is_some());
+
+    h.key_press(egui::Key::Escape);
+    wait_until(h, || {
+        let s = shared.borrow();
+        s.shell.dialogs.open.is_none() && s.automation.active_runner.is_none()
+    });
+    {
+        let s = shared.borrow();
+        assert_eq!(s.shell.dialogs.open, None);
+        assert_eq!(
+            s.shell.doc.undo_len(),
+            0,
+            "cancelling 2nd dialog must not mutate document"
+        );
+        assert_eq!(s.shell.doc.script().events().count(), 2);
+        assert_eq!(
+            s.shell.doc.script().events().next().expect("line 0").text(),
+            "hello world"
+        );
+    }
+
+    // Run Seq Edit again and commit both dialogs -> verify atomic undo & redo + logs.
+    h.get_by_label("Automation").click();
+    h.run();
+    h.get_by_label("Tools").hover();
+    h.run();
+    h.get_by_label("E2E").hover();
+    h.run();
+    h.get_by_label("Seq Edit").click();
+    wait_until(h, || {
+        shared.borrow().shell.dialogs.open == Some(ActiveDialog::AutomationLuaDialog)
+    });
+    {
+        let mut s = shared.borrow_mut();
+        s.shell
+            .dialogs
+            .lua_dialog
+            .inputs
+            .values
+            .insert("suffix".to_owned(), LuaDialogValue::Text("!!".to_owned()));
+    }
+    h.run();
+    h.get_by_label("OK").click();
+    wait_until(h, || {
+        shared
+            .borrow()
+            .shell
+            .dialogs
+            .lua_dialog
+            .spec
+            .buttons
+            .iter()
+            .any(|b| b.display_label.contains("Commit"))
+    });
+    h.get_by_label("Commit").click();
+    wait_until(h, || {
+        let s = shared.borrow();
+        s.shell.dialogs.open.is_none() && s.automation.active_runner.is_none()
+    });
+}
+
 #[test]
 fn autoload_nested_menus_validation_multi_dialog_atomic_undo_and_logs() {
     let tmp = TempDir::new().expect("tempdir");
@@ -262,64 +363,7 @@ fn autoload_nested_menus_validation_multi_dialog_atomic_undo_and_logs() {
     assert!(h.query_by_label("Seq Edit").is_some());
     assert!(h.query_by_label("Requires Two").is_some());
     verify_validation_and_error_log(&mut shared.borrow_mut());
-
-    // Run Seq Edit -> submit Dialog 1 -> press Escape on Dialog 2 -> 0 changes!
-    h.get_by_label("Seq Edit").click();
-    h.run_steps(4);
-    assert_eq!(
-        shared.borrow().shell.dialogs.open,
-        Some(ActiveDialog::AutomationLuaDialog)
-    );
-
-    h.get_by_label("OK").click();
-    h.run_steps(4);
-    assert_eq!(
-        shared.borrow().shell.dialogs.open,
-        Some(ActiveDialog::AutomationLuaDialog)
-    );
-    assert!(h.query_by_label("Confirm applying edits?").is_some());
-
-    h.key_press(egui::Key::Escape);
-    h.run_steps(4);
-    {
-        let s = shared.borrow();
-        assert_eq!(s.shell.dialogs.open, None);
-        assert_eq!(
-            s.shell.doc.undo_len(),
-            0,
-            "cancelling 2nd dialog must not mutate document"
-        );
-        assert_eq!(s.shell.doc.script().events().count(), 2);
-        assert_eq!(
-            s.shell.doc.script().events().next().expect("line 0").text(),
-            "hello world"
-        );
-    }
-
-    // Run Seq Edit again and commit both dialogs -> verify atomic undo & redo + logs.
-    h.get_by_label("Automation").click();
-    h.run();
-    h.get_by_label("Tools").hover();
-    h.run();
-    h.get_by_label("E2E").hover();
-    h.run();
-    h.get_by_label("Seq Edit").click();
-    h.run_steps(4);
-    {
-        let mut s = shared.borrow_mut();
-        s.shell
-            .dialogs
-            .lua_dialog
-            .inputs
-            .values
-            .insert("suffix".to_owned(), LuaDialogValue::Text("!!".to_owned()));
-    }
-    h.run();
-    h.get_by_label("OK").click();
-    h.run_steps(4);
-    h.get_by_label("Commit").click();
-    h.run_steps(4);
-
+    verify_seq_edit_cancel_and_commit(&mut h, &shared);
     verify_committed_edits_and_undo_redo(&mut shared.borrow_mut());
 }
 

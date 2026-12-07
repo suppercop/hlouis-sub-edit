@@ -293,7 +293,7 @@ fn open_with_charset_inspection(
                     .to_owned(),
             ));
         }
-        load_with_stamp(app, path, &decoded, stamp)?;
+        load_with_stamp_meta(app, path, &decoded, stamp, enc_name, false)?;
         app.shell.status_message = format!("Opened '{}' ({enc_name})", app.shell.script_name);
         return Ok(true);
     }
@@ -324,7 +324,14 @@ fn open_with_charset_inspection(
         );
         return Ok(false);
     }
-    load_with_stamp(app, path, &inspection.decoded_text, stamp)?;
+    load_with_stamp_meta(
+        app,
+        path,
+        &inspection.decoded_text,
+        stamp,
+        inspection.detected.name,
+        inspection.detected.has_bom,
+    )?;
     app.shell.status_message = format!(
         "Opened '{}' ({})",
         app.shell.script_name, inspection.detected.name
@@ -350,9 +357,10 @@ pub fn open_subtitle_with_charset_check(
     // BOM-less UTF-16 files (`D-12`) so they flow cleanly into UTF-16 detection.
     if !bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF]) && !bytes.contains(&0)
     {
+        let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
         match String::from_utf8(bytes) {
             Ok(text) => {
-                load_with_stamp(app, path, &text, stamp)?;
+                load_with_stamp_meta(app, path, &text, stamp, "Unicode (UTF-8)", has_utf8_bom)?;
                 app.shell.status_message = format!("Opened '{}' (UTF-8)", app.shell.script_name);
                 return Ok(true);
             }
@@ -396,6 +404,24 @@ fn load_with_stamp(
     path: &Path,
     decoded_text: &str,
     stamp: DiskStamp,
+) -> Result<(), AppError> {
+    load_with_stamp_meta(
+        app,
+        path,
+        decoded_text,
+        stamp,
+        "Unicode (UTF-8)",
+        decoded_text.starts_with('\u{FEFF}'),
+    )
+}
+
+fn load_with_stamp_meta(
+    app: &mut EditorApp,
+    path: &Path,
+    decoded_text: &str,
+    stamp: DiskStamp,
+    encoding: &str,
+    has_bom: bool,
 ) -> Result<(), AppError> {
     if path
         .extension()
@@ -448,13 +474,21 @@ fn load_with_stamp(
         ));
     }
 
-    let script = parse_ass(decoded_text).value;
+    let parsed = parse_ass(decoded_text);
+    let warn_count = parsed.warnings.len();
+    let script = parsed.value;
     let event_count = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
     let mut document = DocumentController::new(script);
-    document.associate_open_file(path, stamp);
+    document.associate_open_file_with_metadata(path, stamp, encoding, has_bom, parsed.warnings);
     app.shell.doc = document;
+    if warn_count > 0 {
+        app.shell.dialogs.log_lines.push(format!(
+            "ASS parse warnings ({warn_count}) loading {}",
+            path.display()
+        ));
+    }
     app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
     app.visual_drag.invalidate();
@@ -557,11 +591,30 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
                 crate::file_menu::show_error_loading_modal(app, &err.to_string());
             }
         } else {
+            let chosen_enc = if app.shell.choose_encoding.selected_encoding.is_empty() {
+                "Unicode (UTF-8)".to_owned()
+            } else {
+                app.shell.choose_encoding.selected_encoding.clone()
+            };
+            let has_bom = decoded_text.starts_with('\u{FEFF}');
             let result = match app.pending_encoding_stamp.take() {
                 Some((stamped_path, stamp)) if stamped_path == path => {
-                    load_with_stamp(app, &path, &decoded_text, stamp)
+                    load_with_stamp_meta(app, &path, &decoded_text, stamp, &chosen_enc, has_bom)
                 }
-                _ => load_decoded_subtitle(app, &path, &decoded_text),
+                _ => {
+                    let stamp = fs::metadata(&path).map(|m| DiskStamp::from_metadata(&m));
+                    match stamp {
+                        Ok(st) => load_with_stamp_meta(
+                            app,
+                            &path,
+                            &decoded_text,
+                            st,
+                            &chosen_enc,
+                            has_bom,
+                        ),
+                        Err(e) => Err(AppError::from(e)),
+                    }
+                }
             };
             if let Err(err) = result {
                 crate::file_menu::show_error_loading_modal(app, &err.to_string());

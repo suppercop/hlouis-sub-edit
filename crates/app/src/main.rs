@@ -893,8 +893,12 @@ impl EditorShell {
         self.app.shell.audio.play_selection_rect = None;
         self.sync_audio_and_playback_speed();
         self.capture_win32_numpad_chords();
+        if !self.pending_numpad_chords.is_empty() {
+            self.app
+                .push_packed_win32_numpad_chords(&self.pending_numpad_chords);
+            self.pending_numpad_chords.clear();
+        }
         self.app.show(ui, &self.clock);
-        self.pending_numpad_chords.clear();
         self.fulfill_pending_editbox_clipboard(&ctx);
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
         self.sync_audio_and_playback_speed();

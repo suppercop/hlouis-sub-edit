@@ -12,6 +12,7 @@ pub mod bench_scenarios;
 mod dialogs_exec;
 pub mod dialogs_extra_bridge;
 pub mod media;
+pub mod mkv_host;
 pub mod owner_defaults;
 pub mod reconcile;
 pub mod scene_detection;
@@ -34,7 +35,7 @@ use ass_tools::{
     FindReplaceOptions, JoinMode, ResampleOptions, SelectLinesOptions, ShiftAffect, ShiftAmount,
     ShiftDirection, ShiftOptions, ShiftTarget, SplitMode, TppOptions, find_and_replace_filtering,
     join_lines, resample_resolution, resample_resolution_with_source_matrix, select_lines,
-    shift_times, split_line, split_selected_by_karaoke, timing_post_process,
+    shift_times, split_line, split_selected_by_karaoke, timing_post_process_selected,
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
@@ -53,8 +54,8 @@ use media::{
     AudioColumnAdapter, AudioProvider, BasicFontProvider, DummyVideoProvider, FontProvider,
     PlainTextBoxRenderer, SubtitleRenderer, VideoProvider, VideoSupplierAdapter, WavAudioProvider,
 };
-use mkv_import::{ImportOutput, TrackPickerModel, import_tracks, srt_text_to_ass_into};
-use mkv_subs::list_tracks;
+use mkv_import::{TrackPickerModel, import_tracks_with_warnings_cancellable, srt_text_to_ass_into};
+use mkv_subs::list_tracks_cancellable;
 use playback::Clock;
 use settings::AppSettings;
 pub use sign_tracker_host::wait_for_sign_tracker_job;
@@ -646,8 +647,42 @@ impl EditorApp {
         self.cancel_pending_autosaves();
         self.shell
             .doc
-            .save_as(dest)
+            .flush_amend()
             .map_err(|e| AppError::Document(e.to_string()))?;
+        let enc = self.shell.doc.encoding().to_owned();
+        let has_bom = self.shell.doc.has_bom();
+        let is_utf8 = enc.is_empty()
+            || enc.eq_ignore_ascii_case("UTF-8")
+            || enc.eq_ignore_ascii_case("Unicode (UTF-8)");
+        let had_unmappable = if is_utf8 {
+            let bytes = ass_core::serialize_ass_bytes(self.shell.doc.script());
+            let mut adjusted: Option<Vec<u8>> = None;
+            let payload: &[u8] = if has_bom == self.shell.doc.script().has_bom {
+                &bytes
+            } else if has_bom {
+                let mut v = Vec::with_capacity(3 + bytes.len());
+                v.extend_from_slice(b"\xEF\xBB\xBF");
+                v.extend_from_slice(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+                adjusted.insert(v).as_slice()
+            } else {
+                bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes)
+            };
+            self.shell
+                .doc
+                .save_encoded_bytes_with_durability(dest, payload, &enc, has_bom, false)
+                .map_err(|e| AppError::Document(e.to_string()))?;
+            false
+        } else {
+            let text = serialize_ass(self.shell.doc.script());
+            let text_no_bom = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+            let (encoded, had_unmappable) =
+                ui_dialogs_extra::encode_ass_for_save(text_no_bom, &enc, has_bom);
+            self.shell
+                .doc
+                .save_encoded_bytes_with_durability(dest, &encoded, &enc, has_bom, false)
+                .map_err(|e| AppError::Document(e.to_string()))?;
+            had_unmappable
+        };
         let path_changed = self
             .current_path
             .as_deref()
@@ -658,6 +693,14 @@ impl EditorApp {
         }
         if path_changed || self.session_lock.is_none() {
             self.acquire_session_lock_inner(false);
+        }
+        if had_unmappable {
+            let msg = format!(
+                "Warning: some characters were unmappable in {enc} and replaced when saving '{}'",
+                dest.display()
+            );
+            self.shell.status_message.clone_from(&msg);
+            self.notify_status(msg);
         }
         Ok(())
     }
@@ -787,6 +830,8 @@ impl EditorApp {
 
     pub(crate) fn on_new_subtitle_doc_loaded(&mut self) {
         self.cancel_pending_autosaves();
+        automation_bridge::cancel_running_macro(self);
+        mkv_host::cancel_scan_and_preview_jobs(self);
         if let Some(job) = self.transport.fonts_collect_job.take() {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1413,7 +1458,7 @@ impl EditorApp {
             .second_sub
             .as_ref()
             .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
-        self.shell.file_menu.second_sub_dirty = second_dirty;
+        second_sub_bridge::update_second_sub_dirty_menu_flags(self);
         if self.close_confirmed || (!main_dirty && !second_dirty) {
             self.second_sub_close_prompt_open = false;
             self.flush_ui_state_save();
@@ -1487,7 +1532,8 @@ impl EditorApp {
     pub fn open_mkv_subtitles(&mut self, mkv_path: &Path) -> Result<usize, AppError> {
         let file = File::open(mkv_path)?;
         let mut reader = BufReader::new(file);
-        let tracks = list_tracks(&mut reader).map_err(|e| AppError::Mkv(e.to_string()))?;
+        let tracks =
+            list_tracks_cancellable(&mut reader, None).map_err(|e| AppError::Mkv(e.to_string()))?;
         let mut picker = TrackPickerModel::from_tracks(&tracks);
         if let Some(first_num) = picker
             .rows()
@@ -1496,7 +1542,7 @@ impl EditorApp {
             .map(|r| r.track_number)
         {
             let file2 = File::open(mkv_path)?;
-            let _ = picker.load_preview(BufReader::new(file2), first_num, 5);
+            let _ = picker.load_preview_cancellable(BufReader::new(file2), first_num, 5, None);
         }
         let count = picker.rows().len();
         self.shell.mkv_dialog = MkvImportDialogState::from_picker(picker);
@@ -1516,40 +1562,29 @@ impl EditorApp {
                 (pending_sel, pending_mode)
             } else {
                 (
-                    self.shell.mkv_dialog.picker.selected_track_numbers(),
+                    self.shell.mkv_dialog.selected_track_numbers(),
                     self.shell.mkv_dialog.multi_mode,
                 )
             };
         let file = File::open(&mkv_path)?;
-        let out = import_tracks(BufReader::new(file), &selected, mode)
-            .map_err(|e| AppError::Mkv(e.to_string()))?;
-        let script = match out {
-            ImportOutput::Merged(s) => s,
-            ImportOutput::Separate(mut list) => list
-                .drain(..)
-                .next()
-                .map(|(_, s)| s)
-                .ok_or_else(|| AppError::Mkv("no tracks imported".to_owned()))?,
+        let (out, warnings) = match import_tracks_with_warnings_cancellable(
+            BufReader::new(file),
+            &selected,
+            mode,
+            None,
+            |_, _| {},
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.shell.mkv_dialog.record_import_result_with_warnings(
+                    Err(&err),
+                    &[],
+                    &self.shell.catalog,
+                );
+                return Err(AppError::Mkv(err.to_string()));
+            }
         };
-        let imported_lines = script.events().count();
-        self.shell.doc = DocumentController::new(script);
-        self.on_new_subtitle_doc_loaded();
-        self.transport.invalidate();
-        self.visual_drag.invalidate();
-        self.shell.video.overlay.pending_events.clear();
-        self.spell_sync.reset_keys();
-        self.stage1_tracker.reset_lines();
-        self.pending_reconcile = None;
-        self.current_path = None;
-        self.close_confirmed = false;
-        let stem = mkv_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mkv_subtitles");
-        self.shell.script_name = format!("{stem}.ass");
-        self.acquire_session_lock_inner(false);
-        self.sync_ui_from_doc();
-        Ok(imported_lines)
+        mkv_host::apply_imported_mkv_output(self, &mkv_path, out, &warnings)
     }
 
     /// Loads a `.wav` file via `hound` and attaches it to the audio panel.
@@ -1658,6 +1693,58 @@ impl EditorApp {
         }
     }
 
+    /// Forwards Win32 pre-captured numpad chords `(mods << 16) | key_code` (`300..=315`) into
+    /// `shell.pending_numpad_chords` so both hotkeys editors and Medusa playback handle them (`#61`).
+    pub fn push_packed_win32_numpad_chords(&mut self, packed_chords: &[u32]) {
+        for &packed in packed_chords {
+            let mods = ((packed >> 16) & 0xFF) as u8;
+            let code = (packed & 0xFFFF) as u16;
+            let key_name = match code {
+                300 => "KP_0",
+                301 => "KP_1",
+                302 => "KP_2",
+                303 => "KP_3",
+                304 => "KP_4",
+                305 => "KP_5",
+                306 => "KP_6",
+                307 => "KP_7",
+                308 => "KP_8",
+                309 => "KP_9",
+                310 => "KP_Enter",
+                311 => "KP_Add",
+                312 => "KP_Subtract",
+                313 => "KP_Multiply",
+                314 => "KP_Divide",
+                315 => "KP_Decimal",
+                _ => continue,
+            };
+            if let Some(chord) = commands::KeyChord::from_parts(mods, key_name) {
+                self.shell.pending_numpad_chords.push(chord);
+            }
+        }
+    }
+
+    /// Exports the pending problem report (`LogWindowAction::ExportProblemReport`) via
+    /// `self.file_dialogs`, falling back to `self.clipboard` when unavailable or cancelled (`#124`).
+    pub(crate) fn export_problem_report(&mut self) -> Result<(), AppError> {
+        let Some(report) = self.shell.pending_problem_report_export.take() else {
+            return Ok(());
+        };
+        if let Some(dest) = self
+            .file_dialogs
+            .as_mut()
+            .and_then(|d| d.pick_save("hlouis_problem_report.txt"))
+        {
+            write_atomic(&dest, report.as_bytes())
+                .map_err(|e| AppError::Autosave(e.to_string()))?;
+            self.notify_status(format!("Exported problem report to {}", dest.display()));
+            return Ok(());
+        }
+        self.clipboard = report;
+        self.notify_status("Copied problem report to clipboard.");
+        Ok(())
+    }
+
     /// Applies preference settings to live runtime state without overwriting UI session layout or
     /// custom hotkeys (`#60`, called on `"app/prefs/applied"`).
     pub fn apply_prefs_to_shell(&mut self) {
@@ -1665,6 +1752,9 @@ impl EditorApp {
         self.shell.local_now_minutes = now_mins;
         self.shell.prefs_dialog.now_minutes = now_mins;
         self.shell.sync_runtime_from_prefs();
+        self.shell.file_menu.max_recent_files =
+            usize::try_from(self.shell.settings.general.max_recent_files.clamp(1, 50))
+                .unwrap_or(10);
         self.autosave_cfg = resolve_autosave_config(&self.shell.settings);
         self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
         self.init_style_catalog_storage_dir();
@@ -1729,6 +1819,7 @@ impl EditorApp {
     pub fn sync_ui_from_doc(&mut self) {
         self.pending_post_open = None;
         self.last_audio_inactive_line = None;
+        self.shell.karaoke = None;
         self.spell_sync.reset_keys();
         self.shell.grid.sync_from_script(self.shell.doc.script());
         if self.second_sub.is_some() {
@@ -1770,6 +1861,7 @@ impl EditorApp {
     /// the first frame paints. Returns `true` if `LineClassIndex` was deferred.
     pub(crate) fn sync_ui_from_doc_first_screen(&mut self) -> bool {
         self.last_audio_inactive_line = None;
+        self.shell.karaoke = None;
         self.spell_sync.reset_keys();
         let deferred_lc = self
             .shell
@@ -2247,15 +2339,22 @@ impl EditorApp {
                 self.apply_sort_preserving_folds_and_selection("sort selected lines", cmd, &sel)?;
             }
             "subtitle/select/all" => {
-                self.shell.grid.model.select_all();
-                let all = self.shell.grid.model.selected_indices();
-                let act = self
-                    .shell
+                if let Some(vis) = self.shell.grid.model.visible_slice() {
+                    let all = vis.to_vec();
+                    let active = self
+                        .shell
+                        .doc
+                        .active_line()
+                        .filter(|a| all.binary_search(a).is_ok())
+                        .or_else(|| all.first().copied());
+                    self.shell.doc.set_selection(active, &all);
+                } else {
+                    self.shell.doc.select_all_rows();
+                }
+                self.shell
                     .grid
                     .model
-                    .active_row()
-                    .or_else(|| all.first().copied());
-                self.shell.doc.set_selection_presorted(act, all);
+                    .set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
             }
             "grid/swap" => {
                 let mut sorted: Vec<usize> = sel.clone();
@@ -2939,6 +3038,9 @@ impl EditorApp {
             "app/prefs/applied" | "app/hotkeys/applied" => {
                 self.on_prefs_or_hotkeys_applied();
             }
+            "app/export_problem_report" => {
+                self.export_problem_report()?;
+            }
             _ => {
                 let wake = self.wake_ctx.clone();
                 if !dialogs_exec::try_run_dialog_command_with_ctx(self, cmd_id, wake.as_ref())?
@@ -3017,7 +3119,7 @@ impl EditorApp {
         self.sync_audio_selection_from_active_line();
     }
 
-    fn apply_sort_preserving_folds_and_selection(
+    pub(crate) fn apply_sort_preserving_folds_and_selection(
         &mut self,
         desc: &str,
         cmd: EditCommand,
@@ -3120,11 +3222,35 @@ impl EditorApp {
     /// Runs `ass_tools::timing_post_process` through `document` undo/redo, recording
     /// `KeyframeSnapped` for boundaries that snapped onto a keyframe during Stage 1.
     pub fn apply_tpp(&mut self, opts: TppOptions<'_>) -> Result<(), AppError> {
-        let cmd = timing_post_process(self.shell.doc.script(), opts);
-        if matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+        self.apply_tpp_selected(opts, false)
+    }
+
+    /// Runs `ass_tools::timing_post_process_selected` over all rows or selected rows only,
+    /// recording `KeyframeSnapped` provenance and skipping empty edits (`#69`).
+    pub fn apply_tpp_selected(
+        &mut self,
+        opts: TppOptions<'_>,
+        selected_only: bool,
+    ) -> Result<(), AppError> {
+        let sel_set: Option<BTreeSet<usize>> = if selected_only {
+            let s: BTreeSet<usize> = self.shell.doc.selection().iter().copied().collect();
+            if s.is_empty() {
+                return Ok(());
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let kf_cs_list = opts.keyframes.map(|k| k.keyframes_cs);
+        let cmd = timing_post_process_selected(self.shell.doc.script(), opts, sel_set.as_ref());
+        let is_empty = match &cmd {
+            EditCommand::Batch(v) => v.is_empty(),
+            EditCommand::ModifyEventTimes(v) => v.is_empty(),
+            _ => false,
+        };
+        if is_empty {
             return Ok(());
         }
-        let kf_cs_list = opts.keyframes.map(|k| k.keyframes_cs);
         let tc = self.active_video_timecodes();
         let kfs = self.active_video_keyframes();
         let tracked = self.collect_time_edits_for_cmd(&cmd, |boundary, new_t, _| {
@@ -3737,6 +3863,10 @@ impl EditorApp {
         visual_tools_bridge::sync_video_overlay_from_doc(self);
         second_sub_bridge::sync_pre_show(self);
         sign_tracker_host::poll_sign_tracker_job(self, Some(ui.ctx()));
+        automation_bridge::ensure_wakeup(self, ui.ctx());
+        if let Err(err) = automation_bridge::poll_running_macro(self) {
+            self.notify_error(err.to_string());
+        }
         dialogs_exec::sync_dialog_on_open(self);
         let now_mins = self.resolve_local_now_minutes();
         self.shell.local_now_minutes = now_mins;
@@ -3782,10 +3912,7 @@ impl EditorApp {
             for p in dropped {
                 let is_sub_drop = !transport::is_video_path(&p) && !transport::is_audio_path(&p);
                 if is_sub_drop && self.has_unsaved_changes() {
-                    self.shell.file_menu.second_sub_dirty = self
-                        .second_sub
-                        .as_ref()
-                        .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
+                    second_sub_bridge::update_second_sub_dirty_menu_flags(self);
                     self.shell.file_menu.pending_unsaved_action = Some(
                         ui_shell::file_menu_state::UnsavedPendingAction::OpenRecent(p),
                     );
@@ -5720,6 +5847,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
     fn w14_all_catalog_commands_drain_pending_to_zero_in_one_tick() {
         let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line 2\n";
         let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        app.shell.headless_no_rfd = true;
         app.shell.doc.set_selection(Some(0), &[0, 1]);
         let ctx = egui::Context::default();
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
@@ -6631,18 +6759,17 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             .insert("main.ass".to_owned(), "Dialog".to_owned());
         assert_ne!(fp0, app.compute_ui_state_fingerprint());
 
-        // #157-app: cap second_sub_per_file map <= 64 entries.
-        let mut map = serde_json::Map::new();
+        // #157-app: cap typed second_sub_per_file map <= 64 entries.
+        app.shell.settings.ui_state.second_sub_per_file.clear();
         for i in 0..80 {
-            map.insert(
+            app.shell.settings.ui_state.second_sub_per_file.insert(
                 format!("file_{i}.ass"),
-                serde_json::json!({"path": "x.ass"}),
+                settings::SecondSubFilePrefs {
+                    path: Some("x.ass".to_owned()),
+                    ..settings::SecondSubFilePrefs::default()
+                },
             );
         }
-        app.shell.settings.unknown.insert(
-            "second_sub_per_file".to_owned(),
-            serde_json::Value::Object(map),
-        );
         app.current_path = Some(dir.path().join("latest.ass"));
         app.open_second_subtitle_script(
             ScriptFile::new_default(),
@@ -6650,13 +6777,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             second_sub::SecondSubFormat::Ass,
         );
         second_sub_bridge::save_per_file_prefs(&mut app);
-        let len_after = app
-            .shell
-            .settings
-            .unknown
-            .get("second_sub_per_file")
-            .and_then(|v| v.as_object())
-            .map_or(0, serde_json::Map::len);
+        let len_after = app.shell.settings.ui_state.second_sub_per_file.len();
         assert!(
             len_after <= 64,
             "per-file map must stay capped at <=64, got {len_after}"

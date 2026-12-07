@@ -31,7 +31,10 @@ pub use resample::{
 };
 pub use select::{MatchMode, SelectField, SelectLinesOptions, SelectionAction, select_lines};
 pub use shift::{ShiftAffect, ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget, shift_times};
-pub use tpp::{AdjacentLinkConfig, KeyframeSnapConfig, TppOptions, timing_post_process};
+pub use tpp::{
+    AdjacentLinkConfig, KeyframeSnapConfig, TppOptions, timing_post_process,
+    timing_post_process_selected,
+};
 
 /// Errors returned by `ass-tools` operations.
 #[derive(Debug, Error)]

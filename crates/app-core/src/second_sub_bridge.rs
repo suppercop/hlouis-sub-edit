@@ -11,17 +11,7 @@ use second_sub::{EditTarget, SecondSubController, SecondSubFormat, SecondSubMode
 use std::path::{Path, PathBuf};
 use ui_editbox::SecondSubPanelAction;
 
-const SETTINGS_KEY: &str = "second_sub_per_file";
 const MAX_SECOND_SUB_PER_FILE: usize = 64;
-
-#[derive(Debug, Clone, Default)]
-struct PerFileSecondSubPrefs {
-    path: Option<String>,
-    mkv_path: Option<String>,
-    mkv_track: Option<u64>,
-    editable: bool,
-    show_column: bool,
-}
 
 fn normalized_main_key(path: &Path) -> String {
     let norm = path.to_string_lossy().replace('\\', "/");
@@ -35,29 +25,14 @@ fn normalized_main_key(path: &Path) -> String {
     }
 }
 
-fn read_per_file_prefs(app: &EditorApp, main_path: &Path) -> Option<PerFileSecondSubPrefs> {
+fn read_per_file_prefs(app: &EditorApp, main_path: &Path) -> Option<settings::SecondSubFilePrefs> {
     let key = normalized_main_key(main_path);
-    let obj = app.shell.settings.unknown.get(SETTINGS_KEY)?.as_object()?;
-    let entry = obj.get(&key)?.as_object()?;
-    Some(PerFileSecondSubPrefs {
-        path: entry
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned),
-        mkv_path: entry
-            .get("mkv_path")
-            .and_then(|v| v.as_str())
-            .map(str::to_owned),
-        mkv_track: entry.get("mkv_track").and_then(serde_json::Value::as_u64),
-        editable: entry
-            .get("editable")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        show_column: entry
-            .get("show_column")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-    })
+    app.shell
+        .settings
+        .ui_state
+        .second_sub_per_file
+        .get(&key)
+        .cloned()
 }
 
 pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
@@ -65,40 +40,23 @@ pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
         return;
     };
     let key = normalized_main_key(main_path);
-    let entry = app
-        .shell
-        .settings
-        .unknown
-        .entry(SETTINGS_KEY.to_owned())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let Some(map) = entry.as_object_mut() else {
-        return;
-    };
-
-    if let Some(ref sec) = app.second_sub {
-        let mut rec = serde_json::Map::new();
-        if let Some(ref p) = sec.path {
-            rec.insert(
-                "path".to_owned(),
-                serde_json::Value::String(p.to_string_lossy().into_owned()),
-            );
-        }
-        if let Some((ref mkv_p, track)) = sec.mkv_source {
-            rec.insert(
-                "mkv_path".to_owned(),
-                serde_json::Value::String(mkv_p.to_string_lossy().into_owned()),
-            );
-            rec.insert("mkv_track".to_owned(), serde_json::Value::from(track));
-        }
-        rec.insert(
-            "editable".to_owned(),
-            serde_json::Value::Bool(sec.mode == SecondSubMode::Editable),
-        );
-        rec.insert(
-            "show_column".to_owned(),
-            serde_json::Value::Bool(app.shell.grid.is_column_shown(ui_grid::GridColumn::Second)),
-        );
-        map.insert(key.clone(), serde_json::Value::Object(rec));
+    let show_column = app.shell.grid.is_column_shown(ui_grid::GridColumn::Second);
+    let rec = app
+        .second_sub
+        .as_ref()
+        .map(|sec| settings::SecondSubFilePrefs {
+            path: sec.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            mkv_path: sec
+                .mkv_source
+                .as_ref()
+                .map(|(p, _)| p.to_string_lossy().into_owned()),
+            mkv_track: sec.mkv_source.as_ref().map(|(_, track)| *track),
+            editable: sec.mode == SecondSubMode::Editable,
+            show_column,
+        });
+    let map = &mut app.shell.settings.ui_state.second_sub_per_file;
+    if let Some(prefs) = rec {
+        map.insert(key.clone(), prefs);
         while map.len() > MAX_SECOND_SUB_PER_FILE {
             let Some(evict) = map.keys().find(|k| *k != &key).cloned() else {
                 break;
@@ -108,6 +66,25 @@ pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
     } else {
         map.remove(&key);
     }
+}
+
+/// Synchronizes `file_menu.second_sub_dirty` and `second_sub_dirty_label` from `app.second_sub` (`#123`).
+pub(crate) fn update_second_sub_dirty_menu_flags(app: &mut EditorApp) {
+    let dirty_label = app
+        .second_sub
+        .as_ref()
+        .filter(|sec| sec.has_unsaved_changes())
+        .map(|sec| {
+            sec.path
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(std::ffi::OsStr::to_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("second_subtitle.ass")
+                .to_owned()
+        });
+    app.shell.file_menu.second_sub_dirty = dirty_label.is_some();
+    app.shell.file_menu.second_sub_dirty_label = dirty_label;
 }
 
 /// Restores remembered second-subtitle settings for `main_path` (if any exist on disk).
@@ -171,10 +148,7 @@ pub(crate) fn edit_target_is_second(app: &EditorApp) -> bool {
 /// Synchronizes UI toggles, waveform dashed markers, video switch, and Style Manager availability
 /// before `shell.show_with_providers_and_second_sub`. Zero allocations on steady-state frames.
 pub(crate) fn sync_pre_show(app: &mut EditorApp) {
-    app.shell.file_menu.second_sub_dirty = app
-        .second_sub
-        .as_ref()
-        .is_some_and(SecondSubController::has_unsaved_changes);
+    update_second_sub_dirty_menu_flags(app);
     crate::file_menu::poll_video_sub_probe(app);
     let karaoke_on = app.shell.audio.karaoke_mode || app.shell.karaoke.is_some();
 
@@ -891,8 +865,8 @@ impl EditorApp {
         sec.save_as(dest)
             .map_err(|e| AppError::Document(e.to_string()))?;
         sec.autosave_enqueued_commit = None;
-        self.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
         save_per_file_prefs(self);
+        update_second_sub_dirty_menu_flags(self);
         self.notify_status(format!("Saved second subtitle: {}", dest.display()));
         Ok(())
     }
@@ -948,6 +922,7 @@ impl EditorApp {
         self.pending_second_sub_action = None;
         self.second_sub_range_sync_key = None;
         self.shell.file_menu.second_sub_dirty = false;
+        self.shell.file_menu.second_sub_dirty_label = None;
         self.shell.second_sub_ui.panel_state.cache.clear();
         self.shell.audio.second_sub_range_ms = None;
         self.shell.video.second_sub_switch_visible = false;
