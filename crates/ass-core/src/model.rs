@@ -17,9 +17,15 @@ pub(crate) fn reserve_event_ids(count: u64) -> u64 {
     NEXT_EVENT_ID.fetch_add(count, Ordering::Relaxed)
 }
 
-/// Clean-field bitflags on [`AssEvent`] allowing the serializer to skip redundant byte scans.
+/// Clean-field bitflags on [`AssEvent`] allowing the serializer and undo hot paths to skip redundant byte scans.
 pub(crate) const CLEAN_TEXT_NO_CRLF: u8 = 1 << 0;
 pub(crate) const CLEAN_CSV_FIELDS: u8 = 1 << 1;
+pub(crate) const HAS_EXTRADATA_PREFIX: u8 = 1 << 2;
+
+#[inline]
+pub(crate) fn extradata_prefix_flag(text: &str) -> u8 {
+    u8::from(text.as_bytes().starts_with(b"{=")) << 2
+}
 
 /// Compact inline string (24 bytes, stores up to 22 UTF-8 bytes inline with zero heap allocations).
 #[derive(Eq)]
@@ -1284,9 +1290,14 @@ impl EventsSection {
     /// Gets a mutable event by logical event index in O(1).
     #[inline]
     pub fn get_event_mut(&mut self, idx: usize) -> Option<&mut AssEvent> {
-        let entry_idx = *self.event_positions.get(idx)? as usize;
+        let entry = if self.entries.len() == self.event_positions.len() {
+            self.entries.get_mut(idx)?
+        } else {
+            let entry_idx = *self.event_positions.get(idx)? as usize;
+            self.entries.get_mut(entry_idx)?
+        };
         self.emit_format_if_missing = true;
-        match self.entries.get_mut(entry_idx)? {
+        match entry {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
         }
@@ -1616,11 +1627,13 @@ impl AssEvent {
     /// Creates a new `Dialogue` event with the given start, end, and text.
     #[must_use]
     pub fn dialogue(start: AssTime, end: AssTime, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let clean_flags = CLEAN_CSV_FIELDS | extradata_prefix_flag(&text);
         Self {
+            clean_flags,
             start,
             end,
-            text: text.into(),
-            clean_flags: CLEAN_CSV_FIELDS,
+            text,
             ..Self::default()
         }
     }
@@ -1645,7 +1658,8 @@ impl AssEvent {
         let is_empty_name = name.is_empty();
         let dirty_csv = (!is_default_style && style.contains([',', '\r', '\n']))
             || (!is_empty_name && name.contains([',', '\r', '\n']));
-        let clean_flags = if dirty_csv { 0 } else { CLEAN_CSV_FIELDS };
+        let clean_flags =
+            (if dirty_csv { 0 } else { CLEAN_CSV_FIELDS }) | extradata_prefix_flag(&text);
         Self {
             stable_id: next_event_id(),
             kind: EventKind::Dialogue,
@@ -1808,7 +1822,8 @@ impl AssEvent {
     #[inline]
     pub fn set_text(&mut self, value: impl Into<String>) {
         self.text = value.into();
-        self.clean_flags &= !CLEAN_TEXT_NO_CRLF;
+        self.clean_flags = (self.clean_flags & !(CLEAN_TEXT_NO_CRLF | HAS_EXTRADATA_PREFIX))
+            | extradata_prefix_flag(&self.text);
         self.raw_line = None;
     }
 

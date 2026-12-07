@@ -2,7 +2,10 @@
 //! (style counting, quick select, select lines, style sort, rename propagation, diagnostics,
 //! and zero-alloc `&str` field setters).
 
-use crate::model::{AssEvent, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, SmallStr};
+use crate::model::{
+    AssEvent, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, HAS_EXTRADATA_PREFIX, SmallStr,
+    extradata_prefix_flag,
+};
 
 #[inline]
 fn small_str_bytes(s: &SmallStr) -> &[u8] {
@@ -72,6 +75,12 @@ impl AssEvent {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub fn set_text_str(&mut self, value: &str) {
+        self.set_text_str_with_prefix_flag(value, extradata_prefix_flag(value));
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn replace_text_buf(&mut self, value: &str) {
         if self.text.capacity() >= value.len() {
             // Fast in-place copy avoiding reallocation checks when existing buffer fits.
             self.text.clear();
@@ -79,10 +88,26 @@ impl AssEvent {
         } else {
             value.clone_into(&mut self.text);
         }
-        self.clean_flags &= !CLEAN_TEXT_NO_CRLF;
         if self.raw_line.is_some() {
             self.raw_line = None;
         }
+    }
+
+    /// Sets `text` when the caller has already computed `HAS_EXTRADATA_PREFIX` for `value`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn set_text_str_with_prefix_flag(&mut self, value: &str, prefix_flag: u8) {
+        self.replace_text_buf(value);
+        self.clean_flags =
+            (self.clean_flags & !(CLEAN_TEXT_NO_CRLF | HAS_EXTRADATA_PREFIX)) | prefix_flag;
+    }
+
+    /// Zero-scan fast path when neither `self` nor `value` carries a `{=` extradata prefix.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    pub(crate) fn set_text_str_no_extradata(&mut self, value: &str) {
+        self.replace_text_buf(value);
+        self.clean_flags &= !CLEAN_TEXT_NO_CRLF;
     }
 
     /// Returns the raw UTF-8 bytes of `style` without re-validating UTF-8 on inline `SmallStr`.
@@ -166,10 +191,10 @@ impl AssEvent {
         Self {
             stable_id: self.stable_id,
             kind: self.kind,
-            clean_flags: if new_style.is_some() || new_text.is_some() {
-                0
-            } else {
-                self.clean_flags
+            clean_flags: match new_text.as_deref() {
+                Some(t) => extradata_prefix_flag(t),
+                None if new_style.is_some() => self.clean_flags & HAS_EXTRADATA_PREFIX,
+                None => self.clean_flags,
             },
             layer: self.layer,
             start: self.start,

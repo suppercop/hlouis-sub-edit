@@ -3,8 +3,8 @@
 use crate::charset::{DetectedEncoding, decode_bytes_cow};
 use crate::model::{
     AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, EventsSection,
-    KeyValueEntry, KeyValueSection, LineEnding, RawSection, ScriptFile, Section, SmallStr,
-    StyleEntry, StylesSection,
+    HAS_EXTRADATA_PREFIX, KeyValueEntry, KeyValueSection, LineEnding, RawSection, ScriptFile,
+    Section, SmallStr, StyleEntry, StylesSection, extradata_prefix_flag,
 };
 use crate::time::AssTime;
 use crate::{ParseOutcome, ParseWarning};
@@ -816,7 +816,7 @@ fn parse_canonical_event_fast(
         return None;
     }
     let rest = &payload[24..];
-    let clean_flags = if no_cr_in_file || !has_cr(rest.as_bytes()) {
+    let base_flags = if no_cr_in_file || !has_cr(rest.as_bytes()) {
         CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
     } else {
         0
@@ -824,6 +824,7 @@ fn parse_canonical_event_fast(
     let (f_style, rest) = rest.split_once(',')?;
     let (f_name, rest) = rest.split_once(',')?;
     let f_text = rest.strip_prefix("0,0,0,,")?;
+    let clean_flags = base_flags | extradata_prefix_flag(f_text);
 
     Some(AssEvent {
         stable_id: id_batch.alloc(),
@@ -916,6 +917,7 @@ fn parse_default_event_fields(
     );
     event.effect = SmallStr::from_str_slice(f[8]);
     f[9].clone_into(&mut event.text);
+    event.clean_flags |= extradata_prefix_flag(f[9]);
     10
 }
 
@@ -1009,6 +1011,7 @@ fn parse_default_event_fields_partial(
     if let Some(raw_val) = it.next() {
         parsed_fields += 1;
         raw_val.clone_into(&mut event.text);
+        event.clean_flags |= extradata_prefix_flag(raw_val);
     }
     parsed_fields
 }
@@ -1092,7 +1095,11 @@ fn apply_event_field_col(
             );
         }
         EventCol::Effect => event.effect = SmallStr::from_str_slice(raw_val),
-        EventCol::Text => raw_val.clone_into(&mut event.text),
+        EventCol::Text => {
+            raw_val.clone_into(&mut event.text);
+            event.clean_flags =
+                (event.clean_flags & !HAS_EXTRADATA_PREFIX) | extradata_prefix_flag(raw_val);
+        }
         EventCol::Unknown => {
             *is_canonical = false;
         }

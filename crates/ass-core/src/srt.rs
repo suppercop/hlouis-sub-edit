@@ -158,11 +158,11 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
             joined_buf.push_str(line);
         }
         srt_html_to_ass_into(&joined_buf, &mut out_buf, &mut scratch);
-        let clean_flags = if out_buf.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        let clean_flags = (if out_buf.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
             CLEAN_CSV_FIELDS
         } else {
             CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
-        };
+        }) | crate::model::extradata_prefix_flag(&out_buf);
         let ass_text = out_buf.clone();
         events.push(EventEntry::Event(AssEvent {
             stable_id: crate::model::next_event_id(),

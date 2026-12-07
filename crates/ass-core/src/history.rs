@@ -104,17 +104,25 @@ fn set_text_preserving_extradata_slow(ev: &mut AssEvent, prefix_len: usize, text
     ev.set_text(combined);
 }
 
+#[cold]
+#[inline(never)]
+fn set_text_preserving_extradata_slow_check(ev: &mut AssEvent, text: &str) {
+    let cur = ev.text();
+    let prefix_len = crate::extradata::event_extradata_prefix_len(cur);
+    if prefix_len > 0 {
+        set_text_preserving_extradata_slow(ev, prefix_len, text);
+    } else {
+        ev.set_text_str(text);
+    }
+}
+
 /// Sets `ev`'s text while preserving any live leading `{=<id>}` extradata prefix on `ev`.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 pub fn set_event_text_preserving_extradata(ev: &mut AssEvent, text: &str) {
-    let cur = ev.text();
-    if cur.as_bytes().starts_with(b"{=") {
-        let prefix_len = crate::extradata::event_extradata_prefix_len(cur);
-        if prefix_len > 0 {
-            set_text_preserving_extradata_slow(ev, prefix_len, text);
-            return;
-        }
+    if (ev.clean_flags & crate::model::HAS_EXTRADATA_PREFIX) != 0 {
+        set_text_preserving_extradata_slow_check(ev, text);
+        return;
     }
     ev.set_text_str(text);
 }
@@ -128,8 +136,8 @@ fn apply_modify_event(
         .events_section_mut()
         .and_then(|sec| sec.get_event_mut(index))
         .ok_or(AssError::EventIndexOutOfRange(index))?;
-    let cur_text = ev.text();
-    if cur_text.as_bytes().starts_with(b"{=") {
+    if (ev.clean_flags & crate::model::HAS_EXTRADATA_PREFIX) != 0 {
+        let cur_text = ev.text();
         let prefix_len = crate::extradata::event_extradata_prefix_len(cur_text);
         if prefix_len > 0 {
             let target_text = target.text();
@@ -165,6 +173,40 @@ fn apply_modify_event_text(
         .and_then(|sec| sec.get_event_mut(index))
         .ok_or(AssError::EventIndexOutOfRange(index))?;
     set_event_text_preserving_extradata(ev, text);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn set_event_text_with_known_extradata_slow(
+    ev: &mut AssEvent,
+    text: &str,
+    target_has_extradata: u8,
+) {
+    if (ev.clean_flags & crate::model::HAS_EXTRADATA_PREFIX) != 0 {
+        set_text_preserving_extradata_slow_check(ev, text);
+    } else if target_has_extradata != 0 {
+        ev.set_text_str_with_prefix_flag(text, crate::model::HAS_EXTRADATA_PREFIX);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn apply_modify_event_text_fast(
+    script: &mut ScriptFile,
+    index: usize,
+    text: &str,
+    target_has_extradata: u8,
+) -> Result<(), AssError> {
+    let ev = script
+        .events_section_mut()
+        .and_then(|sec| sec.get_event_mut(index))
+        .ok_or(AssError::EventIndexOutOfRange(index))?;
+    if ((ev.clean_flags & crate::model::HAS_EXTRADATA_PREFIX) | target_has_extradata) != 0 {
+        set_event_text_with_known_extradata_slow(ev, text, target_has_extradata);
+    } else {
+        ev.set_text_str_no_extradata(text);
+    }
     Ok(())
 }
 
@@ -984,10 +1026,14 @@ fn style_heap_bytes(st: &AssStyle) -> usize {
         + st.raw_line.as_ref().map_or(0, String::capacity)
 }
 
+const ENTRY_BEFORE_EXTRADATA: u8 = 1 << 0;
+const ENTRY_AFTER_EXTRADATA: u8 = 1 << 1;
+
 #[derive(Debug, Clone)]
 struct HistoryEntry {
     cmd: EditCommand,
     bytes: usize,
+    text_prefix_flags: u8,
 }
 
 /// Bounded undo/redo stack with automatic text-edit coalescing.
@@ -1079,26 +1125,34 @@ impl UndoHistory {
     /// # Errors
     /// Returns an [`AssError`] if [`EditCommand::apply`] fails on `script`.
     pub fn execute(&mut self, script: &mut ScriptFile, cmd: EditCommand) -> Result<(), AssError> {
-        let (is_text, bytes) = match &cmd {
+        let (is_text, bytes, prefix_flags) = match &cmd {
             EditCommand::ModifyEventText {
                 index,
                 before,
                 after,
             } => {
-                apply_modify_event_text(script, *index, after)?;
+                let prefix_flags = u8::from(before.as_bytes().starts_with(b"{="))
+                    | (u8::from(after.as_bytes().starts_with(b"{=")) << 1);
+                apply_modify_event_text_fast(
+                    script,
+                    *index,
+                    after,
+                    prefix_flags & ENTRY_AFTER_EXTRADATA,
+                )?;
                 (
                     true,
                     std::mem::size_of::<EditCommand>()
                         .saturating_add(before.capacity() + after.capacity()),
+                    prefix_flags,
                 )
             }
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, true)?;
-                (false, std::mem::size_of::<EditCommand>())
+                (false, std::mem::size_of::<EditCommand>(), 0)
             }
             _ => {
                 cmd.apply(script)?;
-                (false, cmd.approx_bytes())
+                (false, cmd.approx_bytes(), 0)
             }
         };
         self.clear_redo();
@@ -1127,6 +1181,8 @@ impl UndoHistory {
             {
                 let old_bytes = last.bytes;
                 *prev_after = new_after;
+                last.text_prefix_flags = (last.text_prefix_flags & ENTRY_BEFORE_EXTRADATA)
+                    | (prefix_flags & ENTRY_AFTER_EXTRADATA);
                 let new_bytes = last.cmd.approx_bytes();
                 last.bytes = new_bytes;
                 self.used_bytes = self
@@ -1141,7 +1197,11 @@ impl UndoHistory {
         }
 
         self.coalescing_open = is_text;
-        self.entries.push_back(HistoryEntry { cmd, bytes });
+        self.entries.push_back(HistoryEntry {
+            cmd,
+            bytes,
+            text_prefix_flags: prefix_flags,
+        });
         self.cursor = self.entries.len();
         self.used_bytes = self.used_bytes.saturating_add(bytes);
         if self.used_bytes > self.max_bytes {
@@ -1160,9 +1220,15 @@ impl UndoHistory {
         if self.cursor == 0 {
             return Ok(false);
         }
-        match &self.entries[self.cursor - 1].cmd {
+        let entry = &self.entries[self.cursor - 1];
+        match &entry.cmd {
             EditCommand::ModifyEventText { index, before, .. } => {
-                apply_modify_event_text(script, *index, before)?;
+                apply_modify_event_text_fast(
+                    script,
+                    *index,
+                    before,
+                    entry.text_prefix_flags & ENTRY_BEFORE_EXTRADATA,
+                )?;
             }
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, false)?;
@@ -1183,9 +1249,15 @@ impl UndoHistory {
         if self.cursor >= self.entries.len() {
             return Ok(false);
         }
-        match &self.entries[self.cursor].cmd {
+        let entry = &self.entries[self.cursor];
+        match &entry.cmd {
             EditCommand::ModifyEventText { index, after, .. } => {
-                apply_modify_event_text(script, *index, after)?;
+                apply_modify_event_text_fast(
+                    script,
+                    *index,
+                    after,
+                    entry.text_prefix_flags & ENTRY_AFTER_EXTRADATA,
+                )?;
             }
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, true)?;
@@ -2175,5 +2247,179 @@ Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line C
             ),
         ]);
         assert!(bad.apply(&mut script).is_err());
+    }
+
+    #[test]
+    fn has_extradata_prefix_flag_and_undo_redo_preservation() {
+        use crate::model::{HAS_EXTRADATA_PREFIX, extradata_prefix_flag};
+
+        let assert_flag_matches = |ev: &AssEvent| {
+            assert_eq!(
+                ev.clean_flags & HAS_EXTRADATA_PREFIX,
+                extradata_prefix_flag(ev.text()),
+                "stale HAS_EXTRADATA_PREFIX for text {:?}",
+                ev.text()
+            );
+        };
+
+        let mut ev = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "{=1}Hi");
+        assert_ne!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        assert_flag_matches(&ev);
+
+        ev.set_text("Plain");
+        assert_eq!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        ev.set_text("{=2}Again");
+        assert_ne!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        ev.set_text_str("Plain2");
+        assert_eq!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        ev.set_text_str("{=3}Fast");
+        assert_ne!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+
+        let cloned_style = ev.clone_with_edits(Some("Alt"), None);
+        assert_ne!(cloned_style.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        let cloned_plain = ev.clone_with_edits(None, Some("Cleared".to_string()));
+        assert_eq!(cloned_plain.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        let cloned_extra = ev.clone_with_edits(Some("Alt"), Some("{=4}New".to_string()));
+        assert_ne!(cloned_extra.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+
+        let fx_extra = AssEvent::dialogue_fx(
+            0,
+            AssTime::ZERO,
+            AssTime::from_cs(50),
+            "Default",
+            "",
+            0,
+            0,
+            0,
+            "{=5}Fx".to_string(),
+        );
+        assert_ne!(fx_extra.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        let fx_plain = AssEvent::dialogue_fx(
+            0,
+            AssTime::ZERO,
+            AssTime::from_cs(50),
+            "Default",
+            "",
+            0,
+            0,
+            0,
+            "Fx".to_string(),
+        );
+        assert_eq!(fx_plain.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+
+        // Parse canonical, default-format, and custom-format ASS, plus SRT.
+        let ass_src = "\
+[Script Info]
+Title: Test
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{=10}Canonical
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Plain
+";
+        let canon = crate::parse_ass(ass_src).value;
+        for event in canon.events() {
+            assert_flag_matches(event);
+        }
+        assert_ne!(
+            canon.events().next().expect("ev0").clean_flags & HAS_EXTRADATA_PREFIX,
+            0
+        );
+
+        let no_fmt = "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{=11}NoFmt\n";
+        let def_parsed = crate::parse_ass(no_fmt).value;
+        let def_ev = def_parsed.events().next().expect("no_fmt ev");
+        assert_ne!(def_ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        assert_flag_matches(def_ev);
+
+        let custom_fmt =
+            "[Events]\nFormat: Text, Start, End\nDialogue: {=12}Custom,0:00:00.00,0:00:01.00\n";
+        let cust_parsed = crate::parse_ass(custom_fmt).value;
+        let cust_ev = cust_parsed.events().next().expect("custom ev");
+        assert_ne!(cust_ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        assert_flag_matches(cust_ev);
+
+        let srt_src = "1\n00:00:00,000 --> 00:00:01,000\n{=13}SrtLine\n\n2\n00:00:01,000 --> 00:00:02,000\nPlainSrt\n";
+        let srt_parsed = crate::parse_srt(srt_src).value;
+        for event in srt_parsed.events() {
+            assert_flag_matches(event);
+        }
+    }
+
+    #[test]
+    fn undo_redo_preserves_extradata_via_prefix_flag() {
+        let ass_src = "\
+[Script Info]
+Title: Test
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{=10}Canonical
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Plain
+";
+        let mut script = crate::parse_ass(ass_src).value;
+        let mut history = UndoHistory::default();
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 0,
+                    before: "{=10}Canonical".to_string(),
+                    after: "Edited".to_string(),
+                },
+            )
+            .expect("edit extradata line");
+        assert_eq!(script.events().next().expect("ev0").text(), "{=10}Edited");
+        assert!(history.undo(&mut script).expect("undo"));
+        assert_eq!(
+            script.events().next().expect("ev0").text(),
+            "{=10}Canonical"
+        );
+        assert!(history.redo(&mut script).expect("redo"));
+        assert_eq!(script.events().next().expect("ev0").text(), "{=10}Edited");
+
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 1,
+                    before: "Plain".to_string(),
+                    after: "PlainEdited".to_string(),
+                },
+            )
+            .expect("edit plain line");
+        // Coalesced edit introduces `{=99}` onto an initially plain line, updating cached prefix flags.
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 1,
+                    before: "PlainEdited".to_string(),
+                    after: "{=99}Coalesced".to_string(),
+                },
+            )
+            .expect("coalesce extradata prefix");
+        let ev1 = script.events().nth(1).expect("ev1");
+        assert_eq!(ev1.text(), "{=99}Coalesced");
+        assert_ne!(ev1.clean_flags & crate::model::HAS_EXTRADATA_PREFIX, 0);
+        assert!(history.undo(&mut script).expect("undo coalesced"));
+        let ev1_undone = script.events().nth(1).expect("ev1 undone");
+        assert_eq!(ev1_undone.text(), "{=99}Plain");
+        assert_ne!(
+            ev1_undone.clean_flags & crate::model::HAS_EXTRADATA_PREFIX,
+            0
+        );
+        assert!(history.redo(&mut script).expect("redo coalesced"));
+        assert_eq!(
+            script.events().nth(1).expect("ev1 redone").text(),
+            "{=99}Coalesced"
+        );
+
+        // Keep EditCommand stack size bounded (`SyncFolds` should not bloat it beyond ~200B).
+        assert!(
+            std::mem::size_of::<EditCommand>() <= 256,
+            "EditCommand grew unexpectedly: {}",
+            std::mem::size_of::<EditCommand>()
+        );
     }
 }
