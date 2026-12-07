@@ -188,7 +188,7 @@ impl MoveSpec {
         } else {
             #[allow(clippy::cast_precision_loss)]
             {
-                (rel - t1) as f64 / (t2 - t1) as f64
+                (rel as f64 - t1 as f64) / (t2 as f64 - t1 as f64)
             }
         };
         Point2::new(
@@ -241,7 +241,7 @@ impl TransformBlock {
         } else {
             #[allow(clippy::cast_precision_loss)]
             {
-                (rel_ms - t1) as f64 / (t2 - t1) as f64
+                (rel_ms as f64 - t1 as f64) / (t2 as f64 - t1 as f64)
             }
         };
         if (self.accel - 1.0).abs() < 1e-9 {
@@ -885,6 +885,8 @@ pub fn upsert_tag_replacing_into(
     rel_window: Option<(i64, i64)>,
     out: &mut String,
 ) {
+    let tag_name = tag_name.strip_prefix('\\').unwrap_or(tag_name);
+    let also_remove = also_remove.map(|alt| alt.strip_prefix('\\').unwrap_or(alt));
     out.clear();
     // Preserve any leading Aegisub `{=<id>}` extradata/fold prefix untouched before editing tags.
     let prefix_len = ass_core::extradata::event_extradata_prefix_len(src);
@@ -935,6 +937,7 @@ pub fn upsert_tag_replacing_into(
                     Some(((ls, le), tag_with_value)),
                     None,
                     None,
+                    &[],
                 );
             } else {
                 out.push_str(&body[..ls]);
@@ -966,6 +969,8 @@ fn upsert_two_tags_replacing_into(
     rel_window: Option<(i64, i64)>,
     out: &mut String,
 ) {
+    let tag1 = tag1.strip_prefix('\\').unwrap_or(tag1);
+    let tag2 = tag2.strip_prefix('\\').unwrap_or(tag2);
     out.clear();
     let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
     let (extradata_prefix, after_extradata) = text.split_at(prefix_len);
@@ -999,7 +1004,7 @@ fn upsert_two_tags_replacing_into(
         let rep2 = active_2.or(last2);
 
         out.push('{');
-        if active_1.is_some() || active_2.is_some() {
+        if (active_1.is_some() || active_2.is_some()) && !dup1 && !dup2 {
             let mut edits: [((usize, usize), &str); 2] = [((0, 0), ""), ((0, 0), "")];
             let mut edit_count = 0usize;
             if let Some(sp1) = rep1 {
@@ -1031,18 +1036,42 @@ fn upsert_two_tags_replacing_into(
                 out.push_str(tag2_with_value);
             }
         } else {
+            let mut inline_edits: [((usize, usize), &str); 2] = [((0, 0), ""), ((0, 0), "")];
+            let mut inline_count = 0usize;
+            if let Some(sp1) = active_1 {
+                inline_edits[inline_count] = (sp1, tag1_with_value);
+                inline_count += 1;
+            }
+            if let Some(sp2) = active_2 {
+                inline_edits[inline_count] = (sp2, tag2_with_value);
+                inline_count += 1;
+            }
+            if inline_count == 2 && inline_edits[1].0.0 < inline_edits[0].0.0 {
+                inline_edits.swap(0, 1);
+            }
+            let top1 = if active_1.is_some() {
+                last1.map(|sp| (sp, &body[sp.0..sp.1]))
+            } else {
+                last1.map(|sp| (sp, tag1_with_value))
+            };
+            let top2 = if active_2.is_some() {
+                last2.map(|sp| (sp, &body[sp.0..sp.1]))
+            } else {
+                last2.map(|sp| (sp, tag2_with_value))
+            };
             emit_body_stripping_earlier_and_replacing(
                 body,
                 out,
                 (tag1, None),
-                last1.map(|sp| (sp, tag1_with_value)),
+                top1,
                 Some(tag2),
-                last2.map(|sp| (sp, tag2_with_value)),
+                top2,
+                &inline_edits[..inline_count],
             );
-            if last1.is_none() {
+            if rep1.is_none() {
                 out.push_str(tag1_with_value);
             }
-            if last2.is_none() {
+            if rep2.is_none() {
                 out.push_str(tag2_with_value);
             }
         }
@@ -1104,6 +1133,33 @@ fn scan_last_two_top_level_spans(
     }
 }
 
+#[inline]
+fn push_span_with_inline_edits(
+    body: &str,
+    from: usize,
+    to: usize,
+    inline_edits: &[((usize, usize), &str)],
+    out: &mut String,
+) {
+    if inline_edits.is_empty() {
+        out.push_str(&body[from..to]);
+        return;
+    }
+    let mut cursor = from;
+    for &((s, e), rep) in inline_edits {
+        if s >= cursor && e <= to {
+            if s > cursor {
+                out.push_str(&body[cursor..s]);
+            }
+            out.push_str(rep);
+            cursor = e;
+        }
+    }
+    if cursor < to {
+        out.push_str(&body[cursor..to]);
+    }
+}
+
 fn emit_body_stripping_earlier_and_replacing(
     body: &str,
     out: &mut String,
@@ -1111,6 +1167,7 @@ fn emit_body_stripping_earlier_and_replacing(
     primary_rep: Option<((usize, usize), &str)>,
     secondary_name: Option<&str>,
     secondary_rep: Option<((usize, usize), &str)>,
+    inline_edits: &[((usize, usize), &str)],
 ) {
     let bytes = body.as_bytes();
     let t1 = primary_names.0.as_bytes();
@@ -1131,7 +1188,7 @@ fn emit_body_stripping_earlier_and_replacing(
         let is_two = !is_one && t2.is_some_and(|alt| tag_raw_matches(raw, alt));
         if is_one || is_two {
             if copy_from < start {
-                out.push_str(&body[copy_from..start]);
+                push_span_with_inline_edits(body, copy_from, start, inline_edits, out);
             }
             if is_one
                 && let Some(((ls, le), rep)) = primary_rep
@@ -1149,13 +1206,14 @@ fn emit_body_stripping_earlier_and_replacing(
         i = j;
     }
     if copy_from < len {
-        out.push_str(&body[copy_from..len]);
+        push_span_with_inline_edits(body, copy_from, len, inline_edits, out);
     }
 }
 
 #[inline]
 fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
 }
 
 fn leading_block_body(text: &str) -> Option<&str> {
@@ -1181,9 +1239,13 @@ fn find_active_transform_tag_span(
             continue;
         }
         let inner = &body[tb.tags_span.0..tb.tags_span.1];
-        if let Some((s, e)) = find_last_top_level_tag_span(inner, tag_name)
-            .or_else(|| also_remove.and_then(|a| find_last_top_level_tag_span(inner, a)))
-        {
+        let span_primary = find_last_top_level_tag_span(inner, tag_name);
+        let span_alt = also_remove.and_then(|a| find_last_top_level_tag_span(inner, a));
+        let chosen = match (span_primary, span_alt) {
+            (Some(a), Some(b)) => Some(if a.1 >= b.1 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        if let Some((s, e)) = chosen {
             best = Some((tb.tags_span.0 + s, tb.tags_span.0 + e));
         }
     }
@@ -1533,6 +1595,34 @@ pub fn project_perspective_point(
     ))
 }
 
+/// Validates `[TL, TR, BR, BL]` finiteness and non-collinear convexity (rejecting zero-area,
+/// collinear, or self-intersecting bowtie quads).
+#[must_use]
+pub fn is_valid_perspective_quad(quad: [Point2; 4]) -> bool {
+    for p in quad {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return false;
+        }
+    }
+    let mut positive: Option<bool> = None;
+    for i in 0..4 {
+        let p0 = quad[i];
+        let p1 = quad[(i + 1) % 4];
+        let p2 = quad[(i + 2) % 4];
+        let cross = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x);
+        if !cross.is_finite() || cross.abs() < 1e-4 {
+            return false;
+        }
+        let is_pos = cross > 0.0;
+        match positive {
+            None => positive = Some(is_pos),
+            Some(prev) if prev != is_pos => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Solves an 8x8 linear system `A x = b` via Gaussian elimination with partial pivoting.
 fn solve_linear_8(mut a: [[f64; 9]; 8]) -> Option<[f64; 8]> {
     for col in 0..8 {
@@ -1545,7 +1635,7 @@ fn solve_linear_8(mut a: [[f64; 9]; 8]) -> Option<[f64; 8]> {
                 pivot = row;
             }
         }
-        if max_val < 1e-12 {
+        if !max_val.is_finite() || max_val < 1e-12 {
             return None;
         }
         if pivot != col {
@@ -1571,7 +1661,11 @@ fn solve_linear_8(mut a: [[f64; 9]; 8]) -> Option<[f64; 8]> {
     }
     let mut x = [0.0; 8];
     for (i, row) in a.iter().enumerate() {
-        x[i] = row[8];
+        let val = row[8];
+        if !val.is_finite() {
+            return None;
+        }
+        x[i] = val;
     }
     Some(x)
 }
@@ -1587,6 +1681,12 @@ pub fn solve_perspective_quad(
     half_h: f64,
     play_res_y: f64,
 ) -> Option<PerspectiveTags> {
+    if !half_w.is_finite() || !half_h.is_finite() || half_w <= 0.0 || half_h <= 0.0 {
+        return None;
+    }
+    if !is_valid_perspective_quad(quad) {
+        return None;
+    }
     let hw = half_w.max(1.0);
     let hh = half_h.max(1.0);
     let src = [
@@ -1609,17 +1709,28 @@ pub fn solve_perspective_quad(
         m[2 * i + 1] = [0.0, 0.0, 0.0, sx, sy, 1.0, -dy * sx, -dy * sy, dy];
     }
     let h = solve_linear_8(m)?;
+    // Ensure every quad corner stays in front of the camera singularity (w > 0).
+    for corner in src {
+        let w = h[6] * corner.x + h[7] * corner.y + 1.0;
+        if !w.is_finite() || w <= 1e-5 {
+            return None;
+        }
+    }
     let screen_z = libass_screen_z(play_res_y);
 
     // Center (0, 0) maps directly to (h[2], h[5]) = org = pos.
     let ox = h[2];
     let oy = h[5];
+    if !ox.is_finite() || !oy.is_finite() {
+        return None;
+    }
 
     // 3D basis vectors of the projected plane shifted to origin (ox, oy, 0).
     let u = [h[0] - ox * h[6], h[3] - oy * h[6], screen_z * h[6]];
     let v = [h[1] - ox * h[7], h[4] - oy * h[7], screen_z * h[7]];
 
-    // Plane normal n = normalize(u x v), oriented with n.z >= 0.
+    // Keep true oriented normal `u x v` (without forcing `nz >= 0`) so both CW and
+    // flipped CCW quads yield strictly positive `fscx > 0` and `fscy > 0`.
     let mut nx = u[1] * v[2] - u[2] * v[1];
     let mut ny = u[2] * v[0] - u[0] * v[2];
     let mut nz = u[0] * v[1] - u[1] * v[0];
@@ -1630,11 +1741,6 @@ pub fn solve_perspective_quad(
     nx /= nlen;
     ny /= nlen;
     nz /= nlen;
-    if nz < 0.0 {
-        nx = -nx;
-        ny = -ny;
-        nz = -nz;
-    }
 
     // Decompose n = Rx(frx) * Ry(fry) * (0, 0, 1) = (sin(ry), -sin(rx)*cos(ry), cos(rx)*cos(ry)).
     let yaw_y = nx.clamp(-1.0, 1.0).asin();
@@ -1661,15 +1767,17 @@ pub fn solve_perspective_quad(
     let roll_z = (-uy).atan2(ux);
     let (sin_roll, cos_roll) = roll_z.sin_cos();
     let shear_x = vx * cos_roll - vy * sin_roll;
-    let scale_y = vx * sin_roll + vy * cos_roll;
-    let sy = scale_y;
-    if !sy.is_finite() || sy.abs() < 1e-6 {
+    let sy = vx * sin_roll + vy * cos_roll;
+    if !sy.is_finite() || sy <= 1e-6 {
         return None;
     }
     let fax = shear_x / sx;
+    if !fax.is_finite() {
+        return None;
+    }
 
     let clean = |v: f64| if v.abs() < 1e-4 { 0.0 } else { v };
-    Some(PerspectiveTags {
+    let tags = PerspectiveTags {
         pos: Point2::new(ox, oy),
         org: Point2::new(ox, oy),
         frx: clean(pitch_x.to_degrees()),
@@ -1679,7 +1787,17 @@ pub fn solve_perspective_quad(
         fscy: sy * 100.0,
         fax: clean(fax),
         fay: 0.0,
-    })
+    };
+    if !(tags.frx.is_finite()
+        && tags.fry.is_finite()
+        && tags.frz.is_finite()
+        && tags.fscx.is_finite()
+        && tags.fscy.is_finite()
+        && tags.fax.is_finite())
+    {
+        return None;
+    }
+    Some(tags)
 }
 
 /// Writes all ASS override tags from `tags` (`\pos`, `\org`, `\frz`, `\fry`, `\frx`, `\fscx`,
@@ -2028,5 +2146,99 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, r"{\fscy120\fscx150}Hi");
+    }
+
+    #[test]
+    fn w14_round2_no_neg_zero_transform_later_alt_and_two_tag_dedup_with_transform() {
+        assert_eq!(round2(-0.001).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(round2(-0.0).to_bits(), 0.0_f64.to_bits());
+
+        // When both `tag_name` (`\frz`) and `also_remove` (`\fr`) appear inside `\t`, pick whichever
+        // occurs later (`\fr10`), since libass evaluates tags left-to-right.
+        let body = r"\frz0\t(0,500,\frz45\fr10)";
+        let span = find_active_transform_tag_span(body, "frz", Some("fr"), 250).expect("active");
+        assert_eq!(&body[span.0..span.1], r"\fr10");
+
+        // Earlier duplicate top-level `\fscx`/`\fscy` must still be stripped even when an active
+        // `\t(...)` transform is also being edited in `upsert_two_tags_replacing_into`.
+        let mut out = String::new();
+        upsert_two_tags_replacing_into(
+            r"{\fscx50\fscx80\t(0,500,\fscx100\fscy100)\fscy50\fscy80}Hi",
+            "fscx",
+            r"\fscx140",
+            "fscy",
+            r"\fscy120",
+            Some((250, 500)),
+            &mut out,
+        );
+        assert_eq!(out, r"{\fscx80\t(0,500,\fscx140\fscy120)\fscy80}Hi");
+    }
+
+    #[test]
+    fn w14_p1_73_83_and_p2_163_165_eyedropper_slash_bowtie_flipped_and_move_overflow() {
+        // #73: leading backslash in tag_name (`r"\1c"`, `r"\c"`) normalizes and replaces cleanly.
+        let mut out = String::new();
+        upsert_tag_replacing_into(
+            r"{\pos(10,20)\1c&HFF0000&}Hi",
+            r"\1c",
+            Some(r"\c"),
+            r"\1c&H00FF00&",
+            None,
+            &mut out,
+        );
+        assert_eq!(out, r"{\pos(10,20)\1c&H00FF00&}Hi");
+        assert_eq!(out.matches(r"\1c").count(), 1);
+
+        // #163: bowtie (self-intersecting) and non-finite half dimensions return None cleanly.
+        let bowtie = [
+            Point2::new(0.0, 0.0),
+            Point2::new(100.0, 100.0),
+            Point2::new(100.0, 0.0),
+            Point2::new(0.0, 100.0),
+        ];
+        assert!(solve_perspective_quad(bowtie, 50.0, 50.0, 1080.0).is_none());
+        assert!(solve_perspective_quad(bowtie, 0.0, 50.0, 1080.0).is_none());
+
+        // #83: vertically flipped quad solves with positive fscx/fscy and exact 4-corner roundtrip.
+        let vflip = [
+            Point2::new(860.0, 590.0),
+            Point2::new(1060.0, 590.0),
+            Point2::new(1060.0, 490.0),
+            Point2::new(860.0, 490.0),
+        ];
+        let vtags = solve_perspective_quad(vflip, 100.0, 50.0, 1080.0).expect("vflip");
+        assert!(vtags.fscx > 0.0 && vtags.fscy > 0.0, "{vtags:?}");
+        let sz = libass_screen_z(1080.0);
+        for (i, &(lx, ly)) in [
+            (-100.0, -50.0),
+            (100.0, -50.0),
+            (100.0, 50.0),
+            (-100.0, 50.0),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let p = project_perspective_point(&vtags, lx, ly, sz).expect("proj");
+            assert!((p.x - vflip[i].x).abs() < 1e-3 && (p.y - vflip[i].y).abs() < 1e-3);
+        }
+
+        // #165: MoveSpec & TransformBlock avoid signed i64 overflow on extreme [i64::MIN, i64::MAX].
+        let mv = MoveSpec {
+            p1: Point2::new(0.0, 0.0),
+            p2: Point2::new(100.0, 200.0),
+            t1: Some(i64::MIN),
+            t2: Some(i64::MAX),
+        };
+        let pos = mv.position_at(0, 0, 1000);
+        assert!(pos.x.is_finite() && (pos.x - 50.0).abs() < 1e-6);
+        let tb = TransformBlock {
+            span: (0, 1),
+            tags_span: (0, 1),
+            t1: Some(i64::MIN),
+            t2: Some(i64::MAX),
+            accel: 1.0,
+        };
+        let f = tb.factor_at(0, 1000);
+        assert!(f.is_finite() && (f - 0.5).abs() < 1e-6);
     }
 }

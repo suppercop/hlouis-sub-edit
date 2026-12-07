@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ass_core::{AssEvent, AssStyle, AssTime, EventKind, ScriptFile};
@@ -69,8 +70,11 @@ pub struct VideoContext {
     pub keyframes: Vec<u32>,
 }
 
+/// Lazy font byte loader callback invoked on demand by `Yutils` (`(family_lower, bold, italic)`).
+pub type FontBytesLoader = Arc<dyn Fn(&str, bool, bool) -> Option<Arc<Vec<u8>>> + Send + Sync>;
+
 /// Configuration & sandbox limits for [`KaraTemplater`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineConfig {
     /// Maximum `LuaJIT` heap memory in bytes (default: 128 MiB).
     pub memory_limit_bytes: usize,
@@ -86,6 +90,23 @@ pub struct EngineConfig {
     pub video: Option<VideoContext>,
     /// Optional raw TTF/OTF/TTC font bytes keyed by lowercase family name for `Yutils.shape.text`.
     pub font_bytes: HashMap<String, Vec<u8>>,
+    /// Optional lazy callback to load font bytes only when `Yutils` looks up a font.
+    pub font_loader: Option<FontBytesLoader>,
+}
+
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("memory_limit_bytes", &self.memory_limit_bytes)
+            .field("max_instructions", &self.max_instructions)
+            .field("timeout", &self.timeout)
+            .field("abort_on_lint_errors", &self.abort_on_lint_errors)
+            .field("generate_furigana", &self.generate_furigana)
+            .field("video", &self.video)
+            .field("font_bytes_len", &self.font_bytes.len())
+            .field("has_font_loader", &self.font_loader.is_some())
+            .finish()
+    }
 }
 
 impl Default for EngineConfig {
@@ -98,6 +119,7 @@ impl Default for EngineConfig {
             generate_furigana: true,
             video: None,
             font_bytes: HashMap::new(),
+            font_loader: None,
         }
     }
 }
@@ -1219,7 +1241,7 @@ fn syl_x_coord(line: &PreprocessedLine, syl: &KaraskelSyllable) -> f64 {
 }
 
 #[inline]
-fn furi_x_coord(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
+pub(crate) fn furi_x_coord(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
     match line.alignment {
         1 | 4 | 7 => line.left + furi.left,
         3 | 6 | 9 => line.left + furi.right,
@@ -1238,7 +1260,7 @@ fn furi_middle(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
 }
 
 #[inline]
-fn syl_y_coord(line: &PreprocessedLine, furi: Option<&FuriganaEntry>) -> f64 {
+pub(crate) fn syl_y_coord(line: &PreprocessedLine, furi: Option<&FuriganaEntry>) -> f64 {
     if let Some(f) = furi {
         let ltop = (line.top + 0.5).floor();
         match line.alignment {
@@ -1457,6 +1479,7 @@ fn may_mutate_env_globals(src: &str) -> bool {
         || has_unsafe_g_access(src)
         || src.contains("rawset")
         || src.contains("setfenv")
+        || contains_lua_ident(src, "getfenv")
         || src.contains("_ENV")
         || src.contains("tenv")
         || src.contains("set_temp")
@@ -1714,16 +1737,19 @@ impl KaraTemplater {
         script: &mut ScriptFile,
         extents: &dyn TextExtents,
     ) -> Result<RunReport, KaraError> {
-        let lint_diagnostics = lint_script(script);
-        if self.config.abort_on_lint_errors {
-            let err_count = lint_diagnostics
+        let lint_diagnostics = if self.config.abort_on_lint_errors {
+            let diags = lint_script(script);
+            let err_count = diags
                 .iter()
                 .filter(|d| d.severity == Severity::Error)
                 .count();
             if err_count > 0 {
-                return Err(KaraError::LintErrors(err_count, lint_diagnostics));
+                return Err(KaraError::LintErrors(err_count, diags));
             }
-        }
+            diags
+        } else {
+            Vec::new()
+        };
 
         let meta = collect_head(script, None);
 
@@ -1927,13 +1953,14 @@ impl KaraTemplater {
                 scratch_vars.clear();
                 let normalized = normalize_expr_vars_and_collect(expr, &mut scratch_vars);
                 let chunk_src = format!("return ({normalized})");
-                let func =
-                    lua.load(&chunk_src)
-                        .into_function()
-                        .map_err(|e| KaraError::LuaError {
-                            line_index: *line_idx,
-                            message: format!("compile error in `!{expr}!`: {e}"),
-                        })?;
+                let func = lua
+                    .load(&chunk_src)
+                    .set_mode(mlua::chunk::ChunkMode::Text)
+                    .into_function()
+                    .map_err(|e| KaraError::LuaError {
+                        line_index: *line_idx,
+                        message: format!("compile error in `!{expr}!`: {e}"),
+                    })?;
                 compiled_exprs.push(Some(func));
                 expr_vars_by_idx.push(scratch_vars.clone());
             }
@@ -1961,13 +1988,14 @@ impl KaraTemplater {
             // Pre-compile `code` lines once.
             for pt in &parsed_templates {
                 if pt.kind == TemplateKind::Code {
-                    let func =
-                        lua.load(&pt.text)
-                            .into_function()
-                            .map_err(|e| KaraError::LuaError {
-                                line_index: pt.line_index,
-                                message: format!("compile error in code line: {e}"),
-                            })?;
+                    let func = lua
+                        .load(&pt.text)
+                        .set_mode(mlua::chunk::ChunkMode::Text)
+                        .into_function()
+                        .map_err(|e| KaraError::LuaError {
+                            line_index: pt.line_index,
+                            message: format!("compile error in code line: {e}"),
+                        })?;
                     compiled_codes.insert(pt.line_index, func);
                 }
             }
@@ -2250,6 +2278,22 @@ impl<'a> AsciiCiStyleMap<'a> {
     }
 }
 
+#[inline]
+fn cached_char_extent(
+    cache: &mut HashMap<char, karaskel::TextMetric>,
+    extents: &dyn TextExtents,
+    style: &AssStyle,
+    ch: char,
+    ch_str: &str,
+) -> karaskel::TextMetric {
+    if let Some(&metric) = cache.get(&ch) {
+        return metric;
+    }
+    let metric = extents.extents(style, ch_str);
+    cache.insert(ch, metric);
+    metric
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_line_loop<const FAST: bool>(
     working: &ScriptFile,
@@ -2312,6 +2356,7 @@ fn run_line_loop<const FAST: bool>(
     let ln = karaskel_out.lines.len();
     let mut mixins_buf: Vec<&ParsedTemplate> = Vec::new();
     let mut line_syl_tpls: Vec<usize> = Vec::with_capacity(tpl_syl_group.len());
+    let mut style_char_cache: HashMap<String, HashMap<char, karaskel::TextMetric>> = HashMap::new();
 
     for (li_zero, line) in karaskel_out.lines.iter().enumerate() {
         let li = li_zero + 1;
@@ -2340,6 +2385,10 @@ fn run_line_loop<const FAST: bool>(
                 .find(|s| s.name().eq_ignore_ascii_case(orig_ev.style()))
                 .unwrap_or(default_style_ref)
         };
+        if !style_char_cache.contains_key(line_style.name()) {
+            style_char_cache.insert(line_style.name().to_owned(), HashMap::with_capacity(64));
+        }
+        let mut char_metrics = style_char_cache.get_mut(line_style.name());
 
         let mut matched_any = false;
         let mut matched_non_nobase = false;
@@ -2395,7 +2444,11 @@ fn run_line_loop<const FAST: bool>(
                 for (cidx, ch) in line_text.chars().enumerate() {
                     let mut ch_buf = [0u8; 4];
                     let ch_str = ch.encode_utf8(&mut ch_buf);
-                    let cm = extents.extents(line_style, ch_str);
+                    let cm = if let Some(ref mut cm_cache) = char_metrics {
+                        cached_char_extent(cm_cache, extents, line_style, ch, ch_str)
+                    } else {
+                        extents.extents(line_style, ch_str)
+                    };
                     let char_syl = KaraskelSyllable::synthetic_char(
                         cidx + 1,
                         line.duration_ms,
@@ -2544,11 +2597,21 @@ fn run_line_loop<const FAST: bool>(
                 let has_code_char = code_char
                     .iter()
                     .any(|&idx| style_matches(&parsed_templates[idx], orig_ev.style()));
+                let has_tpl_char = line_syl_tpls.iter().any(|&idx| {
+                    let pt = &parsed_templates[idx];
+                    pt.is_char && pt.fx.as_deref().is_none_or(|req| syl_fx == req)
+                });
+                let interleave_char = has_code_char && has_tpl_char;
+
                 if has_code_char {
                     let cn = syl_text.chars().count();
                     let prespace = karaskel_out.syllable_prespace(syl);
                     let prespace_w = if prespace.is_empty() {
                         0.0
+                    } else if prespace == " "
+                        && let Some(ref mut cm_cache) = char_metrics
+                    {
+                        cached_char_extent(cm_cache, extents, line_style, ' ', " ").width
                     } else {
                         extents.extents(line_style, prespace).width
                     };
@@ -2557,7 +2620,11 @@ fn run_line_loop<const FAST: bool>(
                     for (cidx, ch) in syl_text.chars().enumerate() {
                         let mut ch_buf = [0u8; 4];
                         let ch_str = ch.encode_utf8(&mut ch_buf);
-                        let cm = extents.extents(line_style, ch_str);
+                        let cm = if let Some(ref mut cm_cache) = char_metrics {
+                            cached_char_extent(cm_cache, extents, line_style, ch, ch_str)
+                        } else {
+                            extents.extents(line_style, ch_str)
+                        };
                         char_syl.width = cm.width;
                         char_syl.height = cm.height;
                         char_syl.left = char_cursor_x;
@@ -2596,6 +2663,56 @@ fn run_line_loop<const FAST: bool>(
                                 last_globals = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
                             }
                         }
+                        if interleave_char {
+                            for &t_idx in &line_syl_tpls {
+                                let pt = &parsed_templates[t_idx];
+                                if !pt.is_char
+                                    || !fxgroup_enabled(fxgroup_ref, pt.fxgroup.as_deref())
+                                    || (pt.noblank
+                                        && (syl.duration <= 0 || syl_text.trim().is_empty()))
+                                    || pt.fx.as_deref().is_some_and(|req| syl_fx != req)
+                                    || (pt.noblank && ch_str.trim().is_empty())
+                                {
+                                    continue;
+                                }
+                                matched_any = true;
+                                if !pt.nobase {
+                                    matched_non_nobase = true;
+                                }
+                                run_template_unit::<FAST>(
+                                    lua_ref,
+                                    tables_ref,
+                                    cancelled,
+                                    pt,
+                                    &mixins_buf,
+                                    compiled_exprs,
+                                    expr_sources,
+                                    &mut unit_vars_buf,
+                                    ctl_state,
+                                    retime_redefined,
+                                    loop_vars_may_mutate,
+                                    need_lua_tables,
+                                    line,
+                                    orig_ev,
+                                    line_style,
+                                    li,
+                                    ln,
+                                    Some(syl),
+                                    Some(&char_syl),
+                                    None,
+                                    cidx + 1,
+                                    cn,
+                                    0,
+                                    0,
+                                    Some(ch_str),
+                                    meta,
+                                    karaskel_out,
+                                    &mut last_globals,
+                                    &mut out_buf,
+                                    &mut generated,
+                                )?;
+                            }
+                        }
                     }
                     if let Some(lua) = lua_ref
                         && let Some(tables) = tables_ref
@@ -2605,10 +2722,16 @@ fn run_line_loop<const FAST: bool>(
                     }
                 }
 
-                // Execute matching `code furi` blocks per furigana entry.
+                // Execute matching `code furi` blocks per furigana entry (interleaving `template furi`
+                // per furigana entry when matching `template furi` rules exist, with fallback when none exist).
                 let has_code_furi = code_furi
                     .iter()
                     .any(|&idx| style_matches(&parsed_templates[idx], orig_ev.style()));
+                let has_tpl_furi = line_syl_tpls.iter().any(|&idx| {
+                    let pt = &parsed_templates[idx];
+                    pt.is_furi && pt.fx.as_deref().is_none_or(|req| syl_fx == req)
+                });
+                let interleave_furi = has_code_furi && has_tpl_furi;
                 if has_code_furi {
                     let furis = karaskel_out.syllable_furigana(syl);
                     let fn_count = furis.len();
@@ -2630,6 +2753,54 @@ fn run_line_loop<const FAST: bool>(
                                 last_globals = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
                             }
                         }
+                        if interleave_furi {
+                            for &t_idx in &line_syl_tpls {
+                                let pt = &parsed_templates[t_idx];
+                                if !pt.is_furi
+                                    || !fxgroup_enabled(fxgroup_ref, pt.fxgroup.as_deref())
+                                    || pt.fx.as_deref().is_some_and(|req| syl_fx != req)
+                                    || (pt.noblank && ft.trim().is_empty())
+                                {
+                                    continue;
+                                }
+                                matched_any = true;
+                                if !pt.nobase {
+                                    matched_non_nobase = true;
+                                }
+                                run_template_unit::<FAST>(
+                                    lua_ref,
+                                    tables_ref,
+                                    cancelled,
+                                    pt,
+                                    &mixins_buf,
+                                    compiled_exprs,
+                                    expr_sources,
+                                    &mut unit_vars_buf,
+                                    ctl_state,
+                                    retime_redefined,
+                                    loop_vars_may_mutate,
+                                    need_lua_tables,
+                                    line,
+                                    orig_ev,
+                                    line_style,
+                                    li,
+                                    ln,
+                                    Some(syl),
+                                    None,
+                                    Some(furi),
+                                    0,
+                                    0,
+                                    fidx + 1,
+                                    fn_count,
+                                    Some(ft),
+                                    meta,
+                                    karaskel_out,
+                                    &mut last_globals,
+                                    &mut out_buf,
+                                    &mut generated,
+                                )?;
+                            }
+                        }
                     }
                     if let Some(lua) = lua_ref
                         && let Some(tables) = tables_ref
@@ -2643,6 +2814,9 @@ fn run_line_loop<const FAST: bool>(
                 // Execute matching `template syl` / `char` / `furi` rules for this syllable.
                 for &t_idx in &line_syl_tpls {
                     let pt = &parsed_templates[t_idx];
+                    if (interleave_char && pt.is_char) || (interleave_furi && pt.is_furi) {
+                        continue;
+                    }
                     if !fxgroup_enabled(fxgroup_ref, pt.fxgroup.as_deref()) {
                         continue;
                     }
@@ -2663,6 +2837,10 @@ fn run_line_loop<const FAST: bool>(
                         let prespace = karaskel_out.syllable_prespace(syl);
                         let prespace_w = if prespace.is_empty() {
                             0.0
+                        } else if prespace == " "
+                            && let Some(ref mut cm_cache) = char_metrics
+                        {
+                            cached_char_extent(cm_cache, extents, line_style, ' ', " ").width
                         } else {
                             extents.extents(line_style, prespace).width
                         };
@@ -2671,7 +2849,11 @@ fn run_line_loop<const FAST: bool>(
                         for (cidx, ch) in syl_text.chars().enumerate() {
                             let mut ch_buf = [0u8; 4];
                             let ch_str = ch.encode_utf8(&mut ch_buf);
-                            let cm = extents.extents(line_style, ch_str);
+                            let cm = if let Some(ref mut cm_cache) = char_metrics {
+                                cached_char_extent(cm_cache, extents, line_style, ch, ch_str)
+                            } else {
+                                extents.extents(line_style, ch_str)
+                            };
                             char_syl.width = cm.width;
                             char_syl.height = cm.height;
                             char_syl.left = char_cursor_x;
@@ -3616,7 +3798,9 @@ fn append_without_linebreaks(s: &str, out: &mut String) {
     out.push_str(&s[last..]);
 }
 
-/// Preserves non-karaoke override tags belonging to syllable `target_syl_i` when `keeptags` is set.
+/// Preserves non-karaoke override tags belonging to syllable `target_syl_i` when `keeptags` is set,
+/// syncing multi-highlight `#`/`＃` segments with `karaskel` and stripping `|furigana` suffixes.
+#[allow(clippy::too_many_lines)]
 fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out: &mut String) {
     if target_syl_i == 0 {
         out.push_str(stripped);
@@ -3625,8 +3809,28 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
     let bytes = raw_line.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
-    let mut cur_syl = 0usize;
-    let mut found = false;
+    let mut logical_syl = 0usize;
+    let mut in_k_seg = false;
+    let mut seg_buf = String::with_capacity(32);
+    let mut seg_plain = String::with_capacity(32);
+    let mut saw_pipe = false;
+
+    let mut finalize_seg =
+        |logical_syl: &mut usize, seg_buf: &mut String, seg_plain: &mut String| -> bool {
+            let trimmed = seg_plain.trim();
+            let is_hash = *logical_syl > 0 && (trimmed == "#" || trimmed == "＃");
+            if !is_hash {
+                *logical_syl += 1;
+                if *logical_syl == target_syl_i {
+                    out.push_str(seg_buf);
+                    return true;
+                }
+            }
+            seg_buf.clear();
+            seg_plain.clear();
+            false
+        };
+
     while pos < len {
         if bytes[pos] == b'{' {
             if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
@@ -3635,40 +3839,51 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
                 let mut wrote_brace = false;
                 for part in block.split('\\').skip(1) {
                     if is_k_tag_prefix(part) {
-                        cur_syl += 1;
-                        if cur_syl > target_syl_i {
-                            if wrote_brace {
-                                out.push('}');
-                            }
+                        if in_k_seg && finalize_seg(&mut logical_syl, &mut seg_buf, &mut seg_plain)
+                        {
                             return;
                         }
+                        if wrote_brace {
+                            seg_buf.push('}');
+                            wrote_brace = false;
+                        }
+                        if in_k_seg {
+                            seg_buf.clear();
+                            seg_plain.clear();
+                        }
+                        in_k_seg = true;
+                        saw_pipe = false;
                         continue;
                     }
                     if part.starts_with('-') {
                         continue;
                     }
-                    let include_tag = cur_syl == target_syl_i
-                        || (cur_syl == 0 && target_syl_i == 1 && block_has_k);
-                    if include_tag {
-                        found = true;
+                    if in_k_seg || (logical_syl == 0 && target_syl_i == 1 && block_has_k) {
                         if !wrote_brace {
-                            out.push('{');
+                            seg_buf.push('{');
                             wrote_brace = true;
                         }
-                        out.push('\\');
-                        out.push_str(part);
+                        seg_buf.push('\\');
+                        seg_buf.push_str(part);
                     }
                 }
                 if wrote_brace {
-                    out.push('}');
+                    seg_buf.push('}');
                 }
                 pos += rel_close + 2;
                 continue;
             }
             // Unclosed `{`: treat the remainder as literal text instead of looping forever.
-            if cur_syl == target_syl_i {
-                found = true;
-                out.push_str(&raw_line[pos..]);
+            if in_k_seg {
+                let rem = &raw_line[pos..];
+                seg_plain.push_str(rem);
+                if !saw_pipe {
+                    if let Some(pipe_idx) = rem.find('|') {
+                        seg_buf.push_str(&rem[..pipe_idx]);
+                    } else {
+                        seg_buf.push_str(rem);
+                    }
+                }
             }
             break;
         }
@@ -3676,15 +3891,25 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
             .iter()
             .position(|&c| c == b'{')
             .map_or(len, |r| pos + r);
-        if cur_syl == target_syl_i {
-            found = true;
-            out.push_str(&raw_line[pos..next_open]);
+        if in_k_seg {
+            let chunk = &raw_line[pos..next_open];
+            seg_plain.push_str(chunk);
+            if !saw_pipe {
+                if let Some(pipe_idx) = chunk.find('|') {
+                    seg_buf.push_str(&chunk[..pipe_idx]);
+                    saw_pipe = true;
+                } else {
+                    seg_buf.push_str(chunk);
+                }
+            }
         }
         pos = next_open;
     }
-    if !found {
-        out.push_str(stripped);
+
+    if in_k_seg && finalize_seg(&mut logical_syl, &mut seg_buf, &mut seg_plain) {
+        return;
     }
+    out.push_str(stripped);
 }
 
 #[inline]

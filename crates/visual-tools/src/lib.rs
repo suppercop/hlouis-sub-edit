@@ -92,21 +92,49 @@ pub struct CoordTransform {
     pub video_h: f64,
     /// Top-left of the rendered video rect inside the viewport (includes letterbox + pan).
     pub viewport_offset: Vec2,
-    /// Display zoom factor (screen pixels per video pixel).
+    /// Horizontal display zoom factor (screen pixels per video pixel).
     pub zoom: f64,
+    /// Vertical display zoom factor (screen pixels per video pixel).
+    pub zoom_y: f64,
 }
 
 impl CoordTransform {
+    /// Creates an isotropic coordinate transform with `play_res == (w, h)` and zero offset.
+    #[inline]
+    #[must_use]
+    pub const fn new(w: f64, h: f64, zoom: f64) -> Self {
+        Self {
+            play_res_x: w,
+            play_res_y: h,
+            video_w: w,
+            video_h: h,
+            viewport_offset: Vec2::new(0.0, 0.0),
+            zoom,
+            zoom_y: zoom,
+        }
+    }
+
+    /// Sets independent horizontal and vertical display zoom factors (for non-1:1 SAR,
+    /// aspect overrides, or 90/270 rotations).
+    #[inline]
+    #[must_use]
+    pub const fn with_zoom_xy(mut self, zoom_x: f64, zoom_y: f64) -> Self {
+        self.zoom = zoom_x;
+        self.zoom_y = zoom_y;
+        self
+    }
+
     /// Converts a script-space coordinate to screen pixels.
     #[inline]
     #[must_use]
     pub fn script_to_screen(&self, p: Vec2) -> Vec2 {
-        let z = self.zoom.max(1e-6);
+        let zx = self.zoom.max(1e-6);
+        let zy = self.zoom_y.max(1e-6);
         let sx =
-            self.viewport_offset.x + p.x * (self.video_w.max(1.0) * z / self.play_res_x.max(1.0));
+            self.viewport_offset.x + p.x * (self.video_w.max(1.0) * zx / self.play_res_x.max(1.0));
         let sy =
-            self.viewport_offset.y + p.y * (self.video_h.max(1.0) * z / self.play_res_y.max(1.0));
-        if (sx + sy + self.zoom).is_finite() {
+            self.viewport_offset.y + p.y * (self.video_h.max(1.0) * zy / self.play_res_y.max(1.0));
+        if (sx + sy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(sx, sy)
         } else {
             self.script_to_screen_sanitized(p)
@@ -139,8 +167,13 @@ impl CoordTransform {
         } else {
             1.0
         };
-        let z = if self.zoom.is_finite() {
+        let zx = if self.zoom.is_finite() {
             self.zoom.max(1e-6)
+        } else {
+            1.0
+        };
+        let zy = if self.zoom_y.is_finite() {
+            self.zoom_y.max(1e-6)
         } else {
             1.0
         };
@@ -154,19 +187,20 @@ impl CoordTransform {
         } else {
             0.0
         };
-        Vec2::new(ox + p.x * (vw * z / rx), oy + p.y * (vh * z / ry))
+        Vec2::new(ox + p.x * (vw * zx / rx), oy + p.y * (vh * zy / ry))
     }
 
     /// Converts a screen pixel coordinate to script coordinates.
     #[inline]
     #[must_use]
     pub fn screen_to_script(&self, p: Vec2) -> Vec2 {
-        let z = self.zoom.max(1e-6);
+        let zx = self.zoom.max(1e-6);
+        let zy = self.zoom_y.max(1e-6);
         let sx = (p.x - self.viewport_offset.x)
-            * (self.play_res_x.max(1.0) / (self.video_w.max(1.0) * z));
+            * (self.play_res_x.max(1.0) / (self.video_w.max(1.0) * zx));
         let sy = (p.y - self.viewport_offset.y)
-            * (self.play_res_y.max(1.0) / (self.video_h.max(1.0) * z));
-        if (sx + sy + self.zoom).is_finite() {
+            * (self.play_res_y.max(1.0) / (self.video_h.max(1.0) * zy));
+        if (sx + sy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(sx, sy)
         } else {
             self.screen_to_script_sanitized(p)
@@ -179,8 +213,13 @@ impl CoordTransform {
         if !p.x.is_finite() || !p.y.is_finite() {
             return Vec2::new(0.0, 0.0);
         }
-        let z = if self.zoom.is_finite() {
+        let zx = if self.zoom.is_finite() {
             self.zoom.max(1e-6)
+        } else {
+            1.0
+        };
+        let zy = if self.zoom_y.is_finite() {
+            self.zoom_y.max(1e-6)
         } else {
             1.0
         };
@@ -214,17 +253,18 @@ impl CoordTransform {
         } else {
             0.0
         };
-        Vec2::new((p.x - ox) * (rx / (vw * z)), (p.y - oy) * (ry / (vh * z)))
+        Vec2::new((p.x - ox) * (rx / (vw * zx)), (p.y - oy) * (ry / (vh * zy)))
     }
 
     /// Converts a screen pixel coordinate to video pixels (for Cross tool readout).
     #[inline]
     #[must_use]
     pub fn screen_to_video(&self, p: Vec2) -> Vec2 {
-        let inv_z = 1.0 / self.zoom.max(1e-6);
-        let vx = (p.x - self.viewport_offset.x) * inv_z;
-        let vy = (p.y - self.viewport_offset.y) * inv_z;
-        if (vx + vy + self.zoom).is_finite() {
+        let izx = 1.0 / self.zoom.max(1e-6);
+        let izy = 1.0 / self.zoom_y.max(1e-6);
+        let vx = (p.x - self.viewport_offset.x) * izx;
+        let vy = (p.y - self.viewport_offset.y) * izy;
+        if (vx + vy + self.zoom + self.zoom_y).is_finite() {
             Vec2::new(vx, vy)
         } else {
             self.screen_to_video_sanitized(p)
@@ -237,9 +277,15 @@ impl CoordTransform {
         if !p.x.is_finite() || !p.y.is_finite() {
             return Vec2::new(0.0, 0.0);
         }
-        let inv_z = 1.0
+        let izx = 1.0
             / if self.zoom.is_finite() {
                 self.zoom.max(1e-6)
+            } else {
+                1.0
+            };
+        let izy = 1.0
+            / if self.zoom_y.is_finite() {
+                self.zoom_y.max(1e-6)
             } else {
                 1.0
             };
@@ -253,7 +299,7 @@ impl CoordTransform {
         } else {
             0.0
         };
-        Vec2::new((p.x - ox) * inv_z, (p.y - oy) * inv_z)
+        Vec2::new((p.x - ox) * izx, (p.y - oy) * izy)
     }
 }
 
@@ -583,11 +629,19 @@ pub fn build_multi_line_drag_command(
     selected_events: &[(usize, &AssEvent, Vec2)],
     delta: Vec2,
 ) -> EditCommand {
+    if !delta.x.is_finite() || !delta.y.is_finite() {
+        return EditCommand::Batch(Vec::new());
+    }
     let mut cmds = Vec::with_capacity(selected_events.len());
     let mut tag_buf = String::with_capacity(32);
     for &(line_idx, ev, initial_pos) in selected_events {
-        let nx = round_2dec(initial_pos.x + delta.x);
-        let ny = round_2dec(initial_pos.y + delta.y);
+        let raw_x = initial_pos.x + delta.x;
+        let raw_y = initial_pos.y + delta.y;
+        if !raw_x.is_finite() || !raw_y.is_finite() {
+            continue;
+        }
+        let nx = round_2dec(raw_x);
+        let ny = round_2dec(raw_y);
         tag_buf.clear();
         let _ = write!(tag_buf, "\\pos({nx},{ny})");
         let after = upsert_leading_tag(ev.text(), "pos", &tag_buf);
@@ -634,7 +688,7 @@ pub fn interpolate_move_pos(mv: &MoveTag, rel_ms: i64, line_dur_ms: i64) -> Vec2
     } else {
         #[allow(clippy::cast_precision_loss)]
         {
-            (rel_ms - t1) as f64 / (t2 - t1) as f64
+            (rel_ms as f64 - t1 as f64) / (t2 as f64 - t1 as f64)
         }
     };
     Vec2::new(
@@ -666,13 +720,26 @@ pub fn drag_move_tag(
     delta: Vec2,
     mods: Modifiers,
 ) -> Option<EditCommand> {
+    if !delta.x.is_finite() || !delta.y.is_finite() {
+        return None;
+    }
     let (abs_start, abs_end, mut mv) = parse_move_tag_with_span(event.text())?;
     if mods.shift {
-        mv.p2.x = round_2dec(mv.p2.x + delta.x);
-        mv.p2.y = round_2dec(mv.p2.y + delta.y);
+        let nx = mv.p2.x + delta.x;
+        let ny = mv.p2.y + delta.y;
+        if !nx.is_finite() || !ny.is_finite() {
+            return None;
+        }
+        mv.p2.x = round_2dec(nx);
+        mv.p2.y = round_2dec(ny);
     } else {
-        mv.p1.x = round_2dec(mv.p1.x + delta.x);
-        mv.p1.y = round_2dec(mv.p1.y + delta.y);
+        let nx = mv.p1.x + delta.x;
+        let ny = mv.p1.y + delta.y;
+        if !nx.is_finite() || !ny.is_finite() {
+            return None;
+        }
+        mv.p1.x = round_2dec(nx);
+        mv.p1.y = round_2dec(ny);
     }
     let mut tag = String::with_capacity(48);
     if let (Some(t1), Some(t2)) = (mv.t1, mv.t2) {
@@ -855,6 +922,7 @@ mod tests {
             video_h: 1080.0,
             viewport_offset: Vec2::new(10.0, 20.0),
             zoom: 0.5,
+            zoom_y: 0.5,
         };
         let s = tf.script_to_screen(Vec2::new(100.0, 200.0));
         assert_eq!(s, Vec2::new(60.0, 120.0));
@@ -938,6 +1006,7 @@ mod tests {
             video_h: 1080.0,
             viewport_offset: Vec2::new(10.0, 20.0),
             zoom: f64::NAN,
+            zoom_y: f64::NAN,
         };
         let p = Vec2::new(100.0, 200.0);
         assert_eq!(tf.script_to_screen(p), tf.script_to_screen_sanitized(p));
@@ -1167,5 +1236,48 @@ mod tests {
         let mut buf = String::new();
         format_move_tag_into(&mv_timed, &mut buf);
         assert_eq!(buf, r"\move(100,100,300,100,250,750)");
+    }
+
+    #[test]
+    fn w14_guards_non_finite_drag_delta_and_anisotropic_coord_transform() {
+        let ev_pos = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r"{\pos(100,200)}Hi");
+        let sel = [(0usize, &ev_pos, Vec2::new(100.0, 200.0))];
+        assert_eq!(
+            build_multi_line_drag_command(&sel, Vec2::new(f64::NAN, 5.0)),
+            EditCommand::Batch(Vec::new()),
+            "NaN delta.x must emit empty Batch"
+        );
+        assert_eq!(
+            build_multi_line_drag_command(&sel, Vec2::new(5.0, f64::INFINITY)),
+            EditCommand::Batch(Vec::new()),
+            "Inf delta.y must emit empty Batch"
+        );
+        let ev_move = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\move(10,20,30,40)}Hi",
+        );
+        let mods = Modifiers {
+            shift: true,
+            ctrl: false,
+            alt: false,
+        };
+        assert!(
+            drag_move_tag(0, &ev_move, Vec2::new(f64::NAN, 1.0), mods).is_none(),
+            "NaN delta in drag_move_tag must return None"
+        );
+
+        let ct_iso = CoordTransform::new(1920.0, 1080.0, 2.0);
+        assert!((ct_iso.zoom - 2.0).abs() < 1e-12);
+        assert!((ct_iso.zoom_y - 2.0).abs() < 1e-12);
+
+        let mut ct = CoordTransform::new(1280.0, 720.0, 1.0).with_zoom_xy(2.0, 1.5);
+        ct.viewport_offset = Vec2::new(10.0, 20.0);
+        let p = Vec2::new(320.0, 180.0);
+        let scr = ct.script_to_screen(p);
+        assert!((scr.x - (10.0 + 320.0 * 2.0)).abs() < 1e-9);
+        assert!((scr.y - (20.0 + 180.0 * 1.5)).abs() < 1e-9);
+        let back = ct.screen_to_script(scr);
+        assert!((back.x - p.x).abs() < 1e-9 && (back.y - p.y).abs() < 1e-9);
     }
 }

@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{AssEvent, EditCommand, KaraokeKind};
+use ass_core::{AssEvent, AssTime, EditCommand, EventTimeChange, KaraokeKind};
 use ass_tools::karaoke::rebuild_karaoke_line_into;
 use ass_tools::{KaraokeSyllable, merge_syllables, parse_karaoke_syllables, split_syllable};
 use thiserror::Error;
@@ -316,13 +316,18 @@ impl KaraokeTimingController {
         }
 
         if delta_ms != 0 {
+            let mut t = final_ms;
             for j in (b + 1)..=syl_len {
-                let next_ms = self.boundaries_ms[j].saturating_add(delta_ms);
-                self.boundaries_ms[j] = next_ms;
-                if self.syllables[j - 1].kind == Some(KaraokeKind::Kt) {
-                    let abs_cs = ms_diff_to_cs(next_ms - self.line_start_ms);
-                    self.syllables[j - 1].set_duration_cs(abs_cs);
+                let syl = &mut self.syllables[j - 1];
+                if syl.kind == Some(KaraokeKind::Kt) {
+                    let next_ms = self.boundaries_ms[j].saturating_add(delta_ms);
+                    let abs_cs = ms_diff_to_cs(next_ms.saturating_sub(self.line_start_ms));
+                    syl.set_duration_cs(abs_cs);
+                    t = self.line_start_ms.saturating_add(i64::from(abs_cs) * 10);
+                } else {
+                    t = t.saturating_add(i64::from(syl.duration_cs) * 10);
                 }
+                self.boundaries_ms[j] = t;
             }
         }
         self.dirty = true;
@@ -567,8 +572,8 @@ impl KaraokeTimingController {
         Some((self.boundaries_ms[index], self.boundaries_ms[index + 1]))
     }
 
-    /// Rebuilds the ASS event text and returns an atomic [`EditCommand::ModifyEventText`] if
-    /// changed.
+    /// Rebuilds the ASS event text and returns an atomic [`EditCommand`] if changed,
+    /// widening `event.end` cleanly when syllable boundaries extend past the original line end.
     #[must_use]
     pub fn commit(&mut self, original_text: &str) -> Option<EditCommand> {
         let mut new_text = String::with_capacity(
@@ -579,14 +584,41 @@ impl KaraokeTimingController {
         );
         rebuild_karaoke_line_into(&self.syllables, &mut new_text);
         self.dirty = false;
-        if new_text == original_text {
-            return None;
-        }
-        Some(EditCommand::ModifyEventText {
+
+        let final_end_ms = self
+            .boundaries_ms
+            .last()
+            .copied()
+            .unwrap_or(self.line_end_ms);
+        let start_t =
+            AssTime::from_ms_rounded(u64::try_from(self.line_start_ms.max(0)).unwrap_or(0));
+        let old_end_t =
+            AssTime::from_ms_rounded(u64::try_from(self.line_end_ms.max(0)).unwrap_or(0));
+        let new_end_t = AssTime::from_ms_rounded(u64::try_from(final_end_ms.max(0)).unwrap_or(0));
+        let widen_end = final_end_ms > self.line_end_ms && new_end_t > old_end_t;
+
+        let text_cmd = (new_text != original_text).then(|| EditCommand::ModifyEventText {
             index: self.line_index,
             before: original_text.to_owned(),
             after: new_text,
-        })
+        });
+
+        if widen_end {
+            self.line_end_ms = new_end_t.as_ms().cast_signed();
+            let time_cmd = EditCommand::ModifyEventTime(EventTimeChange {
+                index: self.line_index,
+                before_start: start_t,
+                before_end: old_end_t,
+                after_start: start_t,
+                after_end: new_end_t,
+            });
+            match text_cmd {
+                Some(tc) => Some(EditCommand::Batch(vec![tc, time_cmd])),
+                None => Some(time_cmd),
+            }
+        } else {
+            text_cmd
+        }
     }
 
     /// Whether uncommitted karaoke edits exist.
@@ -939,5 +971,48 @@ mod tests {
         assert_eq!(ctrl.syllable(2).expect("s2").duration_cs, 50);
         assert_matches_full_rebuild(&ctrl);
         ctrl.end_drag_boundary();
+    }
+
+    #[test]
+    fn w14_p2_146_shift_drag_across_kt_and_commit_widens_end() {
+        // 1) Negative Shift-drag across `\kt` clamping below line_start_ms keeps running cursor
+        //    identical to `rebuild_boundaries()`.
+        let ev = AssEvent::dialogue(
+            AssTime::from_cs(100), // 1000 ms
+            AssTime::from_cs(160), // 1600 ms
+            r"{\k40}a{\kt20}b{\k40}c",
+        );
+        let mut ctrl = KaraokeTimingController::from_event(0, &ev);
+        assert_eq!(ctrl.boundaries_ms(), &[1000, 1400, 1200, 1600]);
+        ctrl.begin_drag_boundary(1).expect("begin 1");
+        assert_eq!(
+            ctrl.update_drag_boundary_shift(1100, &[], 0, true, true),
+            Some(1100)
+        );
+        assert_eq!(ctrl.boundaries_ms(), &[1000, 1100, 1000, 1400]);
+        assert_eq!(ctrl.syllable(0).expect("s0").duration_cs, 10);
+        assert_eq!(ctrl.syllable(1).expect("s1").duration_cs, 0);
+        assert_eq!(ctrl.syllable(2).expect("s2").duration_cs, 40);
+        assert_matches_full_rebuild(&ctrl);
+
+        // 2) Positive Shift-drag pushing final boundary past original `event.end` widens end on commit().
+        assert_eq!(
+            ctrl.update_drag_boundary_shift(1700, &[], 0, true, true),
+            Some(1700)
+        );
+        ctrl.end_drag_boundary();
+        assert_matches_full_rebuild(&ctrl);
+        let final_end = *ctrl.boundaries_ms().last().expect("last boundary");
+        assert!(final_end > 1600);
+        let mut script = ass_core::ScriptFile::new_default();
+        script.ensure_events_section_mut().push_event(ev.clone());
+        let cmd = ctrl.commit(ev.text()).expect("commit");
+        cmd.apply(&mut script).expect("apply commit");
+        let updated = script
+            .events_section()
+            .expect("ev")
+            .get_event(0)
+            .expect("e0");
+        assert_eq!(updated.end().as_ms().cast_signed(), final_end);
     }
 }

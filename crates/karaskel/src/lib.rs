@@ -696,7 +696,12 @@ pub fn preprocess_script_into(
     out.clear();
     out.meta = collect_head(script, None);
 
-    let styles: Vec<&AssStyle> = script.styles().collect();
+    let mut styles: Vec<&AssStyle> = script.styles().collect();
+    let default_style;
+    if styles.is_empty() {
+        default_style = AssStyle::default();
+        styles.push(&default_style);
+    }
     if generate_furigana {
         out.furi_style_for.reserve(styles.len());
         for st in &styles {
@@ -705,14 +710,13 @@ pub fn preprocess_script_into(
         }
     }
 
-    // Reserve flat arenas once based on event count.
+    // Reserve flat arenas once based on event count without over-allocating for plain scripts.
     let ev_count = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
     out.lines.reserve(ev_count);
-    out.syllables.reserve(ev_count * 21);
-    out.highlights.reserve(ev_count * 16);
-    out.text_arena.reserve(ev_count * 48);
+    out.syllables.reserve(ev_count);
+    out.text_arena.reserve(ev_count.saturating_mul(16));
 
     if out.metric_cache.len() < styles.len() {
         out.metric_cache
@@ -732,21 +736,16 @@ pub fn preprocess_script_into(
             continue;
         }
         let ev_style = ev.style();
-        let st_idx = if last_st_idx.is_some() && last_style_name.eq_ignore_ascii_case(ev_style) {
-            last_st_idx
+        let st_idx = if let Some(cached) = last_st_idx
+            && last_style_name.eq_ignore_ascii_case(ev_style)
+        {
+            cached
         } else {
-            let found = find_style_ascii_ci(&styles, ev_style).or(if styles.is_empty() {
-                None
-            } else {
-                Some(0)
-            });
+            let found = find_style_ascii_ci(&styles, ev_style).unwrap_or(0);
             last_style_name.clear();
             last_style_name.push_str(ev_style);
-            last_st_idx = found;
+            last_st_idx = Some(found);
             found
-        };
-        let Some(st_idx) = st_idx else {
-            continue;
         };
         let style = styles[st_idx];
         let furi_style = if generate_furigana {
@@ -2242,5 +2241,24 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\-lead\\k30} a{\\-furi_fx\\k
         assert_eq!(out2.syllable_fx(&syls2[2]), "furi_fx");
         assert_eq!(out2.syllable_highlights(&syls2[2]).len(), 2);
         assert_eq!(out2.syllable_furigana(&syls2[2]).len(), 1);
+    }
+
+    #[test]
+    fn w14_empty_styles_seeds_default_and_preprocesses_dialogue() {
+        let raw = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}Hel{\\k50}lo
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+        assert_eq!(out.metric_cache.len(), 1);
+        assert_eq!(out.lines.len(), 1);
+        assert_eq!(out.line_text(&out.lines[0]), "Hello");
+        assert_eq!(out.line_syllables(&out.lines[0]).len(), 3);
     }
 }

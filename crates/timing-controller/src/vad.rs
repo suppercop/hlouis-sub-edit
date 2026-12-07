@@ -705,6 +705,7 @@ impl AsyncVadCache {
         sample_rate: u32,
         cfg: VadConfig,
     ) {
+        let cfg = cfg.sanitized();
         if self.active_key.as_deref() == Some(key.as_str()) && self.active_cfg == Some(cfg) {
             return;
         }
@@ -738,6 +739,7 @@ impl AsyncVadCache {
         sample_rate: u32,
         cfg: VadConfig,
     ) {
+        let cfg = cfg.sanitized();
         if self.active_key.as_deref() == Some(key.as_str()) && self.active_cfg == Some(cfg) {
             return;
         }
@@ -1036,5 +1038,49 @@ mod tests {
                 base[0]
             );
         }
+    }
+
+    #[test]
+    fn w14_async_vad_cache_sanitizes_nan_config_before_dedup() {
+        let mut cache = AsyncVadCache::new();
+        let samples = synth_speech_signal(800, 16_000, &[(200, 500)], 0.005);
+        let nan_cfg = VadConfig {
+            energy_margin_db: f32::NAN,
+            min_energy_db: f32::INFINITY,
+            max_spectral_flatness: f32::NAN,
+            max_zcr: f32::NEG_INFINITY,
+            ..VadConfig::default()
+        };
+        cache.request_f32("k1".to_owned(), samples.clone(), 16_000, nan_cfg);
+        assert_eq!(cache.active_cfg, Some(nan_cfg.sanitized()));
+        assert_eq!(cache.epoch, 1);
+        // Repeated request with identical NaN config must dedup (`epoch` unchanged, no re-spawn).
+        cache.request_f32("k1".to_owned(), samples.clone(), 16_000, nan_cfg);
+        assert_eq!(cache.epoch, 1);
+        let mut ready_f32 = false;
+        for _ in 0..200 {
+            if cache.poll() {
+                ready_f32 = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(ready_f32 && cache.segments().is_some());
+
+        let samples_i16: Vec<i16> = samples
+            .iter()
+            .map(|&v| (v * 32767.0).clamp(-32768.0, 32767.0) as i16)
+            .collect();
+        cache.request_i16("k2".to_owned(), samples_i16.clone(), 16_000, nan_cfg);
+        let ep2 = cache.epoch;
+        cache.request_i16("k2".to_owned(), samples_i16, 16_000, nan_cfg);
+        assert_eq!(cache.epoch, ep2, "repeated i16 NaN config must dedup");
+        for _ in 0..200 {
+            if cache.poll() && cache.segments().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("expected async i16 VAD result for k2");
     }
 }

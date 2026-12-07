@@ -2085,13 +2085,65 @@ fn collect_defined_functions<'a>(code: &'a str, out: &mut HashSet<&'a str>) {
                     i = k;
                 }
             } else {
-                // Check `ident = ...` (global or local closure assignment).
+                // Check `ident = ...` or `ident, ident2, ... = ...` (single or multi-target
+                // assignment, global or local closure).
                 let mut k = i;
                 while k < len && bytes[k].is_ascii_whitespace() {
                     k += 1;
                 }
                 if k < len && bytes[k] == b'=' && (k + 1 >= len || bytes[k + 1] != b'=') {
                     out.insert(ident);
+                } else if k < len && bytes[k] == b',' {
+                    // Look ahead across `, ident` chains without allocating; commit all LHS
+                    // targets only if the chain terminates at a single `=`.
+                    let comma_start = k;
+                    let mut valid_chain = true;
+                    while k < len && bytes[k] == b',' {
+                        k += 1;
+                        while k < len && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < len && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+                            while k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_')
+                            {
+                                k += 1;
+                            }
+                            while k < len && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                        } else {
+                            valid_chain = false;
+                            break;
+                        }
+                    }
+                    if valid_chain
+                        && k < len
+                        && bytes[k] == b'='
+                        && (k + 1 >= len || bytes[k + 1] != b'=')
+                    {
+                        out.insert(ident);
+                        let mut p = comma_start;
+                        while p < k {
+                            if bytes[p] == b',' {
+                                p += 1;
+                                while p < k && bytes[p].is_ascii_whitespace() {
+                                    p += 1;
+                                }
+                                let s2 = p;
+                                while p < k
+                                    && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_')
+                                {
+                                    p += 1;
+                                }
+                                if p > s2 {
+                                    out.insert(&code[s2..p]);
+                                }
+                            } else {
+                                p += 1;
+                            }
+                        }
+                        i = k + 1;
+                    }
                 }
             }
             continue;
@@ -3085,6 +3137,24 @@ mod tests {
         assert!(
             lua_diags.is_empty(),
             "expected zero warnings for until() and for-loop var call: {lua_diags:?}"
+        );
+    }
+
+    #[test]
+    fn w14_multi_target_lua_assignments_record_all_lhs_identifiers() {
+        let s = script_from_events(&[
+            (
+                "Comment",
+                "code once",
+                "a, b = 10, 20; function make_sum() local f, g = function() return a end, function() return b end; return f() + g() end",
+            ),
+            ("Comment", "template syl noblank", "!make_sum()!"),
+            ("Dialogue", "karaoke", r"{\k50}hi"),
+        ]);
+        let diags = lint_script(&s);
+        assert!(
+            diags.is_empty(),
+            "multi-target assignments should satisfy declared globals/functions: {diags:?}"
         );
     }
 }

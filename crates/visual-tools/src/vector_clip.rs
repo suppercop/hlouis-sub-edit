@@ -1114,14 +1114,28 @@ fn push_space_i32_buf(buf: &mut [u8; 256], mut blen: usize, n: i32) -> usize {
 }
 
 #[inline]
-#[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
+#[allow(clippy::cast_possible_truncation)]
 fn round_i32(v: f64) -> i32 {
-    // Fast path for exact integer coordinates (avoids CRT `round()` call on x86_64 MSVC).
-    let t = v as i32;
-    if f64::from(t) == v {
-        return t;
+    if (-1_000_000.0..=1_000_000.0).contains(&v) {
+        // Exact round-half-away-from-zero without CRT/libm `round()` call;
+        // `v - f64::from(t)` is rounding-error-free by Sterbenz's lemma for |v| <= 1e6.
+        let t = v as i32;
+        let frac = v - f64::from(t);
+        return t + i32::from(frac >= 0.5) - i32::from(frac <= -0.5);
     }
-    v.round() as i32
+    round_i32_edge(v)
+}
+
+#[cold]
+#[inline(never)]
+fn round_i32_edge(v: f64) -> i32 {
+    if !v.is_finite() {
+        0
+    } else if v < 0.0 {
+        -1_000_000
+    } else {
+        1_000_000
+    }
 }
 
 #[inline]
@@ -1358,8 +1372,8 @@ mod tests {
                     let _ = write!(
                         out,
                         "m {} {}",
-                        v.pos.x.round() as i32,
-                        v.pos.y.round() as i32
+                        super::round_i32(v.pos.x),
+                        super::round_i32(v.pos.y)
                     );
                     last_cmd = 'm';
                     i += 1;
@@ -1375,8 +1389,8 @@ mod tests {
                     let _ = write!(
                         out,
                         " {} {}",
-                        v.pos.x.round() as i32,
-                        v.pos.y.round() as i32
+                        super::round_i32(v.pos.x),
+                        super::round_i32(v.pos.y)
                     );
                     i += 1;
                 }
@@ -1397,12 +1411,12 @@ mod tests {
                     let _ = write!(
                         out,
                         " {} {} {} {} {} {}",
-                        v.pos.x.round() as i32,
-                        v.pos.y.round() as i32,
-                        c2.x.round() as i32,
-                        c2.y.round() as i32,
-                        end.x.round() as i32,
-                        end.y.round() as i32,
+                        super::round_i32(v.pos.x),
+                        super::round_i32(v.pos.y),
+                        super::round_i32(c2.x),
+                        super::round_i32(c2.y),
+                        super::round_i32(end.x),
+                        super::round_i32(end.y),
                     );
                     i += 3;
                 }
@@ -1417,8 +1431,8 @@ mod tests {
                     let _ = write!(
                         out,
                         " {} {}",
-                        v.pos.x.round() as i32,
-                        v.pos.y.round() as i32
+                        super::round_i32(v.pos.x),
+                        super::round_i32(v.pos.y)
                     );
                     i += 1;
                 }
@@ -1433,8 +1447,8 @@ mod tests {
                     let _ = write!(
                         out,
                         " {} {}",
-                        v.pos.x.round() as i32,
-                        v.pos.y.round() as i32
+                        super::round_i32(v.pos.x),
+                        super::round_i32(v.pos.y)
                     );
                     i += 1;
                 }

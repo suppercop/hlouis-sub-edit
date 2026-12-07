@@ -333,7 +333,9 @@ pub fn check_script(
         } else {
             present(last)?
         };
-        if !on_first && !on_last {
+        let before_first = first > 0 && present(first - 1)?;
+        let after_last = last < last_index && present(last + 1)?;
+        if !on_first && !on_last && !before_first && !after_last {
             let on_mid = if last > first + 1 {
                 present(first + (last - first) / 2)?
             } else {
@@ -349,13 +351,13 @@ pub fn check_script(
         if !on_first {
             bad.push(Mismatch::MissingOnFirst);
         }
-        if first > 0 && present(first - 1)? {
+        if before_first {
             bad.push(Mismatch::PresentBeforeFirst);
         }
         if !on_last {
             bad.push(Mismatch::MissingOnLast);
         }
-        if last < last_index && present(last + 1)? {
+        if after_last {
             bad.push(Mismatch::PresentAfterLast);
         }
         if !bad.is_empty() {

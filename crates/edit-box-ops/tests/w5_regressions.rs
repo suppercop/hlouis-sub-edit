@@ -127,3 +127,42 @@ fn equivalence_set_color_and_ops_edge_cases() {
         "&H123456&"
     );
 }
+
+#[test]
+fn w14_selection_offsets_paren_tags_t_recursion_and_case3_adjacent_block() {
+    // 1) Unbalanced `(` in non-`\t` tag (`\fnFont(`) ends at next `\`.
+    let paren_line = r"{\fnFont(Name\b1}Hello";
+    assert!(effective_state_at(paren_line, "Default", &[], paren_line.len()).bold);
+
+    // 2) `toggle_bold` recurses into `\t(...)` so toggle off adds `\b0` and second press removes `\b0`.
+    let t_line = r"{\t(0,500,\b1)}Hello";
+    let t_hello = t_line.find("Hello").expect("Hello");
+    let t1 = toggle_bold(t_line, TextSelection::caret(t_hello), "Default", &[]);
+    assert_eq!(t1.text, r"{\t(0,500,\b1)\b0}Hello");
+    let t2 = toggle_bold(&t1.text, t1.selection, "Default", &[]);
+    assert_eq!(t2.text, t_line);
+
+    // 3) Shrinking `start_edit` AND shrinking `end_edit` track non-empty selection boundaries cleanly.
+    let shrink_line = r"Hi {\b1\an8}Hello{\b0\an5} world";
+    // Selection spans from inside start block (index 5 = `\b1|`) to after end block (index 26 = `\an5}|`).
+    let s1 = toggle_bold(
+        shrink_line,
+        TextSelection { start: 5, end: 26 },
+        "Default",
+        &[],
+    );
+    assert_eq!(s1.text, r"Hi {\an8}Hello{\an5} world");
+    assert_eq!(s1.selection, TextSelection { start: 9, end: 20 });
+
+    // 4) `set_alignment` adjusts non-empty selection safely on shrinking duplicate block.
+    let an_shrink = r"{\an12\an34}Hello";
+    let al = set_alignment(an_shrink, TextSelection { start: 3, end: 17 }, 8).expect("an8");
+    assert_eq!(al.text, r"{\an8}Hello");
+    assert_eq!(al.selection, TextSelection { start: 5, end: 11 });
+
+    // 5) Caret before `{\b1}` after an earlier block merges into `{\b1}` (Case 3) instead of inserting duplicate `{}`.
+    let adj = r"{\an8}Hello {\b1}world";
+    let b_idx = adj.find(r"{\b1}").expect("b1");
+    let adj_res = toggle_bold(adj, TextSelection::caret(b_idx), "Default", &[]);
+    assert_eq!(adj_res.text, r"{\an8}Hello world");
+}

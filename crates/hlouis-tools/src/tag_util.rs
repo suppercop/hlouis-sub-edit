@@ -19,27 +19,36 @@ pub(crate) fn sorted_unique_valid_rows(script: &ScriptFile, selected_rows: &[usi
     rows
 }
 
-/// Inserts `tags` (e.g. `\\fad(100,100)`) inside the leading `{...}` block when one starts at byte 0,
-/// otherwise prepends `{<tags>}` before `text`.
+/// Inserts `tags` (e.g. `\fad(100,100)`) inside the leading `{...}` override block when one
+/// starts with tags (or is empty `{}`), otherwise prepends `{<tags>}` without corrupting
+/// leading `{=...}` extradata prefixes or pure `{comment}` blocks.
 pub(crate) fn inject_leading_tags(text: &str, tags: &str) -> String {
     if tags.is_empty() {
         return text.to_owned();
     }
-    if text.starts_with('{')
-        && let Some(close) = text.find('}')
+    let prefix_len = if text.as_bytes().starts_with(b"{=") {
+        ass_core::extradata::event_extradata_prefix_len(text)
+    } else {
+        0
+    };
+    let (extradata, rest) = text.split_at(prefix_len);
+    if (rest.starts_with("{\\") || rest.starts_with("{}"))
+        && let Some(close) = rest.find('}')
     {
         let mut out = String::with_capacity(text.len() + tags.len());
+        out.push_str(extradata);
         out.push('{');
         out.push_str(tags);
-        out.push_str(&text[1..=close]);
-        out.push_str(&text[close + 1..]);
+        out.push_str(&rest[1..=close]);
+        out.push_str(&rest[close + 1..]);
         return out;
     }
     let mut out = String::with_capacity(text.len() + tags.len() + 2);
+    out.push_str(extradata);
     out.push('{');
     out.push_str(tags);
     out.push('}');
-    out.push_str(text);
+    out.push_str(rest);
     out
 }
 

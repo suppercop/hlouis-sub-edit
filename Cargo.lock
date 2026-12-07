@@ -2663,6 +2663,8 @@ version = "0.1.0"
 dependencies = [
  "ass-core",
  "criterion",
+ "fonts",
+ "fonts-dwrite",
  "karaskel",
  "mlua",
  "template-doctor",

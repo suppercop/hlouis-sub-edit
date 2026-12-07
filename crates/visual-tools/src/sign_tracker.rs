@@ -259,7 +259,12 @@ impl GrayPlane {
 
     #[inline]
     fn sample_bilinear(&self, px: f64, py: f64) -> f64 {
-        if self.width == 0 || self.height == 0 || self.data.is_empty() {
+        if self.width == 0
+            || self.height == 0
+            || self.data.is_empty()
+            || !px.is_finite()
+            || !py.is_finite()
+        {
             return 0.0;
         }
         let max_x = f64::from(self.width - 1);
@@ -472,9 +477,17 @@ fn build_template_grid(pyr: &[GrayPlane; 3], quad: [Vec2; 4]) -> Result<Template
     );
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let cols = (edge_w.round().clamp(10.0, 28.0)) as usize;
+    let cols = if edge_w.is_finite() {
+        edge_w.round().clamp(10.0, 28.0) as usize
+    } else {
+        10
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let rows = (edge_h.round().clamp(10.0, 24.0)) as usize;
+    let rows = if edge_h.is_finite() {
+        edge_h.round().clamp(10.0, 24.0) as usize
+    } else {
+        10
+    };
 
     let total = cols * rows;
     let mut samples = Vec::with_capacity(total);
@@ -684,11 +697,25 @@ impl SignTrackerSession {
         let pred_center = if self.was_occluded {
             self.last_good_center
         } else {
+            let raw_x = self.last_good_center.x + self.velocity.x * pred_weight;
+            let raw_y = self.last_good_center.y + self.velocity.y * pred_weight;
+            let px = if raw_x.is_finite() {
+                raw_x
+            } else if self.last_good_center.x.is_finite() {
+                self.last_good_center.x
+            } else {
+                0.0
+            };
+            let py = if raw_y.is_finite() {
+                raw_y
+            } else if self.last_good_center.y.is_finite() {
+                self.last_good_center.y
+            } else {
+                0.0
+            };
             Vec2::new(
-                (self.last_good_center.x + self.velocity.x * pred_weight)
-                    .clamp(0.0, f64::from(self.width.saturating_sub(1))),
-                (self.last_good_center.y + self.velocity.y * pred_weight)
-                    .clamp(0.0, f64::from(self.height.saturating_sub(1))),
+                px.clamp(0.0, f64::from(self.width.saturating_sub(1))),
+                py.clamp(0.0, f64::from(self.height.saturating_sub(1))),
             )
         };
 
@@ -697,7 +724,11 @@ impl SignTrackerSession {
             self.search_similarity_coarse(pred_center, base_radius, self.last_sim_ab);
 
         if best_sim.2 < f64::from(self.cfg.occluded_threshold) && self.cfg.reacquire_on_occlusion {
-            let wide_radius = (base_radius * 2.5).clamp(64.0, 160.0);
+            let wide_radius = if base_radius.is_finite() {
+                (base_radius * 2.5).clamp(64.0, 160.0)
+            } else {
+                64.0
+            };
             let re_last =
                 self.search_similarity_coarse(self.last_good_center, wide_radius, (1.0, 0.0));
             if re_last.2 > best_sim.2 {
@@ -819,7 +850,9 @@ impl SignTrackerSession {
     }
 
     fn effective_search_radius(&self) -> f64 {
-        if let Some(custom) = self.cfg.search_radius_px {
+        if let Some(custom) = self.cfg.search_radius_px
+            && custom.is_finite()
+        {
             return f64::from(custom.clamp(4.0, 320.0));
         }
         match self.cfg.profile {
@@ -831,7 +864,11 @@ impl SignTrackerSession {
     }
 
     fn effective_velocity_weight(&self) -> f64 {
-        let base = f64::from(self.cfg.velocity_weight.clamp(0.0, 1.0));
+        let base = if self.cfg.velocity_weight.is_finite() {
+            f64::from(self.cfg.velocity_weight.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
         match self.cfg.profile {
             TrackProfile::StaticSign => base * 0.25,
             TrackProfile::SmoothPan | TrackProfile::FadeTolerant => base,
@@ -1484,6 +1521,14 @@ fn map_uv_to_quad(quad: [Vec2; 4], homog: Option<&PlanarHomography>, u: f64, v: 
 }
 
 fn sample_rgba_bilinear(rgba: &[u8], w: u32, h: u32, px: f64, py: f64) -> [u8; 4] {
+    if w == 0
+        || h == 0
+        || rgba.len() < (w as usize) * (h as usize) * 4
+        || !px.is_finite()
+        || !py.is_finite()
+    {
+        return [0, 0, 0, 0];
+    }
     let max_x = f64::from(w - 1);
     let max_y = f64::from(h - 1);
     let cx = px.clamp(0.0, max_x);
@@ -1680,9 +1725,10 @@ pub(crate) fn frame_time_window_cs(
     frame: u32,
     fallback_time_ms: i64,
     frame_times_ms: &[(u32, i64, i64)],
+    frame_times_sorted: bool,
     default_frame_dur_ms: i64,
 ) -> (AssTime, AssTime) {
-    let found = if frame_times_ms.windows(2).all(|w| w[0].0 <= w[1].0) {
+    let found = if frame_times_sorted {
         frame_times_ms
             .binary_search_by_key(&frame, |item| item.0)
             .ok()
@@ -1730,8 +1776,22 @@ pub(crate) fn parse_leading_scalar_tag(text: &str, tag_name: &str) -> Option<f64
     let body = &rest[..close];
     let (s, e) = find_last_tag_span(body, tag_name)?;
     let raw = &body[s + 1..e];
-    let val_str = raw.strip_prefix(tag_name)?.trim();
+    let val_str = if tag_name == "frz" {
+        raw.strip_prefix("frz").or_else(|| raw.strip_prefix("fr"))?
+    } else {
+        raw.strip_prefix(tag_name)?
+    }
+    .trim();
     val_str.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn finite_clamp_i32(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    v.clamp(-1_000_000.0, 1_000_000.0).round() as i32
 }
 
 pub(crate) fn parse_leading_pos_tag(text: &str) -> Option<Vec2> {
@@ -1778,29 +1838,30 @@ where
         scratch.clear();
         let prefix = if inverted { r"\iclip" } else { r"\clip" };
         if axis_aligned {
-            let min_x = tl.x.min(br.x).round();
-            let min_y = tl.y.min(br.y).round();
-            let max_x = tl.x.max(br.x).round();
-            let max_y = tl.y.max(br.y).round();
-            #[allow(clippy::cast_possible_truncation)]
+            let min_x = tl.x.min(br.x);
+            let min_y = tl.y.min(br.y);
+            let max_x = tl.x.max(br.x);
+            let max_y = tl.y.max(br.y);
             let _ = write!(
                 scratch,
                 "{prefix}({},{},{},{})",
-                min_x as i32, min_y as i32, max_x as i32, max_y as i32
+                finite_clamp_i32(min_x),
+                finite_clamp_i32(min_y),
+                finite_clamp_i32(max_x),
+                finite_clamp_i32(max_y)
             );
         } else {
-            #[allow(clippy::cast_possible_truncation)]
             let _ = write!(
                 scratch,
                 "{prefix}(m {} {} l {} {} {} {} {} {})",
-                tl.x.round() as i32,
-                tl.y.round() as i32,
-                tr.x.round() as i32,
-                tr.y.round() as i32,
-                br.x.round() as i32,
-                br.y.round() as i32,
-                bl.x.round() as i32,
-                bl.y.round() as i32,
+                finite_clamp_i32(tl.x),
+                finite_clamp_i32(tl.y),
+                finite_clamp_i32(tr.x),
+                finite_clamp_i32(tr.y),
+                finite_clamp_i32(br.x),
+                finite_clamp_i32(br.y),
+                finite_clamp_i32(bl.x),
+                finite_clamp_i32(bl.y),
             );
         }
         return upsert_leading_tag(text, "clip", scratch);
@@ -1862,7 +1923,6 @@ fn quad_expand(quad: [Vec2; 4], pad: f64) -> [Vec2; 4] {
     out
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn format_mask_line_text(quad: [Vec2; 4], blur: f32, rgb: [u8; 3]) -> String {
     format!(
         r"{{\an7\pos(0,0)\bord0\shad0\blur{:.2}\1c&H{:02X}{:02X}{:02X}&\p1}}m {} {} l {} {} {} {} {} {}",
@@ -1870,14 +1930,14 @@ fn format_mask_line_text(quad: [Vec2; 4], blur: f32, rgb: [u8; 3]) -> String {
         rgb[2],
         rgb[1],
         rgb[0],
-        quad[0].x.round() as i32,
-        quad[0].y.round() as i32,
-        quad[1].x.round() as i32,
-        quad[1].y.round() as i32,
-        quad[2].x.round() as i32,
-        quad[2].y.round() as i32,
-        quad[3].x.round() as i32,
-        quad[3].y.round() as i32,
+        finite_clamp_i32(quad[0].x),
+        finite_clamp_i32(quad[0].y),
+        finite_clamp_i32(quad[1].x),
+        finite_clamp_i32(quad[1].y),
+        finite_clamp_i32(quad[2].x),
+        finite_clamp_i32(quad[2].y),
+        finite_clamp_i32(quad[3].x),
+        finite_clamp_i32(quad[3].y),
     )
 }
 
@@ -1936,22 +1996,36 @@ fn push_mask_events(
     count
 }
 
-fn apply_pose_tags_to_text(
+struct AnchorExportGeom {
+    center: Vec2,
+    homog: Option<PlanarHomography>,
+    half_w: f64,
+    half_h: f64,
+}
+
+struct PoseExportGeom {
+    cur_center: Vec2,
+    cur_homog: Option<PlanarHomography>,
+    persp_tags: Option<crate::perspective::PerspectiveTags>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_pose_tags_to_text_into(
     base_text: &str,
     pose: &TrackedFramePose,
-    anchor_quad_script: [Vec2; 4],
-    pose_quad_script: [Vec2; 4],
-    play_res_y: f64,
+    anchor: &AnchorExportGeom,
+    pose_geom: &PoseExportGeom,
     track_clip: bool,
     scratch: &mut String,
-) -> String {
-    let anc_center = quad_center(anchor_quad_script);
-    let cur_center = quad_center(pose_quad_script);
-    let anc_homog = solve_planar_homography(anchor_quad_script, 1.0, 1.0);
-    let cur_homog = solve_planar_homography(pose_quad_script, 1.0, 1.0);
+    tag_buf: &mut String,
+    tmp_buf: &mut String,
+    out_buf: &mut String,
+) {
+    let anc_center = anchor.center;
+    let cur_center = pose_geom.cur_center;
 
     let map_script_pt = |pt: Vec2| -> Vec2 {
-        if let (Some(ah), Some(ch)) = (anc_homog.as_ref(), cur_homog.as_ref())
+        if let (Some(ah), Some(ch)) = (anchor.homog.as_ref(), pose_geom.cur_homog.as_ref())
             && let Some(uv) = ah.unproject(pt.x, pt.y)
             && let Some(proj) = ch.project(uv.x, uv.y)
         {
@@ -1969,45 +2043,38 @@ fn apply_pose_tags_to_text(
         )
     };
 
-    let mut out = if track_clip {
-        transform_clip_tags_with(base_text, map_script_pt, scratch)
-    } else {
-        base_text.to_owned()
-    };
-
     let base_pos = parse_leading_pos_tag(base_text);
     let orig_scale_x = parse_leading_scalar_tag(base_text, "fscx").unwrap_or(100.0);
     let orig_scale_y = parse_leading_scalar_tag(base_text, "fscy").unwrap_or(100.0);
     let base_frz = parse_leading_scalar_tag(base_text, "frz").unwrap_or(0.0);
 
-    let anc_w = f64::midpoint(
-        (anchor_quad_script[1].x - anchor_quad_script[0].x)
-            .hypot(anchor_quad_script[1].y - anchor_quad_script[0].y),
-        (anchor_quad_script[2].x - anchor_quad_script[3].x)
-            .hypot(anchor_quad_script[2].y - anchor_quad_script[3].y),
-    );
-    let anc_h = f64::midpoint(
-        (anchor_quad_script[3].x - anchor_quad_script[0].x)
-            .hypot(anchor_quad_script[3].y - anchor_quad_script[0].y),
-        (anchor_quad_script[2].x - anchor_quad_script[1].x)
-            .hypot(anchor_quad_script[2].y - anchor_quad_script[1].y),
-    );
-
-    if let Some(tags) = solve_perspective_quad(
-        pose_quad_script,
-        (anc_w * 0.5).max(1.0),
-        (anc_h * 0.5).max(1.0),
-        play_res_y,
-    ) {
-        let non_planar = tags.frx.abs() > 0.05 || tags.fry.abs() > 0.05 || tags.fax.abs() > 1e-3;
-        if non_planar {
-            let mut tag_buf = String::new();
-            let mut tmp = String::new();
-            let mut applied = String::new();
-            apply_perspective_tags_into(&out, &tags, &mut tag_buf, &mut tmp, &mut applied);
-            return applied;
+    if let Some(tags) = pose_geom.persp_tags.as_ref() {
+        let mut composed = *tags;
+        composed.fscx *= orig_scale_x / 100.0;
+        composed.fscy *= orig_scale_y / 100.0;
+        composed.frz += base_frz;
+        if let Some(bp) = base_pos {
+            let mapped = map_script_pt(bp);
+            let dx = mapped.x - composed.pos.x;
+            let dy = mapped.y - composed.pos.y;
+            composed.pos = mapped;
+            composed.org.x += dx;
+            composed.org.y += dy;
         }
+        if track_clip {
+            let clipped = transform_clip_tags_with(base_text, map_script_pt, scratch);
+            apply_perspective_tags_into(&clipped, &composed, tag_buf, tmp_buf, out_buf);
+        } else {
+            apply_perspective_tags_into(base_text, &composed, tag_buf, tmp_buf, out_buf);
+        }
+        return;
     }
+
+    let mut out = if track_clip {
+        transform_clip_tags_with(base_text, map_script_pt, scratch)
+    } else {
+        base_text.to_owned()
+    };
 
     let target_pos = base_pos.map_or(cur_center, map_script_pt);
     let _ = write!(
@@ -2048,7 +2115,8 @@ fn apply_pose_tags_to_text(
         );
         out = upsert_leading_tag(&out, "frz", scratch);
     }
-    out
+    out_buf.clear();
+    out_buf.push_str(&out);
 }
 
 fn resolve_mask_frame_style(
@@ -2116,6 +2184,7 @@ fn scale_quad(q: [Vec2; 4], sx: f64, sy: f64) -> [Vec2; 4] {
 }
 
 /// Applies tracked poses onto `selected_rows` inside `script`, returning one atomic [`EditCommand`].
+#[allow(clippy::too_many_lines)]
 pub fn apply_sign_track_to_script(
     script: &ScriptFile,
     selected_rows: &[usize],
@@ -2124,6 +2193,7 @@ pub fn apply_sign_track_to_script(
     anchor_rgba: Option<(&[u8], u32, u32)>,
     export: &SignExportConfig,
 ) -> Result<(EditCommand, SignTrackExportReport), String> {
+    const MAX_EMITTED_EVENTS: usize = 500_000;
     if poses.is_empty() {
         return Err("no tracked poses provided".to_owned());
     }
@@ -2139,6 +2209,24 @@ pub fn apply_sign_track_to_script(
         .find(|p| !p.confidence.is_occluded())
         .unwrap_or(&poses[0]);
     let anchor_quad_script = scale_quad(anchor_pose.quad, sx, sy);
+    let anc_w = f64::midpoint(
+        (anchor_quad_script[1].x - anchor_quad_script[0].x)
+            .hypot(anchor_quad_script[1].y - anchor_quad_script[0].y),
+        (anchor_quad_script[2].x - anchor_quad_script[3].x)
+            .hypot(anchor_quad_script[2].y - anchor_quad_script[3].y),
+    );
+    let anc_h = f64::midpoint(
+        (anchor_quad_script[3].x - anchor_quad_script[0].x)
+            .hypot(anchor_quad_script[3].y - anchor_quad_script[0].y),
+        (anchor_quad_script[2].x - anchor_quad_script[1].x)
+            .hypot(anchor_quad_script[2].y - anchor_quad_script[1].y),
+    );
+    let anchor_geom = AnchorExportGeom {
+        center: quad_center(anchor_quad_script),
+        homog: solve_planar_homography(anchor_quad_script, 1.0, 1.0),
+        half_w: (anc_w * 0.5).max(1.0),
+        half_h: (anc_h * 0.5).max(1.0),
+    };
     let mask_style = resolve_mask_frame_style(anchor_rgba, anchor_pose.quad, export.mask);
 
     let sec = script
@@ -2149,12 +2237,43 @@ pub fn apply_sign_track_to_script(
         .filter_map(|&idx| sec.get_event(idx).cloned().map(|ev| (idx, ev)))
         .collect();
 
-    let mut emitted = Vec::with_capacity(poses.len() * source_events.len() * 2);
+    let frame_times_sorted = frame_times_ms.windows(2).all(|w| w[0].0 <= w[1].0);
+    let active_poses = poses
+        .iter()
+        .filter(|p| match p.confidence {
+            FrameConfidence::Occluded => false,
+            FrameConfidence::Estimated(_) => export.include_estimated,
+            FrameConfidence::Tracked(_) => true,
+        })
+        .count();
+    let per_pair = if export.export_mask {
+        if mask_style.config.gradient && mask_style.top_rgb != mask_style.bottom_rgb {
+            2usize
+        } else {
+            1usize
+        }
+    } else {
+        0usize
+    } + usize::from(export.export_text);
+    let expected_emitted = active_poses
+        .checked_mul(source_events.len())
+        .and_then(|n| n.checked_mul(per_pair))
+        .filter(|&n| n <= MAX_EMITTED_EVENTS)
+        .ok_or_else(|| {
+            format!(
+                "sign tracker export ({active_poses} poses * {} rows * {per_pair}) exceeds maximum {MAX_EMITTED_EVENTS} events",
+                source_events.len()
+            )
+        })?;
+    let mut emitted = Vec::with_capacity(expected_emitted);
     let mut frames_tracked = 0usize;
     let mut frames_estimated = 0usize;
     let mut frames_occluded_skipped = 0usize;
     let mut mask_lines_emitted = 0usize;
     let mut scratch = String::with_capacity(128);
+    let mut tag_buf = String::with_capacity(128);
+    let mut tmp_buf = String::with_capacity(128);
+    let mut out_buf = String::with_capacity(256);
 
     for pose in poses {
         match pose.confidence {
@@ -2169,8 +2288,30 @@ pub fn apply_sign_track_to_script(
             FrameConfidence::Tracked(_) => frames_tracked += 1,
             FrameConfidence::Estimated(_) => frames_estimated += 1,
         }
-        let (start, end) = frame_time_window_cs(pose.frame, pose.time_ms, frame_times_ms, 42);
+        let (start, end) = frame_time_window_cs(
+            pose.frame,
+            pose.time_ms,
+            frame_times_ms,
+            frame_times_sorted,
+            42,
+        );
         let pose_quad_script = scale_quad(pose.quad, sx, sy);
+        let pose_geom = if export.export_text {
+            let persp_tags = solve_perspective_quad(
+                pose_quad_script,
+                anchor_geom.half_w,
+                anchor_geom.half_h,
+                play_res_y,
+            )
+            .filter(|tags| tags.frx.abs() > 0.05 || tags.fry.abs() > 0.05 || tags.fax.abs() > 1e-3);
+            Some(PoseExportGeom {
+                cur_center: quad_center(pose_quad_script),
+                cur_homog: solve_planar_homography(pose_quad_script, 1.0, 1.0),
+                persp_tags,
+            })
+        } else {
+            None
+        };
 
         for (_, src_ev) in &source_events {
             if export.export_mask {
@@ -2183,39 +2324,52 @@ pub fn apply_sign_track_to_script(
                     &mut emitted,
                 );
             }
-            if export.export_text {
-                let next_text = apply_pose_tags_to_text(
+            if export.export_text
+                && let Some(ref pg) = pose_geom
+            {
+                apply_pose_tags_to_text_into(
                     src_ev.text(),
                     pose,
-                    anchor_quad_script,
-                    pose_quad_script,
-                    play_res_y,
+                    &anchor_geom,
+                    pg,
                     export.track_clip_tags,
                     &mut scratch,
+                    &mut tag_buf,
+                    &mut tmp_buf,
+                    &mut out_buf,
                 );
                 let mut ev = src_ev.clone_with_new_id();
                 ev.set_start(start);
                 ev.set_end(end);
-                ev.set_text(next_text);
+                ev.set_text(out_buf.clone());
                 emitted.push(ev);
             }
         }
     }
 
     let insert_base = rows[0];
-    let mut cmds = Vec::with_capacity(emitted.len() + 1);
+    let lines_emitted = emitted.len();
+    let cmd_cap = lines_emitted
+        .checked_add(1)
+        .filter(|&n| n <= MAX_EMITTED_EVENTS + 1)
+        .ok_or_else(|| {
+            format!(
+                "sign tracker command count {lines_emitted} exceeds maximum {MAX_EMITTED_EVENTS}"
+            )
+        })?;
+    let mut cmds = Vec::with_capacity(cmd_cap);
     if export.export_text {
         cmds.push(EditCommand::DeleteEvents(source_events));
     }
-    for (offset, ev) in emitted.iter().enumerate() {
+    for (offset, ev) in emitted.into_iter().enumerate() {
         cmds.push(EditCommand::InsertEvent {
             index: insert_base + offset,
-            event: ev.clone(),
+            event: ev,
         });
     }
 
     let report = SignTrackExportReport {
-        lines_emitted: emitted.len(),
+        lines_emitted,
         mask_lines_emitted,
         frames_tracked,
         frames_estimated,
@@ -2226,4 +2380,37 @@ pub fn apply_sign_track_to_script(
     };
 
     Ok((EditCommand::Batch(cmds), report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w14_bilinear_samplers_and_session_helpers_guard_nan() {
+        let gray = GrayPlane {
+            width: 2,
+            height: 2,
+            data: vec![10, 20, 30, 40],
+        };
+        assert_eq!(gray.sample_bilinear(f64::NAN, 0.5), 0.0);
+        assert_eq!(gray.sample_bilinear(0.5, f64::INFINITY), 0.0);
+        assert!((gray.sample_bilinear(0.0, 0.0) - 10.0).abs() < 1e-9);
+
+        let rgba = [
+            100u8, 120, 140, 255, 200, 220, 240, 255, 10, 20, 30, 255, 40, 50, 60, 255,
+        ];
+        assert_eq!(
+            sample_rgba_bilinear(&rgba, 2, 2, f64::NAN, 0.5),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            sample_rgba_bilinear(&rgba, 2, 2, 0.5, f64::NEG_INFINITY),
+            [0, 0, 0, 0]
+        );
+        assert_eq!(
+            sample_rgba_bilinear(&rgba, 2, 2, 0.0, 0.0),
+            [100, 120, 140, 255]
+        );
+    }
 }

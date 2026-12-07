@@ -258,10 +258,21 @@ pub fn effective_state_at(
     state.into_owned()
 }
 
-/// Scans forward from `start` to the next top-level `\` (outside `(...)`) in `bytes`.
+/// Scans forward from `start` (the first byte after `\`) to the next top-level `\` in `bytes`.
+/// Per Aegisub / libass, only `\t(...)` may contain nested `\` override tags inside parens;
+/// unbalanced `(` in any other tag (e.g. `\fnFont(`) ends at the next `\`.
 #[inline]
 fn find_tag_end(bytes: &[u8], start: usize) -> usize {
     let len = bytes.len();
+    let is_transform = start < len
+        && bytes[start] == b't'
+        && !bytes.get(start + 1).is_some_and(u8::is_ascii_alphabetic);
+    if !is_transform {
+        return match find_byte(&bytes[start..], b'\\') {
+            Some(rel) => start + rel,
+            None => len,
+        };
+    }
     let mut j = start;
     let mut parens = 0usize;
     while j < len {
@@ -873,7 +884,7 @@ pub fn set_alignment(
     let tag_bytes = tag_str.as_bytes();
 
     let bytes = text.as_bytes();
-    let (new_text, delta, insert_pos) = if bytes.first() == Some(&b'{')
+    let (new_text, span_start, span_end, emitted_end) = if bytes.first() == Some(&b'{')
         && let Some(rel_close) = find_byte(&bytes[1..], b'}')
     {
         let close_idx = 1 + rel_close;
@@ -927,9 +938,9 @@ pub fn set_alignment(
                 "an",
                 Some(AN_DIGITS[align_idx]),
             );
+            let emitted_end = out.len();
             out.push_str(&text[close_idx..]);
-            let d = out.len().cast_signed() - text.len().cast_signed();
-            (out, d, 1usize)
+            (out, 1usize, close_idx, emitted_end)
         } else if let Some((s, e)) = first_span {
             if &bytes[s..e] == tag_bytes {
                 return Ok(TextEditResult {
@@ -941,38 +952,27 @@ pub fn set_alignment(
             let mut out = String::with_capacity(text.len() - old_len + 4);
             out.push_str(&text[..s]);
             out.push_str(tag_str);
+            let emitted_end = out.len();
             out.push_str(&text[e..]);
-            let d = 4isize - old_len.cast_signed();
-            (out, d, s)
+            (out, s, e, emitted_end)
         } else {
             let mut out = String::with_capacity(text.len() + 4);
             out.push_str(&text[..close_idx]);
             out.push_str(tag_str);
+            let emitted_end = out.len();
             out.push_str(&text[close_idx..]);
-            (out, 4isize, close_idx)
+            (out, close_idx, close_idx, emitted_end)
         }
     } else {
         let mut out = String::with_capacity(text.len() + 6);
         out.push_str(AN_WRAPPED[align_idx]);
         out.push_str(text);
-        (out, 6isize, 0usize)
+        (out, 0usize, 0usize, 6usize)
     };
 
-    let selection = if delta == 0 {
-        sel
-    } else {
-        let new_start = if sel.start >= insert_pos {
-            sel.start.saturating_add_signed(delta)
-        } else {
-            sel.start
-        };
-        let new_end = if sel.end >= insert_pos {
-            sel.end.saturating_add_signed(delta)
-        } else {
-            sel.end
-        };
-        TextSelection::clamped(new_start, new_end, &new_text)
-    };
+    let new_start = adjust_offset_after_span(sel.start, span_start, span_end, emitted_end);
+    let new_end = adjust_offset_after_span(sel.end, span_start, span_end, emitted_end);
+    let selection = TextSelection::clamped(new_start, new_end, &new_text);
     Ok(TextEditResult {
         text: new_text,
         selection,
@@ -1023,6 +1023,124 @@ pub fn handle_shift_enter(
         }
         ShiftEnterMode::CommitAndNextLine => ShiftEnterAction::CommitAndAdvance,
     }
+}
+
+/// Pre-lowercased autocomplete candidate `(display, lowercase, frequency)` for caching in UI state.
+pub type CachedCandidate = (String, String, usize);
+
+/// Reusable scratch buffers for zero-allocation per-frame candidate ranking.
+#[derive(Debug, Clone, Default)]
+pub struct AutocompleteScratch {
+    query_lower: String,
+    scored: Vec<(u8, usize, usize)>,
+}
+
+fn finalize_candidate_list(counts: HashMap<&str, usize>) -> Vec<CachedCandidate> {
+    let mut items: Vec<CachedCandidate> = counts
+        .into_iter()
+        .map(|(name, freq)| (name.to_owned(), name.to_lowercase(), freq))
+        .collect();
+    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    items
+}
+
+/// Collects pre-lowercased style candidates `(display, lower, count)` sorted by descending frequency.
+#[must_use]
+pub fn collect_style_candidates(script: &ScriptFile) -> Vec<CachedCandidate> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for st in script.styles() {
+        counts.entry(st.name()).or_insert(1);
+    }
+    for ev in script.events() {
+        if !ev.style().is_empty() {
+            *counts.entry(ev.style()).or_insert(0) += 1;
+        }
+    }
+    finalize_candidate_list(counts)
+}
+
+/// Collects pre-lowercased actor (`Name`) candidates `(display, lower, count)` sorted by descending frequency.
+#[must_use]
+pub fn collect_actor_candidates(script: &ScriptFile) -> Vec<CachedCandidate> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for ev in script.events() {
+        if !ev.name().is_empty() {
+            *counts.entry(ev.name()).or_insert(0) += 1;
+        }
+    }
+    finalize_candidate_list(counts)
+}
+
+/// Collects pre-lowercased `Effect` candidates `(display, lower, count)` sorted by descending frequency.
+#[must_use]
+pub fn collect_effect_candidates(script: &ScriptFile) -> Vec<CachedCandidate> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for ev in script.events() {
+        if !ev.effect().is_empty() {
+            *counts.entry(ev.effect()).or_insert(0) += 1;
+        }
+    }
+    finalize_candidate_list(counts)
+}
+
+/// Ranks pre-collected [`CachedCandidate`] items into `out` reusing `scratch` (0 heap allocations once warmed).
+pub fn rank_cached_candidates_into<'a>(
+    cached: &'a [CachedCandidate],
+    query: &str,
+    limit: usize,
+    scratch: &mut AutocompleteScratch,
+    out: &mut Vec<&'a str>,
+) {
+    out.clear();
+    if limit == 0 || cached.is_empty() {
+        return;
+    }
+    if query.is_empty() {
+        out.extend(cached.iter().take(limit).map(|c| c.0.as_str()));
+        return;
+    }
+    scratch.query_lower.clear();
+    for ch in query.chars() {
+        for lc in ch.to_lowercase() {
+            scratch.query_lower.push(lc);
+        }
+    }
+    let q_lower = scratch.query_lower.as_str();
+    scratch.scored.clear();
+    for (idx, (_, lower, freq)) in cached.iter().enumerate() {
+        if lower == q_lower {
+            scratch.scored.push((0, *freq, idx));
+        } else if lower.starts_with(q_lower) {
+            scratch.scored.push((1, *freq, idx));
+        } else if lower.contains(q_lower) {
+            scratch.scored.push((2, *freq, idx));
+        }
+    }
+    scratch.scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| cached[a.2].0.cmp(&cached[b.2].0))
+    });
+    out.extend(
+        scratch
+            .scored
+            .iter()
+            .take(limit)
+            .map(|&(_, _, idx)| cached[idx].0.as_str()),
+    );
+}
+
+/// Convenience wrapper returning ranked owned candidate strings from a pre-collected cache.
+#[must_use]
+pub fn rank_cached_candidates(
+    cached: &[CachedCandidate],
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    let mut scratch = AutocompleteScratch::default();
+    let mut refs = Vec::new();
+    rank_cached_candidates_into(cached, query, limit, &mut scratch, &mut refs);
+    refs.into_iter().map(str::to_owned).collect()
 }
 
 /// Ranked, case-insensitive autocomplete candidates for style names in `script`.
@@ -1450,6 +1568,31 @@ fn apply_block_binary_flag(
     flag: &mut bool,
     ignore_target_tag: bool,
 ) {
+    apply_block_binary_flag_depth(
+        block,
+        tag_byte,
+        base_flag,
+        styles,
+        base_flag_of,
+        cur_base_flag,
+        flag,
+        ignore_target_tag,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_block_binary_flag_depth(
+    block: &str,
+    tag_byte: u8,
+    base_flag: bool,
+    styles: &[AssStyle],
+    base_flag_of: fn(&AssStyle) -> bool,
+    cur_base_flag: &mut bool,
+    flag: &mut bool,
+    ignore_target_tag: bool,
+    depth: u8,
+) {
     let bytes = block.as_bytes();
     if !has_relevant_binary_tag(bytes, tag_byte, has_nd_style(styles)) {
         return;
@@ -1469,7 +1612,7 @@ fn apply_block_binary_flag(
             break;
         }
         let first = bytes[tag_start];
-        let j = find_tag_end(bytes, tag_start + 1);
+        let j = find_tag_end(bytes, tag_start);
         if !ignore_target_tag && first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
             if rest.is_empty() {
@@ -1479,6 +1622,23 @@ fn apply_block_binary_flag(
             {
                 *flag = nz;
             }
+        } else if first == b't'
+            && depth < 16
+            && let Some(inner_tags) = extract_t_inner_tags(&block[tag_start + 1..j])
+        {
+            // `\t(...)` tags are never stripped by top-level `write_block_with_tag_with_styles`,
+            // so evaluate `inner_tags` even when `ignore_target_tag` is set.
+            apply_block_binary_flag_depth(
+                inner_tags,
+                tag_byte,
+                base_flag,
+                styles,
+                base_flag_of,
+                cur_base_flag,
+                flag,
+                false,
+                depth + 1,
+            );
         } else if is_r_reset_tag(&bytes[tag_start..j], styles) {
             let rest = &block[tag_start + 1..j];
             let reset_val = if rest.is_empty() {
@@ -1529,7 +1689,7 @@ fn apply_block_binary_dual(
             break;
         }
         let first = bytes[tag_start];
-        let j = find_tag_end(bytes, tag_start + 1);
+        let j = find_tag_end(bytes, tag_start);
         if first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
             if rest.is_empty() {
@@ -1539,6 +1699,34 @@ fn apply_block_binary_dual(
             {
                 *flag_with = nz;
             }
+        } else if first == b't'
+            && let Some(inner_tags) = extract_t_inner_tags(&block[tag_start + 1..j])
+        {
+            // `\t(...)` remains intact when top-level `\<tag>` is stripped, so its effect
+            // applies to both `flag_with` and `flag_without`.
+            let mut base_wo = *cur_base_flag;
+            apply_block_binary_flag_depth(
+                inner_tags,
+                tag_byte,
+                base_flag,
+                styles,
+                base_flag_of,
+                cur_base_flag,
+                flag_with,
+                false,
+                1,
+            );
+            apply_block_binary_flag_depth(
+                inner_tags,
+                tag_byte,
+                base_flag,
+                styles,
+                base_flag_of,
+                &mut base_wo,
+                flag_without,
+                false,
+                1,
+            );
         } else if is_r_reset_tag(&bytes[tag_start..j], styles) {
             let rest = &block[tag_start + 1..j];
             let reset_val = if rest.is_empty() {
@@ -1824,16 +2012,39 @@ fn toggle_binary_tag(
     };
 
     // Build final string in a single allocation.
-    let mut out = String::with_capacity(text.len() + 12);
-    out.push_str(&text[..start_edit.span_start()]);
-    emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
-    let delta_start = out.len().cast_signed() - start_edit.span_end().cast_signed();
-    out.push_str(&text[start_edit.span_end()..end_edit.span_start()]);
-    emit_boundary_edit(&mut out, text, tag_byte, end_edit, styles);
-    out.push_str(&text[end_edit.span_end()..]);
+    let s_span_start = start_edit.span_start();
+    let s_span_end = start_edit.span_end();
+    let e_span_start = end_edit.span_start();
+    let e_span_end = end_edit.span_end();
 
-    let new_start = sel.start.saturating_add_signed(delta_start);
-    let new_end = sel.end.saturating_add_signed(delta_start);
+    let mut out = String::with_capacity(text.len() + 12);
+    out.push_str(&text[..s_span_start]);
+    emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
+    let s_emitted_end = out.len();
+    let delta_start = s_emitted_end.cast_signed() - s_span_end.cast_signed();
+    out.push_str(&text[s_span_end..e_span_start]);
+    let e_shifted_start = out.len();
+    let e_shifted_end = e_span_end.saturating_add_signed(delta_start);
+    emit_boundary_edit(&mut out, text, tag_byte, end_edit, styles);
+    let e_emitted_end = out.len();
+    out.push_str(&text[e_span_end..]);
+
+    let new_start = adjust_offset_after_span(sel.start, s_span_start, s_span_end, s_emitted_end);
+    let end_after_start =
+        adjust_offset_after_span(sel.end, s_span_start, s_span_end, s_emitted_end);
+    // Keep `sel.end` positioned before `end_edit` when `sel.end` lay at/before `e_span_start`
+    // (preserving selected text when wrapping/unwrapping), while properly clamping/shifting if
+    // `sel.end` was inside or after `end_edit`.
+    let new_end = if end_after_start > e_shifted_start {
+        adjust_offset_after_span(
+            end_after_start,
+            e_shifted_start,
+            e_shifted_end,
+            e_emitted_end,
+        )
+    } else {
+        end_after_start
+    };
     let selection = TextSelection::clamped(new_start, new_end, &out);
     TextEditResult {
         text: out,
@@ -2036,12 +2247,11 @@ fn find_enclosing_or_adjacent_block(bytes: &[u8], pos: usize) -> Option<(usize, 
         return None;
     }
     // Case 2: strictly inside `{...}` — single backwards SWAR scan stops at first `{` or `}`.
-    if let Some(i) = rfind_byte2(&bytes[..pos], b'{', b'}') {
-        if bytes[i] == b'{' {
-            let rel_close = find_byte(&bytes[pos..], b'}')?;
-            return Some((i, pos + rel_close));
-        }
-        return None;
+    if let Some(i) = rfind_byte2(&bytes[..pos], b'{', b'}')
+        && bytes[i] == b'{'
+    {
+        let rel_close = find_byte(&bytes[pos..], b'}')?;
+        return Some((i, pos + rel_close));
     }
     // Case 3: immediately before `{` (e.g. `|{\an8}Hello`)
     if pos < bytes.len()
@@ -2470,5 +2680,46 @@ mod tests {
             std::slice::from_ref(&nd2),
         );
         assert_eq!(reset.text, r"{\rDefault}a");
+    }
+
+    #[test]
+    fn w14_p2_162_cached_candidates_match_uncached_without_per_frame_alloc() {
+        let raw = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+            Dialogue: 0,0:00:00.00,0:00:01.00,Default,Alice,0,0,0,fx1,hi\n\
+            Dialogue: 0,0:00:01.00,0:00:02.00,Default,Bob,0,0,0,fx2,hi\n\
+            Dialogue: 0,0:00:02.00,0:00:03.00,Alt,alice,0,0,0,fx1,hi\n\
+            Dialogue: 0,0:00:03.00,0:00:04.00,Default,Malice,0,0,0,scroll,hi\n";
+        let script = ass_core::parse_ass(raw).value;
+
+        let cached_actors = collect_actor_candidates(&script);
+        let cached_effects = collect_effect_candidates(&script);
+        let cached_styles = collect_style_candidates(&script);
+
+        assert_eq!(
+            rank_cached_candidates(&cached_actors, "ali", 10),
+            autocomplete_actors(&script, "ali", 10)
+        );
+        assert_eq!(
+            rank_cached_candidates(&cached_effects, "fx", 10),
+            autocomplete_effects(&script, "fx", 10)
+        );
+        assert_eq!(
+            rank_cached_candidates(&cached_styles, "", 10),
+            autocomplete_styles(&script, "", 10)
+        );
+
+        let mut scratch = AutocompleteScratch::default();
+        let mut out = Vec::with_capacity(16);
+        // Warm scratch & output buffers.
+        rank_cached_candidates_into(&cached_actors, "al", 10, &mut scratch, &mut out);
+        assert_eq!(out, vec!["Alice", "alice", "Malice"]);
+        let out_cap = out.capacity();
+        let lower_cap = scratch.query_lower.capacity();
+        let scored_cap = scratch.scored.capacity();
+        rank_cached_candidates_into(&cached_actors, "ali", 10, &mut scratch, &mut out);
+        assert_eq!(out, vec!["Alice", "alice", "Malice"]);
+        assert_eq!(out.capacity(), out_cap);
+        assert_eq!(scratch.query_lower.capacity(), lower_cap);
+        assert_eq!(scratch.scored.capacity(), scored_cap);
     }
 }

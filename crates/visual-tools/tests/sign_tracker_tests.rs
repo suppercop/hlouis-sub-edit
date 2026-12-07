@@ -621,3 +621,259 @@ End of Keyframe Data\n";
     cmd.revert(&mut script).expect("revert");
     assert_eq!(script.events().count(), 1);
 }
+
+#[test]
+fn w14_sign_tracker_nan_config_unsorted_times_and_extradata_export() {
+    let cfg = SignTrackConfig {
+        search_radius_px: Some(f32::NAN),
+        velocity_weight: f32::INFINITY,
+        ..SignTrackConfig::default()
+    };
+    let anchor = [
+        Vec2::new(60.0, 40.0),
+        Vec2::new(140.0, 40.0),
+        Vec2::new(140.0, 100.0),
+        Vec2::new(60.0, 100.0),
+    ];
+    let frame0 = render_textured_sign(200, 140, anchor, 1.0, false);
+    let mut sess = SignTrackerSession::new(0, anchor, &frame0, 200, 140, cfg).expect("anchor");
+    let pose0 = TrackedFramePose {
+        frame: 0,
+        time_ms: 0,
+        quad: anchor,
+        center: Vec2::new(100.0, 70.0),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+        confidence: FrameConfidence::Tracked(1.0),
+    };
+    let pose1 = sess.track_step(1, 42, &frame0, 200, 140);
+    assert!(
+        pose1
+            .quad
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite())
+    );
+
+    let mut script = parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{=9}{\\fnTiếng Việt}SIGN\n",
+    )
+    .value;
+    // Unsorted frame_times_ms must still find exact frame window via linear fallback.
+    let unsorted_times = vec![(1, 42, 83), (0, 0, 42)];
+    let (cmd, report) = apply_sign_track_to_script(
+        &script,
+        &[0],
+        &[pose0, pose1],
+        &unsorted_times,
+        Some((&frame0, 200, 140)),
+        &SignExportConfig::default(),
+    )
+    .expect("export");
+    assert_eq!(report.lines_emitted, 2);
+    cmd.apply(&mut script).expect("apply");
+    let ev = script.events().next().expect("ev");
+    assert_eq!(ev.start().as_cs(), 0);
+    assert_eq!(ev.end().as_cs(), 4);
+    assert!(ev.text().starts_with("{=9}"), "got {}", ev.text());
+    assert!(ev.text().contains(r"\fnTiếng Việt"), "got {}", ev.text());
+}
+
+#[test]
+fn w14_p0_21_sign_tracker_rejects_oversized_emission_product_without_oom() {
+    let mut script = ass_core::ScriptFile::new_default();
+    let ev_sec = script.ensure_events_section_mut();
+    for _ in 0..501 {
+        ev_sec.push_event(ass_core::AssEvent::dialogue(
+            ass_core::AssTime::ZERO,
+            ass_core::AssTime::from_cs(100),
+            "SIGN",
+        ));
+    }
+    let rows: Vec<usize> = (0..501).collect();
+    let anchor = [
+        Vec2::new(10.0, 10.0),
+        Vec2::new(50.0, 10.0),
+        Vec2::new(50.0, 30.0),
+        Vec2::new(10.0, 30.0),
+    ];
+    let pose = TrackedFramePose {
+        frame: 0,
+        time_ms: 0,
+        quad: anchor,
+        center: Vec2::new(30.0, 20.0),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+        confidence: FrameConfidence::Tracked(1.0),
+    };
+    let poses = vec![pose; 1_001];
+    let err = apply_sign_track_to_script(
+        &script,
+        &rows,
+        &poses,
+        &[],
+        None,
+        &SignExportConfig::default(),
+    )
+    .expect_err("501 * 1001 > 500_000 must fail cleanly");
+    assert!(err.contains("500000"), "{err}");
+}
+
+#[test]
+fn w14_p1_82_sign_tracker_fr_alias() {
+    // 1) Sign tracker affine export preserves `\fr45` + `+10°` => `\frz55` (and strips old `\fr45`).
+    let mut script = parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\pos(960,540)\\fr45\\fscx150}Hi\n",
+    )
+    .value;
+    let anchor = [
+        Vec2::new(860.0, 490.0),
+        Vec2::new(1060.0, 490.0),
+        Vec2::new(1060.0, 590.0),
+        Vec2::new(860.0, 590.0),
+    ];
+    let p0 = TrackedFramePose {
+        frame: 0,
+        time_ms: 0,
+        quad: anchor,
+        center: Vec2::new(960.0, 540.0),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+        confidence: FrameConfidence::Tracked(1.0),
+    };
+    let p1 = TrackedFramePose {
+        frame: 1,
+        time_ms: 42,
+        quad: anchor,
+        center: Vec2::new(960.0, 540.0),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 10.0,
+        confidence: FrameConfidence::Tracked(1.0),
+    };
+    let (cmd, _) = apply_sign_track_to_script(
+        &script,
+        &[0],
+        &[p0, p1],
+        &[(0, 0, 42), (1, 42, 84)],
+        None,
+        &SignExportConfig {
+            export_text: true,
+            export_mask: false,
+            ..SignExportConfig::default()
+        },
+    )
+    .expect("apply sign track");
+    cmd.apply(&mut script).expect("apply");
+    let evs: Vec<_> = script.events().collect();
+    assert_eq!(evs.len(), 2);
+    assert!(evs[1].text().contains(r"\frz55"), "got {}", evs[1].text());
+    assert!(!evs[1].text().contains(r"\fr45"), "got {}", evs[1].text());
+}
+
+#[test]
+fn w14_p1_82_motion_8dof_composes_existing_tags() {
+    // 2) Motion data Corner Pin (8-DOF) with relative_to_first_keyframe composes `\fscx150`, `\fscy120`, `\fr45`.
+    let mocha_text = "\
+Adobe After Effects 9.0 Keyframe Data\n\
+\tUnits Per Second\t24\n\
+\tSource Width\t1920\n\
+\tSource Height\t1080\n\
+Effects\tCorner Pin #1\tUpper Left-0001\n\
+\tFrame\tX pixels\tY pixels\n\
+\t0\t860\t490\n\
+\t1\t840\t470\n\
+Effects\tCorner Pin #1\tUpper Right-0002\n\
+\tFrame\tX pixels\tY pixels\n\
+\t0\t1060\t490\n\
+\t1\t1080\t475\n\
+Effects\tCorner Pin #1\tLower Left-0003\n\
+\tFrame\tX pixels\tY pixels\n\
+\t0\t860\t590\n\
+\t1\t850\t600\n\
+Effects\tCorner Pin #1\tLower Right-0004\n\
+\tFrame\tX pixels\tY pixels\n\
+\t0\t1060\t590\n\
+\t1\t1090\t610\n\
+End of Keyframe Data\n";
+    let parsed = parse_motion_data(mocha_text, 24.0, 1920, 1080).expect("parse mocha");
+    let mut sp = parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\pos(960,540)\\fscx150\\fscy120\\fr45}Hi\n",
+    )
+    .value;
+    let (mcmd, _) = apply_motion_data_to_script(
+        &sp,
+        &[0],
+        &parsed,
+        &[(0, 0, 42), (1, 42, 84)],
+        &MotionApplyOptions {
+            relative_to_first_keyframe: true,
+            ..MotionApplyOptions::default()
+        },
+    )
+    .expect("apply motion persp");
+    mcmd.apply(&mut sp).expect("apply");
+    let mevs: Vec<_> = sp.events().collect();
+    assert!(
+        mevs[0].text().contains(r"\fscx150.00"),
+        "got {}",
+        mevs[0].text()
+    );
+    assert!(
+        mevs[0].text().contains(r"\fscy120.00"),
+        "got {}",
+        mevs[0].text()
+    );
+    assert!(
+        mevs[0].text().contains(r"\frz45.00"),
+        "got {}",
+        mevs[0].text()
+    );
+}
+
+#[test]
+fn w14_p2_165_sign_tracker_clip_and_mask_clamp_non_finite_coords() {
+    let mut script = parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\clip(0,0,10,10)}Hi\n",
+    )
+    .value;
+    let huge_quad = [
+        Vec2::new(f64::NAN, -1e20),
+        Vec2::new(1e20, 0.0),
+        Vec2::new(1e20, 1e20),
+        Vec2::new(0.0, 1e20),
+    ];
+    let p = TrackedFramePose {
+        frame: 0,
+        time_ms: 0,
+        quad: huge_quad,
+        center: Vec2::new(0.0, 0.0),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+        confidence: FrameConfidence::Tracked(1.0),
+    };
+    let (cmd, _) = apply_sign_track_to_script(
+        &script,
+        &[0],
+        &[p],
+        &[(0, 0, 42)],
+        None,
+        &SignExportConfig {
+            export_text: true,
+            export_mask: true,
+            track_clip_tags: true,
+            ..SignExportConfig::default()
+        },
+    )
+    .expect("clamped sign export");
+    cmd.apply(&mut script).expect("apply");
+    let mask_ev = script.events().next().expect("mask");
+    assert!(
+        !mask_ev.text().contains("2147483647"),
+        "got {}",
+        mask_ev.text()
+    );
+}
