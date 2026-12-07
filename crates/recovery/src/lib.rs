@@ -351,6 +351,7 @@ fn is_known_section_header(trimmed: &[u8]) -> bool {
         || trimmed.eq_ignore_ascii_case(b"[Aegisub Extradata]")
 }
 
+#[inline]
 fn step_ass_event_count_line(
     line: &[u8],
     in_events: &mut bool,
@@ -411,29 +412,73 @@ enum StreamCountError {
     Corrupt(&'static str),
 }
 
+/// Single-pass 8-byte SWAR scan over `chunk`:
+/// - Rejects any NUL (`0x00`) byte immediately so BOM-less UTF-16 and corrupt binary files fall
+///   back to full decoding/validation.
+/// - Tracks whether any non-ASCII byte (`>= 0x80`) appeared and validates UTF-8 once if needed.
+/// - Finds every `'\n'` at 8 bytes/step and feeds each line (stripping optional trailing `'\r'`)
+///   to [`step_ass_event_count_line`].
 #[inline]
-fn check_chunk_utf8_and_no_nul(chunk: &[u8]) -> bool {
+fn scan_chunk_and_count_events(
+    chunk: &[u8],
+    in_events: &mut bool,
+    in_uuencoded: &mut bool,
+    count: &mut usize,
+) -> bool {
     const LO_BITS: u64 = 0x0101_0101_0101_0101;
     const HI_BITS: u64 = 0x8080_8080_8080_8080;
-    let (words, tail) = chunk.as_chunks::<8>();
+    const NL_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+
     let mut non_ascii: u64 = 0;
+    let mut line_start = 0usize;
+    let (words, tail) = chunk.as_chunks::<8>();
+    let mut base = 0usize;
+
     for &w_bytes in words {
-        let w = u64::from_ne_bytes(w_bytes);
+        let w = u64::from_le_bytes(w_bytes);
         if (w.wrapping_sub(LO_BITS) & !w & HI_BITS) != 0 {
             return false;
         }
         non_ascii |= w & HI_BITS;
+        let x = w ^ NL_SPLAT;
+        let mut nl_mask = x.wrapping_sub(LO_BITS) & !x & HI_BITS;
+        while nl_mask != 0 {
+            let byte_idx = (nl_mask.trailing_zeros() >> 3) as usize;
+            nl_mask &= nl_mask - 1;
+            // Verify exact lane byte to filter out the rare borrow false-positive when 0x0B
+            // immediately follows 0x0A.
+            if ((w >> (byte_idx << 3)) & 0xFF) == u64::from(b'\n') {
+                let nl_pos = base + byte_idx;
+                let raw = &chunk[line_start..nl_pos];
+                let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+                step_ass_event_count_line(line, in_events, in_uuencoded, count);
+                line_start = nl_pos + 1;
+            }
+        }
+        base += 8;
     }
-    for &b in tail {
+
+    for (i, &b) in tail.iter().enumerate() {
         if b == 0 {
             return false;
         }
         non_ascii |= u64::from(b & 0x80);
+        if b == b'\n' {
+            let nl_pos = base + i;
+            let raw = &chunk[line_start..nl_pos];
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            step_ass_event_count_line(line, in_events, in_uuencoded, count);
+            line_start = nl_pos + 1;
+        }
     }
-    if non_ascii == 0 {
-        return true;
+
+    if line_start < chunk.len() {
+        let raw = &chunk[line_start..];
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        step_ass_event_count_line(line, in_events, in_uuencoded, count);
     }
-    std::str::from_utf8(chunk).is_ok()
+
+    non_ascii == 0 || std::str::from_utf8(chunk).is_ok()
 }
 
 #[cold]
@@ -450,28 +495,35 @@ fn fallback_validate_from_start(file: &mut fs::File) -> Result<usize, StreamCoun
 
 fn stream_validate_and_count_ass_events(
     path: &Path,
+    expected_len: u64,
     buf: &mut Vec<u8>,
 ) -> Result<usize, StreamCountError> {
     use std::io::Read as _;
 
     const CHUNK_CAP: usize = 64 * 1024;
     if buf.len() < CHUNK_CAP {
-        buf.resize(CHUNK_CAP, 0);
+        *buf = vec![0u8; CHUNK_CAP];
     }
 
     let mut file = fs::File::open(path).map_err(StreamCountError::Io)?;
     let mut carry = 0usize;
+    let mut total_read = 0u64;
     let mut in_events = false;
     let mut in_uuencoded = false;
     let mut count = 0usize;
     let mut first_chunk = true;
 
     loop {
+        let read_cap = CHUNK_CAP - carry;
         let n = file
             .read(&mut buf[carry..CHUNK_CAP])
             .map_err(StreamCountError::Io)?;
+        total_read = total_read.saturating_add(n as u64);
         let filled = carry + n;
-        if n == 0 {
+        // On local files smaller than CHUNK_CAP, a single ReadFile returns the whole file
+        // (`n < read_cap && total_read == expected_len`), avoiding a redundant EOF syscall.
+        let at_eof = n == 0 || (n < read_cap && total_read == expected_len);
+        if at_eof {
             if filled > 0 {
                 let mut tail = &buf[..filled];
                 if first_chunk {
@@ -482,12 +534,9 @@ fn stream_validate_and_count_ass_events(
                         tail = stripped;
                     }
                 }
-                if !check_chunk_utf8_and_no_nul(tail) {
+                if !scan_chunk_and_count_events(tail, &mut in_events, &mut in_uuencoded, &mut count)
+                {
                     return fallback_validate_from_start(&mut file);
-                }
-                for raw_line in tail.split(|&b| b == b'\n') {
-                    let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-                    step_ass_event_count_line(line, &mut in_events, &mut in_uuencoded, &mut count);
                 }
             }
             break;
@@ -522,12 +571,8 @@ fn stream_validate_and_count_ass_events(
 
         let end_nl = start + rel_last_nl;
         let complete = &buf[start..end_nl];
-        if !check_chunk_utf8_and_no_nul(complete) {
+        if !scan_chunk_and_count_events(complete, &mut in_events, &mut in_uuencoded, &mut count) {
             return fallback_validate_from_start(&mut file);
-        }
-        for raw_line in complete.split(|&b| b == b'\n') {
-            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            step_ass_event_count_line(line, &mut in_events, &mut in_uuencoded, &mut count);
         }
 
         let next_start = end_nl + 1;
@@ -561,7 +606,10 @@ fn is_temp_or_hidden_name(path: &Path, file_name: &str) -> bool {
     {
         return true;
     }
-    file_name.to_ascii_lowercase().contains(".tmp-")
+    file_name
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b".tmp-"))
 }
 
 /// Inspects a single directory entry, appending non-fatal warnings if an `.ass` file is unreadable,
@@ -622,7 +670,7 @@ fn inspect_recoverable_entry(
             0
         }
     };
-    let event_line_count = match stream_validate_and_count_ass_events(&path, read_buf) {
+    let event_line_count = match stream_validate_and_count_ass_events(&path, meta.len(), read_buf) {
         Ok(c) => c,
         Err(StreamCountError::Io(e)) => {
             warnings.push(format!("could not read autosave {}: {e}", path.display()));
@@ -1487,6 +1535,20 @@ mod tests {
         assert_eq!(report.entries.len(), 2);
         assert_eq!(report.entries[0].event_line_count, 2);
         assert_eq!(report.entries[1].event_line_count, 2);
+    }
+
+    #[test]
+    fn swar_scan_handles_lf_vt_borrow_edge_crlf_multibyte_and_no_trailing_nl() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Include 0x0A followed immediately by 0x0B (SWAR borrow false-positive case),
+        // CRLF endings, UTF-8 Vietnamese text, and a final Dialogue line without trailing '\n'.
+        let ass = "[Script Info]\r\nTitle: Tiếng Việt\r\n\n\x0B\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\n\x0BDialogue: not-counted\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Đẹp quá\r\nComment: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,No trailing nl";
+        fs::write(dir.path().join("edge.ass"), ass.as_bytes()).expect("write edge");
+
+        let report = scan_recoverable_scripts(dir.path()).expect("scan");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].event_line_count, 3);
     }
 }
 
