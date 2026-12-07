@@ -40,6 +40,7 @@ pub struct MkvImportDialogState {
     pub progress: f32,
     pub cancel_flag: Arc<AtomicBool>,
     pub status_warning: Option<String>,
+    pub import_warnings: Vec<String>,
     // Per-frame render caches (rebuilt only when rows/filter/selection count/locale change).
     cached_row_labels: Vec<String>,
     cached_row_keys: Vec<(u64, Option<usize>)>,
@@ -60,12 +61,13 @@ impl Default for MkvImportDialogState {
         Self {
             picker: TrackPickerModel::default(),
             filter_text: String::new(),
-            multi_mode: MultiTrackMode::SeparateScripts,
+            multi_mode: MultiTrackMode::MergeSeparateStyles,
             focused_track: None,
             in_progress: false,
             progress: 0.0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             status_warning: None,
+            import_warnings: Vec::new(),
             cached_row_labels: Vec::new(),
             cached_row_keys: Vec::new(),
             cached_row_locale: None,
@@ -94,13 +96,19 @@ impl MkvImportDialogState {
         }
     }
 
-    /// Validates an [`ImportOutput`] and populates [`Self::status_warning`] if any imported track
-    /// yielded 0 events or failed (never fails silently).
-    pub fn record_import_result(
+    /// Validates an [`ImportOutput`] and records any non-fatal extraction `warnings` so neither
+    /// empty tracks nor track warnings are lost silently.
+    pub fn record_import_result_with_warnings(
         &mut self,
         result: Result<&ImportOutput, &ImportError>,
+        warnings: &[String],
         catalog: &Catalog,
     ) {
+        self.import_warnings = warnings
+            .iter()
+            .filter(|w| !w.trim().is_empty())
+            .cloned()
+            .collect();
         let zero_msg = catalog
             .get("mkv-import-zero-events")
             .unwrap_or("Selected track yielded 0 subtitle events");
@@ -121,6 +129,16 @@ impl MkvImportDialogState {
                 self.status_warning = empty.then(|| zero_msg.to_owned());
             }
         }
+    }
+
+    /// Validates an [`ImportOutput`] and populates [`Self::status_warning`] if any imported track
+    /// yielded 0 events or failed (never fails silently).
+    pub fn record_import_result(
+        &mut self,
+        result: Result<&ImportOutput, &ImportError>,
+        catalog: &Catalog,
+    ) {
+        self.record_import_result_with_warnings(result, &[], catalog);
     }
 
     fn sync_row_label_cache(&mut self, catalog: &Catalog) {
@@ -598,6 +616,7 @@ pub fn show_mkv_import_dialog(
     if let Some(tn) = toggle_track {
         state.picker.toggle_select(tn);
         state.status_warning = None;
+        state.import_warnings.clear();
     }
     if let Some(tn) = double_click_import {
         state.focused_track = Some(tn);
@@ -618,23 +637,19 @@ pub fn show_mkv_import_dialog(
     ui.horizontal(|ui| {
         ui.radio_value(
             &mut state.multi_mode,
-            MultiTrackMode::SeparateScripts,
-            catalog
-                .get("mkv-import-separate")
-                .unwrap_or("Open each selected track as a separate document"),
-        );
-        ui.radio_value(
-            &mut state.multi_mode,
             MultiTrackMode::MergeSeparateStyles,
             catalog
                 .get("mkv-import-merge")
                 .unwrap_or("Merge selected tracks into one script"),
         );
+        ui.radio_value(
+            &mut state.multi_mode,
+            MultiTrackMode::SeparateScripts,
+            catalog
+                .get("mkv-import-separate")
+                .unwrap_or("Open each selected track as a separate document"),
+        );
     });
-
-    if let Some(ref warn) = state.status_warning {
-        ui.colored_label(ui.visuals().warn_fg_color, warn);
-    }
 
     let selected_count = state
         .picker
@@ -642,6 +657,41 @@ pub fn show_mkv_import_dialog(
         .iter()
         .filter(|r| r.selected && r.selectable)
         .count();
+    if selected_count > 1 {
+        let mut selected_desc = String::from("Selected tracks: ");
+        let mut first = true;
+        for r in state
+            .picker
+            .rows()
+            .iter()
+            .filter(|r| r.selected && r.selectable)
+        {
+            if !first {
+                selected_desc.push_str(", ");
+            }
+            first = false;
+            let _ = write!(selected_desc, "#{}", r.track_number);
+            if !r.language.is_empty() {
+                let _ = write!(selected_desc, " ({})", r.language);
+            }
+        }
+        ui.weak(selected_desc);
+    }
+
+    if let Some(ref warn) = state.status_warning {
+        ui.colored_label(ui.visuals().warn_fg_color, warn);
+    }
+    if !state.import_warnings.is_empty() {
+        egui::ScrollArea::vertical()
+            .id_salt("mkv_import_warnings")
+            .max_height(72.0)
+            .show(ui, |ui| {
+                for warn in &state.import_warnings {
+                    ui.colored_label(ui.visuals().warn_fg_color, warn);
+                }
+            });
+    }
+
     let enabled = selected_count > 0 && !state.in_progress;
     let ok_prefix = catalog.get("btn-ok").unwrap_or("OK");
     let ok_lbl = state.ok_button_text(ok_prefix, selected_count);
@@ -1116,6 +1166,69 @@ mod tests {
                 MkvImportAction::ImportSelected { track_numbers, .. } if track_numbers == &[2]
             )),
             "double-clicking unchecked track 2 must target [2], got {:?}",
+            st.borrow().1
+        );
+    }
+
+    #[test]
+    fn multi_track_selection_defaults_to_merge_and_renders_import_warnings() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let mut picker = TrackPickerModel::from_tracks(&tracks);
+        picker.toggle_select(2);
+        let mut init_state = MkvImportDialogState::from_picker(picker);
+        assert_eq!(init_state.multi_mode, MultiTrackMode::MergeSeparateStyles);
+
+        let cat = Catalog::for_locale(Locale::En);
+        let ok_out =
+            mkv_import::import_tracks(Cursor::new(&mkv), &[1], MultiTrackMode::MergeSeparateStyles)
+                .expect("import_tracks");
+        init_state.record_import_result_with_warnings(
+            Ok(&ok_out),
+            &["Track 2: malformed timestamp clamped".to_owned()],
+            &cat,
+        );
+        assert_eq!(
+            init_state.import_warnings,
+            vec!["Track 2: malformed timestamp clamped"]
+        );
+
+        let st = Rc::new(RefCell::new((init_state, Vec::<MkvImportAction>::new())));
+        let st_ui = Rc::clone(&st);
+        let cat_c = cat.clone();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(820.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = st_ui.borrow_mut();
+                let (ref mut s, ref mut actions) = *g;
+                let act = show_mkv_import_dialog(ui, s, &cat_c);
+                if act != MkvImportAction::None {
+                    actions.push(act);
+                }
+            });
+        h.run();
+
+        assert!(
+            h.query_by_label_contains("Track 2: malformed timestamp clamped")
+                .is_some(),
+            "warnings must be visible in MKV import UI"
+        );
+        assert!(
+            h.query_by_label_contains("Selected tracks: #1").is_some(),
+            "multi-track selection summary must display selected tracks"
+        );
+
+        let ok_lbl = st.borrow_mut().0.ok_button_text("OK", 2).to_owned();
+        h.get_by_label(&ok_lbl).click();
+        h.run();
+        assert!(
+            st.borrow().1.iter().any(|a| matches!(
+                a,
+                MkvImportAction::ImportSelected { track_numbers, mode }
+                    if track_numbers == &[1, 2] && *mode == MultiTrackMode::MergeSeparateStyles
+            )),
+            "must emit all selected tracks [1, 2] losslessly, got {:?}",
             st.borrow().1
         );
     }

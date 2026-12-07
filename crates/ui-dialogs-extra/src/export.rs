@@ -2099,6 +2099,7 @@ fn show_microdvd_export_modal(
                 pending.fps_index = count - 1;
                 moved_by_key = true;
             }
+            let mut list_row_focused = false;
             ui_theme::sunken_list_frame(ui).show(ui, |ui| {
                 ScrollArea::vertical()
                     .id_salt("hlouis_export_microdvd_fps_list")
@@ -2113,6 +2114,9 @@ fn show_microdvd_export_modal(
                             if (just_opened || moved_by_key) && selected {
                                 resp.request_focus();
                             }
+                            if resp.has_focus() {
+                                list_row_focused = true;
+                            }
                             if moved_by_key && selected {
                                 resp.scroll_to_me(Some(Align::Center));
                             }
@@ -2126,17 +2130,14 @@ fn show_microdvd_export_modal(
                         }
                     });
             });
-            let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-            let esc = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-            let [ok_c, cancel_c] = ui_theme::dialog_footer_buttons(
+            handle_microdvd_footer_and_keys(
                 ui,
-                [(ok_lbl, true, true), (cancel_lbl, true, false)],
+                ok_lbl,
+                cancel_lbl,
+                list_row_focused,
+                &mut confirm,
+                &mut cancel,
             );
-            if ok_c || enter {
-                confirm = true;
-            } else if cancel_c || esc {
-                cancel = true;
-            }
         },
     );
 
@@ -2148,6 +2149,32 @@ fn show_microdvd_export_modal(
     } else {
         state.pending_microdvd = Some(pending);
         ExportDialogAction::None
+    }
+}
+
+fn handle_microdvd_footer_and_keys(
+    ui: &mut Ui,
+    ok_lbl: &str,
+    cancel_lbl: &str,
+    list_row_focused: bool,
+    confirm: &mut bool,
+    cancel: &mut bool,
+) {
+    let [ok_c, cancel_c] =
+        ui_theme::dialog_footer_buttons(ui, [(ok_lbl, true, true), (cancel_lbl, true, false)]);
+    if ok_c {
+        *confirm = true;
+    } else if cancel_c {
+        *cancel = true;
+    } else if ui.is_enabled() {
+        let allow_enter_fallback = list_row_focused
+            || ui.ctx().memory(|m| m.focused().is_none())
+            || ui.ctx().egui_wants_keyboard_input();
+        if allow_enter_fallback && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            *confirm = true;
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            *cancel = true;
+        }
     }
 }
 
@@ -2165,7 +2192,7 @@ pub fn show_export_dialog(
 ) -> ExportDialogAction {
     let mut action = ExportDialogAction::None;
     let has_submodal = state.pending_microdvd.is_some();
-    let (esc_or_enter, esc_pressed, enter_pressed) = if has_submodal {
+    let (esc_or_enter, esc_pressed, enter_pressed) = if has_submodal || !ui.is_enabled() {
         (false, false, false)
     } else {
         ui.input(|i| {
@@ -2283,8 +2310,10 @@ pub fn show_export_dialog(
                 let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             }
         } else if action == ExportDialogAction::None && !popup_open_now {
+            let non_text_focused =
+                ui.ctx().memory(|m| m.focused().is_some()) && !ui.ctx().egui_wants_keyboard_input();
             if enter_pressed
-                && !ui.ctx().egui_wants_keyboard_input()
+                && !non_text_focused
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
             {
                 action = trigger_native_export(state, script, timecodes, catalog);
@@ -2801,5 +2830,69 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k5
             "karaoke template expansion changes event count"
         );
         assert_eq!(summary.output_events, actual_events);
+    }
+
+    #[test]
+    fn microdvd_modal_tab_to_cancel_and_enter_cancels_instead_of_confirming() {
+        use egui::{Key, Vec2};
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use i18n_catalog::Locale;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let script = ScriptFile::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let mut st = ExportDialogState::default();
+        let mut opts = ExportOptions {
+            format: ExportFormat::MicroDvd,
+            ..ExportOptions::default()
+        };
+        opts.framerate.enabled = false;
+        let (transformed, summary) =
+            try_build_exported_script_with_timecodes(&script, &opts, None).expect("build export");
+        st.pending_microdvd = Some(PendingMicroDvdExport {
+            dest: std::path::PathBuf::from("out.sub"),
+            transformed,
+            summary,
+            encoding_label: "UTF-8".to_owned(),
+            fps_index: 1,
+        });
+
+        let shared = Rc::new(RefCell::new((st, Vec::<ExportDialogAction>::new())));
+        let shared_ui = Rc::clone(&shared);
+        let cat_c = cat.clone();
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(620.0, 440.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = shared_ui.borrow_mut();
+                let (ref mut state, ref mut actions) = *g;
+                let act = show_export_dialog(ui, state, &script, None, &cat_c);
+                if act != ExportDialogAction::None {
+                    actions.push(act);
+                }
+            });
+        harness.run();
+
+        let cancel_btn = harness
+            .query_all_by_label(cat.get("btn-cancel").unwrap_or("Cancel"))
+            .nth(1)
+            .expect("enabled MicroDVD modal Cancel button");
+        cancel_btn.focus();
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+
+        let g = shared.borrow();
+        assert!(
+            g.0.pending_microdvd.is_none(),
+            "Enter on focused Cancel button must close MicroDVD FPS modal"
+        );
+        assert!(
+            g.1.is_empty(),
+            "Enter on focused Cancel must NOT confirm export; got {:?}",
+            g.1
+        );
     }
 }

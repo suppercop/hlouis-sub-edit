@@ -1051,6 +1051,8 @@ pub struct DialogHostState {
     pub mkv_picker: TrackPickerModel,
     pub mkv_mode: MultiTrackMode,
     pub recovery_files: Vec<String>,
+    pub recovery_selected_idx: usize,
+    pub recovery_status: Option<String>,
     pub mismatch_script_res: String,
     pub mismatch_video_res: String,
     pub mismatch_script_ycbcr: String,
@@ -1149,6 +1151,8 @@ impl DialogHostState {
             mkv_picker: TrackPickerModel::default(),
             mkv_mode: MultiTrackMode::MergeSeparateStyles,
             recovery_files: Vec::new(),
+            recovery_selected_idx: 0,
+            recovery_status: None,
             mismatch_script_res: "1280x720".to_owned(),
             mismatch_video_res: "1920x1080".to_owned(),
             mismatch_script_ycbcr: "TV.601".to_owned(),
@@ -2416,11 +2420,16 @@ pub fn show_active_dialog(
     catalog: &Catalog,
 ) -> Option<DialogAction> {
     let active = host.open?;
-    let (esc_or_enter, esc_pressed, enter_pressed) = ui.input(|i| {
-        let esc = i.key_pressed(egui::Key::Escape);
-        let ent = i.key_pressed(egui::Key::Enter);
-        (esc || ent, esc, ent)
-    });
+    let enabled = ui.is_enabled();
+    let (esc_or_enter, esc_pressed, enter_pressed) = if enabled {
+        ui.input(|i| {
+            let esc = i.key_pressed(egui::Key::Escape);
+            let ent = i.key_pressed(egui::Key::Enter);
+            (esc || ent, esc, ent)
+        })
+    } else {
+        (false, false, false)
+    };
     let popup_was_open = esc_or_enter && egui::Popup::is_any_open(ui.ctx());
     let mut out: Option<DialogAction> = None;
 
@@ -3700,28 +3709,82 @@ pub fn show_active_dialog(
             }
         }
         ActiveDialog::CrashRecovery => {
+            if host.recovery_files.is_empty() {
+                host.recovery_selected_idx = 0;
+            } else if host.recovery_selected_idx >= host.recovery_files.len() {
+                host.recovery_selected_idx = host.recovery_files.len() - 1;
+            }
+            if ui.is_enabled()
+                && !ui.ctx().egui_wants_keyboard_input()
+                && !host.recovery_files.is_empty()
+            {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                    host.recovery_selected_idx = host.recovery_selected_idx.saturating_sub(1);
+                } else if ui
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown))
+                {
+                    host.recovery_selected_idx =
+                        (host.recovery_selected_idx + 1).min(host.recovery_files.len() - 1);
+                }
+            }
             ui.label(
                 catalog
                     .get("dlg-recovery-found")
                     .unwrap_or("Unsaved recovery snapshots were found:"),
             );
-            for f in &host.recovery_files {
-                ui.monospace(f);
+            ui.add_space(4.0);
+            ui_theme::sunken_list_frame(ui).show(ui, |ui| {
+                ui.set_min_size(Vec2::new(ui.available_width(), 92.0));
+                ScrollArea::vertical()
+                    .id_salt("crash_recovery_scroll")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            if host.recovery_files.is_empty() {
+                                ui.colored_label(
+                                    rgba(palette.text_secondary),
+                                    catalog
+                                        .get("recovery-empty")
+                                        .unwrap_or("No recoverable autosaves found."),
+                                );
+                            } else {
+                                for (idx, f) in host.recovery_files.iter().enumerate() {
+                                    let selected = host.recovery_selected_idx == idx;
+                                    let resp =
+                                        ui.selectable_label(selected, RichText::new(f).monospace());
+                                    if resp.clicked() {
+                                        host.recovery_selected_idx = idx;
+                                    }
+                                    if resp.double_clicked() {
+                                        host.recovery_selected_idx = idx;
+                                        out = Some(DialogAction::RecoverCrashFiles);
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
+            if let Some(status) = host.recovery_status.as_deref()
+                && !status.is_empty()
+            {
+                ui.add_space(4.0);
+                ui.colored_label(rgba(palette.error), status);
             }
             let rec_lbl = catalog.get("dlg-recovery-btn-recover").unwrap_or("Recover");
             let disc_lbl = catalog.get("prompt-recovery-discard").unwrap_or("Discard");
             let canc_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+            let has_entries = !host.recovery_files.is_empty();
             let [rec_c, disc_c, canc_c] = ui_theme::dialog_footer_buttons(
                 ui,
                 [
-                    (rec_lbl, true, true),
-                    (disc_lbl, true, false),
+                    (rec_lbl, has_entries, true),
+                    (disc_lbl, has_entries, false),
                     (canc_lbl, true, false),
                 ],
             );
-            if rec_c {
+            if rec_c && has_entries {
                 out = Some(DialogAction::RecoverCrashFiles);
-            } else if disc_c {
+            } else if disc_c && has_entries {
                 out = Some(DialogAction::DiscardCrashFiles);
             } else if canc_c {
                 out = Some(DialogAction::Close);
@@ -4055,7 +4118,7 @@ pub fn show_active_dialog(
                 if st.selected_idx >= st.tracks.len() {
                     st.selected_idx = 0;
                 }
-                if !ui.ctx().egui_wants_keyboard_input() {
+                if ui.is_enabled() && !ui.ctx().egui_wants_keyboard_input() {
                     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
                         st.selected_idx = st.selected_idx.saturating_sub(1);
                     } else if ui
@@ -4151,7 +4214,7 @@ pub fn show_active_dialog(
         }
     }
 
-    if esc_or_enter {
+    if ui.is_enabled() && esc_or_enter {
         let popup_open_now = egui::Popup::is_any_open(ui.ctx());
         if popup_was_open {
             // Esc with a ComboBox popup open closes only the popup; consume Esc so the dialog
@@ -4216,7 +4279,9 @@ pub fn show_active_dialog(
                             None
                         }
                     }
-                    ActiveDialog::CrashRecovery => Some(DialogAction::RecoverCrashFiles),
+                    ActiveDialog::CrashRecovery => {
+                        (!host.recovery_files.is_empty()).then_some(DialogAction::RecoverCrashFiles)
+                    }
                     ActiveDialog::HlouisSelectByStyle => {
                         Some(DialogAction::ApplyHlouisSelectByStyle {
                             styles: host.hlouis_selected_styles.clone(),
@@ -6048,5 +6113,133 @@ mod tests {
             .get("dlg-style-ed-invalid-name")
             .unwrap_or("Tên kiểu không được để trống.");
         assert!(harness.query_by_label(expected_err).is_some());
+    }
+
+    #[test]
+    fn crash_recovery_selects_second_candidate_and_stays_open_on_recover() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::CrashRecovery);
+        host.recovery_files = vec![
+            "main.autosave.ass (2026-01-01 10:00, 12 lines)".to_owned(),
+            "second.autosave.ass (2026-01-01 10:05, 8 lines)".to_owned(),
+        ];
+        assert_eq!(host.recovery_selected_idx, 0);
+
+        let state = Rc::new(RefCell::new((
+            host,
+            AppSettings::default(),
+            Vec::<DialogAction>::new(),
+        )));
+        let st_ui = Rc::clone(&state);
+        let cat_c = cat.clone();
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(620.0, 420.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = st_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut actions) = *g;
+                if let Some(act) = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat_c) {
+                    actions.push(act);
+                }
+            });
+        harness.run();
+
+        harness
+            .get_by_label("second.autosave.ass (2026-01-01 10:05, 8 lines)")
+            .click();
+        harness.run();
+        assert_eq!(state.borrow().0.recovery_selected_idx, 1);
+
+        let rec_lbl = cat.get("dlg-recovery-btn-recover").unwrap_or("Recover");
+        harness.get_by_label(rec_lbl).click();
+        harness.run();
+
+        let g = state.borrow();
+        assert_eq!(g.0.recovery_selected_idx, 1);
+        assert_eq!(g.2.as_slice(), &[DialogAction::RecoverCrashFiles]);
+        assert_eq!(
+            g.0.open,
+            Some(ActiveDialog::CrashRecovery),
+            "dialog should stay open until caller removes remaining candidates or closes"
+        );
+    }
+
+    #[test]
+    fn disabled_modal_underneath_does_not_steal_enter_or_escape() {
+        use egui_kittest::Harness;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::CrashRecovery);
+        host.recovery_files = vec!["snap.autosave.ass".to_owned()];
+
+        let state = Rc::new(RefCell::new((
+            host,
+            AppSettings::default(),
+            Vec::<DialogAction>::new(),
+            true,
+        )));
+        let st_ui = Rc::clone(&state);
+        let cat_c = cat.clone();
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(620.0, 420.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = st_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut actions, ref mut notice_open) = *g;
+                ui.add_enabled_ui(false, |ui| {
+                    if let Some(act) = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat_c) {
+                        actions.push(act);
+                    }
+                });
+                if *notice_open
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                {
+                    *notice_open = false;
+                }
+            });
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        let g = state.borrow();
+        assert!(
+            g.2.is_empty(),
+            "disabled CrashRecovery must not handle Enter"
+        );
+        assert!(!g.3, "topmost modal must receive Enter unconsumed");
+
+        drop(g);
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        let g = state.borrow();
+        assert!(
+            g.2.is_empty(),
+            "disabled CrashRecovery must not handle Escape"
+        );
+        assert_eq!(g.0.open, Some(ActiveDialog::CrashRecovery));
     }
 }

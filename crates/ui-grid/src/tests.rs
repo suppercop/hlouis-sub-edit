@@ -2336,3 +2336,228 @@ fn selected_and_active_second_sub_column_contrast_across_all_themes() {
         );
     }
 }
+
+#[test]
+fn offscreen_batch_sync_row_caps_dirty_rows_and_skips_eager_hydration() {
+    let script = sample_script(20_000);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+
+    let mut scratch = Vec::new();
+    let ev = script.events().nth(100).expect("row 100").clone();
+    let mut modified = ev.clone();
+    modified.set_text("Edited batch line".to_owned());
+
+    let start = std::time::Instant::now();
+    for row_idx in 64..20_000 {
+        #[allow(clippy::cast_possible_truncation)]
+        let cs = (row_idx as u32) * 100;
+        modified.set_start(AssTime::from_cs(cs));
+        modified.set_end(AssTime::from_cs(cs + 120));
+        state.sync_row(row_idx, &modified);
+    }
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_millis() < 200,
+        "20k off-screen sync_row took {elapsed:?} (O(N^2) regression)"
+    );
+    assert!(
+        state.spell.take_all_dirty(),
+        "exceeding 128 dirty rows must promote to all_dirty"
+    );
+    state.spell.take_dirty_rows(&mut scratch);
+    assert!(
+        scratch.is_empty(),
+        "dirty_rows must be cleared when promoted to all_dirty"
+    );
+    assert!(
+        state.row_display_text(10_000).is_none(),
+        "off-screen rows must remain unhydrated after sync_row"
+    );
+}
+
+#[test]
+fn line_filter_rebuilds_lazily_after_adding_karaoke_tag_under_all() {
+    let mut script = sample_script(3);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    assert_eq!(state.model.line_filter(), LineFilter::All);
+
+    script
+        .ensure_events_section_mut()
+        .get_event_mut(1)
+        .expect("row 1")
+        .set_text(r"{\k50}ka{\k50}ra".to_owned());
+    state.sync_text_from_script(&script);
+
+    // Even switching via `state.model.set_line_filter` (like `ui-shell`) or `state.set_line_filter`
+    // must surface row 1 in Karaoke filter once synced or rendered.
+    state.set_line_filter(LineFilter::Karaoke, &script);
+    assert_eq!(state.model.visible_row_count(), 1);
+    assert_eq!(state.model.logical_row_at_visible(0), Some(1));
+}
+
+#[test]
+fn scroll_at_bottom_of_200k_rows_does_not_freeze_on_25px_wheel_delta() {
+    let mut script = ScriptFile::new_default();
+    {
+        let sec = script.ensure_events_section_mut();
+        for i in 0..200_000 {
+            sec.push_event(AssEvent::dialogue(
+                AssTime::from_cs(i * 10),
+                AssTime::from_cs(i * 10 + 10),
+                "Line",
+            ));
+        }
+    }
+    let mut state = SubtitleGridState::default();
+    let _ = state.sync_from_script_first_screen(&script);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 500.0));
+
+    // Near bottom of 200k rows (~4.1M px scroll_y).
+    state.model.scroll_y = 4_100_000.0;
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let settled = state.model.scroll_y;
+    assert!(settled > 4_000_000.0);
+
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(Pos2::new(200.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -25.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert!(
+        (state.model.scroll_y - settled).abs() > 1.0,
+        "25px wheel delta at scroll_y={settled} must move instead of freezing in jitter tolerance"
+    );
+}
+
+#[test]
+fn grid_spell_visible_rows_skips_collapsed_fold_gaps() {
+    let script = sample_script(200);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    state.model.set_folds(vec![grid_model::FoldRange {
+        id: 0,
+        start: 1,
+        end: 198,
+        collapsed: true,
+    }]);
+    assert_eq!(state.model.fold_header_at(1), Some((true, 198)));
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    assert_eq!(state.spell.visible_rows, vec![0, 1, 199]);
+}
+
+#[test]
+fn sync_row_updates_comment_rows_delta_and_invalidates_spell_on_tag_or_meta_change() {
+    let script = sample_script(2);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    assert!(!state.has_any_comment());
+
+    state.spell.set_row(
+        0,
+        &[SpellSpan {
+            range: 0..4,
+            soft: false,
+        }],
+    );
+    assert_eq!(state.spell.row_spans(0).len(), 1);
+
+    // Inserting {\k10} preserves Simplify display_text, yet shifts marker_offsets -> must clear spell.
+    let mut ev0 = script.events().next().expect("ev0").clone();
+    ev0.set_text(format!("{{\\k10}}{}", ev0.text()));
+    state.sync_row(0, &ev0);
+    assert!(
+        state.spell.row_spans(0).is_empty(),
+        "override tag edit must invalidate cached spell spans"
+    );
+
+    // Toggling Comment via sync_row updates comment_rows delta and invalidates spell.
+    state.spell.set_row(
+        0,
+        &[SpellSpan {
+            range: 0..4,
+            soft: false,
+        }],
+    );
+    ev0.set_kind(EventKind::Comment);
+    state.sync_row(0, &ev0);
+    assert!(state.has_any_comment());
+    assert_eq!(state.spell.row_spans(0), []);
+
+    ev0.set_kind(EventKind::Dialogue);
+    state.sync_row(0, &ev0);
+    assert!(!state.has_any_comment());
+}
+
+#[test]
+fn auto_fit_column_width_uses_total_rows_and_display_text_with_single_font_lock() {
+    let mut script = sample_script(5);
+    script
+        .ensure_events_section_mut()
+        .get_event_mut(0)
+        .expect("ev0")
+        .set_text(format!("{{\\p1}}m 0 0 l {}", "100 100 ".repeat(200)));
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let font_body = FontId::proportional(12.0);
+    let num_w = super::render::auto_fit_column_width(
+        &ctx,
+        &font_body,
+        &cat,
+        &script,
+        &state,
+        GridColumn::LineNumber,
+    );
+    let text_w = super::render::auto_fit_column_width(
+        &ctx,
+        &font_body,
+        &cat,
+        &script,
+        &state,
+        GridColumn::Text,
+    );
+    assert!(
+        num_w >= 18.0 && text_w < 1200.0,
+        "capped display_text fit={text_w}, num_w={num_w}"
+    );
+    let _ = (pal, screen);
+}
