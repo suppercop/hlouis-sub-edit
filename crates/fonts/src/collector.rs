@@ -356,7 +356,7 @@ fn dedup_target_filenames(
             .ok_or_else(|| FontsCollectorError::InvalidFontPath { path: src.clone() })?
             .to_string_lossy()
             .into_owned();
-        let chosen = if used_lower.insert(orig.to_ascii_lowercase()) {
+        let chosen = if used_lower.insert(orig.to_lowercase()) {
             orig
         } else {
             let (stem, ext) = match orig.rsplit_once('.') {
@@ -369,7 +369,7 @@ fn dedup_target_filenames(
                     Some(e) => format!("{stem}_{n}.{e}"),
                     None => format!("{orig}_{n}"),
                 };
-                if used_lower.insert(cand.to_ascii_lowercase()) {
+                if used_lower.insert(cand.to_lowercase()) {
                     break cand;
                 }
                 n += 1;
@@ -380,7 +380,48 @@ fn dedup_target_filenames(
     Ok(out)
 }
 
+fn canonical_dir_or_dot(path: &Path) -> Option<PathBuf> {
+    let dir = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    fs::canonicalize(dir).ok()
+}
+
+fn same_existing_file(src: &Path, target: &Path) -> bool {
+    let Ok(target_meta) = fs::symlink_metadata(target) else {
+        return false;
+    };
+    if target_meta.file_type().is_symlink() {
+        if let (Some(sp), Some(tp), Some(sn), Some(tn)) = (
+            src.parent().and_then(canonical_dir_or_dot),
+            target.parent().and_then(canonical_dir_or_dot),
+            src.file_name(),
+            target.file_name(),
+        ) {
+            #[cfg(windows)]
+            let same_name =
+                sn.to_string_lossy().to_lowercase() == tn.to_string_lossy().to_lowercase();
+            #[cfg(not(windows))]
+            let same_name = sn == tn;
+            if sp == tp && same_name {
+                return true;
+            }
+        }
+        return false;
+    }
+    let (Ok(canon_src), Ok(canon_target)) = (fs::canonicalize(src), fs::canonicalize(target))
+    else {
+        return false;
+    };
+    canon_src == canon_target
+}
+
 fn copy_file_atomic(src: &Path, target: &Path, dest_dir: &Path) -> Result<(), FontsCollectorError> {
+    if same_existing_file(src, target) {
+        return Ok(());
+    }
     let mut reader = File::open(src).map_err(|source| FontsCollectorError::Io {
         path: src.to_path_buf(),
         source,
@@ -405,6 +446,7 @@ fn copy_file_atomic(src: &Path, target: &Path, dest_dir: &Path) -> Result<(), Fo
                 source,
             })?;
     }
+    drop(reader);
     fs::rename(&tmp_path, target).map_err(|source| FontsCollectorError::Io {
         path: target.to_path_buf(),
         source,
@@ -427,6 +469,22 @@ fn copy_font_files_to_dir(
     let mut copied = Vec::with_capacity(planned.len());
     for (src, fname) in planned {
         let target = dest_dir.join(&fname);
+        if same_existing_file(&src, &target) {
+            let msg = if vi {
+                format!(
+                    "Phông '{fname}' đã nằm tại '{}', giữ nguyên tệp nguồn.",
+                    target.display()
+                )
+            } else {
+                format!(
+                    "Font '{fname}' already resides at '{}'; kept source file.",
+                    target.display()
+                )
+            };
+            push_log(log, CollectorLogSeverity::Info, msg);
+            copied.push(target);
+            continue;
+        }
         copy_file_atomic(&src, &target, dest_dir)?;
         let msg = if vi {
             format!("Đã chép '{fname}' tới '{}'.", target.display())
@@ -472,6 +530,22 @@ fn symlink_font_files_to_dir(
     let mut collected = Vec::with_capacity(planned.len());
     for (src, fname) in planned {
         let target = dest_dir.join(&fname);
+        if same_existing_file(&src, &target) {
+            let msg = if vi {
+                format!(
+                    "Phông '{fname}' đã nằm tại '{}', giữ nguyên tệp nguồn.",
+                    target.display()
+                )
+            } else {
+                format!(
+                    "Font '{fname}' already resides at '{}'; kept source file.",
+                    target.display()
+                )
+            };
+            push_log(log, CollectorLogSeverity::Info, msg);
+            collected.push(target);
+            continue;
+        }
         let _ = fs::remove_file(&target);
         if create_file_symlink(&src, &target).is_ok() {
             let msg = if vi {
@@ -1280,6 +1354,74 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
             fs::read(link_dir.join("Regular.ttf")).unwrap(),
             b"FONT-A-DATA"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn w14_p0_copy_and_symlink_into_source_dir_preserve_source_files_and_unicode_dedup() {
+        let base = temp_collector_dir("w14_same_file");
+        let shared_dir = base.join("project_fonts");
+        fs::create_dir_all(&shared_dir).expect("mkdir shared");
+        let font_path = shared_dir.join("SourceFont.ttf");
+        let payload = b"ORIGINAL-PROJECT-LOCAL-FONT-BYTES";
+        fs::write(&font_path, payload).expect("write font");
+        let saved_script = shared_dir.join("ep.ass");
+
+        let script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,LocalFont,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello\n",
+        )
+        .value;
+
+        let mut provider = MockFontFileProvider::default();
+        provider.add_full_font(
+            FontSpec::new("LocalFont", WEIGHT_NORMAL, false),
+            vec![font_path.clone()],
+        );
+
+        let sym_res = run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::SymlinkToFolder,
+            Some(&shared_dir),
+            None,
+        )
+        .expect("symlink into source dir must succeed without deleting source");
+        assert_eq!(sym_res.collected_files.len(), 1);
+        assert_eq!(fs::read(&font_path).expect("source still exists"), payload);
+
+        let copy_res = run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::CopyToFolder,
+            Some(&shared_dir),
+            None,
+        )
+        .expect("copy into source dir must succeed without sharing violation");
+        assert_eq!(copy_res.collected_files.len(), 1);
+        assert_eq!(fs::read(&font_path).expect("source still intact"), payload);
+
+        let script_res = run_fonts_collector(
+            &script,
+            &provider,
+            CollectorAction::CopyToScriptFolder,
+            None,
+            Some(&saved_script),
+        )
+        .expect("copy to script folder holding source font must succeed");
+        assert_eq!(script_res.collected_files.len(), 1);
+        assert_eq!(fs::read(&font_path).expect("source still intact"), payload);
+
+        // Non-ASCII Unicode case folding (`Ü` vs `ü`) must deduplicate cleanly on case-insensitive FS.
+        let plan = dedup_target_filenames(&[
+            base.join("a").join("Ünicode.ttf"),
+            base.join("b").join("ünicode.ttf"),
+            base.join("c").join("ÜNICODE.ttf"),
+        ])
+        .expect("dedup unicode");
+        assert_eq!(plan[0].1, "Ünicode.ttf");
+        assert_eq!(plan[1].1, "ünicode_1.ttf");
+        assert_eq!(plan[2].1, "ÜNICODE_2.ttf");
 
         let _ = fs::remove_dir_all(&base);
     }

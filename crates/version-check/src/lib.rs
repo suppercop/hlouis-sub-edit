@@ -16,6 +16,14 @@ use thiserror::Error;
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/suppercop/hlouis-sub-edit/releases/latest";
 
+const ALLOWED_RELEASE_URL_PREFIX: &[u8] = b"https://github.com/suppercop/hlouis-sub-edit/";
+
+#[inline]
+fn is_valid_release_html_url(url: &str) -> bool {
+    let bytes = url.as_bytes();
+    bytes.starts_with(ALLOWED_RELEASE_URL_PREFIX) && !bytes.iter().any(|&b| b <= b' ' || b == 0x7f)
+}
+
 /// Default network timeout for update checks.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -293,13 +301,17 @@ pub fn check_for_updates_semver(
 
     if latest_ver > current {
         let name = dto.name.unwrap_or_default();
+        let html_url = dto
+            .html_url
+            .filter(|url| is_valid_release_html_url(url))
+            .unwrap_or_default();
         Ok(UpdateStatus::UpdateAvailable {
             current: current.core,
             latest: ReleaseInfo {
                 version: latest_ver.core,
                 tag_name: dto.tag_name,
                 name,
-                html_url: dto.html_url.unwrap_or_default(),
+                html_url,
                 body: dto.body.unwrap_or_default(),
                 published_at: dto.published_at.unwrap_or_default(),
             },
@@ -412,7 +424,7 @@ fn show_update_dialog_inner(
             } else {
                 ui.strong(format!("New version available: {ver_label}"));
             }
-            if latest.html_url.starts_with("https://") || latest.html_url.starts_with("http://") {
+            if is_valid_release_html_url(&latest.html_url) {
                 ui.hyperlink_to(
                     catalog
                         .get("update-open-release")
@@ -577,5 +589,47 @@ mod tests {
         harness.run();
         drop(harness);
         assert!(!clicked);
+    }
+
+    #[test]
+    fn w14_p2_rejects_non_https_and_external_release_html_urls() {
+        let cur = SemVer::parse("0.2.0").expect("cur");
+        for bad_url in [
+            "http://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0",
+            "https://evil.example.com/phish",
+            "https://github.com/other/repo/releases/tag/v1.0.0",
+            "https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0 bad",
+        ] {
+            let mock = MockTransport {
+                response: Ok(format!(r#"{{"tag_name":"v1.0.0","html_url":"{bad_url}"}}"#)),
+            };
+            let status = check_for_updates(cur, true, DEFAULT_TIMEOUT, &mock).expect("ok");
+            match status {
+                UpdateStatus::UpdateAvailable { latest, .. } => {
+                    assert!(
+                        latest.html_url.is_empty(),
+                        "unsafe html_url '{bad_url}' must be stripped, got '{}'",
+                        latest.html_url
+                    );
+                }
+                UpdateStatus::UpToDate { .. } => panic!("expected UpdateAvailable"),
+            }
+            assert!(!is_valid_release_html_url(bad_url));
+        }
+
+        let good_url = "https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0";
+        assert!(is_valid_release_html_url(good_url));
+        let mock_good = MockTransport {
+            response: Ok(format!(
+                r#"{{"tag_name":"v1.0.0","html_url":"{good_url}"}}"#
+            )),
+        };
+        let status = check_for_updates(cur, true, DEFAULT_TIMEOUT, &mock_good).expect("ok");
+        match status {
+            UpdateStatus::UpdateAvailable { latest, .. } => {
+                assert_eq!(latest.html_url, good_url);
+            }
+            UpdateStatus::UpToDate { .. } => panic!("expected UpdateAvailable"),
+        }
     }
 }

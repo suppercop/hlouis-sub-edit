@@ -339,11 +339,16 @@ pub fn is_polluted_geometry_on_monitors(
     } else {
         monitors
     };
-    // Maximized Win32 windows often record outer border offsets like (-8, -8); negative monitor
-    // coordinates on secondary monitors (e.g. x = -1280) are valid when they fit that monitor.
-    let margin_tolerance = 2.0;
+    // Maximized Win32 windows often record outer border offsets like (-8, -8), and Windows
+    // normal/snapped windows include an invisible ~7px left DWM resize border.
+    let margin_tolerance = if ui_state.window_maximized { 2.0 } else { 10.0 };
     for &work in list {
-        if width >= work.width * 0.90 || height >= work.height * 0.90 {
+        let maximized_bleed = if ui_state.window_maximized {
+            width >= work.width * 0.90 || height >= work.height * 0.90
+        } else {
+            width >= work.width * 0.90 && height >= work.height * 0.90
+        };
+        if maximized_bleed {
             continue;
         }
         let work_right = work.x + work.width;
@@ -465,11 +470,11 @@ mod native {
 
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
+    pub(super) struct Rect {
+        pub(super) left: i32,
+        pub(super) top: i32,
+        pub(super) right: i32,
+        pub(super) bottom: i32,
     }
 
     #[repr(C)]
@@ -514,9 +519,15 @@ mod native {
         dw_flags: u32,
     }
 
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+    const MDT_EFFECTIVE_DPI: u32 = 0;
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn LoadLibraryA(lp_lib_file_name: *const std::ffi::c_char) -> isize;
+        fn GetProcAddress(hmodule: isize, lp_proc_name: *const std::ffi::c_char) -> *const c_void;
     }
 
     #[link(name = "user32")]
@@ -536,12 +547,18 @@ mod native {
         fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
         fn GetDpiForSystem() -> u32;
         fn GetDpiForWindow(hwnd: isize) -> u32;
+        fn SetThreadDpiAwarenessContext(dpi_context: isize) -> isize;
+        #[cfg(test)]
+        fn GetThreadDpiAwarenessContext() -> isize;
+        #[cfg(test)]
+        fn AreDpiAwarenessContextsEqual(dpi_context_a: isize, dpi_context_b: isize) -> i32;
         fn SystemParametersInfoW(
             ui_action: u32,
             ui_param: u32,
             pv_param: *mut c_void,
             f_win_ini: u32,
         ) -> i32;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
         fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
         fn EnumDisplayMonitors(
@@ -586,22 +603,118 @@ mod native {
         ) -> i32;
     }
 
+    struct ThreadDpiAwarenessGuard {
+        prev: isize,
+    }
+
+    impl ThreadDpiAwarenessGuard {
+        fn enter_per_monitor_v2() -> Self {
+            // SAFETY: `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` (`-4`) is a standard Win32
+            // pseudo-handle; `SetThreadDpiAwarenessContext` returns the prior context handle (or 0).
+            let prev =
+                unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            Self { prev }
+        }
+    }
+
+    impl Drop for ThreadDpiAwarenessGuard {
+        fn drop(&mut self) {
+            if self.prev != 0 {
+                // SAFETY: `self.prev` was returned by `SetThreadDpiAwarenessContext`.
+                unsafe {
+                    let _ = SetThreadDpiAwarenessContext(self.prev);
+                }
+            }
+        }
+    }
+
+    type GetDpiForMonitorFn = unsafe extern "system" fn(isize, u32, *mut u32, *mut u32) -> i32;
+
+    fn get_dpi_for_monitor_fn() -> Option<GetDpiForMonitorFn> {
+        static FN: std::sync::OnceLock<Option<GetDpiForMonitorFn>> = std::sync::OnceLock::new();
+        *FN.get_or_init(|| {
+            // SAFETY: `"shcore.dll\0"` and `"GetDpiForMonitor\0"` are static NUL-terminated C strings.
+            // Loaded `shcore.dll` stays mapped for the lifetime of the process.
+            unsafe {
+                let module = LoadLibraryA(c"shcore.dll".as_ptr());
+                if module == 0 {
+                    return None;
+                }
+                let sym = GetProcAddress(module, c"GetDpiForMonitor".as_ptr());
+                if sym.is_null() {
+                    return None;
+                }
+                Some(std::mem::transmute::<*const c_void, GetDpiForMonitorFn>(
+                    sym,
+                ))
+            }
+        })
+    }
+
+    fn monitor_scale(hmon: isize, fallback_scale: f32) -> f32 {
+        if hmon != 0
+            && let Some(get_dpi_for_monitor) = get_dpi_for_monitor_fn()
+        {
+            let mut dx = 0u32;
+            let mut dy = 0u32;
+            // SAFETY: `hmon` is a live `HMONITOR`; `dx` and `dy` are valid writable `u32` locals.
+            let hr =
+                unsafe { get_dpi_for_monitor(hmon, MDT_EFFECTIVE_DPI, &raw mut dx, &raw mut dy) };
+            if hr == 0 && dx > 0 {
+                return (dx.max(96)) as f32 / 96.0;
+            }
+        }
+        fallback_scale
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_monitor_queries_restore_thread_dpi_awareness() {
+        // SAFETY: Testing thread DPI awareness restoration with standard Win32 pseudo-handle
+        // `-1` (UNAWARE), restoring the caller thread's original context before returning.
+        unsafe {
+            let orig = SetThreadDpiAwarenessContext(-1);
+            let _ = primary_work_area();
+            let areas = all_monitor_work_areas();
+            assert_ne!(areas, Vec::new());
+            let after = GetThreadDpiAwarenessContext();
+            if orig != 0 {
+                assert_ne!(
+                    AreDpiAwarenessContextsEqual(after, -1),
+                    0,
+                    "monitor queries must restore caller thread DPI awareness context"
+                );
+                let _ = SetThreadDpiAwarenessContext(orig);
+            }
+        }
+    }
+
     /// Queries primary Windows monitor work area in logical points plus DPI scale.
     #[must_use]
     pub fn primary_work_area() -> WorkArea {
+        let _dpi_guard = ThreadDpiAwarenessGuard::enter_per_monitor_v2();
         let mut rc = Rect::default();
         // SAFETY: `SPI_GETWORKAREA` writes one initialized `Rect` into `rc`.
         let ok =
             unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut rc).cast::<c_void>(), 0) };
         // SAFETY: `GetDpiForSystem` takes no pointers and returns system DPI.
-        let dpi = unsafe { GetDpiForSystem() }.max(96);
-        let scale = dpi as f32 / 96.0;
+        let fallback_scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.0;
         if ok == 0 || rc.right <= rc.left || rc.bottom <= rc.top {
             return WorkArea {
-                scale,
+                scale: fallback_scale,
                 ..WorkArea::default()
             };
         }
+        // SAFETY: `MonitorFromPoint` takes a value `Point` and returns the primary monitor handle.
+        let hmon = unsafe {
+            MonitorFromPoint(
+                Point {
+                    x: rc.left,
+                    y: rc.top,
+                },
+                MONITOR_DEFAULTTOPRIMARY,
+            )
+        };
+        let scale = monitor_scale(hmon, fallback_scale);
         WorkArea {
             x: rc.left as f32 / scale,
             y: rc.top as f32 / scale,
@@ -615,7 +728,7 @@ mod native {
     #[must_use]
     pub fn all_monitor_work_areas() -> Vec<WorkArea> {
         struct EnumCtx {
-            scale: f32,
+            fallback_scale: f32,
             areas: Vec<WorkArea>,
         }
 
@@ -641,7 +754,7 @@ mod native {
                     && mi.rc_work.bottom > mi.rc_work.top
                 {
                     let ctx = &mut *ctx_ptr;
-                    let scale = ctx.scale;
+                    let scale = monitor_scale(hmon, ctx.fallback_scale);
                     ctx.areas.push(WorkArea {
                         x: mi.rc_work.left as f32 / scale,
                         y: mi.rc_work.top as f32 / scale,
@@ -654,10 +767,11 @@ mod native {
             1
         }
 
+        let _dpi_guard = ThreadDpiAwarenessGuard::enter_per_monitor_v2();
         // SAFETY: `GetDpiForSystem` takes no pointers and returns system DPI.
         let dpi = unsafe { GetDpiForSystem() }.max(96);
         let mut ctx = EnumCtx {
-            scale: dpi as f32 / 96.0,
+            fallback_scale: dpi as f32 / 96.0,
             areas: Vec::new(),
         };
         // SAFETY: `&raw mut ctx` remains valid for the synchronous duration of `EnumDisplayMonitors`.
@@ -765,18 +879,51 @@ mod native {
             normal.height,
             scale,
         );
-        // `rcNormalPosition` uses workspace coordinates with (0, 0) at `mi.rc_work` top-left.
-        let left = (work_width_px - target_width) / 2;
-        let top = (work_height_px - target_height) / 2;
-        wp.rc_normal_position = Rect {
+        let mut primary_work = Rect::default();
+        // SAFETY: `SPI_GETWORKAREA` writes one initialized `Rect` into `primary_work`.
+        let primary_ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&raw mut primary_work).cast::<c_void>(),
+                0,
+            )
+        };
+        if primary_ok == 0
+            || primary_work.right <= primary_work.left
+            || primary_work.bottom <= primary_work.top
+        {
+            primary_work = mi.rc_work;
+        }
+        wp.rc_normal_position = compute_workspace_centered_placement(
+            mi.rc_work,
+            primary_work,
+            target_width,
+            target_height,
+        );
+        // SAFETY: `wp` preserves `show_cmd == SW_SHOWMAXIMIZED` while updating only `rcNormalPosition`.
+        unsafe {
+            SetWindowPlacement(hwnd, &raw const wp);
+        }
+    }
+
+    pub(super) const fn compute_workspace_centered_placement(
+        monitor_work: Rect,
+        primary_work: Rect,
+        target_width: i32,
+        target_height: i32,
+    ) -> Rect {
+        // `WINDOWPLACEMENT.rcNormalPosition` uses workspace coordinates relative to the PRIMARY
+        // monitor work-area top-left (`SPI_GETWORKAREA`), not the target monitor's own top-left.
+        let work_width_px = monitor_work.right - monitor_work.left;
+        let work_height_px = monitor_work.bottom - monitor_work.top;
+        let left = (monitor_work.left - primary_work.left) + (work_width_px - target_width) / 2;
+        let top = (monitor_work.top - primary_work.top) + (work_height_px - target_height) / 2;
+        Rect {
             left,
             top,
             right: left + target_width,
             bottom: top + target_height,
-        };
-        // SAFETY: `wp` preserves `show_cmd == SW_SHOWMAXIMIZED` while updating only `rcNormalPosition`.
-        unsafe {
-            SetWindowPlacement(hwnd, &raw const wp);
         }
     }
 
@@ -1562,5 +1709,64 @@ mod tests {
             native::compute_clamped_normal_size(1920, 1080, 1280.0, 720.0, 1.0),
             (1280, 720)
         );
+    }
+
+    #[test]
+    fn w14_p1_half_screen_snapped_normal_window_with_dwm_border_is_not_polluted() {
+        let work = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1032.0,
+            scale: 1.0,
+        };
+        // Win+Left half-screen snapped normal window has full height and ~7px DWM left bleed.
+        let snapped_left = UiStatePrefs {
+            window_width: Some(960.0),
+            window_height: Some(1032.0),
+            window_x: Some(-7.0),
+            window_y: Some(0.0),
+            window_maximized: false,
+            ..UiStatePrefs::default()
+        };
+        assert!(!is_polluted_geometry(&snapped_left, work));
+
+        // Maximized bleed stored without `window_maximized = true` is still detected as polluted.
+        let unmarked_max = UiStatePrefs {
+            window_width: Some(1920.0),
+            window_height: Some(1008.0),
+            window_x: Some(-8.0),
+            window_y: Some(-8.0),
+            window_maximized: false,
+            ..UiStatePrefs::default()
+        };
+        assert!(is_polluted_geometry(&unmarked_max, work));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w14_p1_secondary_monitor_workspace_placement_and_dpi_awareness_restoration() {
+        // Secondary monitor to the left (-1920..0) while primary has a top taskbar (top=40).
+        let secondary_work = native::Rect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let primary_work = native::Rect {
+            left: 0,
+            top: 40,
+            right: 1920,
+            bottom: 1080,
+        };
+        let placed =
+            native::compute_workspace_centered_placement(secondary_work, primary_work, 1280, 720);
+        // Screen center on secondary: (-1600, 160); relative to primary_work (0, 40): (-1600, 120).
+        assert_eq!(placed.left, -1600);
+        assert_eq!(placed.top, 120);
+        assert_eq!(placed.right, -320);
+        assert_eq!(placed.bottom, 840);
+
+        native::assert_monitor_queries_restore_thread_dpi_awareness();
     }
 }

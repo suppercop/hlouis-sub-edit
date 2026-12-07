@@ -230,15 +230,8 @@ impl GdiTextExtents {
                 .map(|(k, _)| k.clone())
             && let Some(evicted) = cache.remove(&evict_key)
         {
-            if self.selected_hfont.get() == evicted.hfont {
-                let orig = self.orig_obj.get();
-                if !orig.is_null() {
-                    // SAFETY: Restore original DC object before deleting currently-selected font.
-                    unsafe { SelectObject(self.hdc, orig) };
-                }
-                self.selected_hfont.set(std::ptr::null_mut());
-            }
-            // SAFETY: `evicted.hfont` is no longer selected in `self.hdc`.
+            // SAFETY: `evicted.hfont` is no longer selected in `self.hdc` (`self.selected_hfont`
+            // already holds the newly created `hfont`).
             unsafe { DeleteObject(evicted.hfont) };
         }
         let entry = CachedFont {

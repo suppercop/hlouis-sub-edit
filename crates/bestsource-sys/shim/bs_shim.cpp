@@ -694,10 +694,13 @@ public:
             bit_depth = 16;
 
         if (!direct_420p8 && !direct_420p10 && !direct_nv12 && !direct_p010 && !direct_444p16) {
-            if (!UnpackSws || UnpackW != Width || UnpackH != Height || UnpackFmt != F->format ||
+            if (!UnpackSws || !UnpackFrame || !UnpackFrame->data[0] ||
+                UnpackW != Width || UnpackH != Height || UnpackFmt != F->format ||
                 UnpackCs != unpack_cs || UnpackRange != unpack_range) {
                 sws_freeContext(UnpackSws);
                 av_frame_free(&UnpackFrame);
+                UnpackSws = nullptr;
+                UnpackW = UnpackH = UnpackFmt = UnpackCs = UnpackRange = 0;
                 UnpackSws = sws_getContext(Width, Height, static_cast<AVPixelFormat>(F->format),
                                            Width, Height, AV_PIX_FMT_YUV444P16LE,
                                            SWS_BILINEAR, nullptr, nullptr, nullptr);
@@ -713,8 +716,10 @@ public:
                 UnpackFrame->format = AV_PIX_FMT_YUV444P16LE;
                 UnpackFrame->width = Width;
                 UnpackFrame->height = Height;
-                if (av_frame_get_buffer(UnpackFrame, 32) < 0)
+                if (av_frame_get_buffer(UnpackFrame, 32) < 0) {
+                    av_frame_free(&UnpackFrame);
                     throw BestSourceException("av_frame_get_buffer failed");
+                }
                 UnpackW = Width;
                 UnpackH = Height;
                 UnpackFmt = F->format;
@@ -800,13 +805,15 @@ public:
             ConvertHdrLut(F, Meta, Width, Height, Dst, Stride);
             return;
         }
-        Convert(F, Width, Height, Dst, Stride);
+        Convert(F, Meta, Width, Height, Dst, Stride);
     }
 
-    void Convert(const AVFrame *F, int Width, int Height, uint8_t *Dst, ptrdiff_t Stride) {
+    void Convert(const AVFrame *F, const bs_frame_props *Meta, int Width, int Height, uint8_t *Dst,
+                 ptrdiff_t Stride) {
         if (!F || !Dst || !ValidRgbaLayout(Width, Height, Stride))
             throw BestSourceException("invalid RGBA output dimensions or stride");
-        int NewCs = bs_rust_sws_colorspace(F->colorspace, F->height);
+        const int effective_cs = PopulateFrameProps(F, Meta, nullptr).colorspace;
+        int NewCs = bs_rust_sws_colorspace(effective_cs, F->height);
         int NewRange = F->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
         if (!Sws || W != Width || H != Height || Fmt != F->format || Cs != NewCs || Range != NewRange) {
             sws_freeContext(Sws);
@@ -4161,6 +4168,91 @@ extern "C" int bs_test_hdr_worker_fallback_check(void) {
             if (seen[static_cast<size_t>(y)].load(std::memory_order_relaxed) != 1)
                 return BS_ERR;
         }
+        return BS_OK;
+    } catch (...) {
+        return BS_ERR;
+    }
+}
+
+extern "C" int bs_test_w14_abi_and_converter_check(size_t frame_props_sz, size_t display_frame_sz,
+                                                   size_t display_rot_off) {
+    try {
+        if (sizeof(bs_frame_props) != 48 || frame_props_sz != sizeof(bs_frame_props))
+            return BS_ERR;
+        if (sizeof(bs_display_frame) != 120 || display_frame_sz != sizeof(bs_display_frame))
+            return BS_ERR;
+        if (display_rot_off != offsetof(bs_display_frame, rotation_deg))
+            return BS_ERR;
+
+        // Verify RgbaConverter::ConvertWithOptions honors Meta->colorspace when F->colorspace is UNSPECIFIED.
+        constexpr int kW = 16;
+        constexpr int kH = 16;
+        struct FrameGuard {
+            AVFrame *f = av_frame_alloc();
+            ~FrameGuard() { av_frame_free(&f); }
+        } fg;
+        if (!fg.f)
+            return BS_ERR;
+        fg.f->format = AV_PIX_FMT_YUV420P;
+        fg.f->width = kW;
+        fg.f->height = kH;
+        fg.f->colorspace = AVCOL_SPC_UNSPECIFIED;
+        fg.f->color_range = AVCOL_RANGE_MPEG;
+        if (av_frame_get_buffer(fg.f, 32) < 0)
+            return BS_ERR;
+        for (int y = 0; y < kH; ++y)
+            std::memset(fg.f->data[0] + y * fg.f->linesize[0], 180, kW);
+        for (int y = 0; y < kH / 2; ++y) {
+            std::memset(fg.f->data[1] + y * fg.f->linesize[1], 40, kW / 2);
+            std::memset(fg.f->data[2] + y * fg.f->linesize[2], 220, kW / 2);
+        }
+
+        bs_frame_props meta709{};
+        meta709.colorspace = AVCOL_SPC_BT709;
+        meta709.primaries = AVCOL_PRI_BT709;
+        meta709.transfer = AVCOL_TRC_BT709;
+
+        bs_frame_props meta601{};
+        meta601.colorspace = AVCOL_SPC_BT470BG;
+        meta601.primaries = AVCOL_PRI_BT470BG;
+        meta601.transfer = AVCOL_TRC_GAMMA28;
+
+        std::array<uint8_t, kW * kH * 4> out709{};
+        std::array<uint8_t, kW * kH * 4> out601{};
+        RgbaConverter conv;
+        conv.ConvertWithOptions(fg.f, &meta709, kW, kH, out709.data(), kW * 4, false);
+        conv.ConvertWithOptions(fg.f, &meta601, kW, kH, out601.data(), kW * 4, false);
+        if (out709 == out601)
+            return BS_ERR;
+
+        // Verify HDR unpack fallback on non-direct YUV422P10LE cleanly sets alpha=255.
+        struct FrameGuard422 {
+            AVFrame *f = av_frame_alloc();
+            ~FrameGuard422() { av_frame_free(&f); }
+        } fg422;
+        if (!fg422.f)
+            return BS_ERR;
+        fg422.f->format = AV_PIX_FMT_YUV422P10LE;
+        fg422.f->width = kW;
+        fg422.f->height = kH;
+        fg422.f->colorspace = AVCOL_SPC_BT2020_NCL;
+        fg422.f->color_primaries = AVCOL_PRI_BT2020;
+        fg422.f->color_trc = AVCOL_TRC_SMPTE2084;
+        if (av_frame_get_buffer(fg422.f, 32) < 0)
+            return BS_ERR;
+        for (int y = 0; y < kH; ++y) {
+            auto *row = reinterpret_cast<uint16_t *>(fg422.f->data[0] + y * fg422.f->linesize[0]);
+            std::fill_n(row, kW, uint16_t(512));
+            auto *u = reinterpret_cast<uint16_t *>(fg422.f->data[1] + y * fg422.f->linesize[1]);
+            auto *v = reinterpret_cast<uint16_t *>(fg422.f->data[2] + y * fg422.f->linesize[2]);
+            std::fill_n(u, kW / 2, uint16_t(512));
+            std::fill_n(v, kW / 2, uint16_t(512));
+        }
+        std::array<uint8_t, kW * kH * 4> out_hdr{};
+        conv.ConvertWithOptions(fg422.f, nullptr, kW, kH, out_hdr.data(), kW * 4, true);
+        if (out_hdr[3] != 255)
+            return BS_ERR;
+
         return BS_OK;
     } catch (...) {
         return BS_ERR;

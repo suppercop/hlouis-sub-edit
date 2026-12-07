@@ -50,6 +50,11 @@ const PLAY_START_POLICY: PlayStartWaitPolicy = PlayStartWaitPolicy {
 /// Upper safety ceiling when `PriorityDecode` is actively executing a cold seek so a single
 /// hung demuxer cannot stall UI playback forever, while normal >25 ms seeks complete first.
 const HARD_PLAY_WAIT_MAX: Duration = Duration::from_millis(2_000);
+/// Maximum number of PCM frames materialized in a single fallback spectrum worker chunk.
+const MAX_SPECTRUM_CHUNK_FRAMES: u64 = 4_800_000;
+/// Capacity threshold above which the background spectrum worker shrinks scratch buffers after use.
+const WORKER_SCRATCH_SHRINK_CAP: usize = 512 * 1024;
+
 /// RAM budget of the decoded PCM cache; older blocks spill to a temp file beyond it.
 const CACHE_RAM_BYTES: usize = 160 * 1024 * 1024;
 /// Minimum interval between coalesced `DataChanged` / repaint notifications (~60 Hz).
@@ -100,14 +105,12 @@ struct DataNotifyInner {
 /// Coalesces `Msg::DataChanged`, `ctx.request_repaint()`, and `WaveformPyramid` snapshot
 /// publishing across sequential and priority decoder threads.
 struct DataNotifier {
-    data_dirty: AtomicBool,
     inner: Mutex<DataNotifyInner>,
 }
 
 impl DataNotifier {
     fn new() -> Self {
         Self {
-            data_dirty: AtomicBool::new(false),
             inner: Mutex::new(DataNotifyInner {
                 range: None,
                 last_notify: None,
@@ -256,14 +259,20 @@ fn run_spectrum_worker(
             continue;
         };
         let _trace = perf_metrics::frame_trace::span("worker.spectrum_chunk_build");
-        let n = usize::try_from(req.end_frame.saturating_sub(req.start_frame)).unwrap_or(0);
+        let n = usize::try_from(
+            req.end_frame
+                .saturating_sub(req.start_frame)
+                .min(MAX_SPECTRUM_CHUNK_FRAMES),
+        )
+        .unwrap_or(0);
         if n == 0 {
             continue;
         }
+        let capped_end = req.start_frame.saturating_add(n as u64);
         pcm.clear();
         pcm.resize(n.saturating_mul(channels), 0);
         let revision = cache
-            .range_revision(req.start_frame, req.end_frame)
+            .range_revision(req.start_frame, capped_end)
             .unwrap_or(req.revision);
         let got = cache.read_frames(req.start_frame, &mut pcm).unwrap_or(0);
         mono.clear();
@@ -277,9 +286,10 @@ fn run_spectrum_worker(
             req.quality,
             spectrum::DEFAULT_DERIVATION_SCALE,
         );
+        shrink_worker_scratch(&mut pcm, &mut mono);
         let chunk = SpectrumChunk {
             start_frame: req.start_frame,
-            end_frame: req.end_frame,
+            end_frame: capped_end,
             revision,
             cache: built,
         };
@@ -288,6 +298,37 @@ fn run_spectrum_worker(
         }
         ctx.request_repaint();
     }
+}
+
+fn shrink_worker_scratch(pcm: &mut Vec<i16>, mono: &mut Vec<f32>) {
+    pcm.clear();
+    if pcm.capacity() > WORKER_SCRATCH_SHRINK_CAP {
+        pcm.shrink_to(WORKER_SCRATCH_SHRINK_CAP);
+    }
+    mono.clear();
+    if mono.capacity() > WORKER_SCRATCH_SHRINK_CAP {
+        mono.shrink_to(WORKER_SCRATCH_SHRINK_CAP);
+    }
+}
+
+fn cap_spectrum_chunk_range(want_s: u64, want_e: u64, total_frames: u64) -> (u64, u64) {
+    let want_e = want_e.min(total_frames);
+    let want_s = want_s.min(want_e);
+    let span = want_e.saturating_sub(want_s);
+    if span >= MAX_SPECTRUM_CHUNK_FRAMES {
+        let mid = want_s + span / 2;
+        let half = MAX_SPECTRUM_CHUNK_FRAMES / 2;
+        let c_s = mid.saturating_sub(half);
+        let c_e = c_s
+            .saturating_add(MAX_SPECTRUM_CHUNK_FRAMES)
+            .min(total_frames);
+        return (c_s, c_e);
+    }
+    let max_margin = (MAX_SPECTRUM_CHUNK_FRAMES - span) / 2;
+    let margin = span.min(max_margin);
+    let c_s = want_s.saturating_sub(margin);
+    let c_e = want_e.saturating_add(margin).min(total_frames);
+    (c_s, c_e)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -432,6 +473,8 @@ pub struct NativeAudio {
     active_play_end: u64,
     reported_duration_ms: i64,
     fast_play_owner: u64,
+    output_init_done: bool,
+    pending_error: Option<String>,
 }
 
 struct PendingPlay {
@@ -925,7 +968,6 @@ impl DecodeProgress<'_> {
                 Some(existing) => existing.start.min(range.start)..existing.end.max(range.end),
                 None => range,
             });
-            self.notifier.data_dirty.store(true, Ordering::Release);
 
             let publish = urgent
                 || inner
@@ -941,7 +983,6 @@ impl DecodeProgress<'_> {
                     .is_none_or(|t| now.duration_since(t) >= NOTIFY_MIN_INTERVAL);
             let flushed = if notify {
                 inner.last_notify = Some(now);
-                self.notifier.data_dirty.store(false, Ordering::Release);
                 inner.range.take()
             } else {
                 None
@@ -966,7 +1007,6 @@ impl DecodeProgress<'_> {
                 .inner
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            self.notifier.data_dirty.store(false, Ordering::Release);
             inner.range.take()
         };
         if let Some(merged) = flushed {
@@ -1433,6 +1473,8 @@ impl NativeAudio {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner,
+            output_init_done: false,
+            pending_error: None,
         })
     }
 
@@ -1451,10 +1493,17 @@ impl NativeAudio {
         }
     }
 
-    fn hotswap_spatial_output(&mut self) {
+    fn hotswap_spatial_output_with<F>(&mut self, open_output: F)
+    where
+        F: FnOnce(
+            Arc<dyn PcmSource>,
+            OutputOptions,
+        ) -> Result<AudioOutput, audio_out::AudioOutError>,
+    {
         let Some(loaded) = &self.loaded else {
             return;
         };
+        self.output_init_done = true;
         let spatial_ver = self.control.spatial_version();
         self.applied_spatial_version = spatial_ver;
 
@@ -1482,9 +1531,22 @@ impl NativeAudio {
             loaded.downmix,
         ));
         let opts = OutputOptions::from_mode(self.control.spatial_mode());
-        let Ok(new_out) = AudioOutput::open_default_with_options(out_source, opts) else {
-            return;
+        let new_out = match open_output(out_source, opts) {
+            Ok(o) => o,
+            Err(e) => {
+                self.pending_play = None;
+                self.active_play_end = 0;
+                if let Some(priority) = &loaded.priority {
+                    priority.disarm_play();
+                }
+                self.pending_error = Some(format!(
+                    "Audio output unavailable ({e}); waveform works but nothing will play"
+                ));
+                self.ctx.request_repaint();
+                return;
+            }
         };
+        self.pending_error = None;
 
         let speed = self.control.playback_speed();
         let vol = self.control.volume();
@@ -1509,12 +1571,22 @@ impl NativeAudio {
     }
 
     fn sync_control_to_output(&mut self, force: bool) {
-        if self.out.is_none() {
-            return;
-        }
+        self.sync_control_to_output_with(force, AudioOutput::open_default_with_options);
+    }
+
+    fn sync_control_to_output_with<F>(&mut self, force: bool, open_output: F)
+    where
+        F: FnOnce(
+            Arc<dyn PcmSource>,
+            OutputOptions,
+        ) -> Result<AudioOutput, audio_out::AudioOutError>,
+    {
         let spatial_ver = self.control.spatial_version();
-        if spatial_ver != self.applied_spatial_version && self.loaded.is_some() {
-            self.hotswap_spatial_output();
+        if spatial_ver != self.applied_spatial_version
+            && self.loaded.is_some()
+            && (self.out.is_some() || self.output_init_done)
+        {
+            self.hotswap_spatial_output_with(open_output);
             return;
         }
         let Some(output) = &self.out else {
@@ -1899,21 +1971,24 @@ impl AudioProvider for NativeAudio {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 msg @ Msg::Loaded { .. } => self.on_loaded(msg, out),
-                Msg::OutputReady(output) => match *output {
-                    Ok(o) => {
-                        self.out = Some(o);
-                        self.sync_control_to_output(true);
-                        self.sync_fast_play_target();
+                Msg::OutputReady(output) => {
+                    self.output_init_done = true;
+                    match *output {
+                        Ok(o) => {
+                            self.out = Some(o);
+                            self.sync_control_to_output(true);
+                            self.sync_fast_play_target();
+                        }
+                        Err(e) => {
+                            self.out = None;
+                            self.pending_play = None;
+                            self.control.clear_fast_play_target(self.fast_play_owner);
+                            out.push(MediaEvent::Error(format!(
+                                "Audio output unavailable ({e}); waveform works but nothing will play"
+                            )));
+                        }
                     }
-                    Err(e) => {
-                        self.out = None;
-                        self.pending_play = None;
-                        self.control.clear_fast_play_target(self.fast_play_owner);
-                        out.push(MediaEvent::Error(format!(
-                            "Audio output unavailable ({e}); waveform works but nothing will play"
-                        )));
-                    }
-                },
+                }
                 Msg::AudioTracks {
                     entries,
                     active_stream_index,
@@ -1985,6 +2060,9 @@ impl AudioProvider for NativeAudio {
             loaded.pyramid_generation = new_gen;
         }
         self.sync_control_to_output(false);
+        if let Some(err) = self.pending_error.take() {
+            out.push(MediaEvent::Error(err));
+        }
         self.poll_pending_play();
     }
     fn play(&mut self, start_ms: i64, end_ms: i64) {
@@ -2177,8 +2255,7 @@ impl AudioProvider for NativeAudio {
             })
         };
         if !covered && let Some(worker) = worker_opt {
-            let c_s = want_s.saturating_sub(span);
-            let c_e = want_e.saturating_add(span).min(l.total_frames);
+            let (c_s, c_e) = cap_spectrum_chunk_range(want_s, want_e, l.total_frames);
             let revision = l.cache.range_revision(c_s, c_e).unwrap_or(0);
             let req = SpectrumRequest {
                 start_frame: c_s,
@@ -2612,6 +2689,8 @@ mod tests {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
         }
     }
 
@@ -2907,6 +2986,8 @@ mod tests {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
         };
@@ -3046,6 +3127,8 @@ mod tests {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
         };
@@ -3107,6 +3190,8 @@ mod tests {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
         };
@@ -3385,6 +3470,8 @@ mod tests {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
         };
@@ -3572,6 +3659,8 @@ mod tests {
                 active_play_end: 0,
                 reported_duration_ms: 0,
                 fast_play_owner: owner_id,
+                output_init_done: false,
+                pending_error: None,
             };
             audio.sync_fast_play_target();
 
@@ -3749,6 +3838,47 @@ mod tests {
         );
     }
 
+    fn test_native_audio_from_loaded(
+        loaded: Loaded,
+        rx: Receiver<Msg>,
+        spec_rx: Receiver<SpectrumChunk>,
+    ) -> NativeAudio {
+        NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
+            thread: None,
+            loaded: Some(loaded),
+            out: None,
+            channels: 1,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            applied_spatial_version: 0,
+            ctx: egui::Context::default(),
+            pending_play: None,
+            active_play_end: 0,
+            reported_duration_ms: 0,
+            fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
+            source_path: PathBuf::new(),
+            source_track: -1,
+        }
+    }
+
     #[test]
     fn play_start_span_check_waits_for_uncached_next_block_and_exposes_tile_reader() {
         const SR: u32 = 48_000;
@@ -3813,7 +3943,6 @@ mod tests {
         );
         priority.set_seeking(None);
 
-        // Once block 1 is cached, starting at `s..e` starts immediately.
         cache
             .put_block(1, vec![2_000i16; BLOCK_FRAMES].into_boxed_slice())
             .expect("b1");
@@ -3822,42 +3951,10 @@ mod tests {
             &loaded,
             start_t + Duration::from_millis(5)
         ));
-        let ready_decision = decide_play_start(&loaded, s, e);
-        assert_eq!(ready_decision, PlayStartDecision::PlayNow);
+        assert_eq!(decide_play_start(&loaded, s, e), PlayStartDecision::PlayNow);
 
         // C-08: `NativeAudio::tile_pcm_reader` returns Some and reads cached mono PCM.
-        let audio = NativeAudio {
-            rx,
-            cancel: Arc::new(AtomicBool::new(false)),
-            streaming: false,
-            priority_handle: None,
-            thread: None,
-            loaded: Some(loaded),
-            out: None,
-            channels: 1,
-            scratch: RefCell::new(Scratch {
-                chunk: None,
-                spectrum_rx: Some(spec_rx),
-                last_spectrum_req: None,
-                cached_lut: None,
-                rgba: Vec::new(),
-                pcm: Vec::new(),
-                peaks: Vec::new(),
-            }),
-            volume: 1.0,
-            control: NativeAudioControl::new(),
-            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
-            applied_volume_bits: 1.0f32.to_bits(),
-            applied_eq_version: 0,
-            applied_spatial_version: 0,
-            ctx: egui::Context::default(),
-            pending_play: None,
-            active_play_end: 0,
-            reported_duration_ms: 0,
-            fast_play_owner: 0,
-            source_path: PathBuf::new(),
-            source_track: -1,
-        };
+        let audio = test_native_audio_from_loaded(loaded, rx, spec_rx);
         let reader = audio.tile_pcm_reader().expect("tile_pcm_reader");
         let mut mono = Vec::new();
         reader(0, 16, &mut mono);
@@ -3905,6 +4002,8 @@ mod tests {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
         };
@@ -4015,6 +4114,8 @@ mod tests {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
             source_path: PathBuf::new(),
             source_track: -1,
         };
@@ -4108,6 +4209,8 @@ mod tests {
             active_play_end: 0,
             reported_duration_ms: 0,
             fast_play_owner: owner_id,
+            output_init_done: true,
+            pending_error: None,
         };
         ctrl.set_volume(0.75);
         ctrl.set_playback_speed(1.25);
@@ -4133,5 +4236,122 @@ mod tests {
             let loaded = audio.loaded.as_ref().expect("loaded");
             assert_eq!(loaded.src_layout, ChannelLayout::Layout5Point1Side);
         }
+    }
+
+    #[test]
+    fn w14_p1_hotswap_failure_emits_error_clears_pending_play_and_recovers_on_next_switch() {
+        const SR: u32 = 48_000;
+        let total = u64::from(SR);
+        let mut cfg = AudioCacheConfig::new(SR, 2, total, 1 << 20);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let ((_tx, rx), (spec_tx, spec_rx)) = (mpsc::channel(), mpsc::channel());
+        let ctrl = NativeAudioControl::new();
+        let owner_id = ctrl.alloc_fast_play_owner();
+        let mut audio = NativeAudio {
+            source_path: PathBuf::new(),
+            source_track: -1,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            streaming: false,
+            priority_handle: None,
+            thread: None,
+            loaded: Some(Loaded {
+                cache,
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                src_layout: ChannelLayout::Stereo,
+                downmix: DownmixLevels::default(),
+                total_frames: total,
+                priority: None,
+            }),
+            out: None,
+            channels: 2,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: ctrl.clone(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            applied_spatial_version: ctrl.spatial_version(),
+            ctx: egui::Context::default(),
+            pending_play: Some(PendingPlay {
+                id: 7,
+                start: 0,
+                end: 1_000,
+                deadline: Instant::now(),
+                hard_deadline: Instant::now() + Duration::from_secs(1),
+            }),
+            active_play_end: 1_000,
+            reported_duration_ms: 1_000,
+            fast_play_owner: owner_id,
+            output_init_done: true,
+            pending_error: None,
+        };
+
+        // First spatial mode switch fails to open output: must record error, clear pending_play,
+        // and advance applied_spatial_version.
+        ctrl.set_spatial_mode(SpatialMode::System);
+        audio.sync_control_to_output_with(false, |_, _| {
+            Err(audio_out::AudioOutError::Stream(
+                "simulated spatial open failure".to_owned(),
+            ))
+        });
+        assert!(audio.pending_play.is_none());
+        assert_eq!(audio.active_play_end, 0);
+        assert_eq!(audio.applied_spatial_version, ctrl.spatial_version());
+        let mut events = Vec::new();
+        audio.poll(&mut events);
+        assert!(
+            events.iter().any(|e| matches!(e, MediaEvent::Error(msg) if msg.contains("simulated spatial open failure"))),
+            "expected MediaEvent::Error from failed hotswap, got {events:?}"
+        );
+
+        // Switching spatial mode back while `self.out.is_none()` MUST still attempt recovery
+        // (not early-return on `self.out.is_none()`).
+        ctrl.set_spatial_mode(SpatialMode::Off);
+        let mut recovery_attempted = false;
+        audio.sync_control_to_output_with(false, |_, _| {
+            recovery_attempted = true;
+            Err(audio_out::AudioOutError::NoDevice)
+        });
+        assert!(
+            recovery_attempted,
+            "sync_control_to_output must attempt spatial recovery even when self.out is None"
+        );
+        assert_eq!(audio.applied_spatial_version, ctrl.spatial_version());
+        events.clear();
+        audio.poll(&mut events);
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn w14_p2_spectrum_chunk_range_is_capped_and_worker_shrinks_scratch() {
+        let (s0, e0) = cap_spectrum_chunk_range(100_000, 150_000, 20_000_000);
+        assert_eq!((s0, e0), (50_000, 200_000));
+
+        let (s1, e1) = cap_spectrum_chunk_range(0, 100_000_000, 100_000_000);
+        assert_eq!(e1 - s1, MAX_SPECTRUM_CHUNK_FRAMES);
+
+        let mut pcm = Vec::with_capacity(2_000_000);
+        pcm.resize(1_500_000, 1i16);
+        let mut mono = Vec::with_capacity(1_000_000);
+        mono.resize(750_000, 0.5f32);
+        shrink_worker_scratch(&mut pcm, &mut mono);
+        assert!(pcm.is_empty() && pcm.capacity() <= WORKER_SCRATCH_SHRINK_CAP);
+        assert!(mono.is_empty() && mono.capacity() <= WORKER_SCRATCH_SHRINK_CAP);
     }
 }

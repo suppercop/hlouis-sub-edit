@@ -364,7 +364,7 @@ impl Shared {
         self.command_state().0
     }
 
-    fn publish(&self, s: &ClockSnapshot) {
+    pub(crate) fn publish(&self, s: &ClockSnapshot) {
         let v = self.clk_version.load(Ordering::Relaxed);
         self.clk_version.store(v.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
@@ -1251,6 +1251,16 @@ impl Engine {
             out[written * self.dev_ch..].fill(0.0);
         }
 
+        // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp,
+        // and apply the end-of-range fade last so IIR biquad tails taper cleanly to 0.0.
+        if !eq_bypassed && written > 0 {
+            let active = &mut out[..written * self.dev_ch];
+            self.eq.process(active, self.dev_ch, self.dev_rate);
+            if !unity_gain {
+                apply_gain_in_place(active, self.dev_ch, self.gain, step);
+            }
+        }
+
         if self.end_fade_frames > 0 && written > 0 && self.target > 0 {
             let fade_len = (self.end_fade_frames as u64).min(self.target);
             let fade_start = self.target - fade_len;
@@ -1263,15 +1273,6 @@ impl Engine {
                     fade_start,
                     fade_len,
                 );
-            }
-        }
-
-        // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp.
-        if !eq_bypassed && written > 0 {
-            let active = &mut out[..written * self.dev_ch];
-            self.eq.process(active, self.dev_ch, self.dev_rate);
-            if !unity_gain {
-                apply_gain_in_place(active, self.dev_ch, self.gain, step);
             }
         }
 
@@ -2276,6 +2277,57 @@ mod tests {
         assert!(
             b1_peak > 0.4,
             "expected engine to continue into newly decoded block 1 (peak={b1_peak})"
+        );
+    }
+
+    #[test]
+    fn w14_p1_end_fade_runs_after_active_eq_so_iir_tail_fades_to_zero() {
+        use audio_cache::{AudioCache, AudioCacheConfig};
+
+        let sr = 48_000u32;
+        let ch = 2u16;
+        let frames = 4_800u64;
+        let frame_count = usize::try_from(frames).unwrap();
+        let mut cfg = AudioCacheConfig::new(sr, ch, frames, 1 << 20);
+        cfg.block_frames = 4_800;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let mut pcm = Vec::with_capacity(frame_count * 2);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        for f in 0..frame_count {
+            let v = ((2.0 * std::f32::consts::PI * 100.0 * (f as f32) / (sr as f32)).sin()
+                * 16_384.0) as i16;
+            pcm.push(v);
+            pcm.push(v);
+        }
+        cache.put_block(0, pcm.into_boxed_slice()).expect("put");
+        let src: Arc<dyn PcmSource> =
+            Arc::new(crate::LayoutPcmSource::new(cache, ChannelLayout::Stereo));
+
+        let mut engine = Engine::new(src, sr, ch).expect("engine");
+        engine.set_end_fade_enabled(true);
+        let shared = Arc::new(Shared::new());
+        // Strong +12 dB sub/low boost creates heavy IIR ring-out if faded before EQ.
+        let mut bands = [0.0f32; crate::EQ_BAND_COUNT];
+        bands[0] = 12.0;
+        bands[1] = 12.0;
+        bands[2] = 12.0;
+        shared.set_eq(true, bands);
+        shared.set_eq_auto_headroom(false);
+        shared.play(0, 480);
+
+        let mut out = vec![0.0f32; 480 * 2];
+        engine.render(&shared, &mut out, 0, 0);
+
+        // Last sample MUST be 0.0 (post-EQ end fade ends on 0.0, not non-zero biquad ring-out).
+        let last_l = out[out.len() - 2];
+        let last_r = out[out.len() - 1];
+        assert_eq!(
+            last_l, 0.0,
+            "post-EQ last left sample must fade cleanly to 0.0"
+        );
+        assert_eq!(
+            last_r, 0.0,
+            "post-EQ last right sample must fade cleanly to 0.0"
         );
     }
 }

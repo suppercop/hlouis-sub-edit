@@ -191,7 +191,8 @@ impl PlaybackStats {
 }
 
 enum OutputBackend {
-    Cpal(cpal::Stream),
+    // Held only to keep the audio stream alive; dropping it stops playback.
+    Cpal(#[allow(dead_code)] cpal::Stream),
     // Held only to keep the low-latency WASAPI render thread alive; dropping it stops the stream.
     LowLatency(#[allow(dead_code)] ffi::WasapiLowLatencyStream),
     // Held only to keep the spatial render thread alive; dropping it stops the stream.
@@ -204,6 +205,8 @@ enum OutputBackend {
 pub struct PlaybackTrigger {
     shared: Arc<Shared>,
     stopped_at: Arc<std::sync::atomic::AtomicU64>,
+    src_rate: u32,
+    dev_rate: u32,
 }
 
 impl std::fmt::Debug for PlaybackTrigger {
@@ -221,6 +224,11 @@ impl PlaybackTrigger {
 
     /// Stops playback.
     pub fn stop(&self) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let pos =
+            position_f64_from_shared(&self.shared, &self.stopped_at, self.src_rate, self.dev_rate)
+                .max(0.0) as u64;
+        self.stopped_at.store(pos, Ordering::Relaxed);
         self.shared.stop();
     }
 
@@ -235,6 +243,7 @@ impl PlaybackTrigger {
 /// The stream runs continuously while this value lives (silence when stopped) so that `play`
 /// starts with no device start-up delay; drop it to release the device.
 pub struct AudioOutput {
+    #[allow(dead_code)]
     backend: OutputBackend,
     shared: Arc<Shared>,
     info: OutputInfo,
@@ -812,6 +821,8 @@ impl AudioOutput {
         PlaybackTrigger {
             shared: Arc::clone(&self.shared),
             stopped_at: Arc::clone(&self.stopped_at),
+            src_rate: self.src_rate,
+            dev_rate: self.dev_rate,
         }
     }
 
@@ -917,22 +928,6 @@ impl AudioOutput {
             busy: Duration::from_nanos(s.cb_busy_ns.load(Ordering::Relaxed)),
             max_callback: Duration::from_nanos(s.cb_max_ns.load(Ordering::Relaxed)),
             latency: self.latency(),
-        }
-    }
-
-    /// Pauses the device stream (no callbacks) without changing the play state.
-    ///
-    /// # Errors
-    /// [`AudioOutError::Stream`] if the device refuses.
-    pub fn suspend(&self) -> Result<(), AudioOutError> {
-        match &self.backend {
-            OutputBackend::Cpal(stream) => stream
-                .pause()
-                .map_err(|e| AudioOutError::Stream(e.to_string())),
-            OutputBackend::LowLatency(_) | OutputBackend::Spatial(_) => {
-                self.shared.stop();
-                Ok(())
-            }
         }
     }
 }
@@ -1958,5 +1953,43 @@ mod tests {
             let _playing = is_playing_from_shared(&shared, &stopped_at, 48_000, 48_000);
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn w14_p2_playback_trigger_stop_updates_stopped_at_to_current_position() {
+        let shared = Arc::new(Shared::new());
+        let stopped_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let trigger = PlaybackTrigger {
+            shared: Arc::clone(&shared),
+            stopped_at: Arc::clone(&stopped_at),
+            src_rate: 48_000,
+            dev_rate: 48_000,
+        };
+        trigger.play(1_000, 50_000);
+        let (seq, _, _, _) = shared.command_state();
+        shared.publish(&engine::ClockSnapshot {
+            seq,
+            start: 1_000,
+            end: 50_000,
+            emitted: 4_800,
+            buffer: 480,
+            target: 49_000,
+            src_pos_at_cb: 4_800.0,
+            buffer_src_frames: 480.0,
+            speed: 1.0,
+            prev_speed: 1.0,
+            speed_change_audible_ns: 0,
+            speed_change_src_pos: 0.0,
+            stretcher_latency_frames: 0,
+            cb_ns: shared.now_ns(),
+            latency_ns: 0,
+            playing: true,
+        });
+        trigger.stop();
+        let pos = position_f64_from_shared(&shared, &stopped_at, 48_000, 48_000);
+        assert!(
+            (4_000.0..=4_900.0).contains(&pos),
+            "PlaybackTrigger::stop must freeze stopped_at near active playback pos (got {pos})"
+        );
     }
 }

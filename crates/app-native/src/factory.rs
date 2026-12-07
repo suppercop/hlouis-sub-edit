@@ -9,6 +9,7 @@ use app_core::media::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 /// Creates [`NativeVideo`] / [`NativeAudio`] providers.
 #[derive(Default)]
@@ -168,6 +169,27 @@ impl MediaFactory for NativeFactory {
     }
 }
 
+static FILE_DIALOG_OWNER_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Sets (or clears with `0`) the Win32 owner `HWND` used to parent native `rfd` modal file dialogs.
+pub fn set_file_dialog_owner_hwnd(hwnd: isize) {
+    FILE_DIALOG_OWNER_HWND.store(hwnd, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn file_dialog_owner_hwnd() -> isize {
+    FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire)
+}
+
+fn with_parent_dialog<T>(title: &str, f: impl FnOnce(rfd::FileDialog) -> T) -> T {
+    let owner = crate::ffi::OwnerHwnd::new(FILE_DIALOG_OWNER_HWND.load(Ordering::Acquire));
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some(ref owner) = owner {
+        dialog = dialog.set_parent(owner);
+    }
+    f(dialog)
+}
+
 /// Native Windows file dialogs via `rfd`.
 #[derive(Debug, Default)]
 pub struct NativeFileDialogs;
@@ -261,8 +283,7 @@ impl FileDialogs for NativeFileDialogs {
     }
 
     fn pick_file_localized(&mut self, kind: PickKind, title: &str) -> Option<PathBuf> {
-        let d = rfd::FileDialog::new().set_title(title);
-        Self::apply_open_filters(d, kind).pick_file()
+        with_parent_dialog(title, |d| Self::apply_open_filters(d, kind).pick_file())
     }
 
     fn pick_file_with_filters(
@@ -271,28 +292,29 @@ impl FileDialogs for NativeFileDialogs {
         title: &str,
         filters: &[(&str, &[&str])],
     ) -> Option<PathBuf> {
-        let mut d = rfd::FileDialog::new().set_title(title);
-        for &(label, exts) in filters {
-            d = d.add_filter(label, exts);
-        }
-        d.pick_file()
+        with_parent_dialog(title, |mut d| {
+            for &(label, exts) in filters {
+                d = d.add_filter(label, exts);
+            }
+            d.pick_file()
+        })
     }
 
     fn pick_save(&mut self, suggested_name: &str) -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .set_title("Save subtitles")
-            .set_file_name(suggested_name)
-            .add_filter("Advanced Substation Alpha (*.ass)", &["ass"])
-            .add_filter("SubStation Alpha (*.ssa)", &["ssa"])
-            .add_filter("SubRip (*.srt)", &["srt"])
-            .add_filter("MicroDVD (*.sub)", &["sub"])
-            .add_filter("Plaintext (*.txt)", &["txt"])
-            .add_filter("MPEG-4 Timed Text (*.ttxt)", &["ttxt"])
-            .add_filter("WebVTT (*.vtt)", &["vtt"])
-            .add_filter("EBU STL (*.stl)", &["stl"])
-            .add_filter("Adobe Encore (*.encore.txt)", &["encore.txt"])
-            .add_filter("TranStation (*.transtation.txt)", &["transtation.txt"])
-            .save_file()
+        with_parent_dialog("Save subtitles", |d| {
+            d.set_file_name(suggested_name)
+                .add_filter("Advanced Substation Alpha (*.ass)", &["ass"])
+                .add_filter("SubStation Alpha (*.ssa)", &["ssa"])
+                .add_filter("SubRip (*.srt)", &["srt"])
+                .add_filter("MicroDVD (*.sub)", &["sub"])
+                .add_filter("Plaintext (*.txt)", &["txt"])
+                .add_filter("MPEG-4 Timed Text (*.ttxt)", &["ttxt"])
+                .add_filter("WebVTT (*.vtt)", &["vtt"])
+                .add_filter("EBU STL (*.stl)", &["stl"])
+                .add_filter("Adobe Encore (*.encore.txt)", &["encore.txt"])
+                .add_filter("TranStation (*.transtation.txt)", &["transtation.txt"])
+                .save_file()
+        })
     }
 
     fn pick_save_filtered(
@@ -301,22 +323,41 @@ impl FileDialogs for NativeFileDialogs {
         suggested_name: &str,
         filters: &[(&str, &[&str])],
     ) -> Option<PathBuf> {
-        let mut d = rfd::FileDialog::new()
-            .set_title(title)
-            .set_file_name(suggested_name);
-        for &(label, exts) in filters {
-            d = d.add_filter(label, exts);
-        }
-        d.save_file()
+        with_parent_dialog(title, |mut d| {
+            d = d.set_file_name(suggested_name);
+            for &(label, exts) in filters {
+                d = d.add_filter(label, exts);
+            }
+            d.save_file()
+        })
     }
 
     fn pick_folder(&mut self) -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .set_title("Select folder")
-            .pick_folder()
+        self.pick_folder_localized("Select folder")
     }
 
     fn pick_folder_localized(&mut self, title: &str) -> Option<PathBuf> {
-        rfd::FileDialog::new().set_title(title).pick_folder()
+        with_parent_dialog(title, rfd::FileDialog::pick_folder)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_wgpu::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+
+    #[test]
+    fn w14_p1_file_dialog_owner_hwnd_wrapper_sets_and_clears_win32_parent() {
+        assert!(crate::ffi::OwnerHwnd::new(0).is_none());
+        let owner = crate::ffi::OwnerHwnd::new(0x1234).expect("nonzero hwnd");
+        let handle = owner.window_handle().expect("window handle");
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win) => assert_eq!(win.hwnd.get(), 0x1234),
+            other => panic!("expected Win32 handle, got {other:?}"),
+        }
+        let prev = file_dialog_owner_hwnd();
+        set_file_dialog_owner_hwnd(0x5678);
+        assert_eq!(file_dialog_owner_hwnd(), 0x5678);
+        set_file_dialog_owner_hwnd(prev);
     }
 }

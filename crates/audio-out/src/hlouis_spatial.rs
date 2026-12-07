@@ -363,13 +363,24 @@ impl EarPath {
 }
 
 #[derive(Debug, Clone)]
-struct VirtualFeed {
-    src_channel: usize,
-    role: FeedRole,
-    gain: f32,
+struct SpatialFeedDsp {
     delay: MonoDelayRing,
     left: EarPath,
     right: EarPath,
+}
+
+#[derive(Debug, Clone)]
+enum FeedStage {
+    DialogueAnchor,
+    LfeSubBass,
+    Spatial(Box<SpatialFeedDsp>),
+}
+
+#[derive(Debug, Clone)]
+struct VirtualFeed {
+    src_channel: usize,
+    gain: f32,
+    stage: FeedStage,
 }
 
 impl VirtualFeed {
@@ -381,51 +392,57 @@ impl VirtualFeed {
         gain: f32,
         sample_rate: u32,
     ) -> Self {
-        let sr = f64::from(sample_rate.max(8_000));
-        let (tap_left, tap_right) = compute_woodworth_taps(az_deg, el_deg, sr);
-        let (filters_left, filters_right) = match role {
-            FeedRole::DialogueAnchor | FeedRole::LfeSubBass => (
-                [Biquad::new(BiquadCoeffs::UNITY); 4],
-                [Biquad::new(BiquadCoeffs::UNITY); 4],
-            ),
-            FeedRole::Spatial => (
-                build_hrtf_filter_bank(az_deg, el_deg, true, sr),
-                build_hrtf_filter_bank(az_deg, el_deg, false, sr),
-            ),
+        let stage = match role {
+            FeedRole::DialogueAnchor => FeedStage::DialogueAnchor,
+            FeedRole::LfeSubBass => FeedStage::LfeSubBass,
+            FeedRole::Spatial => {
+                let sr = f64::from(sample_rate.max(8_000));
+                let (tap_left, tap_right) = compute_woodworth_taps(az_deg, el_deg, sr);
+                let filters_left = build_hrtf_filter_bank(az_deg, el_deg, true, sr);
+                let filters_right = build_hrtf_filter_bank(az_deg, el_deg, false, sr);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let max_delay =
+                    ((HEAD_RADIUS_M / SOUND_SPEED_MPS) * (PI * 0.5 + 1.0) * sr).ceil() as usize + 8;
+                FeedStage::Spatial(Box::new(SpatialFeedDsp {
+                    delay: MonoDelayRing::with_max_delay(max_delay),
+                    left: EarPath {
+                        tap: tap_left,
+                        filters: filters_left,
+                    },
+                    right: EarPath {
+                        tap: tap_right,
+                        filters: filters_right,
+                    },
+                }))
+            }
         };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let max_delay =
-            ((HEAD_RADIUS_M / SOUND_SPEED_MPS) * (PI * 0.5 + 1.0) * sr).ceil() as usize + 8;
-
         Self {
             src_channel,
-            role,
             gain,
-            delay: MonoDelayRing::with_max_delay(max_delay),
-            left: EarPath {
-                tap: tap_left,
-                filters: filters_left,
-            },
-            right: EarPath {
-                tap: tap_right,
-                filters: filters_right,
-            },
+            stage,
         }
     }
 
     fn reset(&mut self) {
-        self.delay.reset();
-        self.left.reset();
-        self.right.reset();
+        if let FeedStage::Spatial(dsp) = &mut self.stage {
+            dsp.delay.reset();
+            dsp.left.reset();
+            dsp.right.reset();
+        }
     }
 
     #[inline]
     fn process_sample(&mut self, input: f32) -> (f32, f32) {
         let scaled = input * self.gain;
-        let (del_left, del_right) =
-            self.delay
-                .write_and_read_pair(scaled, self.left.tap, self.right.tap);
-        (self.left.process(del_left), self.right.process(del_right))
+        match &mut self.stage {
+            FeedStage::DialogueAnchor | FeedStage::LfeSubBass => (scaled, scaled),
+            FeedStage::Spatial(dsp) => {
+                let (del_left, del_right) =
+                    dsp.delay
+                        .write_and_read_pair(scaled, dsp.left.tap, dsp.right.tap);
+                (dsp.left.process(del_left), dsp.right.process(del_right))
+            }
+        }
     }
 }
 
@@ -794,7 +811,6 @@ struct SpatialDspCore {
     is_stereo_upmix: bool,
     feeds: Vec<VirtualFeed>,
     stereo_ap1: [AllPass1; 2],
-    stereo_ap2: [AllPass1; 2],
     lfe_filter: LfeCrossover,
     room: CinemaRoomEngine,
     output_trim: f32,
@@ -882,7 +898,6 @@ impl SpatialDspCore {
             is_stereo_upmix,
             feeds,
             stereo_ap1: [AllPass1::new(390.0, sr_f64), AllPass1::new(1750.0, sr_f64)],
-            stereo_ap2: [AllPass1::new(390.0, sr_f64), AllPass1::new(1750.0, sr_f64)],
             lfe_filter: LfeCrossover::new(sample_rate),
             room: CinemaRoomEngine::new(sample_rate),
             output_trim,
@@ -896,9 +911,6 @@ impl SpatialDspCore {
         for ap in &mut self.stereo_ap1 {
             ap.reset();
         }
-        for ap in &mut self.stereo_ap2 {
-            ap.reset();
-        }
         self.lfe_filter.reset();
         self.room.reset();
     }
@@ -910,8 +922,7 @@ impl SpatialDspCore {
 
         let side_ap1 = self.stereo_ap1[0].process(side);
         let side_left = self.stereo_ap1[1].process(side_ap1);
-        let side_ap2 = self.stereo_ap2[0].process(-side);
-        let side_right = self.stereo_ap2[1].process(side_ap2);
+        let side_right = -side_left;
 
         let anchor = self.feeds[0].process_sample(mid);
         let front_left = self.feeds[1].process_sample(side);
@@ -939,21 +950,26 @@ impl SpatialDspCore {
 
         for feed in &mut self.feeds {
             let sample = sanitize_sample(*frame.get(feed.src_channel).unwrap_or(&0.0));
-            match feed.role {
-                FeedRole::DialogueAnchor => {
-                    let (ear_left, ear_right) = feed.process_sample(sample);
-                    dry_left += ear_left;
-                    dry_right += ear_right;
-                    anchor_mono += sample * feed.gain;
+            match &mut feed.stage {
+                FeedStage::DialogueAnchor => {
+                    let anchored = sample * feed.gain;
+                    dry_left += anchored;
+                    dry_right += anchored;
+                    anchor_mono += anchored;
                 }
-                FeedRole::Spatial => {
-                    let (ear_left, ear_right) = feed.process_sample(sample);
+                FeedStage::Spatial(dsp) => {
+                    let scaled = sample * feed.gain;
+                    let (del_left, del_right) =
+                        dsp.delay
+                            .write_and_read_pair(scaled, dsp.left.tap, dsp.right.tap);
+                    let ear_left = dsp.left.process(del_left);
+                    let ear_right = dsp.right.process(del_right);
                     dry_left += ear_left;
                     dry_right += ear_right;
                     room_left += ear_left;
                     room_right += ear_right;
                 }
-                FeedRole::LfeSubBass => {
+                FeedStage::LfeSubBass => {
                     lfe_sum += sample * feed.gain;
                 }
             }
@@ -1069,12 +1085,12 @@ impl HLouisSpatialSource {
 
     /// Constructs a binaural `HLouisSpatialSource` with an explicit linear output `extra_trim`.
     #[must_use]
-    pub fn new_with_trim(source: Arc<dyn PcmSource>, sample_rate: u32, extra_trim: f32) -> Self {
+    pub fn new_with_trim(source: Arc<dyn PcmSource>, _sample_rate: u32, extra_trim: f32) -> Self {
         let src_channels = usize::from(source.channels());
         let src_layout = source.channel_layout();
         let downmix = source.downmix_levels();
         let is_mono_passthrough = src_channels <= 1 || src_channels > MAX_MIX_CHANNELS;
-        let clean_sr = sample_rate.max(8_000);
+        let clean_sr = source.sample_rate().max(8_000);
         let core = SpatialDspCore::new(
             src_channels.max(1),
             src_layout,
@@ -1104,10 +1120,40 @@ impl HLouisSpatialSource {
 
     /// Processes an arbitrary interleaved input buffer directly into `out_stereo` (offline DSP helper).
     pub fn process_interleaved_block(&self, src_frames: &[f32], out_stereo: &mut [f32]) -> usize {
-        if self.is_mono_passthrough {
-            let count = src_frames.len().min(out_stereo.len());
-            out_stereo[..count].copy_from_slice(&src_frames[..count]);
-            return count;
+        if self.src_channels == 0 {
+            return 0;
+        }
+        if self.src_channels == 1 {
+            let frames = src_frames.len().min(out_stereo.len() / 2);
+            for (idx, &sample) in src_frames.iter().take(frames).enumerate() {
+                let s = limit_true_peak(sanitize_sample(sample));
+                out_stereo[idx * 2] = s;
+                out_stereo[idx * 2 + 1] = s;
+            }
+            return frames;
+        }
+        if self.src_channels > MAX_MIX_CHANNELS {
+            let frames = (src_frames.len() / self.src_channels).min(out_stereo.len() / 2);
+            let norm = 1.0 / (self.src_channels as f32).sqrt();
+            for (frame, dst) in src_frames
+                .chunks_exact(self.src_channels)
+                .take(frames)
+                .zip(out_stereo.as_chunks_mut::<2>().0.iter_mut())
+            {
+                let mut l = 0.0f32;
+                let mut r = 0.0f32;
+                for (ch_idx, &s) in frame.iter().enumerate() {
+                    let v = sanitize_sample(s);
+                    if ch_idx.is_multiple_of(2) {
+                        l += v;
+                    } else {
+                        r += v;
+                    }
+                }
+                dst[0] = limit_true_peak(l * norm);
+                dst[1] = limit_true_peak(r * norm);
+            }
+            return frames;
         }
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard
@@ -1578,5 +1624,35 @@ mod tests {
             diff_db.abs() <= 1.0,
             "HLouis vs CalibratedSurround RMS parity drifted {diff_db:+.2} dB"
         );
+    }
+
+    #[test]
+    fn w14_p2_over_max_mix_channels_downmixes_safely_and_derives_source_sample_rate() {
+        let ch = MAX_MIX_CHANNELS + 8;
+        let layout = ChannelLayout::Mask {
+            mask: 0,
+            channels: u16::try_from(ch).unwrap(),
+        };
+        let src = VecSource::new(44_100, layout, vec![10.0f32; 4 * ch]);
+        let spatial = HLouisSpatialSource::new(src, 96_000);
+        assert_eq!(spatial.sample_rate, 44_100);
+
+        let mut in_buf = vec![10.0f32; 4 * ch];
+        in_buf[0] = f32::NAN;
+        let mut out_stereo = vec![0.0f32; 4 * 2];
+        let written_frames = spatial.process_interleaved_block(&in_buf, &mut out_stereo);
+        assert_eq!(written_frames, 4);
+        assert!(
+            out_stereo
+                .iter()
+                .all(|&s| s.is_finite() && s.abs() <= 0.999 && s.abs() > 0.1),
+            "expected finite clamped stereo downmix, got {out_stereo:?}"
+        );
+
+        // DialogueAnchor and LfeSubBass stages hold no MonoDelayRing heap allocation.
+        let feed_anchor = VirtualFeed::new(2, FeedRole::DialogueAnchor, 0.0, 0.0, 1.0, 48_000);
+        let feed_lfe = VirtualFeed::new(3, FeedRole::LfeSubBass, 0.0, 0.0, 0.5, 48_000);
+        assert!(matches!(feed_anchor.stage, FeedStage::DialogueAnchor));
+        assert!(matches!(feed_lfe.stage, FeedStage::LfeSubBass));
     }
 }

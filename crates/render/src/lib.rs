@@ -45,7 +45,10 @@ pub struct AssBitmap<'a> {
 }
 
 mod ffi {
-    use super::{AssBitmap, RenderError, RenderStats, blend_rgb_swar, fast_div_255};
+    use super::{
+        AssBitmap, RenderError, RenderStats, blend_rgb_swar, extract_loaded_header, fast_div_255,
+        find_events_section_header, find_format_line,
+    };
     use libass_sys::{
         ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Image, ASS_Library, ASS_Renderer,
         ASS_SHAPING_COMPLEX, ASS_Track, ass_add_font, ass_clear_fonts, ass_free_track,
@@ -274,9 +277,7 @@ mod ffi {
                 unsafe { ass_free_track(old_track.as_ptr()) };
             }
             self.loaded_script = Some(content.to_owned());
-            self.loaded_header = content
-                .find("[Events]")
-                .map(|idx| content[..idx].to_owned());
+            self.loaded_header = Some(extract_loaded_header(content));
             Ok(())
         }
 
@@ -293,13 +294,50 @@ mod ffi {
                 ass_flush_events(track.as_ptr());
                 ass_process_data(track.as_ptr(), events.as_ptr().cast::<c_char>(), len);
             }
-            if let Some(header) = &self.loaded_header {
-                let mut combined = String::with_capacity(header.len() + 10 + events.len());
-                combined.push_str(header);
-                if !events.contains("[Events]") {
+            if let Some(header) = &mut self.loaded_header {
+                let events_hdr = find_events_section_header(events);
+                let events_fmt = find_format_line(events);
+                let mut combined = String::with_capacity(header.len() + events.len() + 2);
+                if let Some((ev_line_start, ev_line_end)) = events_hdr {
+                    if events_fmt.is_some() {
+                        let prefix_end =
+                            find_events_section_header(header).map_or(header.len(), |(s, _)| s);
+                        combined.push_str(&header[..prefix_end]);
+                        combined.push_str(events);
+                        *header = extract_loaded_header(&combined);
+                    } else {
+                        combined.push_str(header);
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&events[..ev_line_start]);
+                        combined.push_str(&events[ev_line_end..]);
+                    }
+                } else if let Some((_, fmt_end)) = events_fmt {
+                    let prefix_end =
+                        find_events_section_header(header).map_or(header.len(), |(s, _)| s);
+                    combined.push_str(&header[..prefix_end]);
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
                     combined.push_str("[Events]\n");
+                    combined.push_str(events);
+                    let mut updated_hdr = String::with_capacity(prefix_end + 10 + fmt_end + 1);
+                    updated_hdr.push_str(&header[..prefix_end]);
+                    if !updated_hdr.is_empty() && !updated_hdr.ends_with('\n') {
+                        updated_hdr.push('\n');
+                    }
+                    updated_hdr.push_str("[Events]\n");
+                    updated_hdr.push_str(events[..fmt_end].trim_end_matches(['\r', '\n']));
+                    updated_hdr.push('\n');
+                    *header = updated_hdr;
+                } else {
+                    combined.push_str(header);
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(events);
                 }
-                combined.push_str(events);
                 self.loaded_script = Some(combined);
             }
             Ok(())
@@ -859,7 +897,11 @@ impl AssSubRenderer {
     /// Returns whether `libass` rasterizes at least one non-empty bitmap at `time_ms`,
     /// without allocating or blending an RGBA canvas.
     pub fn has_bitmaps_at(&mut self, time_ms: i64) -> bool {
-        self.ctx.images(time_ms).any_nonempty()
+        let images = self.ctx.images(time_ms);
+        if images.changed {
+            self.overlay_valid = false;
+        }
+        images.any_nonempty()
     }
 
     /// Loads an ASS script file from disk (UTF-8 or UTF-8 with BOM).
@@ -959,6 +1001,64 @@ impl AssSubRenderer {
             blend_bitmap_into_rgba(&bitmap, frame_rgba, width, height);
         });
         Ok(stats)
+    }
+}
+
+fn find_events_section_header(content: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let end = offset + line.len();
+        if line.trim().eq_ignore_ascii_case("[Events]") {
+            return Some((offset, end));
+        }
+        offset = end;
+    }
+    None
+}
+
+fn find_format_line(content: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let end = offset + line.len();
+        if line
+            .trim_start()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("format:"))
+        {
+            return Some((offset, end));
+        }
+        offset = end;
+    }
+    None
+}
+
+fn extract_loaded_header(content: &str) -> String {
+    if let Some((ev_start, ev_end)) = find_events_section_header(content) {
+        let before = &content[..ev_start];
+        let mut out = String::with_capacity(ev_start + 128);
+        out.push_str(before);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("[Events]\n");
+        if let Some(next_line) = content[ev_end..].split_inclusive('\n').next()
+            && next_line
+                .trim_start()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("format:"))
+        {
+            out.push_str(next_line.trim_end_matches(['\r', '\n']));
+            out.push('\n');
+        }
+        out
+    } else {
+        let mut out = String::with_capacity(content.len() + 10);
+        out.push_str(content);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("[Events]\n");
+        out
     }
 }
 
@@ -1609,5 +1709,91 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,FirstLine
         renderer.resize(640, 360);
         renderer.clear_fonts();
         assert!(renderer.has_bitmaps_at(2500));
+    }
+
+    #[test]
+    fn w14_p1_has_bitmaps_at_invalidates_overlay_and_replace_events_preserves_custom_format_and_no_events_header()
+     {
+        let mut renderer = AssSubRenderer::new(320, 180).expect("renderer");
+        let ass = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+Title: Literal [Events] in info
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Start, End, Style, Text
+Dialogue: 0:00:00.00,0:00:01.00,Default,FirstLine
+Dialogue: 0:00:02.00,0:00:03.00,Default,SecondLine
+";
+        renderer.load_ass_memory(ass).expect("load");
+        let ov1 = renderer
+            .subtitle_overlay(500, 320, 180)
+            .expect("overlay at t=500ms");
+        let ov1_snapshot = ov1.rgba().to_vec();
+        let ov1_rect = ov1.rect();
+        drop(ov1);
+
+        // `has_bitmaps_at` advancing libass to t=1500ms (empty) or t=2500ms (SecondLine) must
+        // invalidate cached `overlay_valid` so `subtitle_overlay` never returns stale t=500ms pixels.
+        assert!(!renderer.has_bitmaps_at(1500));
+        assert!(renderer.subtitle_overlay(1500, 320, 180).is_none());
+
+        let _ = renderer.subtitle_overlay(500, 320, 180).expect("t=500ms");
+        assert!(renderer.has_bitmaps_at(2500));
+        let ov2 = renderer
+            .subtitle_overlay(2500, 320, 180)
+            .expect("overlay at t=2500ms");
+        assert!(
+            ov2.rect() != ov1_rect || ov2.rgba() != ov1_snapshot.as_slice(),
+            "subtitle_overlay(2500) returned stale t=500ms overlay after has_bitmaps_at(2500)"
+        );
+        drop(ov2);
+
+        // Case-insensitive `[events]` + `format:` extraction preserves custom columns cleanly.
+        let extracted = extract_loaded_header(
+            "[Script Info]\nTitle: Literal [Events]\n[events]\nformat: Start, End, Style, Text\nDialogue: 0:00:00.00,0:00:01.00,Default,Old\n",
+        );
+        assert!(extracted.ends_with("[Events]\nformat: Start, End, Style, Text\n"));
+
+        // Replacing events with custom 4-column Format and calling clear_fonts() must preserve them.
+        renderer
+            .replace_events_raw("Dialogue: 0:00:04.00,0:00:05.00,Default,ReplacedCustom\n")
+            .expect("replace custom");
+        renderer.clear_fonts();
+        assert!(!renderer.has_bitmaps_at(500));
+        assert!(renderer.has_bitmaps_at(4500));
+
+        // Script initially lacking `[Events]` must preserve replaced events + custom Format across clear_fonts().
+        let no_events_script = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+";
+        renderer
+            .load_ass_memory(no_events_script)
+            .expect("load no-events");
+        assert!(!renderer.has_bitmaps_at(500));
+        renderer
+            .replace_events_raw(
+                "[Events]\nFormat: Start, End, Style, Text\nDialogue: 0:00:01.00,0:00:02.00,Default,LateAdded\n",
+            )
+            .expect("replace on no-events script");
+        assert!(renderer.has_bitmaps_at(1500));
+        renderer.clear_fonts();
+        assert!(
+            renderer.has_bitmaps_at(1500),
+            "clear_fonts() lost events added after loading a script without [Events]"
+        );
     }
 }

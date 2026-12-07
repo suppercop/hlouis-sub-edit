@@ -942,10 +942,10 @@ impl AsyncSpectrumTileWorker {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     st.active_job = None;
-                    let stale_by_range = st
-                        .invalidated_before
-                        .get(&job.key)
-                        .is_some_and(|&(inv_ep, min_seq)| inv_ep == job.epoch && job.seq < min_seq);
+                    let stale_by_range = match st.invalidated_before.remove(&job.key) {
+                        Some((inv_ep, min_seq)) => inv_ep == job.epoch && job.seq < min_seq,
+                        None => false,
+                    };
                     if !st.closed
                         && !stale_by_range
                         && job.epoch == worker_epoch.load(Ordering::Relaxed)
@@ -1704,5 +1704,88 @@ mod tests {
             GPU_TILE_COLS,
             "mid-flight promoted bg tile must compute only 1 tile (256 columns)"
         );
+    }
+
+    #[test]
+    fn w14_p2_invalidate_where_prunes_consumed_invalidated_before_keys() {
+        use std::sync::atomic::AtomicUsize;
+
+        let sr = 48_000u32;
+        let pcm = sine_pcm(sr, 2);
+        let mut worker = AsyncSpectrumTileWorker::new();
+        let mut lru = TiledSpectrumLru::new(8);
+
+        for idx in 0..4u32 {
+            let key = GpuTileKey {
+                zoom_bucket: 1,
+                tile_idx: idx,
+            };
+            let calls = Arc::new(AtomicUsize::new(0));
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let calls_cb = Arc::clone(&calls);
+            let entered_cb = Arc::clone(&entered);
+            let release_cb = Arc::clone(&release);
+            let pcm_cb = Arc::clone(&pcm);
+            let reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+                if calls_cb.fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 0 {
+                    {
+                        let (lock, cv) = &*entered_cb;
+                        let mut st = lock.lock().unwrap();
+                        *st = true;
+                        cv.notify_all();
+                    }
+                    {
+                        let (lock, cv) = &*release_cb;
+                        let mut st = lock.lock().unwrap();
+                        while !*st {
+                            st = cv.wait(st).unwrap();
+                        }
+                    }
+                }
+                buf.clear();
+                let s1 = (s0 + count).min(pcm_cb.len());
+                if s0 < s1 {
+                    buf.extend_from_slice(&pcm_cb[s0..s1]);
+                }
+            });
+
+            worker.request_tile(key, sr, reader);
+            {
+                let (lock, cv) = &*entered;
+                let mut st = lock.lock().unwrap();
+                while !*st {
+                    st = cv.wait(st).unwrap();
+                }
+            }
+            worker.invalidate_where(|k| k == key);
+            {
+                let (lock, cv) = &*release;
+                let mut st = lock.lock().unwrap();
+                *st = true;
+                cv.notify_all();
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let st = worker.shared.0.lock().unwrap();
+                if st.active_job.is_none() && st.invalidated_before.is_empty() {
+                    break;
+                }
+                drop(st);
+                thread::sleep(Duration::from_millis(5));
+            }
+            worker.poll_ready(&mut lru);
+            assert!(
+                lru.get(key).is_none(),
+                "invalidated tile {idx} result must be discarded"
+            );
+            let st = worker.shared.0.lock().unwrap();
+            assert!(
+                st.invalidated_before.is_empty(),
+                "consumed invalidated_before key leaked after stale job {idx} completed: {:?}",
+                st.invalidated_before.keys().collect::<Vec<_>>()
+            );
+        }
     }
 }
