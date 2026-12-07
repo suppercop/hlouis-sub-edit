@@ -18,11 +18,12 @@ pub use color::{
 };
 
 /// Base theme polarity / variant.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseTheme {
-    Light,
-    Dark,
-    AquaSplash,
+    Light = 0,
+    Dark = 1,
+    AquaSplash = 2,
 }
 
 /// Selected theme specification (`System` is resolved to `Light`/`Dark` by the caller).
@@ -36,6 +37,7 @@ pub enum ThemeSpec {
 
 impl ThemeSpec {
     /// Returns the underlying [`BaseTheme`] for this specification.
+    #[inline]
     #[must_use]
     pub const fn base_theme(self) -> BaseTheme {
         match self {
@@ -47,6 +49,7 @@ impl ThemeSpec {
     }
 
     /// Returns `true` if the effective base theme is dark.
+    #[inline]
     #[must_use]
     pub const fn is_dark(self) -> bool {
         matches!(
@@ -60,12 +63,14 @@ impl ThemeSpec {
     }
 
     /// Returns `true` if Eye Comfort mode is enabled.
+    #[inline]
     #[must_use]
     pub const fn is_eye_comfort(self) -> bool {
         matches!(self, Self::EyeComfort { .. })
     }
 
     /// Returns the clamped Eye Comfort warming strength (`0..=100`), or `0` for standard themes.
+    #[inline]
     #[must_use]
     pub const fn strength(self) -> u8 {
         match self {
@@ -106,19 +111,26 @@ pub const fn is_true_colour_token(token: TokenId) -> bool {
 
 /// Returns `true` if Eye Comfort schedule is active at `now_minutes` (`0..1440`) given a
 /// `[from_minutes, to_minutes)` window (correctly handles overnight windows like `20:00..06:00`).
+#[allow(clippy::inline_always)]
+#[inline(always)]
 #[must_use]
 pub const fn eye_comfort_active(now_minutes: u16, from_minutes: u16, to_minutes: u16) -> bool {
-    let now = now_minutes % 1440;
-    let from = from_minutes % 1440;
-    let to = to_minutes % 1440;
-    if from == to {
-        return false;
-    }
-    if from < to {
-        now >= from && now < to
+    let now = if now_minutes < 1440 {
+        now_minutes
     } else {
-        now >= from || now < to
-    }
+        now_minutes % 1440
+    };
+    let from = if from_minutes < 1440 {
+        from_minutes
+    } else {
+        from_minutes % 1440
+    };
+    let to = if to_minutes < 1440 {
+        to_minutes
+    } else {
+        to_minutes % 1440
+    };
+    ((now < from) ^ (now < to)) ^ (from > to)
 }
 
 /// Complete semantic color palette for `hlouis-sub-edit`.
@@ -947,6 +959,32 @@ mod tests {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let expected = (exact_s.clamp(0.0, 1.0) * 255.0).round() as u8;
             assert_eq!(color::linear_to_srgb_u8(v), expected, "mismatch at v={v}");
+        }
+    }
+
+    #[test]
+    fn eye_comfort_active_matches_modulo_reference_across_boundaries() {
+        let ref_active = |now: u16, from: u16, to: u16| -> bool {
+            let n = now % 1440;
+            let f = from % 1440;
+            let t = to % 1440;
+            f != t
+                && if f < t {
+                    n >= f && n < t
+                } else {
+                    n >= f || n < t
+                }
+        };
+        for (from, to) in [(0, 0), (1200, 360), (360, 1200), (1440, 2880), (2640, 1800)] {
+            for now in [
+                0u16, 359, 360, 361, 1199, 1200, 1439, 1440, 1800, 2640, 65535,
+            ] {
+                assert_eq!(
+                    eye_comfort_active(now, from, to),
+                    ref_active(now, from, to),
+                    "now={now}, from={from}, to={to}"
+                );
+            }
         }
     }
 }
