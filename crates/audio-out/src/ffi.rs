@@ -12,11 +12,13 @@ use crate::layout::{
 use crate::source::PcmSource;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, E_NOINTERFACE, FILETIME, HANDLE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
@@ -180,6 +182,25 @@ static IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM: GUID = GUID {
     data3: 0x477B,
     data4: [0x85, 0xF5, 0xB5, 0xA3, 0x32, 0xA0, 0x41, 0x53],
 };
+static IID_IUNKNOWN: GUID = GUID {
+    data1: 0x0000_0000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+static IID_IMM_NOTIFICATION_CLIENT: GUID = GUID {
+    data1: 0x7991_EEC9,
+    data2: 0x7E89,
+    data3: 0x4D85,
+    data4: [0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0],
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PropertyKey {
+    fmtid: GUID,
+    pid: u32,
+}
 
 #[repr(C)]
 struct IUnknownVtbl {
@@ -187,6 +208,27 @@ struct IUnknownVtbl {
         unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct IMMNotificationClientVtbl {
+    base: IUnknownVtbl,
+    on_device_state_changed:
+        unsafe extern "system" fn(*mut IMMNotificationClient, *const u16, u32) -> HRESULT,
+    on_device_added: unsafe extern "system" fn(*mut IMMNotificationClient, *const u16) -> HRESULT,
+    on_device_removed: unsafe extern "system" fn(*mut IMMNotificationClient, *const u16) -> HRESULT,
+    on_default_device_changed:
+        unsafe extern "system" fn(*mut IMMNotificationClient, i32, i32, *const u16) -> HRESULT,
+    on_property_value_changed:
+        unsafe extern "system" fn(*mut IMMNotificationClient, *const u16, PropertyKey) -> HRESULT,
+}
+
+#[repr(C)]
+struct IMMNotificationClient {
+    lp_vtbl: *const IMMNotificationClientVtbl,
+    ref_count: AtomicU32,
+    spatial_reprobe: Arc<AtomicBool>,
+    default_changed: Arc<AtomicBool>,
 }
 
 #[repr(C)]
@@ -199,6 +241,11 @@ struct IMMDeviceEnumeratorVtbl {
         i32,
         *mut *mut IMMDevice,
     ) -> HRESULT,
+    get_device: *const c_void,
+    register_endpoint_notification_callback:
+        unsafe extern "system" fn(*mut IMMDeviceEnumerator, *mut IMMNotificationClient) -> HRESULT,
+    unregister_endpoint_notification_callback:
+        unsafe extern "system" fn(*mut IMMDeviceEnumerator, *mut IMMNotificationClient) -> HRESULT,
 }
 
 #[repr(C)]
@@ -411,8 +458,254 @@ struct PropVariantBlob {
     p_blob_data: *mut u8,
 }
 
-struct ComGuard {
+pub(crate) struct ComGuard {
     should_uninit: bool,
+}
+
+pub(crate) fn init_mta_guard() -> Option<ComGuard> {
+    ComGuard::init_mta().ok()
+}
+
+struct StaGuardForTest {
+    should_uninit: bool,
+}
+
+impl Drop for StaGuardForTest {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: balanced with `CoInitializeEx(..., COINIT_APARTMENTTHREADED)` on the same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn enter_sta_apartment_for_test() -> Option<impl Drop> {
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    // SAFETY: initializes COM STA on caller thread for unit testing; balanced in `Drop`.
+    let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED) };
+    if hr >= 0 {
+        Some(StaGuardForTest {
+            should_uninit: true,
+        })
+    } else if hr == RPC_E_CHANGED_MODE {
+        Some(StaGuardForTest {
+            should_uninit: false,
+        })
+    } else {
+        None
+    }
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn assert_current_thread_accepts_mta_for_test() -> bool {
+    // SAFETY: probes whether caller thread can enter COM-MTA without `RPC_E_CHANGED_MODE`.
+    let hr = unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED.cast_unsigned()) };
+    if hr >= 0 {
+        // SAFETY: balanced with probing `CoInitializeEx` on the same thread.
+        unsafe { CoUninitialize() };
+        true
+    } else {
+        false
+    }
+}
+
+unsafe extern "system" fn notif_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_NOINTERFACE;
+    }
+    // SAFETY: `ppv` is non-null writable COM out-pointer.
+    unsafe { *ppv = null_mut() };
+    if this.is_null() || riid.is_null() {
+        return E_NOINTERFACE;
+    }
+    // SAFETY: `riid` points to a readable GUID passed by COM caller.
+    let guid = unsafe { *riid };
+    if guid_eq(guid, IID_IUNKNOWN) || guid_eq(guid, IID_IMM_NOTIFICATION_CLIENT) {
+        // SAFETY: `this` is a live `IMMNotificationClient` created via `Box::into_raw`.
+        unsafe {
+            let obj = &*(this.cast::<IMMNotificationClient>());
+            obj.ref_count.fetch_add(1, Ordering::Relaxed);
+            *ppv = this;
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn notif_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a live `IMMNotificationClient` until final `Release`.
+    let obj = unsafe { &*(this.cast::<IMMNotificationClient>()) };
+    obj.ref_count
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
+}
+
+unsafe extern "system" fn notif_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: `this` is a live `IMMNotificationClient`; when refcount drops to 0 we reclaim the Box.
+    let prev = unsafe {
+        let obj = &*(this.cast::<IMMNotificationClient>());
+        obj.ref_count.fetch_sub(1, Ordering::Release)
+    };
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        // SAFETY: final COM reference dropped; exclusive ownership passes back to `Box::from_raw`.
+        drop(unsafe { Box::from_raw(this.cast::<IMMNotificationClient>()) });
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe extern "system" fn notif_on_device_state_changed(
+    this: *mut IMMNotificationClient,
+    _device_id: *const u16,
+    _new_state: u32,
+) -> HRESULT {
+    if !this.is_null() {
+        // SAFETY: `this` is alive for the duration of the COM notification callback.
+        let obj = unsafe { &*this };
+        obj.spatial_reprobe.store(true, Ordering::Release);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn notif_on_device_added(
+    this: *mut IMMNotificationClient,
+    _device_id: *const u16,
+) -> HRESULT {
+    if !this.is_null() {
+        // SAFETY: `this` is alive for the duration of the COM notification callback.
+        let obj = unsafe { &*this };
+        obj.spatial_reprobe.store(true, Ordering::Release);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn notif_on_device_removed(
+    this: *mut IMMNotificationClient,
+    _device_id: *const u16,
+) -> HRESULT {
+    if !this.is_null() {
+        // SAFETY: `this` is alive for the duration of the COM notification callback.
+        let obj = unsafe { &*this };
+        obj.spatial_reprobe.store(true, Ordering::Release);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn notif_on_default_device_changed(
+    this: *mut IMMNotificationClient,
+    flow: i32,
+    role: i32,
+    _default_device_id: *const u16,
+) -> HRESULT {
+    if !this.is_null() && flow == E_RENDER && role == E_CONSOLE {
+        // SAFETY: `this` is alive for the duration of the COM notification callback.
+        let obj = unsafe { &*this };
+        obj.spatial_reprobe.store(true, Ordering::Release);
+        obj.default_changed.store(true, Ordering::Release);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn notif_on_property_value_changed(
+    this: *mut IMMNotificationClient,
+    _device_id: *const u16,
+    _key: PropertyKey,
+) -> HRESULT {
+    if !this.is_null() {
+        // SAFETY: `this` is alive for the duration of the COM notification callback.
+        let obj = unsafe { &*this };
+        obj.spatial_reprobe.store(true, Ordering::Release);
+    }
+    S_OK
+}
+
+static IMM_NOTIFICATION_CLIENT_VTBL: IMMNotificationClientVtbl = IMMNotificationClientVtbl {
+    base: IUnknownVtbl {
+        query_interface: notif_query_interface,
+        add_ref: notif_add_ref,
+        release: notif_release,
+    },
+    on_device_state_changed: notif_on_device_state_changed,
+    on_device_added: notif_on_device_added,
+    on_device_removed: notif_on_device_removed,
+    on_default_device_changed: notif_on_default_device_changed,
+    on_property_value_changed: notif_on_property_value_changed,
+};
+
+struct EndpointNotifyGuard {
+    enumerator: *mut IMMDeviceEnumerator,
+    client: *mut IMMNotificationClient,
+}
+
+impl EndpointNotifyGuard {
+    fn register(
+        spatial_reprobe: Arc<AtomicBool>,
+        default_changed: Arc<AtomicBool>,
+    ) -> Option<Self> {
+        let mut enumerator: *mut IMMDeviceEnumerator = null_mut();
+        // SAFETY: creating `IMMDeviceEnumerator` on a COM-initialized thread.
+        let hr = unsafe {
+            CoCreateInstance(
+                &raw const CLSID_MM_DEVICE_ENUMERATOR,
+                null_mut(),
+                CLSCTX_ALL,
+                &raw const IID_IMM_DEVICE_ENUMERATOR,
+                (&raw mut enumerator).cast::<*mut c_void>(),
+            )
+        };
+        if hr < 0 || enumerator.is_null() {
+            return None;
+        }
+        let client = Box::into_raw(Box::new(IMMNotificationClient {
+            lp_vtbl: &raw const IMM_NOTIFICATION_CLIENT_VTBL,
+            ref_count: AtomicU32::new(1),
+            spatial_reprobe,
+            default_changed,
+        }));
+        // SAFETY: `enumerator` and `client` are valid COM pointers with matching lifetimes.
+        let reg_hr = unsafe {
+            ((*(*enumerator).lp_vtbl).register_endpoint_notification_callback)(enumerator, client)
+        };
+        if reg_hr < 0 {
+            // SAFETY: balance creation refcount=1 and release `enumerator` cleanly on failure.
+            unsafe {
+                release_com(client);
+                release_com(enumerator);
+            }
+            return None;
+        }
+        Some(Self { enumerator, client })
+    }
+}
+
+impl Drop for EndpointNotifyGuard {
+    fn drop(&mut self) {
+        // SAFETY: unregister callback, then release both local references on same thread.
+        unsafe {
+            let _ = ((*(*self.enumerator).lp_vtbl).unregister_endpoint_notification_callback)(
+                self.enumerator,
+                self.client,
+            );
+            release_com(self.client);
+            release_com(self.enumerator);
+        }
+    }
 }
 
 impl ComGuard {
@@ -1043,13 +1336,13 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) -> bool {
 fn recover_with_backoff<T, F>(
     stop: &AtomicBool,
     mut try_primary: impl FnMut() -> Option<T>,
+    mut should_probe_primary: impl FnMut() -> bool,
     mut try_fallback: impl FnMut(Arc<AtomicBool>) -> Result<F, crate::AudioOutError>,
     mut wait: impl FnMut(&AtomicBool, Duration) -> bool,
 ) -> RecoveryOutcome<T> {
     const INITIAL_BACKOFF: Duration = Duration::from_millis(20);
     const MAX_BACKOFF: Duration = Duration::from_millis(250);
     const FALLBACK_POLL: Duration = Duration::from_millis(25);
-    const PRIMARY_PROBE_INTERVAL: Duration = Duration::from_millis(500);
     const MAX_PRIMARY_TRIES: usize = 5;
 
     let fallback_err = Arc::new(AtomicBool::new(false));
@@ -1068,25 +1361,26 @@ fn recover_with_backoff<T, F>(
         fallback_err.store(false, Ordering::Release);
         match try_fallback(Arc::clone(&fallback_err)) {
             Ok(fallback_stream) => {
-                let mut elapsed_since_probe = Duration::ZERO;
+                let mut fallback_opt = Some(fallback_stream);
                 while !stop.load(Ordering::Acquire) {
                     if fallback_err.load(Ordering::Acquire) {
                         break;
                     }
-                    if elapsed_since_probe >= PRIMARY_PROBE_INTERVAL {
-                        elapsed_since_probe = Duration::ZERO;
+                    if should_probe_primary() {
+                        // Drop `fallback_stream` BEFORE probing/starting the replacement primary
+                        // stream so old/new audio handles never run simultaneously.
+                        drop(fallback_opt.take());
                         if let Some(reopened) = try_primary() {
-                            drop(fallback_stream);
                             return RecoveryOutcome::Primary(reopened);
                         }
+                        break;
                     }
                     if !wait(stop, FALLBACK_POLL) {
-                        drop(fallback_stream);
+                        drop(fallback_opt.take());
                         return RecoveryOutcome::Stopped;
                     }
-                    elapsed_since_probe = elapsed_since_probe.saturating_add(FALLBACK_POLL);
                 }
-                drop(fallback_stream);
+                drop(fallback_opt.take());
                 if stop.load(Ordering::Acquire) {
                     return RecoveryOutcome::Stopped;
                 }
@@ -1118,20 +1412,35 @@ fn recover_spatial_stream(
     shared: &Arc<Shared>,
     bed_gain: f32,
     stop: &AtomicBool,
+    spatial_reprobe: &AtomicBool,
     event_raw: &Mutex<usize>,
     act: &mut ActivatedSpatialStream,
     interleaved: &mut Vec<f32>,
 ) -> bool {
+    shared.set_offline(true);
+    spatial_reprobe.store(false, Ordering::Release);
+    let src_rate = raw_source.sample_rate().max(1);
     match recover_with_backoff(
         stop,
         || try_activate_spatial_client(source, bed_gain),
+        || spatial_reprobe.swap(false, Ordering::AcqRel),
         |err_flag| {
-            if let Some((low_lat, _)) = WasapiLowLatencyStream::try_open_with_error_flag(
+            if let Some((low_lat, linfo)) = WasapiLowLatencyStream::try_open_with_error_flag(
                 Arc::clone(raw_source),
                 options,
                 Arc::clone(shared),
                 Arc::clone(&err_flag),
             ) {
+                shared.set_live_output_info(crate::OutputInfo {
+                    device_name: "Windows WASAPI Low-Latency".to_owned(),
+                    device_rate: linfo.device_rate,
+                    device_channels: linfo.device_channels,
+                    sample_format: "f32".to_owned(),
+                    source_rate: src_rate,
+                    resampling: src_rate != linfo.device_rate,
+                    spatial_audio: linfo.hlouis_spatial,
+                });
+                shared.set_offline(false);
                 return Ok(SpatialFallbackStream::LowLatency(low_lat));
             }
             let fallback_source = crate::select_wasapi_fallback_source(
@@ -1139,8 +1448,10 @@ fn recover_spatial_stream(
                 options,
                 is_spatial_audio_enabled,
             );
-            crate::open_default_cpal_with_error_flag(fallback_source, Arc::clone(shared), err_flag)
-                .map(SpatialFallbackStream::Cpal)
+            let stream =
+                crate::open_default_cpal_with_error_flag(fallback_source, shared, err_flag)?;
+            shared.set_offline(false);
+            Ok(SpatialFallbackStream::Cpal(stream))
         },
         sleep_interruptible,
     ) {
@@ -1150,7 +1461,17 @@ fn recover_spatial_stream(
                 (act.max_frames as usize).saturating_mul(usize::from(act.bed_layout.channels())),
                 0.0,
             );
+            shared.set_live_output_info(crate::OutputInfo {
+                device_name: "Windows Spatial Audio".to_owned(),
+                device_rate: act.dev_rate,
+                device_channels: act.bed_layout.channels(),
+                sample_format: "f32".to_owned(),
+                source_rate: src_rate,
+                resampling: src_rate != act.dev_rate,
+                spatial_audio: true,
+            });
             shared.set_wake_event(act.wake_event as usize);
+            shared.set_offline(false);
             let mut guard = event_raw.lock().unwrap_or_else(PoisonError::into_inner);
             *guard = act.event as usize;
             true
@@ -1188,6 +1509,32 @@ fn pump_spatial_pass(
     end_hr < 0
 }
 
+const SPATIAL_MAX_CONSECUTIVE_TIMEOUTS: u32 = 5;
+
+#[derive(Debug, PartialEq, Eq)]
+enum SpatialWaitAction {
+    Pump,
+    Wake,
+    Timeout { lost: bool },
+}
+
+fn classify_spatial_wait(wait_res: u32, consecutive_timeouts: &mut u32) -> SpatialWaitAction {
+    if wait_res == WAIT_OBJECT_0 {
+        *consecutive_timeouts = 0;
+        SpatialWaitAction::Pump
+    } else if wait_res == WAIT_OBJECT_0 + 1 {
+        *consecutive_timeouts = 0;
+        SpatialWaitAction::Wake
+    } else if wait_res == WAIT_TIMEOUT {
+        *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+        SpatialWaitAction::Timeout {
+            lost: *consecutive_timeouts >= SPATIAL_MAX_CONSECUTIVE_TIMEOUTS,
+        }
+    } else {
+        SpatialWaitAction::Timeout { lost: true }
+    }
+}
+
 // Thread entry point: it owns its Arcs / sender for the whole render loop, so by-value is intended.
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 fn run_spatial_thread(
@@ -1214,6 +1561,11 @@ fn run_spatial_thread(
         let _ = init_tx.send(None);
         return;
     };
+
+    let spatial_reprobe = Arc::new(AtomicBool::new(false));
+    let default_changed = Arc::new(AtomicBool::new(false));
+    let _notify_guard =
+        EndpointNotifyGuard::register(Arc::clone(&spatial_reprobe), Arc::clone(&default_changed));
 
     shared.set_wake_event(act.wake_event as usize);
     {
@@ -1243,6 +1595,7 @@ fn run_spatial_thread(
     // not tear down and re-ramp objects every 10 ms.
     let mut active_objects: [*mut ISpatialAudioObject; MAX_MIX_CHANNELS] =
         [null_mut(); MAX_MIX_CHANNELS];
+    let mut consecutive_timeouts = 0u32;
 
     while !stop.load(Ordering::Acquire) {
         let handles = [act.event, act.wake_event];
@@ -1251,18 +1604,27 @@ fn run_spatial_thread(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        // `wake_event` exits `Drop` cleanly without tearing down persistent spatial objects or
-        // adding a Stop/Reset/Start cadence hitch when `Shared::play` transitions from idle.
-        let invalidated = if wait_res == WAIT_OBJECT_0 {
-            pump_spatial_pass(&mut act, &mut active_objects, &mut interleaved, &shared)
+        // Treat consecutive WAIT_TIMEOUTs (~500 ms silent stall) or a default-endpoint change as
+        // stream loss so disconnected / hung Spatial endpoints immediately fall back / recover.
+        let invalidated = if default_changed.swap(false, Ordering::AcqRel) {
+            true
         } else {
-            continue;
+            match classify_spatial_wait(wait_res, &mut consecutive_timeouts) {
+                SpatialWaitAction::Pump => {
+                    pump_spatial_pass(&mut act, &mut active_objects, &mut interleaved, &shared)
+                }
+                SpatialWaitAction::Wake => continue,
+                SpatialWaitAction::Timeout { lost } => {
+                    if !lost {
+                        continue;
+                    }
+                    true
+                }
+            }
         };
 
         if invalidated && !stop.load(Ordering::Acquire) {
-            // Stream invalidated (e.g. spatial sound toggled or audio service reset): release and
-            // try re-activating Spatial Audio, or fall back cleanly to WASAPI cpal on the same Shared.
-            // SAFETY: owns all COM/Win32 resources released here.
+            // SAFETY: owns all COM/Win32 resources released here before offline recovery.
             unsafe {
                 release_spatial_resources(&mut act, &mut active_objects, &event_raw, &shared);
             }
@@ -1273,10 +1635,12 @@ fn run_spatial_thread(
                 &shared,
                 bed_gain,
                 &stop,
+                &spatial_reprobe,
                 &event_raw,
                 &mut act,
                 &mut interleaved,
             ) {
+                consecutive_timeouts = 0;
                 continue;
             }
             return;
@@ -1366,6 +1730,7 @@ struct ActivatedLowLatency {
     dev_ch_usize: usize,
     engine: Engine,
     last_cmd_seq: u64,
+    last_cmd_version: u64,
 }
 
 impl WasapiLowLatencyStream {
@@ -1739,7 +2104,35 @@ fn try_activate_low_latency(source: &Arc<dyn PcmSource>) -> Option<ActivatedLowL
         dev_ch_usize: usize::from(dev_channels),
         engine,
         last_cmd_seq: 0,
+        last_cmd_version: 0,
     })
+}
+
+fn should_flush_low_latency(
+    cmd_seq: u64,
+    last_cmd_seq: u64,
+    cmd_ver: u64,
+    last_cmd_ver: u64,
+    play_req: bool,
+    engine_actively_playing: bool,
+) -> bool {
+    // Immediate Stop->Reset->Render on:
+    // 1. New `play()` cue (`cmd_seq != last_cmd_seq && play_req`) so previously queued audio
+    //    never overlaps a newly triggered playhead.
+    // 2. Active `stop()` (`cmd_ver != last_cmd_ver && !play_req && engine_actively_playing`) so
+    //    buffered audio stops within 1 hardware period instead of lingering ~20 ms.
+    (play_req && cmd_seq != last_cmd_seq)
+        || (!play_req && cmd_ver != last_cmd_ver && engine_actively_playing)
+}
+
+fn should_sync_low_latency_when_want_zero(
+    want: u32,
+    cmd_seq: u64,
+    last_cmd_seq: u64,
+    cmd_ver: u64,
+    last_cmd_ver: u64,
+) -> bool {
+    want == 0 && (cmd_ver != last_cmd_ver || cmd_seq != last_cmd_seq)
 }
 
 fn select_low_latency_source_with_kind(
@@ -1768,8 +2161,12 @@ fn recover_low_latency_stream(
     options: Option<crate::OutputOptions>,
     shared: &Arc<Shared>,
     stop: &AtomicBool,
+    endpoint_changed: &AtomicBool,
     act: &mut ActivatedLowLatency,
 ) -> bool {
+    shared.set_offline(true);
+    endpoint_changed.store(false, Ordering::Release);
+    let src_rate = raw_source.sample_rate().max(1);
     // SAFETY: release old client and clear `wake_event` on `Shared` before recreating.
     unsafe { close_low_latency_resources(act, shared) };
     match recover_with_backoff(
@@ -1778,15 +2175,30 @@ fn recover_low_latency_stream(
             let current = select_low_latency_source(raw_source, options);
             try_activate_low_latency(&current)
         },
+        || endpoint_changed.swap(false, Ordering::AcqRel),
         |err_flag| {
             let fallback_source = select_low_latency_source(raw_source, options);
-            crate::open_default_cpal_with_error_flag(fallback_source, Arc::clone(shared), err_flag)
+            let stream =
+                crate::open_default_cpal_with_error_flag(fallback_source, shared, err_flag)?;
+            shared.set_offline(false);
+            Ok(stream)
         },
         sleep_interruptible,
     ) {
         RecoveryOutcome::Primary(reopened) => {
+            let (_, hlouis_spatial) = select_low_latency_source_with_kind(raw_source, options);
             *act = reopened;
+            shared.set_live_output_info(crate::OutputInfo {
+                device_name: "Windows WASAPI Low-Latency".to_owned(),
+                device_rate: act.dev_rate,
+                device_channels: act.dev_channels,
+                sample_format: "f32".to_owned(),
+                source_rate: src_rate,
+                resampling: src_rate != act.dev_rate,
+                spatial_audio: hlouis_spatial,
+            });
             shared.set_wake_event(act.wake_event as usize);
+            shared.set_offline(false);
             true
         }
         RecoveryOutcome::Stopped => false,
@@ -1797,10 +2209,11 @@ fn flush_idle_and_start(
     act: &mut ActivatedLowLatency,
     shared: &Shared,
     cmd_seq: u64,
+    cmd_ver: u64,
     t0: Instant,
 ) -> bool {
-    // SAFETY: `act.client` is a live `IAudioClient3*`; Stop -> Reset clears queued idle silence
-    // before filling a fresh 2-period playback buffer and restarting the stream.
+    // SAFETY: `act.client` is a live `IAudioClient3*`; Stop -> Reset clears queued audio
+    // before filling a fresh buffer and restarting the stream.
     let stop_hr = unsafe { ((*(*act.client).lp_vtbl).stop)(act.client) };
     if stop_hr < 0 {
         return false;
@@ -1810,7 +2223,12 @@ fn flush_idle_and_start(
     if reset_hr < 0 {
         return false;
     }
-    let fill_frames = act.period_frames.saturating_mul(2).min(act.buffer_frames);
+    let fill_frames = if shared.play_requested() {
+        act.period_frames.saturating_mul(2)
+    } else {
+        act.period_frames
+    }
+    .min(act.buffer_frames);
     if fill_frames > 0 {
         let mut raw_buf: *mut u8 = null_mut();
         // SAFETY: `act.render_client` is live; padding is 0 after Reset, and fill_frames <= buffer_frames.
@@ -1832,6 +2250,7 @@ fn flush_idle_and_start(
         let now = shared.now_ns();
         act.engine.render(shared, dst, now, 0);
         act.last_cmd_seq = cmd_seq;
+        act.last_cmd_version = cmd_ver;
         // SAFETY: balanced with `GetBuffer(fill_frames)`.
         let rb_hr = unsafe {
             ((*(*act.render_client).lp_vtbl).release_buffer)(act.render_client, fill_frames, 0)
@@ -1843,8 +2262,9 @@ fn flush_idle_and_start(
         shared.record_callback(busy, u64::from(fill_frames));
     } else {
         act.last_cmd_seq = cmd_seq;
+        act.last_cmd_version = cmd_ver;
     }
-    // SAFETY: `act.client` has freshly rendered audio and is ready to resume.
+    // SAFETY: `act.client` has freshly rendered audio/silence and is ready to resume.
     let start_hr = unsafe { ((*(*act.client).lp_vtbl).start)(act.client) };
     start_hr >= 0
 }
@@ -1853,6 +2273,7 @@ fn pump_low_latency_period(
     act: &mut ActivatedLowLatency,
     shared: &Shared,
     cmd_seq: u64,
+    cmd_ver: u64,
     t0: Instant,
 ) -> bool {
     let mut padding = 0u32;
@@ -1872,7 +2293,20 @@ fn pump_low_latency_period(
         act.period_frames.min(act.buffer_frames)
     };
     let want = target_queued.saturating_sub(padding).min(avail);
+    let lat_ns = (u64::from(padding) * 1_000_000_000) / u64::from(act.dev_rate.max(1));
     if want == 0 {
+        if should_sync_low_latency_when_want_zero(
+            want,
+            cmd_seq,
+            act.last_cmd_seq,
+            cmd_ver,
+            act.last_cmd_version,
+        ) {
+            act.engine
+                .sync_commands_and_publish(shared, shared.now_ns(), lat_ns);
+            act.last_cmd_seq = cmd_seq;
+            act.last_cmd_version = cmd_ver;
+        }
         return false;
     }
     let mut raw_buf: *mut u8 = null_mut();
@@ -1888,10 +2322,10 @@ fn pump_low_latency_period(
     // IEEE float mix formats covering `want * nChannels` floats.
     #[allow(clippy::cast_ptr_alignment)]
     let dst = unsafe { std::slice::from_raw_parts_mut(raw_buf.cast::<f32>(), sample_len) };
-    let lat_ns = (u64::from(padding) * 1_000_000_000) / u64::from(act.dev_rate.max(1));
     let now = shared.now_ns();
     act.engine.render(shared, dst, now, lat_ns);
     act.last_cmd_seq = cmd_seq;
+    act.last_cmd_version = cmd_ver;
     // SAFETY: balanced with `GetBuffer(want)`.
     let rb_hr =
         unsafe { ((*(*act.render_client).lp_vtbl).release_buffer)(act.render_client, want, 0) };
@@ -1926,6 +2360,11 @@ fn run_low_latency_thread(
         return;
     };
 
+    let endpoint_changed = Arc::new(AtomicBool::new(false));
+    let default_changed = Arc::new(AtomicBool::new(false));
+    let _notify_guard =
+        EndpointNotifyGuard::register(Arc::clone(&endpoint_changed), Arc::clone(&default_changed));
+
     shared.set_wake_event(act.wake_event as usize);
     let info = LowLatencyStreamInfo {
         device_rate: act.dev_rate,
@@ -1950,14 +2389,23 @@ fn run_low_latency_thread(
         }
 
         let t0 = Instant::now();
-        let cmd_seq = shared.command_seq();
-        let invalidated = if cmd_seq != act.last_cmd_seq
-            && shared.play_requested()
-            && !act.engine.is_actively_playing()
-        {
-            !flush_idle_and_start(&mut act, &shared, cmd_seq, t0)
+        let invalidated = if default_changed.swap(false, Ordering::AcqRel) {
+            true
         } else {
-            pump_low_latency_period(&mut act, &shared, cmd_seq, t0)
+            let (cmd_seq, cmd_ver) = shared.command_seq_and_version();
+            let play_req = shared.play_requested();
+            if should_flush_low_latency(
+                cmd_seq,
+                act.last_cmd_seq,
+                cmd_ver,
+                act.last_cmd_version,
+                play_req,
+                act.engine.is_actively_playing(),
+            ) {
+                !flush_idle_and_start(&mut act, &shared, cmd_seq, cmd_ver, t0)
+            } else {
+                pump_low_latency_period(&mut act, &shared, cmd_seq, cmd_ver, t0)
+            }
         };
 
         if invalidated && !stop.load(Ordering::Acquire) {
@@ -1967,7 +2415,14 @@ fn run_low_latency_thread(
                 flag.store(true, Ordering::Release);
                 return;
             }
-            if recover_low_latency_stream(&raw_source, options, &shared, &stop, &mut act) {
+            if recover_low_latency_stream(
+                &raw_source,
+                options,
+                &shared,
+                &stop,
+                &endpoint_changed,
+                &mut act,
+            ) {
                 continue;
             }
             return;
@@ -2134,6 +2589,7 @@ mod tests {
                     None
                 }
             },
+            || false,
             |_| Err::<(), _>(crate::AudioOutError::NoDevice),
             |s, d| {
                 waits.push(d);
@@ -2165,6 +2621,7 @@ mod tests {
                 attempts2 += 1;
                 if attempts2 == 7 { Some(77u32) } else { None }
             },
+            || false,
             |err_flag| {
                 fb_opened += 1;
                 *fb_err_ref.borrow_mut() = Some(Arc::clone(&err_flag));
@@ -2188,6 +2645,7 @@ mod tests {
         let outcome4 = recover_with_backoff(
             &stop4,
             || None::<u32>,
+            || false,
             |_| Err::<(), _>(crate::AudioOutError::NoDevice),
             |s, _| !s.load(Ordering::Acquire),
         );
@@ -2195,35 +2653,96 @@ mod tests {
     }
 
     #[test]
-    fn recover_with_backoff_probes_primary_periodically_without_fallback_error() {
-        struct DropGuard(Arc<AtomicBool>);
+    fn recover_drops_fallback_strictly_before_starting_primary_and_skips_idle_com_polling() {
+        struct DropGuard(Arc<Mutex<Vec<&'static str>>>);
         impl Drop for DropGuard {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("drop_fallback");
             }
         }
         let stop = AtomicBool::new(false);
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let mut primary_attempts = 0usize;
-        let fb_dropped = Arc::new(AtomicBool::new(false));
+        let mut polls = 0usize;
+        let notify = AtomicBool::new(false);
         let outcome = recover_with_backoff(
             &stop,
             || {
                 primary_attempts += 1;
                 if primary_attempts >= 6 {
+                    events
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push("primary_start");
                     Some(99u32)
                 } else {
                     None
                 }
             },
-            |_err_flag| Ok::<_, crate::AudioOutError>(DropGuard(Arc::clone(&fb_dropped))),
-            |s, _| !s.load(Ordering::Acquire),
+            || notify.swap(false, Ordering::AcqRel),
+            |_err_flag| {
+                events
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push("fallback_open");
+                Ok::<_, crate::AudioOutError>(DropGuard(Arc::clone(&events)))
+            },
+            |s, _| {
+                polls += 1;
+                // Wait 40 fallback polls cleanly without any spurious COM primary probes before
+                // an explicit endpoint notification arrives.
+                if polls == 45 {
+                    notify.store(true, Ordering::Release);
+                }
+                !s.load(Ordering::Acquire)
+            },
         );
         assert_eq!(outcome, RecoveryOutcome::Primary(99));
-        assert_eq!(primary_attempts, 6);
-        assert!(
-            fb_dropped.load(Ordering::Acquire),
-            "fallback stream must be dropped cleanly before resuming recovered primary"
+        assert_eq!(
+            primary_attempts, 6,
+            "fallback must NOT poll COM when no endpoint notification fired"
         );
+        let log = events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(log, vec!["fallback_open", "drop_fallback", "primary_start"]);
+    }
+
+    #[test]
+    fn spatial_consecutive_wait_timeouts_signal_stream_loss() {
+        let mut timeouts = 0u32;
+        for _ in 0..(SPATIAL_MAX_CONSECUTIVE_TIMEOUTS - 1) {
+            assert_eq!(
+                classify_spatial_wait(WAIT_TIMEOUT, &mut timeouts),
+                SpatialWaitAction::Timeout { lost: false }
+            );
+        }
+        assert_eq!(
+            classify_spatial_wait(WAIT_TIMEOUT, &mut timeouts),
+            SpatialWaitAction::Timeout { lost: true }
+        );
+        assert_eq!(
+            classify_spatial_wait(WAIT_OBJECT_0, &mut timeouts),
+            SpatialWaitAction::Pump
+        );
+        assert_eq!(timeouts, 0);
+    }
+
+    #[test]
+    fn low_latency_cmd_version_flushes_on_play_or_stop_and_syncs_set_end_when_want_zero() {
+        // Active `play` cue restart (`cmd_seq != last_cmd_seq`) must flush queued old PCM even if active.
+        assert!(should_flush_low_latency(2, 1, 5, 4, true, true));
+        // Active `stop` (`!play_req`, version advanced while playing) must flush queued tail immediately.
+        assert!(should_flush_low_latency(2, 2, 6, 5, false, true));
+        // `set_end()` (`play_req`, `cmd_seq == last_cmd_seq`, `cmd_ver != last_cmd_ver`) must NOT flush queued audio,
+        // yet MUST trigger command sync even when `want == 0`.
+        assert!(!should_flush_low_latency(2, 2, 7, 5, true, true));
+        assert!(should_sync_low_latency_when_want_zero(0, 2, 2, 7, 5));
+        assert!(!should_sync_low_latency_when_want_zero(0, 2, 2, 5, 5));
     }
 
     #[test]

@@ -471,7 +471,12 @@ impl ScriptProperties {
                 &mut num_buf,
             );
         }
-        self.push_optional_layout_and_render_changes(&existing, &mut changes, &mut num_buf);
+        self.push_optional_layout_and_render_changes(
+            &existing,
+            &mut changes,
+            &mut removals,
+            &mut num_buf,
+        );
 
         Ok(ScriptInfoEdit { changes, removals })
     }
@@ -480,13 +485,22 @@ impl ScriptProperties {
         &self,
         existing: &[Option<&str>; 16],
         changes: &mut Vec<ScriptInfoChange>,
+        removals: &mut Vec<(&'static str, String)>,
         num_buf: &mut [u8; 10],
     ) {
-        if let Some(lx) = self.layout_res_x {
-            push_u32_if_changed(changes, existing[10], "LayoutResX", lx, num_buf);
-        }
-        if let Some(ly) = self.layout_res_y {
-            push_u32_if_changed(changes, existing[11], "LayoutResY", ly, num_buf);
+        for (key, value, prev) in [
+            ("LayoutResX", self.layout_res_x, existing[10]),
+            ("LayoutResY", self.layout_res_y, existing[11]),
+        ] {
+            match value {
+                Some(0) => {
+                    if let Some(old) = prev {
+                        removals.push((key, old.to_owned()));
+                    }
+                }
+                Some(dim) => push_u32_if_changed(changes, prev, key, dim, num_buf),
+                None => {}
+            }
         }
         if let Some(ws) = self.wrap_style
             && existing[12].and_then(WrapStyle::try_from_str_ass) != Some(ws)
@@ -979,5 +993,44 @@ mod tests {
         assert_eq!(reverted.title.as_deref(), Some("Old"));
         assert_eq!(reverted.play_res_x, 1280);
         assert_eq!(reverted.play_res_y, 720);
+    }
+
+    #[test]
+    fn clear_layout_res_zero_removes_entries_with_full_undo() {
+        let raw =
+            "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nLayoutResX: 1920\nLayoutResY: 1080\n";
+        let mut script = ass_core::parse_ass(raw).value;
+        let mut props = ScriptProperties::from_script(&script);
+        props.layout_res_x = Some(0);
+        props.layout_res_y = Some(0);
+
+        let edit = props.build_edit(&script).expect("build edit");
+        assert_eq!(edit.changes, [] as [ScriptInfoChange; 0]);
+        assert!(edit.to_command().is_some());
+        edit.apply(&mut script).expect("apply");
+
+        let info = script.script_info().expect("script info");
+        assert_eq!(info.get("LayoutResX"), None);
+        assert_eq!(info.get("LayoutResY"), None);
+
+        let after = ScriptProperties::from_script(&script);
+        assert_eq!(after.layout_res_x, None);
+        assert_eq!(after.layout_res_y, None);
+
+        // When absent, Some(0) or None produces no spurious entry.
+        let mut noop_props = after;
+        noop_props.layout_res_x = Some(0);
+        noop_props.layout_res_y = Some(0);
+        assert!(
+            noop_props
+                .build_edit(&script)
+                .expect("noop edit")
+                .is_empty()
+        );
+
+        edit.revert(&mut script).expect("revert");
+        let reverted = ScriptProperties::from_script(&script);
+        assert_eq!(reverted.layout_res_x, Some(1920));
+        assert_eq!(reverted.layout_res_y, Some(1080));
     }
 }

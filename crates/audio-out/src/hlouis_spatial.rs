@@ -1027,16 +1027,16 @@ struct SpatialDspState {
     src_scratch: Vec<f32>,
 }
 
-/// 6-stage studio-reference binaural renderer adapting `>= 2` channel [`PcmSource`] to `Stereo`.
+/// 6-stage studio-reference binaural renderer adapting arbitrary-channel [`PcmSource`] to `Stereo`.
 ///
-/// Mono (`1`-channel) sources pass through untouched when wrapped via [`Self::wrap`].
+/// Mono (`1`-channel) sources pass through untouched when wrapped via [`Self::wrap`]; direct
+/// [`Self::new`] construction and any `>= 2` channel input (including `> 24` channels) always
+/// expose `2`-channel `Stereo` through both [`Self::process_interleaved_block`] and [`PcmSource`].
 pub struct HLouisSpatialSource {
     inner: Arc<dyn PcmSource>,
     src_channels: usize,
     src_layout: ChannelLayout,
-    downmix: DownmixLevels,
     sample_rate: u32,
-    is_mono_passthrough: bool,
     state: Mutex<Box<SpatialDspState>>,
 }
 
@@ -1065,7 +1065,7 @@ impl HLouisSpatialSource {
         endpoint_spatial_active: bool,
     ) -> Arc<dyn PcmSource> {
         let ch = source.channels();
-        if ch < 2 || usize::from(ch) > MAX_MIX_CHANNELS {
+        if ch < 2 {
             return source;
         }
         let trim = if endpoint_spatial_active {
@@ -1089,7 +1089,6 @@ impl HLouisSpatialSource {
         let src_channels = usize::from(source.channels());
         let src_layout = source.channel_layout();
         let downmix = source.downmix_levels();
-        let is_mono_passthrough = src_channels <= 1 || src_channels > MAX_MIX_CHANNELS;
         let clean_sr = source.sample_rate().max(8_000);
         let core = SpatialDspCore::new(
             src_channels.max(1),
@@ -1105,25 +1104,27 @@ impl HLouisSpatialSource {
         let state = SpatialDspState {
             core,
             expected_next_frame: 0,
-            src_scratch: vec![0.0; CHUNK_FRAMES * MAX_MIX_CHANNELS],
+            src_scratch: vec![0.0; CHUNK_FRAMES * src_channels.max(1)],
         };
         Self {
             inner: source,
             src_channels,
             src_layout,
-            downmix,
             sample_rate: clean_sr,
-            is_mono_passthrough,
             state: Mutex::new(Box::new(state)),
         }
     }
 
-    /// Processes an arbitrary interleaved input buffer directly into `out_stereo` (offline DSP helper).
-    pub fn process_interleaved_block(&self, src_frames: &[f32], out_stereo: &mut [f32]) -> usize {
-        if self.src_channels == 0 {
+    fn process_with_state(
+        src_channels: usize,
+        core: &mut SpatialDspCore,
+        src_frames: &[f32],
+        out_stereo: &mut [f32],
+    ) -> usize {
+        if src_channels == 0 {
             return 0;
         }
-        if self.src_channels == 1 {
+        if src_channels == 1 {
             let frames = src_frames.len().min(out_stereo.len() / 2);
             for (idx, &sample) in src_frames.iter().take(frames).enumerate() {
                 let s = limit_true_peak(sanitize_sample(sample));
@@ -1132,11 +1133,11 @@ impl HLouisSpatialSource {
             }
             return frames;
         }
-        if self.src_channels > MAX_MIX_CHANNELS {
-            let frames = (src_frames.len() / self.src_channels).min(out_stereo.len() / 2);
-            let norm = 1.0 / (self.src_channels as f32).sqrt();
+        if src_channels > MAX_MIX_CHANNELS {
+            let frames = (src_frames.len() / src_channels).min(out_stereo.len() / 2);
+            let norm = 1.0 / (src_channels as f32).sqrt();
             for (frame, dst) in src_frames
-                .chunks_exact(self.src_channels)
+                .chunks_exact(src_channels)
                 .take(frames)
                 .zip(out_stereo.as_chunks_mut::<2>().0.iter_mut())
             {
@@ -1155,10 +1156,13 @@ impl HLouisSpatialSource {
             }
             return frames;
         }
+        core.process_interleaved(src_frames, src_channels, out_stereo)
+    }
+
+    /// Processes an arbitrary interleaved input buffer directly into `out_stereo` (offline DSP helper).
+    pub fn process_interleaved_block(&self, src_frames: &[f32], out_stereo: &mut [f32]) -> usize {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .core
-            .process_interleaved(src_frames, self.src_channels, out_stereo)
+        Self::process_with_state(self.src_channels, &mut guard.core, src_frames, out_stereo)
     }
 
     /// Resets all internal delay lines, filters, and reverb tanks cleanly.
@@ -1175,11 +1179,7 @@ impl PcmSource for HLouisSpatialSource {
     }
 
     fn channels(&self) -> u16 {
-        if self.is_mono_passthrough {
-            self.inner.channels()
-        } else {
-            2
-        }
+        2
     }
 
     fn total_frames(&self) -> u64 {
@@ -1187,9 +1187,6 @@ impl PcmSource for HLouisSpatialSource {
     }
 
     fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
-        if self.is_mono_passthrough {
-            return self.inner.read_f32(start_frame, out);
-        }
         let out_frames = out.len() / 2;
         if out_frames == 0 || self.src_channels == 0 {
             return 0;
@@ -1215,9 +1212,10 @@ impl PcmSource for HLouisSpatialSource {
             if got == 0 {
                 break;
             }
-            core.process_interleaved(
-                &src_scratch[..got * self.src_channels],
+            Self::process_with_state(
                 self.src_channels,
+                core,
+                &src_scratch[..got * self.src_channels],
                 &mut out[done * 2..(done + got) * 2],
             );
             done += got;
@@ -1230,19 +1228,15 @@ impl PcmSource for HLouisSpatialSource {
     }
 
     fn channel_layout(&self) -> ChannelLayout {
-        if self.is_mono_passthrough {
-            self.inner.channel_layout()
-        } else {
-            ChannelLayout::Stereo
-        }
+        ChannelLayout::Stereo
     }
 
     fn downmix_levels(&self) -> DownmixLevels {
-        if self.is_mono_passthrough {
-            self.downmix
-        } else {
-            DownmixLevels::default()
-        }
+        DownmixLevels::default()
+    }
+
+    fn prefetch_hint(&self, start_frame: u64) {
+        self.inner.prefetch_hint(start_frame);
     }
 }
 
@@ -1654,5 +1648,41 @@ mod tests {
         let feed_lfe = VirtualFeed::new(3, FeedRole::LfeSubBass, 0.0, 0.0, 0.5, 48_000);
         assert!(matches!(feed_anchor.stage, FeedStage::DialogueAnchor));
         assert!(matches!(feed_lfe.stage, FeedStage::LfeSubBass));
+    }
+
+    #[test]
+    fn pcm_source_for_25ch_and_direct_1ch_always_yields_clamped_2ch_stereo() {
+        let ch25 = 25usize;
+        let layout_25 = ChannelLayout::Mask {
+            mask: 0,
+            channels: 25,
+        };
+        let mut frames_25 = vec![10.0f32; 8 * ch25];
+        frames_25[0] = f32::NAN;
+        let src_25 = VecSource::new(48_000, layout_25, frames_25.clone());
+        let wrapped_25 = HLouisSpatialSource::wrap(src_25);
+        assert_eq!(wrapped_25.channels(), 2);
+        assert_eq!(wrapped_25.channel_layout(), ChannelLayout::Stereo);
+        let mut out_25 = vec![0.0f32; 8 * 2];
+        assert_eq!(wrapped_25.read_f32(0, &mut out_25), 8);
+        assert!(
+            out_25
+                .iter()
+                .all(|&s| s.is_finite() && s.abs() <= 0.999 && s.abs() > 0.1),
+            "expected safe clamped stereo from 25ch source, got {out_25:?}"
+        );
+
+        let mono = VecSource::new(
+            48_000,
+            ChannelLayout::Mono,
+            vec![5.0, -5.0, f32::INFINITY, 0.5],
+        );
+        let direct_mono = HLouisSpatialSource::new(mono, 48_000);
+        assert_eq!(direct_mono.channels(), 2);
+        assert_eq!(direct_mono.channel_layout(), ChannelLayout::Stereo);
+        let mut out_mono = vec![0.0f32; 4 * 2];
+        assert_eq!(direct_mono.read_f32(0, &mut out_mono), 4);
+        assert!(out_mono.iter().all(|&s| s.is_finite() && s.abs() <= 0.999));
+        assert_eq!(out_mono[0], out_mono[1]);
     }
 }

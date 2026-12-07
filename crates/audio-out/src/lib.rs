@@ -25,6 +25,8 @@ mod layout;
 mod source;
 
 pub use audio_eq::BAND_COUNT as EQ_BAND_COUNT;
+#[doc(hidden)]
+pub use ffi::{assert_current_thread_accepts_mta_for_test, enter_sta_apartment_for_test};
 pub use ffi::{cycles_per_second, process_cpu_cycles, process_cpu_time};
 pub use hlouis_spatial::HLouisSpatialSource;
 pub use layout::{
@@ -44,7 +46,7 @@ pub use layout::{
     soft_limit, spatial_bed_candidates, spatial_bed_gain, spatial_bed_gain_for_client,
     stereo_downmix_norm,
 };
-pub use source::{LayoutPcmSource, PcmSource};
+pub use source::{LayoutPcmSource, PcmSource, PrefetchingPcmSource};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use engine::{Engine, Shared, position_at};
@@ -204,6 +206,7 @@ enum OutputBackend {
 #[derive(Clone)]
 pub struct PlaybackTrigger {
     shared: Arc<Shared>,
+    source: Arc<dyn PcmSource>,
     stopped_at: Arc<std::sync::atomic::AtomicU64>,
     src_rate: u32,
     dev_rate: u32,
@@ -218,6 +221,7 @@ impl std::fmt::Debug for PlaybackTrigger {
 impl PlaybackTrigger {
     /// Starts playback of source frames `[start, end)` immediately.
     pub fn play(&self, start: u64, end: u64) {
+        self.source.prefetch_hint(start);
         self.stopped_at.store(start, Ordering::Relaxed);
         self.shared.play(start, end);
     }
@@ -225,9 +229,13 @@ impl PlaybackTrigger {
     /// Stops playback.
     pub fn stop(&self) {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let pos =
-            position_f64_from_shared(&self.shared, &self.stopped_at, self.src_rate, self.dev_rate)
-                .max(0.0) as u64;
+        let pos = position_f64_from_shared(
+            &self.shared,
+            &self.stopped_at,
+            self.src_rate,
+            self.shared.live_dev_rate(self.dev_rate),
+        )
+        .max(0.0) as u64;
         self.stopped_at.store(pos, Ordering::Relaxed);
         self.shared.stop();
     }
@@ -246,6 +254,7 @@ pub struct AudioOutput {
     #[allow(dead_code)]
     backend: OutputBackend,
     shared: Arc<Shared>,
+    source: Arc<dyn PcmSource>,
     info: OutputInfo,
     src_rate: u32,
     dev_rate: u32,
@@ -455,6 +464,10 @@ impl PcmSource for StereoDownmixSource {
     fn downmix_levels(&self) -> DownmixLevels {
         DownmixLevels::default()
     }
+
+    fn prefetch_hint(&self, start_frame: u64) {
+        self.inner.prefetch_hint(start_frame);
+    }
 }
 
 /// Live-device multichannel (`> 2` ch) stereo downmix adapter applying Mid/Side speaker-monitoring
@@ -514,6 +527,10 @@ impl PcmSource for CalibratedSurroundDownmixSource {
     fn downmix_levels(&self) -> DownmixLevels {
         DownmixLevels::default()
     }
+
+    fn prefetch_hint(&self, start_frame: u64) {
+        self.inner.prefetch_hint(start_frame);
+    }
 }
 
 /// Wraps a `2`-ch stereo [`PcmSource`] for standard WASAPI when Windows Spatial Sound is enabled
@@ -564,6 +581,10 @@ impl PcmSource for WasapiSpatialStereoSource {
     fn downmix_levels(&self) -> DownmixLevels {
         self.inner.downmix_levels()
     }
+
+    fn prefetch_hint(&self, start_frame: u64) {
+        self.inner.prefetch_hint(start_frame);
+    }
 }
 
 /// Adapts a `2`-ch stereo [`PcmSource`] for Windows Spatial Audio (`ISpatialAudioClient`) static
@@ -608,6 +629,10 @@ impl PcmSource for SpatialStereoSource {
 
     fn downmix_levels(&self) -> DownmixLevels {
         self.inner.downmix_levels()
+    }
+
+    fn prefetch_hint(&self, start_frame: u64) {
+        self.inner.prefetch_hint(start_frame);
     }
 }
 
@@ -677,6 +702,19 @@ impl AudioOutput {
         Self::open_default_with_options(source, OutputOptions::default())
     }
 
+    /// Opens the default output device on a COM-MTA apartment (suitable for off-UI-thread
+    /// initialization / hotswap workers).
+    ///
+    /// # Errors
+    /// See [`AudioOutput::open_default`].
+    pub fn open_default_with_options_mta(
+        source: Arc<dyn PcmSource>,
+        options: OutputOptions,
+    ) -> Result<Self, AudioOutError> {
+        let _com = ffi::init_mta_guard();
+        Self::open_default_with_options(source, options)
+    }
+
     /// Opens the default output device with explicit [`OutputOptions`].
     ///
     /// - [`SpatialMode::Auto`]: attempts Windows Spatial Audio (`ISpatialAudioClient`) when
@@ -727,9 +765,11 @@ impl AudioOutput {
                     resampling: src_rate != sinfo.device_rate,
                     spatial_audio: true,
                 };
+                shared.set_live_output_info(info.clone());
                 return Ok(Self {
                     backend: OutputBackend::Spatial(spatial),
                     shared,
+                    source,
                     info,
                     src_rate,
                     dev_rate: sinfo.device_rate,
@@ -752,9 +792,11 @@ impl AudioOutput {
                 resampling: src_rate != linfo.device_rate,
                 spatial_audio: linfo.hlouis_spatial,
             };
+            shared.set_live_output_info(info.clone());
             return Ok(Self {
                 backend: OutputBackend::LowLatency(low_lat),
                 shared,
+                source,
                 info,
                 src_rate,
                 dev_rate: linfo.device_rate,
@@ -762,8 +804,11 @@ impl AudioOutput {
             });
         }
 
-        let (wasapi_source, hlouis_spatial) =
-            select_wasapi_fallback_source_with_kind(source, options, ffi::is_spatial_audio_enabled);
+        let (wasapi_source, hlouis_spatial) = select_wasapi_fallback_source_with_kind(
+            Arc::clone(&source),
+            options,
+            ffi::is_spatial_audio_enabled,
+        );
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -772,10 +817,12 @@ impl AudioOutput {
         let (stream, mut info) =
             open_cpal_stream_with_shared(&device, wasapi_source, dev_mask, Arc::clone(&shared))?;
         info.spatial_audio = hlouis_spatial;
+        shared.set_live_output_info(info.clone());
         let dev_rate = info.device_rate;
         Ok(Self {
             backend: OutputBackend::Cpal(stream),
             shared,
+            source,
             info,
             src_rate,
             dev_rate,
@@ -801,13 +848,15 @@ impl AudioOutput {
     ) -> Result<Self, AudioOutError> {
         let shared = Arc::new(Shared::new());
         let src_rate = source.sample_rate().max(1);
-        let source = StereoDownmixSource::wrap_if_multichannel(source);
+        let wrapped = StereoDownmixSource::wrap_if_multichannel(Arc::clone(&source));
         let (stream, info) =
-            open_cpal_stream_with_shared(device, source, dev_channel_mask, Arc::clone(&shared))?;
+            open_cpal_stream_with_shared(device, wrapped, dev_channel_mask, Arc::clone(&shared))?;
+        shared.set_live_output_info(info.clone());
         let dev_rate = info.device_rate;
         Ok(Self {
             backend: OutputBackend::Cpal(stream),
             shared,
+            source,
             info,
             src_rate,
             dev_rate,
@@ -820,21 +869,25 @@ impl AudioOutput {
     pub fn trigger(&self) -> PlaybackTrigger {
         PlaybackTrigger {
             shared: Arc::clone(&self.shared),
+            source: Arc::clone(&self.source),
             stopped_at: Arc::clone(&self.stopped_at),
             src_rate: self.src_rate,
-            dev_rate: self.dev_rate,
+            dev_rate: self.shared.live_dev_rate(self.dev_rate),
         }
     }
 
-    /// Description of the opened stream.
+    /// Description of the opened stream (dynamically updated across device recovery/fallback).
     #[must_use]
-    pub const fn info(&self) -> &OutputInfo {
-        &self.info
+    pub fn info(&self) -> OutputInfo {
+        self.shared
+            .live_output_info()
+            .unwrap_or_else(|| self.info.clone())
     }
 
     /// Plays source frames `[start, end)` (clamped to the source length), replacing any
     /// current playback.
     pub fn play(&self, start: u64, end: u64) {
+        self.source.prefetch_hint(start);
         self.stopped_at.store(start, Ordering::Relaxed);
         self.shared.play(start, end);
     }
@@ -894,7 +947,12 @@ impl AudioOutput {
     /// Source frame audible right now (fractional), latency and speed compensated.
     #[must_use]
     pub fn position_f64(&self) -> f64 {
-        position_f64_from_shared(&self.shared, &self.stopped_at, self.src_rate, self.dev_rate)
+        position_f64_from_shared(
+            &self.shared,
+            &self.stopped_at,
+            self.src_rate,
+            self.shared.live_dev_rate(self.dev_rate),
+        )
     }
 
     /// Source frame audible right now, latency compensated (the master playback clock).
@@ -909,7 +967,12 @@ impl AudioOutput {
     /// `true` while a play range is active and its last frame has not been heard yet.
     #[must_use]
     pub fn is_playing(&self) -> bool {
-        is_playing_from_shared(&self.shared, &self.stopped_at, self.src_rate, self.dev_rate)
+        is_playing_from_shared(
+            &self.shared,
+            &self.stopped_at,
+            self.src_rate,
+            self.shared.live_dev_rate(self.dev_rate),
+        )
     }
 
     /// Output latency of the latest callback (time from writing a frame until it is audible).
@@ -1034,6 +1097,7 @@ fn position_f64_from_shared(
     src_rate: u32,
     dev_rate: u32,
 ) -> f64 {
+    let dev_rate = shared.live_dev_rate(dev_rate);
     let snap = shared.snapshot();
     let (requested, start, _, play_req) = shared.command_state();
     if snap.seq != requested {
@@ -1045,18 +1109,27 @@ fn position_f64_from_shared(
         };
     }
     if !snap.playing {
-        return stopped_at.load(Ordering::Relaxed) as f64;
+        // Distinguish natural EOF (`play_req && !snap.playing` -> return `snap.end`) from
+        // manual stop (`!play_req` -> frozen `stopped_at`).
+        return if play_req {
+            snap.end as f64
+        } else {
+            stopped_at.load(Ordering::Relaxed) as f64
+        };
     }
     position_at(&snap, shared.now_ns(), src_rate, dev_rate)
 }
 
 fn is_playing_from_shared(
     shared: &Shared,
-    stopped_at: &std::sync::atomic::AtomicU64,
+    _stopped_at: &std::sync::atomic::AtomicU64,
     src_rate: u32,
     dev_rate: u32,
 ) -> bool {
-    let (requested, _, end, play_req) = shared.command_state();
+    if shared.is_offline() {
+        return false;
+    }
+    let (requested, end_seq, _, end, play_req) = shared.command_state_with_end_seq();
     if !play_req {
         return false;
     }
@@ -1064,11 +1137,19 @@ fn is_playing_from_shared(
     if snap.seq != requested {
         return true;
     }
-    let effective_end = end.min(snap.end);
+    let dev_rate = shared.live_dev_rate(dev_rate);
+    let effective_end = if snap.end_seq == end_seq {
+        snap.end
+    } else {
+        // Before `Engine` applies a `set_end()` command, evaluate against the requested `end`
+        // clamped to `snap.total_frames` so extending `end` near the boundary does not drop
+        // `is_playing()` to `false` for one frame (item #100).
+        end.min(snap.total_frames)
+    };
     let pos = if snap.playing {
         position_at(&snap, shared.now_ns(), src_rate, dev_rate)
     } else {
-        stopped_at.load(Ordering::Relaxed) as f64
+        snap.end as f64
     };
     snap.playing && pos < (effective_end as f64 - 0.5).max(0.0)
 }
@@ -1164,7 +1245,7 @@ fn open_cpal_stream_with_shared_err(
 
 pub(crate) fn open_default_cpal_with_error_flag(
     source: Arc<dyn PcmSource>,
-    shared: Arc<Shared>,
+    shared: &Arc<Shared>,
     error_flag: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, AudioOutError> {
     let host = cpal::default_host();
@@ -1173,8 +1254,14 @@ pub(crate) fn open_default_cpal_with_error_flag(
         .ok_or(AudioOutError::NoDevice)?;
     let dev_mask = ffi::default_device_channel_mask();
     let source = StereoDownmixSource::wrap_if_multichannel(source);
-    let (stream, _) =
-        open_cpal_stream_with_shared_err(&device, source, dev_mask, shared, Some(error_flag))?;
+    let (stream, info) = open_cpal_stream_with_shared_err(
+        &device,
+        source,
+        dev_mask,
+        Arc::clone(shared),
+        Some(error_flag),
+    )?;
+    shared.set_live_output_info(info);
     Ok(stream)
 }
 
@@ -1959,8 +2046,15 @@ mod tests {
     fn w14_p2_playback_trigger_stop_updates_stopped_at_to_current_position() {
         let shared = Arc::new(Shared::new());
         let stopped_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let source = make_surround_source(
+            48_000,
+            64,
+            ChannelLayout::Layout5Point1Side,
+            DownmixLevels::default(),
+        );
         let trigger = PlaybackTrigger {
             shared: Arc::clone(&shared),
+            source,
             stopped_at: Arc::clone(&stopped_at),
             src_rate: 48_000,
             dev_rate: 48_000,
@@ -1969,8 +2063,10 @@ mod tests {
         let (seq, _, _, _) = shared.command_state();
         shared.publish(&engine::ClockSnapshot {
             seq,
+            end_seq: 0,
             start: 1_000,
             end: 50_000,
+            total_frames: 50_000,
             emitted: 4_800,
             buffer: 480,
             target: 49_000,
@@ -1990,6 +2086,165 @@ mod tests {
         assert!(
             (4_000.0..=4_900.0).contains(&pos),
             "PlaybackTrigger::stop must freeze stopped_at near active playback pos (got {pos})"
+        );
+    }
+
+    #[test]
+    fn offline_shared_clears_is_playing_and_respects_dynamic_output_info() {
+        let shared = Arc::new(Shared::new());
+        let stopped_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        shared.play(0, 48_000);
+        assert!(is_playing_from_shared(&shared, &stopped_at, 48_000, 48_000));
+
+        // Disconnect sets offline state -> UI must stop polling is_playing().
+        shared.set_offline(true);
+        assert!(!is_playing_from_shared(
+            &shared,
+            &stopped_at,
+            48_000,
+            48_000
+        ));
+
+        // Reconnect updates OutputInfo + rate and clears offline flag.
+        shared.set_live_output_info(OutputInfo {
+            device_name: "USB DAC".to_owned(),
+            device_rate: 96_000,
+            device_channels: 2,
+            sample_format: "f32".to_owned(),
+            source_rate: 48_000,
+            resampling: true,
+            spatial_audio: false,
+        });
+        shared.set_offline(false);
+        assert!(is_playing_from_shared(&shared, &stopped_at, 48_000, 48_000));
+        assert_eq!(shared.live_dev_rate(48_000), 96_000);
+        assert_eq!(
+            shared.live_output_info().expect("live info").device_name,
+            "USB DAC"
+        );
+    }
+
+    #[test]
+    fn set_end_extending_near_boundary_keeps_is_playing_until_total_frames() {
+        let shared = Arc::new(Shared::new());
+        let stopped_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        shared.play(0, 48_000);
+        let (seq, end_seq, _, _, _) = shared.command_state_with_end_seq();
+        // Playback is within 0.25 frames of initial `end == 48_000`.
+        shared.publish(&engine::ClockSnapshot {
+            seq,
+            end_seq,
+            start: 0,
+            end: 48_000,
+            total_frames: 120_000,
+            emitted: 47_999,
+            buffer: 480,
+            target: 48_000,
+            src_pos_at_cb: 47_999.75,
+            buffer_src_frames: 480.0,
+            speed: 1.0,
+            prev_speed: 1.0,
+            speed_change_audible_ns: 0,
+            speed_change_src_pos: 0.0,
+            stretcher_latency_frames: 0,
+            cb_ns: shared.now_ns(),
+            latency_ns: 0,
+            playing: true,
+        });
+        assert!(!is_playing_from_shared(
+            &shared,
+            &stopped_at,
+            48_000,
+            48_000
+        ));
+
+        // Extending `end` before Engine runs its next callback must keep `is_playing() == true`.
+        shared.set_end(96_000);
+        assert!(
+            is_playing_from_shared(&shared, &stopped_at, 48_000, 48_000),
+            "extending end near boundary must not drop is_playing() to false before Engine syncs end_seq"
+        );
+
+        // Extending past total_frames still respects the total_frames clamp.
+        let mut snap = shared.snapshot();
+        snap.end = 120_000;
+        snap.end_seq = shared.command_state_with_end_seq().1;
+        snap.src_pos_at_cb = 119_999.8;
+        shared.publish(&snap);
+        shared.set_end(500_000);
+        assert!(
+            !is_playing_from_shared(&shared, &stopped_at, 48_000, 48_000),
+            "extending past total_frames must still respect total_frames clamp"
+        );
+    }
+
+    #[test]
+    fn natural_eof_returns_snap_end_while_manual_stop_keeps_stopped_at() {
+        let shared = Arc::new(Shared::new());
+        let stopped_at = Arc::new(std::sync::atomic::AtomicU64::new(12_345));
+        shared.play(1_000, 48_000);
+        let (seq, end_seq, _, _, _) = shared.command_state_with_end_seq();
+        // Engine finished naturally (`playing == false`, `play_req == true`).
+        shared.publish(&engine::ClockSnapshot {
+            seq,
+            end_seq,
+            start: 1_000,
+            end: 48_000,
+            total_frames: 100_000,
+            emitted: 47_000,
+            buffer: 480,
+            target: 47_000,
+            src_pos_at_cb: 48_000.0,
+            buffer_src_frames: 0.0,
+            speed: 1.0,
+            prev_speed: 1.0,
+            speed_change_audible_ns: 0,
+            speed_change_src_pos: 0.0,
+            stretcher_latency_frames: 0,
+            cb_ns: shared.now_ns(),
+            latency_ns: 0,
+            playing: false,
+        });
+        assert!(!is_playing_from_shared(
+            &shared,
+            &stopped_at,
+            48_000,
+            48_000
+        ));
+        assert_eq!(
+            position_f64_from_shared(&shared, &stopped_at, 48_000, 48_000),
+            48_000.0,
+            "natural EOF must return snap.end"
+        );
+
+        // Manual stop must still return frozen `stopped_at`.
+        stopped_at.store(22_222, Ordering::Relaxed);
+        shared.stop();
+        let (stop_seq, stop_end_seq, _, _, _) = shared.command_state_with_end_seq();
+        shared.publish(&engine::ClockSnapshot {
+            seq: stop_seq,
+            end_seq: stop_end_seq,
+            start: 1_000,
+            end: 48_000,
+            total_frames: 100_000,
+            emitted: 22_000,
+            buffer: 480,
+            target: 47_000,
+            src_pos_at_cb: 22_222.0,
+            buffer_src_frames: 0.0,
+            speed: 1.0,
+            prev_speed: 1.0,
+            speed_change_audible_ns: 0,
+            speed_change_src_pos: 0.0,
+            stretcher_latency_frames: 0,
+            cb_ns: shared.now_ns(),
+            latency_ns: 0,
+            playing: false,
+        });
+        assert_eq!(
+            position_f64_from_shared(&shared, &stopped_at, 48_000, 48_000),
+            22_222.0,
+            "manual stop must keep frozen stopped_at"
         );
     }
 }

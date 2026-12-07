@@ -1019,10 +1019,17 @@ impl AsyncSpectrumTileWorker {
         }
     }
 
-    /// Number of tiles currently queued or being computed.
+    /// Number of tiles currently queued or being computed (including low-priority background work).
     #[must_use]
     pub fn pending_count(&self) -> usize {
         self.hi_in_flight.len() + self.bg_in_flight.len()
+    }
+
+    /// Number of high-priority visible/neighbor tiles queued or currently computing (excludes
+    /// low-priority radial background precompute jobs).
+    #[must_use]
+    pub fn hi_pending_count(&self) -> usize {
+        self.hi_in_flight.len()
     }
 
     /// Queues a high-priority tile (visible viewport or neighboring line) if not already in flight
@@ -1787,5 +1794,87 @@ mod tests {
                 st.invalidated_before.keys().collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn hi_pending_count_excludes_background_precompute_tiles() {
+        let sr = 48_000u32;
+        let pcm = sine_pcm(sr, 2);
+        let mut worker = AsyncSpectrumTileWorker::new();
+        let mut lru = TiledSpectrumLru::new(64);
+
+        let bg_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg_gate_cb = Arc::clone(&bg_gate);
+        let bg_pcm = Arc::clone(&pcm);
+        let bg_reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+            let (lock, cv) = &*bg_gate_cb;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            buf.clear();
+            let s1 = (s0 + count).min(bg_pcm.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&bg_pcm[s0..s1]);
+            }
+        });
+
+        let hi_pcm = Arc::clone(&pcm);
+        let hi_reader: TilePcmReader = Arc::new(move |s0, count, buf| {
+            buf.clear();
+            let s1 = (s0 + count).min(hi_pcm.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&hi_pcm[s0..s1]);
+            }
+        });
+
+        // Queue 8 background tiles while no high-priority tiles are in flight.
+        for i in 0..8u32 {
+            worker.request_background_tile(
+                GpuTileKey {
+                    zoom_bucket: 1,
+                    tile_idx: 100 + i,
+                },
+                sr,
+                Arc::clone(&bg_reader),
+            );
+        }
+        assert_eq!(worker.hi_pending_count(), 0);
+        assert_eq!(worker.pending_count(), 8);
+
+        // Request 1 high-priority visible tile: hi_pending_count is 1, pending_count is 9.
+        worker.request_tile(
+            GpuTileKey {
+                zoom_bucket: 1,
+                tile_idx: 0,
+            },
+            sr,
+            hi_reader,
+        );
+        assert_eq!(worker.hi_pending_count(), 1);
+        assert_eq!(worker.pending_count(), 9);
+
+        // Release background reader and wait until all queued jobs complete cleanly.
+        {
+            let (lock, cv) = &*bg_gate;
+            let mut open = lock.lock().unwrap();
+            *open = true;
+            cv.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.pending_count() > 0 && Instant::now() < deadline {
+            worker.poll_ready(&mut lru);
+            thread::sleep(Duration::from_millis(5));
+        }
+        worker.poll_ready(&mut lru);
+        assert_eq!(worker.hi_pending_count(), 0);
+        assert_eq!(worker.pending_count(), 0);
+        assert!(
+            lru.get(GpuTileKey {
+                zoom_bucket: 1,
+                tile_idx: 0,
+            })
+            .is_some()
+        );
     }
 }
