@@ -3066,12 +3066,18 @@ impl AppShell {
             let mut export_action = ExportDialogAction::None;
             let mut open_autosave_action = recovery::OpenAutosaveAction::None;
 
-            let (_, closed_x) = ui_theme::show_modal_dialog_window(
+            let min_size = if active_dlg == ActiveDialog::Hotkeys {
+                egui::Vec2::new(720.0, 500.0)
+            } else {
+                egui::Vec2::ZERO
+            };
+            let (_, closed_x) = ui_theme::show_modal_dialog_window_with_min(
                 ui.ctx(),
                 ui.make_persistent_id(("hlouis_dialog_win", active_dlg)),
                 &title,
                 &close_label,
                 def_size,
+                min_size,
                 active_dlg.is_resizable(),
                 &pal,
                 |ui| {

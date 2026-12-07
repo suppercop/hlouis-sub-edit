@@ -49,12 +49,41 @@ pub fn show_modal_dialog_window<R>(
     pal: &Palette,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> (Option<R>, bool) {
+    show_modal_dialog_window_with_min(
+        ctx,
+        id,
+        title,
+        close_label,
+        def_size,
+        Vec2::ZERO,
+        resizable,
+        pal,
+        add_contents,
+    )
+}
+
+/// Variant of [`show_modal_dialog_window`] enforcing a minimum window size (clamped to viewport).
+///
+/// Returns `(inner_result, close_x_clicked)`.
+#[allow(clippy::too_many_arguments)]
+pub fn show_modal_dialog_window_with_min<R>(
+    ctx: &egui::Context,
+    id: Id,
+    title: &str,
+    close_label: &str,
+    def_size: Vec2,
+    min_size: Vec2,
+    resizable: bool,
+    pal: &Palette,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (Option<R>, bool) {
     show_modal_with_colors(
         ctx,
         id,
         title,
         close_label,
         def_size,
+        min_size,
         resizable,
         pal.dialog_bg.r > 128,
         rgba(pal.dialog_bg),
@@ -84,6 +113,7 @@ pub fn show_submodal_dialog_window<R>(
         title,
         close_label,
         def_size,
+        Vec2::ZERO,
         resizable,
         is_light,
         visuals.window_fill,
@@ -249,6 +279,7 @@ fn show_modal_with_colors<R>(
     title: &str,
     close_label: &str,
     def_size: Vec2,
+    min_size: Vec2,
     resizable: bool,
     is_light: bool,
     dialog_bg: Color32,
@@ -269,7 +300,8 @@ fn show_modal_with_colors<R>(
     } else {
         Vec2::new(1280.0, 720.0)
     };
-    let init_size = def_size.min(max_win);
+    let eff_min = min_size.min(max_win);
+    let init_size = def_size.max(eff_min).min(max_win);
 
     let cur_pass = ctx.cumulative_pass_nr();
     let pos_id = id.with("modal_pos");
@@ -305,7 +337,7 @@ fn show_modal_with_colors<R>(
     let mut closed_x = false;
     let mut drag_delta = Vec2::ZERO;
 
-    let win_resp = egui::Window::new(title)
+    let mut win = egui::Window::new(title)
         .id(id)
         .title_bar(false)
         .collapsible(false)
@@ -315,37 +347,40 @@ fn show_modal_with_colors<R>(
         .current_pos(win_pos)
         .default_size(init_size)
         .max_size(max_win)
-        .frame(frame)
-        .show(ctx, |ui| {
-            ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
-            if ui.is_sizing_pass() || !resizable {
-                ui.set_max_width(init_size.x);
-            }
+        .frame(frame);
+    if eff_min.x > 0.0 || eff_min.y > 0.0 {
+        win = win.min_size(eff_min);
+    }
+    let win_resp = win.show(ctx, |ui| {
+        ui.ctx().memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+        if ui.is_sizing_pass() || !resizable {
+            ui.set_max_width(init_size.x);
+        }
 
-            let (x_hit, bar_drag) = paint_modal_title_bar(
-                ui,
-                id,
-                title,
-                close_label,
-                init_size.x,
-                panel_bg,
-                border_col,
-                text_primary,
-            );
-            closed_x = x_hit;
-            drag_delta = bar_drag;
+        let (x_hit, bar_drag) = paint_modal_title_bar(
+            ui,
+            id,
+            title,
+            close_label,
+            init_size.x,
+            panel_bg,
+            border_col,
+            text_primary,
+        );
+        closed_x = x_hit;
+        drag_delta = bar_drag;
 
-            Frame::NONE
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    let spacing = ui.spacing_mut();
-                    spacing.button_padding = Vec2::new(10.0, 4.0);
-                    spacing.item_spacing = Vec2::new(6.0, 5.0);
-                    spacing.interact_size = Vec2::new(26.0, 22.0);
-                    add_contents(ui)
-                })
-                .inner
-        });
+        Frame::NONE
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                let spacing = ui.spacing_mut();
+                spacing.button_padding = Vec2::new(10.0, 4.0);
+                spacing.item_spacing = Vec2::new(6.0, 5.0);
+                spacing.interact_size = Vec2::new(26.0, 22.0);
+                add_contents(ui)
+            })
+            .inner
+    });
 
     if closed_x {
         ctx.data_mut(|d| d.remove::<ModalPosState>(pos_id));

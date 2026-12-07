@@ -25,8 +25,8 @@ pub use modal::{
     clamp_window_pos, dialog_button, dialog_button_enabled, dialog_footer_buttons,
     dialog_footer_right, fast_dialog_button, fast_dialog_footer_buttons_a11y,
     fast_dialog_footer_right, fast_titled_group_box, fast_titled_group_box_a11y,
-    paint_titled_group_frame, show_modal_dialog_window, show_submodal_dialog_window,
-    sunken_list_frame, titled_group_box,
+    paint_titled_group_frame, show_modal_dialog_window, show_modal_dialog_window_with_min,
+    show_submodal_dialog_window, sunken_list_frame, titled_group_box,
 };
 
 use egui::style::{Selection, WidgetVisuals, Widgets};

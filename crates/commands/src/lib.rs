@@ -1642,6 +1642,72 @@ pub fn default_menus() -> Vec<MenuGroup> {
     ]
 }
 
+#[derive(Default)]
+struct FastFtlHasher {
+    hash: u64,
+}
+
+impl FastFtlHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    const fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastFtlHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type FastFtlMap = HashMap<&'static str, &'static str, BuildHasherDefault<FastFtlHasher>>;
+
+fn parse_ftl_map(src: &'static str) -> FastFtlMap {
+    let mut map = FastFtlMap::with_capacity_and_hasher(600, BuildHasherDefault::default());
+    for raw_line in src.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
+
+/// Zero-copy localized command string lookup from embedded [`EN_FTL`] / [`VI_FTL`].
+#[must_use]
+pub fn ftl_get(key: &str, is_vi: bool) -> Option<&'static str> {
+    static EN_MAP: OnceLock<FastFtlMap> = OnceLock::new();
+    static VI_MAP: OnceLock<FastFtlMap> = OnceLock::new();
+    let map = if is_vi {
+        VI_MAP.get_or_init(|| parse_ftl_map(VI_FTL))
+    } else {
+        EN_MAP.get_or_init(|| parse_ftl_map(EN_FTL))
+    };
+    map.get(key).copied()
+}
+
 /// Returns Aegisub's default toolbar groups.
 #[must_use]
 pub fn default_toolbars() -> Vec<ToolbarGroup> {
@@ -1726,7 +1792,19 @@ mod tests {
             assert!(VI_FTL.contains(cmd.ftl_name), "missing VI {}", cmd.ftl_name);
             assert!(EN_FTL.contains(cmd.ftl_help), "missing EN {}", cmd.ftl_help);
             assert!(VI_FTL.contains(cmd.ftl_help), "missing VI {}", cmd.ftl_help);
+            assert!(
+                ftl_get(cmd.ftl_name, false).is_some(),
+                "ftl_get EN {}",
+                cmd.ftl_name
+            );
+            assert!(
+                ftl_get(cmd.ftl_name, true).is_some(),
+                "ftl_get VI {}",
+                cmd.ftl_name
+            );
         }
+        assert_eq!(ftl_get("cmd-subtitle-save", false), Some("Save Subtitles"));
+        assert_eq!(ftl_get("cmd-subtitle-save", true), Some("Lưu phụ đề"));
         assert!(default_menus().len() >= 5);
         assert!(default_toolbars().len() >= 2);
     }

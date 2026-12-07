@@ -1,7 +1,7 @@
 //! Audio Equalizer dialog UI (10-band graphic EQ with live RBJ biquad frequency response curve,
 //! built-in presets, user profile management, and zero per-frame scratch allocations).
 
-use crate::DialogAction;
+use crate::{DialogAction, HelpTopic};
 use dialogs_model::{
     AUDIO_EQ_FREQUENCIES_HZ, AudioEqCategory, AudioEqDialog, AudioEqPreset, ValidationError,
 };
@@ -706,9 +706,14 @@ pub fn show_audio_eq_dialog(
         );
     }
 
-    // 5. Footer
+    // 5. Footer ([Help] on the left alongside [Close] on the right, matching Automation Manager)
+    let help_lbl = catalog.get("btn-help").unwrap_or("Help");
     let close_lbl = catalog.get("btn-close").unwrap_or("Close");
-    if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
+    let [help_c, close_c] =
+        ui_theme::dialog_footer_buttons(ui, [(help_lbl, true, false), (close_lbl, true, true)]);
+    if help_c {
+        out = Some(DialogAction::OpenHelp(HelpTopic::AudioEqualizer));
+    } else if close_c {
         out = Some(DialogAction::Close);
     }
 
@@ -888,7 +893,15 @@ mod tests {
         assert_eq!(state.borrow().0.models.audio_eq.bands_db, [0.0; 10]);
         assert_eq!(state.borrow().0.models.audio_eq.active_preset, "flat");
 
-        // 5. Close button emits DialogAction::Close and closes the dialog
+        // 5. Help button emits DialogAction::OpenHelp(HelpTopic::AudioEqualizer) and stays open for host
+        harness.get_by_label("Help").click();
+        harness.run();
+        assert_eq!(
+            state.borrow().2.last(),
+            Some(&DialogAction::OpenHelp(HelpTopic::AudioEqualizer))
+        );
+
+        // 6. Close button emits DialogAction::Close and closes the dialog
         harness.get_by_label("Close").click();
         harness.run();
         {

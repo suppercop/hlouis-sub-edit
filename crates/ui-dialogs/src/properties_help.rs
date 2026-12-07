@@ -28,6 +28,7 @@ pub enum HelpTopic {
     SelectLines,
     KaraokeTemplater,
     Automation,
+    AudioEqualizer,
 }
 
 /// Extra Aegisub 3.5.1 Script Properties fields and loaded-video metadata held alongside
@@ -701,6 +702,25 @@ const fn help_topic_content(
                      frame. Motion Data Tracker runs planar video tracking or applies imported \
                      motion data. Clip <-> Shape converts between \\clip/\\iclip vectors and \\p \
                      drawings. SVG -> ASS Drawing converts SVG paths into native ASS drawing lines.",
+                ),
+            ],
+        ),
+        HelpTopic::AudioEqualizer => (
+            "dlg-help-audio-eq-heading",
+            "Audio Equalizer & Spatial Sound Help",
+            &[
+                (
+                    "dlg-help-audio-eq-presets",
+                    "Choose from 12 built-in studio presets across 4 categories (Studio & \
+                     Audiophile, Subtitle & Vocal, Cinema & Anime, Acoustic Compensation) or \
+                     adjust the 10 ISO octave sliders (-12 to +12 dB) with automatic headroom \
+                     limiting.",
+                ),
+                (
+                    "dlg-help-audio-eq-spatial",
+                    "Changes take effect live without restarting playback. Save custom profiles \
+                     for quick switching and pair EQ with Audio -> Spatial Sound (Auto / System / \
+                     HLouis / Off).",
                 ),
             ],
         ),

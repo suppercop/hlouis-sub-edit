@@ -655,6 +655,9 @@ impl ActiveDialog {
                 ("dlg-help-kara-title", "Help · Karaoke Templater")
             }
             Self::Help(HelpTopic::Automation) => ("dlg-help-automation-title", "Help · Automation"),
+            Self::Help(HelpTopic::AudioEqualizer) => {
+                ("dlg-help-audio-eq-title", "Help · Audio Equalizer")
+            }
             Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
             Self::AutomationManager => ("dlg-auto-mgr-title", "Automation Manager"),
             Self::AutomationLuaDialog => ("dlg-auto-lua-title", "Automation Macro"),
@@ -4309,6 +4312,7 @@ mod tests {
             ActiveDialog::Help(HelpTopic::SelectLines),
             ActiveDialog::Help(HelpTopic::KaraokeTemplater),
             ActiveDialog::Help(HelpTopic::Automation),
+            ActiveDialog::Help(HelpTopic::AudioEqualizer),
             ActiveDialog::UnsavedChangesPrompt,
             ActiveDialog::AutomationManager,
             ActiveDialog::AutomationLuaDialog,
