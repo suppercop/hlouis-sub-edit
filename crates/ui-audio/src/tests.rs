@@ -3341,3 +3341,220 @@ fn v_zoom_volume_link_equal_slider_heights_and_audio_volume_label() {
         assert!((v_zoom_to_slider_norm(st.v_zoom) - volume_to_slider_norm(st.volume)).abs() < 1e-4);
     }
 }
+
+#[test]
+fn background_spectrum_uses_five_stop_perceptual_lut() {
+    struct BgSpecProvider {
+        reader: TilePcmReader,
+    }
+    impl AudioColumnProvider for BgSpecProvider {
+        fn duration_ms(&self) -> i64 {
+            60_000
+        }
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn query_columns_into(
+            &self,
+            start_ms: i64,
+            end_ms: i64,
+            width_px: usize,
+            out: &mut Vec<PeakBucket>,
+        ) {
+            SineProvider.query_columns_into(start_ms, end_ms, width_px, out);
+        }
+        fn background_spectrum(&self) -> Option<&TilePcmReader> {
+            Some(&self.reader)
+        }
+        fn read_mono_i16(&self, _start_sample: usize, count: usize, out: &mut Vec<i16>) {
+            out.clear();
+            out.resize(count, 512);
+        }
+    }
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let mut state = AudioPanelState::new(60_000);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let expected = ColorLut::build(SpectrumColorScheme::Perceptual, &pal);
+
+    // Ensure background-spectrum path populates the cached Perceptual LUT (never ThemePalette).
+    state.spectrum_mode = true;
+    state.ensure_spectrum_lut(&pal, 1);
+    let lut = &state.spectrum_lut.as_ref().expect("spectrum_lut").1;
+    for i in 0..=255 {
+        assert_eq!(lut.normal[i], expected.normal[i]);
+    }
+
+    // Exercise show_background_spectrum via show_audio_panel with a background TilePcmReader.
+    let provider = BgSpecProvider {
+        reader: Arc::new(|_s0, count, out: &mut Vec<i16>| {
+            out.clear();
+            out.resize(count, 512);
+        }),
+    };
+    let pal_ui = pal.clone();
+    let state_rc = std::rc::Rc::new(std::cell::RefCell::new(state));
+    let state_ui = std::rc::Rc::clone(&state_rc);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(640.0, 200.0))
+        .build_ui(move |ui| {
+            let mut st = state_ui.borrow_mut();
+            let _ = show_audio_panel(
+                ui, &mut st, &provider, &markers, None, None, &pal_ui, 2, &cat,
+            );
+        });
+    harness.run();
+    let st = state_rc.borrow();
+    let active_lut = &st.spectrum_lut.as_ref().expect("populated LUT").1;
+    let expected_pal2 = ColorLut::build(SpectrumColorScheme::Perceptual, &pal);
+    assert_eq!(active_lut.normal[192], expected_pal2.normal[192]);
+}
+
+#[test]
+fn cpu_spectrum_scroll_keeps_pixel_buf_ring_synced_and_preserves_refine_cursor() {
+    assert_eq!(adjust_refine_cursor_on_scroll(60, 10, 100), 50);
+    assert_eq!(adjust_refine_cursor_on_scroll(60, -10, 100), 70);
+    assert_eq!(adjust_refine_cursor_on_scroll(95, 10, 100), 85);
+    assert_eq!(
+        adjust_refine_cursor_on_scroll(usize::MAX, 10, 100),
+        usize::MAX
+    );
+
+    let tex_w = 10;
+    let tex_h = 2;
+    let mut pixel_buf = vec![Color32::BLACK; tex_w * tex_h];
+    let strip: Vec<Rgba8> = (0..(4 * tex_h))
+        .map(|i| Rgba8::rgb(u8::try_from(i + 1).expect("byte"), 128, 255))
+        .collect();
+    // Wrapped write at write_x = 8, width d = 4 -> physical columns [8, 9, 0, 1].
+    write_spectrum_ring_strip(&strip, &mut pixel_buf, None, 8, 4, tex_w, tex_h);
+    assert_eq!(pixel_buf[8], Color32::from_rgb(1, 128, 255));
+    assert_eq!(pixel_buf[9], Color32::from_rgb(2, 128, 255));
+    assert_eq!(pixel_buf[0], Color32::from_rgb(3, 128, 255));
+    assert_eq!(pixel_buf[1], Color32::from_rgb(4, 128, 255));
+    assert_eq!(pixel_buf[tex_w + 8], Color32::from_rgb(5, 128, 255));
+    assert_eq!(pixel_buf[tex_w + 1], Color32::from_rgb(8, 128, 255));
+}
+
+#[test]
+fn karaoke_boundary_stroke_meets_wcag_aa_contrast_across_themes() {
+    let dark_floor = Rgba8::rgb(14, 18, 24);
+    for spec in [
+        ThemeSpec::Light,
+        ThemeSpec::Dark,
+        ThemeSpec::AquaSplash,
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Light,
+            strength: 60,
+        },
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 60,
+        },
+    ] {
+        let pal = theme::palette(spec);
+        let role_c = role_color(ColorRole::KaraokeBoundary, &pal);
+        let role_rgba = Rgba8::rgb(role_c.r(), role_c.g(), role_c.b());
+        let c_bg = theme::contrast(pal.audio_bg, role_rgba);
+        assert!(
+            c_bg >= 4.5,
+            "KaraokeBoundary contrast vs audio_bg < 4.5 on {spec:?}: {c_bg:.2}"
+        );
+
+        let spec_c = karaoke_stroke_color(&pal, true);
+        let spec_rgba = Rgba8::rgb(spec_c.r(), spec_c.g(), spec_c.b());
+        let c_floor = theme::contrast(dark_floor, spec_rgba);
+        assert!(
+            c_floor >= 4.5,
+            "KaraokeBoundary spectrum contrast < 4.5 on {spec:?}: {c_floor:.2}"
+        );
+    }
+}
+
+#[test]
+fn plain_click_marker_cross_updates_crossed_keyframe_indicator() {
+    let mut state = AudioPanelState::new(60_000);
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 3_000,
+    };
+    state.start_snapped_keyframe_ms = Some(1_000);
+    // Primary plain-click crossed past prev_end onto keyframe at 10_000 ms -> end snapped!
+    update_plain_click_kf_indicators(
+        &mut state,
+        true,
+        true,
+        Some(SnapHint {
+            time_ms: 10_000,
+            is_keyframe: true,
+        }),
+    );
+    assert_eq!(state.start_snapped_keyframe_ms, None);
+    assert_eq!(state.end_snapped_keyframe_ms, Some(10_000));
+
+    // Secondary plain-click crossed before prev_start onto keyframe at 500 ms -> start snapped!
+    update_plain_click_kf_indicators(
+        &mut state,
+        false,
+        true,
+        Some(SnapHint {
+            time_ms: 500,
+            is_keyframe: true,
+        }),
+    );
+    assert_eq!(state.end_snapped_keyframe_ms, None);
+    assert_eq!(state.start_snapped_keyframe_ms, Some(500));
+}
+
+#[test]
+fn update_drag_without_snap_index_respects_total_duration_upper_clamp() {
+    let mut state = AudioPanelState::new(5_000);
+    state.viewport.total_duration_ms = 5_000;
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 2_000,
+    };
+    let markers = TimelineMarkerIndex::default();
+
+    update_drag_without_snap_index(
+        &mut state,
+        &markers,
+        None,
+        DragTarget::End,
+        8_000,
+        AudioDragSample {
+            grab_off_id: egui::Id::NULL,
+            local_x: 0.0,
+            raw_ms: 8_000,
+            threshold_ms: 0,
+            shift_held: true,
+            alt_held: false,
+        },
+    );
+    assert_eq!(state.active_selection.end_ms, 5_000);
+
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 2_000,
+    };
+    update_drag_without_snap_index(
+        &mut state,
+        &markers,
+        None,
+        DragTarget::Both {
+            anchor_offset_ms: 0,
+        },
+        6_000,
+        AudioDragSample {
+            grab_off_id: egui::Id::NULL,
+            local_x: 0.0,
+            raw_ms: 6_000,
+            threshold_ms: 0,
+            shift_held: true,
+            alt_held: false,
+        },
+    );
+    assert_eq!(state.active_selection.start_ms, 4_000);
+    assert_eq!(state.active_selection.end_ms, 5_000);
+}

@@ -245,7 +245,6 @@ pub struct AudioPanelState {
     /// Last `(duration_ms, zoom_bucket, center_tile)` queued for radial background tile precompute.
     bg_precompute_key: Option<(i64, u8, u32)>,
     spectrum_lut: Option<(u64, ColorLut)>,
-    theme_spectrum_lut: Option<(u64, ColorLut)>,
     gpu_lut_rgba: Option<(u64, Arc<[u8; 256 * 4]>)>,
     spectrum_rgba_buf: Vec<Rgba8>,
     spectrum_resample_scratch: Vec<Color32>,
@@ -739,17 +738,6 @@ impl AudioPanelState {
         }
     }
 
-    fn ensure_theme_spectrum_lut(&mut self, palette: &Palette, palette_rev: u64) -> ColorLut {
-        if let Some((rev, ref lut)) = self.theme_spectrum_lut
-            && rev == palette_rev
-        {
-            return lut.clone();
-        }
-        let lut = ColorLut::build(SpectrumColorScheme::ThemePalette, palette);
-        self.theme_spectrum_lut = Some((palette_rev, lut.clone()));
-        lut
-    }
-
     fn ensure_gpu_lut_rgba(&mut self, palette: &Palette, palette_rev: u64) -> Arc<[u8; 256 * 4]> {
         if let Some((rev, ref bytes)) = self.gpu_lut_rgba
             && rev == palette_rev
@@ -812,7 +800,11 @@ impl AudioPanelState {
             v_zoom: f32::from_bits(key.v_zoom_bits),
             freq_scale: key.freq_scale,
         };
-        let lut = self.ensure_theme_spectrum_lut(palette, palette_rev);
+        self.ensure_spectrum_lut(palette, palette_rev);
+        let lut = self.spectrum_lut.as_ref().map_or_else(
+            || ColorLut::build(SpectrumColorScheme::Perceptual, palette),
+            |(_, l)| l.clone(),
+        );
         let job = spectrum_worker::Job {
             key,
             spec,
@@ -891,7 +883,6 @@ impl AudioPanelState {
             pending_karaoke_play: None,
             bg_precompute_key: None,
             spectrum_lut: None,
-            theme_spectrum_lut: None,
             gpu_lut_rgba: None,
             spectrum_rgba_buf: Vec::new(),
             spectrum_resample_scratch: Vec::new(),
@@ -1336,9 +1327,10 @@ fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
         ColorRole::KeyframeLine => Color32::from_rgb(196, 68, 228),
         ColorRole::PlayCursor => rgba(pal.audio_play_cursor),
         ColorRole::VideoCursor => rgba(pal.audio_video_marker),
-        ColorRole::KaraokeBoundary
-        | ColorRole::KaraokeLabelBg
-        | ColorRole::KaraokeLabelActiveBg => rgba(pal.audio_karaoke_label),
+        ColorRole::KaraokeBoundary => rgba(karaoke_boundary_rgba(pal)),
+        ColorRole::KaraokeLabelBg | ColorRole::KaraokeLabelActiveBg => {
+            rgba(pal.audio_karaoke_label)
+        }
         ColorRole::WaveformPeak | ColorRole::WaveformRms => rgba(pal.audio_waveform),
         ColorRole::SecondSubMarker | ColorRole::SecondSubHandle => rgba(pal.warning),
     }
@@ -1582,27 +1574,17 @@ pub fn show_audio_panel_with_snap(
                             &mut state.spectrum_rgba_buf[..strip_total],
                         );
                     }
-                    let mut strip_pixels = Vec::with_capacity(strip_total);
-                    for y in 0..tex_h {
-                        let dst_row = y * tex_w + c0;
-                        let src_row = y * d;
-                        for lx in 0..d {
-                            let c = state.spectrum_rgba_buf[src_row + lx];
-                            let col32 = Color32::from_rgb(c.r, c.g, c.b);
-                            strip_pixels.push(col32);
-                            if dst_row + lx < state.pixel_buf.len() {
-                                state.pixel_buf[dst_row + lx] = col32;
-                            }
-                        }
-                    }
-                    if let Some(ref mut tex) = state.texture {
-                        let img = ColorImage {
-                            size: [d, tex_h],
-                            source_size: Vec2::new(d as f32, tex_h as f32),
-                            pixels: strip_pixels,
-                        };
-                        tex.set_partial([c0, 0], img, TextureOptions::NEAREST);
-                    }
+                    let ring_head = state.ring_head;
+                    let write_x = (ring_head + c0) % tex_w;
+                    write_spectrum_ring_strip(
+                        &state.spectrum_rgba_buf[..strip_total],
+                        &mut state.pixel_buf,
+                        state.texture.as_mut(),
+                        write_x,
+                        d,
+                        tex_w,
+                        tex_h,
+                    );
                     state.spectrum_refine_cursor = if c1 >= tex_w { usize::MAX } else { c1 };
                     state.texture_uploads += 1;
                     state.last_computed_columns = d;
@@ -1613,6 +1595,10 @@ pub fn show_audio_panel_with_snap(
                     }
                 } else {
                     state.last_computed_columns = 0;
+                    if state.spectrum_refine_cursor < tex_w && state.spectrum_mode && sr > 0 {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(8));
+                    }
                 }
             } else {
                 // Detect pure horizontal scroll by N pixels -> ring-buffer set_partial of ONLY N
@@ -1653,6 +1639,10 @@ pub fn show_audio_panel_with_snap(
                     // Sub-pixel scroll (< 0.5 px): keep cached texture and ring_head intact so
                     // tiny deltas accumulate cleanly without triggering a full rebuild.
                     state.last_computed_columns = 0;
+                    if state.spectrum_refine_cursor < tex_w && state.spectrum_mode && sr > 0 {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(8));
+                    }
                 } else if let Some(delta_px) = scroll_match {
                     let d = delta_px.unsigned_abs();
                     let (dirty_range, write_x) = if delta_px > 0 {
@@ -1707,49 +1697,23 @@ pub fn show_audio_panel_with_snap(
                                 &mut state.spectrum_rgba_buf[..strip_total],
                             );
                         }
-                        if let Some(ref mut tex) = state.texture {
-                            if second_w == 0 {
-                                let pixels: Vec<Color32> = state.spectrum_rgba_buf[..strip_total]
-                                    .iter()
-                                    .map(|c| Color32::from_rgb(c.r, c.g, c.b))
-                                    .collect();
-                                let img = ColorImage {
-                                    size: [d, tex_h],
-                                    source_size: Vec2::new(d as f32, tex_h as f32),
-                                    pixels,
-                                };
-                                tex.set_partial([write_x, 0], img, TextureOptions::NEAREST);
-                            } else {
-                                let mut p1 = Vec::with_capacity(first_w * tex_h);
-                                let mut p2 = Vec::with_capacity(second_w * tex_h);
-                                for y in 0..tex_h {
-                                    let row = y * d;
-                                    for c in &state.spectrum_rgba_buf[row..(row + first_w)] {
-                                        p1.push(Color32::from_rgb(c.r, c.g, c.b));
-                                    }
-                                    for c in &state.spectrum_rgba_buf[(row + first_w)..(row + d)] {
-                                        p2.push(Color32::from_rgb(c.r, c.g, c.b));
-                                    }
-                                }
-                                tex.set_partial(
-                                    [write_x, 0],
-                                    ColorImage {
-                                        size: [first_w, tex_h],
-                                        source_size: Vec2::new(first_w as f32, tex_h as f32),
-                                        pixels: p1,
-                                    },
-                                    TextureOptions::NEAREST,
-                                );
-                                tex.set_partial(
-                                    [0, 0],
-                                    ColorImage {
-                                        size: [second_w, tex_h],
-                                        source_size: Vec2::new(second_w as f32, tex_h as f32),
-                                        pixels: p2,
-                                    },
-                                    TextureOptions::NEAREST,
-                                );
-                            }
+                        write_spectrum_ring_strip(
+                            &state.spectrum_rgba_buf[..strip_total],
+                            &mut state.pixel_buf,
+                            state.texture.as_mut(),
+                            write_x,
+                            d,
+                            tex_w,
+                            tex_h,
+                        );
+                        state.spectrum_refine_cursor = adjust_refine_cursor_on_scroll(
+                            state.spectrum_refine_cursor,
+                            delta_px,
+                            tex_w,
+                        );
+                        if state.spectrum_refine_cursor < tex_w {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(8));
                         }
                     } else {
                         state.partial_pixel_buf.resize(strip_total, Color32::BLACK);
@@ -1801,9 +1765,9 @@ pub fn show_audio_panel_with_snap(
                                 );
                             }
                         }
+                        state.spectrum_refine_cursor = usize::MAX;
                     }
 
-                    state.spectrum_refine_cursor = usize::MAX;
                     state.cache_key = Some(key);
                     state.texture_uploads += 1;
                     state.last_computed_columns = d;
@@ -2364,9 +2328,9 @@ pub fn show_audio_panel_with_snap(
                 ));
             }
 
-            // Pass 2b: prominent karaoke syllable boundaries (theme karaoke divider + top notch).
+            // Pass 2b: prominent karaoke syllable boundaries (high-contrast divider + top notch).
             if state.karaoke_mode {
-                let kara_col = rgba(palette.audio_karaoke_label);
+                let kara_col = karaoke_stroke_color(palette, state.spectrum_mode);
                 let kara_w = (2.0 / ppp.max(0.5)).max(1.5);
                 let kara_stroke = Stroke::new(kara_w, kara_col);
                 for m in &state.frame_layout.markers {
@@ -2750,7 +2714,7 @@ pub fn show_audio_panel_with_snap(
                                 press_target,
                                 HitTarget::StartMarker | HitTarget::EndMarker
                             ) {
-                                let hint = if let (Some(tc), Some(si)) =
+                                let (hint, crossed) = if let (Some(tc), Some(si)) =
                                     (timing.as_deref_mut(), snap_index)
                                 {
                                     let snap = si.snap_excluding(
@@ -2762,18 +2726,20 @@ pub fn show_audio_panel_with_snap(
                                         Some(tc.active_line_index()),
                                     );
                                     let prev_end = tc.selection_ms().end_ms;
-                                    let (next_start, next_end) = if snap.snapped_ms > prev_end {
+                                    let crossed = snap.snapped_ms > prev_end;
+                                    let (next_start, next_end) = if crossed {
                                         (prev_end, snap.snapped_ms)
                                     } else {
                                         (snap.snapped_ms, prev_end)
                                     };
                                     tc.set_uncommitted_selection(next_start, next_end);
                                     state.active_selection = tc.selection_ms();
-                                    snap_hint_from_result(snap)
+                                    (snap_hint_from_result(snap), crossed)
                                 } else {
                                     let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
                                     let prev_end = state.active_selection.end_ms;
-                                    if ms > prev_end {
+                                    let crossed = ms > prev_end;
+                                    if crossed {
                                         state.active_selection.start_ms = prev_end;
                                         state.active_selection.end_ms = ms;
                                     } else {
@@ -2785,10 +2751,9 @@ pub fn show_audio_panel_with_snap(
                                             state.active_selection.end_ms,
                                         );
                                     }
-                                    hint
+                                    (hint, crossed)
                                 };
-                                state.start_snapped_keyframe_ms =
-                                    hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
+                                update_plain_click_kf_indicators(state, true, crossed, hint);
                                 state.active_snap_hint = hint;
                                 action = Some(AudioPanelAction::SelectionChanged(
                                     state.active_selection,
@@ -2842,7 +2807,7 @@ pub fn show_audio_panel_with_snap(
                                 press_target,
                                 HitTarget::StartMarker | HitTarget::EndMarker
                             ) {
-                                let hint = if let (Some(tc), Some(si)) =
+                                let (hint, crossed) = if let (Some(tc), Some(si)) =
                                     (timing.as_deref_mut(), snap_index)
                                 {
                                     let snap = si.snap_excluding_end(
@@ -2854,18 +2819,20 @@ pub fn show_audio_panel_with_snap(
                                         Some(tc.active_line_index()),
                                     );
                                     let prev_start = tc.selection_ms().start_ms;
-                                    let (next_start, next_end) = if snap.snapped_ms < prev_start {
+                                    let crossed = snap.snapped_ms < prev_start;
+                                    let (next_start, next_end) = if crossed {
                                         (snap.snapped_ms, prev_start)
                                     } else {
                                         (prev_start, snap.snapped_ms)
                                     };
                                     tc.set_uncommitted_selection(next_start, next_end);
                                     state.active_selection = tc.selection_ms();
-                                    snap_hint_from_result(snap)
+                                    (snap_hint_from_result(snap), crossed)
                                 } else {
                                     let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
                                     let prev_start = state.active_selection.start_ms;
-                                    if ms < prev_start {
+                                    let crossed = ms < prev_start;
+                                    if crossed {
                                         state.active_selection.start_ms = ms;
                                         state.active_selection.end_ms = prev_start;
                                     } else {
@@ -2877,10 +2844,9 @@ pub fn show_audio_panel_with_snap(
                                             state.active_selection.end_ms,
                                         );
                                     }
-                                    hint
+                                    (hint, crossed)
                                 };
-                                state.end_snapped_keyframe_ms =
-                                    hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
+                                update_plain_click_kf_indicators(state, false, crossed, hint);
                                 state.active_snap_hint = hint;
                                 action = Some(AudioPanelAction::SelectionChanged(
                                     state.active_selection,
@@ -4293,6 +4259,169 @@ fn update_active_audio_drag(
     Some(AudioPanelAction::SelectionChanged(state.active_selection))
 }
 
+fn karaoke_boundary_rgba(pal: &Palette) -> Rgba8 {
+    let dark_floor = Rgba8::rgb(14, 18, 24);
+    let gold = Rgba8::rgb(250, 198, 72);
+    if theme::contrast(pal.audio_bg, pal.audio_waveform_selected) >= 4.5
+        && theme::contrast(dark_floor, pal.audio_waveform_selected) >= 4.5
+    {
+        return pal.audio_waveform_selected;
+    }
+    if theme::contrast(pal.audio_bg, pal.warning) >= 4.5
+        && theme::contrast(dark_floor, pal.warning) >= 4.5
+    {
+        return pal.warning;
+    }
+    if theme::contrast(pal.audio_bg, gold) >= 4.5 {
+        return gold;
+    }
+    let ink = Rgba8::rgb(20, 24, 34);
+    if theme::contrast(pal.audio_bg, ink) >= theme::contrast(pal.audio_bg, gold) {
+        ink
+    } else {
+        gold
+    }
+}
+
+fn karaoke_stroke_color(pal: &Palette, spectrum_mode: bool) -> Color32 {
+    if spectrum_mode {
+        let dark_floor = Rgba8::rgb(14, 18, 24);
+        let gold = Rgba8::rgb(250, 198, 72);
+        if theme::contrast(dark_floor, pal.audio_waveform_selected) >= 4.5 {
+            return rgba(pal.audio_waveform_selected);
+        }
+        return rgba(gold);
+    }
+    rgba(karaoke_boundary_rgba(pal))
+}
+
+#[inline]
+pub(crate) fn adjust_refine_cursor_on_scroll(
+    prev_cursor: usize,
+    delta_px: isize,
+    tex_w: usize,
+) -> usize {
+    if prev_cursor >= tex_w || tex_w == 0 {
+        return usize::MAX;
+    }
+    let d = delta_px.unsigned_abs();
+    match delta_px.cmp(&0) {
+        std::cmp::Ordering::Greater => {
+            let shifted = prev_cursor.saturating_sub(d);
+            if shifted >= tex_w.saturating_sub(d) {
+                usize::MAX
+            } else {
+                shifted
+            }
+        }
+        std::cmp::Ordering::Less => {
+            let shifted = prev_cursor.saturating_add(d);
+            if shifted >= tex_w {
+                usize::MAX
+            } else {
+                shifted
+            }
+        }
+        std::cmp::Ordering::Equal => prev_cursor,
+    }
+}
+
+pub(crate) fn write_spectrum_ring_strip(
+    rgba_buf: &[Rgba8],
+    pixel_buf: &mut [Color32],
+    tex: Option<&mut egui::TextureHandle>,
+    write_x: usize,
+    d: usize,
+    tex_w: usize,
+    tex_h: usize,
+) {
+    if d == 0 || tex_w == 0 || tex_h == 0 {
+        return;
+    }
+    let first_w = d.min(tex_w.saturating_sub(write_x));
+    let second_w = d - first_w;
+    if pixel_buf.len() == tex_w.saturating_mul(tex_h) {
+        for y in 0..tex_h {
+            let dst_row = y * tex_w;
+            let src_row = y * d;
+            for lx in 0..first_w {
+                let c = rgba_buf[src_row + lx];
+                pixel_buf[dst_row + write_x + lx] = Color32::from_rgb(c.r, c.g, c.b);
+            }
+            for lx in 0..second_w {
+                let c = rgba_buf[src_row + first_w + lx];
+                pixel_buf[dst_row + lx] = Color32::from_rgb(c.r, c.g, c.b);
+            }
+        }
+    }
+    if let Some(tex) = tex {
+        if second_w == 0 {
+            let mut pixels = Vec::with_capacity(d.saturating_mul(tex_h));
+            for c in rgba_buf.iter().take(d.saturating_mul(tex_h)) {
+                pixels.push(Color32::from_rgb(c.r, c.g, c.b));
+            }
+            let img = ColorImage {
+                size: [d, tex_h],
+                source_size: Vec2::new(d as f32, tex_h as f32),
+                pixels,
+            };
+            tex.set_partial([write_x, 0], img, TextureOptions::NEAREST);
+        } else {
+            let mut p1 = Vec::with_capacity(first_w.saturating_mul(tex_h));
+            let mut p2 = Vec::with_capacity(second_w.saturating_mul(tex_h));
+            for y in 0..tex_h {
+                let row = y * d;
+                for c in &rgba_buf[row..(row + first_w)] {
+                    p1.push(Color32::from_rgb(c.r, c.g, c.b));
+                }
+                for c in &rgba_buf[(row + first_w)..(row + d)] {
+                    p2.push(Color32::from_rgb(c.r, c.g, c.b));
+                }
+            }
+            tex.set_partial(
+                [write_x, 0],
+                ColorImage {
+                    size: [first_w, tex_h],
+                    source_size: Vec2::new(first_w as f32, tex_h as f32),
+                    pixels: p1,
+                },
+                TextureOptions::NEAREST,
+            );
+            tex.set_partial(
+                [0, 0],
+                ColorImage {
+                    size: [second_w, tex_h],
+                    source_size: Vec2::new(second_w as f32, tex_h as f32),
+                    pixels: p2,
+                },
+                TextureOptions::NEAREST,
+            );
+        }
+    }
+}
+
+pub(crate) fn update_plain_click_kf_indicators(
+    state: &mut AudioPanelState,
+    is_primary: bool,
+    crossed: bool,
+    hint: Option<SnapHint>,
+) {
+    let kf_ms = hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
+    if is_primary {
+        if crossed {
+            state.start_snapped_keyframe_ms = None;
+            state.end_snapped_keyframe_ms = kf_ms;
+        } else {
+            state.start_snapped_keyframe_ms = kf_ms;
+        }
+    } else if crossed {
+        state.end_snapped_keyframe_ms = None;
+        state.start_snapped_keyframe_ms = kf_ms;
+    } else {
+        state.end_snapped_keyframe_ms = kf_ms;
+    }
+}
+
 fn update_drag_without_snap_index(
     state: &mut AudioPanelState,
     markers: &TimelineMarkerIndex,
@@ -4301,28 +4430,58 @@ fn update_drag_without_snap_index(
     drag_ms: i64,
     sample: AudioDragSample,
 ) {
+    let total_upper = if state.viewport.total_duration_ms > 0 {
+        state.viewport.total_duration_ms
+    } else {
+        i64::MAX
+    };
     match target {
         DragTarget::Start => {
-            let (ms, hint) = apply_snap(drag_ms, sample.shift_held, state, markers);
+            let upper = state.active_selection.end_ms.clamp(0, total_upper);
+            let clamped_drag_ms = drag_ms.clamp(0, upper);
+            let (ms, mut hint) = apply_snap(clamped_drag_ms, sample.shift_held, state, markers);
+            let final_start = ms.clamp(0, upper);
+            if final_start != ms {
+                hint = None;
+            }
             state.active_snap_hint = hint;
             state.start_snapped_keyframe_ms = hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
-            state.active_selection.start_ms = ms.min(state.active_selection.end_ms);
+            state.active_selection.start_ms = final_start;
         }
         DragTarget::End => {
-            let (ms, hint) = apply_snap(drag_ms, sample.shift_held, state, markers);
+            let lo = state.active_selection.start_ms.clamp(0, total_upper);
+            let hi = total_upper.max(lo);
+            let clamped_drag_ms = drag_ms.clamp(lo, hi);
+            let (ms, mut hint) = apply_snap(clamped_drag_ms, sample.shift_held, state, markers);
+            let final_end = ms.clamp(lo, hi);
+            if final_end != ms {
+                hint = None;
+            }
             state.active_snap_hint = hint;
             state.end_snapped_keyframe_ms = hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
-            state.active_selection.end_ms = ms.max(state.active_selection.start_ms);
+            state.active_selection.end_ms = final_end;
         }
         DragTarget::Both { anchor_offset_ms } => {
-            let dur = (state.active_selection.end_ms - state.active_selection.start_ms).max(0);
-            let wanted_start = (sample.raw_ms - anchor_offset_ms).max(0);
-            let (snapped_start, hint) = apply_snap(wanted_start, sample.shift_held, state, markers);
+            let cur_start = state.active_selection.start_ms.clamp(0, total_upper);
+            let cur_end = state.active_selection.end_ms.clamp(cur_start, total_upper);
+            let dur = (cur_end - cur_start).max(0);
+            let max_start = total_upper.saturating_sub(dur);
+            let wanted_start = sample
+                .raw_ms
+                .clamp(0, total_upper)
+                .saturating_sub(anchor_offset_ms)
+                .clamp(0, max_start);
+            let (snapped_start, mut hint) =
+                apply_snap(wanted_start, sample.shift_held, state, markers);
+            let final_start = snapped_start.clamp(0, max_start);
+            if final_start != snapped_start {
+                hint = None;
+            }
             state.active_snap_hint = hint;
             state.start_snapped_keyframe_ms = hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
             state.end_snapped_keyframe_ms = None;
-            state.active_selection.start_ms = snapped_start.max(0);
-            state.active_selection.end_ms = state.active_selection.start_ms + dur;
+            state.active_selection.start_ms = final_start;
+            state.active_selection.end_ms = final_start.saturating_add(dur);
         }
     }
     if let Some(tc) = timing {
@@ -4330,6 +4489,7 @@ fn update_drag_without_snap_index(
             state.active_selection.start_ms,
             state.active_selection.end_ms,
         );
+        state.active_selection = tc.selection_ms();
     }
 }
 

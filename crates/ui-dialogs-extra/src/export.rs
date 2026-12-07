@@ -901,7 +901,7 @@ fn apply_export_filters_inner(
     // Use fused fast transform path when TransformFramerate is not ordered after other filters.
     effective_opts.framerate.enabled = fps_pos.is_some() && !any_earlier_filter;
 
-    let (out, summary, err) =
+    let (out, mut summary, err) =
         build_exported_script_inner_localized(script, &effective_opts, timecodes, catalog);
     if let Some(msg) = err {
         return Err(msg);
@@ -943,6 +943,13 @@ fn apply_export_filters_inner(
         }
     }
 
+    summary.output_events = out
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    summary.output_styles = out
+        .styles_section()
+        .map_or(0, ass_core::StylesSection::style_count);
+
     Ok((out, summary))
 }
 
@@ -953,17 +960,21 @@ fn resolve_export_encoding_label(encoding_label: &str) -> &str {
         .map_or(encoding_label, |&(_, code)| code)
 }
 
-fn serialize_in_format(script: &ScriptFile, format: ExportFormat, fps: f64) -> String {
+fn serialize_in_format(
+    script: &ScriptFile,
+    format: ExportFormat,
+    fps: f64,
+) -> Result<String, String> {
     let sub_fmt = format.to_subtitle_format();
     let opts = WriteOptions {
         encoding: "UTF-8".to_owned(),
         microdvd_fps: fps,
     };
     if sub_fmt == SubtitleFormat::EbuStl {
-        let bytes = write_subtitle_bytes(script, sub_fmt, &opts).unwrap_or_default();
-        return String::from_utf8_lossy(&bytes).into_owned();
+        let bytes = write_subtitle_bytes(script, sub_fmt, &opts).map_err(|e| e.to_string())?;
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
-    write_subtitle_text(script, sub_fmt, &opts).unwrap_or_default()
+    write_subtitle_text(script, sub_fmt, &opts).map_err(|e| e.to_string())
 }
 
 fn serialize_bytes_in_format(
@@ -1063,22 +1074,25 @@ pub fn export_script_to_string_with_timecodes(
     timecodes: Option<&Timecodes>,
 ) -> (String, ExportSummary) {
     let (transformed, summary) = build_exported_script_with_timecodes(script, opts, timecodes);
-    let text = serialize_in_format(&transformed, opts.format, opts.framerate.output_fps);
+    // Infallible legacy wrapper; callers needing serialization errors use
+    // `try_export_script_to_string_with_timecodes`.
+    let text = serialize_in_format(&transformed, opts.format, opts.framerate.output_fps)
+        .unwrap_or_default();
     (text, summary)
 }
 
 /// Fallible variant of [`export_script_to_string_with_timecodes`] that surfaces framerate
-/// transform errors.
+/// transform and format serialization errors.
 ///
 /// # Errors
-/// Returns an error message if framerate transformation fails.
+/// Returns an error message if framerate transformation or format serialization fails.
 pub fn try_export_script_to_string_with_timecodes(
     script: &ScriptFile,
     opts: &ExportOptions,
     timecodes: Option<&Timecodes>,
 ) -> Result<(String, ExportSummary), String> {
     let (transformed, summary) = try_build_exported_script_with_timecodes(script, opts, timecodes)?;
-    let text = serialize_in_format(&transformed, opts.format, opts.framerate.output_fps);
+    let text = serialize_in_format(&transformed, opts.format, opts.framerate.output_fps)?;
     Ok((text, summary))
 }
 
@@ -2733,5 +2747,59 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo
                 .any(|e| e.kind() == EventKind::Dialogue && e.effect() == "fx"),
             "KaraokeTemplate filter must generate fx events during export"
         );
+    }
+
+    #[test]
+    fn try_export_script_to_string_propagates_serialization_errors() {
+        let script = ScriptFile::new_default();
+        let mut opts = ExportOptions {
+            format: ExportFormat::MicroDvd,
+            ..ExportOptions::default()
+        };
+        opts.framerate.enabled = false;
+        opts.framerate.output_fps = 0.0;
+        let err = try_export_script_to_string_with_timecodes(&script, &opts, None)
+            .expect_err("invalid MicroDVD framerate must propagate serialization error");
+        assert_ne!(err, "");
+
+        let bytes_err =
+            serialize_bytes_in_format(&script, ExportFormat::Ass, 24.0, "BogusEncoding")
+                .expect_err("invalid encoding must propagate byte serialization error");
+        assert_ne!(bytes_err, "");
+    }
+
+    #[test]
+    fn apply_export_filters_recomputes_output_events_after_karaoke_template() {
+        let raw = "\
+[Script Info]
+Title: SummaryCount
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{\\pos(!line.center!,!line.middle!)}!syl.text!
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\\k50}ha{\\k50}lo{\\k50}yo
+";
+        let script = ass_core::parse_ass(raw).value;
+        let filters = vec![ExportFilterItem {
+            kind: ExportFilterKind::KaraokeTemplate,
+            enabled: true,
+        }];
+        let (out, summary) =
+            apply_export_filters(&script, &filters, &ExportOptions::default(), None)
+                .expect("karaoke export filter");
+        let actual_events = out.events().count();
+        assert_ne!(
+            actual_events,
+            script.events().count(),
+            "karaoke template expansion changes event count"
+        );
+        assert_eq!(summary.output_events, actual_events);
     }
 }

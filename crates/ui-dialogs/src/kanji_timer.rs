@@ -275,6 +275,51 @@ impl KanjiTimerState {
         self.refresh_active_pair();
     }
 
+    /// Returns `true` when distinct valid source and destination styles are selected.
+    #[must_use]
+    pub fn has_distinct_styles(&self) -> bool {
+        self.styles.len() > 1
+            && self.source_style_idx < self.styles.len()
+            && self.dest_style_idx < self.styles.len()
+            && self.source_style_idx != self.dest_style_idx
+    }
+
+    /// Returns `true` when Kanji Timer has distinct styles and at least one source and destination line.
+    #[must_use]
+    pub fn can_start(&self) -> bool {
+        self.has_distinct_styles()
+            && !self.source_indices().is_empty()
+            && !self.dest_indices().is_empty()
+    }
+
+    /// Clears staged/navigation state after changing source or destination style selection.
+    pub fn reset_on_style_change(&mut self) {
+        self.current_pair = 0;
+        self.source_line_idx = 0;
+        self.dest_line_idx = 0;
+        self.pair_history.clear();
+        self.staged_updates.clear();
+        self.force_reload_pair();
+    }
+
+    fn unstage_current_dest(&mut self) {
+        let dst_list = self.dest_indices();
+        if let Some(&dst_line_idx) = dst_list.get(self.dest_line_idx)
+            && let Some(line) = self.all_lines.get(dst_line_idx)
+        {
+            self.staged_updates.remove(&line.event_index);
+        }
+    }
+
+    fn prune_staged_from_dest_idx(&mut self, from_dst_idx: usize) {
+        let dst_list = self.dest_indices();
+        for &dst_line_idx in dst_list.get(from_dst_idx..).unwrap_or(&[]) {
+            if let Some(line) = self.all_lines.get(dst_line_idx) {
+                self.staged_updates.remove(&line.event_index);
+            }
+        }
+    }
+
     /// Returns indices into `all_lines` matching the currently selected source style.
     #[must_use]
     pub fn source_indices(&self) -> Vec<usize> {
@@ -304,6 +349,9 @@ impl KanjiTimerState {
     /// Returns total number of navigable pairs (`history_steps + min(src_remaining, dst_remaining)`).
     #[must_use]
     pub fn pair_count(&self) -> usize {
+        if !self.has_distinct_styles() {
+            return 0;
+        }
         let src_rem = self
             .source_indices()
             .len()
@@ -314,6 +362,21 @@ impl KanjiTimerState {
 
     /// Ensures active-pair syllable & character caches reflect `(source_line_idx, dest_line_idx)` and chosen styles.
     pub fn refresh_active_pair(&mut self) {
+        if !self.has_distinct_styles() {
+            self.current_pair = 0;
+            self.source_line_idx = 0;
+            self.dest_line_idx = 0;
+            self.pair_history.clear();
+            self.cached_pair_key = None;
+            self.cached_src_syllables.clear();
+            self.cached_dst_prefix.clear();
+            self.cached_dst_plain.clear();
+            self.cached_dst_chars.clear();
+            self.groups.clear();
+            self.src_len = 0;
+            self.dst_len = 0;
+            return;
+        }
         let src_list = self.source_indices();
         let dst_list = self.dest_indices();
         if src_list.is_empty() || dst_list.is_empty() {
@@ -445,6 +508,9 @@ impl KanjiTimerState {
     /// Returns `true` if a group was added or the completed pair was committed/advanced.
     pub fn accept_current_link(&mut self) -> bool {
         self.refresh_active_pair();
+        if !self.has_distinct_styles() {
+            return false;
+        }
         let src_start = self.src_cursor();
         let dst_start = self.dst_cursor();
         let src_rem = self.src_remaining();
@@ -468,9 +534,12 @@ impl KanjiTimerState {
         });
         self.reset_default_selection();
 
-        // If everything on this pair is now linked, stage the line result right away.
+        // If everything on this pair is now linked, stage the line result right away;
+        // otherwise clear any previously staged stale result for this destination line.
         if self.src_remaining() == 0 && self.dst_remaining() == 0 {
             let _ = self.stage_current_pair();
+        } else {
+            self.unstage_current_dest();
         }
         true
     }
@@ -483,12 +552,16 @@ impl KanjiTimerState {
         };
         self.src_len = last.src_end - last.src_start;
         self.dst_len = last.dst_end - last.dst_start;
+        self.unstage_current_dest();
         true
     }
 
     /// Auto-interpolates the entire remaining portion of the active line pair and stages it.
     pub fn auto_match_current_line(&mut self) -> bool {
         self.refresh_active_pair();
+        if !self.can_start() {
+            return false;
+        }
         while self.src_remaining() > 0 || self.dst_remaining() > 0 {
             let src_start = self.src_cursor();
             let dst_start = self.dst_cursor();
@@ -571,14 +644,18 @@ impl KanjiTimerState {
 
     /// Stages the active pair's output into `staged_updates` if any groups exist.
     pub fn stage_current_pair(&mut self) -> bool {
+        if !self.has_distinct_styles() {
+            return false;
+        }
         let dst_list = self.dest_indices();
         let Some(&dst_event_idx) = dst_list.get(self.dest_line_idx) else {
             return false;
         };
+        let event_index = self.all_lines[dst_event_idx].event_index;
         if self.groups.is_empty() {
+            self.staged_updates.remove(&event_index);
             return false;
         }
-        let event_index = self.all_lines[dst_event_idx].event_index;
         let rendered = self.preview_output_text();
         self.staged_updates.insert(event_index, rendered);
         true
@@ -593,6 +670,9 @@ impl KanjiTimerState {
     /// Whether both source and destination have another line after the current pair.
     #[must_use]
     pub fn can_go_next(&self) -> bool {
+        if !self.has_distinct_styles() {
+            return false;
+        }
         let src_len = self.source_indices().len();
         let dst_len = self.dest_indices().len();
         self.source_line_idx + 1 < src_len && self.dest_line_idx + 1 < dst_len
@@ -601,6 +681,9 @@ impl KanjiTimerState {
     /// Whether advancing source alone (`Skip Source Line`) still leaves a valid source line.
     #[must_use]
     pub fn can_skip_source(&self) -> bool {
+        if !self.has_distinct_styles() {
+            return false;
+        }
         let src_len = self.source_indices().len();
         let dst_len = self.dest_indices().len();
         self.source_line_idx + 1 < src_len && self.dest_line_idx < dst_len
@@ -609,6 +692,9 @@ impl KanjiTimerState {
     /// Whether advancing destination alone (`Skip Dest Line`) still leaves a valid destination line.
     #[must_use]
     pub fn can_skip_dest(&self) -> bool {
+        if !self.has_distinct_styles() {
+            return false;
+        }
         let src_len = self.source_indices().len();
         let dst_len = self.dest_indices().len();
         self.dest_line_idx + 1 < dst_len && self.source_line_idx < src_len
@@ -631,11 +717,12 @@ impl KanjiTimerState {
     }
 
     /// Skips the current source line (`source_line_idx += 1`), keeping `dest_line_idx` unchanged
-    /// and preserving already-staged lines so mismatched line counts re-align cleanly.
+    /// and preserving already-staged earlier lines so mismatched line counts re-align cleanly.
     pub fn skip_source_line(&mut self) -> bool {
         if !self.can_skip_source() {
             return false;
         }
+        self.unstage_current_dest();
         self.pair_history
             .push((self.source_line_idx, self.dest_line_idx));
         self.source_line_idx += 1;
@@ -645,11 +732,12 @@ impl KanjiTimerState {
     }
 
     /// Skips the current destination line (`dest_line_idx += 1`), keeping `source_line_idx`
-    /// unchanged and preserving already-staged lines so mismatched line counts re-align cleanly.
+    /// unchanged and preserving already-staged earlier lines so mismatched line counts re-align cleanly.
     pub fn skip_dest_line(&mut self) -> bool {
         if !self.can_skip_dest() {
             return false;
         }
+        self.unstage_current_dest();
         self.pair_history
             .push((self.source_line_idx, self.dest_line_idx));
         self.dest_line_idx += 1;
@@ -658,10 +746,11 @@ impl KanjiTimerState {
         true
     }
 
-    /// Navigates to the previous pair (including across Skip Source / Skip Dest) without
-    /// discarding already staged lines.
+    /// Navigates to the previous pair (including across Skip Source / Skip Dest), dropping
+    /// invalidated staged lines from the rewound destination index onward.
     pub fn prev_pair(&mut self) {
         if let Some((prev_src, prev_dst)) = self.pair_history.pop() {
+            self.prune_staged_from_dest_idx(prev_dst);
             self.source_line_idx = prev_src;
             self.dest_line_idx = prev_dst;
             self.current_pair = self.pair_history.len();
@@ -669,9 +758,13 @@ impl KanjiTimerState {
         }
     }
 
-    /// Navigates to the next pair without discarding already staged lines.
+    /// Navigates to the next pair, preserving complete already-staged lines and dropping any
+    /// incomplete/unlinked entry for the current destination line.
     pub fn next_pair(&mut self) {
         if self.can_go_next() {
+            if self.groups.is_empty() || self.src_remaining() > 0 || self.dst_remaining() > 0 {
+                self.unstage_current_dest();
+            }
             self.pair_history
                 .push((self.source_line_idx, self.dest_line_idx));
             self.source_line_idx += 1;
@@ -881,7 +974,11 @@ fn tr(catalog: &Catalog, key: &str, fallback: &str) -> String {
 }
 
 fn handle_kanji_timer_keys(ui: &Ui, state: &mut KanjiTimerState) {
-    if ui.ctx().egui_wants_keyboard_input() {
+    if !state.has_distinct_styles()
+        || egui::Popup::is_any_open(ui.ctx())
+        || ui.ctx().egui_wants_keyboard_input()
+        || ui.ctx().memory(|m| m.focused().is_some())
+    {
         return;
     }
     let (left, right, up, down, enter, back) = ui.ctx().input_mut(|inp| {
@@ -914,7 +1011,12 @@ fn handle_kanji_timer_keys(ui: &Ui, state: &mut KanjiTimerState) {
     }
 }
 
-fn show_kanji_style_row(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Catalog) {
+fn show_kanji_style_row(
+    ui: &mut Ui,
+    state: &mut KanjiTimerState,
+    palette: &Palette,
+    catalog: &Catalog,
+) {
     egui::Frame::group(ui.style())
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
@@ -957,11 +1059,7 @@ fn show_kanji_style_row(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Cata
                             });
                     });
                     if changed {
-                        state.current_pair = 0;
-                        state.source_line_idx = 0;
-                        state.dest_line_idx = 0;
-                        state.pair_history.clear();
-                        state.force_reload_pair();
+                        state.reset_on_style_change();
                     }
                 }
             });
@@ -990,6 +1088,17 @@ fn show_kanji_style_row(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Cata
                     ui.label(RichText::new(label).strong());
                 });
             });
+            if !state.has_distinct_styles() {
+                ui.add_space(2.0);
+                ui.colored_label(
+                    rgba(palette.warning),
+                    tr(
+                        catalog,
+                        "dlg-kanji-same-style-warn",
+                        "Source and destination styles must be different.",
+                    ),
+                );
+            }
         });
 }
 
@@ -1088,21 +1197,31 @@ fn show_kanji_pairing_workspace(
 }
 
 fn show_kanji_toolbar(ui: &mut Ui, state: &mut KanjiTimerState, catalog: &Catalog) {
+    let can_pair = state.can_start();
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button(tr(catalog, "dlg-kanji-accept", "Accept (Enter)"))
+            .add_enabled(
+                can_pair,
+                egui::Button::new(tr(catalog, "dlg-kanji-accept", "Accept (Enter)")),
+            )
             .clicked()
         {
             let _ = state.accept_current_link();
         }
         if ui
-            .button(tr(catalog, "dlg-kanji-unlink", "Unlink (Backspace)"))
+            .add_enabled(
+                can_pair && !state.groups.is_empty(),
+                egui::Button::new(tr(catalog, "dlg-kanji-unlink", "Unlink (Backspace)")),
+            )
             .clicked()
         {
             let _ = state.unlink_last_group();
         }
         if ui
-            .button(tr(catalog, "dlg-kanji-auto-line", "Auto-Match Line"))
+            .add_enabled(
+                can_pair,
+                egui::Button::new(tr(catalog, "dlg-kanji-auto-line", "Auto-Match Line")),
+            )
             .clicked()
         {
             let _ = state.auto_match_current_line();
@@ -1187,7 +1306,8 @@ fn show_kanji_footer(
             {
                 result = KanjiTimerUiResult::Cancel;
             }
-            let can_apply = staged_count > 0 || !state.groups.is_empty();
+            let can_apply =
+                state.has_distinct_styles() && (staged_count > 0 || !state.groups.is_empty());
             if ui
                 .add_enabled_ui(can_apply, |ui| {
                     ui.add_sized(
@@ -1219,7 +1339,7 @@ pub fn show_kanji_timer_dialog(
     let mut result = KanjiTimerUiResult::None;
     ui.vertical(|ui| {
         ui.set_min_width(620.0);
-        show_kanji_style_row(ui, state, catalog);
+        show_kanji_style_row(ui, state, palette, catalog);
         ui.add_space(6.0);
         show_kanji_pairing_workspace(ui, state, palette, catalog);
         ui.add_space(6.0);
@@ -1457,5 +1577,155 @@ mod tests {
             assert_eq!(st_cell.borrow().source_line_idx, 1);
             assert_eq!(st_cell.borrow().dest_line_idx, 0);
         }
+    }
+
+    #[test]
+    fn kanji_timer_unlink_prev_and_skip_prune_stale_staged_updates() {
+        let mut st = KanjiTimerState {
+            interpolate_kanji: false,
+            ..Default::default()
+        };
+        st.load_lines(vec![
+            line(0, "Romaji", r"{\k10}a"),
+            line(1, "Romaji", r"{\k20}b"),
+            line(10, "Kanji", "あ"),
+            line(11, "Kanji", "い"),
+        ]);
+        // Stage pair 0 (dest event 10).
+        assert!(st.accept_current_link());
+        assert!(st.commit_current_pair_and_advance());
+        assert_eq!(st.staged_updates.len(), 1);
+
+        // Stage pair 1 (dest event 11) via stage_current_pair, then unlink -> removes event 11.
+        assert!(st.accept_current_link());
+        assert!(st.stage_current_pair());
+        assert_eq!(st.staged_updates.len(), 2);
+        assert!(st.unlink_last_group());
+        assert_eq!(st.staged_updates.len(), 1);
+        assert!(st.staged_updates.contains_key(&10));
+
+        // Re-stage pair 1, then prev_pair() -> prunes pair >= active dest index (event 11, then event 10 if prev goes back to 0).
+        assert!(st.accept_current_link());
+        assert!(st.stage_current_pair());
+        assert_eq!(st.staged_updates.len(), 2);
+        st.prev_pair();
+        assert!(st.staged_updates.is_empty());
+
+        // Stage pair 0 again, then skip_dest_line() -> removes stale staged entry for skipped dest.
+        assert!(st.accept_current_link());
+        assert!(st.stage_current_pair());
+        assert_eq!(st.staged_updates.len(), 1);
+        assert!(st.skip_dest_line());
+        assert!(st.staged_updates.is_empty());
+    }
+
+    #[test]
+    fn kanji_timer_style_switch_clears_staged_and_disallows_same_source_dest() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+        let mut st = KanjiTimerState {
+            interpolate_kanji: false,
+            ..Default::default()
+        };
+        st.load_lines(vec![line(0, "Romaji", r"{\k10}a"), line(1, "Kanji", "あ")]);
+        assert!(st.has_distinct_styles());
+        assert!(st.can_start());
+        assert!(st.accept_current_link());
+        assert!(st.stage_current_pair());
+        assert_eq!(st.staged_updates.len(), 1);
+
+        // Switching to identical source and dest styles clears staged_updates & disables actions.
+        st.dest_style_idx = st.source_style_idx;
+        st.reset_on_style_change();
+        assert!(st.staged_updates.is_empty());
+        assert!(!st.has_distinct_styles());
+        assert!(!st.can_start());
+        assert!(!st.accept_current_link());
+        assert_eq!(st.pair_count(), 0);
+
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+        let st_cell = std::rc::Rc::new(std::cell::RefCell::new(st));
+        let st_ui = std::rc::Rc::clone(&st_cell);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(660.0, 500.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = st_ui.borrow_mut();
+                let _ = show_kanji_timer_dialog(ui, &mut s, &pal, &cat);
+            });
+        harness.run();
+        assert!(
+            harness
+                .query_by_label("Source and destination styles must be different.")
+                .is_some()
+        );
+        let apply_btn = harness.get_by_label("Apply & Close");
+        assert!(apply_btn.accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn kanji_timer_shortcuts_blocked_while_popup_open_or_widget_focused() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let pal = theme::palette(theme::ThemeSpec::Dark);
+        let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut st = KanjiTimerState::default();
+        st.load_lines(vec![
+            line(0, "Romaji", r"{\k10}a{\k10}b"),
+            line(1, "Kanji", "あいう"),
+        ]);
+        let st_cell = Rc::new(RefCell::new(st));
+        let st_ui = Rc::clone(&st_cell);
+        let focused_buf = Rc::new(RefCell::new(String::from("note")));
+        let buf_ui = Rc::clone(&focused_buf);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(660.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    ui.ctx()
+                        .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                    inited = true;
+                }
+                let mut b = buf_ui.borrow_mut();
+                ui.add(egui::TextEdit::singleline(&mut *b).id_salt("external_focus_guard"));
+                let mut s = st_ui.borrow_mut();
+                let _ = show_kanji_timer_dialog(ui, &mut s, &pal, &cat);
+            });
+        harness.run();
+
+        // Focus external TextEdit -> Enter / Space / ArrowRight must not mutate Kanji Timer links.
+        harness
+            .query_all_by_value("note")
+            .next()
+            .expect("note input")
+            .click();
+        harness.run();
+        let before_src = st_cell.borrow().src_len;
+        let before_staged = st_cell.borrow().staged_updates.len();
+        harness.key_press(egui::Key::ArrowRight);
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(st_cell.borrow().src_len, before_src);
+        assert_eq!(st_cell.borrow().staged_updates.len(), before_staged);
+
+        // Open source ComboBox popup -> shortcuts must stay blocked while popup is open.
+        harness
+            .query_all_by_value("Romaji")
+            .next()
+            .expect("source combo")
+            .click();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(st_cell.borrow().staged_updates.len(), before_staged);
     }
 }

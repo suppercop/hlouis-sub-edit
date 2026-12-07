@@ -1323,17 +1323,6 @@ impl SubtitleGridState {
         self.scroll_to_active_requested = true;
     }
 
-    /// Moves column at `from_idx` to `to_idx` in `column_order`.
-    pub fn reorder_column(&mut self, from_idx: usize, to_idx: usize) {
-        if from_idx < self.column_order.len()
-            && to_idx < self.column_order.len()
-            && from_idx != to_idx
-        {
-            let col = self.column_order.remove(from_idx);
-            self.column_order.insert(to_idx, col);
-        }
-    }
-
     #[inline]
     #[must_use]
     pub const fn column_index(col: GridColumn) -> usize {
@@ -2028,6 +2017,92 @@ fn is_light_palette(pal: &Palette) -> bool {
 #[inline]
 pub(crate) fn is_light_color32(c: Color32) -> bool {
     u16::from(c.r()) + u16::from(c.g()) + u16::from(c.b()) > 384
+}
+
+/// Chooses dark or light text ink with the strongest WCAG contrast (`>= 4.5:1`) against `fill`,
+/// handling both light and dark palettes uniformly regardless of `text_primary`/`text_inverse`
+/// polarity.
+#[inline]
+pub(crate) fn contrast_ink_for_fill(fill: Color32, palette: &Palette) -> Color32 {
+    let fill_rgba = theme::Rgba8::rgb(fill.r(), fill.g(), fill.b());
+    let pri_rgba = theme::Rgba8::rgb(
+        palette.text_primary.r,
+        palette.text_primary.g,
+        palette.text_primary.b,
+    );
+    let inv_rgba = theme::Rgba8::rgb(
+        palette.text_inverse.r,
+        palette.text_inverse.g,
+        palette.text_inverse.b,
+    );
+    let c_pri = theme::contrast(fill_rgba, pri_rgba);
+    let c_inv = theme::contrast(fill_rgba, inv_rgba);
+    let (best_pal, best_pal_c) = if c_pri >= c_inv {
+        (rgba(palette.text_primary), c_pri)
+    } else {
+        (rgba(palette.text_inverse), c_inv)
+    };
+    if best_pal_c >= 4.5 {
+        return best_pal;
+    }
+    let dark = theme::Rgba8::rgb(16, 18, 22);
+    let light = theme::Rgba8::rgb(248, 250, 252);
+    if theme::contrast(fill_rgba, dark) >= theme::contrast(fill_rgba, light) {
+        rgba(dark)
+    } else {
+        rgba(light)
+    }
+}
+
+/// Chooses a `>= 4.5:1` contrast color for the Second-Subtitle column on highlighted rows.
+#[inline]
+pub(crate) fn contrast_second_sub_col(bg: Color32, matched: bool, palette: &Palette) -> Color32 {
+    let bg_rgba = theme::Rgba8::rgb(bg.r(), bg.g(), bg.b());
+    if matched {
+        let sec = theme::Rgba8::rgb(
+            palette.text_secondary.r,
+            palette.text_secondary.g,
+            palette.text_secondary.b,
+        );
+        if theme::contrast(bg_rgba, sec) >= 4.5 {
+            return rgba(palette.text_secondary);
+        }
+        return contrast_ink_for_fill(bg, palette);
+    }
+
+    let dis = theme::Rgba8::rgb(
+        palette.text_disabled.r,
+        palette.text_disabled.g,
+        palette.text_disabled.b,
+    );
+    if theme::contrast(bg_rgba, dis) >= 4.5 {
+        return rgba(palette.text_disabled);
+    }
+    let sec = theme::Rgba8::rgb(
+        palette.text_secondary.r,
+        palette.text_secondary.g,
+        palette.text_secondary.b,
+    );
+    if theme::contrast(bg_rgba, sec) >= 4.5 {
+        return rgba(palette.text_secondary);
+    }
+    let ink = contrast_ink_for_fill(bg, palette);
+    let pct_ink: u16 = 82;
+    let pct_bg: u16 = 100 - pct_ink;
+    let blend_ch = |a: u8, b: u8| -> u8 {
+        u8::try_from((u16::from(a) * pct_ink + u16::from(b) * pct_bg) / 100).unwrap_or(255)
+    };
+    let soft = Color32::from_rgb(
+        blend_ch(ink.r(), bg.r()),
+        blend_ch(ink.g(), bg.g()),
+        blend_ch(ink.b(), bg.b()),
+    );
+    let soft_rgba = theme::Rgba8::rgb(soft.r(), soft.g(), soft.b());
+    if theme::contrast(bg_rgba, soft_rgba) >= 4.5 {
+        soft
+    } else {
+        ink
+    }
 }
 
 #[cfg(test)]

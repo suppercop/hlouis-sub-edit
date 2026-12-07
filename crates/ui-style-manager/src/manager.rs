@@ -90,6 +90,24 @@ pub struct StyleManagerState {
     pub second_sub_available: bool,
     /// When `true` (and `second_sub_available` is `true`), the Current Script pane targets the second subtitle.
     pub target_second_sub: bool,
+    /// Cached per-style event usage counts for hover tooltips.
+    script_usage_cache: Option<ScriptStyleUsageCache>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScriptUsageKey {
+    target_second_sub: bool,
+    styles_len: usize,
+    styles_hash: u64,
+    events_len: usize,
+    events_hash: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ScriptStyleUsageCache {
+    key: ScriptUsageKey,
+    counts_by_slot: Vec<usize>,
+    style_slots: Vec<usize>,
 }
 
 impl Default for StyleManagerState {
@@ -98,17 +116,275 @@ impl Default for StyleManagerState {
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.as_bytes();
+    matches!(
+        upper.len(),
+        3 if upper.eq_ignore_ascii_case(b"CON")
+            || upper.eq_ignore_ascii_case(b"PRN")
+            || upper.eq_ignore_ascii_case(b"AUX")
+            || upper.eq_ignore_ascii_case(b"NUL")
+    ) || (upper.len() == 4
+        && (upper[..3].eq_ignore_ascii_case(b"COM") || upper[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(upper[3], b'1'..=b'9'))
+}
+
 fn is_safe_catalog_name(name: &str) -> bool {
-    !name.is_empty()
+    let trimmed = name.trim();
+    !trimmed.is_empty()
         && name != "."
         && name != ".."
         && !name.contains("..")
+        && !name.ends_with('.')
+        && !name.ends_with(' ')
+        && !is_windows_reserved_device_name(trimmed)
         && !name.chars().any(|c| {
-            matches!(
-                c,
-                '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            )
+            c.is_control()
+                || matches!(
+                    c,
+                    '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
         })
+}
+
+#[inline]
+fn strip_star_style(s: &str) -> &str {
+    if s.as_bytes().first() == Some(&b'*') {
+        s.trim_start_matches('*')
+    } else {
+        s
+    }
+}
+
+#[inline]
+fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+#[inline]
+fn fnv_hash_str_ci(mut h: u64, s: &str) -> u64 {
+    for &b in s.as_bytes() {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv_hash_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(0x0100_0000_01b3)
+}
+
+#[inline]
+fn canonical_style_key(name: &str) -> String {
+    strip_star_style(name).to_ascii_lowercase()
+}
+
+fn compute_script_usage_key(
+    script: &ScriptFile,
+    script_styles: &[&AssStyle],
+    target_second_sub: bool,
+) -> ScriptUsageKey {
+    let mut styles_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for st in script_styles {
+        styles_hash = fnv_hash_str_ci(styles_hash, strip_star_style(st.name()));
+        styles_hash = fnv_hash_u64(styles_hash, 0xFF);
+    }
+    let (events_len, events_hash) = if let Some(ev_sec) = script.events_section() {
+        let count = ev_sec.event_count();
+        let mut h = fnv_hash_u64(0xcbf2_9ce4_8422_2325, count as u64);
+        if count > 0 {
+            let sample_indices = [0, count / 4, count / 2, (count * 3) / 4, count - 1];
+            for idx in sample_indices {
+                if let Some(ev) = ev_sec.get_event(idx) {
+                    h = fnv_hash_u64(h, ev.style().as_ptr() as usize as u64);
+                    h = fnv_hash_u64(h, ev.text().as_ptr() as usize as u64);
+                    h = fnv_hash_u64(h, ev.text().len() as u64);
+                    h = fnv_hash_str_ci(h, ev.style());
+                }
+            }
+        }
+        (count, h)
+    } else {
+        (0, 0)
+    };
+    ScriptUsageKey {
+        target_second_sub,
+        styles_len: script_styles.len(),
+        styles_hash,
+        events_len,
+        events_hash,
+    }
+}
+
+#[inline]
+fn is_rnd_tag_slice(bytes: &[u8], after_r: usize, block_end: usize, in_t: bool) -> bool {
+    let rest = &bytes[after_r..block_end];
+    if !rest.starts_with(b"nd") {
+        return false;
+    }
+    let mut idx = 2usize;
+    if idx < rest.len() && matches!(rest[idx], b'x' | b'y' | b'z' | b's') {
+        idx += 1;
+    }
+    match rest.get(idx).copied() {
+        None | Some(b'\\' | b'+' | b'-' | b'.') => true,
+        Some(b')') => in_t,
+        Some(b) => b.is_ascii_digit() || b.is_ascii_whitespace(),
+    }
+}
+
+fn visit_r_tag_names<F>(text: &str, mut visit: F)
+where
+    F: FnMut(&str),
+{
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    while pos < len {
+        let Some(rel_open) = bytes[pos..].iter().position(|&b| b == b'{') else {
+            return;
+        };
+        let block_start = pos + rel_open + 1;
+        let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
+            return;
+        };
+        let block_end = block_start + rel_close;
+        let mut i = block_start;
+        let mut t_depth = 0u32;
+        while i < block_end {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < block_end {
+                let next = bytes[i + 1];
+                if next == b'r' {
+                    let name_start = i + 2;
+                    if is_rnd_tag_slice(bytes, name_start, block_end, t_depth > 0) {
+                        i = name_start + 2;
+                        continue;
+                    }
+                    let mut name_end = name_start;
+                    let mut inner_parens = 0u32;
+                    while name_end < block_end {
+                        let nb = bytes[name_end];
+                        if nb == b'\\' {
+                            break;
+                        }
+                        if t_depth > 0 {
+                            if nb == b'(' {
+                                inner_parens = inner_parens.saturating_add(1);
+                            } else if nb == b')' {
+                                if inner_parens == 0 {
+                                    break;
+                                }
+                                inner_parens -= 1;
+                            }
+                        }
+                        name_end += 1;
+                    }
+                    if name_end > name_start {
+                        visit(&text[name_start..name_end]);
+                    }
+                    i = name_end;
+                    continue;
+                } else if next == b't' {
+                    let mut j = i + 2;
+                    while j < block_end && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < block_end && bytes[j] == b'(' {
+                        t_depth = t_depth.saturating_add(1);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                i += 1;
+            } else if b == b'(' && t_depth > 0 {
+                t_depth = t_depth.saturating_add(1);
+                i += 1;
+            } else if b == b')' && t_depth > 0 {
+                t_depth -= 1;
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        pos = block_end + 1;
+    }
+}
+
+fn build_script_style_usage_cache(
+    script: &ScriptFile,
+    script_styles: &[&AssStyle],
+    key: ScriptUsageKey,
+) -> ScriptStyleUsageCache {
+    use std::collections::HashMap;
+    let mut slot_by_key: HashMap<String, usize> = HashMap::with_capacity(script_styles.len());
+    let mut style_slots = Vec::with_capacity(script_styles.len());
+    let mut unique_count = 0usize;
+    for st in script_styles {
+        let canon = canonical_style_key(st.name());
+        let slot = if let Some(&existing) = slot_by_key.get(&canon) {
+            existing
+        } else {
+            let s = unique_count;
+            unique_count += 1;
+            slot_by_key.insert(canon, s);
+            s
+        };
+        style_slots.push(slot);
+    }
+
+    let mut counts_by_slot = vec![0usize; unique_count];
+    if unique_count > 0 {
+        let mut seen_stamp = vec![0u32; unique_count];
+        let mut stamp = 0u32;
+        let mut scratch_key = String::with_capacity(64);
+        let lookup_slot = |raw_name: &str, buf: &mut String| -> Option<usize> {
+            let stripped = strip_star_style(raw_name);
+            buf.clear();
+            for &b in stripped.as_bytes() {
+                buf.push(char::from(b.to_ascii_lowercase()));
+            }
+            slot_by_key.get(buf.as_str()).copied()
+        };
+
+        for ev in script.events() {
+            stamp = stamp.wrapping_add(1);
+            if stamp == 0 {
+                seen_stamp.fill(0);
+                stamp = 1;
+            }
+            if let Some(slot) = lookup_slot(ev.style(), &mut scratch_key) {
+                seen_stamp[slot] = stamp;
+                counts_by_slot[slot] += 1;
+            }
+            let txt = ev.text();
+            if txt.as_bytes().windows(2).any(|w| w == b"\\r") {
+                visit_r_tag_names(txt, |r_name| {
+                    if let Some(slot) = lookup_slot(r_name, &mut scratch_key)
+                        && seen_stamp[slot] != stamp
+                    {
+                        seen_stamp[slot] = stamp;
+                        counts_by_slot[slot] += 1;
+                    }
+                });
+            }
+        }
+    }
+
+    ScriptStyleUsageCache {
+        key,
+        counts_by_slot,
+        style_slots,
+    }
 }
 
 impl StyleManagerState {
@@ -132,6 +408,7 @@ impl StyleManagerState {
             status_message: None,
             second_sub_available: false,
             target_second_sub: false,
+            script_usage_cache: None,
         }
     }
 
@@ -197,28 +474,88 @@ impl StyleManagerState {
         self.catalogs.iter_mut().find(|c| c.name == active)
     }
 
-    /// Saves the currently active catalog to `storage_dir` if configured.
-    pub fn persist_active_catalog(&mut self) {
+    /// Saves the currently active catalog to `storage_dir` if configured, returning `Err` and
+    /// surfacing the reason into `status_message` on disk/validation failure.
+    fn try_persist_active_catalog(&mut self, catalog: Option<&Catalog>) -> Result<(), String> {
         let Some(ref dir) = self.storage_dir else {
-            return;
+            return Ok(());
         };
         if let Some(cat) = self.catalogs.iter().find(|c| c.name == self.active_catalog)
             && let Err(err) = save_catalog(dir, cat)
         {
-            self.status_message = Some(format!("Failed to save catalog: {err}"));
+            let err_str = err.to_string();
+            let msg = fmt_catalog_1_opt(
+                catalog,
+                "dlg-styles-status-save-failed",
+                "error",
+                &err_str,
+                &format!("Failed to save catalog: {err_str}"),
+            );
+            self.status_message = Some(msg.clone());
+            return Err(msg);
         }
+        Ok(())
+    }
+
+    /// Saves the currently active catalog to `storage_dir` if configured.
+    pub fn persist_active_catalog(&mut self) {
+        let _ = self.try_persist_active_catalog(None);
+    }
+
+    /// Updates a style in `catalog_name` at `index` (called after Style Editor saves a storage edit),
+    /// rejecting duplicate style names and surfacing disk write errors in `status_message`.
+    ///
+    /// # Errors
+    /// Returns an error string if the catalog/index is missing, `style` collides with another
+    /// style in the same catalog, or persisting the `.sty` file fails.
+    pub fn try_update_storage_style(
+        &mut self,
+        catalog_name: &str,
+        index: usize,
+        style: AssStyle,
+    ) -> Result<(), String> {
+        let Some(cat_idx) = self.catalogs.iter().position(|c| c.name == catalog_name) else {
+            let msg = format!("Catalog '{catalog_name}' not found.");
+            self.status_message = Some(msg.clone());
+            return Err(msg);
+        };
+        if index >= self.catalogs[cat_idx].styles.len() {
+            let msg = format!("Style index {index} out of range in '{catalog_name}'.");
+            self.status_message = Some(msg.clone());
+            return Err(msg);
+        }
+        let target_key = strip_star_style(style.name().trim());
+        let has_dup = self.catalogs[cat_idx]
+            .styles
+            .iter()
+            .enumerate()
+            .any(|(i, existing)| {
+                i != index && strip_star_style(existing.name()).eq_ignore_ascii_case(target_key)
+            });
+        if has_dup {
+            let msg = format!(
+                "Style '{}' already exists in catalog '{catalog_name}'.",
+                style.name()
+            );
+            self.status_message = Some(msg.clone());
+            return Err(msg);
+        }
+
+        let prev = std::mem::replace(&mut self.catalogs[cat_idx].styles[index], style);
+        if let Some(ref dir) = self.storage_dir
+            && let Err(err) = save_catalog(dir, &self.catalogs[cat_idx])
+        {
+            self.catalogs[cat_idx].styles[index] = prev;
+            let msg = format!("Failed to save catalog: {err}");
+            self.status_message = Some(msg.clone());
+            return Err(msg);
+        }
+        Ok(())
     }
 
     /// Updates a style in `catalog_name` at `index` (called after Style Editor saves a storage edit).
     pub fn update_storage_style(&mut self, catalog_name: &str, index: usize, style: AssStyle) {
-        if let Some(cat) = self.catalogs.iter_mut().find(|c| c.name == catalog_name)
-            && let Some(slot) = cat.styles.get_mut(index)
-        {
-            *slot = style;
-        }
-        if self.active_catalog == catalog_name {
-            self.persist_active_catalog();
-        }
+        let _ = self.try_update_storage_style(catalog_name, index, style);
     }
 
     /// Reorders a style inside the active storage catalog from `from` to `to`.
@@ -231,30 +568,89 @@ impl StyleManagerState {
         }
         let item = cat.styles.remove(from);
         cat.styles.insert(to, item);
+        let prev_sel = self.selected_storage;
         self.selected_storage = Some(to);
-        self.persist_active_catalog();
+        if self.try_persist_active_catalog(None).is_err() {
+            if let Some(cat) = self.active_catalog_mut() {
+                let rollback = cat.styles.remove(to);
+                cat.styles.insert(from, rollback);
+            }
+            self.selected_storage = prev_sel;
+            return false;
+        }
         true
     }
 
     /// Creates a new catalog named `name` (if valid, non-empty, and not duplicate) and activates it.
     pub fn create_catalog(&mut self, name: &str) -> bool {
+        self.create_catalog_with_catalog(name, None)
+    }
+
+    fn create_catalog_with_catalog(&mut self, name: &str, catalog: Option<&Catalog>) -> bool {
         let clean = name.trim();
-        if !is_safe_catalog_name(clean) || self.catalogs.iter().any(|c| c.name == clean) {
+        if !is_safe_catalog_name(clean) {
+            self.status_message = Some(fmt_catalog_1_opt(
+                catalog,
+                "dlg-styles-status-invalid-catalog",
+                "name",
+                clean,
+                &format!("Invalid catalog name '{clean}'."),
+            ));
+            return false;
+        }
+        if self
+            .catalogs
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(clean))
+        {
+            self.status_message = Some(fmt_catalog_1_opt(
+                catalog,
+                "dlg-styles-status-duplicate-catalog",
+                "name",
+                clean,
+                &format!("Catalog '{clean}' already exists."),
+            ));
             return false;
         }
         let cat = StyleCatalog::new(clean);
+        if let Some(ref dir) = self.storage_dir
+            && let Err(err) = save_catalog(dir, &cat)
+        {
+            let err_str = err.to_string();
+            self.status_message = Some(fmt_catalog_1_opt(
+                catalog,
+                "dlg-styles-status-save-failed",
+                "error",
+                &err_str,
+                &format!("Failed to save catalog: {err_str}"),
+            ));
+            return false;
+        }
         self.catalogs.push(cat);
         clean.clone_into(&mut self.active_catalog);
         self.selected_storage = None;
-        self.persist_active_catalog();
-        self.status_message = Some(format!("Created catalog '{clean}'"));
+        self.status_message = Some(fmt_catalog_1_opt(
+            catalog,
+            "dlg-styles-status-created-catalog",
+            "name",
+            clean,
+            &format!("Created catalog '{clean}'"),
+        ));
         true
     }
 
     /// Deletes the active catalog (refusing if it is the only catalog left).
     pub fn delete_active_catalog(&mut self) -> bool {
+        self.delete_active_catalog_with_catalog(None)
+    }
+
+    fn delete_active_catalog_with_catalog(&mut self, catalog: Option<&Catalog>) -> bool {
         if self.catalogs.len() <= 1 {
-            self.status_message = Some("Cannot delete the last style catalog.".to_owned());
+            self.status_message = Some(tr_opt(
+                catalog,
+                "dlg-styles-status-cannot-delete-last",
+                "Cannot delete the last style catalog.",
+            ));
             return false;
         }
         let name = self.active_catalog.clone();
@@ -265,9 +661,16 @@ impl StyleManagerState {
             if let Err(err) = fs::remove_file(&path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
-                self.status_message = Some(format!(
-                    "Failed to delete catalog file '{}': {err}",
-                    path.display()
+                let path_disp = path.display().to_string();
+                let err_str = err.to_string();
+                self.status_message = Some(fmt_catalog_2_opt(
+                    catalog,
+                    "dlg-styles-status-delete-catalog-failed",
+                    "path",
+                    &path_disp,
+                    "error",
+                    &err_str,
+                    &format!("Failed to delete catalog file '{path_disp}': {err_str}"),
                 ));
                 return false;
             }
@@ -281,7 +684,13 @@ impl StyleManagerState {
                 Some(0)
             };
         }
-        self.status_message = Some(format!("Deleted catalog '{name}'"));
+        self.status_message = Some(fmt_catalog_1_opt(
+            catalog,
+            "dlg-styles-status-deleted-catalog",
+            "name",
+            &name,
+            &format!("Deleted catalog '{name}'"),
+        ));
         true
     }
 
@@ -291,20 +700,46 @@ impl StyleManagerState {
     /// # Errors
     /// Returns an error message if `path` cannot be read.
     pub fn load_import_script_file(&mut self, path: &Path) -> Result<usize, String> {
+        self.load_import_script_file_with_catalog(path, None)
+    }
+
+    fn load_import_script_file_with_catalog(
+        &mut self,
+        path: &Path,
+        catalog: Option<&Catalog>,
+    ) -> Result<usize, String> {
         let bytes = fs::read(path).map_err(|e| format!("Cannot read file: {e}"))?;
         let (raw, _) = ass_core::decode_bytes(&bytes);
         let parsed = ass_core::parse_ass(&raw).value;
         let styles: Vec<AssStyle> = parsed.styles().cloned().collect();
         let count = styles.len();
-        self.import_panel.source_path = path.display().to_string();
+        let count_s = count.to_string();
+        let path_disp = path.display().to_string();
+        self.import_panel.source_path.clone_from(&path_disp);
         self.import_panel.selected = vec![true; count];
         self.import_panel.loaded_styles = styles;
-        self.import_panel.status = Some(format!("Loaded {count} style(s) from {}", path.display()));
+        self.import_panel.status = Some(fmt_catalog_2_opt(
+            catalog,
+            "dlg-styles-status-loaded-import",
+            "count",
+            &count_s,
+            "path",
+            &path_disp,
+            &format!("Loaded {count} style(s) from {path_disp}"),
+        ));
         Ok(count)
     }
 
     /// Builds an atomic [`EditCommand`] importing the checked styles from `import_panel` into `script`.
     pub fn build_import_command(&mut self, script: &ScriptFile) -> Option<StyleManagerUiAction> {
+        self.build_import_command_with_catalog(script, None)
+    }
+
+    fn build_import_command_with_catalog(
+        &mut self,
+        script: &ScriptFile,
+        catalog: Option<&Catalog>,
+    ) -> Option<StyleManagerUiAction> {
         let chosen: Vec<AssStyle> = self
             .import_panel
             .loaded_styles
@@ -313,14 +748,25 @@ impl StyleManagerState {
             .filter_map(|(st, &sel)| if sel { Some(st.clone()) } else { None })
             .collect();
         if chosen.is_empty() {
-            self.import_panel.status = Some("Select at least one style to import.".to_owned());
+            self.import_panel.status = Some(tr_opt(
+                catalog,
+                "dlg-styles-status-select-import",
+                "Select at least one style to import.",
+            ));
             return None;
         }
         match import_styles(script, &chosen, self.conflict_policy) {
             Ok(command) => {
                 let count = chosen.len();
+                let count_s = count.to_string();
                 self.import_panel.open = false;
-                self.status_message = Some(format!("Imported {count} style(s) from script."));
+                self.status_message = Some(fmt_catalog_1_opt(
+                    catalog,
+                    "dlg-styles-status-imported",
+                    "count",
+                    &count_s,
+                    &format!("Imported {count} style(s) from script."),
+                ));
                 Some(StyleManagerUiAction::CommitScriptEdit {
                     description: format!("import {count} style(s)"),
                     command,
@@ -331,6 +777,32 @@ impl StyleManagerState {
                 None
             }
         }
+    }
+
+    /// Returns cached line usage count for script style `style_idx` (counting `*Style` prefix
+    /// variants and inline `\r<Style>` overrides), recomputing once per script/styles change.
+    pub fn script_style_usage_count(
+        &mut self,
+        script: &ScriptFile,
+        script_styles: &[&AssStyle],
+        style_idx: usize,
+    ) -> usize {
+        let key = compute_script_usage_key(script, script_styles, self.target_second_sub);
+        let cache_hit = self
+            .script_usage_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key && c.style_slots.len() == script_styles.len());
+        if !cache_hit {
+            let built = build_script_style_usage_cache(script, script_styles, key);
+            self.script_usage_cache = Some(built);
+        }
+        let Some(ref cache) = self.script_usage_cache else {
+            return 0;
+        };
+        let Some(&slot) = cache.style_slots.get(style_idx) else {
+            return 0;
+        };
+        cache.counts_by_slot.get(slot).copied().unwrap_or(0)
     }
 }
 
@@ -522,14 +994,15 @@ fn next_unique_style_name<'a, I>(base: &str, existing: I) -> String
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let set: std::collections::HashSet<&str> = existing.into_iter().collect();
-    if !set.contains(base) {
+    let set: std::collections::HashSet<String> =
+        existing.into_iter().map(canonical_style_key).collect();
+    if !set.contains(&canonical_style_key(base)) {
         return base.to_owned();
     }
     let mut n = 1usize;
     loop {
         let cand = format!("{base} {n}");
-        if !set.contains(cand.as_str()) {
+        if !set.contains(&canonical_style_key(&cand)) {
             return cand;
         }
         n += 1;
@@ -560,7 +1033,7 @@ fn create_catalog_from_input(state: &mut StyleManagerState, catalog: &Catalog) {
     } else {
         state.new_catalog_name.trim().to_owned()
     };
-    if state.create_catalog(&name) {
+    if state.create_catalog_with_catalog(&name, Some(catalog)) {
         state.new_catalog_name.clear();
         state.new_catalog_prompt_open = false;
     }
@@ -667,7 +1140,7 @@ fn render_catalog_group(ui: &mut Ui, state: &mut StyleManagerState, catalog: &Ca
                 .inner
                 .clicked()
             {
-                let _ = state.delete_active_catalog();
+                let _ = state.delete_active_catalog_with_catalog(Some(catalog));
             }
         });
 
@@ -781,10 +1254,28 @@ fn render_storage_group(
                     catalog
                         .get("dlg-styles-sort-alpha")
                         .unwrap_or("Sort styles alphabetically"),
-                ) && let Some(cat) = state.active_catalog_mut()
-                {
-                    cat.styles.sort_by_key(|a| a.name().to_lowercase());
-                    state.persist_active_catalog();
+                ) {
+                    let prev_sel = state.selected_storage;
+                    if let Some(cat) = state.active_catalog_mut() {
+                        let prev_styles = cat.styles.clone();
+                        let mut order: Vec<usize> = (0..cat.styles.len()).collect();
+                        order.sort_by(|&a, &b| {
+                            cat.styles[a]
+                                .name()
+                                .to_lowercase()
+                                .cmp(&cat.styles[b].name().to_lowercase())
+                        });
+                        let new_sel =
+                            prev_sel.and_then(|sel| order.iter().position(|&orig| orig == sel));
+                        cat.styles = order.iter().map(|&orig| cat.styles[orig].clone()).collect();
+                        if state.try_persist_active_catalog(Some(catalog)).is_err() {
+                            if let Some(cat_mut) = state.active_catalog_mut() {
+                                cat_mut.styles = prev_styles;
+                            }
+                        } else {
+                            state.selected_storage = new_sel;
+                        }
+                    }
                 }
             });
         });
@@ -858,13 +1349,18 @@ fn render_storage_group(
                 let idx = cat.styles.len();
                 cat.styles.push(st.clone());
                 let cat_name = cat.name.clone();
-                state.selected_storage = Some(idx);
-                state.persist_active_catalog();
-                *action = StyleManagerUiAction::OpenStorageStyleEditor {
-                    catalog_name: cat_name,
-                    index: idx,
-                    style: st,
-                };
+                if state.try_persist_active_catalog(Some(catalog)).is_err() {
+                    if let Some(cat_mut) = state.active_catalog_mut() {
+                        let _ = cat_mut.styles.pop();
+                    }
+                } else {
+                    state.selected_storage = Some(idx);
+                    *action = StyleManagerUiAction::OpenStorageStyleEditor {
+                        catalog_name: cat_name,
+                        index: idx,
+                        style: st,
+                    };
+                }
             }
             if ui
                 .add_enabled(
@@ -897,8 +1393,14 @@ fn render_storage_group(
                 let mut cloned = src;
                 cloned.set_name(new_name);
                 cat.styles.push(cloned);
-                state.selected_storage = Some(cat.styles.len() - 1);
-                state.persist_active_catalog();
+                let new_idx = cat.styles.len() - 1;
+                if state.try_persist_active_catalog(Some(catalog)).is_err() {
+                    if let Some(cat_mut) = state.active_catalog_mut() {
+                        let _ = cat_mut.styles.pop();
+                    }
+                } else {
+                    state.selected_storage = Some(new_idx);
+                }
             }
             if ui
                 .add_enabled(
@@ -911,13 +1413,21 @@ fn render_storage_group(
                 && let Some(cat) = state.active_catalog_mut()
                 && i < cat.styles.len()
             {
-                cat.styles.remove(i);
-                state.selected_storage = if cat.styles.is_empty() {
-                    None
+                let removed = cat.styles.remove(i);
+                let prev_sel = state.selected_storage;
+                if state.try_persist_active_catalog(Some(catalog)).is_err() {
+                    if let Some(cat_mut) = state.active_catalog_mut() {
+                        cat_mut.styles.insert(i, removed);
+                    }
+                    state.selected_storage = prev_sel;
                 } else {
-                    Some(i.min(cat.styles.len() - 1))
-                };
-                state.persist_active_catalog();
+                    let new_len = state.active_catalog_ref().map_or(0, |c| c.styles.len());
+                    state.selected_storage = if new_len == 0 {
+                        None
+                    } else {
+                        Some(i.min(new_len - 1))
+                    };
+                }
             }
         });
     });
@@ -978,6 +1488,10 @@ fn render_script_group(
         let mut size_buf = String::new();
         let mut count_buf = String::new();
 
+        let mut clicked_script: Option<usize> = None;
+        let mut double_clicked_script: Option<(usize, String)> = None;
+        let mut hovered_script: Option<usize> = None;
+
         ui.horizontal_top(|ui| {
             ui.allocate_ui(Vec2::new(list_w, list_h), |ui| {
                 ui_theme::sunken_list_frame(ui).show(ui, |ui| {
@@ -992,10 +1506,20 @@ fn render_script_group(
                                     let sel = state.selected_script == Some(i);
                                     let resp = ui.selectable_label(sel, st.name());
                                     if resp.hovered() {
-                                        let used = script
-                                            .events()
-                                            .filter(|ev| ev.style() == st.name())
-                                            .count();
+                                        hovered_script = Some(i);
+                                    }
+                                    if resp.clicked() {
+                                        clicked_script = Some(i);
+                                    }
+                                    if resp.double_clicked() {
+                                        double_clicked_script = Some((i, st.name().to_owned()));
+                                    }
+                                    if hovered_script == Some(i) {
+                                        let used = state.script_style_usage_count(
+                                            script,
+                                            script_styles,
+                                            i,
+                                        );
                                         size_buf.clear();
                                         let _ = write!(size_buf, "{:.0}", st.fontsize());
                                         tip_buf.clear();
@@ -1039,22 +1563,20 @@ fn render_script_group(
                                                 );
                                             }
                                         }
-                                        let _ = resp.clone().on_hover_text(tip_buf.as_str());
-                                    }
-                                    if resp.clicked() {
-                                        state.selected_script = Some(i);
-                                    }
-                                    if resp.double_clicked() {
-                                        state.selected_script = Some(i);
-                                        *action = StyleManagerUiAction::OpenScriptStyleEditor(
-                                            st.name().to_owned(),
-                                        );
+                                        let _ = resp.on_hover_text(tip_buf.as_str());
                                     }
                                 }
                             });
                         });
                 });
             });
+            if let Some(i) = clicked_script {
+                state.selected_script = Some(i);
+            }
+            if let Some((i, name)) = double_clicked_script {
+                state.selected_script = Some(i);
+                *action = StyleManagerUiAction::OpenScriptStyleEditor(name);
+            }
 
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -1130,6 +1652,14 @@ fn render_script_group(
                 ) {
                     match sort_styles(script) {
                         Ok(command) => {
+                            if let Some(sel) = state.selected_script {
+                                let mut order: Vec<usize> = (0..script_styles.len()).collect();
+                                order.sort_by(|&a, &b| {
+                                    cmp_ascii_ci(script_styles[a].name(), script_styles[b].name())
+                                });
+                                state.selected_script = order.iter().position(|&orig| orig == sel);
+                            }
+                            state.script_usage_cache = None;
                             state.status_message = Some(
                                 catalog
                                     .get("dlg-styles-status-sorted")
@@ -1169,17 +1699,25 @@ fn render_script_group(
             {
                 let name = st.name().to_owned();
                 let policy = state.conflict_policy;
+                let prev_styles = state.active_catalog_ref().map(|c| c.styles.clone());
                 if let Some(cat) = state.active_catalog_mut() {
                     let copied = cat.copy_from_script(script, Some(&[name.as_str()]), policy);
                     if copied > 0 {
-                        state.persist_active_catalog();
-                        state.status_message = Some(fmt_catalog_1(
-                            catalog,
-                            "dlg-styles-status-copied-to-storage",
-                            "name",
-                            &name,
-                            &format!("Copied '{name}' to storage."),
-                        ));
+                        if state.try_persist_active_catalog(Some(catalog)).is_err() {
+                            if let Some(prev) = prev_styles
+                                && let Some(cat_mut) = state.active_catalog_mut()
+                            {
+                                cat_mut.styles = prev;
+                            }
+                        } else {
+                            state.status_message = Some(fmt_catalog_1(
+                                catalog,
+                                "dlg-styles-status-copied-to-storage",
+                                "name",
+                                &name,
+                                &format!("Copied '{name}' to storage."),
+                            ));
+                        }
                     } else {
                         state.status_message = Some(fmt_catalog_1(
                             catalog,
@@ -1216,7 +1754,7 @@ fn render_script_group(
                     )
                     .pick_file()
                 {
-                    match state.load_import_script_file(&path) {
+                    match state.load_import_script_file_with_catalog(&path, Some(catalog)) {
                         Ok(_) => state.import_panel.open = true,
                         Err(err) => state.status_message = Some(err),
                     }
@@ -1404,17 +1942,32 @@ pub fn show_styles_manager(
                 {
                     match prepare_delete_style(script, &pending.style_name) {
                         Ok(plan) => {
+                            state.script_usage_cache = None;
                             action = StyleManagerUiAction::CommitScriptEdit {
                                 description: format!("delete style '{}'", pending.style_name),
                                 command: plan.command,
                             };
-                            state.status_message =
-                                Some(format!("Deleted style '{}'", pending.style_name));
+                            state.status_message = Some(fmt_catalog_1(
+                                catalog,
+                                "dlg-styles-status-deleted",
+                                "name",
+                                &pending.style_name,
+                                &format!("Deleted '{}'.", pending.style_name),
+                            ));
                         }
                         Err(err) => {
-                            state.status_message = Some(format!(
-                                "Failed to delete style '{}': {err}",
-                                pending.style_name
+                            let err_str = err.to_string();
+                            state.status_message = Some(fmt_catalog_2_opt(
+                                Some(catalog),
+                                "dlg-styles-status-delete-failed",
+                                "name",
+                                &pending.style_name,
+                                "error",
+                                &err_str,
+                                &format!(
+                                    "Failed to delete style '{}': {err_str}",
+                                    pending.style_name
+                                ),
                             ));
                         }
                     }
@@ -1467,7 +2020,9 @@ pub fn show_styles_manager(
                         .clicked()
                     {
                         let path = PathBuf::from(state.import_panel.source_path.trim());
-                        if let Err(err) = state.load_import_script_file(&path) {
+                        if let Err(err) =
+                            state.load_import_script_file_with_catalog(&path, Some(catalog))
+                        {
                             state.import_panel.status = Some(err);
                         }
                     }
@@ -1498,7 +2053,8 @@ pub fn show_styles_manager(
                                 .unwrap_or("Import Selected"),
                         )
                         .clicked()
-                        && let Some(act) = state.build_import_command(script)
+                        && let Some(act) =
+                            state.build_import_command_with_catalog(script, Some(catalog))
                     {
                         action = act;
                     }
@@ -1562,6 +2118,49 @@ pub fn show_styles_manager(
     }
 
     action
+}
+
+fn tr_opt(catalog: Option<&Catalog>, key: &str, fallback: &str) -> String {
+    catalog
+        .and_then(|c| c.get(key))
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn fmt_catalog_1_opt(
+    catalog: Option<&Catalog>,
+    key: &str,
+    arg_name: &str,
+    arg_val: &str,
+    fallback: &str,
+) -> String {
+    if let Some(cat) = catalog {
+        fmt_catalog_1(cat, key, arg_name, arg_val, fallback)
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn fmt_catalog_2_opt(
+    catalog: Option<&Catalog>,
+    key: &str,
+    arg1_name: &str,
+    arg1_val: &str,
+    arg2_name: &str,
+    arg2_val: &str,
+    fallback: &str,
+) -> String {
+    if let Some(cat) = catalog {
+        let mut out = String::new();
+        if cat.format_into(
+            key,
+            &[(arg1_name, arg1_val), (arg2_name, arg2_val)],
+            &mut out,
+        ) {
+            return out;
+        }
+    }
+    fallback.to_owned()
 }
 
 fn fmt_catalog_1(
@@ -1812,5 +2411,157 @@ mod tests {
         let help_rect = harness.get_by_label("Help").rect();
         assert!(close_rect.is_positive() && help_rect.is_positive());
         assert!(close_rect.max.x < help_rect.min.x);
+    }
+
+    struct TempStorageDir(PathBuf);
+    impl TempStorageDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "hlouis_sm_test_{tag}_{}_{}",
+                std::process::id(),
+                n
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            Self(dir)
+        }
+    }
+    impl Drop for TempStorageDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn create_catalog_rejects_reserved_names_and_propagates_save_errors() {
+        let dir = TempStorageDir::new("catalog_err");
+        let mut st = StyleManagerState::with_storage_dir(dir.0.clone());
+
+        for bad in ["CON", "nul", "Lpt1", "bad.", "a/b", "a..b", ""] {
+            assert!(
+                !st.create_catalog(bad),
+                "reserved or unsafe catalog name {bad:?} must be rejected"
+            );
+            assert!(st.status_message.is_some());
+        }
+
+        // Pre-create a directory at BlockedCat.sty so save_catalog fails on disk write.
+        let blocked_target = dir.0.join("BlockedCat.sty");
+        std::fs::create_dir_all(&blocked_target).expect("create blocking dir");
+        let before_len = st.catalogs.len();
+        assert!(!st.create_catalog("BlockedCat"));
+        assert_eq!(st.catalogs.len(), before_len);
+        assert!(st.status_message.is_some());
+
+        // Make ValidCat.sty unwritable (directory collision after initial load) and verify update fails cleanly.
+        assert!(st.create_catalog("ValidCat"));
+        let valid_file = dir.0.join("ValidCat.sty");
+        std::fs::remove_file(&valid_file).expect("remove sty file");
+        std::fs::create_dir_all(&valid_file).expect("replace with dir");
+        if let Some(c) = st.active_catalog_mut() {
+            c.styles.push(AssStyle::default());
+        }
+        let mut edited = AssStyle::default();
+        edited.set_name("UpdatedStyle");
+        assert!(st.try_update_storage_style("ValidCat", 0, edited).is_err());
+        assert!(st.status_message.is_some());
+    }
+
+    #[test]
+    fn style_manager_rejects_duplicate_names_and_remaps_sort_selection() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Zeta,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: Alpha,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let mut st = StyleManagerState::new_in_memory();
+        let tmpl = script.styles().next().cloned().expect("tmpl");
+        let mut s_z = tmpl.clone();
+        s_z.set_name("Zeta");
+        let mut s_a = tmpl;
+        s_a.set_name("Alpha");
+        if let Some(c) = st.active_catalog_mut() {
+            c.styles = vec![s_z, s_a];
+        }
+
+        // Reject case-insensitive duplicate rename.
+        let active_cat_name = st.active_catalog.clone();
+        let mut dup = st.active_catalog_mut().expect("cat").styles[0].clone();
+        dup.set_name("alpha");
+        assert!(
+            st.try_update_storage_style(&active_cat_name, 0, dup)
+                .is_err()
+        );
+        assert_eq!(
+            st.active_catalog_mut().expect("cat").styles[0].name(),
+            "Zeta"
+        );
+
+        // Sort storage styles and confirm selection tracks "Alpha" from 1 -> 0.
+        st.selected_storage = Some(1);
+        let cat_i18n = Catalog::for_locale(i18n_catalog::Locale::En);
+        let names = ["Zeta", "Alpha"];
+        assert_eq!(
+            next_unique_style_name("Alpha", names.iter().copied()),
+            "Alpha 1"
+        );
+        assert_eq!(
+            next_unique_style_name("*alpha", names.iter().copied()),
+            "*alpha 1"
+        );
+
+        st.selected_script = Some(1); // "Alpha" in script [Zeta, Alpha]
+        let st_rc = Rc::new(RefCell::new(st));
+        let st_ui = Rc::clone(&st_rc);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(720.0, 500.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = st_ui.borrow_mut();
+                let _ = show_styles_manager(ui, &mut g, &script, &cat_i18n);
+            });
+        harness.run();
+        harness
+            .query_all_by_label("Sort styles alphabetically")
+            .next()
+            .expect("storage sort")
+            .click();
+        harness.run();
+        {
+            let mut g = st_rc.borrow_mut();
+            let sel = g.selected_storage.expect("selected storage");
+            assert_eq!(
+                g.active_catalog_mut().expect("cat").styles[sel].name(),
+                "Alpha"
+            );
+        }
+    }
+
+    #[test]
+    fn script_style_usage_count_handles_asterisk_inline_reset_and_caches() {
+        let script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Title,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: nd2,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:02.00,Title,,0,0,0,,Direct\n\
+             Dialogue: 0,0:00:02.00,0:00:04.00,*Title,,0,0,0,,Starred\n\
+             Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\rTitle}Reset inline\n\
+             Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,{\\rnd2}Randomize angle\n",
+        )
+        .value;
+        let styles: Vec<&AssStyle> = script.styles().collect();
+        let mut st = StyleManagerState::new_in_memory();
+        assert_eq!(st.script_style_usage_count(&script, &styles, 0), 3);
+        // Repeat lookup hits cache cleanly.
+        assert_eq!(st.script_style_usage_count(&script, &styles, 0), 3);
+        assert_eq!(st.script_style_usage_count(&script, &styles, 1), 0);
     }
 }

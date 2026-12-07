@@ -2147,3 +2147,192 @@ fn aqua_splash_grid_uses_palette_selection_header_and_contrast_safe_text() {
         "light grid selection bg must pair with dark text_primary, not light selection_text"
     );
 }
+
+#[test]
+fn dark_theme_custom_header_and_line_num_overrides_maintain_wcag_aa_contrast() {
+    let script = sample_script(2);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    for (hdr_bg, num_bg) in [
+        (
+            Color32::from_rgb(0xD8, 0xE8, 0xF8),
+            Color32::from_rgb(0xDC, 0xEC, 0xD2),
+        ),
+        (
+            Color32::from_rgb(0x18, 0x20, 0x2C),
+            Color32::from_rgb(0x14, 0x1A, 0x24),
+        ),
+    ] {
+        let hdr_ink = contrast_ink_for_fill(hdr_bg, &pal);
+        let num_ink = contrast_ink_for_fill(num_bg, &pal);
+        assert!(
+            theme::contrast(
+                theme::Rgba8::rgb(hdr_bg.r(), hdr_bg.g(), hdr_bg.b()),
+                theme::Rgba8::rgb(hdr_ink.r(), hdr_ink.g(), hdr_ink.b()),
+            ) >= 4.5
+        );
+        assert!(
+            theme::contrast(
+                theme::Rgba8::rgb(num_bg.r(), num_bg.g(), num_bg.b()),
+                theme::Rgba8::rgb(num_ink.r(), num_ink.g(), num_ink.b()),
+            ) >= 4.5
+        );
+
+        let mut state = SubtitleGridState {
+            classic_light_colors: false,
+            header_bg_override: Some(hdr_bg),
+            line_num_bg_override: Some(num_bg),
+            ..Default::default()
+        };
+        state.sync_from_script(&script);
+        state.model.set_selection(Some(0), &[0]);
+        let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+        let mut stack: Vec<&Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
+        let mut checked_hdr_text = false;
+        let mut checked_num_text = false;
+        while let Some(shape) = stack.pop() {
+            match shape {
+                Shape::Text(t) if t.galley.text() == "#" => {
+                    let fg = t.override_text_color.unwrap_or(t.fallback_color);
+                    let c = theme::contrast(
+                        theme::Rgba8::rgb(hdr_bg.r(), hdr_bg.g(), hdr_bg.b()),
+                        theme::Rgba8::rgb(fg.r(), fg.g(), fg.b()),
+                    );
+                    assert!(
+                        c >= 4.5,
+                        "header '#' contrast too low: {c:.2} on {hdr_bg:?}"
+                    );
+                    checked_hdr_text = true;
+                }
+                Shape::Text(t) if t.galley.text() == "2" => {
+                    let fg = t.override_text_color.unwrap_or(t.fallback_color);
+                    let c = theme::contrast(
+                        theme::Rgba8::rgb(num_bg.r(), num_bg.g(), num_bg.b()),
+                        theme::Rgba8::rgb(fg.r(), fg.g(), fg.b()),
+                    );
+                    assert!(
+                        c >= 4.5,
+                        "line number '2' contrast too low: {c:.2} on {num_bg:?}"
+                    );
+                    checked_num_text = true;
+                }
+                Shape::Vec(v) => stack.extend(v.iter()),
+                _ => {}
+            }
+        }
+        assert!(checked_hdr_text && checked_num_text);
+    }
+}
+
+#[test]
+fn selected_and_active_second_sub_column_contrast_across_all_themes() {
+    let script = sample_script(2);
+    let mut second_script = ScriptFile::new_default();
+    let sec = second_script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(120), "Matched Sec"),
+    );
+    let second_doc = second_sub::SecondSubController::from_script(
+        second_script,
+        None,
+        second_sub::SecondSubFormat::Ass,
+    );
+
+    let themes = [
+        ThemeSpec::Light,
+        ThemeSpec::Dark,
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Light,
+            strength: 60,
+        },
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 60,
+        },
+        ThemeSpec::AquaSplash,
+    ];
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(920.0, 220.0));
+
+    for spec in themes {
+        let pal = theme::palette(spec);
+        for row_bg in [pal.grid_active_bg, pal.grid_selected_bg] {
+            let row_c32 = rgba(row_bg);
+            for matched in [true, false] {
+                let fg = contrast_second_sub_col(row_c32, matched, &pal);
+                let c = theme::contrast(row_bg, theme::Rgba8::rgb(fg.r(), fg.g(), fg.b()));
+                assert!(
+                    c >= 4.5,
+                    "Second-sub contrast failed on {spec:?} matched={matched}: {c:.2}"
+                );
+            }
+        }
+
+        let mut state = SubtitleGridState {
+            classic_light_colors: false,
+            ..Default::default()
+        };
+        state.model.columns.second = true;
+        state.sync_from_script(&script);
+        state.model.set_selection(Some(0), &[0, 1]);
+        let run_sec_frame = |st: &mut SubtitleGridState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = show_subtitle_grid_with_second_sub(
+                            ui,
+                            &script,
+                            st,
+                            None,
+                            Some(&second_doc),
+                            &pal,
+                            &cat,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let _ = run_sec_frame(&mut state);
+        let out = run_sec_frame(&mut state);
+
+        let mut matched_fg = None;
+        let mut stack: Vec<&Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
+        while let Some(shape) = stack.pop() {
+            match shape {
+                Shape::Text(t) if t.galley.text() == "Matched Sec" => {
+                    matched_fg = Some(t.override_text_color.unwrap_or(t.fallback_color));
+                }
+                Shape::Vec(v) => stack.extend(v.iter()),
+                _ => {}
+            }
+        }
+        let fg = matched_fg.expect("Matched Sec rendered");
+        let c = theme::contrast(
+            pal.grid_active_bg,
+            theme::Rgba8::rgb(fg.r(), fg.g(), fg.b()),
+        );
+        assert!(
+            c >= 4.5,
+            "Rendered Second-sub text on active row failed 4.5:1 on {spec:?}: {c:.2}"
+        );
+    }
+}
