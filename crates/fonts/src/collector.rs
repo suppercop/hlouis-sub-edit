@@ -348,36 +348,69 @@ fn create_atomic_temp_file(
 fn dedup_target_filenames(
     source_files: &[PathBuf],
 ) -> Result<Vec<(PathBuf, String)>, FontsCollectorError> {
-    let mut used_lower = HashSet::with_capacity(source_files.len());
-    let mut out = Vec::with_capacity(source_files.len());
-    for src in source_files {
+    dedup_target_filenames_for_dest(source_files, None)
+}
+
+fn assign_dedup_filename(orig: String, used_lower: &mut HashSet<String>) -> String {
+    if used_lower.insert(orig.to_lowercase()) {
+        return orig;
+    }
+    let (stem, ext) = match orig.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (orig.as_str(), None),
+    };
+    let mut n = 1usize;
+    loop {
+        let cand = match ext {
+            Some(e) => format!("{stem}_{n}.{e}"),
+            None => format!("{orig}_{n}"),
+        };
+        if used_lower.insert(cand.to_lowercase()) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn dedup_target_filenames_for_dest(
+    source_files: &[PathBuf],
+    dest_dir: Option<&Path>,
+) -> Result<Vec<(PathBuf, String)>, FontsCollectorError> {
+    let canon_dest = dest_dir.and_then(canonical_dir_or_dot);
+    let mut in_dest = vec![false; source_files.len()];
+    let mut names = Vec::with_capacity(source_files.len());
+    for (idx, src) in source_files.iter().enumerate() {
         let orig = src
             .file_name()
             .ok_or_else(|| FontsCollectorError::InvalidFontPath { path: src.clone() })?
             .to_string_lossy()
             .into_owned();
-        let chosen = if used_lower.insert(orig.to_lowercase()) {
-            orig
-        } else {
-            let (stem, ext) = match orig.rsplit_once('.') {
-                Some((s, e)) if !s.is_empty() => (s, Some(e)),
-                _ => (orig.as_str(), None),
-            };
-            let mut n = 1usize;
-            loop {
-                let cand = match ext {
-                    Some(e) => format!("{stem}_{n}.{e}"),
-                    None => format!("{orig}_{n}"),
-                };
-                if used_lower.insert(cand.to_lowercase()) {
-                    break cand;
-                }
-                n += 1;
-            }
-        };
-        out.push((src.clone(), chosen));
+        names.push(orig);
+        if let Some(ref dest_canon) = canon_dest
+            && let Some(parent_canon) = src.parent().and_then(canonical_dir_or_dot)
+            && parent_canon == *dest_canon
+        {
+            in_dest[idx] = true;
+        }
     }
-    Ok(out)
+
+    let mut used_lower = HashSet::with_capacity(source_files.len());
+    let mut assigned = vec![String::new(); source_files.len()];
+    // Pass 1: reserve names for files already living inside `dest_dir` so earlier colliding
+    // source paths from other folders never overwrite them.
+    for (idx, orig) in names.iter().enumerate() {
+        if in_dest[idx] {
+            assigned[idx] = assign_dedup_filename(orig.clone(), &mut used_lower);
+        }
+    }
+    // Pass 2: assign names for all remaining source files.
+    for (idx, orig) in names.into_iter().enumerate() {
+        if !in_dest[idx] {
+            assigned[idx] = assign_dedup_filename(orig, &mut used_lower);
+        }
+    }
+
+    Ok(source_files.iter().cloned().zip(assigned).collect())
 }
 
 fn canonical_dir_or_dot(path: &Path) -> Option<PathBuf> {
@@ -465,7 +498,7 @@ fn copy_font_files_to_dir(
         path: dest_dir.to_path_buf(),
         source,
     })?;
-    let planned = dedup_target_filenames(source_files)?;
+    let planned = dedup_target_filenames_for_dest(source_files, Some(dest_dir))?;
     let mut copied = Vec::with_capacity(planned.len());
     for (src, fname) in planned {
         let target = dest_dir.join(&fname);
@@ -516,6 +549,12 @@ fn create_file_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+fn unique_temp_path(dir: &Path, tag: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{tag}.{pid}.{seq}.tmp"))
+}
+
 fn symlink_font_files_to_dir(
     source_files: &[PathBuf],
     dest_dir: &Path,
@@ -526,7 +565,7 @@ fn symlink_font_files_to_dir(
         path: dest_dir.to_path_buf(),
         source,
     })?;
-    let planned = dedup_target_filenames(source_files)?;
+    let planned = dedup_target_filenames_for_dest(source_files, Some(dest_dir))?;
     let mut collected = Vec::with_capacity(planned.len());
     for (src, fname) in planned {
         let target = dest_dir.join(&fname);
@@ -546,8 +585,21 @@ fn symlink_font_files_to_dir(
             collected.push(target);
             continue;
         }
-        let _ = fs::remove_file(&target);
-        if create_file_symlink(&src, &target).is_ok() {
+        let tmp_link = unique_temp_path(dest_dir, "font_sym");
+        let symlink_replaced = if create_file_symlink(&src, &tmp_link).is_ok() {
+            let mut guard = TempFileGuard {
+                path: Some(tmp_link.clone()),
+            };
+            if fs::rename(&tmp_link, &target).is_ok() {
+                guard.path = None;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if symlink_replaced {
             let msg = if vi {
                 format!("Đã tạo liên kết '{fname}' tới '{}'.", target.display())
             } else {
@@ -1424,5 +1476,53 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
         assert_eq!(plan[2].1, "ÜNICODE_2.ttf");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn w14_dest_dir_resident_font_is_never_overwritten_by_earlier_colliding_source() {
+        for (tag, action) in [
+            ("copy", CollectorAction::CopyToFolder),
+            ("symlink", CollectorAction::SymlinkToFolder),
+        ] {
+            let base = temp_collector_dir(&format!("w14_dest_prio_{tag}"));
+            let dir_a = base.join("dir_a");
+            let dir_b = base.join("dir_b");
+            fs::create_dir_all(&dir_a).expect("mkdir dir_a");
+            fs::create_dir_all(&dir_b).expect("mkdir dir_b");
+
+            let in_a = dir_a.join("Test.ttf");
+            let in_b = dir_b.join("Test.ttf");
+            fs::write(&in_a, b"ORIGINAL-FONT-IN-DEST-DIR").expect("write dir_a/Test.ttf");
+            fs::write(&in_b, b"EXTERNAL-COLLIDING-FONT-IN-DIR-B").expect("write dir_b/Test.ttf");
+
+            let script = parse_ass(
+                "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: First,FontB,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\nStyle: Second,FontA,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,First,,0,0,0,,B\nDialogue: 0,0:00:01.00,0:00:02.00,Second,,0,0,0,,A\n",
+            )
+            .value;
+
+            let mut provider = MockFontFileProvider::default();
+            // Register FontB first so `resolve_source_font_files` yields `[dir_b/Test.ttf, dir_a/Test.ttf]`.
+            provider.add_full_font(FontSpec::new("FontB", WEIGHT_NORMAL, false), vec![in_b]);
+            provider.add_full_font(
+                FontSpec::new("FontA", WEIGHT_NORMAL, false),
+                vec![in_a.clone()],
+            );
+
+            let res = run_fonts_collector(&script, &provider, action, Some(&dir_a), None)
+                .expect("collect into dir_a");
+            assert_eq!(res.collected_files.len(), 2);
+            assert_eq!(
+                fs::read(dir_a.join("Test.ttf")).expect("read dir_a/Test.ttf"),
+                b"ORIGINAL-FONT-IN-DEST-DIR",
+                "{tag}: existing font in dest_dir must never be overwritten"
+            );
+            assert_eq!(
+                fs::read(dir_a.join("Test_1.ttf")).expect("read dir_a/Test_1.ttf"),
+                b"EXTERNAL-COLLIDING-FONT-IN-DIR-B",
+                "{tag}: colliding external font must be renamed to Test_1.ttf"
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

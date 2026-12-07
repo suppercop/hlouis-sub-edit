@@ -29,7 +29,18 @@ fn is_valid_release_html_url(url: &str) -> bool {
     let Some(rest) = url.as_bytes().strip_prefix(ALLOWED_RELEASE_URL_PREFIX) else {
         return false;
     };
-    let (chunks, rem) = rest.as_chunks::<8>();
+    let Some(after_rel) = rest.strip_prefix(b"releases/") else {
+        return false;
+    };
+    if after_rel.is_empty()
+        || after_rel.windows(2).any(|w| w == b"..")
+        || after_rel
+            .iter()
+            .any(|&b| matches!(b, b'?' | b'#' | b'@' | b'\\'))
+    {
+        return false;
+    }
+    let (chunks, rem) = after_rel.as_chunks::<8>();
     for chunk in chunks {
         let w = u64::from_le_bytes(*chunk);
         let ctrl_or_space = w.wrapping_sub(LE_SPACE) & !w & HI;
@@ -629,6 +640,10 @@ pub fn check_for_updates_semver(
             current: current.core,
         });
     }
+    let tag_name = raw
+        .get(spans.tag_name.0..spans.tag_name.1)
+        .unwrap_or("")
+        .to_owned();
     let name = spans
         .name
         .and_then(|(s, e)| raw.get(s..e))
@@ -638,15 +653,14 @@ pub fn check_for_updates_semver(
         .and_then(|(s, e)| raw.get(s..e))
         .filter(|url| is_valid_release_html_url(url))
         .map_or_else(String::new, str::to_owned);
-    let body = spans
-        .body
-        .and_then(|(s, e)| raw.get(s..e))
-        .map_or_else(String::new, str::to_owned);
     let published_at = spans
         .published_at
         .and_then(|(s, e)| raw.get(s..e))
         .map_or_else(String::new, str::to_owned);
-    let tag_name = take_span_reusing(raw, spans.tag_name);
+    let body = match spans.body {
+        Some(span) => take_span_reusing(raw, span),
+        None => String::new(),
+    };
     Ok(UpdateStatus::UpdateAvailable {
         current: current.core,
         latest: ReleaseInfo {
@@ -937,8 +951,9 @@ mod tests {
             "https://github.com/other/repo/releases/tag/v1.0.0",
             "https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0 bad",
         ] {
+            let escaped = bad_url.replace('\\', "\\\\");
             let mock = MockTransport {
-                response: Ok(format!(r#"{{"tag_name":"v1.0.0","html_url":"{bad_url}"}}"#)),
+                response: Ok(format!(r#"{{"tag_name":"v1.0.0","html_url":"{escaped}"}}"#)),
             };
             let status = check_for_updates(cur, true, DEFAULT_TIMEOUT, &mock).expect("ok");
             match status {
@@ -1041,6 +1056,67 @@ mod tests {
             )
             .expect_err("bad JSON must error");
             assert!(matches!(err, UpdateError::InvalidPayload(_)));
+        }
+    }
+
+    #[test]
+    fn w14_rejects_release_url_traversal_and_reuses_raw_buffer_for_body() {
+        let cur = SemVer::parse("0.2.0").expect("cur");
+        for bad_url in [
+            "https://github.com/suppercop/hlouis-sub-edit/../../evil/repo",
+            "https://github.com/suppercop/hlouis-sub-edit/releases/../evil",
+            "https://github.com/suppercop/hlouis-sub-edit/issues/96",
+            "https://github.com/suppercop/hlouis-sub-edit/releases/",
+            "https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0?redirect=evil",
+            "https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0#frag",
+            "https://github.com/suppercop/hlouis-sub-edit/releases/tag/user@evil.com",
+            r"https://github.com/suppercop/hlouis-sub-edit/releases/tag\..\..\evil",
+        ] {
+            assert!(
+                !is_valid_release_html_url(bad_url),
+                "expected traversal/non-release url rejected: {bad_url}"
+            );
+            let escaped = bad_url.replace('\\', "\\\\");
+            let mock = MockTransport {
+                response: Ok(format!(r#"{{"tag_name":"v1.0.0","html_url":"{escaped}"}}"#)),
+            };
+            let st = check_for_updates(cur, true, DEFAULT_TIMEOUT, &mock).expect("ok");
+            match st {
+                UpdateStatus::UpdateAvailable { latest, .. } => {
+                    assert!(
+                        latest.html_url.is_empty(),
+                        "url must be stripped: {bad_url}"
+                    );
+                }
+                UpdateStatus::UpToDate { .. } => panic!("expected UpdateAvailable"),
+            }
+        }
+
+        // Verify `raw` buffer (64 KiB) is reused for `body` instead of pinning capacity in `tag_name`.
+        let big_body = "x".repeat(64 * 1024);
+        let payload = format!(
+            r#"{{"tag_name":"v1.0.0","html_url":"https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0","body":"{big_body}"}}"#
+        );
+        let st = check_for_updates(
+            cur,
+            true,
+            DEFAULT_TIMEOUT,
+            &MockTransport {
+                response: Ok(payload),
+            },
+        )
+        .expect("ok");
+        match st {
+            UpdateStatus::UpdateAvailable { latest, .. } => {
+                assert_eq!(latest.tag_name, "v1.0.0");
+                assert!(
+                    latest.tag_name.capacity() < 256,
+                    "tag_name must not retain large JSON buffer capacity (got {})",
+                    latest.tag_name.capacity()
+                );
+                assert_eq!(latest.body.len(), 64 * 1024);
+            }
+            UpdateStatus::UpToDate { .. } => panic!("expected UpdateAvailable"),
         }
     }
 }
