@@ -551,6 +551,18 @@ impl DocumentController {
         self.notify(CommitType::SELECTION, false);
     }
 
+    /// Selects every row in `0..event_count` in O(N) without sorting overhead, preserving the
+    /// current active line (clamped to valid bounds, or `Some(0)` when non-empty).
+    pub fn select_all_rows(&mut self) {
+        let count = self
+            .script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        let active = (count > 0).then(|| self.active_line.map_or(0, |a| a.min(count - 1)));
+        let all: Vec<usize> = (0..count).collect();
+        self.set_selection_presorted(active, all);
+    }
+
     /// Updates active line and selection set, flushing any pending amend on a different line.
     ///
     /// If flushing an orphaned amend buffer fails, the error is logged and stored for inspection
@@ -1935,5 +1947,11 @@ mod tests {
         );
         assert_eq!(doc.encoding(), "Shift_JIS");
         assert_eq!(doc.last_load_warnings().len(), 1);
+
+        // 6. #131-ui: select_all_rows selects 0..count presorted while preserving active_line.
+        doc.set_selection_presorted(Some(3), vec![3]);
+        doc.select_all_rows();
+        assert_eq!(doc.active_line(), Some(3));
+        assert_eq!(doc.selection(), &[0, 1, 2, 3, 4]);
     }
 }

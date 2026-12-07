@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ass_core::ScriptFile;
 use thiserror::Error;
@@ -69,6 +69,13 @@ pub enum FontsCollectorError {
         #[source]
         source: std::io::Error,
     },
+    #[error("fonts collection was cancelled")]
+    Cancelled,
+}
+
+#[inline]
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
 /// Result of running [`run_fonts_collector`].
@@ -493,7 +500,11 @@ fn copy_font_files_to_dir(
     dest_dir: &Path,
     log: &mut Vec<CollectorLogEntry>,
     vi: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<PathBuf>, FontsCollectorError> {
+    if is_cancelled(cancel) {
+        return Err(FontsCollectorError::Cancelled);
+    }
     fs::create_dir_all(dest_dir).map_err(|source| FontsCollectorError::Io {
         path: dest_dir.to_path_buf(),
         source,
@@ -501,6 +512,9 @@ fn copy_font_files_to_dir(
     let planned = dedup_target_filenames_for_dest(source_files, Some(dest_dir))?;
     let mut copied = Vec::with_capacity(planned.len());
     for (src, fname) in planned {
+        if is_cancelled(cancel) {
+            return Err(FontsCollectorError::Cancelled);
+        }
         let target = dest_dir.join(&fname);
         if same_existing_file(&src, &target) {
             let msg = if vi {
@@ -560,7 +574,11 @@ fn symlink_font_files_to_dir(
     dest_dir: &Path,
     log: &mut Vec<CollectorLogEntry>,
     vi: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<PathBuf>, FontsCollectorError> {
+    if is_cancelled(cancel) {
+        return Err(FontsCollectorError::Cancelled);
+    }
     fs::create_dir_all(dest_dir).map_err(|source| FontsCollectorError::Io {
         path: dest_dir.to_path_buf(),
         source,
@@ -568,6 +586,9 @@ fn symlink_font_files_to_dir(
     let planned = dedup_target_filenames_for_dest(source_files, Some(dest_dir))?;
     let mut collected = Vec::with_capacity(planned.len());
     for (src, fname) in planned {
+        if is_cancelled(cancel) {
+            return Err(FontsCollectorError::Cancelled);
+        }
         let target = dest_dir.join(&fname);
         if same_existing_file(&src, &target) {
             let msg = if vi {
@@ -699,6 +720,7 @@ fn stream_zip_store_entry(
     state: &mut ZipStreamState<'_>,
     src: &Path,
     name: &str,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), FontsCollectorError> {
     use std::io::{Seek as _, SeekFrom};
 
@@ -744,6 +766,9 @@ fn stream_zip_store_entry(
     let mut crc = 0u32;
     let mut data_len_u64: u64 = 0;
     loop {
+        if is_cancelled(cancel) {
+            return Err(FontsCollectorError::Cancelled);
+        }
         let n = reader
             .read(state.chunk_buf)
             .map_err(|source| FontsCollectorError::Io {
@@ -833,7 +858,11 @@ fn append_zip_central_directory_entry(
 fn write_store_zip_streaming(
     zip_dest: &Path,
     planned: &[(PathBuf, String)],
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), FontsCollectorError> {
+    if is_cancelled(cancel) {
+        return Err(FontsCollectorError::Cancelled);
+    }
     let parent_dir = zip_dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -859,7 +888,10 @@ fn write_store_zip_streaming(
             chunk_buf: &mut chunk_buf,
         };
         for (src, name) in planned {
-            stream_zip_store_entry(&mut state, src, name)?;
+            if is_cancelled(cancel) {
+                return Err(FontsCollectorError::Cancelled);
+            }
+            stream_zip_store_entry(&mut state, src, name, cancel)?;
         }
     }
 
@@ -912,10 +944,14 @@ fn write_store_zip_streaming(
 
 fn read_font_entries(
     source_files: &[PathBuf],
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<(String, Vec<u8>)>, FontsCollectorError> {
     let planned = dedup_target_filenames(source_files)?;
     let mut entries = Vec::with_capacity(planned.len());
     for (src, name) in planned {
+        if is_cancelled(cancel) {
+            return Err(FontsCollectorError::Cancelled);
+        }
         let bytes =
             fs::read(&src).map_err(|source| FontsCollectorError::Io { path: src, source })?;
         entries.push((name, bytes));
@@ -964,6 +1000,34 @@ pub fn run_fonts_collector_localized(
     script_path: Option<&Path>,
     vi: bool,
 ) -> Result<CollectorResult, FontsCollectorError> {
+    run_fonts_collector_localized_cancellable(
+        script,
+        provider,
+        action,
+        destination,
+        script_path,
+        vi,
+        None,
+    )
+}
+
+/// Cancellable variant of [`run_fonts_collector_localized`] polling `cancel` before font lookup
+/// and across every filesystem/ZIP/attachment step.
+///
+/// # Errors
+/// Returns [`FontsCollectorError::Cancelled`] when cancelled via `cancel`, or any collector error.
+pub fn run_fonts_collector_localized_cancellable(
+    script: &ScriptFile,
+    provider: &dyn FontFileProvider,
+    action: CollectorAction,
+    destination: Option<&Path>,
+    script_path: Option<&Path>,
+    vi: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<CollectorResult, FontsCollectorError> {
+    if is_cancelled(cancel) {
+        return Err(FontsCollectorError::Cancelled);
+    }
     match action {
         CollectorAction::CheckOnly | CollectorAction::AttachToSubtitles => {}
         CollectorAction::CopyToFolder
@@ -981,8 +1045,14 @@ pub fn run_fonts_collector_localized(
     }
 
     let report = check_fonts(script, provider);
+    if is_cancelled(cancel) {
+        return Err(FontsCollectorError::Cancelled);
+    }
     let mut log = build_collector_diagnostics(&report, vi);
     let source_files = resolve_source_font_files(&report, provider, action, &mut log, vi);
+    if is_cancelled(cancel) {
+        return Err(FontsCollectorError::Cancelled);
+    }
     let mut collected_files = Vec::new();
     let mut attached_fonts = Vec::new();
     let mut zip_path = None;
@@ -991,11 +1061,13 @@ pub fn run_fonts_collector_localized(
         CollectorAction::CheckOnly => {}
         CollectorAction::CopyToFolder => {
             let dest_dir = destination.ok_or(FontsCollectorError::MissingDestination)?;
-            collected_files = copy_font_files_to_dir(&source_files, dest_dir, &mut log, vi)?;
+            collected_files =
+                copy_font_files_to_dir(&source_files, dest_dir, &mut log, vi, cancel)?;
         }
         CollectorAction::SymlinkToFolder => {
             let dest_dir = destination.ok_or(FontsCollectorError::MissingDestination)?;
-            collected_files = symlink_font_files_to_dir(&source_files, dest_dir, &mut log, vi)?;
+            collected_files =
+                symlink_font_files_to_dir(&source_files, dest_dir, &mut log, vi, cancel)?;
         }
         CollectorAction::CopyToScriptFolder => {
             let sp = script_path.ok_or(FontsCollectorError::ScriptNotSaved)?;
@@ -1003,7 +1075,8 @@ pub fn run_fonts_collector_localized(
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            collected_files = copy_font_files_to_dir(&source_files, dest_dir, &mut log, vi)?;
+            collected_files =
+                copy_font_files_to_dir(&source_files, dest_dir, &mut log, vi, cancel)?;
         }
         CollectorAction::CopyToZip => {
             let dest = destination.ok_or(FontsCollectorError::MissingDestination)?;
@@ -1013,7 +1086,7 @@ pub fn run_fonts_collector_localized(
                 dest.to_path_buf()
             };
             let planned = dedup_target_filenames(&source_files)?;
-            write_store_zip_streaming(&archive_path, &planned)?;
+            write_store_zip_streaming(&archive_path, &planned, cancel)?;
             for (_, name) in &planned {
                 let msg = if vi {
                     format!("Đã thêm '{name}' vào '{}'.", archive_path.display())
@@ -1026,7 +1099,7 @@ pub fn run_fonts_collector_localized(
             zip_path = Some(archive_path);
         }
         CollectorAction::AttachToSubtitles => {
-            let entries = read_font_entries(&source_files)?;
+            let entries = read_font_entries(&source_files, cancel)?;
             for (name, bytes) in &entries {
                 let msg = if vi {
                     format!(
@@ -1060,7 +1133,7 @@ mod tests {
     use super::*;
     use crate::{WEIGHT_BOLD, WEIGHT_NORMAL};
     use ass_core::parse_ass;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     static COLLECTOR_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1524,5 +1597,37 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello {\\fnRoboto\\b1}Tiếng 
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn w14_6b_ui_152_fonts_collector_cancellable_stops_cleanly() {
+        let base = temp_collector_dir("w14_cancel");
+        let font_file = base.join("Font.ttf");
+        fs::write(&font_file, b"FONTBYTES").expect("write font");
+        let script = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,TestFont,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi\n",
+        )
+        .value;
+        let mut provider = MockFontFileProvider::default();
+        provider.add_full_font(
+            FontSpec::new("TestFont", WEIGHT_NORMAL, false),
+            vec![font_file],
+        );
+
+        let cancel = AtomicBool::new(true);
+        let zip_dest = base.join("out.zip");
+        let err = run_fonts_collector_localized_cancellable(
+            &script,
+            &provider,
+            CollectorAction::CopyToZip,
+            Some(&zip_dest),
+            None,
+            false,
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FontsCollectorError::Cancelled));
+        assert!(!zip_dest.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

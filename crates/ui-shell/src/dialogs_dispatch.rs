@@ -75,8 +75,25 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn format_catalog(
+        &self,
+        key: &str,
+        args: &[(&str, &str)],
+        fallback: impl FnOnce() -> String,
+    ) -> String {
+        let mut msg = String::new();
+        if self.catalog.format_into(key, args, &mut msg) {
+            msg
+        } else {
+            fallback()
+        }
+    }
+
     pub(crate) fn record_dialog_error(&mut self, msg: String) {
         self.status_message.clone_from(&msg);
+        if self.dialogs.open == Some(ActiveDialog::SvgImport) {
+            self.dialogs.svg_import.status_msg = Some(msg.clone());
+        }
         self.pending_error = Some(msg);
     }
 
@@ -91,7 +108,13 @@ impl AppShell {
                     self.doc
                         .commit(description, command, document::CommitType::STYLES)
                 {
-                    self.record_dialog_error(format!("Style update failed: {err}"));
+                    let err_s = err.to_string();
+                    let msg = self.format_catalog(
+                        "err-style-update-failed",
+                        &[("error", &err_s)],
+                        || format!("Style update failed: {err_s}"),
+                    );
+                    self.record_dialog_error(msg);
                 } else {
                     let prev_active = self.doc.active_line();
                     let prev_sel = self.doc.selection().to_vec();
@@ -100,7 +123,7 @@ impl AppShell {
                         .model
                         .set_folds(ass_core::extract_folds(self.doc.script()));
                     self.grid.model.set_selection(prev_active, &prev_sel);
-                    self.editbox.active_line = None;
+                    self.editbox.invalidate_cache();
                     self.second_sub_ui.styles_need_second_sync = true;
                     self.sync_script_style_names();
                     self.pending_error = None;
@@ -145,8 +168,14 @@ impl AppShell {
                     self.doc
                         .commit(description, command, document::CommitType::STYLES)
                 {
-                    self.style_editor.error_message = Some(err.to_string());
-                    self.record_dialog_error(format!("Style update failed: {err}"));
+                    let err_s = err.to_string();
+                    self.style_editor.error_message = Some(err_s.clone());
+                    let msg = self.format_catalog(
+                        "err-style-update-failed",
+                        &[("error", &err_s)],
+                        || format!("Style update failed: {err_s}"),
+                    );
+                    self.record_dialog_error(msg);
                 } else {
                     let prev_active = self.doc.active_line();
                     let prev_sel = self.doc.selection().to_vec();
@@ -155,11 +184,15 @@ impl AppShell {
                         .model
                         .set_folds(ass_core::extract_folds(self.doc.script()));
                     self.grid.model.set_selection(prev_active, &prev_sel);
-                    self.editbox.active_line = None;
+                    self.editbox.invalidate_cache();
                     self.second_sub_ui.styles_need_second_sync = true;
                     self.sync_script_style_names();
                     self.pending_error = None;
-                    self.status_message = format!("Updated style '{updated_name}'");
+                    self.status_message = self.format_catalog(
+                        "status-updated-style",
+                        &[("name", &updated_name)],
+                        || format!("Updated style '{updated_name}'"),
+                    );
                     if close {
                         self.dialogs.open = if self.style_editor.return_to_manager {
                             Some(ActiveDialog::StyleManager)
@@ -176,11 +209,31 @@ impl AppShell {
                 close,
             } => {
                 let name = style.name().to_owned();
-                self.style_manager
-                    .update_storage_style(&catalog_name, index, style);
-                self.status_message = format!("Updated storage style '{name}'");
-                if close {
-                    self.dialogs.open = Some(ActiveDialog::StyleManager);
+                match self
+                    .style_manager
+                    .try_update_storage_style(&catalog_name, index, style)
+                {
+                    Ok(()) => {
+                        self.style_editor.error_message = None;
+                        self.pending_error = None;
+                        self.status_message = self.format_catalog(
+                            "status-updated-storage-style",
+                            &[("name", &name)],
+                            || format!("Updated storage style '{name}'"),
+                        );
+                        if close {
+                            self.dialogs.open = Some(ActiveDialog::StyleManager);
+                        }
+                    }
+                    Err(err) => {
+                        self.style_editor.error_message = Some(err.clone());
+                        let msg = self.format_catalog(
+                            "err-style-update-failed",
+                            &[("error", &err)],
+                            || format!("Style update failed: {err}"),
+                        );
+                        self.record_dialog_error(msg);
+                    }
                 }
             }
             StyleEditorAction::Cancel => {
@@ -294,7 +347,7 @@ impl AppShell {
             &FontsCheckAction::JumpToLine(idx) => {
                 self.doc.set_selection(Some(idx), &[idx]);
                 self.grid.model.set_selection(Some(idx), &[idx]);
-                self.editbox.active_line = None;
+                self.editbox.invalidate_cache();
                 self.grid.scroll_to_active();
                 let line_str = (idx + 1).to_string();
                 let mut msg = String::new();
@@ -328,7 +381,14 @@ impl AppShell {
             FontsCheckAction::Help => {
                 self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::FontsCollector));
             }
-            FontsCheckAction::Close => self.dialogs.open = None,
+            FontsCheckAction::Close => {
+                if self.fonts_check.running {
+                    self.fonts_check.cancel_requested = true;
+                    self.pending_commands
+                        .push("file/fonts_collector/cancel".to_owned());
+                }
+                self.dialogs.open = None;
+            }
         }
         match enc {
             ChooseEncodingAction::None => {}
@@ -359,8 +419,15 @@ impl AppShell {
                 reverse,
                 selected_only,
             } => {
-                if self.second_sub_ui.open && self.second_sub_ui.editable {
+                if self.hosted_by_app_core {
+                    self.pending_sort_request =
+                        Some((key, reverse, selected_only, self.sort_targets_second));
+                    self.pending_commands.push("dialog/sort/apply".to_owned());
+                    return;
+                }
+                if self.sort_targets_second {
                     self.second_sub_ui.pending_second_sort = Some((key, reverse, selected_only));
+                    self.sort_targets_second = false;
                     self.dialogs.open = None;
                     return;
                 }
@@ -378,14 +445,11 @@ impl AppShell {
                                 .commit("sort lines", cmd, document::CommitType::ORDER)
                         {
                             let err_str = err.to_string();
-                            let mut msg = String::new();
-                            if !self.catalog.format_into(
+                            let msg = self.format_catalog(
                                 "err-sort-failed",
                                 &[("error", &err_str)],
-                                &mut msg,
-                            ) {
-                                msg = format!("Sort failed: {err_str}");
-                            }
+                                || format!("Sort failed: {err_str}"),
+                            );
                             self.record_dialog_error(msg);
                         } else {
                             self.grid.sync_from_script(self.doc.script());
@@ -395,31 +459,31 @@ impl AppShell {
                             self.grid
                                 .model
                                 .set_selection(self.doc.active_line(), self.doc.selection());
-                            self.editbox.active_line = None;
+                            self.editbox.invalidate_cache();
                             self.pending_error = None;
                             self.status_message = self
                                 .catalog
                                 .get("status-sorted-lines")
                                 .unwrap_or("Sorted subtitle lines.")
                                 .to_owned();
+                            self.sort_targets_second = false;
                             self.dialogs.open = None;
                         }
                     }
                     Err(err) => {
                         let err_str = err.to_string();
-                        let mut msg = String::new();
-                        if !self.catalog.format_into(
-                            "err-sort-failed",
-                            &[("error", &err_str)],
-                            &mut msg,
-                        ) {
-                            msg = format!("Sort failed: {err_str}");
-                        }
+                        let msg =
+                            self.format_catalog("err-sort-failed", &[("error", &err_str)], || {
+                                format!("Sort failed: {err_str}")
+                            });
                         self.record_dialog_error(msg);
                     }
                 }
             }
-            SortDialogAction::Cancel => self.dialogs.open = None,
+            SortDialogAction::Cancel => {
+                self.sort_targets_second = false;
+                self.dialogs.open = None;
+            }
         }
     }
 
@@ -450,7 +514,7 @@ impl AppShell {
                 return;
             }
             self.grid.sync_from_script(self.doc.script());
-            self.editbox.active_line = None;
+            self.editbox.invalidate_cache();
             self.dialogs.template_diags = lint_script(self.doc.script());
             self.pending_error = None;
             let lines_str = fixed.fixed_lines.to_string();
@@ -507,7 +571,7 @@ impl AppShell {
                 return;
             }
             self.grid.sync_from_script(self.doc.script());
-            self.editbox.active_line = None;
+            self.editbox.invalidate_cache();
         }
         self.pending_error = None;
         self.status_message = if self.catalog.locale() == Locale::Vi {
@@ -519,10 +583,11 @@ impl AppShell {
     }
 
     /// Forwards a dialog action to its app-core command (owner decision 2026-12-02: the document logic lives in
-    /// app-core `dialogs_exec.rs`; ui-shell only dispatches). `close` closes the dialog after queuing.
+    /// app-core `dialogs_exec.rs`; ui-shell only dispatches). `close` closes the dialog in standalone mode;
+    /// when `hosted_by_app_core` is true, `app-core` keeps the dialog open on validation error and closes on `Ok`.
     fn forward_dialog_command(&mut self, command: &str, close: bool) {
         self.pending_commands.push(command.to_owned());
-        if close {
+        if close && !self.hosted_by_app_core {
             self.dialogs.open = None;
         }
     }
@@ -531,7 +596,17 @@ impl AppShell {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn handle_dialog_action(&mut self, act: &DialogAction) {
         match act {
-            DialogAction::Close => self.dialogs.open = None,
+            DialogAction::Close => {
+                if self.dialogs.open == Some(ActiveDialog::MotionTracker)
+                    && self.dialogs.motion_tracker.tracking_active
+                {
+                    self.dialogs.motion_tracker.tracking_active = false;
+                    self.pending_commands
+                        .push("dialog/automation/cancel_sign_tracker".to_owned());
+                }
+                self.sort_targets_second = false;
+                self.dialogs.open = None;
+            }
             DialogAction::ApplyShiftTimes => {
                 self.forward_dialog_command("dialog/shift_times/apply", true);
             }
@@ -563,7 +638,7 @@ impl AppShell {
                         )
                     {
                         self.grid.sync_from_script(self.doc.script());
-                        self.editbox.active_line = None;
+                        self.editbox.invalidate_cache();
                     }
                     self.dialogs.open = None;
                 }
@@ -922,7 +997,7 @@ impl AppShell {
                 if let Some(&first) = sel.first() {
                     self.doc.set_selection(Some(first), &sel);
                     self.grid.model.set_selection(Some(first), &sel);
-                    self.editbox.active_line = None;
+                    self.editbox.invalidate_cache();
                     self.status_message = self.format_count_status(
                         "status-auto-overlaps-found",
                         "Select Overlaps",
@@ -1099,18 +1174,27 @@ impl AppShell {
                     })
                     .collect();
                 let count = cmds.len();
-                let _ = self.doc.commit(
+                if let Err(err) = self.doc.commit(
                     "SVG -> ASS Drawing",
                     EditCommand::Batch(cmds),
                     document::CommitType::ORDER,
-                );
+                ) {
+                    self.record_dialog_error(err.to_string());
+                    return;
+                }
+                self.dialogs.svg_import.status_msg = None;
                 self.sync_grid_after_structural_edit();
                 self.dialogs.open = None;
                 self.status_message =
                     self.format_count_status("status-auto-svg-done", "SVG Import", count);
             }
             Ok(_) => {
-                self.record_dialog_error("SVG contains no drawable shapes.".to_owned());
+                let msg = self
+                    .catalog
+                    .get("err-svg-empty")
+                    .unwrap_or("SVG contains no drawable shapes.")
+                    .to_owned();
+                self.record_dialog_error(msg);
             }
             Err(err) => self.record_dialog_error(err),
         }

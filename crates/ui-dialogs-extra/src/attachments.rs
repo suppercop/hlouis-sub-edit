@@ -375,14 +375,7 @@ fn snapshot_attachment_sections(script: &ScriptFile) -> (Option<RawSection>, Opt
     (fonts, graphics)
 }
 
-/// Builds an atomic, undoable [`EditCommand::ReplaceAttachments`] attaching `bytes` to `script`.
-#[must_use]
-pub fn build_attach_command(
-    script: &ScriptFile,
-    kind: AttachmentKind,
-    filename: &str,
-    bytes: &[u8],
-) -> EditCommand {
+fn build_attach_with(script: &ScriptFile, apply: impl FnOnce(&mut ScriptFile)) -> EditCommand {
     let (before_fonts, before_graphics) = snapshot_attachment_sections(script);
     let mut tmp = ScriptFile::new_default();
     if let Some(ref f) = before_fonts {
@@ -391,7 +384,7 @@ pub fn build_attach_command(
     if let Some(ref g) = before_graphics {
         tmp.sections.push(Section::Graphics(g.clone()));
     }
-    attach_bytes(&mut tmp, kind, filename, bytes);
+    apply(&mut tmp);
     let (after_fonts, after_graphics) = snapshot_attachment_sections(&tmp);
     EditCommand::ReplaceAttachments {
         before_fonts,
@@ -399,6 +392,32 @@ pub fn build_attach_command(
         before_graphics,
         after_graphics,
     }
+}
+
+/// Builds an atomic, undoable [`EditCommand::ReplaceAttachments`] attaching `bytes` to `script`.
+#[must_use]
+pub fn build_attach_command(
+    script: &ScriptFile,
+    kind: AttachmentKind,
+    filename: &str,
+    bytes: &[u8],
+) -> EditCommand {
+    build_attach_with(script, |tmp| attach_bytes(tmp, kind, filename, bytes))
+}
+
+/// Builds a single atomic [`EditCommand::ReplaceAttachments`] attaching all `items` in order,
+/// so multi-file attach preserves every item in one undo step.
+#[must_use]
+pub fn build_attach_many_command(
+    script: &ScriptFile,
+    kind: AttachmentKind,
+    items: &[(String, Vec<u8>)],
+) -> EditCommand {
+    build_attach_with(script, |tmp| {
+        for (filename, bytes) in items {
+            attach_bytes(tmp, kind, filename, bytes);
+        }
+    })
 }
 
 /// Builds an atomic, undoable [`EditCommand::ReplaceAttachments`] deleting `filename` from `script`.
@@ -1346,5 +1365,48 @@ mod tests {
         assert_ne!(close_fill, accent, "Close must not use primary accent");
         assert_eq!(font_fill, pic_fill);
         assert_eq!(close_fill, help_fill);
+    }
+
+    #[test]
+    fn w14_6b_ui_49_build_attach_many_command_preserves_three_fonts_in_one_undo() {
+        let mut script = ScriptFile::new_default();
+        let seed_cmd = build_attach_command(&script, AttachmentKind::Font, "existing.ttf", b"seed");
+        seed_cmd.apply(&mut script).expect("apply seed");
+
+        let items = vec![
+            ("font_a.ttf".to_owned(), b"alpha font bytes".to_vec()),
+            ("font_b.otf".to_owned(), b"beta font bytes".to_vec()),
+            ("font_c.ttc".to_owned(), b"gamma font bytes".to_vec()),
+        ];
+        let cmd = build_attach_many_command(&script, AttachmentKind::Font, &items);
+        cmd.apply(&mut script).expect("apply 3 fonts");
+
+        let fonts: Vec<String> = list_attachments(&script)
+            .into_iter()
+            .filter(|e| e.kind == AttachmentKind::Font)
+            .map(|e| e.filename)
+            .collect();
+        assert_eq!(
+            fonts,
+            vec![
+                "existing.ttf".to_owned(),
+                "font_a.ttf".to_owned(),
+                "font_b.otf".to_owned(),
+                "font_c.ttc".to_owned(),
+            ],
+            "all 3 attached fonts must coexist with pre-existing font in one command"
+        );
+
+        cmd.revert(&mut script).expect("revert 3 fonts");
+        let reverted: Vec<String> = list_attachments(&script)
+            .into_iter()
+            .filter(|e| e.kind == AttachmentKind::Font)
+            .map(|e| e.filename)
+            .collect();
+        assert_eq!(
+            reverted,
+            vec!["existing.ttf".to_owned()],
+            "1 undo step must revert all 3 attached fonts while keeping pre-existing attachment"
+        );
     }
 }

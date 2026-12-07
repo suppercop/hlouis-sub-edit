@@ -1031,11 +1031,13 @@ pub fn recombine_lines(
     }
 
     if !inserts.is_empty() {
-        // Insert in descending target index order so earlier inserts do not shift later indices.
-        inserts.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
-        for (index, event) in inserts {
-            mods.push(EditCommand::InsertEvent { index, event });
+        // Sort ascending by anchor index and offset each by how many earlier inserts precede
+        // it so `InsertEvents` receives strictly ascending final event indices in O(K log K).
+        inserts.sort_by_key(|(idx, _)| *idx);
+        for (offset, (idx, _)) in inserts.iter_mut().enumerate() {
+            *idx += offset;
         }
+        mods.push(EditCommand::InsertEvents(inserts));
     }
 
     Ok(EditCommand::Batch(mods))
@@ -1727,5 +1729,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w14_6b_ui_65_recombine_many_inserts_emits_single_insert_events_command() {
+        use ass_core::EventEntry;
+
+        let mut script = ScriptFile::new_default();
+        let mut initial = Vec::new();
+        let pair_count = 500u32;
+        for p in 0..pair_count {
+            let base_cs = p * 200;
+            initial.push(EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(base_cs),
+                AssTime::from_cs(base_cs + 100),
+                "Left\\NMid",
+            )));
+            initial.push(EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(base_cs + 50),
+                AssTime::from_cs(base_cs + 150),
+                "Mid\\NRight",
+            )));
+        }
+        script.ensure_events_section_mut().set_entries(initial);
+        let selected: Vec<usize> = (0..(pair_count as usize * 2)).collect();
+        let cmd = recombine_lines(&script, &selected).expect("recombine_lines");
+        let EditCommand::Batch(ref steps) = cmd else {
+            panic!("expected Batch command");
+        };
+        let insert_events_cmds = steps
+            .iter()
+            .filter(|c| matches!(c, EditCommand::InsertEvents(_)))
+            .count();
+        let single_insert_cmds = steps
+            .iter()
+            .filter(|c| matches!(c, EditCommand::InsertEvent { .. }))
+            .count();
+        assert_eq!(
+            insert_events_cmds, 1,
+            "must coalesce inserts into 1 InsertEvents"
+        );
+        assert_eq!(single_insert_cmds, 0, "must not emit per-item InsertEvent");
+
+        let mut copy = script.clone();
+        cmd.apply(&mut copy).expect("apply batch");
+        assert_eq!(copy.events().count(), (pair_count as usize) * 3);
+        let texts: Vec<&str> = copy.events().take(3).map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["Left", "Mid", "Right"]);
+        cmd.revert(&mut copy).expect("revert batch");
+        assert_eq!(copy.events().count(), (pair_count as usize) * 2);
     }
 }

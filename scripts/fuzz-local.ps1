@@ -2,7 +2,7 @@
 .SYNOPSIS
     Local fuzzing runner for Windows developers.
 .DESCRIPTION
-    Runs the deterministic stable-Rust smoke fuzzer (7,500+ mutated inputs across all 15 parsers)
+    Runs the deterministic stable-Rust smoke fuzzer (11,000+ mutated inputs across all 22 targets)
     by default. Pass -Nightly to invoke cargo-fuzz on WSL2 / nightly Linux.
 .EXAMPLE
     .\scripts\fuzz-local.ps1
@@ -23,11 +23,11 @@ Push-Location $RepoRoot
 
 try {
     if (-not $Nightly) {
-        Write-Host "=== Running deterministic stable smoke fuzzer (all 15 parsers) ===" -ForegroundColor Cyan
+        Write-Host "=== Running deterministic stable smoke fuzzer (all 22 targets) ===" -ForegroundColor Cyan
         $env:HLOUIS_WRITE_CORPUS = "1"
         cargo test --manifest-path fuzz/Cargo.toml --test smoke_fuzz -- --nocapture
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Write-Host "All 15 parser smoke fuzzers passed with 0 panics." -ForegroundColor Green
+        Write-Host "All 22 fuzz target smoke fuzzers passed with 0 panics." -ForegroundColor Green
         exit 0
     }
 
@@ -50,7 +50,14 @@ try {
         "fuzz_subtitle_formats",
         "fuzz_spellcheck",
         "fuzz_perf_metrics",
-        "fuzz_dialogs_model"
+        "fuzz_dialogs_model",
+        "fuzz_ass_tools",
+        "fuzz_edit_ops",
+        "fuzz_edit_box_ops",
+        "fuzz_hlouis_tools",
+        "fuzz_mkv_import",
+        "fuzz_kara_templater",
+        "fuzz_automation4"
     )
     if ($Target -ne "all") {
         if (-not ($Targets -contains $Target)) {

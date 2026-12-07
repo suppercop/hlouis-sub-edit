@@ -1686,3 +1686,167 @@ aegisub.register_macro("Val/Cached", "", proc, val)
     let m2 = val_host.validate_all_macros_shared(Arc::clone(&s_arc), &[1], Some(1));
     assert_eq!(m2.get(&vid), Some(&false));
 }
+
+fn bg_test_host_and_script() -> (AutomationHost, ScriptFile) {
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.load_script_source(
+        "bg_test.lua",
+        r#"
+script_name = "BG Test"
+local function run_dialog(subs, sel)
+    aegisub.progress.title("BG Work")
+    aegisub.progress.task("Step 1")
+    aegisub.progress.set(50)
+    local btn, res = aegisub.dialog.display({{class="edit", name="msg", value="hello"}})
+    if btn then
+        local idx = sel[1]
+        local line = subs[idx]
+        line.text = res.msg .. ":" .. tostring(aegisub.text_extents ~= nil)
+        subs[idx] = line
+    end
+end
+local function spin_loop(subs, sel)
+    aegisub.progress.title("Spin")
+    while not aegisub.progress.is_cancelled() do
+        aegisub.progress.set(25)
+    end
+    aegisub.cancel()
+end
+aegisub.register_macro("BG/Dialog", "", run_dialog)
+aegisub.register_macro("BG/Spin", "", spin_loop)
+"#,
+    )
+    .expect("load_script_source");
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(ass_core::AssEvent::dialogue(
+            ass_core::AssTime::from_cs(0),
+            ass_core::AssTime::from_cs(100),
+            "orig",
+        ));
+    (host, script)
+}
+
+#[test]
+fn w14_6b_ui_31_background_macro_runner_dialogs_and_progress() {
+    use automation4::{BackgroundMacroEvent, LuaDialogResult, LuaDialogValue};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc::TryRecvError};
+    use std::time::{Duration, Instant};
+
+    fn assert_send<T: Send>() {}
+    assert_send::<automation4::BackgroundMacroRunner>();
+
+    let (host, script) = bg_test_host_and_script();
+    let dialog_id = host.macros()[0].macro_id.clone();
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let wake_c = Arc::clone(&wakeups);
+    let factory_thread_ok = Arc::new(AtomicBool::new(false));
+    let ft_c = Arc::clone(&factory_thread_ok);
+    let main_tid = std::thread::current().id();
+
+    let runner = host
+        .start_macro_background(
+            &dialog_id,
+            &script,
+            &[0],
+            Some(0),
+            None,
+            None,
+            None,
+            Some(Arc::new(move || {
+                wake_c.fetch_add(1, Ordering::Relaxed);
+            })),
+            Some(Box::new(move || {
+                ft_c.store(std::thread::current().id() != main_tid, Ordering::Relaxed);
+                None
+            })),
+        )
+        .expect("start_macro_background dialog");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_dialog = None;
+    while Instant::now() < deadline {
+        match runner.try_recv() {
+            Ok(BackgroundMacroEvent::ShowDialog(spec)) => {
+                got_dialog = Some(spec);
+                break;
+            }
+            Ok(other) => panic!("unexpected event before dialog: {other:?}"),
+            Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected) => panic!("worker disconnected prematurely"),
+        }
+    }
+    assert!(got_dialog.is_some(), "expected ShowDialog");
+    assert!(factory_thread_ok.load(Ordering::Relaxed));
+    let snap = runner.progress_snapshot();
+    assert_eq!(snap.title.as_deref(), Some("BG Work"));
+    assert_eq!(snap.task.as_deref(), Some("Step 1"));
+    assert_eq!(snap.progress, Some(0.5));
+    assert!(wakeups.load(Ordering::Relaxed) >= 1);
+
+    let mut values = HashMap::new();
+    values.insert("msg".to_owned(), LuaDialogValue::Text("updated".to_owned()));
+    runner
+        .send_dialog_result(Some(LuaDialogResult {
+            pressed_button: Some("OK".to_owned()),
+            values,
+        }))
+        .expect("send_dialog_result");
+
+    let mut finished = None;
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 {
+        match runner.try_recv() {
+            Ok(BackgroundMacroEvent::Finished(out)) => {
+                finished = Some(out);
+                break;
+            }
+            Ok(other) => panic!("unexpected event after resume: {other:?}"),
+            Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected) => panic!("worker disconnected prematurely"),
+        }
+    }
+    runner.join();
+    let out = finished.expect("Finished outcome");
+    assert_eq!(
+        out.script
+            .events_section()
+            .and_then(|s| s.events().next())
+            .map(ass_core::AssEvent::text),
+        Some("updated:true")
+    );
+}
+
+#[test]
+fn w14_6b_ui_31_background_macro_runner_cancel() {
+    use automation4::BackgroundMacroEvent;
+    use std::sync::mpsc::TryRecvError;
+    use std::time::{Duration, Instant};
+
+    let (host, script) = bg_test_host_and_script();
+    let spin_id = host.macros()[1].macro_id.clone();
+    let spin_runner = host
+        .start_macro_background(&spin_id, &script, &[], None, None, None, None, None, None)
+        .expect("start_macro_background spin");
+    std::thread::sleep(Duration::from_millis(20));
+    spin_runner.request_cancel();
+    let cancel_deadline = Instant::now() + Duration::from_secs(5);
+    let mut cancelled = false;
+    while Instant::now() < cancel_deadline {
+        match spin_runner.try_recv() {
+            Ok(BackgroundMacroEvent::Cancelled { .. }) => {
+                cancelled = true;
+                break;
+            }
+            Ok(other) => panic!("unexpected event on cancel: {other:?}"),
+            Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    spin_runner.join();
+    assert!(cancelled, "expected BackgroundMacroEvent::Cancelled");
+}

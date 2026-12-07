@@ -15,7 +15,8 @@ pub mod menu_icons;
 pub mod modal;
 
 pub use color_picker::{
-    exact_color_edit_button_srgb, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
+    exact_color_edit_button_srgb, exact_color_edit_button_srgb_localized, hsv_to_srgb,
+    hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
 };
 pub use file_icons::{
     FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas, draw_modern_toolbar_file_icon,

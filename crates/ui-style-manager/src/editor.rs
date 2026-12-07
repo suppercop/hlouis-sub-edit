@@ -11,7 +11,8 @@ use theme::Palette;
 use ui_theme::rgba;
 
 pub use ui_theme::{
-    exact_color_edit_button_srgb, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
+    exact_color_edit_button_srgb_localized, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv,
+    sv_pointer_to_srgb,
 };
 
 /// Well-known ASS Windows charset encoding presets (including `-1` = Auto/Default).
@@ -237,11 +238,12 @@ fn ass_color_row(
     alpha_a11y_suffix: &str,
     col: &mut AssColor,
     border: Color32,
+    catalog: &Catalog,
 ) {
     ui.horizontal(|ui| {
         let lbl = ui.label(label);
         let mut rgb = [col.r, col.g, col.b];
-        if exact_color_edit_button_srgb(ui, label.trim(), &mut rgb)
+        if exact_color_edit_button_srgb_localized(ui, label.trim(), &mut rgb, catalog)
             .labelled_by(lbl.id)
             .changed()
         {
@@ -434,6 +436,7 @@ pub fn show_style_editor(
                         alpha_a11y,
                         &mut state.draft.primary_color,
                         border,
+                        catalog,
                     );
                     ass_color_row(
                         ui,
@@ -444,6 +447,7 @@ pub fn show_style_editor(
                         alpha_a11y,
                         &mut state.draft.secondary_color,
                         border,
+                        catalog,
                     );
                     ass_color_row(
                         ui,
@@ -452,6 +456,7 @@ pub fn show_style_editor(
                         alpha_a11y,
                         &mut state.draft.outline_color,
                         border,
+                        catalog,
                     );
                     ass_color_row(
                         ui,
@@ -460,6 +465,7 @@ pub fn show_style_editor(
                         alpha_a11y,
                         &mut state.draft.back_color,
                         border,
+                        catalog,
                     );
                 });
 
@@ -740,10 +746,11 @@ pub fn show_style_editor(
                         };
                     }
                     if use_solid
-                        && exact_color_edit_button_srgb(
+                        && exact_color_edit_button_srgb_localized(
                             ui,
                             "preview_solid_bg",
                             &mut state.preview_solid_rgb,
+                            catalog,
                         )
                         .changed()
                     {
@@ -925,7 +932,9 @@ mod tests {
                 },
                 |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        let resp = exact_color_edit_button_srgb(ui, "Primary:", rgb);
+                        let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+                        let resp =
+                            exact_color_edit_button_srgb_localized(ui, "Primary:", rgb, &cat);
                         btn_rect = resp.rect;
                     });
                 },

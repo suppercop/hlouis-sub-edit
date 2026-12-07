@@ -78,6 +78,7 @@ pub fn merge_settings_file(
             let json = sanitized.save_json()?;
             if sanitized.ui_state.recent_video_for_sub.len() > MAX_RECENT_VIDEO_FOR_SUB
                 || sanitized.ui_state.recent_line_filter_for_sub.len() > MAX_RECENT_VIDEO_FOR_SUB
+                || sanitized.ui_state.second_sub_per_file.len() > MAX_RECENT_VIDEO_FOR_SUB
             {
                 let mut disk: Value = serde_json::to_value(&sanitized)?;
                 let snapshot = disk.clone();
@@ -142,6 +143,12 @@ fn merge_fields_with_key(field_key: Option<&str>, disk: &mut Value, old: &Value,
                                 disk_map.insert(key.clone(), value.clone());
                             }
                         }
+                    } else if let (Some(existing), Value::Object(_)) =
+                        (disk_map.get_mut(key), value)
+                        && existing.is_object()
+                    {
+                        let empty = Value::Object(serde_json::Map::new());
+                        merge_fields_with_key(Some(key.as_str()), existing, &empty, value);
                     } else {
                         disk_map.insert(key.clone(), value.clone());
                     }
@@ -238,6 +245,7 @@ fn cap_recent_sub_maps(disk: &mut Value, old: &Value, new: &Value) {
             "recent_line_filter_for_sub",
             "_recent_line_filter_for_sub_mru",
         ),
+        ("second_sub_per_file", "_second_sub_per_file_mru"),
     ] {
         let touched = collect_touched_sub_keys(old, new, field);
         let Some(ui_state) = disk.get_mut("ui_state").and_then(Value::as_object_mut) else {
@@ -507,6 +515,58 @@ mod tests {
             loaded.automation.autoload_dirs,
             vec!["/opt/lua/shared".to_owned()],
             "concurrent autoload_dirs edit must survive trace_level reset"
+        );
+    }
+
+    #[test]
+    fn w14_6b_ui_157_two_window_concurrent_second_sub_per_file_preserves_both_keys() {
+        use crate::SecondSubFilePrefs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        // Shared initial baseline with empty second_sub_per_file (key omitted on disk).
+        let base = AppSettings::default();
+        fs::write(&path, base.save_json().unwrap()).unwrap();
+
+        let mut win_a = base.clone();
+        win_a.ui_state.second_sub_per_file.insert(
+            "c:/work/a.ass".to_owned(),
+            SecondSubFilePrefs {
+                path: Some("c:/work/a.en.srt".to_owned()),
+                editable: false,
+                show_column: true,
+                ..SecondSubFilePrefs::default()
+            },
+        );
+        merge_settings_file(&path, &base, &win_a).unwrap();
+
+        let mut win_b = base.clone();
+        win_b.ui_state.second_sub_per_file.insert(
+            "c:/work/b.ass".to_owned(),
+            SecondSubFilePrefs {
+                mkv_path: Some("c:/work/b.mkv".to_owned()),
+                mkv_track: Some(2),
+                editable: true,
+                show_column: true,
+                ..SecondSubFilePrefs::default()
+            },
+        );
+        merge_settings_file(&path, &base, &win_b).unwrap();
+
+        let loaded = AppSettings::load_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.ui_state.second_sub_per_file.len(), 2);
+        assert!(
+            loaded
+                .ui_state
+                .second_sub_per_file
+                .contains_key("c:/work/a.ass")
+        );
+        assert!(
+            loaded
+                .ui_state
+                .second_sub_per_file
+                .contains_key("c:/work/b.ass")
         );
     }
 }

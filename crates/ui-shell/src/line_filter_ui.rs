@@ -50,7 +50,7 @@ impl AppShell {
     /// line (or nearest visible row) in view, syncs selection to the document, and remembers the
     /// filter choice for the current file path.
     pub fn set_line_filter(&mut self, filter: LineFilter) {
-        self.grid.model.set_line_filter(filter);
+        self.grid.set_line_filter(filter, self.doc.script());
         self.grid.scroll_to_active();
         let sel = self.grid.model.selected_indices();
         let act = self
@@ -96,7 +96,7 @@ impl AppShell {
             .get(key.as_ref())
             .and_then(|tok| LineFilter::from_token(tok))
             .unwrap_or(LineFilter::All);
-        self.grid.model.set_line_filter(mode);
+        self.grid.set_line_filter(mode, self.doc.script());
         self.grid.scroll_to_active();
         let sel = self.grid.model.selected_indices();
         let act = self

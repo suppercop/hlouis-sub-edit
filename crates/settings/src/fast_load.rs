@@ -1271,10 +1271,12 @@ fn parse_ui_state(sc: &mut Scanner<'_>, dst: &mut UiStatePrefs) -> Option<()> {
                 mark_seen_u64(&mut seen, 38)?;
                 s.parse_string_vec(&mut dst.recent_audios)?;
             }
-            "_recent_video_for_sub_mru" | "_recent_line_filter_for_sub_mru" => {
+            "_recent_video_for_sub_mru"
+            | "_recent_line_filter_for_sub_mru"
+            | "_second_sub_per_file_mru" => {
                 s.skip_string_array()?;
             }
-            // Delegate unknown fields and complex `layout_presets` arrays to serde fallback.
+            // Delegate unknown fields, `second_sub_per_file`, and `layout_presets` to serde fallback.
             _ => return None,
         }
         Some(())
@@ -1411,6 +1413,7 @@ fn empty_strings_default() -> AppSettings {
             recent_keyframes: Vec::new(),
             recent_audios: Vec::new(),
             layout_presets: Vec::new(),
+            second_sub_per_file: BTreeMap::new(),
         },
         unknown: Map::new(),
         playback_speed: 1.0,
@@ -2063,9 +2066,15 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
                 return None;
             }
             s.pos = pos_before_presets;
+            let pos_before_second = s.pos;
+            if s.comma_key_colon(br#""second_sub_per_file""#) {
+                return None;
+            }
+            s.pos = pos_before_second;
             for mru_key in [
                 br#""_recent_video_for_sub_mru""#.as_slice(),
                 br#""_recent_line_filter_for_sub_mru""#.as_slice(),
+                br#""_second_sub_per_file_mru""#.as_slice(),
             ] {
                 let p = s.pos;
                 if s.comma_key_colon(mru_key) {

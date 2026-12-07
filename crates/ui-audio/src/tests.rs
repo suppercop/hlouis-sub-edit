@@ -3931,3 +3931,38 @@ fn h_zoom_and_scroll_clamp_preserve_total_duration_and_clear_end_kf_on_cross() {
     // Clicking beyond EOF must clamp cleanly to total_duration_ms.
     assert_eq!(clamp_audio_ms(&state, 15_000), 10_000);
 }
+
+#[test]
+fn w14_6b_ui_179_frame_layout_key_tracks_markers_generation_against_aba() {
+    let mut state = AudioPanelState::new(10_000);
+    state.viewport.width_px = 500.0;
+    let empty_kara: [i64; 0] = [];
+
+    let m1 = audio_view::TimelineMarkerIndex::new(vec![100, 500, 900], vec![200, 800]);
+    let k1 = FrameLayoutCacheKey {
+        width_bits: state.viewport.width_px.to_bits(),
+        height_bits: state.viewport.height_px.to_bits(),
+        kara_strip_bits: state.viewport.karaoke_strip_height_px.to_bits(),
+        scroll_ms_bits: state.viewport.scroll_ms.to_bits(),
+        ms_per_px_bits: state.viewport.ms_per_px.to_bits(),
+        selection: state.active_selection,
+        play_cursor_ms: state.play_cursor_ms,
+        video_marker: None,
+        inactive_hash: hash_spans(&state.inactive_spans),
+        kara_hash: hash_i64_slice(&empty_kara),
+        active_kara_syl: None,
+        markers_gen: m1.generation(),
+    };
+
+    // Rebuilding with identical len, first, and last (only middle changed) bumps generation against ABA.
+    let m2 = audio_view::TimelineMarkerIndex::new(vec![100, 600, 900], vec![200, 800]);
+
+    let k2 = FrameLayoutCacheKey {
+        markers_gen: m2.generation(),
+        ..k1
+    };
+    assert_ne!(
+        k1, k2,
+        "FrameLayoutCacheKey must invalidate when AudioMarkers generation bumps even with identical len/first/last"
+    );
+}

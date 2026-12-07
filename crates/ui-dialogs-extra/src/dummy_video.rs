@@ -401,10 +401,11 @@ fn render_dummy_video_grid(ui: &mut Ui, state: &mut DummyVideoDialogState, catal
             ui.label(color_lbl);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui_theme::exact_color_edit_button_srgb(
+                    ui_theme::exact_color_edit_button_srgb_localized(
                         ui,
                         "dummy_vid_color",
                         &mut state.config.color_rgb,
+                        catalog,
                     );
                     ui.add_space(4.0);
                     ui.checkbox(&mut state.config.checkerboard, chk_lbl);

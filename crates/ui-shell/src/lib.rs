@@ -22,18 +22,15 @@ pub use tone_marks::SCRIPT_INFO_TONE_STYLE_KEY;
 
 use ass_core::{EventKind, ScriptFile};
 use audio_view::TimelineMarkerIndex;
-#[cfg(test)]
-use commands::KeyChord;
-use commands::{CommandRegistry, HotkeyContext};
+use commands::{CommandRegistry, HotkeyContext, KeyChord};
 use document::DocumentController;
 use egui::{CursorIcon, Key, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use hlouis_tools::{build_style_counts, preview_clean, quick_select_by_style};
 use i18n_catalog::{Catalog, Locale};
 use keyframes::Timecodes;
 use layout::{ComputedLayout, LayoutState, ViewMode};
-use log_window::{LogWindowState, RingLogBuffer, show_log_window};
+use log_window::{LogWindowAction, LogWindowState, RingLogBuffer, show_log_window};
 use menus::CachedMenuLabels;
-use perf_metrics::PerfMetrics;
 use playback::{Clock, PlaybackConfig, PlaybackController};
 use settings::{AppSettings, ThemeMode};
 use std::collections::BTreeSet;
@@ -50,7 +47,10 @@ use timing_controller::{
 use toolbar::ToolbarStripCache;
 use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel_with_snap};
 use ui_dialogs::kanji_timer::KanjiTimerInputLine;
-use ui_dialogs::{ActiveDialog, DialogAction, DialogHostState, TrackerTab, show_active_dialog};
+use ui_dialogs::{
+    ActiveDialog, AutoMacroProgress, DialogAction, DialogHostState, TrackerTab, show_active_dialog,
+    show_auto_macro_progress_modal,
+};
 use ui_dialogs_extra::{
     AttachmentsAction, AttachmentsDialogState, ChooseEncodingAction, ChooseEncodingState,
     DummyVideoAction, DummyVideoConfig, DummyVideoDialogState, ExportDialogAction,
@@ -61,7 +61,8 @@ use ui_dialogs_extra::{
     show_fonts_check, show_paste_over, show_sort_dialog, show_video_details, show_ycbcr_mismatch,
 };
 use ui_editbox::{
-    EditBoxState, SecondSubPanelAction, SecondSubPanelState, show_edit_box, show_second_sub_panel,
+    EditBoxState, SecondSubPanelAction, SecondSubPanelState, show_edit_box,
+    show_second_sub_panel_localized,
 };
 use ui_grid::{GridAction, SubtitleGridState, show_subtitle_grid_with_second_sub};
 use ui_mkv_import::{MkvImportAction, MkvImportDialogState, show_mkv_import_dialog};
@@ -201,7 +202,6 @@ pub struct AppShell {
     pub clipboard_preview_lines: usize,
     pub pending_paste_over: Option<edit_ops::PasteOverMask>,
     pub pending_encoding_open: Option<(PathBuf, String)>,
-    pub metrics: PerfMetrics,
     pub command_palette_open: bool,
     pub command_palette_query: String,
     pub script_name: String,
@@ -271,6 +271,20 @@ pub struct AppShell {
     pub pending_mkv_preview_track: Option<u64>,
     /// Most recently focused workspace pane for `HotkeyContext` routing (`E-06`).
     pub focused_pane: HotkeyContext,
+    /// Pre-resolved `KP_*` numpad chords forwarded from platform `KeyLocation::Numpad` events
+    /// before egui collapses them into `Key::Num0..9`/`Key::Enter` (`#61-ui`).
+    pub pending_numpad_chords: Vec<KeyChord>,
+    /// Modal progress + Cancel state for an in-flight background Automation 4 macro (`#31-ui`).
+    pub auto_running_macro: Option<AutoMacroProgress>,
+    /// Queued `SortLines` apply parameters `(key, reverse, selected_only, targets_second)` drained
+    /// by `app-core` (`#116-ui`).
+    pub pending_sort_request: Option<(edit_ops::SortKey, bool, bool, bool)>,
+    /// Explicit target flag recorded when `ActiveDialog::SortLines` opens (`#126`).
+    pub sort_targets_second: bool,
+    pub(crate) sort_from_second_menu: bool,
+    /// Plain-text problem report queued from `Event Log` (`#124-ui`).
+    pub pending_problem_report_export: Option<String>,
+    had_modal_open: bool,
     /// Dynamically registered Automation 4 `.lua` macro menu entries.
     pub automation_macros: Vec<AutomationMenuEntry>,
     /// Selected Automation 4 macro ID queued by clicking an entry in the Automation menu.
@@ -422,7 +436,6 @@ impl AppShell {
             clipboard_preview_lines: 0,
             pending_paste_over: None,
             pending_encoding_open: None,
-            metrics: PerfMetrics::default(),
             command_palette_open: false,
             command_palette_query: String::new(),
             script_name: "Untitled.ass".to_owned(),
@@ -475,24 +488,117 @@ impl AppShell {
             pending_mkv_import: None,
             pending_mkv_preview_track: None,
             focused_pane: HotkeyContext::SubtitleGrid,
+            pending_numpad_chords: Vec::new(),
+            auto_running_macro: None,
+            pending_sort_request: None,
+            sort_targets_second: false,
+            sort_from_second_menu: false,
+            pending_problem_report_export: None,
+            had_modal_open: false,
         };
+        shell.file_menu.max_recent_files =
+            usize::try_from(shell.settings.general.max_recent_files.clamp(1, 64)).unwrap_or(64);
         shell.sync_autosave_interval_from_settings();
         shell.sync_audio_from_prefs();
         shell.sync_grid_theme_overrides();
         shell
     }
 
+    fn resolve_chord_command(
+        &self,
+        chord: KeyChord,
+        raw_key: Option<(egui::Modifiers, Key)>,
+        text_focus: TextInputFocus,
+        audio_ok: bool,
+        video_ok: bool,
+    ) -> Option<&str> {
+        if is_numpad_key_chord(chord) && !self.settings.audio.medusa_hotkeys {
+            return None;
+        }
+        if text_focus != TextInputFocus::None {
+            if let Some((mods, key)) = raw_key {
+                let is_find_next_f3 = key == Key::F3 && !mods.alt;
+                if text_focus == TextInputFocus::EditBox {
+                    let is_text_clip_or_sel = mods.ctrl
+                        && !mods.shift
+                        && !mods.alt
+                        && matches!(key, Key::A | Key::C | Key::X | Key::V);
+                    if is_text_clip_or_sel {
+                        return None;
+                    }
+                    if (mods.ctrl || mods.alt) || is_find_next_f3 {
+                        return self
+                            .commands
+                            .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
+                            .or_else(|| {
+                                self.commands
+                                    .lookup_in_context(HotkeyContext::Always, chord)
+                            })
+                            .or_else(|| {
+                                self.commands
+                                    .lookup_in_context(HotkeyContext::Default, chord)
+                            });
+                    }
+                    if is_non_printable_always_key(chord, raw_key) {
+                        return self
+                            .commands
+                            .lookup_in_context(HotkeyContext::Always, chord);
+                    }
+                    return None;
+                }
+                let is_native_edit = mods.ctrl
+                    && !mods.alt
+                    && matches!(key, Key::A | Key::C | Key::X | Key::V | Key::Y | Key::Z);
+                if is_native_edit {
+                    return None;
+                }
+                if (mods.ctrl || mods.alt)
+                    || is_find_next_f3
+                    || is_non_printable_always_key(chord, raw_key)
+                {
+                    return self
+                        .commands
+                        .lookup_in_context(HotkeyContext::Always, chord);
+                }
+                return None;
+            }
+            return self
+                .commands
+                .lookup_in_context(HotkeyContext::Always, chord);
+        }
+
+        match self.focused_pane {
+            HotkeyContext::Audio if audio_ok => self.commands.lookup(HotkeyContext::Audio, chord),
+            HotkeyContext::Video if video_ok => self.commands.lookup(HotkeyContext::Video, chord),
+            _ => self
+                .commands
+                .lookup(HotkeyContext::SubtitleGrid, chord)
+                .or_else(|| {
+                    let is_plain_space = matches!(
+                        raw_key,
+                        Some((m, Key::Space))
+                            if !m.ctrl && !m.alt && !m.shift && !m.mac_cmd && !m.command
+                    );
+                    (audio_ok && is_plain_space)
+                        .then(|| self.commands.lookup_in_context(HotkeyContext::Audio, chord))
+                        .flatten()
+                }),
+        }
+    }
+
     /// Unconditionally resets audio waveform markers, snap hints, `dialogue_timing`, and edit-box
     /// cache to match the active document event (used after Undo/Redo even when an uncommitted
     /// sub-centisecond audio marker offset was present).
     pub fn sync_audio_selection_on_undo_redo(&mut self) {
-        self.editbox.active_line = None;
+        self.editbox.invalidate_cache();
         self.cached_active_timing = None;
         self.dialogue_timing_sync_key = None;
         self.audio.dragging = None;
         self.audio.start_snapped_keyframe_ms = None;
         self.audio.end_snapped_keyframe_ms = None;
         self.audio.active_snap_hint = None;
+        self.karaoke = None;
+        self.karaoke_sync_key = None;
         if let Some(active) = self.doc.active_line()
             && let Some(ev) = self
                 .doc
@@ -618,6 +724,8 @@ impl AppShell {
         self.grid.apply_interface_prefs(iface, self.doc.script());
         self.show_main_toolbar = iface.show_toolbar;
         self.editbox.auto_save = self.settings.general.save_on_close;
+        self.file_menu.max_recent_files =
+            usize::try_from(self.settings.general.max_recent_files.clamp(1, 64)).unwrap_or(64);
         self.sync_spellcheck_enabled();
         let max_bytes = usize::try_from(self.settings.general.undo_memory_mb)
             .unwrap_or(256)
@@ -922,7 +1030,11 @@ impl AppShell {
         let raw = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
-                let msg = format!("read keyframes failed: {e}");
+                let err_s = e.to_string();
+                let msg =
+                    self.format_catalog("err-read-keyframes-failed", &[("error", &err_s)], || {
+                        format!("read keyframes failed: {err_s}")
+                    });
                 self.status_message.clone_from(&msg);
                 self.pending_error = Some(msg.clone());
                 return Err(msg);
@@ -931,7 +1043,11 @@ impl AppShell {
         let (kfs, _fmt) = match keyframes::parse_keyframes(&raw) {
             Ok(parsed) => parsed,
             Err(e) => {
-                let msg = format!("parse keyframes failed: {e}");
+                let err_s = e.to_string();
+                let msg =
+                    self.format_catalog("err-parse-keyframes-failed", &[("error", &err_s)], || {
+                        format!("parse keyframes failed: {err_s}")
+                    });
                 self.status_message.clone_from(&msg);
                 self.pending_error = Some(msg.clone());
                 return Err(msg);
@@ -961,7 +1077,13 @@ impl AppShell {
         self.record_recent_keyframes(path.to_path_buf());
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.pending_error = None;
-        self.status_message = format!("Loaded {count} keyframe(s) from {}", path.display());
+        let cnt_s = count.to_string();
+        let path_s = path.display().to_string();
+        self.status_message = self.format_catalog(
+            "status-keyframes-loaded",
+            &[("count", &cnt_s), ("path", &path_s)],
+            || format!("Loaded {count} keyframe(s) from {path_s}"),
+        );
         Ok(count)
     }
 
@@ -971,11 +1093,19 @@ impl AppShell {
     /// Returns an error string if no keyframes are loaded or writing `path` fails.
     pub fn save_keyframes_to_path(&self, path: &Path) -> Result<usize, String> {
         if self.loaded_keyframes.is_empty() {
-            return Err("no keyframes loaded".to_owned());
+            return Err(self
+                .catalog
+                .get("err-no-keyframes-loaded")
+                .unwrap_or("no keyframes loaded")
+                .to_owned());
         }
         let content = keyframes::write_aegisub_keyframes(&self.loaded_keyframes, None);
-        write_bytes_atomic(path, content.as_bytes())
-            .map_err(|e| format!("save keyframes failed: {e}"))?;
+        write_bytes_atomic(path, content.as_bytes()).map_err(|e| {
+            let err_s = e.to_string();
+            self.format_catalog("err-save-keyframes-failed", &[("error", &err_s)], || {
+                format!("save keyframes failed: {err_s}")
+            })
+        })?;
         Ok(self.loaded_keyframes.len())
     }
 
@@ -993,7 +1123,11 @@ impl AppShell {
             bounds.push(i64::from(ev.end().as_cs()) * 10);
         }
         self.audio_markers = TimelineMarkerIndex::new(Vec::new(), bounds);
-        "Closed keyframes.".clone_into(&mut self.status_message);
+        self.status_message = self
+            .catalog
+            .get("status-keyframes-closed")
+            .unwrap_or("Closed keyframes.")
+            .to_owned();
     }
 
     /// Loads external VFR/CFR timecodes (`v1`/`v2`) from `path`.
@@ -1004,7 +1138,11 @@ impl AppShell {
         let raw = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
-                let msg = format!("read timecodes failed: {e}");
+                let err_s = e.to_string();
+                let msg =
+                    self.format_catalog("err-read-timecodes-failed", &[("error", &err_s)], || {
+                        format!("read timecodes failed: {err_s}")
+                    });
                 self.status_message.clone_from(&msg);
                 self.pending_error = Some(msg.clone());
                 return Err(msg);
@@ -1013,7 +1151,11 @@ impl AppShell {
         let tc = match keyframes::parse_timecodes(&raw) {
             Ok(parsed) => parsed,
             Err(e) => {
-                let msg = format!("parse timecodes failed: {e}");
+                let err_s = e.to_string();
+                let msg =
+                    self.format_catalog("err-parse-timecodes-failed", &[("error", &err_s)], || {
+                        format!("parse timecodes failed: {err_s}")
+                    });
                 self.status_message.clone_from(&msg);
                 self.pending_error = Some(msg.clone());
                 return Err(msg);
@@ -1025,7 +1167,11 @@ impl AppShell {
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.last_video_marker_key = None;
         self.pending_error = None;
-        self.status_message = format!("Loaded timecodes from {}", path.display());
+        let path_s = path.display().to_string();
+        self.status_message =
+            self.format_catalog("status-timecodes-loaded", &[("path", &path_s)], || {
+                format!("Loaded timecodes from {path_s}")
+            });
         Ok(())
     }
 
@@ -1034,19 +1180,25 @@ impl AppShell {
     /// # Errors
     /// Returns an error string if no timecodes are loaded or writing fails.
     pub fn save_timecodes_to_path(&self, path: &Path) -> Result<usize, String> {
-        let tc = self
-            .loaded_timecodes
-            .as_ref()
-            .ok_or_else(|| "no timecodes loaded".to_owned())?;
+        let tc = self.loaded_timecodes.as_ref().ok_or_else(|| {
+            self.catalog
+                .get("err-no-timecodes-loaded")
+                .unwrap_or("no timecodes loaded")
+                .to_owned()
+        })?;
         let frame_count = if self.video_details.frame_count > 0 {
             self.video_details.frame_count
         } else {
             self.loaded_video_frames
         };
-        let frames = frame_count.max(1) as usize;
+        let frames = tc.vfr_len().unwrap_or_else(|| frame_count.max(1) as usize);
         let content = tc.write_v2(frames);
-        write_bytes_atomic(path, content.as_bytes())
-            .map_err(|e| format!("save timecodes failed: {e}"))?;
+        write_bytes_atomic(path, content.as_bytes()).map_err(|e| {
+            let err_s = e.to_string();
+            self.format_catalog("err-save-timecodes-failed", &[("error", &err_s)], || {
+                format!("save timecodes failed: {err_s}")
+            })
+        })?;
         Ok(frames)
     }
 
@@ -1056,7 +1208,11 @@ impl AppShell {
         self.timecodes_path = None;
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.last_video_marker_key = None;
-        "Closed timecodes.".clone_into(&mut self.status_message);
+        self.status_message = self
+            .catalog
+            .get("status-timecodes-closed")
+            .unwrap_or("Closed timecodes.")
+            .to_owned();
     }
 
     /// Detaches the active audio source and clears timeline markers.
@@ -1215,7 +1371,10 @@ impl AppShell {
                         .model
                         .set_selection(self.doc.active_line(), self.doc.selection());
                     self.sync_audio_selection_on_undo_redo();
-                    self.status_message = format!("Undo: {desc}");
+                    self.status_message =
+                        self.format_catalog("status-undo", &[("desc", &desc)], || {
+                            format!("Undo: {desc}")
+                        });
                 }
             }
             "edit/redo" => {
@@ -1225,7 +1384,10 @@ impl AppShell {
                         .model
                         .set_selection(self.doc.active_line(), self.doc.selection());
                     self.sync_audio_selection_on_undo_redo();
-                    self.status_message = format!("Redo: {desc}");
+                    self.status_message =
+                        self.format_catalog("status-redo", &[("desc", &desc)], || {
+                            format!("Redo: {desc}")
+                        });
                 }
             }
             "time/shift" => {
@@ -1477,7 +1639,14 @@ impl AppShell {
             "tool/fonts_collector" => self.open_fonts_collector_dialog(),
             "subtitle/attachment" => self.dialogs.open = Some(ActiveDialog::Attachments),
             "edit/line/paste/over" => self.dialogs.open = Some(ActiveDialog::PasteOver),
-            "subtitle/sort/dialog" => self.dialogs.open = Some(ActiveDialog::SortLines),
+            "subtitle/sort/dialog" => {
+                let from_second = std::mem::take(&mut self.sort_from_second_menu);
+                self.sort_targets_second = from_second
+                    || (self.second_sub_ui.open
+                        && self.second_sub_ui.editable
+                        && self.editbox.target_doc_slot == 1);
+                self.dialogs.open = Some(ActiveDialog::SortLines);
+            }
             "subtitle/export" => self.dialogs.open = Some(ActiveDialog::Export),
             "video/details" => self.dialogs.open = Some(ActiveDialog::VideoDetails),
             "video/open/dummy" => self.dialogs.open = Some(ActiveDialog::DummyVideo),
@@ -1736,9 +1905,15 @@ impl AppShell {
                     self.layout_state.detached_video.h = raw_h;
                 }
                 self.status_message = if next {
-                    "Detached video window.".to_owned()
+                    self.catalog
+                        .get("status-detached-video")
+                        .unwrap_or("Detached video window.")
+                        .to_owned()
                 } else {
-                    "Re-attached video panel.".to_owned()
+                    self.catalog
+                        .get("status-reattached-video")
+                        .unwrap_or("Re-attached video panel.")
+                        .to_owned()
                 };
             }
             "app/layout/reset" => {
@@ -1750,9 +1925,13 @@ impl AppShell {
                 self.layout_state.video_aspect = None;
                 self.layout_state.preferred_video_size = None;
                 self.cached_layout = None;
-                "Restored Classic layout.".clone_into(&mut self.status_message);
+                self.status_message = self
+                    .catalog
+                    .get("status-layout-reset")
+                    .unwrap_or("Restored Classic layout.")
+                    .to_owned();
             }
-            "video/keyframes/open" => {
+            "video/keyframes/open" | "keyframe/open" => {
                 if !self.headless_no_rfd
                     && let Some(p) = rfd::FileDialog::new()
                         .set_title("Open Keyframes")
@@ -1764,9 +1943,13 @@ impl AppShell {
                     self.pending_error = Some(e);
                 }
             }
-            "video/keyframes/save" => {
+            "video/keyframes/save" | "keyframe/save" => {
                 if self.loaded_keyframes.is_empty() {
-                    let msg = "no keyframes loaded".to_owned();
+                    let msg = self
+                        .catalog
+                        .get("err-no-keyframes-loaded")
+                        .unwrap_or("no keyframes loaded")
+                        .to_owned();
                     self.status_message.clone_from(&msg);
                     self.pending_error = Some(msg);
                 } else if !self.headless_no_rfd
@@ -1778,7 +1961,12 @@ impl AppShell {
                     match self.save_keyframes_to_path(&p) {
                         Ok(n) => {
                             self.pending_error = None;
-                            self.status_message = format!("Saved {n} keyframe(s).");
+                            let n_s = n.to_string();
+                            self.status_message = self.format_catalog(
+                                "status-keyframes-saved",
+                                &[("count", &n_s)],
+                                || format!("Saved {n} keyframe(s)."),
+                            );
                         }
                         Err(e) => {
                             self.status_message.clone_from(&e);
@@ -1787,7 +1975,7 @@ impl AppShell {
                     }
                 }
             }
-            "video/keyframes/close" => self.close_keyframes(),
+            "video/keyframes/close" | "keyframe/close" => self.close_keyframes(),
             "video/timecodes/open" => {
                 if !self.headless_no_rfd
                     && let Some(p) = rfd::FileDialog::new()
@@ -1808,7 +1996,14 @@ impl AppShell {
                         .save_file()
                 {
                     match self.save_timecodes_to_path(&p) {
-                        Ok(n) => self.status_message = format!("Saved {n} frame timecodes."),
+                        Ok(n) => {
+                            let n_s = n.to_string();
+                            self.status_message = self.format_catalog(
+                                "status-timecodes-saved",
+                                &[("count", &n_s)],
+                                || format!("Saved {n} frame timecodes."),
+                            );
+                        }
                         Err(e) => {
                             self.status_message.clone_from(&e);
                             self.pending_error = Some(e);
@@ -1946,13 +2141,7 @@ impl AppShell {
             }
             "subtitle/select/all" => {
                 self.grid.model.select_all();
-                let sel = self.grid.model.selected_indices();
-                let act = self
-                    .grid
-                    .model
-                    .active_row()
-                    .or_else(|| sel.first().copied());
-                self.doc.set_selection(act, &sel);
+                self.doc.select_all_rows();
             }
             "hlouis/select_by_style" => {
                 let active = self.doc.active_line().unwrap_or(0);
@@ -2042,7 +2231,10 @@ impl AppShell {
             }
             cmd if self.try_handle_file_menu_command(cmd) => {}
             _ => {
-                self.status_message = format!("Command: {cmd_id}");
+                self.status_message =
+                    self.format_catalog("status-command-executed", &[("cmd", cmd_id)], || {
+                        format!("Command: {cmd_id}")
+                    });
                 self.pending_commands.push(cmd_id.to_owned());
             }
         }
@@ -2138,10 +2330,15 @@ impl AppShell {
         if let Some(copy_txt) = self.pending_copy_text.take() {
             ui.ctx().copy_text(copy_txt);
         }
-        let handle_hotkeys = self.dialogs.open.is_none()
-            && self.file_menu.modal.is_none()
-            && !self.command_palette_open
-            && !self.external_modal_open;
+        let modal_open_now = self.any_modal_open();
+        if self.had_modal_open && !modal_open_now {
+            ui.ctx().memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        let handle_hotkeys = !modal_open_now && !egui::Popup::is_any_open(ui.ctx());
         let mut pressed = [(egui::Modifiers::NONE, Key::Space); 8];
         let mut n_pressed = 0usize;
         let mut saw_copy = false;
@@ -2152,8 +2349,10 @@ impl AppShell {
             if i.raw.dropped_files.is_empty() && i.events.is_empty() {
                 return;
             }
-            for f in &i.raw.dropped_files {
-                self.dropped_files.push(f.path().to_path_buf());
+            if handle_hotkeys {
+                for f in &i.raw.dropped_files {
+                    self.dropped_files.push(f.path().to_path_buf());
+                }
             }
             if !handle_hotkeys || i.events.is_empty() {
                 return;
@@ -2182,6 +2381,7 @@ impl AppShell {
 
         if self.dialogs.open.is_none()
             && !self.external_modal_open
+            && self.auto_running_macro.is_none()
             && !egui::Popup::is_any_open(ui.ctx())
             && let Some(pos) = ui.input(|i| {
                 (i.pointer.button_pressed(egui::PointerButton::Primary)
@@ -2208,6 +2408,42 @@ impl AppShell {
             self.focused_pane = HotkeyContext::SubtitleEditBox;
         }
 
+        // Drain pre-resolved platform numpad chords (`#61-ui`).
+        if !self.pending_numpad_chords.is_empty() {
+            let mut drained = std::mem::take(&mut self.pending_numpad_chords);
+            if self.dialogs.open == Some(ActiveDialog::Preferences)
+                && self.prefs_dialog.hotkey_editor.capturing
+            {
+                let _ = self
+                    .prefs_dialog
+                    .hotkey_editor
+                    .capture_chord(drained[0], self.catalog.locale());
+            } else if self.dialogs.open == Some(ActiveDialog::Hotkeys)
+                && self.hotkeys_dialog.capturing
+            {
+                let _ = self
+                    .hotkeys_dialog
+                    .capture_chord(drained[0], self.catalog.locale());
+            } else if handle_hotkeys && self.settings.audio.medusa_hotkeys {
+                let text_focus = TextInputFocus::from_flags(
+                    ui.ctx().egui_wants_keyboard_input(),
+                    self.editbox.text_has_focus,
+                );
+                let audio_ok = audio_provider.is_some() && self.layout_state.mode.shows_audio();
+                let video_ok = self.layout_state.mode.shows_video();
+                for &chord in &drained {
+                    if let Some(cmd_id) =
+                        self.resolve_chord_command(chord, None, text_focus, audio_ok, video_ok)
+                    {
+                        let owned = cmd_id.to_owned();
+                        self.execute_command(&owned);
+                    }
+                }
+            }
+            drained.clear();
+            self.pending_numpad_chords = drained;
+        }
+
         // Global hotkey dispatch with Aegisub-like focus routing (only when events arrived).
         if has_input_events && (n_pressed > 0 || saw_copy || saw_cut || pasted_text.is_some()) {
             let in_text = ui.ctx().egui_wants_keyboard_input();
@@ -2224,91 +2460,24 @@ impl AppShell {
                     self.execute_command("edit/line/paste");
                 }
             }
+            let text_focus = TextInputFocus::from_flags(in_text, in_editbox);
+            let audio_ok = audio_provider.is_some() && self.layout_state.mode.shows_audio();
+            let video_ok = self.layout_state.mode.shows_video();
             for &(mods, key) in &pressed[..n_pressed] {
-                if !in_text && mods.ctrl && mods.shift && key == Key::P {
-                    self.command_palette_open = !self.command_palette_open;
-                    continue;
-                }
                 let Some(chord) = ui_preferences::hotkeys_editor::egui_key_to_chord(key, mods)
                 else {
                     continue;
                 };
-                let cmd = if in_text {
-                    let is_text_clip_or_sel = mods.ctrl
-                        && !mods.shift
-                        && !mods.alt
-                        && matches!(key, Key::A | Key::C | Key::X | Key::V);
-                    let is_find_next_f3 = key == Key::F3 && !mods.alt;
-                    if in_editbox {
-                        if ((mods.ctrl || mods.alt) || is_find_next_f3) && !is_text_clip_or_sel {
-                            self.commands
-                                .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
-                                .or_else(|| {
-                                    self.commands
-                                        .lookup_in_context(HotkeyContext::Always, chord)
-                                })
-                                .or_else(|| {
-                                    self.commands
-                                        .lookup_in_context(HotkeyContext::Default, chord)
-                                })
-                        } else {
-                            None
-                        }
-                    } else if (mods.ctrl || mods.alt) || is_find_next_f3 {
-                        let is_native_edit = mods.ctrl
-                            && !mods.alt
-                            && matches!(key, Key::A | Key::C | Key::X | Key::V | Key::Y | Key::Z);
-                        if is_native_edit {
-                            None
-                        } else {
-                            self.commands
-                                .lookup_in_context(HotkeyContext::Always, chord)
-                                .or_else(|| {
-                                    self.commands
-                                        .lookup_in_context(HotkeyContext::Default, chord)
-                                })
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    let audio_ok = audio_provider.is_some() && self.layout_state.mode.shows_audio();
-                    let video_ok = self.layout_state.mode.shows_video();
-                    let pane_allowed = |ctx: HotkeyContext| match ctx {
-                        HotkeyContext::Audio => audio_ok,
-                        HotkeyContext::Video => video_ok,
-                        _ => true,
-                    };
-                    self.commands
-                        .lookup_in_context(HotkeyContext::Always, chord)
-                        .or_else(|| {
-                            pane_allowed(self.focused_pane)
-                                .then(|| self.commands.lookup_in_context(self.focused_pane, chord))
-                                .flatten()
-                        })
-                        .or_else(|| {
-                            audio_ok
-                                .then(|| {
-                                    self.commands.lookup_in_context(HotkeyContext::Audio, chord)
-                                })
-                                .flatten()
-                        })
-                        .or_else(|| {
-                            self.commands
-                                .lookup_in_context(HotkeyContext::SubtitleGrid, chord)
-                        })
-                        .or_else(|| {
-                            video_ok
-                                .then(|| {
-                                    self.commands.lookup_in_context(HotkeyContext::Video, chord)
-                                })
-                                .flatten()
-                        })
-                        .or_else(|| {
-                            self.commands
-                                .lookup_in_context(HotkeyContext::Default, chord)
-                        })
-                };
+                if is_numpad_key_chord(chord) && !self.settings.audio.medusa_hotkeys {
+                    continue;
+                }
+                let cmd = self.resolve_chord_command(
+                    chord,
+                    Some((mods, key)),
+                    text_focus,
+                    audio_ok,
+                    video_ok,
+                );
                 if let Some(cmd_id) = cmd {
                     let owned = cmd_id.to_owned();
                     if in_editbox && matches!(owned.as_str(), "edit/undo" | "edit/redo") {
@@ -2563,6 +2732,16 @@ impl AppShell {
                     }
                 }
 
+                if (!self.audio.karaoke_mode
+                    || !self.layout_state.mode.shows_audio()
+                    || comp.audio.is_none_or(|a| !a.is_visible())
+                    || self.doc.active_line().is_none())
+                    && self.karaoke.is_some()
+                {
+                    self.karaoke = None;
+                    self.karaoke_sync_key = None;
+                }
+
                 // Top-right: Audio panel (strict clip rect).
                 if let Some(a) = comp.audio
                     && a.is_visible()
@@ -2574,21 +2753,29 @@ impl AppShell {
                     rects.audio = Some(ar);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ar));
                     child.set_clip_rect(ar);
-                    if self.audio.karaoke_mode {
+                    if self.audio.karaoke_mode && self.layout_state.mode.shows_audio() {
                         if let Some(active_idx) = self.doc.active_line() {
                             let key = (active_idx, self.doc.revision());
-                            if (self.karaoke.is_none() || self.karaoke_sync_key != Some(key))
-                                && let Some(ev) = self
+                            if self.karaoke.is_none() || self.karaoke_sync_key != Some(key) {
+                                if let Some(ev) = self
                                     .doc
                                     .script()
                                     .events_section()
                                     .and_then(|s| s.get_event(active_idx))
-                            {
-                                self.karaoke = Some(ui_audio::KaraokeTimingController::from_event(
-                                    active_idx, ev,
-                                ));
-                                self.karaoke_sync_key = Some(key);
+                                {
+                                    self.karaoke =
+                                        Some(ui_audio::KaraokeTimingController::from_event(
+                                            active_idx, ev,
+                                        ));
+                                    self.karaoke_sync_key = Some(key);
+                                } else {
+                                    self.karaoke = None;
+                                    self.karaoke_sync_key = None;
+                                }
                             }
+                        } else if self.karaoke.is_some() {
+                            self.karaoke = None;
+                            self.karaoke_sync_key = None;
                         }
                     } else if self.karaoke.is_some() {
                         self.karaoke = None;
@@ -2653,7 +2840,7 @@ impl AppShell {
                     child.set_clip_rect(er);
                     let edit_tc = self.playback.as_ref().map(PlaybackController::timecodes);
                     if let Some(ref sec) = second_sub {
-                        let panel_act = show_second_sub_panel(
+                        let panel_act = show_second_sub_panel_localized(
                             &mut child,
                             self.doc.script(),
                             self.doc.active_line(),
@@ -2661,6 +2848,7 @@ impl AppShell {
                             sec,
                             &mut self.second_sub_ui.panel_state,
                             &pal,
+                            &self.catalog,
                         );
                         if panel_act != SecondSubPanelAction::None {
                             self.second_sub_ui.pending_panel_action = panel_act;
@@ -2670,6 +2858,7 @@ impl AppShell {
                         sec.mode == second_sub::SecondSubMode::Editable
                             && sec.edit_target == second_sub::EditTarget::Second
                     });
+                    self.editbox.set_target_doc_slot(u8::from(edit_second));
                     if edit_second {
                         self.editbox.use_visible_row_hint = false;
                         self.editbox.next_visible_row_hint = None;
@@ -2698,18 +2887,22 @@ impl AppShell {
                             {
                                 sec.update_second_row(dirty_idx);
                             }
-                            if let Some(prev) = prev_active_sec {
-                                sec.update_second_row(prev);
-                            }
                             let sel_len = sec.doc.selection().len();
-                            for idx in 0..sel_len {
-                                let row = sec.doc.selection()[idx];
-                                if Some(row) != prev_active_sec {
-                                    sec.update_second_row(row);
-                                }
-                            }
-                            if prev_active_sec.is_none() && sel_len == 0 {
+                            if sel_len > 64 {
                                 sec.sync_index();
+                            } else {
+                                if let Some(prev) = prev_active_sec {
+                                    sec.update_second_row(prev);
+                                }
+                                for idx in 0..sel_len {
+                                    let row = sec.doc.selection()[idx];
+                                    if Some(row) != prev_active_sec {
+                                        sec.update_second_row(row);
+                                    }
+                                }
+                                if prev_active_sec.is_none() && sel_len == 0 {
+                                    sec.sync_index();
+                                }
                             }
                             self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
                         }
@@ -2742,6 +2935,21 @@ impl AppShell {
                                         .unwrap_or_else(|| ev.text());
                                     self.grid.sync_row_text_only(prev, ev, txt);
                                 }
+                            } else if self.doc.selection().len() > 64 {
+                                let _ = self.editbox.pending_dirty_time_commit_idx.take();
+                                self.grid.sync_from_script(self.doc.script());
+                                if let Some(ref mut sec) = second_sub {
+                                    self.grid.ensure_line_class_fresh(self.doc.script());
+                                    sec.sync_main_classes_from(self.grid.model.line_class_index());
+                                }
+                                if cur_active_main != prev_active_main
+                                    || self.editbox.commit_advance_requested
+                                {
+                                    self.grid
+                                        .model
+                                        .set_selection(cur_active_main, self.doc.selection());
+                                    self.grid.scroll_to_active();
+                                }
                             } else {
                                 let sync_one =
                                     |grid: &mut SubtitleGridState,
@@ -2757,11 +2965,13 @@ impl AppShell {
                                                 .effective_event_text(row)
                                                 .unwrap_or_else(|| ev.text());
                                             grid.sync_row_with_text(row, ev, txt);
-                                            if let Some(sec) = sec_opt.as_deref_mut()
-                                                && let Some(cls) =
+                                            if let Some(sec) = sec_opt.as_deref_mut() {
+                                                grid.ensure_line_class_fresh(doc.script());
+                                                if let Some(cls) =
                                                     grid.model.line_class_index().class_of(row)
-                                            {
-                                                sec.update_main_row_class(row, cls);
+                                                {
+                                                    sec.update_main_row_class(row, cls);
+                                                }
                                             }
                                         }
                                     };
@@ -2852,6 +3062,11 @@ impl AppShell {
                                 }
                                 if let Some(row) = self.grid.model.single_selected_active() {
                                     self.doc.set_selection(Some(row), &[row]);
+                                } else if self.grid.model.selected_count()
+                                    == self.grid.model.row_count()
+                                    && self.grid.model.row_count() > 0
+                                {
+                                    self.doc.select_all_rows();
                                 } else {
                                     let sel = self.grid.model.selected_indices();
                                     let act_row = active.or_else(|| sel.first().copied());
@@ -2867,7 +3082,13 @@ impl AppShell {
                                 if let Err(err) =
                                     self.doc.sync_folds_to_script(self.grid.model.folds())
                                 {
-                                    self.record_dialog_error(format!("Fold sync failed: {err}"));
+                                    let err_s = err.to_string();
+                                    let msg = self.format_catalog(
+                                        "err-fold-sync-failed",
+                                        &[("error", &err_s)],
+                                        || format!("Fold sync failed: {err_s}"),
+                                    );
+                                    self.record_dialog_error(msg);
                                 }
                                 let sel = self.grid.model.selected_indices();
                                 let act_row = self
@@ -2884,6 +3105,7 @@ impl AppShell {
                             GridAction::SetStyleClassOverride { row, mode } => {
                                 self.set_style_class_override_for_row(row, mode);
                                 if let Some(ref mut sec) = second_sub {
+                                    self.grid.ensure_line_class_fresh(self.doc.script());
                                     sec.sync_main_classes_from(self.grid.model.line_class_index());
                                 }
                             }
@@ -2981,7 +3203,7 @@ impl AppShell {
                 let frame = egui::Frame::window(ui.style())
                     .fill(rgba(pal.dialog_bg))
                     .stroke(Stroke::new(1.0, rgba(pal.border)));
-                egui::Window::new("Video")
+                egui::Window::new(self.catalog.get("video-detached-title").unwrap_or("Video"))
                     .id(ui.make_persistent_id("hlouis_detached_video_win"))
                     .open(&mut detached_open)
                     .frame(frame)
@@ -3055,7 +3277,7 @@ impl AppShell {
                 );
                 let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
                 let builder = egui::ViewportBuilder::default()
-                    .with_title("Video")
+                    .with_title(self.catalog.get("video-detached-title").unwrap_or("Video"))
                     .with_position(os_pos)
                     .with_inner_size([win_size.x, win_size.y])
                     .with_min_inner_size([240.0, 180.0]);
@@ -3170,6 +3392,11 @@ impl AppShell {
                 && !self.dialogs.lua_dialog.spec.title.is_empty()
             {
                 self.dialogs.lua_dialog.spec.title.clone()
+            } else if active_dlg == ActiveDialog::SortLines && !self.sort_targets_second {
+                self.catalog
+                    .get("dlg-sort-title-main")
+                    .unwrap_or("Arrange Lines")
+                    .to_owned()
             } else {
                 active_dlg.title(&self.catalog)
             };
@@ -3238,15 +3465,15 @@ impl AppShell {
                                 show_mkv_import_dialog(ui, &mut self.mkv_dialog, &self.catalog);
                         }
                         ActiveDialog::StyleManager => {
-                            let style_script = if self.style_manager.second_sub_available
-                                && self.style_manager.target_second_sub
-                            {
-                                second_sub
-                                    .as_deref()
-                                    .map_or_else(|| self.doc.script(), |s| s.doc.script())
-                            } else {
-                                self.doc.script()
-                            };
+                            let targets_sec = self.style_manager.second_sub_available
+                                && self.style_manager.target_second_sub;
+                            let (style_script, rev) =
+                                if targets_sec && let Some(sec) = second_sub.as_deref() {
+                                    (sec.doc.script(), sec.doc.revision())
+                                } else {
+                                    (self.doc.script(), self.doc.revision())
+                                };
+                            self.style_manager.script_revision = Some(rev);
                             style_mgr_action = show_styles_manager(
                                 ui,
                                 &mut self.style_manager,
@@ -3305,12 +3532,11 @@ impl AppShell {
                             );
                         }
                         ActiveDialog::SortLines => {
-                            let sort_sel_count =
-                                if self.second_sub_ui.open && self.second_sub_ui.editable {
-                                    second_sub.as_deref().map_or(0, |s| s.doc.selection().len())
-                                } else {
-                                    self.doc.selection().len()
-                                };
+                            let sort_sel_count = if self.sort_targets_second {
+                                second_sub.as_deref().map_or(0, |s| s.doc.selection().len())
+                            } else {
+                                self.doc.selection().len()
+                            };
                             sort_action = show_sort_dialog(
                                 ui,
                                 &mut self.sort_dialog,
@@ -3322,6 +3548,7 @@ impl AppShell {
                             video_details_close =
                                 show_video_details(ui, &self.video_details, &self.catalog);
                             if !video_details_close
+                                && ui.is_enabled()
                                 && ui.input_mut(|i| {
                                     i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                                 })
@@ -3356,14 +3583,20 @@ impl AppShell {
                             open_autosave_action = self.show_open_autosave_in_shell(ui);
                         }
                         ActiveDialog::LogWindow => {
-                            show_log_window(
-                                ui,
-                                &mut self.log_window_state,
-                                &self.ring_log,
-                                &self.settings,
-                                env!("CARGO_PKG_VERSION"),
-                                &self.catalog,
-                            );
+                            if let Some(LogWindowAction::ExportProblemReport(report)) =
+                                show_log_window(
+                                    ui,
+                                    &mut self.log_window_state,
+                                    &self.ring_log,
+                                    &self.settings,
+                                    env!("CARGO_PKG_VERSION"),
+                                    &self.catalog,
+                                )
+                            {
+                                self.pending_problem_report_export = Some(report);
+                                self.pending_commands
+                                    .push("app/export_problem_report".to_owned());
+                            }
                             ui.add_space(6.0);
                             let close_lbl = self.catalog.get("btn-close").unwrap_or("Close");
                             if ui_theme::dialog_footer_buttons(ui, [(close_lbl, true, true)])[0] {
@@ -3404,6 +3637,22 @@ impl AppShell {
                     ActiveDialog::StyleManager | ActiveDialog::StyleEditor => {
                         self.second_sub_ui.style_editor_targets_second = false;
                     }
+                    ActiveDialog::SortLines => {
+                        self.sort_targets_second = false;
+                    }
+                    ActiveDialog::FontsCheck => {
+                        if self.fonts_check.running {
+                            self.fonts_check.cancel_requested = true;
+                            self.pending_commands
+                                .push("file/fonts_collector/cancel".to_owned());
+                        }
+                    }
+                    ActiveDialog::MotionTracker => {
+                        if self.dialogs.motion_tracker.tracking_active {
+                            self.dialogs.motion_tracker.tracking_active = false;
+                            dialog_action = Some(DialogAction::CancelSignTracker);
+                        }
+                    }
                     ActiveDialog::ChooseAudioTrack => {
                         dialog_action = Some(DialogAction::CancelAudioTrack);
                     }
@@ -3432,7 +3681,11 @@ impl AppShell {
                     self.dialogs.open = None;
                 }
                 HotkeysDialogAction::Apply => {
-                    "Applied hotkey changes.".clone_into(&mut self.status_message);
+                    self.status_message = self
+                        .catalog
+                        .get("status-hotkeys-applied")
+                        .unwrap_or("Applied hotkey changes.")
+                        .to_owned();
                 }
                 HotkeysDialogAction::Help => {
                     self.dialogs.open = Some(ActiveDialog::Help(ui_dialogs::HelpTopic::Overview));
@@ -3466,28 +3719,7 @@ impl AppShell {
                 }
                 HotkeysDialogAction::None => {}
             }
-            match mkv_action {
-                MkvImportAction::ImportSelected {
-                    track_numbers,
-                    mode,
-                } => {
-                    self.status_message = format!("Imported {} MKV track(s)", track_numbers.len());
-                    self.pending_mkv_import = Some((track_numbers, mode));
-                    self.pending_commands.push("mkv/import".to_owned());
-                    self.dialogs.open = None;
-                }
-                MkvImportAction::Close => {
-                    self.dialogs.open = None;
-                }
-                MkvImportAction::RequestPreview(track_num) => {
-                    self.pending_mkv_preview_track = Some(track_num);
-                    self.pending_commands.push("mkv/request_preview".to_owned());
-                }
-                MkvImportAction::CancelReading => {
-                    self.pending_commands.push("mkv/cancel_reading".to_owned());
-                }
-                MkvImportAction::None => {}
-            }
+            self.handle_mkv_import_action(mkv_action);
             if let Some(act) = dialog_action {
                 self.handle_dialog_action(&act);
             }
@@ -3504,7 +3736,13 @@ impl AppShell {
                         if let Err(err) =
                             sec.commit_edit(command, document::CommitType::STYLES, &description)
                         {
-                            self.record_dialog_error(format!("Style update failed: {err}"));
+                            let err_s = err.to_string();
+                            let msg = self.format_catalog(
+                                "err-style-update-failed",
+                                &[("error", &err_s)],
+                                || format!("Style update failed: {err_s}"),
+                            );
+                            self.record_dialog_error(msg);
                         } else {
                             self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
                         }
@@ -3554,8 +3792,14 @@ impl AppShell {
                                     true
                                 }
                                 Err(err) => {
-                                    self.style_editor.error_message = Some(err.to_string());
-                                    self.record_dialog_error(format!("Style update failed: {err}"));
+                                    let err_s = err.to_string();
+                                    self.style_editor.error_message = Some(err_s.clone());
+                                    let msg = self.format_catalog(
+                                        "err-style-update-failed",
+                                        &[("error", &err_s)],
+                                        || format!("Style update failed: {err_s}"),
+                                    );
+                                    self.record_dialog_error(msg);
                                     false
                                 }
                             }
@@ -3564,7 +3808,11 @@ impl AppShell {
                         };
                         if ok {
                             self.pending_error = None;
-                            self.status_message = format!("Updated style '{updated_name}'");
+                            self.status_message = self.format_catalog(
+                                "status-updated-style",
+                                &[("name", &updated_name)],
+                                || format!("Updated style '{updated_name}'"),
+                            );
                             if close {
                                 if self.style_editor.return_to_manager {
                                     self.dialogs.open = Some(ActiveDialog::StyleManager);
@@ -3617,7 +3865,11 @@ impl AppShell {
                         cmd,
                         document::CommitType::SCRIPT_INFO,
                     );
-                    self.status_message = format!("Set YCbCr Matrix to {}", mat.as_str());
+                    self.status_message = self.format_catalog(
+                        "status-set-ycbcr-matrix",
+                        &[("matrix", mat.as_str())],
+                        || format!("Set YCbCr Matrix to {}", mat.as_str()),
+                    );
                     self.dialogs.open = None;
                 }
                 YCbCrMismatchAction::SetHeaderNone => {
@@ -3628,7 +3880,11 @@ impl AppShell {
                         cmd,
                         document::CommitType::SCRIPT_INFO,
                     );
-                    "Set YCbCr Matrix to None".clone_into(&mut self.status_message);
+                    self.status_message = self.format_catalog(
+                        "status-set-ycbcr-matrix",
+                        &[("matrix", "None")],
+                        || "Set YCbCr Matrix to None".to_owned(),
+                    );
                     self.dialogs.open = None;
                 }
                 YCbCrMismatchAction::KeepScript => self.dialogs.open = None,
@@ -3669,6 +3925,26 @@ impl AppShell {
                         self.second_sub_ui.style_editor_targets_second = false;
                         self.dialogs.open = None;
                     }
+                    ActiveDialog::SortLines => {
+                        self.sort_targets_second = false;
+                        self.dialogs.open = None;
+                    }
+                    ActiveDialog::FontsCheck => {
+                        if self.fonts_check.running {
+                            self.fonts_check.cancel_requested = true;
+                            self.pending_commands
+                                .push("file/fonts_collector/cancel".to_owned());
+                        }
+                        self.dialogs.open = None;
+                    }
+                    ActiveDialog::MotionTracker => {
+                        if self.dialogs.motion_tracker.tracking_active {
+                            self.dialogs.motion_tracker.tracking_active = false;
+                            self.pending_commands
+                                .push("dialog/automation/cancel_sign_tracker".to_owned());
+                        }
+                        self.dialogs.open = None;
+                    }
                     _ => {
                         self.dialogs.open = None;
                     }
@@ -3678,6 +3954,13 @@ impl AppShell {
 
         if !self.external_modal_open {
             self.show_file_modal_in_shell(ui, &pal);
+        }
+
+        if let Some(ref mut prog) = self.auto_running_macro
+            && show_auto_macro_progress_modal(ui.ctx(), prog, &self.catalog)
+        {
+            self.pending_commands
+                .push("automation/cancel_running".to_owned());
         }
 
         // 5. Command Palette (Ctrl+Shift+P) incl. HLouis & Template Doctor commands.
@@ -3762,6 +4045,47 @@ impl AppShell {
             {
                 self.command_palette_open = false;
             }
+        }
+        let modal_open_end = self.any_modal_open();
+        if self.had_modal_open && !modal_open_end {
+            ui.ctx().memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        self.had_modal_open = modal_open_end;
+    }
+
+    const fn any_modal_open(&self) -> bool {
+        self.dialogs.open.is_some()
+            || self.file_menu.modal.is_some()
+            || self.command_palette_open
+            || self.external_modal_open
+            || self.auto_running_macro.is_some()
+    }
+
+    pub(crate) fn handle_mkv_import_action(&mut self, action: MkvImportAction) {
+        match action {
+            MkvImportAction::ImportSelected {
+                track_numbers,
+                mode,
+            } => {
+                self.pending_mkv_import = Some((track_numbers, mode));
+                self.pending_commands.push("mkv/import".to_owned());
+                self.dialogs.open = None;
+            }
+            MkvImportAction::Close => {
+                self.dialogs.open = None;
+            }
+            MkvImportAction::RequestPreview(track_num) => {
+                self.pending_mkv_preview_track = Some(track_num);
+                self.pending_commands.push("mkv/request_preview".to_owned());
+            }
+            MkvImportAction::CancelReading => {
+                self.pending_commands.push("mkv/cancel_reading".to_owned());
+            }
+            MkvImportAction::None => {}
         }
     }
 
@@ -4159,7 +4483,7 @@ impl AppShell {
         self.grid
             .model
             .set_selection(self.doc.active_line(), self.doc.selection());
-        self.editbox.active_line = None;
+        self.editbox.invalidate_cache();
     }
 
     fn toggle_inline_style_tag(&mut self, cmd_id: &str) {
@@ -4185,7 +4509,7 @@ impl AppShell {
             self.editbox.last_sel_end_byte = sel_end;
             self.editbox.last_cursor_byte = sel_end;
             self.editbox.set_cursor_char_index(Some(after_char));
-            self.editbox.active_line = None;
+            self.editbox.invalidate_cache();
             if let Some(ev) = self
                 .doc
                 .script()
@@ -4294,4 +4618,55 @@ pub fn build_adjust_length_cmd(
         }
     }
     (!changes.is_empty()).then_some(ass_core::EditCommand::ModifyEventTimes(changes))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextInputFocus {
+    None,
+    EditBox,
+    OtherText,
+}
+
+impl TextInputFocus {
+    const fn from_flags(in_text: bool, in_editbox: bool) -> Self {
+        if !in_text {
+            Self::None
+        } else if in_editbox {
+            Self::EditBox
+        } else {
+            Self::OtherText
+        }
+    }
+}
+
+const fn is_numpad_key_chord(chord: KeyChord) -> bool {
+    let code = chord.raw_code() & 0xFFFF;
+    code >= 300 && code <= 315
+}
+
+const fn is_non_printable_always_key(
+    chord: KeyChord,
+    raw_key: Option<(egui::Modifiers, Key)>,
+) -> bool {
+    if is_numpad_key_chord(chord) {
+        return true;
+    }
+    if let Some((_, key)) = raw_key {
+        return matches!(
+            key,
+            Key::F1
+                | Key::F2
+                | Key::F3
+                | Key::F4
+                | Key::F5
+                | Key::F6
+                | Key::F7
+                | Key::F8
+                | Key::F9
+                | Key::F10
+                | Key::F11
+                | Key::F12
+        );
+    }
+    false
 }

@@ -13,8 +13,10 @@ use egui::{
 use i18n_catalog::{Catalog, Locale};
 use second_sub::{EditTarget, SecondSubController, SecondSubMode};
 use settings::{DeinterlaceMode, HdrDisplayMode, ThemeMode};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use syntax_highlight::TagDisplayMode;
 use theme::{BaseTheme, ThemeSpec};
 use ui_dialogs::{ActiveDialog, HelpTopic};
@@ -160,7 +162,106 @@ impl CachedMenuLabels {
     }
 }
 
-fn elide_label_to_width(
+fn str_sig(s: &str) -> (u64, u64, usize) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in s.as_bytes() {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b);
+    }
+    (h1, h2, s.len())
+}
+
+fn font_sig(font: &egui::FontId) -> (u32, u64) {
+    let fam = match &font.family {
+        egui::FontFamily::Proportional => 1,
+        egui::FontFamily::Monospace => 2,
+        egui::FontFamily::Name(n) => str_sig(n.as_ref()).0 | 4,
+    };
+    (font.size.to_bits(), fam)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MenuRowCacheKey {
+    ppp_bits: u32,
+    epoch: u64,
+    font_size_bits: u32,
+    font_fam: u64,
+    color_rgba: [u8; 4],
+    max_w_bits: u32,
+    text_sig: (u64, u64, usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SubmenuWidthCacheKey {
+    ppp_bits: u32,
+    epoch: u64,
+    font_size_bits: u32,
+    font_fam: u64,
+    inline_checkbox: bool,
+    labels_sig: (u64, u64, usize),
+}
+
+struct MenuLayoutCache {
+    epoch: ui_theme::GalleyEpoch,
+    last_epoch: u64,
+    last_ppp_bits: u32,
+    row_galleys: HashMap<MenuRowCacheKey, (Arc<Galley>, bool)>,
+    submenu_widths: HashMap<SubmenuWidthCacheKey, f32>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl MenuLayoutCache {
+    fn new() -> Self {
+        Self {
+            epoch: ui_theme::GalleyEpoch::default(),
+            last_epoch: 0,
+            last_ppp_bits: 0,
+            row_galleys: HashMap::with_capacity(256),
+            submenu_widths: HashMap::with_capacity(64),
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn sync(&mut self, ctx: &egui::Context) -> (u64, u32) {
+        let ep = self.epoch.sync(ctx);
+        let ppp = ctx.pixels_per_point().to_bits();
+        if ep != self.last_epoch || ppp != self.last_ppp_bits {
+            self.row_galleys.clear();
+            self.submenu_widths.clear();
+            self.last_epoch = ep;
+            self.last_ppp_bits = ppp;
+        }
+        (ep, ppp)
+    }
+}
+
+fn with_menu_layout_cache<R>(
+    ctx: &egui::Context,
+    f: impl FnOnce(&mut MenuLayoutCache, u64, u32) -> R,
+) -> R {
+    let cache_id = egui::Id::unique("hlouis_menu_layout_cache");
+    let arc =
+        if let Some(existing) = ctx.data(|d| d.get_temp::<Arc<Mutex<MenuLayoutCache>>>(cache_id)) {
+            existing
+        } else {
+            let created = Arc::new(Mutex::new(MenuLayoutCache::new()));
+            ctx.data_mut(|d| d.insert_temp(cache_id, Arc::clone(&created)));
+            created
+        };
+    let Ok(mut guard) = arc.lock() else {
+        let mut fallback = MenuLayoutCache::new();
+        let (ep, ppp) = fallback.sync(ctx);
+        return f(&mut fallback, ep, ppp);
+    };
+    let (ep, ppp) = guard.sync(ctx);
+    f(&mut guard, ep, ppp)
+}
+
+fn elide_label_to_width_uncached(
     painter: &egui::Painter,
     label: &str,
     font_id: &egui::FontId,
@@ -201,6 +302,110 @@ fn elide_label_to_width(
     buf.push_str(&label[..best_end]);
     buf.push('…');
     (painter.layout_no_wrap(buf, font_id.clone(), color), true)
+}
+
+fn cached_elide_label_to_width(
+    ui: &Ui,
+    label: &str,
+    font_id: &egui::FontId,
+    color: Color32,
+    max_width: Option<f32>,
+) -> (Arc<Galley>, bool) {
+    let (font_size_bits, font_fam) = font_sig(font_id);
+    let max_w_bits = max_width.map_or(0, f32::to_bits);
+    let text_sig = str_sig(label);
+    if let Some(hit) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = MenuRowCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            color_rgba: color.to_array(),
+            max_w_bits,
+            text_sig,
+        };
+        cache.row_galleys.get(&key).cloned()
+    }) {
+        return hit;
+    }
+
+    let computed = if let Some(cap) = max_width {
+        elide_label_to_width_uncached(ui.painter(), label, font_id, color, cap)
+    } else {
+        (
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), font_id.clone(), color),
+            false,
+        )
+    };
+    with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        if cache.row_galleys.len() >= 1024 {
+            cache.row_galleys.clear();
+        }
+        let key = MenuRowCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            color_rgba: color.to_array(),
+            max_w_bits,
+            text_sig,
+        };
+        cache.row_galleys.insert(key, computed.clone());
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+    });
+    computed
+}
+
+fn cached_shortcut_galley(
+    ui: &Ui,
+    shortcut: &str,
+    font_id: &egui::FontId,
+    color: Color32,
+) -> Option<Arc<Galley>> {
+    if shortcut.is_empty() {
+        return None;
+    }
+    let (font_size_bits, font_fam) = font_sig(font_id);
+    let text_sig = str_sig(shortcut);
+    if let Some((hit, _)) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = MenuRowCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            color_rgba: color.to_array(),
+            max_w_bits: u32::MAX,
+            text_sig,
+        };
+        cache.row_galleys.get(&key).cloned()
+    }) {
+        return Some(hit);
+    }
+    let built = ui.fonts_mut(|f| f.layout_no_wrap(shortcut.to_owned(), font_id.clone(), color));
+    with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        if cache.row_galleys.len() >= 1024 {
+            cache.row_galleys.clear();
+        }
+        let key = MenuRowCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            color_rgba: color.to_array(),
+            max_w_bits: u32::MAX,
+            text_sig,
+        };
+        cache.row_galleys.insert(key, (Arc::clone(&built), false));
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+    });
+    Some(built)
 }
 
 /// Restores theme borders and backgrounds for inputs/buttons embedded inside an egui menu.
@@ -271,10 +476,7 @@ fn paint_menu_row_constrained(
         MENU_TEXT_LEFT
     };
 
-    let shortcut_galley = ui.fonts_mut(|f| {
-        (!shortcut.is_empty())
-            .then(|| f.layout_no_wrap(shortcut.to_owned(), font_id.clone(), shortcut_col))
-    });
+    let shortcut_galley = cached_shortcut_galley(ui, shortcut, &font_id, shortcut_col);
 
     let trailing_w = if is_submenu {
         12.0
@@ -293,13 +495,9 @@ fn paint_menu_row_constrained(
 
     let (label_galley, was_elided) = if let Some(cap_w) = max_width {
         let max_lbl_w = (cap_w - text_left - trailing_gap - trailing_w - MENU_RIGHT_PAD).max(16.0);
-        elide_label_to_width(ui.painter(), label, &font_id, text_col, max_lbl_w)
+        cached_elide_label_to_width(ui, label, &font_id, text_col, Some(max_lbl_w))
     } else {
-        (
-            ui.painter()
-                .layout_no_wrap(label.to_owned(), font_id.clone(), text_col),
-            false,
-        )
+        cached_elide_label_to_width(ui, label, &font_id, text_col, None)
     };
 
     let alloc_w = if let Some(cap_w) = max_width {
@@ -877,6 +1075,29 @@ fn flush_submenu_inner_w(ui: &Ui, target_right_x: f32, min_outer_w: f32) -> f32 
 /// Tight content-fit submenu inner width with symmetric left/right margins (`pad_right == pad_left`).
 fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32 {
     let font_id = TextStyle::Button.resolve(ui.style());
+    let (font_size_bits, font_fam) = font_sig(&font_id);
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (labels.len() as u64);
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4 ^ (labels.len() as u64);
+    for &lbl in labels {
+        let (a, b, len) = str_sig(lbl);
+        h1 = h1.wrapping_mul(0x0100_0000_01b3) ^ a ^ (len as u64);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ b;
+    }
+    let labels_sig = (h1, h2, labels.len());
+    if let Some(hit) = with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            inline_checkbox,
+            labels_sig,
+        };
+        cache.submenu_widths.get(&key).copied()
+    }) {
+        return hit;
+    }
+
     let color = ui.visuals().widgets.inactive.text_color();
     let mut max_label_w = 0.0_f32;
     ui.fonts_mut(|f| {
@@ -896,9 +1117,33 @@ fn tight_submenu_inner_w(ui: &Ui, labels: &[&str], inline_checkbox: bool) -> f32
         MENU_TEXT_LEFT
     };
     let equal_right_pad = MENU_TEXT_LEFT;
-    (text_left_pad + max_label_w + equal_right_pad)
+    let width = (text_left_pad + max_label_w + equal_right_pad)
         .ceil()
-        .max(120.0)
+        .max(120.0);
+    with_menu_layout_cache(ui.ctx(), |cache, ep, ppp| {
+        if cache.submenu_widths.len() >= 256 {
+            cache.submenu_widths.clear();
+        }
+        let key = SubmenuWidthCacheKey {
+            ppp_bits: ppp,
+            epoch: ep,
+            font_size_bits,
+            font_fam,
+            inline_checkbox,
+            labels_sig,
+        };
+        cache.submenu_widths.insert(key, width);
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+    });
+    width
+}
+
+#[cfg(test)]
+pub(crate) fn menu_cache_misses(ctx: &egui::Context) -> usize {
+    with_menu_layout_cache(ctx, |cache, _, _| cache.misses)
 }
 
 #[derive(Clone, Copy)]
@@ -954,6 +1199,7 @@ impl AppShell {
         ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
         egui::MenuBar::new().ui(ui, |ui| {
             let mut cmd_to_run: Option<&'static str> = None;
+            let mut sort_second_clicked = false;
             let mut chosen_auto_macro: Option<String> = None;
             let mut auto_menu_open = false;
             let mut recent_submenu_open = false;
@@ -1156,18 +1402,19 @@ impl AppShell {
                                 .default_video_pane_right_x
                                 .unwrap_or(auto_mid_x + 220.0);
                             let recent_w = flush_submenu_inner_w(ui, def_right_x, 180.0);
-                            let entries = self.file_menu.build_recent_entries();
                             let empty_lbl = self
                                 .catalog
                                 .get("menu-file-recent-empty")
                                 .unwrap_or("(No recent files)");
-                            if let Some(hit) = render_recent_entries_list(
-                                ui,
-                                RecentMenuKind::Subtitle,
-                                &entries,
-                                empty_lbl,
-                                recent_w,
-                            ) {
+                            if let Some(hit) = self.file_menu.with_recent_kind(0, |entries| {
+                                render_recent_entries_list(
+                                    ui,
+                                    RecentMenuKind::Subtitle,
+                                    entries,
+                                    empty_lbl,
+                                    recent_w,
+                                )
+                            }) {
                                 recent_clicked = Some(hit);
                             }
                         },
@@ -1899,6 +2146,7 @@ impl AppShell {
                     )
                     .clicked()
                     {
+                        sort_second_clicked = true;
                         cmd_to_run = Some("subtitle/sort/dialog");
                         ui.close();
                     }
@@ -2318,14 +2566,15 @@ impl AppShell {
                                 .default_video_pane_right_x
                                 .unwrap_or(auto_mid_x + 220.0);
                             let recent_w = flush_submenu_inner_w(ui, def_right_x, 180.0);
-                            let entries = self.file_menu.build_recent_video_entries();
-                            if let Some(hit) = render_recent_entries_list(
-                                ui,
-                                RecentMenuKind::Video,
-                                &entries,
-                                empty_recent_lbl,
-                                recent_w,
-                            ) {
+                            if let Some(hit) = self.file_menu.with_recent_kind(1, |entries| {
+                                render_recent_entries_list(
+                                    ui,
+                                    RecentMenuKind::Video,
+                                    entries,
+                                    empty_recent_lbl,
+                                    recent_w,
+                                )
+                            }) {
                                 recent_clicked = Some(hit);
                             }
                         },
@@ -2548,14 +2797,15 @@ impl AppShell {
                                     recent_submenu_open = true;
                                     let tc_rec_w =
                                         flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
-                                    let entries = self.file_menu.build_recent_timecodes_entries();
-                                    if let Some(hit) = render_recent_entries_list(
-                                        ui,
-                                        RecentMenuKind::Timecodes,
-                                        &entries,
-                                        empty_recent_lbl,
-                                        tc_rec_w,
-                                    ) {
+                                    if let Some(hit) = self.file_menu.with_recent_kind(2, |entries| {
+                                        render_recent_entries_list(
+                                            ui,
+                                            RecentMenuKind::Timecodes,
+                                            entries,
+                                            empty_recent_lbl,
+                                            tc_rec_w,
+                                        )
+                                    }) {
                                         recent_clicked = Some(hit);
                                     }
                                 },
@@ -2647,14 +2897,15 @@ impl AppShell {
                                     recent_submenu_open = true;
                                     let kf_rec_w =
                                         flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
-                                    let entries = self.file_menu.build_recent_keyframes_entries();
-                                    if let Some(hit) = render_recent_entries_list(
-                                        ui,
-                                        RecentMenuKind::Keyframes,
-                                        &entries,
-                                        empty_recent_lbl,
-                                        kf_rec_w,
-                                    ) {
+                                    if let Some(hit) = self.file_menu.with_recent_kind(3, |entries| {
+                                        render_recent_entries_list(
+                                            ui,
+                                            RecentMenuKind::Keyframes,
+                                            entries,
+                                            empty_recent_lbl,
+                                            kf_rec_w,
+                                        )
+                                    }) {
                                         recent_clicked = Some(hit);
                                     }
                                 },
@@ -3085,14 +3336,15 @@ impl AppShell {
                             recent_submenu_open = true;
                             let recent_w =
                                 flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
-                            let entries = self.file_menu.build_recent_audio_entries();
-                            if let Some(hit) = render_recent_entries_list(
-                                ui,
-                                RecentMenuKind::Audio,
-                                &entries,
-                                empty_recent_lbl,
-                                recent_w,
-                            ) {
+                            if let Some(hit) = self.file_menu.with_recent_kind(4, |entries| {
+                                render_recent_entries_list(
+                                    ui,
+                                    RecentMenuKind::Audio,
+                                    entries,
+                                    empty_recent_lbl,
+                                    recent_w,
+                                )
+                            }) {
                                 recent_clicked = Some(hit);
                             }
                         },
@@ -4360,6 +4612,9 @@ impl AppShell {
                     self.status_message = msg;
                 }
             }
+            if sort_second_clicked {
+                self.sort_from_second_menu = true;
+            }
             if let Some(cmd) = cmd_to_run
                 && !self.try_handle_file_menu_command(cmd)
             {
@@ -4373,43 +4628,82 @@ impl AppShell {
     }
 }
 
+const MAX_AUTO_MENU_DEPTH: usize = 8;
+
 enum AutoMenuNode<'a> {
     Submenu {
         label: &'a str,
         children: Vec<AutoMenuNode<'a>>,
     },
     Leaf {
-        label: &'a str,
+        label: Cow<'a, str>,
         entry: &'a crate::AutomationMenuEntry,
     },
 }
 
 fn insert_auto_menu_path<'a>(
-    nodes: &mut Vec<AutoMenuNode<'a>>,
-    segments: &[&'a str],
+    mut cur: &mut Vec<AutoMenuNode<'a>>,
+    menu_path: &'a str,
     entry: &'a crate::AutomationMenuEntry,
 ) {
-    let Some((&head, rest)) = segments.split_first() else {
-        return;
-    };
-    if rest.is_empty() {
-        nodes.push(AutoMenuNode::Leaf { label: head, entry });
-        return;
+    let mut depth = 0usize;
+    let mut rest = menu_path.trim_matches('/');
+    loop {
+        if rest.is_empty() {
+            cur.push(AutoMenuNode::Leaf {
+                label: Cow::Borrowed(menu_path),
+                entry,
+            });
+            return;
+        }
+        if depth >= MAX_AUTO_MENU_DEPTH {
+            cur.push(AutoMenuNode::Leaf {
+                label: Cow::Borrowed(rest),
+                entry,
+            });
+            return;
+        }
+        let Some(slash) = rest.find('/') else {
+            cur.push(AutoMenuNode::Leaf {
+                label: Cow::Borrowed(rest.trim()),
+                entry,
+            });
+            return;
+        };
+        let head = rest[..slash].trim();
+        let after = rest[slash + 1..].trim_start_matches('/');
+        if after.is_empty() {
+            cur.push(AutoMenuNode::Leaf {
+                label: Cow::Borrowed(if head.is_empty() { menu_path } else { head }),
+                entry,
+            });
+            return;
+        }
+        if head.is_empty() {
+            rest = after;
+            continue;
+        }
+        let pos = if let Some(existing) = cur
+            .iter()
+            .position(|n| matches!(n, AutoMenuNode::Submenu { label, .. } if *label == head))
+        {
+            existing
+        } else {
+            cur.push(AutoMenuNode::Submenu {
+                label: head,
+                children: Vec::new(),
+            });
+            cur.len() - 1
+        };
+        match &mut cur[pos] {
+            AutoMenuNode::Submenu { children, .. } => {
+                cur = children;
+                rest = after;
+                depth += 1;
+            }
+            AutoMenuNode::Leaf { .. } => return,
+        }
     }
-    if let Some(pos) = nodes
-        .iter()
-        .position(|n| matches!(n, AutoMenuNode::Submenu { label, .. } if *label == head))
-        && let AutoMenuNode::Submenu { children, .. } = &mut nodes[pos]
-    {
-        insert_auto_menu_path(children, rest, entry);
-        return;
-    }
-    let mut children = Vec::new();
-    insert_auto_menu_path(&mut children, rest, entry);
-    nodes.push(AutoMenuNode::Submenu {
-        label: head,
-        children,
-    });
 }
 
 fn render_auto_menu_nodes(ui: &mut Ui, nodes: &[AutoMenuNode<'_>], chosen: &mut Option<String>) {
@@ -4423,7 +4717,7 @@ fn render_auto_menu_nodes(ui: &mut Ui, nodes: &[AutoMenuNode<'_>], chosen: &mut 
                 });
             }
             AutoMenuNode::Leaf { label, entry } => {
-                let mut resp = styled_menu_item(ui, None, None, label, "", entry.enabled);
+                let mut resp = styled_menu_item(ui, None, None, label.as_ref(), "", entry.enabled);
                 if !entry.description.is_empty() {
                     resp = resp.on_hover_text(&entry.description);
                 }
@@ -4442,20 +4736,8 @@ fn render_automation_macro_menu_tree(
     chosen: &mut Option<String>,
 ) {
     let mut roots = Vec::with_capacity(entries.len());
-    let mut segs: Vec<&str> = Vec::with_capacity(6);
     for entry in entries.iter().filter(|e| !e.is_bundled) {
-        segs.clear();
-        segs.extend(
-            entry
-                .menu_path
-                .split('/')
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        );
-        if segs.is_empty() {
-            segs.push(entry.menu_path.as_str());
-        }
-        insert_auto_menu_path(&mut roots, &segs, entry);
+        insert_auto_menu_path(&mut roots, &entry.menu_path, entry);
     }
     render_auto_menu_nodes(ui, &roots, chosen);
 }

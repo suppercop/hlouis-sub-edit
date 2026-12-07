@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 #[path = "../fuzz_targets/bodies/ass_tools.rs"]
 mod body_ass_tools;
+#[path = "../fuzz_targets/bodies/automation4.rs"]
+mod body_automation4;
 #[path = "../fuzz_targets/bodies/edit_box_ops.rs"]
 mod body_edit_box_ops;
 #[path = "../fuzz_targets/bodies/edit_ops.rs"]
@@ -190,6 +192,16 @@ fn smoke_fuzz_all_eleven_parsers_zero_panics() {
         "fuzz_karaskel",
         &[kara_seed],
         body_kara_templater::run,
+        &mut rng,
+    );
+    let lua_seed: &[u8] = br#"script_name="Seed"
+local re = require("aegisub.re")
+local function p(subs, sel) re.find("hello", "[a-z]+") end
+aegisub.register_macro("Seed/Run", "", p)"#;
+    run_target_with_extra_seeds(
+        "fuzz_automation4",
+        &[lua_seed],
+        body_automation4::run,
         &mut rng,
     );
 }

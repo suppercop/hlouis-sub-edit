@@ -46,6 +46,9 @@ pub(crate) struct RuntimeState {
     pub progress_pct: f64,
     pub progress_task: Option<String>,
     pub progress_title: Option<String>,
+    pub progress_sink: Option<Arc<std::sync::Mutex<crate::host::MacroProgressSnapshot>>>,
+    pub progress_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub last_wakeup_pct_q4: i32,
     pub active_execution_ns: u64,
     pub active_slice_start: Option<Instant>,
     pub max_wall_time: Duration,
@@ -118,6 +121,35 @@ impl RuntimeState {
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled || self.cancel_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn notify_progress(&mut self, update_pct: bool, force_wakeup: bool) {
+        #[allow(clippy::cast_possible_truncation)]
+        let norm = ((self.progress_pct / 100.0) as f32).clamp(0.0, 1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let q4 = (norm * 400.0) as i32;
+        let should_wake =
+            force_wakeup || self.last_wakeup_pct_q4 < 0 || q4 != self.last_wakeup_pct_q4;
+        if let Some(ref sink) = self.progress_sink {
+            let mut guard = sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if update_pct {
+                guard.progress = Some(norm);
+            }
+            if guard.title.as_deref() != self.progress_title.as_deref() {
+                guard.title.clone_from(&self.progress_title);
+            }
+            if guard.task.as_deref() != self.progress_task.as_deref() {
+                guard.task.clone_from(&self.progress_task);
+            }
+        }
+        if should_wake {
+            self.last_wakeup_pct_q4 = q4;
+            if let Some(ref wake) = self.progress_wakeup {
+                wake();
+            }
+        }
     }
 }
 
@@ -2214,21 +2246,32 @@ fn install_progress_table(
     progress.raw_set(
         "set",
         lua.create_function(move |_, pct: f64| {
-            p_set.borrow_mut().progress_pct = pct.clamp(0.0, 100.0);
+            let clamped = if pct.is_finite() {
+                pct.clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let mut st = p_set.borrow_mut();
+            st.progress_pct = clamped;
+            st.notify_progress(true, false);
             Ok(())
         })?,
     )?;
     progress.raw_set(
         "task",
         lua.create_function(move |_, msg: String| {
-            p_task.borrow_mut().progress_task = Some(msg);
+            let mut st = p_task.borrow_mut();
+            st.progress_task = Some(msg);
+            st.notify_progress(false, true);
             Ok(())
         })?,
     )?;
     progress.raw_set(
         "title",
         lua.create_function(move |_, msg: String| {
-            p_title.borrow_mut().progress_title = Some(msg);
+            let mut st = p_title.borrow_mut();
+            st.progress_title = Some(msg);
+            st.notify_progress(false, true);
             Ok(())
         })?,
     )?;

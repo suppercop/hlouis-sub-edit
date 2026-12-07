@@ -17,6 +17,7 @@ use mkv_subs::{ExtractedTrack, MkvError, SubtitleCodec, TrackInfo, TrackType};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
+use std::sync::atomic::AtomicBool;
 use thiserror::Error;
 
 /// Explicit, never-silent errors returned by `mkv-import`.
@@ -346,6 +347,20 @@ impl TrackPickerModel {
         track_number: u64,
         max_lines: usize,
     ) -> Result<&[String], ImportError> {
+        self.load_preview_cancellable(reader, track_number, max_lines, None)
+    }
+
+    /// Cancellable variant of [`Self::load_preview`] forwarding `cancel` into [`mkv_subs::preview_track`].
+    ///
+    /// # Errors
+    /// Returns [`ImportError`] if cancelled (`MkvError::Cancelled`), unsupported, or MKV reading fails.
+    pub fn load_preview_cancellable<R: Read + Seek>(
+        &mut self,
+        reader: R,
+        track_number: u64,
+        max_lines: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<&[String], ImportError> {
         let pos = self
             .rows
             .iter()
@@ -363,7 +378,7 @@ impl TrackPickerModel {
                 },
             });
         }
-        let extracted = mkv_subs::preview_track(reader, track_number, max_lines.max(1), None)?;
+        let extracted = mkv_subs::preview_track(reader, track_number, max_lines.max(1), cancel)?;
         let is_text_sub = matches!(
             extracted.track.subtitle_codec,
             SubtitleCodec::Srt | SubtitleCodec::WebVtt
@@ -429,6 +444,17 @@ fn unselectable_reason_for(codec: &SubtitleCodec) -> Option<String> {
     }
 }
 
+/// Lists all Matroska tracks while checking `cancel` cooperatively during EBML scanning.
+///
+/// # Errors
+/// Returns [`ImportError::Mkv`] if cancelled or Matroska metadata is malformed.
+pub fn list_tracks_cancellable<R: Read + Seek>(
+    reader: R,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<TrackInfo>, ImportError> {
+    mkv_subs::list_tracks_cancellable(reader, cancel).map_err(ImportError::Mkv)
+}
+
 /// Imports one or more selected tracks from `reader` in a single pass via `mkv-subs`, returning
 /// both the [`ImportOutput`] and any non-fatal warnings collected from [`ExtractedTrack::warnings`].
 ///
@@ -440,14 +466,29 @@ pub fn import_tracks_with_warnings<R: Read + Seek>(
     track_numbers: &[u64],
     mode: MultiTrackMode,
 ) -> Result<(ImportOutput, Vec<String>), ImportError> {
+    import_tracks_with_warnings_cancellable(reader, track_numbers, mode, None, |_, _| {})
+}
+
+/// Cancellable variant of [`import_tracks_with_warnings`] forwarding `cancel` and `on_progress`
+/// directly into [`mkv_subs::extract_tracks_with_text_transform`].
+///
+/// # Errors
+/// Returns [`ImportError`] on cancellation, no tracks selected, unsupported codec, or 0-event tracks.
+pub fn import_tracks_with_warnings_cancellable<R: Read + Seek>(
+    reader: R,
+    track_numbers: &[u64],
+    mode: MultiTrackMode,
+    cancel: Option<&AtomicBool>,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<(ImportOutput, Vec<String>), ImportError> {
     if track_numbers.is_empty() {
         return Err(ImportError::NoTracksSelected);
     }
     let mut map = mkv_subs::extract_tracks_with_text_transform(
         reader,
         track_numbers,
-        None,
-        |_, _| {},
+        cancel,
+        on_progress,
         |raw, codec, out| {
             if *codec == SubtitleCodec::WebVtt {
                 srt_text_to_ass_append_opts::<true, true>(raw, out);
@@ -1919,5 +1960,36 @@ mod tests {
 
         srt_text_to_ass_into("<<<<b>bold</b><<<", &mut out);
         assert_eq!(out, r"<<<{\b1}bold{\b0}<<<");
+    }
+
+    #[test]
+    fn w14_6b_ui_53_cancellable_list_preview_and_import_forward_cancel() {
+        use std::io::Cursor;
+        use std::sync::atomic::AtomicBool;
+
+        let cancel = AtomicBool::new(true);
+        let empty: &[u8] = &[];
+
+        assert!(matches!(
+            list_tracks_cancellable(Cursor::new(empty), Some(&cancel)),
+            Err(ImportError::Mkv(MkvError::Cancelled))
+        ));
+
+        let mut picker = TrackPickerModel::from_tracks(&[fake_track(1, "S_TEXT/ASS", "eng", true)]);
+        assert!(matches!(
+            picker.load_preview_cancellable(Cursor::new(empty), 1, 5, Some(&cancel)),
+            Err(ImportError::Mkv(MkvError::Cancelled))
+        ));
+
+        assert!(matches!(
+            import_tracks_with_warnings_cancellable(
+                Cursor::new(empty),
+                &[1],
+                MultiTrackMode::MergeSeparateStyles,
+                Some(&cancel),
+                |_, _| {},
+            ),
+            Err(ImportError::Mkv(MkvError::Cancelled))
+        ));
     }
 }

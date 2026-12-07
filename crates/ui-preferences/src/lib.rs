@@ -20,7 +20,9 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use ui_theme::{GalleyEpoch, ThemeController, exact_color_edit_button_srgb, resolve_theme_spec};
+use ui_theme::{
+    GalleyEpoch, ThemeController, exact_color_edit_button_srgb_localized, resolve_theme_spec,
+};
 
 /// Navigation pages matching Aegisub 3.5.1's Preferences tree (minus legacy Automation and
 /// standalone Hotkeys).
@@ -2056,6 +2058,7 @@ fn show_cached_tint_row(
     reset_lbl: &Arc<Galley>,
     default_rgba: [u8; 4],
     color_opt: &mut Option<[u8; 4]>,
+    catalog: &Catalog,
 ) {
     let icon_sz = ui.spacing().icon_width;
     let icon_gap = ui.spacing().icon_spacing;
@@ -2143,7 +2146,8 @@ fn show_cached_tint_row(
             .show(|ui| {
                 let mut cur = color_opt.unwrap_or(default_rgba);
                 let mut srgb = [cur[0], cur[1], cur[2]];
-                if exact_color_edit_button_srgb(ui, id_salt, &mut srgb).changed() {
+                if exact_color_edit_button_srgb_localized(ui, id_salt, &mut srgb, catalog).changed()
+                {
                     cur[0] = srgb[0];
                     cur[1] = srgb[1];
                     cur[2] = srgb[2];
@@ -2244,7 +2248,15 @@ fn show_interface_page(
         &iface_cache.perf_overlay,
     );
 
-    show_interface_grid_section(ui, state, &iface_cache, settings, has_accesskit, focused_id);
+    show_interface_grid_section(
+        ui,
+        state,
+        &iface_cache,
+        settings,
+        catalog,
+        has_accesskit,
+        focused_id,
+    );
 
     state.chrome_cache.interface = Some(iface_cache);
 }
@@ -2254,6 +2266,7 @@ fn show_interface_grid_section(
     state: &mut PreferencesDialogState,
     cache: &InterfaceGalleyCache,
     settings: &mut AppSettings,
+    catalog: &Catalog,
     has_accesskit: bool,
     focused_id: Option<egui::Id>,
 ) {
@@ -2331,6 +2344,7 @@ fn show_interface_grid_section(
         &cache.reset_btn,
         [165, 207, 231, 255],
         &mut settings.interface.grid_header_color,
+        catalog,
     );
     show_cached_tint_row(
         ui,
@@ -2339,6 +2353,7 @@ fn show_interface_grid_section(
         &cache.reset_btn,
         [196, 236, 201, 255],
         &mut settings.interface.grid_line_num_color,
+        catalog,
     );
 
     show_interface_grid_fonts(ui, state, cache, settings, has_accesskit, focused_id);

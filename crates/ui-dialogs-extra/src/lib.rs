@@ -23,8 +23,8 @@ pub mod ycbcr_mismatch;
 pub use attachments::{
     AttachmentEntry, AttachmentKind, AttachmentsAction, AttachmentsDialogState, FONT_EXTENSIONS,
     GRAPHIC_EXTENSIONS, ass_uudecode, ass_uuencode, attach_bytes, build_attach_command,
-    build_delete_attachment_command, delete_attachment, extract_attachment_bytes, list_attachments,
-    show_attachments_manager,
+    build_attach_many_command, build_delete_attachment_command, delete_attachment,
+    extract_attachment_bytes, list_attachments, show_attachments_manager,
 };
 pub use dummy_video::{
     DummyVideoAction, DummyVideoConfig, DummyVideoDialogState, show_dummy_video_dialog,
@@ -37,8 +37,9 @@ pub use export::{
     CleanScriptInfoConfig, EXPORT_ENCODINGS, ExportDialogAction, ExportDialogState,
     ExportFilterItem, ExportFilterKind, ExportFormat, ExportOptions, ExportSummary,
     FramerateTransformConfig, FramerateTransformMode, apply_export_filters, build_exported_script,
-    build_exported_script_with_timecodes, clean_tags_in_place, clean_tags_text, encode_export_text,
-    export_script_to_path, export_script_to_path_with_timecodes, export_script_to_string,
+    build_exported_script_with_timecodes, clean_tags_in_place, clean_tags_text,
+    encode_ass_for_save, encode_export_text, export_script_to_path,
+    export_script_to_path_with_timecodes, export_script_to_string,
     export_script_to_string_with_timecodes, fix_styles_in_place, show_export_dialog,
 };
 pub use fonts_check::{

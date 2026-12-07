@@ -672,11 +672,7 @@ pub(crate) fn show_resample_dialog(
                         for m in YCBCR_MATRICES {
                             let sel = cur == m;
                             if ui.selectable_label(sel, m).clicked() {
-                                d.ycbcr_matrix = if m == "None" {
-                                    None
-                                } else {
-                                    Some(m.to_owned())
-                                };
+                                d.ycbcr_matrix = Some(m.to_owned());
                             }
                         }
                     });

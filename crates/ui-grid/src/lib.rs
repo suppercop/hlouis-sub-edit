@@ -1027,8 +1027,9 @@ impl SubtitleGridState {
         self.comment_rows = comment_rows;
         self.model.update_timings_only(&rows);
         self.timing_scratch = rows;
-        if self.model.line_filter() == LineFilter::All {
-            self.model.mark_line_class_dirty();
+        self.model.mark_line_class_dirty();
+        if self.model.line_filter() != LineFilter::All {
+            self.ensure_line_class_fresh(script);
         }
         if self.filter.overlaps_only {
             self.apply_quick_filter(script);

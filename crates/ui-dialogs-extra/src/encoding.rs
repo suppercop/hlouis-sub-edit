@@ -18,32 +18,40 @@ pub const ENCODING_CHOICES: &[(&str, &str)] = &[
     ("UTF-32", "Unicode (UTF-32)"),
     ("UTF-32BE", "Unicode (UTF-32BE)"),
     ("UTF-32LE", "Unicode (UTF-32LE)"),
+    ("UTF-7", "Unicode (UTF-7)"),
+    ("IBM864", "Arabic (IBM864)"),
     ("ISO-8859-6", "Arabic (ISO-8859-6)"),
     ("windows-1256", "Arabic (Windows-1256)"),
     ("ISO-8859-13", "Baltic (ISO-8859-13)"),
     ("ISO-8859-4", "Baltic (ISO-8859-4)"),
     ("windows-1257", "Baltic (Windows-1257)"),
     ("ISO-8859-14", "Celtic (ISO-8859-14)"),
+    ("IBM852", "Central European (IBM852)"),
     ("ISO-8859-2", "Central European (ISO-8859-2)"),
     ("windows-1250", "Central European (Windows-1250)"),
     ("GB18030", "Chinese Simplified (GB18030)"),
     ("GB2312", "Chinese Simplified (GB2312)"),
     ("GBK", "Chinese Simplified (GBK)"),
+    ("ISO-2022-CN", "Chinese Simplified (ISO-2022-CN)"),
     ("Big5", "Chinese Traditional (Big5)"),
     ("Big5-HKSCS", "Chinese Traditional (Big5-HKSCS)"),
     ("IBM866", "Cyrillic (CP-866)"),
+    ("IBM855", "Cyrillic (IBM855)"),
     ("ISO-8859-5", "Cyrillic (ISO-8859-5)"),
     ("KOI8-R", "Cyrillic (KOI8-R)"),
     ("KOI8-U", "Cyrillic (KOI8-U)"),
     ("windows-1251", "Cyrillic (Windows-1251)"),
     ("ISO-8859-7", "Greek (ISO-8859-7)"),
     ("windows-1253", "Greek (Windows-1253)"),
+    ("IBM862", "Hebrew (IBM862)"),
     ("ISO-8859-8-I", "Hebrew (ISO-8859-8-I)"),
     ("windows-1255", "Hebrew (Windows-1255)"),
     ("EUC-JP", "Japanese (EUC-JP)"),
     ("ISO-2022-JP", "Japanese (ISO-2022-JP)"),
     ("Shift_JIS", "Japanese (Shift_JIS)"),
     ("EUC-KR", "Korean (EUC-KR)"),
+    ("ISO-2022-KR", "Korean (ISO-2022-KR)"),
+    ("JOHAB", "Korean (JOHAB)"),
     ("UHC", "Korean (UHC)"),
     ("ISO-8859-10", "Nordic (ISO-8859-10)"),
     ("ISO-8859-16", "Romanian (ISO-8859-16)"),
@@ -51,10 +59,12 @@ pub const ENCODING_CHOICES: &[(&str, &str)] = &[
     ("ISO-8859-11", "Thai (ISO-8859-11)"),
     ("TIS-620", "Thai (TIS-620)"),
     ("windows-874", "Thai (Windows-874)"),
+    ("IBM857", "Turkish (IBM857)"),
     ("ISO-8859-9", "Turkish (ISO-8859-9)"),
     ("windows-1254", "Turkish (Windows-1254)"),
     ("VISCII", "Vietnamese (VISCII)"),
     ("windows-1258", "Vietnamese (Windows-1258)"),
+    ("IBM850", "Western (IBM850)"),
     ("ISO-8859-1", "Western (ISO-8859-1)"),
     ("ISO-8859-15", "Western (ISO-8859-15)"),
     ("windows-1252", "Western (Windows-1252)"),
@@ -525,8 +535,8 @@ mod tests {
     use i18n_catalog::Locale;
 
     #[test]
-    fn encoding_choices_has_48_supported_entries_defaulting_to_local() {
-        assert_eq!(ENCODING_CHOICES.len(), 48);
+    fn encoding_choices_has_58_supported_entries_defaulting_to_local() {
+        assert_eq!(ENCODING_CHOICES.len(), 58);
         assert_eq!(ENCODING_CHOICES[0], ("Local", "Local"));
         for &(code, label) in ENCODING_CHOICES {
             assert!(
@@ -602,7 +612,7 @@ mod tests {
         harness.run();
         assert_eq!(state.borrow().0.selected_encoding, "UTF-8");
 
-        for _ in 0..3 {
+        for _ in 0..4 {
             harness.key_press(Key::PageDown);
             harness.run();
         }

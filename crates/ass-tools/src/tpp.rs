@@ -58,6 +58,7 @@ struct TppItem {
     index: u32,
     start_cs: u32,
     end_cs: u32,
+    selected: bool,
 }
 
 #[inline]
@@ -69,6 +70,11 @@ fn link_pair(
     bias_mode: BiasMode,
     prevent_overlap: bool,
 ) {
+    let prev_sel = items[prev].selected;
+    let curr_sel = items[curr].selected;
+    if !prev_sel && !curr_sel {
+        return;
+    }
     let prev_end = items[prev].end_cs;
     let next_start = items[curr].start_cs;
 
@@ -77,18 +83,37 @@ fn link_pair(
         if gap <= thresh_cs {
             let shift = compute_biased_shift(gap, bias_mode);
             let meet = prev_end.saturating_add(shift).min(next_start);
-            items[prev].end_cs = meet;
-            items[curr].start_cs = meet;
+            if prev_sel {
+                items[prev].end_cs = meet;
+            }
+            if curr_sel {
+                items[curr].start_cs = meet;
+            }
         }
     } else if prevent_overlap && prev_end > next_start {
         let overlap = prev_end - next_start;
         if overlap <= thresh_cs {
-            let shift = compute_biased_shift(overlap, bias_mode);
-            let meet = next_start.saturating_add(shift).min(prev_end);
-            // Never invert a line (keep end >= start).
-            if meet >= items[prev].start_cs && meet <= items[curr].end_cs {
-                items[prev].end_cs = meet;
-                items[curr].start_cs = meet;
+            match (prev_sel, curr_sel) {
+                (true, true) => {
+                    let shift = compute_biased_shift(overlap, bias_mode);
+                    let meet = next_start.saturating_add(shift).min(prev_end);
+                    // Never invert a line (keep end >= start).
+                    if meet >= items[prev].start_cs && meet <= items[curr].end_cs {
+                        items[prev].end_cs = meet;
+                        items[curr].start_cs = meet;
+                    }
+                }
+                (true, false) => {
+                    if next_start >= items[prev].start_cs {
+                        items[prev].end_cs = next_start;
+                    }
+                }
+                (false, true) => {
+                    if prev_end <= items[curr].end_cs {
+                        items[curr].start_cs = prev_end;
+                    }
+                }
+                (false, false) => {}
             }
         }
     }
@@ -112,8 +137,19 @@ fn advance_kf_pos(kfs: &[u32], mut pos: usize, target: u32) -> usize {
 
 /// Runs the Timing Post-Processor over `script` and returns one atomic [`EditCommand::ModifyEventTimes`].
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCommand {
+    timing_post_process_selected(script, opts, None)
+}
+
+/// Runs the Timing Post-Processor, optionally restricting modified rows to `selected` logical
+/// event indices while preserving neighbor overlap and continuity checks against unselected lines.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn timing_post_process_selected(
+    script: &ScriptFile,
+    opts: TppOptions<'_>,
+    selected: Option<&std::collections::BTreeSet<usize>>,
+) -> EditCommand {
     let Some(events_sec) = script.events_section() else {
         return EditCommand::ModifyEventTimes(Vec::new());
     };
@@ -140,10 +176,11 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
             index,
             start_cs: ev.start().as_cs(),
             end_cs: ev.end().as_cs(),
+            selected: selected.is_none_or(|sel| sel.contains(&idx)),
         });
     }
 
-    if items.is_empty() {
+    if items.is_empty() || !items.iter().any(|it| it.selected) {
         return EditCommand::ModifyEventTimes(Vec::new());
     }
 
@@ -152,6 +189,9 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
     let lead_out_cs = opts.lead_out_ms.map_or(0, ms_to_cs);
     if lead_in_cs > 0 || lead_out_cs > 0 {
         for item in &mut items {
+            if !item.selected {
+                continue;
+            }
             item.start_cs = item.start_cs.saturating_sub(lead_in_cs);
             item.end_cs = item.end_cs.saturating_add(lead_out_cs);
         }
@@ -241,6 +281,9 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
         let mut kf_pos = 0usize;
         let mut prev_start = 0u32;
         for item in &mut items {
+            if !item.selected {
+                continue;
+            }
             if item.start_cs < prev_start {
                 kf_pos = kfs.partition_point(|&t| t < item.start_cs);
             } else {
@@ -277,6 +320,9 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
     // Emit compact timestamp changes only for lines whose timestamps actually changed.
     let mut changes = Vec::with_capacity(items.len());
     for item in items {
+        if !item.selected {
+            continue;
+        }
         if let Some(ev) = events_sec.get_event(item.index as usize) {
             let new_start = AssTime::from_cs(item.start_cs);
             let new_end = AssTime::from_cs(item.end_cs);
@@ -564,5 +610,47 @@ mod tests {
         let ev = script.events().next().unwrap();
         assert!(ev.start() <= ev.end());
         assert_eq!(ev.start(), AssTime::from_cs(110));
+    }
+
+    #[test]
+    fn w14_6b_ui_69_selected_only_preserves_unselected_neighbor_overlap_checks() {
+        use std::collections::BTreeSet;
+
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                "Selected 0",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(110),
+                AssTime::from_cs(200),
+                "Unselected neighbor 1",
+            )),
+        ]);
+        let selected: BTreeSet<usize> = [0].into_iter().collect();
+        let cmd = timing_post_process_selected(
+            &script,
+            TppOptions {
+                lead_in_ms: None,
+                lead_out_ms: Some(300),
+                adjacent: Some(AdjacentLinkConfig {
+                    threshold_ms: 500,
+                    bias: 0.5,
+                    prevent_overlap: true,
+                }),
+                keyframes: None,
+                skip_comments: true,
+                styles_filter: None,
+            },
+            Some(&selected),
+        );
+        cmd.apply(&mut script).expect("apply");
+        let times: Vec<(u32, u32)> = script
+            .events()
+            .map(|e| (e.start().as_cs(), e.end().as_cs()))
+            .collect();
+        assert_eq!(times, vec![(0, 110), (110, 200)]);
     }
 }

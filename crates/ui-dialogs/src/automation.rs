@@ -497,7 +497,7 @@ pub fn show_lua_dialog(
                     if let Some(ctrl) = controls.get(idx)
                         && ctrl.x == 0
                     {
-                        render_lua_control_cell(ui, row_idx, idx, ctrl, avail_w, inputs);
+                        render_lua_control_cell(ui, row_idx, idx, ctrl, avail_w, inputs, catalog);
                         continue;
                     }
                 }
@@ -515,7 +515,7 @@ pub fn show_lua_dialog(
                         }
                         let span = f32::from(u16::try_from(ctrl.width.clamp(1, 24)).unwrap_or(1));
                         let cell_w = span * unit_w + (span - 1.0) * item_gap;
-                        render_lua_control_cell(ui, row_idx, idx, ctrl, cell_w, inputs);
+                        render_lua_control_cell(ui, row_idx, idx, ctrl, cell_w, inputs, catalog);
                         cursor_x = ctrl.x.saturating_add(ctrl.width.max(1));
                     }
                 });
@@ -581,12 +581,14 @@ fn render_lua_control_cell(
     ctrl: &LuaDialogControl,
     cell_w: f32,
     inputs: &mut LuaDialogInputs,
+    catalog: &Catalog,
 ) {
     ui.allocate_ui_with_layout(
         Vec2::new(cell_w, 0.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            let resp = render_lua_control_widget(ui, row_idx, ctrl_idx, ctrl, cell_w, inputs);
+            let resp =
+                render_lua_control_widget(ui, row_idx, ctrl_idx, ctrl, cell_w, inputs, catalog);
             if let Some(hint) = &ctrl.hint
                 && !hint.is_empty()
             {
@@ -657,6 +659,7 @@ fn render_lua_control_widget(
     ctrl: &LuaDialogControl,
     cell_w: f32,
     inputs: &mut LuaDialogInputs,
+    catalog: &Catalog,
 ) -> egui::Response {
     match ctrl.class {
         LuaControlClass::Label => ui.add(egui::Label::new(&ctrl.label).wrap()),
@@ -721,7 +724,7 @@ fn render_lua_control_widget(
             }
         }
         LuaControlClass::Color | LuaControlClass::ColorAlpha | LuaControlClass::Alpha => {
-            render_color_widget(ui, ctrl, ctrl_idx, inputs)
+            render_color_widget(ui, ctrl, ctrl_idx, inputs, catalog)
         }
     }
 }
@@ -776,16 +779,18 @@ fn render_color_widget(
     ctrl: &LuaDialogControl,
     ctrl_idx: usize,
     inputs: &mut LuaDialogInputs,
+    catalog: &Catalog,
 ) -> egui::Response {
     let (rgba, hex, val) = color_and_hex_mut(ctrl, ctrl_idx, inputs);
     match ctrl.class {
         LuaControlClass::Color => {
             ui.horizontal(|ui| {
                 let mut rgb = [rgba[0], rgba[1], rgba[2]];
-                let sw = ui_theme::exact_color_edit_button_srgb(
+                let sw = ui_theme::exact_color_edit_button_srgb_localized(
                     ui,
                     ctrl.name.as_deref().unwrap_or("color"),
                     &mut rgb,
+                    catalog,
                 );
                 if sw.changed() {
                     rgba[0] = rgb[0];

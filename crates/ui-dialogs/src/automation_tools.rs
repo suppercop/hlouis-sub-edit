@@ -13,7 +13,75 @@ use hlouis_tools::{
 };
 use i18n_catalog::Catalog;
 use theme::Palette;
-use ui_theme::{exact_color_edit_button_srgb, rgba};
+use ui_theme::{exact_color_edit_button_srgb_localized, rgba};
+
+/// Modal progress state for an asynchronous background Automation 4 macro (`#31-ui`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoMacroProgress {
+    pub title: String,
+    pub task: String,
+    pub progress: Option<f32>,
+    pub cancel_requested: bool,
+}
+
+/// Renders the modal progress window for a background Automation 4 macro.
+///
+/// Returns `true` if the user clicks Cancel, presses `Escape`, or closes the window via `[X]`.
+pub fn show_auto_macro_progress_modal(
+    ctx: &egui::Context,
+    st: &mut AutoMacroProgress,
+    catalog: &Catalog,
+) -> bool {
+    let mut open = true;
+    let mut cancelled = false;
+    let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+    let cancelling_lbl = catalog
+        .get("dlg-auto-cancelling")
+        .unwrap_or("Cancelling...");
+    egui::Window::new(&st.title)
+        .id(egui::Id::unique("hlouis_auto_macro_progress"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .default_width(340.0)
+        .show(ctx, |ui| {
+            ui.set_min_width(320.0);
+            ui.label(&st.task);
+            ui.add_space(6.0);
+            let bar = match st.progress {
+                Some(p) => ProgressBar::new(p.clamp(0.0, 1.0)).show_percentage(),
+                None => ProgressBar::new(0.0).animate(true),
+            };
+            ui.add(bar);
+            ui.add_space(8.0);
+            let label = if st.cancel_requested {
+                cancelling_lbl
+            } else {
+                cancel_lbl
+            };
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn = ui.add_enabled(!st.cancel_requested, egui::Button::new(label));
+                    if btn.clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+            if !st.cancel_requested
+                && ui.is_enabled()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                cancelled = true;
+            }
+        });
+    if !open || cancelled {
+        st.cancel_requested = true;
+        true
+    } else {
+        false
+    }
+}
 
 /// Active tab inside [`crate::ActiveDialog::MotionTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -573,7 +641,12 @@ fn render_blur_glow_grid(ui: &mut Ui, cfg: &mut BlurGlowConfig, catalog: &Catalo
                 ui.end_row();
 
                 ui.label(g_col_lbl);
-                let _ = exact_color_edit_button_srgb(ui, g_col_lbl.trim(), &mut cfg.glow_color_rgb);
+                let _ = exact_color_edit_button_srgb_localized(
+                    ui,
+                    g_col_lbl.trim(),
+                    &mut cfg.glow_color_rgb,
+                    catalog,
+                );
                 ui.end_row();
             }
         });
@@ -1274,6 +1347,11 @@ pub fn show_svg_import_dialog(
                 .get("dlg-auto-svg-merge")
                 .unwrap_or("Merge paths with matching fill/alpha"),
         );
+
+        if let Some(ref msg) = st.status_msg {
+            ui.add_space(4.0);
+            ui.label(RichText::new(msg).small().color(rgba(palette.error)));
+        }
 
         let can_apply = !st.svg_xml.trim().is_empty();
         let apply_lbl = catalog.get("dlg-auto-apply").unwrap_or("Apply");
