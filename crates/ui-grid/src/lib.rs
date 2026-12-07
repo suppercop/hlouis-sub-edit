@@ -468,6 +468,9 @@ pub struct GridSpell {
     pub enabled: bool,
     /// Most recently rendered visible row range (used by `app-core` to queue only visible rows).
     pub last_visible_range: Range<usize>,
+    /// Actual visible logical row indices rendered in the last frame (avoids scanning folded or
+    /// filtered gaps in `last_visible_range`).
+    pub visible_rows: Vec<usize>,
     rows: HashMap<usize, RowSpell>,
     dirty_rows: Vec<usize>,
     all_dirty: bool,
@@ -525,25 +528,6 @@ impl GridSpell {
     }
 }
 
-#[derive(Debug, Clone)]
-struct CachedTimeGalley {
-    cs: u32,
-    font_bits: u32,
-    generation: u64,
-    galley: Option<Arc<Galley>>,
-}
-
-impl Default for CachedTimeGalley {
-    fn default() -> Self {
-        Self {
-            cs: u32::MAX,
-            font_bits: 0,
-            generation: 0,
-            galley: None,
-        }
-    }
-}
-
 /// Persistent UI state + reusable scratch buffers for the virtualised subtitle grid.
 #[derive(Debug, Clone)]
 pub struct SubtitleGridState {
@@ -598,9 +582,6 @@ pub struct SubtitleGridState {
     header_galleys: [Option<CachedHeaderGalley>; 12],
     row_galley_cache: Vec<CachedGridRowGalleys>,
     style_galley_cache: Vec<(Arc<str>, u32, u64, Arc<Galley>)>,
-    cps_galley_cache: Vec<Option<Arc<Galley>>>,
-    cps_galley_key: (u32, u64),
-    time_galley_cache: Vec<CachedTimeGalley>,
     /// Pre-shaped single-char galleys for printable ASCII `0x20..=0x7E` (0 layout calls on jumps!).
     ascii_galleys: AsciiGalleyCache,
     /// Previous frame's first visible row index (`usize::MAX` before first frame).
@@ -692,9 +673,6 @@ impl Default for SubtitleGridState {
             header_galleys: std::array::from_fn(|_| None),
             row_galley_cache: vec![CachedGridRowGalleys::default(); 256],
             style_galley_cache: Vec::with_capacity(64),
-            cps_galley_cache: vec![None; 64],
-            cps_galley_key: (0, 0),
-            time_galley_cache: vec![CachedTimeGalley::default(); 256],
             ascii_galleys: AsciiGalleyCache::default(),
             last_vis_start: usize::MAX,
             paint_scratch: Vec::with_capacity(2048),
@@ -828,6 +806,25 @@ impl SubtitleGridState {
             .set_line_class(LineClassIndex::from_script(script));
     }
 
+    /// Rebuilds [`LineClassIndex`] from `script` if edits or deferred loads marked it dirty.
+    pub fn ensure_line_class_fresh(&mut self, script: &ScriptFile) {
+        if self.model.is_line_class_dirty()
+            || self.model.line_class_index().len() != self.model.row_count()
+        {
+            self.model
+                .set_line_class(LineClassIndex::from_script(script));
+        }
+    }
+
+    /// Switches the grid's active [`LineFilter`], lazily rebuilding a stale `LineClassIndex`
+    /// before filtering `Dialogue` / `Karaoke`.
+    pub fn set_line_filter(&mut self, filter: LineFilter, script: &ScriptFile) {
+        if filter != LineFilter::All {
+            self.ensure_line_class_fresh(script);
+        }
+        self.model.set_line_filter(filter);
+    }
+
     fn sync_from_script_inner(&mut self, script: &ScriptFile, build_line_class: bool) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
         let rev = self.grid_rev;
@@ -924,25 +921,28 @@ impl SubtitleGridState {
     }
 
     #[inline]
-    fn refresh_hydrated_row_timing(&mut self, idx: usize, ev: &AssEvent, rev: u64) {
+    fn refresh_hydrated_row_timing(&mut self, idx: usize, ev: &AssEvent, rev: u64) -> bool {
         let Some(&slot_u32) = self.row_cache_idx.get(idx) else {
-            return;
+            return false;
         };
         if slot_u32 == u32::MAX {
-            return;
+            return false;
         }
         let is_comment = ev.kind() == EventKind::Comment;
         let start_cs = ev.start().as_cs();
         let end_cs = ev.end().as_cs();
+        let mut comment_changed = false;
         if let Some(slot) = self.hydrated_rows.get_mut(slot_u32 as usize)
-            && (slot.start_cs != start_cs || slot.end_cs != end_cs)
+            && (slot.start_cs != start_cs || slot.end_cs != end_cs || slot.is_comment != is_comment)
         {
+            comment_changed = slot.is_comment != is_comment;
             let dur_changed =
                 slot.end_cs.saturating_sub(slot.start_cs) != end_cs.saturating_sub(start_cs);
             slot.start_cs = start_cs;
             slot.end_cs = end_cs;
+            slot.is_comment = is_comment;
             slot.meta_rev = rev;
-            if dur_changed && !slot.cps_exempt {
+            if (dur_changed && !slot.cps_exempt) || comment_changed {
                 let (new_cps, new_cps_exempt) = hydrate_row_text(
                     ev.text(),
                     is_comment,
@@ -960,6 +960,7 @@ impl SubtitleGridState {
                 slot.cps_rev = rev;
             }
         }
+        comment_changed
     }
 
     /// Fast sync path for timing-only commits (`CommitType::TIMES`, e.g. Shift Times / TPP):
@@ -982,40 +983,53 @@ impl SubtitleGridState {
         let mut rows = std::mem::take(&mut self.timing_scratch);
         rows.clear();
         rows.reserve(count);
+        let mut comment_rows = 0u32;
         let entries = sec.entries();
         if entries.len() == count {
             for entry in entries {
                 if let EventEntry::Event(ev) = entry {
+                    let is_comment = ev.kind() == EventKind::Comment;
+                    comment_rows += u32::from(is_comment);
                     rows.push(RowTiming {
                         start_cs: ev.start().as_cs(),
                         end_cs: ev.end().as_cs(),
-                        is_comment: ev.kind() == EventKind::Comment,
+                        is_comment,
                     });
                 }
             }
             for hi in 0..self.hydrated_indices.len() {
                 let idx = self.hydrated_indices[hi] as usize;
-                if let Some(EventEntry::Event(ev)) = entries.get(idx) {
-                    self.refresh_hydrated_row_timing(idx, ev, rev);
+                if let Some(EventEntry::Event(ev)) = entries.get(idx)
+                    && self.refresh_hydrated_row_timing(idx, ev, rev)
+                {
+                    self.invalidate_row_spell(idx);
                 }
             }
         } else {
             for ev in sec.events() {
+                let is_comment = ev.kind() == EventKind::Comment;
+                comment_rows += u32::from(is_comment);
                 rows.push(RowTiming {
                     start_cs: ev.start().as_cs(),
                     end_cs: ev.end().as_cs(),
-                    is_comment: ev.kind() == EventKind::Comment,
+                    is_comment,
                 });
             }
             for hi in 0..self.hydrated_indices.len() {
                 let idx = self.hydrated_indices[hi] as usize;
-                if let Some(ev) = sec.get_event(idx) {
-                    self.refresh_hydrated_row_timing(idx, ev, rev);
+                if let Some(ev) = sec.get_event(idx)
+                    && self.refresh_hydrated_row_timing(idx, ev, rev)
+                {
+                    self.invalidate_row_spell(idx);
                 }
             }
         }
+        self.comment_rows = comment_rows;
         self.model.update_timings_only(&rows);
         self.timing_scratch = rows;
+        if self.model.line_filter() == LineFilter::All {
+            self.model.mark_line_class_dirty();
+        }
         if self.filter.overlaps_only {
             self.apply_quick_filter(script);
         }
@@ -1040,7 +1054,9 @@ impl SubtitleGridState {
         }
         self.hydrated_indices.clear();
         self.hydrated_rows.clear();
-        if self.model.line_filter() != LineFilter::All {
+        if self.model.line_filter() == LineFilter::All {
+            self.model.mark_line_class_dirty();
+        } else {
             self.model
                 .set_line_class(LineClassIndex::from_script(script));
         }
@@ -1098,6 +1114,14 @@ impl SubtitleGridState {
 
     fn invalidate_row_spell(&mut self, row_idx: usize) {
         self.spell.rows.remove(&row_idx);
+        if self.spell.all_dirty {
+            return;
+        }
+        if self.spell.dirty_rows.len() >= 128 {
+            self.spell.dirty_rows.clear();
+            self.spell.all_dirty = true;
+            return;
+        }
         if !self.spell.dirty_rows.contains(&row_idx) {
             self.spell.dirty_rows.push(row_idx);
         }
@@ -1119,14 +1143,22 @@ impl SubtitleGridState {
         let new_start = ev.start().as_cs();
         let new_end = ev.end().as_cs();
         if update_timing_and_meta {
-            self.model.update_row_timing(
-                row_idx,
-                RowTiming {
-                    start_cs: new_start,
-                    end_cs: new_end,
-                    is_comment,
-                },
-            );
+            let was_timing = self.model.row_timing(row_idx);
+            let new_timing = RowTiming {
+                start_cs: new_start,
+                end_cs: new_end,
+                is_comment,
+            };
+            if was_timing != new_timing {
+                if was_timing.is_comment != is_comment {
+                    if is_comment {
+                        self.comment_rows = self.comment_rows.saturating_add(1);
+                    } else {
+                        self.comment_rows = self.comment_rows.saturating_sub(1);
+                    }
+                }
+                self.model.update_row_timing(row_idx, new_timing);
+            }
         }
         let _ =
             self.model
@@ -1135,13 +1167,16 @@ impl SubtitleGridState {
             return;
         };
         if slot_u32 == u32::MAX {
-            self.hydrate_row_with_text(row_idx, ev, effective_text, rev);
             self.invalidate_row_spell(row_idx);
             return;
         }
         if let Some(slot) = self.hydrated_rows.get_mut(slot_u32 as usize) {
+            let mut comment_changed = false;
+            let mut effect_changed = false;
             if update_timing_and_meta {
-                let meta_changed = slot.is_comment != is_comment
+                comment_changed = slot.is_comment != is_comment;
+                effect_changed = slot.effect != ev.effect();
+                let meta_changed = comment_changed
                     || slot.layer != ev.layer()
                     || slot.start_cs != new_start
                     || slot.end_cs != new_end
@@ -1150,7 +1185,7 @@ impl SubtitleGridState {
                     || slot.margin_v != ev.margin_v()
                     || slot.style.as_ref() != ev.style()
                     || slot.actor != ev.name()
-                    || slot.effect != ev.effect();
+                    || effect_changed;
                 if meta_changed {
                     slot.meta_rev = rev;
                     slot.is_comment = is_comment;
@@ -1194,9 +1229,9 @@ impl SubtitleGridState {
             if text_changed {
                 slot.text_rev = rev;
             }
-            // Offsets of the old text are meaningless once the text changed: drop them until
-            // re-checked (an identical re-sync keeps the underlines).
-            if self.old_text_buf != slot.display_text {
+            // Offsets/eligibility can change when visible text, override tags, Comment flag, or
+            // Effect change: invalidate spell for this row in all such cases.
+            if text_changed || comment_changed || effect_changed {
                 self.invalidate_row_spell(row_idx);
             }
         }

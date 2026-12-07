@@ -338,6 +338,9 @@ impl OverlapIndex {
             return;
         }
         let old_timing = self.rows[row];
+        if old_timing == new_timing {
+            return;
+        }
         let old_active = Self::is_active_timing(old_timing);
         let new_active = Self::is_active_timing(new_timing);
 
@@ -584,6 +587,9 @@ pub struct GridModel {
     /// Cached fast-path flag: `true` only when `selected_count == 1`, `active_row == Some(r)`,
     /// and `selected_bits` has exclusively bit `r` set.
     single_is_active: bool,
+    /// Set when bulk/deferred text or timing edits happen while `LineFilter::All` is active so
+    /// `LineClassIndex` is lazily rebuilt before switching to `Dialogue` / `Karaoke`.
+    line_class_dirty: bool,
     line_filter: LineFilter,
     selected_count: usize,
     active_row: Option<usize>,
@@ -633,6 +639,7 @@ impl GridModel {
         if self.line_class.len() != n {
             self.line_class = LineClassIndex::new();
             self.line_filter = LineFilter::All;
+            self.line_class_dirty = n > 0;
         }
         self.rebuild_visible_map();
         self.sync_visible_subset_flag();
@@ -642,6 +649,7 @@ impl GridModel {
     pub fn load_rows_with_class(&mut self, rows: &[RowTiming], line_class: LineClassIndex) {
         let prev_filter = self.line_filter;
         self.line_class = line_class;
+        self.line_class_dirty = false;
         self.line_filter = prev_filter;
         self.load_rows(rows);
         if self.line_filter != LineFilter::All {
@@ -666,11 +674,26 @@ impl GridModel {
     /// Replaces the cached [`LineClassIndex`] without rebuilding timings or selection.
     pub fn set_line_class(&mut self, line_class: LineClassIndex) {
         self.line_class = line_class;
+        self.line_class_dirty = false;
         if self.line_filter != LineFilter::All {
             self.rebuild_visible_map();
             self.sync_visible_subset_flag();
             self.ensure_active_row_visible();
         }
+    }
+
+    /// Marks cached [`LineClassIndex`] as stale (used when bulk/deferred text edits occur under
+    /// `LineFilter::All` so it can be lazily rebuilt on leaving `All` or syncing `SecondSub`).
+    #[inline]
+    pub fn mark_line_class_dirty(&mut self) {
+        self.line_class_dirty = true;
+    }
+
+    /// Returns `true` when [`LineClassIndex`] needs a lazy rebuild from the script.
+    #[inline]
+    #[must_use]
+    pub const fn is_line_class_dirty(&self) -> bool {
+        self.line_class_dirty
     }
 
     /// Loads events and classifies every line in a single pass, building pre-computed Dialogue and
@@ -726,6 +749,7 @@ impl GridModel {
         text: &str,
     ) -> bool {
         if self.line_class.len() != self.row_count() {
+            self.line_class_dirty = true;
             return false;
         }
         let changed = self.line_class.update_line_fields(row, style, effect, text);
@@ -928,7 +952,8 @@ impl GridModel {
                 self.selected_bits[wi] &= !cleared;
             }
         }
-        self.single_is_active = false;
+        self.single_is_active =
+            self.selected_count == 1 && self.active_row.is_some_and(|a| self.is_selected(a));
         self.all_rows_selected = false;
     }
 
@@ -2517,5 +2542,37 @@ mod tests {
         model.clear_selection();
         model.click(130);
         assert_eq!(model.single_selected_active(), Some(130));
+    }
+
+    #[test]
+    fn prune_hidden_selections_preserves_single_is_active_invariant() {
+        let mut model = GridModel::new();
+        let rows = vec![
+            RowTiming {
+                start_cs: 0,
+                end_cs: 100,
+                is_comment: false,
+            },
+            RowTiming {
+                start_cs: 100,
+                end_cs: 200,
+                is_comment: false,
+            },
+            RowTiming {
+                start_cs: 200,
+                end_cs: 300,
+                is_comment: false,
+            },
+        ];
+        model.load_rows(&rows);
+        // Select rows 0 and 2, with row 0 active, then filter to mask out row 2.
+        model.set_selection(Some(0), &[0, 2]);
+        model.set_filter_mask(Some(vec![1, 1, 0]));
+        assert_eq!(model.selected_indices(), vec![0]);
+        assert_eq!(
+            model.single_selected_active(),
+            Some(0),
+            "single_is_active must reflect remaining single active selection after pruning hidden rows"
+        );
     }
 }

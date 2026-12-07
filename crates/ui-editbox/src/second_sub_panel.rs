@@ -10,12 +10,15 @@
 
 use ass_core::ScriptFile;
 use egui::{Color32, CornerRadius, FontId, Frame, Galley, Margin, Stroke, Ui, Vec2};
+use i18n_catalog::{Catalog, Locale};
 use second_sub::{
     CachedMatchRow, EditTarget, SecondSubController, SecondSubMode, SecondSubPanelCache,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use theme::Palette;
 use ui_theme::rgba;
+
+static DEFAULT_EN_CATALOG: LazyLock<Catalog> = LazyLock::new(|| Catalog::for_locale(Locale::En));
 
 /// User action emitted by [`show_second_sub_panel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +48,7 @@ struct RowGalleyKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ChromeGalleyKey {
     generation: u64,
+    locale: u8,
     text_primary_rgba: u32,
     text_secondary_rgba: u32,
     text_disabled_rgba: u32,
@@ -163,14 +167,45 @@ fn layout_wrapped(
     ui.fonts_mut(|f| f.layout(text.to_owned(), font_id, color, wrap_width))
 }
 
+fn resolve_label<'a>(
+    catalog: &'a Catalog,
+    key: &str,
+    menu_fallback_key: &str,
+    en_fallback: &'a str,
+) -> &'a str {
+    if let Some(s) = catalog.get(key) {
+        return s;
+    }
+    if catalog.locale() != Locale::En
+        && let Some(s) = catalog.get(menu_fallback_key)
+    {
+        return s;
+    }
+    en_fallback
+}
+
+fn resolve_target_label<'a>(
+    catalog: &'a Catalog,
+    key: &str,
+    shared_key: &str,
+    fallback: &'a str,
+) -> &'a str {
+    catalog
+        .get(key)
+        .or_else(|| catalog.get(shared_key))
+        .unwrap_or(fallback)
+}
+
 fn ensure_chrome_galleys<'a>(
     ui: &Ui,
     slot: &'a mut Option<CachedChromeGalleys>,
     generation: u64,
     palette: &Palette,
+    catalog: &Catalog,
 ) -> &'a CachedChromeGalleys {
     let key = ChromeGalleyKey {
         generation,
+        locale: catalog.locale() as u8,
         text_primary_rgba: rgba_u32(palette.text_primary),
         text_secondary_rgba: rgba_u32(palette.text_secondary),
         text_disabled_rgba: rgba_u32(palette.text_disabled),
@@ -182,20 +217,50 @@ fn ensure_chrome_galleys<'a>(
         let secondary = rgba(palette.text_secondary);
         let disabled = rgba(palette.text_disabled);
         let sel_text = rgba(palette.selection_text);
+        let copy_lbl = resolve_label(
+            catalog,
+            "second-panel-copy-text",
+            "menu-sub-second-copy-text",
+            "Copy text",
+        );
+        let use_sec_lbl = resolve_label(
+            catalog,
+            "second-panel-use-second",
+            "menu-sub-second-use-second-timing",
+            "Use 2nd timing",
+        );
+        let use_main_lbl = resolve_label(
+            catalog,
+            "second-panel-use-main",
+            "menu-sub-second-use-main-timing",
+            "Use main timing",
+        );
+        let main_lbl = resolve_target_label(
+            catalog,
+            "second-panel-target-main",
+            "dlg-styles-main-target",
+            "Main",
+        );
+        let second_lbl = resolve_target_label(
+            catalog,
+            "second-panel-target-second",
+            "dlg-styles-second-target",
+            "Second",
+        );
         let btn_font = || FontId::proportional(11.5);
         *slot = Some(CachedChromeGalleys {
             key,
             no_match: layout_no_wrap(ui, "—", FontId::proportional(12.0), disabled),
-            copy_enabled: layout_no_wrap(ui, "Copy text", btn_font(), primary),
-            copy_disabled: layout_no_wrap(ui, "Copy text", btn_font(), disabled),
-            use_second_enabled: layout_no_wrap(ui, "Use 2nd timing", btn_font(), primary),
-            use_second_disabled: layout_no_wrap(ui, "Use 2nd timing", btn_font(), disabled),
-            use_main_enabled: layout_no_wrap(ui, "Use main timing", btn_font(), primary),
-            use_main_disabled: layout_no_wrap(ui, "Use main timing", btn_font(), disabled),
-            target_main_active: layout_no_wrap(ui, "Main", btn_font(), sel_text),
-            target_main_inactive: layout_no_wrap(ui, "Main", btn_font(), secondary),
-            target_second_active: layout_no_wrap(ui, "Second", btn_font(), sel_text),
-            target_second_inactive: layout_no_wrap(ui, "Second", btn_font(), secondary),
+            copy_enabled: layout_no_wrap(ui, copy_lbl, btn_font(), primary),
+            copy_disabled: layout_no_wrap(ui, copy_lbl, btn_font(), disabled),
+            use_second_enabled: layout_no_wrap(ui, use_sec_lbl, btn_font(), primary),
+            use_second_disabled: layout_no_wrap(ui, use_sec_lbl, btn_font(), disabled),
+            use_main_enabled: layout_no_wrap(ui, use_main_lbl, btn_font(), primary),
+            use_main_disabled: layout_no_wrap(ui, use_main_lbl, btn_font(), disabled),
+            target_main_active: layout_no_wrap(ui, main_lbl, btn_font(), sel_text),
+            target_main_inactive: layout_no_wrap(ui, main_lbl, btn_font(), secondary),
+            target_second_active: layout_no_wrap(ui, second_lbl, btn_font(), sel_text),
+            target_second_inactive: layout_no_wrap(ui, second_lbl, btn_font(), secondary),
         });
     }
     match slot.as_ref() {
@@ -291,6 +356,7 @@ fn render_action_bar(
     editable: bool,
     edit_target: EditTarget,
     palette: &Palette,
+    catalog: &Catalog,
 ) -> SecondSubPanelAction {
     let copy_galley = if has_match {
         Arc::clone(&chrome.copy_enabled)
@@ -303,24 +369,43 @@ fn render_action_bar(
         Arc::clone(&chrome.use_second_disabled)
     };
 
+    let copy_tip = resolve_label(
+        catalog,
+        "second-panel-copy-tip",
+        "menu-sub-second-copy-text",
+        "Copy second subtitle text to main line (Alt+Shift+1)",
+    );
+    let use_second_tip = resolve_label(
+        catalog,
+        "second-panel-use-second-tip",
+        "menu-sub-second-use-second-timing",
+        "Apply second subtitle timing to main line (Alt+Shift+2)",
+    );
+    let use_main_tip = resolve_label(
+        catalog,
+        "second-panel-use-main-tip",
+        "menu-sub-second-use-main-timing",
+        "Apply main line timing to second subtitle (Alt+Shift+3)",
+    );
+    let target_main_tip = resolve_target_label(
+        catalog,
+        "second-panel-target-main-tip",
+        "dlg-styles-main-target",
+        "Edit box targets Main subtitle",
+    );
+    let target_second_tip = resolve_target_label(
+        catalog,
+        "second-panel-target-second-tip",
+        "dlg-styles-second-target",
+        "Edit box targets Second subtitle",
+    );
+
     let mut action = SecondSubPanelAction::None;
     ui.horizontal(|ui| {
-        if action_button(
-            ui,
-            copy_galley,
-            has_match,
-            "Copy second subtitle text to main line (Alt+Shift+1)",
-            palette,
-        ) {
+        if action_button(ui, copy_galley, has_match, copy_tip, palette) {
             action = SecondSubPanelAction::CopyText;
         }
-        if action_button(
-            ui,
-            use_second_galley,
-            has_match,
-            "Apply second subtitle timing to main line (Alt+Shift+2)",
-            palette,
-        ) {
+        if action_button(ui, use_second_galley, has_match, use_second_tip, palette) {
             action = SecondSubPanelAction::UseSecondTiming;
         }
         if editable {
@@ -329,13 +414,7 @@ fn render_action_bar(
             } else {
                 Arc::clone(&chrome.use_main_disabled)
             };
-            if action_button(
-                ui,
-                use_main_galley,
-                has_match,
-                "Apply main line timing to second subtitle (Alt+Shift+3)",
-                palette,
-            ) {
+            if action_button(ui, use_main_galley, has_match, use_main_tip, palette) {
                 action = SecondSubPanelAction::UseMainTiming;
             }
             ui.separator();
@@ -348,7 +427,7 @@ fn render_action_bar(
                 ui,
                 target_main_galley,
                 edit_target == EditTarget::Main,
-                "Edit box targets Main subtitle",
+                target_main_tip,
                 palette,
             ) {
                 action = SecondSubPanelAction::SetEditTarget(EditTarget::Main);
@@ -362,7 +441,7 @@ fn render_action_bar(
                 ui,
                 target_second_galley,
                 edit_target == EditTarget::Second,
-                "Edit box targets Second subtitle",
+                target_second_tip,
                 palette,
             ) {
                 action = SecondSubPanelAction::SetEditTarget(EditTarget::Second);
@@ -372,12 +451,8 @@ fn render_action_bar(
     action
 }
 
-/// Renders the compact Second Subtitle strip just above the main edit box.
-///
-/// Refreshes `panel_state.cache` in O(1) with zero heap allocations on steady-state frames,
-/// paints matched line(s) (`"start -> end"`, `"{n} CPS"`, and text) in muted
-/// `palette.text_secondary` (or `"—"` in `palette.text_disabled` when no line matches), and
-/// exposes Mode A / Mode B action buttons and the Mode B `Main` / `Second` edit-target switch.
+/// Renders the compact Second Subtitle strip just above the main edit box using the default
+/// English catalog.
 #[must_use]
 pub fn show_second_sub_panel(
     ui: &mut Ui,
@@ -387,6 +462,32 @@ pub fn show_second_sub_panel(
     second: &SecondSubController,
     panel_state: &mut SecondSubPanelState,
     palette: &Palette,
+) -> SecondSubPanelAction {
+    show_second_sub_panel_localized(
+        ui,
+        main_script,
+        main_row,
+        main_commit_id,
+        second,
+        panel_state,
+        palette,
+        &DEFAULT_EN_CATALOG,
+    )
+}
+
+/// Localized variant of [`show_second_sub_panel`] resolving action and target-switch labels from
+/// `catalog` (zero allocations on steady frames once `chrome_galleys` is populated for `locale`).
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn show_second_sub_panel_localized(
+    ui: &mut Ui,
+    main_script: &ScriptFile,
+    main_row: Option<usize>,
+    main_commit_id: u64,
+    second: &SecondSubController,
+    panel_state: &mut SecondSubPanelState,
+    palette: &Palette,
+    catalog: &Catalog,
 ) -> SecondSubPanelAction {
     panel_state
         .cache
@@ -408,7 +509,13 @@ pub fn show_second_sub_panel(
     };
     ensure_row_galleys(ui, panel_state, row_key, palette, wrap_width);
 
-    let chrome = ensure_chrome_galleys(ui, &mut panel_state.chrome_galleys, generation, palette);
+    let chrome = ensure_chrome_galleys(
+        ui,
+        &mut panel_state.chrome_galleys,
+        generation,
+        palette,
+        catalog,
+    );
     let has_match = !panel_state.row_galleys.is_empty();
     let editable = second.mode == SecondSubMode::Editable;
     let no_match_galley = Arc::clone(&chrome.no_match);
@@ -423,7 +530,15 @@ pub fn show_second_sub_panel(
 
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
-        action = render_action_bar(ui, chrome, has_match, editable, second.edit_target, palette);
+        action = render_action_bar(
+            ui,
+            chrome,
+            has_match,
+            editable,
+            second.edit_target,
+            palette,
+            catalog,
+        );
 
         if has_match {
             for row_g in &panel_state.row_galleys {
@@ -598,5 +713,46 @@ mod tests {
         let _ = collect_painted_texts(&ctx, &main, Some(0), &second, &mut state, &pal);
         ctx.set_fonts(egui::FontDefinitions::default());
         let _ = collect_painted_texts(&ctx, &main, Some(0), &second, &mut state, &pal);
+    }
+
+    #[test]
+    fn localized_panel_renders_vietnamese_labels_without_hardcoded_english() {
+        let main = make_script(&[(100, 300, "Main line")]);
+        let second_script = make_script(&[(100, 300, "Phụ đề 2")]);
+        let mut second =
+            SecondSubController::from_script(second_script, None, SecondSubFormat::Ass);
+        second.set_mode(SecondSubMode::Editable);
+
+        let mut state = SecondSubPanelState::new();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_second_sub_panel_localized(
+                ui,
+                &main,
+                Some(0),
+                1,
+                &second,
+                &mut state,
+                &pal,
+                &cat_vi,
+            );
+        });
+        out.textures_delta.clear();
+        let texts: Vec<String> = ui_theme::galley_check::text_galleys(&out.shapes)
+            .into_iter()
+            .map(|g| g.job.text.clone())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Chính"),
+            "expected localized Main label: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Phụ đề 2"),
+            "expected localized Second label: {texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Copy text"));
     }
 }

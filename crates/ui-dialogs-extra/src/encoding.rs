@@ -1,5 +1,5 @@
 //! Charset detection on open and "Choose Encoding" dialog when detection confidence is low
-//! or decoding produces replacement errors. Offers Aegisub's full 58-entry iconv charset list
+//! or decoding produces replacement errors. Offers Aegisub's supported charset list
 //! (defaulting to `Local` / system ANSI), with Enter = OK and Esc closing an open combo popup
 //! before cancelling the dialog.
 
@@ -8,7 +8,7 @@ use egui::{Align, Key, Modifiers, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use std::path::PathBuf;
 
-/// Aegisub's full 58-entry iconv charset list (`(code, display_label)`), defaulting to `Local`.
+/// Supported charset list (`(code, display_label)`), defaulting to `Local`.
 pub const ENCODING_CHOICES: &[(&str, &str)] = &[
     ("Local", "Local"),
     ("UTF-8", "Unicode (UTF-8)"),
@@ -18,40 +18,32 @@ pub const ENCODING_CHOICES: &[(&str, &str)] = &[
     ("UTF-32", "Unicode (UTF-32)"),
     ("UTF-32BE", "Unicode (UTF-32BE)"),
     ("UTF-32LE", "Unicode (UTF-32LE)"),
-    ("UTF-7", "Unicode (UTF-7)"),
-    ("IBM864", "Arabic (IBM-864)"),
     ("ISO-8859-6", "Arabic (ISO-8859-6)"),
     ("windows-1256", "Arabic (Windows-1256)"),
     ("ISO-8859-13", "Baltic (ISO-8859-13)"),
     ("ISO-8859-4", "Baltic (ISO-8859-4)"),
     ("windows-1257", "Baltic (Windows-1257)"),
     ("ISO-8859-14", "Celtic (ISO-8859-14)"),
-    ("IBM852", "Central European (IBM-852)"),
     ("ISO-8859-2", "Central European (ISO-8859-2)"),
     ("windows-1250", "Central European (Windows-1250)"),
     ("GB18030", "Chinese Simplified (GB18030)"),
     ("GB2312", "Chinese Simplified (GB2312)"),
     ("GBK", "Chinese Simplified (GBK)"),
-    ("ISO-2022-CN", "Chinese Simplified (ISO-2022-CN)"),
     ("Big5", "Chinese Traditional (Big5)"),
     ("Big5-HKSCS", "Chinese Traditional (Big5-HKSCS)"),
     ("IBM866", "Cyrillic (CP-866)"),
-    ("IBM855", "Cyrillic (IBM-855)"),
     ("ISO-8859-5", "Cyrillic (ISO-8859-5)"),
     ("KOI8-R", "Cyrillic (KOI8-R)"),
     ("KOI8-U", "Cyrillic (KOI8-U)"),
     ("windows-1251", "Cyrillic (Windows-1251)"),
     ("ISO-8859-7", "Greek (ISO-8859-7)"),
     ("windows-1253", "Greek (Windows-1253)"),
-    ("IBM862", "Hebrew (IBM-862)"),
     ("ISO-8859-8-I", "Hebrew (ISO-8859-8-I)"),
     ("windows-1255", "Hebrew (Windows-1255)"),
     ("EUC-JP", "Japanese (EUC-JP)"),
     ("ISO-2022-JP", "Japanese (ISO-2022-JP)"),
     ("Shift_JIS", "Japanese (Shift_JIS)"),
     ("EUC-KR", "Korean (EUC-KR)"),
-    ("ISO-2022-KR", "Korean (ISO-2022-KR)"),
-    ("JOHAB", "Korean (JOHAB)"),
     ("UHC", "Korean (UHC)"),
     ("ISO-8859-10", "Nordic (ISO-8859-10)"),
     ("ISO-8859-16", "Romanian (ISO-8859-16)"),
@@ -59,12 +51,10 @@ pub const ENCODING_CHOICES: &[(&str, &str)] = &[
     ("ISO-8859-11", "Thai (ISO-8859-11)"),
     ("TIS-620", "Thai (TIS-620)"),
     ("windows-874", "Thai (Windows-874)"),
-    ("IBM857", "Turkish (IBM-857)"),
     ("ISO-8859-9", "Turkish (ISO-8859-9)"),
     ("windows-1254", "Turkish (Windows-1254)"),
     ("VISCII", "Vietnamese (VISCII)"),
     ("windows-1258", "Vietnamese (Windows-1258)"),
-    ("IBM850", "Western (IBM-850)"),
     ("ISO-8859-1", "Western (ISO-8859-1)"),
     ("ISO-8859-15", "Western (ISO-8859-15)"),
     ("windows-1252", "Western (Windows-1252)"),
@@ -535,9 +525,15 @@ mod tests {
     use i18n_catalog::Locale;
 
     #[test]
-    fn encoding_choices_has_58_aegisub_entries_defaulting_to_local() {
-        assert_eq!(ENCODING_CHOICES.len(), 58);
+    fn encoding_choices_has_48_supported_entries_defaulting_to_local() {
+        assert_eq!(ENCODING_CHOICES.len(), 48);
         assert_eq!(ENCODING_CHOICES[0], ("Local", "Local"));
+        for &(code, label) in ENCODING_CHOICES {
+            assert!(
+                subtitle_formats::decode_subtitle_with_label(b"hello", code).is_ok(),
+                "ENCODING_CHOICES entry ({code}, {label}) must resolve cleanly in subtitle_formats"
+            );
+        }
         let st = ChooseEncodingState::default();
         assert_eq!(st.selected_encoding, "Local");
         let st_empty = ChooseEncodingState::from_bytes(PathBuf::from("a.srt"), b"hi".to_vec(), "");
@@ -610,10 +606,8 @@ mod tests {
             harness.key_press(Key::PageDown);
             harness.run();
         }
-        for _ in 0..6 {
-            harness.key_press(Key::ArrowDown);
-            harness.run();
-        }
+        harness.key_press(Key::ArrowDown);
+        harness.run();
         harness.get_by_label("Japanese (Shift_JIS)").click();
         harness.run();
         assert_eq!(state.borrow().0.selected_encoding, "Shift_JIS");

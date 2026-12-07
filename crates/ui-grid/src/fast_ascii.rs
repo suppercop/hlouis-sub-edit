@@ -7,10 +7,17 @@ use super::{
 use egui::Shape;
 use std::sync::Arc;
 
-/// Pre-shaped single-char galleys for printable ASCII `0x20..=0x7E` (95 characters).
+/// Pre-shaped single-char galleys for printable ASCII `0x20..=0x7E` (95 characters), plus common
+/// 2-byte numeric/timestamp pairs (`"00".."99"`, `"0:".."9:"`, `":0"..":9"`, `"0.".."9."`,
+/// `".0"..".9"`) so ASS timestamps never emit isolated digit shapes.
 #[derive(Clone)]
 pub(crate) struct AsciiGalleyCache {
     galleys: [Option<(Arc<Galley>, f32)>; 95],
+    pair_digits: [Option<(Arc<Galley>, f32)>; 100],
+    pair_digit_colon: [Option<(Arc<Galley>, f32)>; 10],
+    pair_colon_digit: [Option<(Arc<Galley>, f32)>; 10],
+    pair_digit_dot: [Option<(Arc<Galley>, f32)>; 10],
+    pair_dot_digit: [Option<(Arc<Galley>, f32)>; 10],
     key: (u32, u64),
     height: f32,
 }
@@ -19,6 +26,11 @@ impl Default for AsciiGalleyCache {
     fn default() -> Self {
         Self {
             galleys: std::array::from_fn(|_| None),
+            pair_digits: std::array::from_fn(|_| None),
+            pair_digit_colon: std::array::from_fn(|_| None),
+            pair_colon_digit: std::array::from_fn(|_| None),
+            pair_digit_dot: std::array::from_fn(|_| None),
+            pair_dot_digit: std::array::from_fn(|_| None),
             key: (0, 0),
             height: 12.0,
         }
@@ -62,8 +74,45 @@ impl AsciiGalleyCache {
                 }
                 self.galleys[i] = Some((g, adv));
             }
+            let mut shape_pair = |a: u8, b: u8| {
+                let mut s = String::with_capacity(2);
+                s.push(char::from(a));
+                s.push(char::from(b));
+                let g = f.layout_no_wrap(s, font_body.clone(), Color32::PLACEHOLDER);
+                let adv = g.size().x;
+                (g, adv)
+            };
+            for a in b'0'..=b'9' {
+                let da = usize::from(a - b'0');
+                for b in b'0'..=b'9' {
+                    let db = usize::from(b - b'0');
+                    self.pair_digits[da * 10 + db] = Some(shape_pair(a, b));
+                }
+                self.pair_digit_colon[da] = Some(shape_pair(a, b':'));
+                self.pair_colon_digit[da] = Some(shape_pair(b':', a));
+                self.pair_digit_dot[da] = Some(shape_pair(a, b'.'));
+                self.pair_dot_digit[da] = Some(shape_pair(b'.', a));
+            }
         });
         self.key = (font_bits, generation);
+    }
+
+    #[inline]
+    fn lookup_pair(&self, a: u8, b: u8) -> Option<(&Arc<Galley>, f32)> {
+        let slot = if a.is_ascii_digit() && b.is_ascii_digit() {
+            self.pair_digits[usize::from(a - b'0') * 10 + usize::from(b - b'0')].as_ref()
+        } else if a.is_ascii_digit() && b == b':' {
+            self.pair_digit_colon[usize::from(a - b'0')].as_ref()
+        } else if a == b':' && b.is_ascii_digit() {
+            self.pair_colon_digit[usize::from(b - b'0')].as_ref()
+        } else if a.is_ascii_digit() && b == b'.' {
+            self.pair_digit_dot[usize::from(a - b'0')].as_ref()
+        } else if a == b'.' && b.is_ascii_digit() {
+            self.pair_dot_digit[usize::from(b - b'0')].as_ref()
+        } else {
+            None
+        };
+        slot.map(|(g, adv)| (g, *adv))
     }
 
     /// Pushes shapes for a numeric or ASS timestamp byte slice (`0..=9`, `:`, `.`, `-`) directly
@@ -83,20 +132,58 @@ impl AsciiGalleyCache {
         if bytes.is_empty() {
             return;
         }
+        let mut pieces: [Option<(&Arc<Galley>, f32)>; 16] = [None; 16];
+        let mut piece_count = 0usize;
+        let mut total_w = 0.0_f32;
+        if bytes.len() <= pieces.len() {
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let next = if i + 1 < bytes.len()
+                    && let Some(pair) = self.lookup_pair(bytes[i], bytes[i + 1])
+                {
+                    i += 2;
+                    pair
+                } else {
+                    let b = bytes[i];
+                    if !(0x20..=0x7E).contains(&b) {
+                        return;
+                    }
+                    let Some((ref g, adv)) = self.galleys[(b - 0x20) as usize] else {
+                        return;
+                    };
+                    i += 1;
+                    (g, adv)
+                };
+                total_w += next.1;
+                pieces[piece_count] = Some(next);
+                piece_count += 1;
+            }
+            let dy = cy - self.height * 0.5;
+            let mut dx = if centered {
+                cx + (col_w - total_w) * 0.5
+            } else {
+                cx + CELL_LEFT_PAD
+            };
+            for &(g, adv) in pieces[..piece_count].iter().flatten() {
+                shapes.push(Shape::galley(Pos2::new(dx, dy), Arc::clone(g), color));
+                dx += adv;
+            }
+            return;
+        }
         let dy = cy - self.height * 0.5;
         let mut dx = if centered {
-            let mut total_w = 0.0_f32;
+            let mut w = 0.0_f32;
             for &b in bytes {
                 if !(0x20..=0x7E).contains(&b) {
                     return;
                 }
                 if let Some((_, adv)) = self.galleys[(b - 0x20) as usize] {
-                    total_w += adv;
+                    w += adv;
                 } else {
                     return;
                 }
             }
-            cx + (col_w - total_w) * 0.5
+            cx + (col_w - w) * 0.5
         } else {
             cx + CELL_LEFT_PAD
         };

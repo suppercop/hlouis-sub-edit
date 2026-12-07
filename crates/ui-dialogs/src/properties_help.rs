@@ -748,7 +748,10 @@ pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Opt
         out = Some(DialogAction::Close);
     }
 
-    if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if out.is_none()
+        && ui.is_enabled()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         out = Some(DialogAction::Close);
     }
 
@@ -782,7 +785,10 @@ pub fn show_unsaved_changes_prompt(ui: &mut Ui, catalog: &Catalog) -> Option<Dia
         out = Some(DialogAction::UnsavedCancel);
     }
 
-    if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if out.is_none()
+        && ui.is_enabled()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         out = Some(DialogAction::UnsavedCancel);
     }
 

@@ -17,14 +17,13 @@
 
 mod a11y;
 
-use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
+use ass_core::{AssEvent, AssTime, EditCommand, EventKind, EventTimeChange, ScriptFile};
 use document::{CommitType, DocumentController};
 pub use edit_box_ops::ShiftEnterMode;
 use edit_box_ops::{
-    ShiftEnterAction, TextSelection, autocomplete_actors, autocomplete_effects,
-    default_fallback_timecodes, handle_shift_enter, insert_hard_space, parse_time_or_frame,
-    set_color_with_styles, set_tag_with_styles, toggle_bold, toggle_italic, toggle_strikeout,
-    toggle_underline,
+    ShiftEnterAction, TextSelection, default_fallback_timecodes, handle_shift_enter,
+    insert_hard_space, parse_time_or_frame, set_color_with_styles, set_tag_with_styles,
+    toggle_bold, toggle_italic, toggle_strikeout, toggle_underline,
 };
 use egui::text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat};
 use egui::{
@@ -341,23 +340,44 @@ pub struct EditBoxState {
     /// Right edge X coordinate (in logical points) of the `Comment` checkbox + label,
     /// updated each frame so docked `Recent` submenus can align cleanly to it.
     pub comment_label_right_x: Option<f32>,
+    /// Target document slot (`0` = Main subtitle, `1` = Second subtitle) used to keep widget IDs
+    /// and cached sync state isolated when switching documents.
+    pub target_doc_slot: u8,
     dirty_time_field: Option<TimeFieldKind>,
     secondary_click_byte: Option<(usize, usize)>,
     pending_paste_span: Option<(usize, usize)>,
+    pending_external_cursor_sync: bool,
     cached_event: Option<AssEvent>,
     cached_event_key: Option<(u64, usize)>,
     cached_doc_rev: Option<u64>,
+    cached_script_addr: Option<usize>,
     event_cache_refreshes: u64,
     event_lookups: u64,
     max_len_buf: String,
     last_max_len: Option<usize>,
     max_len_galley: Option<(usize, u64, Color32, Arc<Galley>)>,
-    tokenizer_sig: Option<(usize, u64)>,
+    tokenizer_text: String,
     galley_epoch: ui_theme::GalleyEpoch,
     galley_cache: Option<CachedEditGalley>,
     ab_galleys: [Option<CachedAbGalley>; 4],
     biu_cache: Option<((u64, usize, usize), [bool; 4])>,
     vis_cps_cache: Option<VisCpsCache>,
+    actor_suggestions: ComboSuggestionCache,
+    effect_suggestions: ComboSuggestionCache,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ComboSuggestionCache {
+    non_text_rev: u64,
+    script_addr: usize,
+    valid: bool,
+    /// Distinct non-empty values sorted by descending frequency then lexicographically:
+    /// `(original, lowercased, freq)`.
+    entries: Vec<(String, String, usize)>,
+    last_query: String,
+    last_query_valid: bool,
+    query_lower_buf: String,
+    filtered: Vec<String>,
 }
 
 impl Default for EditBoxState {
@@ -407,24 +427,29 @@ impl Default for EditBoxState {
             commit_advance_requested: false,
             text_has_focus: false,
             locale: Locale::En,
-            dirty_time_field: None,
             comment_label_right_x: None,
+            target_doc_slot: 0,
+            dirty_time_field: None,
             secondary_click_byte: None,
             pending_paste_span: None,
+            pending_external_cursor_sync: false,
             cached_event: None,
             cached_event_key: None,
             cached_doc_rev: None,
+            cached_script_addr: None,
             event_cache_refreshes: 0,
             event_lookups: 0,
             max_len_buf: String::with_capacity(12),
             last_max_len: None,
             max_len_galley: None,
-            tokenizer_sig: None,
+            tokenizer_text: String::with_capacity(512),
             galley_epoch: ui_theme::GalleyEpoch::default(),
             galley_cache: None,
             ab_galleys: [None, None, None, None],
             biu_cache: None,
             vis_cps_cache: None,
+            actor_suggestions: ComboSuggestionCache::default(),
+            effect_suggestions: ComboSuggestionCache::default(),
         }
     }
 }
@@ -433,6 +458,19 @@ impl EditBoxState {
     /// Updates the edit box's cached locale flag.
     pub const fn set_locale(&mut self, locale: Locale) {
         self.locale = locale;
+    }
+
+    /// Sets the target document slot (`0` = Main subtitle, `1` = Second subtitle).
+    pub const fn set_target_doc_slot(&mut self, slot: u8) {
+        self.target_doc_slot = slot;
+    }
+
+    /// Invalidates cached revision/event keys so the next [`Self::sync_active_line`] refreshes
+    /// from `doc`, WITHOUT clearing `active_line`, cursor/selection offsets, or `original_snapshot`.
+    pub fn invalidate_cache(&mut self) {
+        self.cached_doc_rev = None;
+        self.cached_event_key = None;
+        self.pending_external_cursor_sync = true;
     }
 
     /// Returns the last known cursor character index in `text_buf` for the active line
@@ -450,17 +488,22 @@ impl EditBoxState {
 
     fn set_tokenizer_for_text_buf(&mut self) {
         self.tokenizer.set_text(&self.text_buf);
-        self.tokenizer_sig = Some((self.text_buf.len(), spell_text_hash(&self.text_buf)));
+        self.tokenizer_text.clear();
+        self.tokenizer_text.push_str(&self.text_buf);
     }
 
-    /// Synchronizes buffers when the active line or document revision changes, reusing the cached
-    /// [`AssEvent`] snapshot on idle frames and during in-place same-line text amends.
+    /// Synchronizes buffers when the active line, document identity, or revision changes, reusing
+    /// the cached [`AssEvent`] snapshot on idle frames and during in-place same-line text amends.
     pub fn sync_active_line(&mut self, doc: &DocumentController, timecodes: Option<&Timecodes>) {
         let active = doc.active_line();
         let doc_rev = doc.revision();
         let non_text_rev = doc.non_text_revision();
+        let script_addr = std::ptr::from_ref(doc.script()).addr();
 
-        if self.active_line == active && self.cached_doc_rev == Some(doc_rev) {
+        if self.active_line == active
+            && self.cached_doc_rev == Some(doc_rev)
+            && self.cached_script_addr == Some(script_addr)
+        {
             return;
         }
 
@@ -471,36 +514,46 @@ impl EditBoxState {
             self.cached_event = None;
             self.cached_event_key = None;
             self.cached_doc_rev = Some(doc_rev);
+            self.cached_script_addr = Some(script_addr);
+            self.pending_external_cursor_sync = false;
             self.text_buf.clear();
             self.original_snapshot.clear();
             self.style_buf.clear();
             self.actor_buf.clear();
             self.effect_buf.clear();
-            self.tokenizer_sig = None;
+            self.tokenizer_text.clear();
             return;
         };
 
-        // Fast path: same active line and only an in-place `amend_text` bumped `doc_rev`.
+        // Fast path: same document, same active line, and only an in-place `amend_text` bumped `doc_rev`.
         if self.active_line == Some(idx)
+            && self.cached_script_addr == Some(script_addr)
             && self.cached_event_key == Some((non_text_rev, idx))
             && self.cached_event.is_some()
         {
-            if let Some(text) = doc.effective_event_text(idx)
-                && self.text_buf != text
-            {
-                self.text_buf.clear();
-                self.text_buf.push_str(text);
-                self.clamp_selection_bytes();
-                self.set_tokenizer_for_text_buf();
+            if let Some(text) = doc.effective_event_text(idx) {
+                if self.text_buf != text {
+                    self.text_buf.clear();
+                    self.text_buf.push_str(text);
+                    self.clamp_selection_bytes();
+                    self.set_tokenizer_for_text_buf();
+                }
+                if let Some(ref mut ce) = self.cached_event
+                    && ce.text() != text
+                {
+                    ce.set_text_str(text);
+                }
             }
             self.cached_doc_rev = Some(doc_rev);
             self.event_cache_refreshes = self.event_cache_refreshes.saturating_add(1);
             return;
         }
 
-        let line_changed = self.active_line != Some(idx);
+        let doc_changed = self.cached_script_addr.is_some_and(|a| a != script_addr);
+        let line_changed = self.active_line != Some(idx) || doc_changed;
         self.active_line = Some(idx);
         self.cached_doc_rev = Some(doc_rev);
+        self.cached_script_addr = Some(script_addr);
         self.text_buf.clear();
         if line_changed {
             self.cursor_char_index = None;
@@ -509,6 +562,7 @@ impl EditBoxState {
             self.dirty_time_field = None;
             self.secondary_click_byte = None;
             self.pending_paste_span = None;
+            self.pending_external_cursor_sync = false;
         }
         self.style_buf.clear();
         self.actor_buf.clear();
@@ -534,26 +588,28 @@ impl EditBoxState {
             self.effect_buf.push_str(ev.effect());
             sync_time_buffers(self, ev.start(), ev.end(), timecodes);
             self.set_tokenizer_for_text_buf();
-            let style_opt = doc
-                .script()
-                .styles()
-                .find(|st| st.name().eq_ignore_ascii_case(ev.style()))
-                .or_else(|| doc.script().styles().next());
-            if let Some(st) = style_opt {
-                self.colour_swatches = [
-                    parse_ass_colour_rgb(st.primary_colour()).unwrap_or(Color32::WHITE),
-                    parse_ass_colour_rgb(st.secondary_colour())
-                        .unwrap_or(Color32::from_rgb(255, 0, 0)),
-                    parse_ass_colour_rgb(st.outline_colour()).unwrap_or(Color32::BLACK),
-                    parse_ass_colour_rgb(st.back_colour()).unwrap_or(Color32::BLACK),
-                ];
-            }
+            self.sync_colour_swatches(doc.script(), ev.style());
             self.cached_event = Some(ev);
             self.cached_event_key = Some((non_text_rev, idx));
             self.event_cache_refreshes = self.event_cache_refreshes.saturating_add(1);
         } else {
             self.cached_event = None;
             self.cached_event_key = None;
+        }
+    }
+
+    fn sync_colour_swatches(&mut self, script: &ScriptFile, style_name: &str) {
+        let style_opt = script
+            .styles()
+            .find(|st| st.name().eq_ignore_ascii_case(style_name))
+            .or_else(|| script.styles().next());
+        if let Some(st) = style_opt {
+            self.colour_swatches = [
+                parse_ass_colour_rgb(st.primary_colour()).unwrap_or(Color32::WHITE),
+                parse_ass_colour_rgb(st.secondary_colour()).unwrap_or(Color32::from_rgb(255, 0, 0)),
+                parse_ass_colour_rgb(st.outline_colour()).unwrap_or(Color32::BLACK),
+                parse_ass_colour_rgb(st.back_colour()).unwrap_or(Color32::BLACK),
+            ];
         }
     }
 
@@ -720,6 +776,25 @@ fn advance_valid_spell_err<const IS_ASCII: bool>(
 }
 
 #[inline]
+fn floor_char_boundary(text: &str, byte_idx: usize) -> usize {
+    let mut b = byte_idx.min(text.len());
+    while b > 0 && !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    b
+}
+
+#[inline]
+fn ceil_char_boundary(text: &str, byte_idx: usize) -> usize {
+    let len = text.len();
+    let mut b = byte_idx.min(len);
+    while b < len && !text.is_char_boundary(b) {
+        b += 1;
+    }
+    b
+}
+
+#[inline]
 fn fill_sections_no_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
     sink: &mut SectionSink<'_, FONT_KIND>,
     text: &str,
@@ -730,22 +805,23 @@ fn fill_sections_no_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
     let plain_col = colors[0];
     let mut cursor = 0usize;
     for span in spans {
-        let start = span.start.min(text_len).max(cursor);
-        let end = span.end.min(text_len);
-        if start > cursor
-            && (IS_ASCII || (text.is_char_boundary(cursor) && text.is_char_boundary(start)))
-        {
+        let mut start = span.start.min(text_len).max(cursor);
+        let mut end = span.end.min(text_len);
+        if !IS_ASCII {
+            start = ceil_char_boundary(text, start).min(text_len).max(cursor);
+            end = floor_char_boundary(text, end).max(start);
+        }
+        if start > cursor {
             sink.push(cursor, start, plain_col, Stroke::NONE);
             cursor = start;
         }
-        if end > start && (IS_ASCII || (text.is_char_boundary(start) && text.is_char_boundary(end)))
-        {
+        if end > start {
             let col = colors[token_kind_index(span.kind)];
             sink.push(start, end, col, Stroke::NONE);
             cursor = end;
         }
     }
-    if cursor < text_len && (IS_ASCII || text.is_char_boundary(cursor)) {
+    if cursor < text_len {
         sink.push(cursor, text_len, plain_col, Stroke::NONE);
     }
 }
@@ -831,11 +907,13 @@ fn fill_sections_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
     let mut cursor = 0usize;
 
     for span in spans {
-        let start = span.start.min(text_len).max(cursor);
-        let end = span.end.min(text_len);
-        if start > cursor
-            && (IS_ASCII || (text.is_char_boundary(cursor) && text.is_char_boundary(start)))
-        {
+        let mut start = span.start.min(text_len).max(cursor);
+        let mut end = span.end.min(text_len);
+        if !IS_ASCII {
+            start = ceil_char_boundary(text, start).min(text_len).max(cursor);
+            end = floor_char_boundary(text, end).max(start);
+        }
+        if start > cursor {
             if start <= next_err_start {
                 sink.push(cursor, start, plain_col, Stroke::NONE);
             } else {
@@ -855,8 +933,7 @@ fn fill_sections_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
             }
             cursor = start;
         }
-        if end > start && (IS_ASCII || (text.is_char_boundary(start) && text.is_char_boundary(end)))
-        {
+        if end > start {
             let col = colors[token_kind_index(span.kind)];
             if end <= next_err_start {
                 sink.push(start, end, col, Stroke::NONE);
@@ -878,7 +955,7 @@ fn fill_sections_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
             cursor = end;
         }
     }
-    if cursor < text_len && (IS_ASCII || text.is_char_boundary(cursor)) {
+    if cursor < text_len {
         if text_len <= next_err_start {
             sink.push(cursor, text_len, plain_col, Stroke::NONE);
         } else {
@@ -1276,13 +1353,15 @@ fn commit_time_field_inner(
     targets.sort_unstable();
     targets.dedup();
     let cmd = if targets.len() <= 1 {
-        EditCommand::ModifyEvent {
+        EditCommand::ModifyEventTime(EventTimeChange {
             index: line_idx,
-            before: Box::new(live_ev),
-            after: Box::new(after),
-        }
+            before_start: live_ev.start(),
+            before_end: live_ev.end(),
+            after_start: new_start,
+            after_end: new_end,
+        })
     } else {
-        let mut cmds = Vec::with_capacity(targets.len());
+        let mut changes = Vec::with_capacity(targets.len());
         let dur_delta = new_end.as_cs().saturating_sub(new_start.as_cs());
         let fallback;
         let frame_tc = if duration_frames.is_some() {
@@ -1295,51 +1374,44 @@ fn commit_time_field_inner(
         } else {
             None
         };
-        for idx in targets {
-            let Some(ev) = doc
-                .script()
-                .events_section()
-                .and_then(|s| s.get_event(idx))
-                .cloned()
-            else {
-                continue;
-            };
-            let mut next = ev.clone();
-            match field {
-                TimeFieldKind::Start => {
-                    next.set_start(new_start);
-                    if next.end() < new_start {
-                        next.set_end(new_start);
+        if let Some(ev_sec) = doc.script().events_section() {
+            for idx in targets {
+                let Some(ev) = ev_sec.get_event(idx) else {
+                    continue;
+                };
+                let before_start = ev.start();
+                let before_end = ev.end();
+                let (after_start, after_end) = match field {
+                    TimeFieldKind::Start => (new_start, before_end.max(new_start)),
+                    TimeFieldKind::End => (before_start.min(new_end), new_end),
+                    TimeFieldKind::Duration => {
+                        let end_t = if let (Some(frames), Some(tc)) = (duration_frames, frame_tc) {
+                            let sf = tc.time_cs_to_frame(before_start.as_cs(), TimeType::Start);
+                            AssTime::from_cs(
+                                tc.frame_to_time_cs(sf.saturating_add(frames), TimeType::End),
+                            )
+                        } else {
+                            AssTime::from_cs(before_start.as_cs().saturating_add(dur_delta))
+                        };
+                        (before_start, end_t)
                     }
+                };
+                if after_start != before_start || after_end != before_end {
+                    changes.push(EventTimeChange {
+                        index: idx,
+                        before_start,
+                        before_end,
+                        after_start,
+                        after_end,
+                    });
                 }
-                TimeFieldKind::End => {
-                    next.set_end(new_end);
-                    if next.start() > new_end {
-                        next.set_start(new_end);
-                    }
-                }
-                TimeFieldKind::Duration => {
-                    if let (Some(frames), Some(tc)) = (duration_frames, frame_tc) {
-                        let sf = tc.time_cs_to_frame(ev.start().as_cs(), TimeType::Start);
-                        next.set_end(AssTime::from_cs(
-                            tc.frame_to_time_cs(sf.saturating_add(frames), TimeType::End),
-                        ));
-                    } else {
-                        next.set_end(AssTime::from_cs(
-                            ev.start().as_cs().saturating_add(dur_delta),
-                        ));
-                    }
-                }
-            }
-            if next != ev {
-                cmds.push(EditCommand::ModifyEvent {
-                    index: idx,
-                    before: Box::new(ev),
-                    after: Box::new(next),
-                });
             }
         }
-        EditCommand::Batch(cmds)
+        if changes.is_empty() {
+            sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
+            return false;
+        }
+        EditCommand::ModifyEventTimes(changes)
     };
 
     if doc.commit(desc, cmd, CommitType::TIMES).is_ok() {
@@ -1371,6 +1443,10 @@ fn commit_dirty_time_on_line_switch(
     let Some(prev_idx) = state.active_line else {
         return false;
     };
+    let script_addr = std::ptr::from_ref(doc.script()).addr();
+    if state.cached_script_addr.is_some_and(|a| a != script_addr) {
+        return false;
+    }
     if doc.active_line() == Some(prev_idx) {
         return false;
     }
@@ -1737,8 +1813,86 @@ fn layer_spin_box(
     changed
 }
 
-/// Renders an editable combo (`TextEdit` + compact dropdown arrow whose suggestions are computed
-/// lazily ONLY when the popup is open, avoiding 200k-line script scans per frame).
+impl ComboSuggestionCache {
+    fn suggestions<'a>(
+        &'a mut self,
+        script: &ScriptFile,
+        non_text_rev: u64,
+        is_actor: bool,
+        query: &str,
+        limit: usize,
+    ) -> &'a [String] {
+        let script_addr = std::ptr::from_ref(script).addr();
+        if !self.valid || self.non_text_rev != non_text_rev || self.script_addr != script_addr {
+            use std::collections::HashMap;
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for ev in script.events() {
+                let val = if is_actor { ev.name() } else { ev.effect() };
+                if !val.is_empty() {
+                    *counts.entry(val).or_insert(0) += 1;
+                }
+            }
+            self.entries.clear();
+            self.entries.reserve(counts.len());
+            for (name, freq) in counts {
+                self.entries
+                    .push((name.to_owned(), name.to_lowercase(), freq));
+            }
+            self.entries
+                .sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            self.non_text_rev = non_text_rev;
+            self.script_addr = script_addr;
+            self.valid = true;
+            self.last_query_valid = false;
+        }
+        if !self.last_query_valid || self.last_query != query {
+            self.last_query.clear();
+            self.last_query.push_str(query);
+            self.last_query_valid = true;
+            self.query_lower_buf.clear();
+            if query.is_ascii() {
+                self.query_lower_buf.push_str(query);
+                self.query_lower_buf.make_ascii_lowercase();
+            } else {
+                for ch in query.chars() {
+                    for lc in ch.to_lowercase() {
+                        self.query_lower_buf.push(lc);
+                    }
+                }
+            }
+            let needle = self.query_lower_buf.trim();
+            self.filtered.clear();
+            if needle.is_empty() {
+                for (name, _, _) in self.entries.iter().take(limit) {
+                    self.filtered.push(name.clone());
+                }
+            } else {
+                for (name, lower, _) in &self.entries {
+                    if self.filtered.len() >= limit {
+                        break;
+                    }
+                    if lower.starts_with(needle) {
+                        self.filtered.push(name.clone());
+                    }
+                }
+                if self.filtered.len() < limit {
+                    for (name, lower, _) in &self.entries {
+                        if self.filtered.len() >= limit {
+                            break;
+                        }
+                        if !lower.starts_with(needle) && lower.contains(needle) {
+                            self.filtered.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        &self.filtered
+    }
+}
+
+/// Renders an editable combo (`TextEdit` + compact dropdown arrow whose suggestions are cached
+/// by `non_text_revision`, avoiding 200k-line script scans & `to_lowercase()` allocations per frame).
 #[allow(clippy::too_many_arguments)]
 fn editable_combo(
     ui: &mut Ui,
@@ -1748,7 +1902,9 @@ fn editable_combo(
     none_label: &str,
     width: f32,
     script: &ScriptFile,
-    suggest_fn: fn(&ScriptFile, &str, usize) -> Vec<String>,
+    non_text_rev: u64,
+    is_actor: bool,
+    cache: &mut ComboSuggestionCache,
     a11y_enabled: bool,
 ) -> bool {
     let mut changed = false;
@@ -1770,11 +1926,11 @@ fn editable_combo(
             .width(14.0)
             .selected_text("")
             .show_ui(ui, |ui| {
-                let suggestions = suggest_fn(script, buf, 8);
+                let suggestions = cache.suggestions(script, non_text_rev, is_actor, buf, 8);
                 if suggestions.is_empty() {
                     ui.weak(none_label);
                 } else {
-                    for s in &suggestions {
+                    for s in suggestions {
                         if ui.selectable_label(buf == s, s).clicked() {
                             buf.clone_from(s);
                             changed = true;
@@ -2025,6 +2181,7 @@ pub fn show_edit_box(
             let effect_w = (rem_for_combos - actor_w).max(50.0);
 
             let none_lbl = catalog.get("editbox-none").unwrap_or("(none)");
+            let non_text_rev = doc.non_text_revision();
             if editable_combo(
                 ui,
                 "edit_actor",
@@ -2033,7 +2190,9 @@ pub fn show_edit_box(
                 none_lbl,
                 actor_w,
                 doc.script(),
-                autocomplete_actors,
+                non_text_rev,
+                true,
+                &mut state.actor_suggestions,
                 a11y_enabled,
             ) {
                 let new_actor = state.actor_buf.clone();
@@ -2051,7 +2210,9 @@ pub fn show_edit_box(
                 none_lbl,
                 effect_w,
                 doc.script(),
-                autocomplete_effects,
+                non_text_rev,
+                false,
+                &mut state.effect_suggestions,
                 a11y_enabled,
             ) {
                 let new_effect = state.effect_buf.clone();
@@ -2143,7 +2304,7 @@ pub fn show_edit_box(
                 ui,
                 &mut state.start_buf,
                 82.0,
-                ("edit_start", line_idx),
+                ("edit_start", state.target_doc_slot, line_idx),
                 !state.frame_mode,
             )
             .on_hover_text(start_lbl);
@@ -2171,7 +2332,7 @@ pub fn show_edit_box(
                 ui,
                 &mut state.end_buf,
                 82.0,
-                ("edit_end", line_idx),
+                ("edit_end", state.target_doc_slot, line_idx),
                 !state.frame_mode,
             )
             .on_hover_text(end_lbl);
@@ -2199,7 +2360,7 @@ pub fn show_edit_box(
                 ui,
                 &mut state.dur_buf,
                 82.0,
-                ("edit_dur", line_idx),
+                ("edit_dur", state.target_doc_slot, line_idx),
                 !state.frame_mode,
             )
             .on_hover_text(dur_lbl);
@@ -2448,7 +2609,11 @@ pub fn show_edit_box(
             catalog.get("editbox-frame").unwrap_or("Frame"),
         );
         if state.frame_mode != prev_frame_mode {
-            sync_time_buffers(state, ev_start, ev_end, timecodes);
+            let (cur_start, cur_end) = state
+                .cached_event
+                .as_ref()
+                .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
+            sync_time_buffers(state, cur_start, cur_end, timecodes);
         }
 
         ui.checkbox(
@@ -2470,7 +2635,7 @@ pub fn show_edit_box(
     }
 
     // ── Row 4: White (in Light mode) proportional UI font syntax-highlighted multiline TextEdit.
-    let edit_id = ui.make_persistent_id(("edit_box", line_idx));
+    let edit_id = ui.make_persistent_id(("edit_box", state.target_doc_slot, line_idx));
     let had_focus = ui.ctx().memory(|m| m.has_focus(edit_id));
     if had_focus {
         if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
@@ -2528,16 +2693,27 @@ pub fn show_edit_box(
     let pal_sig = palette_syntax_sig(palette);
     let mut galley_cache = state.galley_cache.take();
     let mut tokenizer = std::mem::take(&mut state.tokenizer);
-    let mut tokenizer_sig = state.tokenizer_sig;
+    let mut tokenizer_text = std::mem::take(&mut state.tokenizer_text);
+    let spell_needed = state.spellcheck_enabled
+        && !state.spell_errors.is_empty()
+        && state.spell_errors_key.is_some_and(|(li, _)| li == line_idx);
     let initial_text_len = state.text_buf.len();
-    let initial_text_hash = spell_text_hash(&state.text_buf);
-    let active_spell = active_spell_errors(
-        state.spellcheck_enabled,
-        &state.spell_errors,
-        state.spell_errors_key,
-        line_idx,
-        initial_text_hash,
-    );
+    let initial_text_hash = if spell_needed {
+        spell_text_hash(&state.text_buf)
+    } else {
+        0
+    };
+    let active_spell = if spell_needed {
+        active_spell_errors(
+            state.spellcheck_enabled,
+            &state.spell_errors,
+            state.spell_errors_key,
+            line_idx,
+            initial_text_hash,
+        )
+    } else {
+        &[]
+    };
     let spell_sig = spell_errors_sig(active_spell);
     let output = {
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -2553,12 +2729,16 @@ pub fn show_edit_box(
             {
                 return Arc::clone(&c.galley);
             }
-            let s_sig = (s.len(), spell_text_hash(s));
-            if tokenizer_sig != Some(s_sig) {
-                tokenizer.set_text(s);
-                tokenizer_sig = Some(s_sig);
+            if tokenizer_text != s {
+                let (edit_start, old_end, new_end) = diff_edit_span(&tokenizer_text, s);
+                tokenizer.re_tokenize_edit(s, edit_start, old_end, new_end);
+                tokenizer_text.clear();
+                tokenizer_text.push_str(s);
             }
-            let (buf_spell, buf_spell_sig) = if s_sig == (initial_text_len, initial_text_hash) {
+            let (buf_spell, buf_spell_sig) = if spell_needed
+                && s.len() == initial_text_len
+                && spell_text_hash(s) == initial_text_hash
+            {
                 (active_spell, spell_sig)
             } else {
                 (&[][..], 0)
@@ -2607,7 +2787,7 @@ pub fn show_edit_box(
     };
     state.galley_cache = galley_cache;
     state.tokenizer = tokenizer;
-    state.tokenizer_sig = tokenizer_sig;
+    state.tokenizer_text = tokenizer_text;
     state.text_has_focus = output.response.has_focus();
 
     if a11y_enabled {
@@ -2629,7 +2809,13 @@ pub fn show_edit_box(
     let mut te_state = output.state;
     let mut te_state_dirty = false;
 
-    if let Some((sel_start, sel_end)) = pending_cursor_sync {
+    let cursor_sync = pending_cursor_sync.or_else(|| {
+        state
+            .pending_external_cursor_sync
+            .then_some((state.last_sel_start_byte, state.last_sel_end_byte))
+    });
+    state.pending_external_cursor_sync = false;
+    if let Some((sel_start, sel_end)) = cursor_sync {
         let start_char = byte_to_char_idx(&state.text_buf, sel_start);
         let end_char = byte_to_char_idx(&state.text_buf, sel_end);
         te_state.cursor.set_char_range(Some(CCursorRange::two(
@@ -2758,14 +2944,22 @@ pub fn show_edit_box(
 
     // Right-click context menu: hit-tested spellcheck actions (only when pointer is over a flagged
     // word!) + localized Cut / Copy / Paste / Select All.
-    let ctx_text_hash = spell_text_hash(&state.text_buf);
-    let ctx_spell = active_spell_errors(
-        state.spellcheck_enabled,
-        &state.spell_errors,
-        state.spell_errors_key,
-        line_idx,
-        ctx_text_hash,
-    );
+    let ctx_spell = if spell_needed {
+        let ctx_text_hash = if output.response.changed() {
+            spell_text_hash(&state.text_buf)
+        } else {
+            initial_text_hash
+        };
+        active_spell_errors(
+            state.spellcheck_enabled,
+            &state.spell_errors,
+            state.spell_errors_key,
+            line_idx,
+            ctx_text_hash,
+        )
+    } else {
+        &[]
+    };
     let hit_byte = state
         .secondary_click_byte
         .and_then(|(li, b)| (li == line_idx).then_some(b))
@@ -3055,7 +3249,7 @@ fn show_overwrite_time_edit(
     ui: &mut Ui,
     buf: &mut String,
     width: f32,
-    id_salt: (&str, usize),
+    id_salt: (&str, u8, usize),
     overwrite_mode: bool,
 ) -> egui::Response {
     let prev_bytes: Option<[u8; 10]> = if overwrite_mode && buf.len() == 10 {
@@ -3224,8 +3418,38 @@ fn tag_toggle_button(
     resp.clicked()
 }
 
+/// Computes `(edit_start, old_end, new_end)` UTF-8 char-boundary span between `old` and `new`
+/// for `IncrementalTokenizer::re_tokenize_edit`.
+#[inline]
+fn diff_edit_span(old: &str, new: &str) -> (usize, usize, usize) {
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let min_len = ob.len().min(nb.len());
+    let mut prefix = 0usize;
+    while prefix < min_len && ob[prefix] == nb[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let mut suffix = 0usize;
+    let max_suffix = min_len - prefix;
+    while suffix < max_suffix && ob[ob.len() - 1 - suffix] == nb[nb.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old.is_char_boundary(ob.len() - suffix) || !new.is_char_boundary(nb.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    (prefix, ob.len() - suffix, nb.len() - suffix)
+}
+
 #[cfg(test)]
 mod tests;
 
 mod second_sub_panel;
-pub use second_sub_panel::{SecondSubPanelAction, SecondSubPanelState, show_second_sub_panel};
+pub use second_sub_panel::{
+    SecondSubPanelAction, SecondSubPanelState, show_second_sub_panel,
+    show_second_sub_panel_localized,
+};

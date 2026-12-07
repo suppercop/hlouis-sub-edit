@@ -90,6 +90,9 @@ pub struct StyleManagerState {
     pub second_sub_available: bool,
     /// When `true` (and `second_sub_available` is `true`), the Current Script pane targets the second subtitle.
     pub target_second_sub: bool,
+    /// Optional caller-supplied monotonic document revision for O(1) usage cache invalidation.
+    /// When `None`, `script_style_usage_count` hashes all events directly.
+    pub script_revision: Option<u64>,
     /// Cached per-style event usage counts for hover tooltips.
     script_usage_cache: Option<ScriptStyleUsageCache>,
 }
@@ -97,6 +100,7 @@ pub struct StyleManagerState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScriptUsageKey {
     target_second_sub: bool,
+    script_revision: Option<u64>,
     styles_len: usize,
     styles_hash: u64,
     events_len: usize,
@@ -184,6 +188,15 @@ fn fnv_hash_u64(mut h: u64, v: u64) -> u64 {
 }
 
 #[inline]
+fn fnv_hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
 fn canonical_style_key(name: &str) -> String {
     strip_star_style(name).to_ascii_lowercase()
 }
@@ -192,25 +205,23 @@ fn compute_script_usage_key(
     script: &ScriptFile,
     script_styles: &[&AssStyle],
     target_second_sub: bool,
+    script_revision: Option<u64>,
 ) -> ScriptUsageKey {
     let mut styles_hash: u64 = 0xcbf2_9ce4_8422_2325;
     for st in script_styles {
         styles_hash = fnv_hash_str_ci(styles_hash, strip_star_style(st.name()));
         styles_hash = fnv_hash_u64(styles_hash, 0xFF);
     }
-    let (events_len, events_hash) = if let Some(ev_sec) = script.events_section() {
+    let (events_len, events_hash) = if script_revision.is_some() {
+        (0, 0)
+    } else if let Some(ev_sec) = script.events_section() {
         let count = ev_sec.event_count();
         let mut h = fnv_hash_u64(0xcbf2_9ce4_8422_2325, count as u64);
-        if count > 0 {
-            let sample_indices = [0, count / 4, count / 2, (count * 3) / 4, count - 1];
-            for idx in sample_indices {
-                if let Some(ev) = ev_sec.get_event(idx) {
-                    h = fnv_hash_u64(h, ev.style().as_ptr() as usize as u64);
-                    h = fnv_hash_u64(h, ev.text().as_ptr() as usize as u64);
-                    h = fnv_hash_u64(h, ev.text().len() as u64);
-                    h = fnv_hash_str_ci(h, ev.style());
-                }
-            }
+        for ev in script.events() {
+            h = fnv_hash_str_ci(h, ev.style());
+            h = fnv_hash_u64(h, 0xFE);
+            h = fnv_hash_bytes(h, ev.text().as_bytes());
+            h = fnv_hash_u64(h, 0xFF);
         }
         (count, h)
     } else {
@@ -218,6 +229,7 @@ fn compute_script_usage_key(
     };
     ScriptUsageKey {
         target_second_sub,
+        script_revision,
         styles_len: script_styles.len(),
         styles_hash,
         events_len,
@@ -350,9 +362,8 @@ fn build_script_style_usage_cache(
         let lookup_slot = |raw_name: &str, buf: &mut String| -> Option<usize> {
             let stripped = strip_star_style(raw_name);
             buf.clear();
-            for &b in stripped.as_bytes() {
-                buf.push(char::from(b.to_ascii_lowercase()));
-            }
+            buf.push_str(stripped);
+            buf.make_ascii_lowercase();
             slot_by_key.get(buf.as_str()).copied()
         };
 
@@ -408,6 +419,7 @@ impl StyleManagerState {
             status_message: None,
             second_sub_available: false,
             target_second_sub: false,
+            script_revision: None,
             script_usage_cache: None,
         }
     }
@@ -787,7 +799,12 @@ impl StyleManagerState {
         script_styles: &[&AssStyle],
         style_idx: usize,
     ) -> usize {
-        let key = compute_script_usage_key(script, script_styles, self.target_second_sub);
+        let key = compute_script_usage_key(
+            script,
+            script_styles,
+            self.target_second_sub,
+            self.script_revision,
+        );
         let cache_hit = self
             .script_usage_cache
             .as_ref()
@@ -1976,6 +1993,8 @@ pub fn show_styles_manager(
                 if ui
                     .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
                     .clicked()
+                    || (ui.is_enabled()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
                 {
                     state.pending_delete = None;
                 }
@@ -1999,6 +2018,8 @@ pub fn show_styles_manager(
                 if ui
                     .button(catalog.get("btn-close").unwrap_or("Close"))
                     .clicked()
+                    || (ui.is_enabled()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
                 {
                     state.import_panel.open = false;
                 }
@@ -2563,5 +2584,145 @@ mod tests {
         // Repeat lookup hits cache cleanly.
         assert_eq!(st.script_style_usage_count(&script, &styles, 0), 3);
         assert_eq!(st.script_style_usage_count(&script, &styles, 1), 0);
+    }
+
+    #[test]
+    fn script_style_usage_count_handles_utf8_names_and_unsampled_middle_row_edits() {
+        let mut script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Tiêu đề,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: 字幕,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        )
+        .value;
+        {
+            let ev_sec = script.ensure_events_section_mut();
+            for i in 0..20 {
+                let mut ev = ass_core::AssEvent::dialogue(
+                    ass_core::AssTime::from_cs(i * 100),
+                    ass_core::AssTime::from_cs((i + 1) * 100),
+                    "line",
+                );
+                if i == 1 {
+                    ev.set_style("*Tiêu đề");
+                } else if i == 2 {
+                    ev.set_style("Default");
+                    ev.set_text("{\\rTiêu đề}override");
+                } else if i == 3 {
+                    ev.set_style("字幕");
+                } else {
+                    ev.set_style("Tiêu đề");
+                }
+                ev_sec.push_event(ev);
+            }
+        }
+        let mut st = StyleManagerState::new_in_memory();
+        {
+            let styles: Vec<&AssStyle> = script.styles().collect();
+            assert_eq!(st.script_style_usage_count(&script, &styles, 0), 19);
+            assert_eq!(st.script_style_usage_count(&script, &styles, 1), 1);
+        }
+
+        // Modify row 1 (an unsampled index for count=20, where sample_indices were 0,5,10,15,19).
+        script
+            .ensure_events_section_mut()
+            .get_event_mut(1)
+            .expect("row 1")
+            .set_style("字幕");
+        {
+            let styles: Vec<&AssStyle> = script.styles().collect();
+            assert_eq!(st.script_style_usage_count(&script, &styles, 0), 18);
+            assert_eq!(st.script_style_usage_count(&script, &styles, 1), 2);
+        }
+
+        // O(1) cache key mode when caller provides monotonic script_revision.
+        st.script_revision = Some(10);
+        {
+            let styles: Vec<&AssStyle> = script.styles().collect();
+            assert_eq!(st.script_style_usage_count(&script, &styles, 1), 2);
+        }
+        script
+            .ensure_events_section_mut()
+            .get_event_mut(1)
+            .expect("row 1")
+            .set_style("Tiêu đề");
+        // Revision bumped -> recomputes cleanly.
+        st.script_revision = Some(11);
+        {
+            let styles: Vec<&AssStyle> = script.styles().collect();
+            assert_eq!(st.script_style_usage_count(&script, &styles, 0), 19);
+            assert_eq!(st.script_style_usage_count(&script, &styles, 1), 1);
+        }
+    }
+
+    #[test]
+    fn escape_cancels_pending_delete_and_import_panel_without_leaking_to_outer_shell() {
+        use egui_kittest::Harness;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut script = ScriptFile::new_default();
+        let ev_sec = script.ensure_events_section_mut();
+        ev_sec.push_event(ass_core::AssEvent::dialogue(
+            ass_core::AssTime::from_cs(0),
+            ass_core::AssTime::from_cs(100),
+            "hello",
+        ));
+
+        let cat_i18n = Catalog::for_locale(i18n_catalog::Locale::En);
+        let mut init = StyleManagerState::new_in_memory();
+        init.pending_delete = Some(PendingDeleteConfirm {
+            style_name: "Default".to_owned(),
+            in_use_count: 1,
+        });
+        init.import_panel.open = true;
+
+        let shared = Rc::new(RefCell::new((init, false)));
+        let st_ui = Rc::clone(&shared);
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(720.0, 500.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut g = st_ui.borrow_mut();
+                let (ref mut st, ref mut outer_escaped) = *g;
+                let _ = show_styles_manager(ui, st, &script, &cat_i18n);
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    *outer_escaped = true;
+                }
+            });
+        harness.run();
+
+        // First Esc closes pending_delete and consumes Escape so outer dialog stays open.
+        harness.key_press(Key::Escape);
+        harness.run();
+        {
+            let g = shared.borrow();
+            assert!(
+                g.0.pending_delete.is_none(),
+                "Esc must cancel pending_delete"
+            );
+            assert!(
+                g.0.import_panel.open,
+                "second sub-panel stays open on first Esc"
+            );
+            assert!(!g.1, "outer shell must not receive consumed Escape");
+        }
+
+        // Second Esc closes import_panel and still consumes Escape.
+        harness.key_press(Key::Escape);
+        harness.run();
+        {
+            let g = shared.borrow();
+            assert!(!g.0.import_panel.open, "Esc must close import_panel");
+            assert!(!g.1, "outer shell must not receive consumed Escape");
+        }
+
+        // Third Esc passes through to outer shell when all sub-panels are closed.
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(
+            shared.borrow().1,
+            "outer shell closes once sub-panels are dismissed"
+        );
     }
 }

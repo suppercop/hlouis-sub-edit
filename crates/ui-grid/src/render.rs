@@ -1,14 +1,14 @@
 //! Virtualised rendering for [`SubtitleGridState`].
 
 use super::{
-    Align, Arc, CELL_LEFT_PAD, CachedHeaderGalley, CachedSecondRowGalley, CachedTimeGalley,
-    Catalog, ClippedCellGalley, Color32, FontId, GridAction, GridColumn, HiddenTagMarker, Key,
-    KeyNav, Layout, Palette, Popup, PopupAnchor, PopupKind, Pos2, Rect, SPELL_ERROR_COLOUR,
-    ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape, Stroke, StyleClassOverride,
-    SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii, fill_spell_underlines,
-    format_ass_time_bytes, format_i32_bytes, format_u32_bytes, is_light_color32, is_light_palette,
-    marker_advance, marker_diameter, marker_text_job, one_px_stroke, populate_marker_xs,
-    push_tag_marker_shapes, rgba, snap_px,
+    Align, Arc, CELL_LEFT_PAD, CachedHeaderGalley, CachedRow, CachedSecondRowGalley, Catalog,
+    ClippedCellGalley, Color32, FontId, GridAction, GridColumn, GridDisplayConfig, HiddenTagMarker,
+    Key, KeyNav, Layout, LineFilter, Palette, Popup, PopupAnchor, PopupKind, Pos2, Rect,
+    SPELL_ERROR_COLOUR, ScriptFile, ScrollArea, Sense, SetOpenCommand, Shape, Stroke,
+    StyleClassOverride, SubtitleGridState, Ui, Vec2, a11y, fast_ascii::is_printable_ascii,
+    fill_spell_underlines, format_ass_time_bytes, format_i32_bytes, format_u32_bytes,
+    is_light_color32, is_light_palette, marker_advance, marker_diameter, marker_text_job,
+    one_px_stroke, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
 };
 
 /// Half-width (px) of the hit zone around a column header edge for drag-resize / auto-fit.
@@ -29,6 +29,48 @@ pub(crate) fn dark_comment_text_color(palette: &Palette) -> Color32 {
         blend(fg.g, accent.g),
         blend(fg.b, accent.b),
     )
+}
+
+const IDLE_NUMERIC_SHAPE_BUDGET: usize = 10;
+
+#[inline]
+const fn is_numeric_grid_col(col: GridColumn) -> bool {
+    matches!(
+        col,
+        GridColumn::LineNumber
+            | GridColumn::Layer
+            | GridColumn::Cps
+            | GridColumn::Start
+            | GridColumn::End
+            | GridColumn::MarginL
+            | GridColumn::MarginR
+            | GridColumn::MarginV
+    )
+}
+
+#[inline]
+fn format_numeric_grid_cell<'a>(
+    col: GridColumn,
+    row_idx: usize,
+    row: &CachedRow,
+    buf: &'a mut [u8; 16],
+) -> &'a str {
+    let bytes: &[u8] = match col {
+        GridColumn::LineNumber =>
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            format_u32_bytes((row_idx + 1) as u32, buf)
+        }
+        GridColumn::Layer => format_i32_bytes(row.layer, buf),
+        GridColumn::Cps => format_u32_bytes(row.cps, buf),
+        GridColumn::Start => format_ass_time_bytes(row.start_cs, buf),
+        GridColumn::End => format_ass_time_bytes(row.end_cs, buf),
+        GridColumn::MarginL => format_i32_bytes(row.margin_l, buf),
+        GridColumn::MarginR => format_i32_bytes(row.margin_r, buf),
+        GridColumn::MarginV => format_i32_bytes(row.margin_v, buf),
+        _ => b"",
+    };
+    std::str::from_utf8(bytes).unwrap_or("")
 }
 
 /// Renders the virtualised subtitle grid into `ui`, returning any user-triggered [`GridAction`].
@@ -151,6 +193,9 @@ pub fn show_subtitle_grid_with_second_sub(
                 active: state.model.active_row(),
             });
         }
+    }
+    if state.model.line_filter() != LineFilter::All && state.model.is_line_class_dirty() {
+        state.ensure_line_class_fresh(script);
     }
     let total_rows = state.model.visible_row_count();
     let ctx = ui.ctx().clone();
@@ -466,6 +511,7 @@ pub fn show_subtitle_grid_with_second_sub(
 
     if total_rows == 0 {
         state.spell.last_visible_range = 0..0;
+        state.spell.visible_rows.clear();
     }
 
     let marker_d = marker_diameter(font_body.size);
@@ -556,7 +602,9 @@ pub fn show_subtitle_grid_with_second_sub(
             );
         }
 
-        // Derive `spell.last_visible_range` directly from `vis_range` (zero 1-frame lag).
+        // Derive `spell.last_visible_range` and exact `spell.visible_rows` directly from
+        // `vis_range` (zero 1-frame lag, avoiding hidden folded/filtered gaps).
+        state.spell.visible_rows.clear();
         if vis_range.is_empty() {
             state.spell.last_visible_range = 0..0;
         } else {
@@ -573,6 +621,7 @@ pub fn show_subtitle_grid_with_second_sub(
         let mut vis_len = 0usize;
         for vis_idx in vis_range {
             if let Some(row_idx) = state.model.logical_row_at_visible(vis_idx) {
+                state.spell.visible_rows.push(row_idx);
                 let pair = (vis_idx, row_idx);
                 if vis_len < 64 {
                     vis_rows_stack[vis_len] = pair;
@@ -596,13 +645,6 @@ pub fn show_subtitle_grid_with_second_sub(
         // cache entries, and determine whether any missing galleys require a `fonts_mut` batch.
         let events_sec = script.events_section();
         let mut needs_shaping = false;
-        let cps_key = (font_bits, generation);
-        if state.cps_galley_key != cps_key {
-            for s in &mut state.cps_galley_cache {
-                *s = None;
-            }
-            state.cps_galley_key = cps_key;
-        }
         let has_spell_rows = state.spell.enabled && !state.spell.rows.is_empty();
 
         let rev = state.grid_rev;
@@ -734,48 +776,24 @@ pub fn show_subtitle_grid_with_second_sub(
                     _ => false,
                 };
                 if is_empty {
-                    continue;
-                }
-                if col == GridColumn::Style
-                    && let Some(entry) = state.style_galley_cache.iter().find(|e| {
-                        e.0.as_ref() == row.style.as_ref() && e.1 == font_bits && e.2 == generation
-                    })
-                {
-                    cache_slot.cols[col_idx] = Some(Arc::clone(&entry.3));
-                    continue;
-                }
-                if col == GridColumn::Cps
-                    && let Some(Some(g)) = state.cps_galley_cache.get(row.cps as usize)
-                {
-                    cache_slot.cols[col_idx] = Some(Arc::clone(g));
-                    continue;
-                }
-                if col == GridColumn::Start || col == GridColumn::End {
-                    let cs = if col == GridColumn::Start {
-                        row.start_cs
-                    } else {
-                        row.end_cs
-                    };
-                    let tslot = &state.time_galley_cache[(cs as usize) & 255];
-                    if tslot.cs == cs
-                        && tslot.font_bits == font_bits
-                        && tslot.generation == generation
-                        && let Some(ref g) = tslot.galley
+                    if col == GridColumn::Text
+                        && has_spell_rows
+                        && let Some(rs) = state.spell.rows.get_mut(&row_idx)
                     {
-                        cache_slot.cols[col_idx] = Some(Arc::clone(g));
+                        rs.galley_ptr = 0;
+                        rs.underlines.clear();
+                    }
+                    continue;
+                }
+                if is_numeric_grid_col(col) {
+                    if !cache_slot.warm || viewport_scrolled {
                         continue;
                     }
+                    needs_shaping = true;
+                    continue;
                 }
                 if !cache_slot.warm || viewport_scrolled {
                     let can_fast_ascii = match col {
-                        GridColumn::LineNumber
-                        | GridColumn::Layer
-                        | GridColumn::Cps
-                        | GridColumn::Start
-                        | GridColumn::End
-                        | GridColumn::MarginL
-                        | GridColumn::MarginR
-                        | GridColumn::MarginV => true,
                         GridColumn::Text => {
                             (!has_spell_rows || !state.spell.rows.contains_key(&row_idx))
                                 && is_printable_ascii(&row.display_text)
@@ -794,7 +812,8 @@ pub fn show_subtitle_grid_with_second_sub(
 
         // Pass 2: Acquire `ctx.fonts_mut` at most ONCE per frame to shape all missing galleys.
         if needs_shaping {
-            let mut stack_buf = [0u8; 16];
+            let mut numeric_budget = IDLE_NUMERIC_SHAPE_BUDGET;
+            let mut numeric_buf = [0u8; 16];
             ctx.fonts_mut(|f| {
                 for &(vis_idx, row_idx) in vis_rows {
                     let Some(&slot_u32) = state.row_cache_idx.get(row_idx) else {
@@ -909,16 +928,14 @@ pub fn show_subtitle_grid_with_second_sub(
                         if is_empty {
                             continue;
                         }
+                        if is_numeric_grid_col(col) {
+                            if !cache_slot.warm || viewport_scrolled || numeric_budget == 0 {
+                                continue;
+                            }
+                            numeric_budget -= 1;
+                        }
                         if !cache_slot.warm || viewport_scrolled {
                             let can_fast_ascii = match col {
-                                GridColumn::LineNumber
-                                | GridColumn::Layer
-                                | GridColumn::Cps
-                                | GridColumn::Start
-                                | GridColumn::End
-                                | GridColumn::MarginL
-                                | GridColumn::MarginR
-                                | GridColumn::MarginV => true,
                                 GridColumn::Text if viewport_scrolled => {
                                     (!has_spell_rows || !state.spell.rows.contains_key(&row_idx))
                                         && is_printable_ascii(&row.display_text)
@@ -958,71 +975,6 @@ pub fn show_subtitle_grid_with_second_sub(
                                         generation,
                                         Arc::clone(&g),
                                     ));
-                                    g
-                                }
-                            }
-                            GridColumn::Cps => {
-                                let idx = row.cps as usize;
-                                if idx < state.cps_galley_cache.len() {
-                                    if let Some(ref g) = state.cps_galley_cache[idx] {
-                                        Arc::clone(g)
-                                    } else {
-                                        let s = std::str::from_utf8(format_u32_bytes(
-                                            row.cps,
-                                            &mut stack_buf,
-                                        ))
-                                        .unwrap_or("");
-                                        let g = f.layout_no_wrap(
-                                            s.to_owned(),
-                                            font_body.clone(),
-                                            Color32::PLACEHOLDER,
-                                        );
-                                        state.cps_galley_cache[idx] = Some(Arc::clone(&g));
-                                        g
-                                    }
-                                } else {
-                                    let s = std::str::from_utf8(format_u32_bytes(
-                                        row.cps,
-                                        &mut stack_buf,
-                                    ))
-                                    .unwrap_or("");
-                                    f.layout_no_wrap(
-                                        s.to_owned(),
-                                        font_body.clone(),
-                                        Color32::PLACEHOLDER,
-                                    )
-                                }
-                            }
-                            GridColumn::Start | GridColumn::End => {
-                                let cs = if col == GridColumn::Start {
-                                    row.start_cs
-                                } else {
-                                    row.end_cs
-                                };
-                                let tslot = &mut state.time_galley_cache[(cs as usize) & 255];
-                                if tslot.cs == cs
-                                    && tslot.font_bits == font_bits
-                                    && tslot.generation == generation
-                                    && let Some(ref g) = tslot.galley
-                                {
-                                    Arc::clone(g)
-                                } else {
-                                    let s = std::str::from_utf8(format_ass_time_bytes(
-                                        cs,
-                                        &mut stack_buf,
-                                    ))
-                                    .unwrap_or("");
-                                    let g = f.layout_no_wrap(
-                                        s.to_owned(),
-                                        font_body.clone(),
-                                        Color32::PLACEHOLDER,
-                                    );
-                                    *tslot = CachedTimeGalley {
-                                        cs,
-                                        font_bits,
-                                        generation,
-                                        galley: Some(Arc::clone(&g)),
-                                    };
                                     g
                                 }
                             }
@@ -1074,31 +1026,6 @@ pub fn show_subtitle_grid_with_second_sub(
                                     g
                                 }
                             }
-                            GridColumn::LineNumber => {
-                                #[allow(clippy::cast_possible_truncation)]
-                                let s = std::str::from_utf8(format_u32_bytes(
-                                    (row_idx + 1) as u32,
-                                    &mut stack_buf,
-                                ))
-                                .unwrap_or("");
-                                f.layout_no_wrap(
-                                    s.to_owned(),
-                                    font_body.clone(),
-                                    Color32::PLACEHOLDER,
-                                )
-                            }
-                            GridColumn::Layer => {
-                                let s = std::str::from_utf8(format_i32_bytes(
-                                    row.layer,
-                                    &mut stack_buf,
-                                ))
-                                .unwrap_or("");
-                                f.layout_no_wrap(
-                                    s.to_owned(),
-                                    font_body.clone(),
-                                    Color32::PLACEHOLDER,
-                                )
-                            }
                             GridColumn::Actor => f.layout_no_wrap(
                                 row.actor.clone(),
                                 font_body.clone(),
@@ -1109,42 +1036,19 @@ pub fn show_subtitle_grid_with_second_sub(
                                 font_body.clone(),
                                 Color32::PLACEHOLDER,
                             ),
-                            GridColumn::MarginL => {
-                                let s = std::str::from_utf8(format_i32_bytes(
-                                    row.margin_l,
-                                    &mut stack_buf,
-                                ))
-                                .unwrap_or("");
-                                f.layout_no_wrap(
-                                    s.to_owned(),
-                                    font_body.clone(),
-                                    Color32::PLACEHOLDER,
-                                )
-                            }
-                            GridColumn::MarginR => {
-                                let s = std::str::from_utf8(format_i32_bytes(
-                                    row.margin_r,
-                                    &mut stack_buf,
-                                ))
-                                .unwrap_or("");
-                                f.layout_no_wrap(
-                                    s.to_owned(),
-                                    font_body.clone(),
-                                    Color32::PLACEHOLDER,
-                                )
-                            }
-                            GridColumn::MarginV => {
-                                let s = std::str::from_utf8(format_i32_bytes(
-                                    row.margin_v,
-                                    &mut stack_buf,
-                                ))
-                                .unwrap_or("");
-                                f.layout_no_wrap(
-                                    s.to_owned(),
-                                    font_body.clone(),
-                                    Color32::PLACEHOLDER,
-                                )
-                            }
+                            GridColumn::LineNumber
+                            | GridColumn::Layer
+                            | GridColumn::Cps
+                            | GridColumn::Start
+                            | GridColumn::End
+                            | GridColumn::MarginL
+                            | GridColumn::MarginR
+                            | GridColumn::MarginV => f.layout_no_wrap(
+                                format_numeric_grid_cell(col, row_idx, row, &mut numeric_buf)
+                                    .to_owned(),
+                                font_body.clone(),
+                                Color32::PLACEHOLDER,
+                            ),
                             GridColumn::Second => continue,
                         };
                         cache_slot.cols[col_idx] = Some(built);
@@ -1735,20 +1639,20 @@ pub fn show_subtitle_grid_with_second_sub(
     });
 
     let raw_y = out_scroll.state.clamped_offset().y;
-    let tol = (prev_scroll_y.abs() * 1e-5).max(1e-3);
-    let snapped_y = if (raw_y - prev_scroll_y).abs() <= tol {
+    let (has_wheel_event, pointer_down) = ctx.input(|i| {
+        let wheel = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::MouseWheel { delta: d, .. } if d.x != 0.0 || d.y != 0.0
+            )
+        });
+        (wheel, i.pointer.any_down())
+    });
+    let tol = (prev_scroll_y.abs() * 5e-7).max(0.05);
+    let snapped_y = if !has_wheel_event && !pointer_down && (raw_y - prev_scroll_y).abs() <= tol {
         prev_scroll_y
     } else {
         let delta = raw_y - prev_scroll_y;
-        let (has_wheel_event, pointer_down) = ctx.input(|i| {
-            let wheel = i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::MouseWheel { delta: d, .. } if d.x != 0.0 || d.y != 0.0
-                )
-            });
-            (wheel, i.pointer.any_down())
-        });
         let credit_id = out_scroll.id.with("wheel_credit_y");
         let mut credit = if has_wheel_event || pointer_down {
             0.0_f32
@@ -2242,7 +2146,7 @@ fn hit_test_column_edge(
     None
 }
 
-fn auto_fit_column_width(
+pub(crate) fn auto_fit_column_width(
     ctx: &egui::Context,
     font_body: &FontId,
     catalog: &Catalog,
@@ -2253,40 +2157,76 @@ fn auto_fit_column_width(
     let header_label = catalog
         .get(SubtitleGridState::column_header_key(col))
         .unwrap_or("?");
-    let measure = |text: &str| -> f32 {
-        ctx.fonts_mut(|f| {
+    let sample_limit = state.model.visible_row_count().min(200);
+    let total_rows = state.model.row_count().max(1);
+    let sec = script.events_section();
+    let fit_cfg = GridDisplayConfig {
+        max_chars: Some(state.display_cfg.max_chars.map_or(120, |m| m.min(120))),
+        ..state.display_cfg
+    };
+    let mut text_buf = String::with_capacity(128);
+    let mut marker_buf: Vec<u16> = Vec::with_capacity(16);
+    let mut time_buf = [0u8; 16];
+    let max_w = ctx.fonts_mut(|f| {
+        let mut measure = |text: &str| -> f32 {
             f.layout_no_wrap(text.to_owned(), font_body.clone(), Color32::WHITE)
                 .size()
                 .x
-        })
-    };
-    let mut max_w = measure(header_label);
-    let sample_limit = state.model.visible_row_count().min(200);
-    let sec = script.events_section();
-    for vis_idx in 0..sample_limit {
-        let Some(row_idx) = state.model.logical_row_at_visible(vis_idx) else {
-            continue;
         };
-        let Some(ev) = sec.and_then(|s| s.get_event(row_idx)) else {
-            continue;
-        };
-        let cell_w = match col {
-            GridColumn::LineNumber => measure(&(row_idx + 1).to_string()),
-            GridColumn::Layer => measure(&ev.layer().to_string()),
-            GridColumn::Start => measure(&ev.start().to_string()),
-            GridColumn::End => measure(&ev.end().to_string()),
-            GridColumn::Style => measure(ev.style()),
-            GridColumn::Actor => measure(ev.name()),
-            GridColumn::Effect => measure(ev.effect()),
-            GridColumn::MarginL => measure(&ev.margin_l().to_string()),
-            GridColumn::MarginR => measure(&ev.margin_r().to_string()),
-            GridColumn::MarginV => measure(&ev.margin_v().to_string()),
-            GridColumn::Cps => measure("99"),
-            GridColumn::Text | GridColumn::Second => measure(ev.text()),
-        };
-        if cell_w > max_w {
-            max_w = cell_w;
+        let mut max_w = measure(header_label);
+        if col == GridColumn::LineNumber {
+            return max_w.max(measure(&total_rows.to_string()));
         }
-    }
+        if col == GridColumn::Cps {
+            return max_w.max(measure("99"));
+        }
+        for vis_idx in 0..sample_limit {
+            let Some(row_idx) = state.model.logical_row_at_visible(vis_idx) else {
+                continue;
+            };
+            let Some(ev) = sec.and_then(|s| s.get_event(row_idx)) else {
+                continue;
+            };
+            let cell_w = match col {
+                GridColumn::Layer => measure(&ev.layer().to_string()),
+                GridColumn::Start => {
+                    let s = std::str::from_utf8(format_ass_time_bytes(
+                        ev.start().as_cs(),
+                        &mut time_buf,
+                    ))
+                    .unwrap_or("");
+                    measure(s)
+                }
+                GridColumn::End => {
+                    let s =
+                        std::str::from_utf8(format_ass_time_bytes(ev.end().as_cs(), &mut time_buf))
+                            .unwrap_or("");
+                    measure(s)
+                }
+                GridColumn::Style => measure(ev.style()),
+                GridColumn::Actor => measure(ev.name()),
+                GridColumn::Effect => measure(ev.effect()),
+                GridColumn::MarginL => measure(&ev.margin_l().to_string()),
+                GridColumn::MarginR => measure(&ev.margin_r().to_string()),
+                GridColumn::MarginV => measure(&ev.margin_v().to_string()),
+                GridColumn::Text | GridColumn::Second => {
+                    crate::format_grid_row_text(
+                        ev.text(),
+                        &fit_cfg,
+                        state.tag_marker,
+                        state.hide_karaoke_only_markers,
+                        &mut text_buf,
+                        &mut marker_buf,
+                    );
+                    measure(&text_buf)
+                }
+                GridColumn::LineNumber | GridColumn::Cps => 0.0,
+            };
+            if cell_w > max_w {
+                max_w = cell_w;
+            }
+        }
+        max_w
+    });
     (max_w + 14.0).clamp(18.0, 2000.0)
 }

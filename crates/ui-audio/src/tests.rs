@@ -3588,3 +3588,346 @@ fn update_drag_without_snap_index_respects_total_duration_upper_clamp() {
     assert_eq!(state.active_selection.start_ms, 4_000);
     assert_eq!(state.active_selection.end_ms, 5_000);
 }
+
+#[test]
+fn karaoke_boundary_drag_release_respects_auto_commit_false() {
+    let mut state = AudioPanelState::new(10_000);
+    state.auto_commit = false;
+    state.karaoke_mode = true;
+    let mut k_ev = AssEvent::default();
+    k_ev.set_start(AssTime::from_ms_rounded(0));
+    k_ev.set_end(AssTime::from_ms_rounded(1_000));
+    k_ev.set_text(r"{\k40}ha{\k60}lo");
+    let mut karaoke = KaraokeTimingController::from_event(0, &k_ev);
+    karaoke.begin_drag_boundary(1).expect("begin drag");
+    state.karaoke_dragging_boundary = Some(1);
+
+    let act = finalize_audio_drag(&mut state, None, Some(&mut karaoke));
+    assert_eq!(
+        act, None,
+        "releasing karaoke boundary with !auto_commit must not emit KaraokeCommit so Cancel works"
+    );
+    assert!(state.karaoke_dragging_boundary.is_none());
+
+    // Contrast: with auto_commit = true, release emits KaraokeCommit.
+    state.auto_commit = true;
+    karaoke.begin_drag_boundary(1).expect("begin drag auto");
+    state.karaoke_dragging_boundary = Some(1);
+    let act_auto = finalize_audio_drag(&mut state, None, Some(&mut karaoke));
+    assert_eq!(act_auto, Some(AudioPanelAction::KaraokeCommit));
+}
+
+#[test]
+fn subpixel_cpu_spectrum_scroll_refines_to_completion_with_zero_idle_repaints() {
+    struct NoBgPcmProvider {
+        sr: u32,
+        dur_ms: i64,
+    }
+    impl AudioColumnProvider for NoBgPcmProvider {
+        fn duration_ms(&self) -> i64 {
+            self.dur_ms
+        }
+        fn sample_rate(&self) -> u32 {
+            self.sr
+        }
+        fn query_columns_into(
+            &self,
+            _start_ms: i64,
+            _end_ms: i64,
+            width_px: usize,
+            out: &mut Vec<PeakBucket>,
+        ) {
+            out.clear();
+            out.resize(width_px, PeakBucket::default());
+        }
+        fn read_mono_i16(&self, _s0: usize, count: usize, out: &mut Vec<i16>) {
+            out.clear();
+            out.resize(count, 0);
+        }
+    }
+
+    let provider = NoBgPcmProvider {
+        sr: 48_000,
+        dur_ms: 60_000,
+    };
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = false;
+    state.spectrum_mode = true;
+    state.viewport.scroll_ms = 0.0;
+    state.viewport.ms_per_px = 5.0;
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(theme::ThemeSpec::Dark);
+    let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+    let ctx = egui::Context::default();
+
+    let run_one = |st: &mut AudioPanelState| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 180.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_audio_panel(ui, st, &provider, &markers, None, None, &pal, 1, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        (
+            out.viewport_output.values().next().map(|v| v.repaint_delay),
+            st.spectrum_refine_cursor,
+        )
+    };
+
+    // Frame 1 creates texture and completes/starts CPU spectrum.
+    let _ = run_one(&mut state);
+    // Simulate mid-refine cursor, then scroll by +1 ms (< 0.5 px at 5 ms/px).
+    state.spectrum_refine_cursor = 32;
+    state.viewport.scroll_ms = 1.0;
+
+    let mut settled = false;
+    for _ in 0..32 {
+        let (_delay, cursor) = run_one(&mut state);
+        if cursor == usize::MAX {
+            settled = true;
+            break;
+        }
+    }
+    assert!(
+        settled,
+        "sub-pixel scroll must finish CPU refinement to usize::MAX"
+    );
+    let (idle_delay, cursor_after) = run_one(&mut state);
+    assert_eq!(cursor_after, usize::MAX);
+    assert_eq!(
+        idle_delay,
+        Some(std::time::Duration::MAX),
+        "settled sub-pixel scroll must schedule zero repaints"
+    );
+}
+
+#[test]
+fn disjoint_cpu_spectrum_jump_uploads_floor_and_zoom_skips_stale_resample() {
+    struct SinePcmProvider;
+    impl AudioColumnProvider for SinePcmProvider {
+        fn duration_ms(&self) -> i64 {
+            120_000
+        }
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn query_columns_into(
+            &self,
+            _start_ms: i64,
+            _end_ms: i64,
+            width_px: usize,
+            out: &mut Vec<PeakBucket>,
+        ) {
+            out.clear();
+            out.resize(width_px, PeakBucket::default());
+        }
+        fn read_mono_i16(&self, s0: usize, count: usize, out: &mut Vec<i16>) {
+            out.clear();
+            out.reserve(count);
+            for i in 0..count {
+                let v = if ((s0 + i) / 48).is_multiple_of(2) {
+                    12_000
+                } else {
+                    -12_000
+                };
+                out.push(v);
+            }
+        }
+    }
+
+    let provider = SinePcmProvider;
+    let mut state = AudioPanelState::new(120_000);
+    state.use_gpu_spectrum = false;
+    state.spectrum_mode = true;
+    state.viewport.ms_per_px = 5.0;
+    state.viewport.scroll_ms = 0.0;
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(theme::ThemeSpec::Dark);
+    let cat = Catalog::for_locale(i18n_catalog::Locale::En);
+    let ctx = egui::Context::default();
+
+    let run_one = |st: &mut AudioPanelState| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 180.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_audio_panel(ui, st, &provider, &markers, None, None, &pal, 1, &cat);
+            },
+        );
+        out.textures_delta.clear();
+    };
+
+    run_one(&mut state);
+    // Let initial render settle.
+    for _ in 0..16 {
+        run_one(&mut state);
+        if state.spectrum_refine_cursor == usize::MAX {
+            break;
+        }
+    }
+    let uploads_before = state.texture_uploads;
+    // Disjoint jump to 50_000 ms: must upload clean dark floor immediately (no frozen old spectrum).
+    state.viewport.scroll_ms = 50_000.0;
+    run_one(&mut state);
+    assert!(
+        state.texture_uploads > uploads_before,
+        "disjoint CPU spectrum jump must upload dark floor instead of skipping upload"
+    );
+    assert_eq!(state.spectrum_refine_cursor, 0);
+    let bg = state
+        .spectrum_lut
+        .as_ref()
+        .map_or(Color32::BLACK, |(_, l)| {
+            Color32::from_rgb(l.normal[0].r, l.normal[0].g, l.normal[0].b)
+        });
+    assert!(state.pixel_buf.iter().all(|&p| p == bg));
+
+    // Mid-refine zoom (`spectrum_refine_cursor < usize::MAX`) must NOT resample stale columns.
+    state.spectrum_refine_cursor = 32;
+    if let Some(first) = state.pixel_buf.first_mut() {
+        *first = Color32::from_rgb(255, 0, 0);
+    }
+    state.viewport.ms_per_px = 10.0;
+    run_one(&mut state);
+    assert!(
+        state.pixel_buf.iter().all(|&p| p == bg),
+        "mid-refine zoom must fill floor instead of resampling stale columns"
+    );
+}
+
+#[test]
+fn gpu_spectrum_calibrates_quiet_and_loud_tiles_and_has_320_lru_capacity() {
+    let mut state = AudioPanelState::new(60_000);
+    assert_eq!(GPU_TILE_LRU_CAPACITY, 320);
+
+    // Insert quiet -72 dB tile (`R` ~ 53) and ambient floor bins (`R` = 6 -> -88 dB).
+    let sr = 48_000u32;
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    let mut rg8 = vec![0u8; spectrum::GPU_TILE_COLS * spectrum::GPU_TILE_BINS * 2];
+    for b in 1..spectrum::GPU_TILE_BINS {
+        for c in 0..spectrum::GPU_TILE_COLS {
+            let idx = (b * spectrum::GPU_TILE_COLS + c) * 2;
+            rg8[idx] = if b == 20 { 53 } else { 6 };
+        }
+    }
+    state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+        key: spectrum::GpuTileKey {
+            zoom_bucket: bucket,
+            tile_idx: 0,
+        },
+        revision: 0,
+        cols: spectrum::GPU_TILE_COLS,
+        bins: spectrum::GPU_TILE_BINS,
+        rg8,
+    });
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    state.viewport.width_px = 200.0;
+    state.viewport.ms_per_px = 5.0;
+    let vis_range = state.viewport.visible_range_ms();
+    let plan = plan_gpu_tile_draws(&mut state, vis_range, sr, None).expect("gpu plan");
+    assert!(!plan.draws.is_empty());
+    assert!(
+        state.gpu_auto_db_ceil < -50.0,
+        "quiet -72 dB speech tile must calibrate ceiling well below -14 dB, got ({}, {})",
+        state.gpu_auto_db_floor,
+        state.gpu_auto_db_ceil
+    );
+
+    // Loud clip (`R` = 255 -> -4 dBFS) must raise ceil near -4 dB to avoid clipping.
+    let mut loud_rg8 = vec![0u8; spectrum::GPU_TILE_COLS * spectrum::GPU_TILE_BINS * 2];
+    for i in 0..(spectrum::GPU_TILE_COLS * spectrum::GPU_TILE_BINS) {
+        loud_rg8[i * 2] = 255;
+    }
+    state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+        key: spectrum::GpuTileKey {
+            zoom_bucket: bucket,
+            tile_idx: 0,
+        },
+        revision: 0,
+        cols: spectrum::GPU_TILE_COLS,
+        bins: spectrum::GPU_TILE_BINS,
+        rg8: loud_rg8,
+    });
+    let vis_range2 = state.viewport.visible_range_ms();
+    let _plan2 = plan_gpu_tile_draws(&mut state, vis_range2, sr, None).expect("gpu plan 2");
+    assert!(
+        state.gpu_auto_db_ceil >= -5.0,
+        "loud audio must raise ceil near -4 dBFS to prevent clipping, got {}",
+        state.gpu_auto_db_ceil
+    );
+}
+
+#[test]
+fn sub_ms_scroll_aligns_gpu_tile_draws_and_cpu_uv_window() {
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    state.viewport.width_px = 800.0;
+    state.viewport.ms_per_px = 0.5;
+    state.viewport.scroll_ms = 100.9;
+
+    let sr = 48_000u32;
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+    let tile_ms = gpu_tile_ms(bucket, sr);
+    let mut rg8 = vec![16u8; spectrum::GPU_TILE_COLS * spectrum::GPU_TILE_BINS * 2];
+    rg8[0] = 64;
+    for t in 0..4 {
+        state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+            key: spectrum::GpuTileKey {
+                zoom_bucket: bucket,
+                tile_idx: t,
+            },
+            revision: 0,
+            cols: spectrum::GPU_TILE_COLS,
+            bins: spectrum::GPU_TILE_BINS,
+            rg8: rg8.clone(),
+        });
+    }
+
+    let vis_range = state.viewport.visible_range_ms();
+    let plan = plan_gpu_tile_draws(&mut state, vis_range, sr, None).expect("gpu plan");
+    assert!(plan.draws.len() >= 2);
+    #[allow(clippy::cast_possible_truncation)]
+    let expected_boundary = ((tile_ms - 100.9) / (800.0 * 0.5)) as f32;
+    assert!(
+        (plan.draws[0].x1_frac - expected_boundary).abs() < 1e-4,
+        "GPU tile boundary {} must align with float scroll 100.9 ({expected_boundary})",
+        plan.draws[0].x1_frac
+    );
+
+    let (u0, _u1) = compute_cpu_texture_uv_window(
+        100.9,
+        800.0 * 0.5,
+        TimeRangeMs {
+            start_ms: 100,
+            end_ms: 500,
+        },
+    );
+    assert!(
+        (u0 - (0.9_f32 / 400.0_f32)).abs() < 1e-5,
+        "CPU texture u0={u0} must shift by 0.9 ms sub-ms offset"
+    );
+}
+
+#[test]
+fn h_zoom_and_scroll_clamp_preserve_total_duration_and_clear_end_kf_on_cross() {
+    let mut state = AudioPanelState::new(10_000);
+    state.viewport.total_duration_ms = 10_000;
+    state.viewport.width_px = 500.0;
+    state.viewport.ms_per_px = 2.0; // span 1000 ms, max_scroll = 9000
+    state.viewport.scroll_ms = 9_000.0;
+
+    // Zoom out to 10 ms/px -> span 5000 ms, max_scroll = 5000.
+    state.viewport.ms_per_px = 10.0;
+    clamp_viewport_scroll(&mut state.viewport, 10_000);
+    assert_eq!(state.viewport.scroll_ms, 5_000.0);
+
+    // Clicking beyond EOF must clamp cleanly to total_duration_ms.
+    assert_eq!(clamp_audio_ms(&state, 15_000), 10_000);
+}

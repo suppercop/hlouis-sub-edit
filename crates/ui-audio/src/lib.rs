@@ -242,6 +242,9 @@ pub struct AudioPanelState {
     pub gpu_tile_worker: spectrum::AsyncSpectrumTileWorker,
     pub use_gpu_spectrum: bool,
     pub gpu_target_format: Option<egui_wgpu::wgpu::TextureFormat>,
+    pub gpu_auto_db_floor: f32,
+    pub gpu_auto_db_ceil: f32,
+    gpu_calibrated_tile_max_rev: u64,
     gpu_sample_rate: u32,
     pending_karaoke_play: Option<TimeRangeMs>,
     /// Last `(duration_ms, zoom_bucket, center_tile)` queued for radial background tile precompute.
@@ -449,11 +452,107 @@ pub(crate) fn expand_coarse_spectrum_rgba(
 
 const MAX_VISIBLE_GPU_TILES: u32 = 128;
 const MAX_RADIAL_BG_TILES: u32 = 128;
+const GPU_TILE_LRU_CAPACITY: usize = 320;
 
 struct GpuTileFramePlan {
     draws: Vec<GpuTileDraw>,
     full_coverage: bool,
     any_missing_exact: bool,
+}
+
+fn calibrate_gpu_range_from_draws(
+    draws: &[GpuTileDraw],
+    state: &mut AudioPanelState,
+) -> (f32, f32) {
+    let mut max_rev = state.gpu_calibrated_tile_max_rev;
+    for d in draws {
+        if d.tile.revision > max_rev {
+            max_rev = d.tile.revision;
+        }
+    }
+    if max_rev > 0
+        && (max_rev > state.gpu_calibrated_tile_max_rev || state.needs_spectrum_calibration)
+    {
+        let mut hist = [0u32; 256];
+        let mut count = 0u32;
+        for d in draws {
+            let rg = &d.tile.rg8;
+            let cols = d.tile.cols;
+            let bins = d.tile.bins;
+            if cols < 16 || bins < 16 || rg.len() < cols * bins * 2 {
+                continue;
+            }
+            let c_step = (cols / 16).max(1);
+            let b_step = 2usize;
+            let mut b = 1usize;
+            while b < bins {
+                let row_off = b * cols;
+                let mut c = 0usize;
+                while c < cols {
+                    let r = rg[(row_off + c) * 2];
+                    if r > 0 {
+                        hist[usize::from(r)] += 1;
+                        count += 1;
+                    }
+                    c += c_step;
+                }
+                b += b_step;
+            }
+        }
+        if count >= 64 {
+            let target_p50 = (count * 50) / 100;
+            let target_p995 = ((count * 995) / 1000).min(count - 1);
+            let mut acc = 0u32;
+            let mut p50_bin = 0u8;
+            let mut p995_bin = 255u8;
+            let mut got_p50 = false;
+            for (idx, &cnt) in hist.iter().enumerate().skip(1) {
+                if cnt == 0 {
+                    continue;
+                }
+                acc += cnt;
+                if !got_p50 && acc > target_p50 {
+                    p50_bin = u8::try_from(idx).unwrap_or(255);
+                    got_p50 = true;
+                }
+                if acc > target_p995 {
+                    p995_bin = u8::try_from(idx).unwrap_or(255);
+                    break;
+                }
+            }
+            let db_span = spectrum::SPECTRUM_MAX_DBFS - spectrum::SPECTRUM_MIN_DBFS;
+            let p50_db = spectrum::SPECTRUM_MIN_DBFS + db_span * (f32::from(p50_bin) / 255.0);
+            let p995_db = spectrum::SPECTRUM_MIN_DBFS + db_span * (f32::from(p995_bin) / 255.0);
+            let floor = (p50_db - 4.0).clamp(spectrum::SPECTRUM_MIN_DBFS, -30.0);
+            let ceil = (p995_db + 2.0).clamp(floor + 12.0, spectrum::SPECTRUM_MAX_DBFS);
+            state.gpu_auto_db_floor = floor;
+            state.gpu_auto_db_ceil = ceil;
+        }
+        state.gpu_calibrated_tile_max_rev = max_rev;
+        state.needs_spectrum_calibration = false;
+    }
+    (state.gpu_auto_db_floor, state.gpu_auto_db_ceil)
+}
+
+fn apply_gpu_tile_calibration(
+    draws: &mut [GpuTileDraw],
+    state: &mut AudioPanelState,
+    initial_floor: f32,
+    initial_ceil: f32,
+) {
+    if draws.is_empty() {
+        return;
+    }
+    let (calibrated_floor, calibrated_ceil) = calibrate_gpu_range_from_draws(draws, state);
+    if (calibrated_floor - initial_floor).abs() > f32::EPSILON
+        || (calibrated_ceil - initial_ceil).abs() > f32::EPSILON
+    {
+        let inv_span = 1.0 / (calibrated_ceil - calibrated_floor).max(1.0);
+        for d in draws {
+            d.uniforms.floor_db = calibrated_floor;
+            d.uniforms.inv_span_db = inv_span;
+        }
+    }
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -470,22 +569,29 @@ fn plan_gpu_tile_draws(
     let _ready = state.gpu_tile_worker.poll_ready(&mut state.gpu_tile_lru);
     let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
     let tile_ms = gpu_tile_ms(bucket, sr);
-    let span_ms_f = (vis.end_ms - vis.start_ms).max(1) as f64;
+    let scroll_f = viewport_scroll_ms(&state.viewport);
+    let vp_span_f = (f64::from(state.viewport.width_px) * state.viewport.ms_per_px).max(1.0);
+    // Preserve sub-ms float precision (#180) whenever `vis` comes from `viewport.visible_range_ms()`,
+    // while honouring explicit synthetic/cropped `TimeRangeMs` windows passed by callers or tests.
+    let matches_viewport = (vis.start_ms as f64 - scroll_f).abs() <= 1.5
+        && (vis.end_ms as f64 - (scroll_f + vp_span_f)).abs() <= 2.0;
+    let (vis_s0, vis_s1) = if matches_viewport {
+        (scroll_f, scroll_f + vp_span_f)
+    } else {
+        (vis.start_ms as f64, vis.end_ms as f64)
+    };
+    let span_ms_f = (vis_s1 - vis_s0).max(1.0);
     if tile_ms <= 0.0 {
         return None;
     }
-    let t0 = ((vis.start_ms.max(0) as f64) / tile_ms).floor() as u32;
-    let t1 = ((vis.end_ms.max(0) as f64) / tile_ms).floor() as u32;
+    let t0 = (vis_s0.max(0.0) / tile_ms).floor() as u32;
+    let t1 = (vis_s1.max(0.0) / tile_ms).floor() as u32;
     let t_end = t1.min(t0.saturating_add(MAX_VISIBLE_GPU_TILES - 1));
     let mut draws = Vec::with_capacity((t_end - t0 + 1) as usize);
     let mut any_missing_exact = false;
     let mut all_have_draw = true;
-    let (fl, cl) = state
-        .spectrum_renderer
-        .as_ref()
-        .map_or((-62.0, -14.0), RealtimeSpectrumRenderer::auto_db_range);
-    let vis_s0 = vis.start_ms as f64;
-    let vis_s1 = vis.end_ms as f64;
+    let fl = state.gpu_auto_db_floor;
+    let cl = state.gpu_auto_db_ceil;
 
     for tidx in t0..=t_end {
         let tk = spectrum::GpuTileKey {
@@ -548,6 +654,7 @@ fn plan_gpu_tile_draws(
             all_have_draw = false;
         }
     }
+    apply_gpu_tile_calibration(&mut draws, state, fl, cl);
     let full_coverage = !draws.is_empty() && all_have_draw && t_end >= t1;
     Some(GpuTileFramePlan {
         draws,
@@ -562,6 +669,10 @@ impl AudioPanelState {
         self.gpu_tile_worker.cancel_pending();
         self.gpu_tile_lru.clear();
         self.bg_precompute_key = None;
+        self.gpu_auto_db_floor = -62.0;
+        self.gpu_auto_db_ceil = -14.0;
+        self.gpu_calibrated_tile_max_rev = 0;
+        self.needs_spectrum_calibration = true;
     }
 
     fn invalidate_gpu_tiles_range(&mut self, start_ms: i64, end_ms: i64) {
@@ -879,10 +990,13 @@ impl AudioPanelState {
             partial_pixel_buf: Vec::new(),
             shapes_buf: Vec::new(),
             spectrum_renderer: None,
-            gpu_tile_lru: spectrum::TiledSpectrumLru::new(MAX_RADIAL_BG_TILES as usize),
+            gpu_tile_lru: spectrum::TiledSpectrumLru::new(GPU_TILE_LRU_CAPACITY),
             gpu_tile_worker: spectrum::AsyncSpectrumTileWorker::new(),
             use_gpu_spectrum: false,
             gpu_target_format: None,
+            gpu_auto_db_floor: -62.0,
+            gpu_auto_db_ceil: -14.0,
+            gpu_calibrated_tile_max_rev: 0,
             gpu_sample_rate: 0,
             pending_karaoke_play: None,
             bg_precompute_key: None,
@@ -1528,10 +1642,12 @@ pub fn show_audio_panel_with_snap(
 
             let spectrum_cols_per_frame: usize = 32;
             let waveform_cache_missed = state.cache_key != Some(key);
-            if background_pcm.is_none() {
+            if background_pcm.is_none() || state.use_gpu_spectrum {
                 state.spectrum_worker.forget_displayed();
             }
-            if gpu_full_coverage {
+            let gpu_spectrum_active =
+                state.use_gpu_spectrum && state.spectrum_mode && sr > 0 && background_pcm.is_some();
+            if gpu_full_coverage || gpu_spectrum_active {
                 state.last_computed_columns = 0;
             } else if let Some(reader) = background_pcm {
                 state.show_background_spectrum(ui, key, provider, reader, palette, palette_rev);
@@ -1541,77 +1657,27 @@ pub fn show_audio_panel_with_snap(
                     && sr > 0
                     && state.texture.is_some()
                 {
-                    let c0 = state.spectrum_refine_cursor;
-                    let c1 = (c0 + spectrum_cols_per_frame).min(tex_w);
-                    let d = c1 - c0;
-                    state.ensure_spectrum_lut(palette, palette_rev);
-                    let strip_total = d.saturating_mul(tex_h);
-                    if state.spectrum_rgba_buf.len() < strip_total {
-                        state.spectrum_rgba_buf.resize(strip_total, spec_floor_rgba);
-                    }
-                    let span_f = (vis.end_ms - vis.start_ms).max(1) as f64;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let sub_s = vis.start_ms + ((c0 as f64 / tex_w as f64) * span_f).round() as i64;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let sub_e = vis.start_ms + ((c1 as f64 / tex_w as f64) * span_f).round() as i64;
-                    let spec = SpectrumViewportSpec {
-                        width_px: d,
-                        height_px: tex_h,
-                        start_ms: sub_s,
-                        end_ms: sub_e.max(sub_s + 1),
-                        sample_rate: sr,
-                        v_zoom: state.v_zoom,
-                        freq_scale: state.spectrum_freq_scale,
-                    };
-                    let cutoff_hz = state.spectrum_cutoff_hz;
-                    let renderer = state
-                        .spectrum_renderer
-                        .get_or_insert_with(|| RealtimeSpectrumRenderer::new(512));
-                    renderer.set_cutoff_hz(cutoff_hz);
-                    if let Some((_, ref lut)) = state.spectrum_lut {
-                        let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
-                        renderer.render_columns_range_with(
-                            spec,
-                            0..d,
-                            lut,
-                            |s0, count, buf| provider.read_mono_i16(s0, count, buf),
-                            &mut state.spectrum_rgba_buf[..strip_total],
-                        );
-                    }
-                    let ring_head = state.ring_head;
-                    let write_x = (ring_head + c0) % tex_w;
-                    write_spectrum_ring_strip(
-                        &state.spectrum_rgba_buf[..strip_total],
-                        &mut state.pixel_buf,
-                        state.texture.as_mut(),
-                        write_x,
-                        d,
+                    refine_cpu_spectrum_step(
+                        ui,
+                        state,
+                        provider,
+                        vis,
                         tex_w,
                         tex_h,
+                        sr,
+                        palette,
+                        palette_rev,
+                        spec_floor_rgba,
+                        spectrum_cols_per_frame,
                     );
-                    if state.pixel_buf_any_stale {
-                        clear_stale_ring_cols(&mut state.pixel_buf_stale_cols, write_x, d, tex_w);
-                    }
-                    state.spectrum_refine_cursor = if c1 >= tex_w { usize::MAX } else { c1 };
-                    state.texture_uploads += 1;
-                    state.last_computed_columns = d;
-                    state.total_computed_columns += d as u64;
-                    if state.spectrum_refine_cursor < tex_w {
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(8));
-                    }
                 } else {
                     state.last_computed_columns = 0;
-                    if state.spectrum_refine_cursor < tex_w && state.spectrum_mode && sr > 0 {
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(8));
-                    }
                 }
             } else {
                 // Detect pure horizontal scroll by N pixels -> ring-buffer set_partial of ONLY N
                 // columns (zero full-buffer copy_within, zero full-texture clone/upload).
-                // Sub-pixel deltas (`d == 0`) reuse the existing texture without triggering a
-                // full-viewport rebuild.
+                // Sub-pixel deltas (`d == 0`) keep the cached texture AND advance any in-progress
+                // CPU spectrum refinement cleanly so we never loop 125 Hz repaints forever.
                 let scroll_match: Option<isize> = state.cache_key.and_then(|prev| {
                     if state.texture.is_some()
                         && (!key.spectrum_mode || sr > 0)
@@ -1643,12 +1709,33 @@ pub fn show_audio_panel_with_snap(
                 });
 
                 if scroll_match == Some(0) {
-                    // Sub-pixel scroll (< 0.5 px): keep cached texture and ring_head intact so
-                    // tiny deltas accumulate cleanly without triggering a full rebuild.
-                    state.last_computed_columns = 0;
-                    if state.spectrum_refine_cursor < tex_w && state.spectrum_mode && sr > 0 {
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(8));
+                    // Sub-pixel scroll (< 0.5 px): keep cached texture and ring_head intact,
+                    // yet execute one refine step if CPU spectrum refinement is still in progress
+                    // so `spectrum_refine_cursor` finishes cleanly to `usize::MAX` (0 idle repaints).
+                    if state.spectrum_refine_cursor < tex_w
+                        && state.spectrum_mode
+                        && sr > 0
+                        && state.texture.is_some()
+                    {
+                        let step_vis = state.cache_key.map_or(vis, |pk| TimeRangeMs {
+                            start_ms: pk.start_ms,
+                            end_ms: pk.end_ms,
+                        });
+                        refine_cpu_spectrum_step(
+                            ui,
+                            state,
+                            provider,
+                            step_vis,
+                            tex_w,
+                            tex_h,
+                            sr,
+                            palette,
+                            palette_rev,
+                            spec_floor_rgba,
+                            spectrum_cols_per_frame,
+                        );
+                    } else {
+                        state.last_computed_columns = 0;
                     }
                 } else if let Some(delta_px) = scroll_match {
                     let d = delta_px.unsigned_abs();
@@ -1801,19 +1888,21 @@ pub fn show_audio_panel_with_snap(
                         let incremental =
                             state.texture.is_some() && tex_w > spectrum_cols_per_frame;
                         if incremental {
-                            // Instant rescaled preview from cached columns on zoom/overlap, or
-                            // clean dark floor on disjoint line jumps; then refine incrementally.
-                            let can_resample = prev_key.is_some_and(|pk| {
-                                pk.width_px == tex_w
-                                    && pk.height_px == tex_h
-                                    && pk.spectrum_mode
-                                    && pk.freq_scale == key.freq_scale
-                                    && pk.cutoff_hz_bits == key.cutoff_hz_bits
-                                    && pk.ms_per_px_bits != key.ms_per_px_bits
-                                    && state.pixel_buf.len() == total
-                                    && pk.end_ms > key.start_ms
-                                    && pk.start_ms < key.end_ms
-                            });
+                            // Instant rescaled preview from cached columns ONLY when refinement has
+                            // settled completely; otherwise paint clean dark floor on disjoint jumps
+                            // and refine incrementally.
+                            let can_resample = state.spectrum_refine_cursor == usize::MAX
+                                && prev_key.is_some_and(|pk| {
+                                    pk.width_px == tex_w
+                                        && pk.height_px == tex_h
+                                        && pk.spectrum_mode
+                                        && pk.freq_scale == key.freq_scale
+                                        && pk.cutoff_hz_bits == key.cutoff_hz_bits
+                                        && pk.ms_per_px_bits != key.ms_per_px_bits
+                                        && state.pixel_buf.len() == total
+                                        && pk.end_ms > key.start_ms
+                                        && pk.start_ms < key.end_ms
+                                });
                             if can_resample && let Some(pk) = prev_key {
                                 state.spectrum_resample_scratch.resize(total, bg32);
                                 let old_span = (pk.end_ms - pk.start_ms).max(1) as f64;
@@ -1861,23 +1950,6 @@ pub fn show_audio_panel_with_snap(
                                     &mut state.spectrum_resample_scratch,
                                 );
                                 state.pixel_buf_any_stale = false;
-                            } else if prev_key.is_some_and(|pk| {
-                                pk.width_px == tex_w
-                                    && pk.height_px == tex_h
-                                    && pk.spectrum_mode
-                                    && pk.freq_scale == key.freq_scale
-                                    && pk.cutoff_hz_bits == key.cutoff_hz_bits
-                                    && pk.v_zoom_bits == key.v_zoom_bits
-                                    && pk.palette_rev == key.palette_rev
-                            }) {
-                                // Large line jump (e.g. selection click): skip 400 KB pixel_buf
-                                // fill/clone/upload on frame 0; incremental refinement starts on next frame.
-                                skip_full_upload = true;
-                                mark_all_ring_cols_stale(
-                                    &mut state.pixel_buf_stale_cols,
-                                    &mut state.pixel_buf_any_stale,
-                                    tex_w,
-                                );
                             } else {
                                 state.pixel_buf.resize(total, bg32);
                                 state.pixel_buf.fill(bg32);
@@ -2101,30 +2173,24 @@ pub fn show_audio_panel_with_snap(
                     painter.rect_filled(rect, 0.0, spec_floor);
                 }
             } else if let Some(ref tex) = state.texture {
-                if state.ring_head == 0 || state.ring_head >= tex_w {
-                    painter.image(
-                        tex.id(),
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else {
-                    let u_split = state.ring_head as f32 / tex_w as f32;
-                    let left_frac = (tex_w - state.ring_head) as f32 / tex_w as f32;
-                    let x_split = snap_px(rect.left() + left_frac * rect.width(), ppp);
-                    painter.image(
-                        tex.id(),
-                        Rect::from_min_max(rect.min, Pos2::new(x_split, rect.bottom())),
-                        Rect::from_min_max(Pos2::new(u_split, 0.0), Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    painter.image(
-                        tex.id(),
-                        Rect::from_min_max(Pos2::new(x_split, rect.top()), rect.max),
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(u_split, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
+                let (u0_sub, u1_sub) = compute_cpu_texture_uv_window(
+                    viewport_scroll_ms(&state.viewport),
+                    f64::from(state.viewport.width_px) * state.viewport.ms_per_px,
+                    state.cache_key.map_or(vis, |pk| TimeRangeMs {
+                        start_ms: pk.start_ms,
+                        end_ms: pk.end_ms,
+                    }),
+                );
+                paint_cpu_ring_texture(
+                    &painter,
+                    tex,
+                    rect,
+                    ppp,
+                    state.ring_head,
+                    tex_w,
+                    u0_sub,
+                    u1_sub,
+                );
             } else {
                 painter.rect_filled(rect, 0.0, spec_floor);
             }
@@ -2247,6 +2313,7 @@ pub fn show_audio_panel_with_snap(
                     };
                     state.h_zoom = (base_h * factor).clamp(0.25, 8.0);
                     state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
+                    clamp_viewport_scroll(&mut state.viewport, provider.duration_ms());
                 } else if shift && shift_delta.is_finite() && shift_delta.abs() > 0.1 {
                     let factor = if shift_delta > 0.0 { 1.15 } else { 1.0 / 1.15 };
                     let base_v = if state.v_zoom.is_finite() {
@@ -2767,7 +2834,13 @@ pub fn show_audio_panel_with_snap(
                                     state.active_selection = tc.selection_ms();
                                     (snap_hint_from_result(snap), crossed)
                                 } else {
-                                    let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                                    let clamped_raw = clamp_audio_ms(state, raw_ms);
+                                    let (ms, mut applied_hint) =
+                                        apply_snap(clamped_raw, shift_held, state, markers);
+                                    let ms = clamp_audio_ms(state, ms);
+                                    if applied_hint.is_some_and(|h| h.time_ms != ms) {
+                                        applied_hint = None;
+                                    }
                                     let prev_end = state.active_selection.end_ms;
                                     let crossed = ms > prev_end;
                                     if crossed {
@@ -2782,7 +2855,7 @@ pub fn show_audio_panel_with_snap(
                                             state.active_selection.end_ms,
                                         );
                                     }
-                                    (hint, crossed)
+                                    (applied_hint, crossed)
                                 };
                                 update_plain_click_kf_indicators(state, true, crossed, hint);
                                 state.active_snap_hint = hint;
@@ -2860,7 +2933,13 @@ pub fn show_audio_panel_with_snap(
                                     state.active_selection = tc.selection_ms();
                                     (snap_hint_from_result(snap), crossed)
                                 } else {
-                                    let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                                    let clamped_raw = clamp_audio_ms(state, raw_ms);
+                                    let (ms, mut applied_hint) =
+                                        apply_snap(clamped_raw, shift_held, state, markers);
+                                    let ms = clamp_audio_ms(state, ms);
+                                    if applied_hint.is_some_and(|h| h.time_ms != ms) {
+                                        applied_hint = None;
+                                    }
                                     let prev_start = state.active_selection.start_ms;
                                     let crossed = ms < prev_start;
                                     if crossed {
@@ -2875,7 +2954,7 @@ pub fn show_audio_panel_with_snap(
                                             state.active_selection.end_ms,
                                         );
                                     }
-                                    (hint, crossed)
+                                    (applied_hint, crossed)
                                 };
                                 update_plain_click_kf_indicators(state, false, crossed, hint);
                                 state.active_snap_hint = hint;
@@ -2900,7 +2979,13 @@ pub fn show_audio_panel_with_snap(
                             state.active_selection = tc.selection_ms();
                             snap_hint_from_result(snap)
                         } else {
-                            let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                            let clamped_raw = clamp_audio_ms(state, raw_ms);
+                            let (ms, mut applied_hint) =
+                                apply_snap(clamped_raw, shift_held, state, markers);
+                            let ms = clamp_audio_ms(state, ms);
+                            if applied_hint.is_some_and(|h| h.time_ms != ms) {
+                                applied_hint = None;
+                            }
                             state.active_selection.end_ms = ms.max(state.active_selection.start_ms);
                             if let Some(tc) = timing.as_deref_mut() {
                                 tc.set_uncommitted_selection(
@@ -2909,7 +2994,7 @@ pub fn show_audio_panel_with_snap(
                                 );
                                 tc.begin_drag(DragTarget::End);
                             }
-                            hint
+                            applied_hint
                         };
                         state.end_snapped_keyframe_ms =
                             hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
@@ -2974,7 +3059,7 @@ pub fn show_audio_panel_with_snap(
                                     }
                                     HitTarget::SyllableLabel(_) | HitTarget::Timeline => {
                                         ui.data_mut(|d| d.insert_temp(grab_off_id, 0.0_f32));
-                                        let snap_hint = if let (Some(tc), Some(si)) =
+                                        let (snap_hint, crossed) = if let (Some(tc), Some(si)) =
                                             (timing.as_deref_mut(), snap_index)
                                         {
                                             let snap = si.snap_excluding(
@@ -2985,15 +3070,27 @@ pub fn show_audio_panel_with_snap(
                                                 shift_held,
                                                 Some(tc.active_line_index()),
                                             );
-                                            let next_end =
-                                                tc.selection_ms().end_ms.max(snap.snapped_ms);
+                                            let prev_end = tc.selection_ms().end_ms;
+                                            let crossed = snap.snapped_ms > prev_end;
+                                            let next_end = prev_end.max(snap.snapped_ms);
                                             tc.set_uncommitted_selection(snap.snapped_ms, next_end);
                                             tc.begin_drag(DragTarget::End);
                                             state.active_selection = tc.selection_ms();
-                                            snap_hint_from_result(snap)
+                                            (snap_hint_from_result(snap), crossed)
                                         } else {
-                                            let (ms, applied_hint) =
-                                                apply_snap(origin_ms, shift_held, state, markers);
+                                            let clamped_origin = clamp_audio_ms(state, origin_ms);
+                                            let (ms, mut applied_hint) = apply_snap(
+                                                clamped_origin,
+                                                shift_held,
+                                                state,
+                                                markers,
+                                            );
+                                            let ms = clamp_audio_ms(state, ms);
+                                            if applied_hint.is_some_and(|h| h.time_ms != ms) {
+                                                applied_hint = None;
+                                            }
+                                            let prev_end = state.active_selection.end_ms;
+                                            let crossed = ms > prev_end;
                                             state.active_selection.start_ms = ms;
                                             if state.active_selection.end_ms < ms {
                                                 state.active_selection.end_ms = ms;
@@ -3005,12 +3102,15 @@ pub fn show_audio_panel_with_snap(
                                                 );
                                                 tc.begin_drag(DragTarget::End);
                                             }
-                                            applied_hint
+                                            (applied_hint, crossed)
                                         };
                                         state.dragging = Some(DragTarget::End);
                                         state.active_snap_hint = snap_hint;
                                         state.start_snapped_keyframe_ms =
                                             snap_hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
+                                        if crossed {
+                                            state.end_snapped_keyframe_ms = None;
+                                        }
                                         action = Some(AudioPanelAction::SelectionChanged(
                                             state.active_selection,
                                         ));
@@ -3679,6 +3779,7 @@ pub fn show_audio_panel_with_snap(
                     "Horizontal zoom",
                 ) {
                     state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
+                    clamp_viewport_scroll(&mut state.viewport, provider.duration_ms());
                 }
                 if !state.v_zoom.is_finite() {
                     state.v_zoom = 1.0;
@@ -4452,14 +4553,196 @@ pub(crate) fn mark_stale_ring_cols(
 }
 
 #[inline]
-fn mark_all_ring_cols_stale(mask: &mut Vec<u64>, any_stale: &mut bool, tex_w: usize) {
-    if tex_w == 0 {
+const fn viewport_scroll_ms(v: &AudioViewport) -> f64 {
+    if v.scroll_ms.is_finite() {
+        v.scroll_ms
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn clamp_audio_ms(state: &AudioPanelState, ms: i64) -> i64 {
+    if state.viewport.total_duration_ms > 0 {
+        ms.clamp(0, state.viewport.total_duration_ms)
+    } else {
+        ms.max(0)
+    }
+}
+
+#[inline]
+fn clamp_viewport_scroll(viewport: &mut AudioViewport, duration_ms: i64) {
+    let total_ms = viewport.total_duration_ms.max(duration_ms).max(1) as f64;
+    let max_scroll = (total_ms - f64::from(viewport.width_px) * viewport.ms_per_px).max(0.0);
+    viewport.scroll_ms = viewport.scroll_ms.clamp(0.0, max_scroll);
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn compute_cpu_texture_uv_window(
+    scroll_ms: f64,
+    vis_span_ms: f64,
+    tex_range: TimeRangeMs,
+) -> (f32, f32) {
+    let tex_start = tex_range.start_ms as f64;
+    let tex_span = (tex_range.end_ms - tex_range.start_ms).max(1) as f64;
+    let u0 = ((scroll_ms - tex_start) / tex_span).clamp(0.0, 1.0) as f32;
+    let u1 = ((scroll_ms + vis_span_ms.max(1.0) - tex_start) / tex_span).clamp(0.0, 1.0) as f32;
+    if u1 > u0 { (u0, u1) } else { (0.0, 1.0) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cpu_ring_texture(
+    painter: &egui::Painter,
+    tex: &TextureHandle,
+    rect: Rect,
+    ppp: f32,
+    ring_head: usize,
+    tex_w: usize,
+    u0_raw: f32,
+    u1_raw: f32,
+) {
+    if ring_head == 0 || ring_head >= tex_w {
+        painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::new(u0_raw, 0.0), Pos2::new(u1_raw, 1.0)),
+            Color32::WHITE,
+        );
         return;
     }
-    let words = tex_w.div_ceil(64);
-    mask.resize(words, u64::MAX);
-    mask.fill(u64::MAX);
-    *any_stale = true;
+    let u_split = ring_head as f32 / tex_w as f32;
+    let logic_split = 1.0 - u_split;
+    let span_u = (u1_raw - u0_raw).max(f32::EPSILON);
+
+    let a0 = u0_raw.max(0.0);
+    let a1 = u1_raw.min(logic_split);
+    if a1 > a0 {
+        let sx0 = if a0 <= u0_raw {
+            rect.left()
+        } else {
+            snap_px(rect.left() + ((a0 - u0_raw) / span_u) * rect.width(), ppp)
+        };
+        let sx1 = if a1 >= u1_raw {
+            rect.right()
+        } else {
+            snap_px(rect.left() + ((a1 - u0_raw) / span_u) * rect.width(), ppp)
+        };
+        if sx1 > sx0 {
+            painter.image(
+                tex.id(),
+                Rect::from_min_max(Pos2::new(sx0, rect.top()), Pos2::new(sx1, rect.bottom())),
+                Rect::from_min_max(Pos2::new(a0 + u_split, 0.0), Pos2::new(a1 + u_split, 1.0)),
+                Color32::WHITE,
+            );
+        }
+    }
+
+    let b0 = u0_raw.max(logic_split);
+    let b1 = u1_raw.min(1.0);
+    if b1 > b0 {
+        let sx0 = if b0 <= u0_raw {
+            rect.left()
+        } else {
+            snap_px(rect.left() + ((b0 - u0_raw) / span_u) * rect.width(), ppp)
+        };
+        let sx1 = if b1 >= u1_raw {
+            rect.right()
+        } else {
+            snap_px(rect.left() + ((b1 - u0_raw) / span_u) * rect.width(), ppp)
+        };
+        if sx1 > sx0 {
+            painter.image(
+                tex.id(),
+                Rect::from_min_max(Pos2::new(sx0, rect.top()), Pos2::new(sx1, rect.bottom())),
+                Rect::from_min_max(
+                    Pos2::new(b0 - logic_split, 0.0),
+                    Pos2::new(b1 - logic_split, 1.0),
+                ),
+                Color32::WHITE,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refine_cpu_spectrum_step(
+    ui: &Ui,
+    state: &mut AudioPanelState,
+    provider: &dyn AudioColumnProvider,
+    vis: TimeRangeMs,
+    tex_w: usize,
+    tex_h: usize,
+    sr: u32,
+    palette: &Palette,
+    palette_rev: u64,
+    spec_floor_rgba: Rgba8,
+    spectrum_cols_per_frame: usize,
+) {
+    let c0 = state.spectrum_refine_cursor;
+    let c1 = (c0 + spectrum_cols_per_frame).min(tex_w);
+    let d = c1 - c0;
+    if d == 0 {
+        state.spectrum_refine_cursor = usize::MAX;
+        state.last_computed_columns = 0;
+        return;
+    }
+    state.ensure_spectrum_lut(palette, palette_rev);
+    let strip_total = d.saturating_mul(tex_h);
+    if state.spectrum_rgba_buf.len() < strip_total {
+        state.spectrum_rgba_buf.resize(strip_total, spec_floor_rgba);
+    }
+    let span_f = (vis.end_ms - vis.start_ms).max(1) as f64;
+    #[allow(clippy::cast_possible_truncation)]
+    let sub_s = vis.start_ms + ((c0 as f64 / tex_w as f64) * span_f).round() as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let sub_e = vis.start_ms + ((c1 as f64 / tex_w as f64) * span_f).round() as i64;
+    let spec = SpectrumViewportSpec {
+        width_px: d,
+        height_px: tex_h,
+        start_ms: sub_s,
+        end_ms: sub_e.max(sub_s + 1),
+        sample_rate: sr,
+        v_zoom: state.v_zoom,
+        freq_scale: state.spectrum_freq_scale,
+    };
+    let cutoff_hz = state.spectrum_cutoff_hz;
+    let renderer = state
+        .spectrum_renderer
+        .get_or_insert_with(|| RealtimeSpectrumRenderer::new(512));
+    renderer.set_cutoff_hz(cutoff_hz);
+    if let Some((_, ref lut)) = state.spectrum_lut {
+        let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
+        renderer.render_columns_range_with(
+            spec,
+            0..d,
+            lut,
+            |s0, count, buf| provider.read_mono_i16(s0, count, buf),
+            &mut state.spectrum_rgba_buf[..strip_total],
+        );
+    }
+    let ring_head = state.ring_head;
+    let write_x = (ring_head + c0) % tex_w;
+    write_spectrum_ring_strip(
+        &state.spectrum_rgba_buf[..strip_total],
+        &mut state.pixel_buf,
+        state.texture.as_mut(),
+        write_x,
+        d,
+        tex_w,
+        tex_h,
+    );
+    if state.pixel_buf_any_stale {
+        clear_stale_ring_cols(&mut state.pixel_buf_stale_cols, write_x, d, tex_w);
+    }
+    state.spectrum_refine_cursor = if c1 >= tex_w { usize::MAX } else { c1 };
+    state.texture_uploads += 1;
+    state.last_computed_columns = d;
+    state.total_computed_columns += d as u64;
+    if state.spectrum_refine_cursor < tex_w {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(8));
+    }
 }
 
 #[inline]
@@ -4748,7 +5031,9 @@ fn finalize_audio_drag(
         && let Some(k) = karaoke
     {
         k.end_drag_boundary();
-        out = Some(AudioPanelAction::KaraokeCommit);
+        if state.auto_commit {
+            out = Some(AudioPanelAction::KaraokeCommit);
+        }
     }
     let had_marker_drag = state.dragging.take().is_some();
     if had_marker_drag {

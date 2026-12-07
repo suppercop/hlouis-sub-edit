@@ -1442,6 +1442,12 @@ fn build_highlighted_layout_job_with_spell_parity_and_utf8_edge_cases() {
             assert!(text.is_char_boundary(s) && text.is_char_boundary(e));
             prev_end = e;
         }
+        assert_eq!(
+            prev_end,
+            text.len(),
+            "sections dropped tail bytes ({prev_end} != {}) for {text:?}",
+            text.len()
+        );
         for w in job.sections.windows(2) {
             assert!(
                 !(w[0].byte_range.end == w[1].byte_range.start
@@ -1451,4 +1457,246 @@ fn build_highlighted_layout_job_with_spell_parity_and_utf8_edge_cases() {
             );
         }
     }
+}
+
+#[test]
+fn sync_active_line_tracks_doc_identity_at_matching_index_and_revision() {
+    let mut s1 = ScriptFile::new_default();
+    s1.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Main doc line",
+        ));
+    let mut s2 = ScriptFile::new_default();
+    s2.ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Second doc line",
+        ));
+
+    let doc_main = DocumentController::new(s1);
+    let doc_second = DocumentController::new(s2);
+    assert_eq!(doc_main.active_line(), Some(0));
+    assert_eq!(doc_second.active_line(), Some(0));
+    assert_eq!(doc_main.revision(), doc_second.revision());
+
+    let mut st = EditBoxState::default();
+    st.set_target_doc_slot(0);
+    st.sync_active_line(&doc_main, None);
+    assert_eq!(st.text_buf, "Main doc line");
+
+    st.set_target_doc_slot(1);
+    st.sync_active_line(&doc_second, None);
+    assert_eq!(st.target_doc_slot, 1);
+    assert_eq!(st.text_buf, "Second doc line");
+}
+
+#[test]
+fn invalidate_cache_preserves_selection_across_consecutive_formatting_hotkeys() {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Hello world",
+        ));
+    let mut doc = DocumentController::new(script);
+    let mut st = EditBoxState::default();
+    st.sync_active_line(&doc, None);
+    st.last_sel_start_byte = 6;
+    st.last_sel_end_byte = 11;
+    st.last_cursor_byte = 11;
+    st.cursor_char_index = Some(11);
+
+    // First Ctrl+B style edit + external sync via invalidate_cache (never sets active_line=None).
+    let res1 = toggle_bold(
+        &st.text_buf,
+        TextSelection::clamped(st.last_sel_start_byte, st.last_sel_end_byte, &st.text_buf),
+        &st.style_buf,
+        &doc.script().styles().cloned().collect::<Vec<_>>(),
+    );
+    st.text_buf = res1.text.clone();
+    st.last_sel_start_byte = res1.selection.start;
+    st.last_sel_end_byte = res1.selection.end;
+    st.last_cursor_byte = res1.selection.end;
+    let _ = doc.amend_text(0, "bold", &res1.text);
+
+    st.invalidate_cache();
+    st.sync_active_line(&doc, None);
+    assert_eq!(st.active_line, Some(0));
+    assert_eq!(st.original_snapshot, "Hello world");
+    assert_eq!(
+        (st.last_sel_start_byte, st.last_sel_end_byte),
+        (res1.selection.start, res1.selection.end)
+    );
+
+    let res2 = toggle_italic(
+        &st.text_buf,
+        TextSelection::clamped(st.last_sel_start_byte, st.last_sel_end_byte, &st.text_buf),
+        &st.style_buf,
+        &doc.script().styles().cloned().collect::<Vec<_>>(),
+    );
+    assert!(
+        res2.text.contains("\\b1") && res2.text.contains("\\i1"),
+        "consecutive Ctrl+B -> Ctrl+I must keep word selection, got {:?}",
+        res2.text
+    );
+}
+
+#[test]
+fn amend_text_then_start_edit_commits_on_line_switch() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(300),
+        "Line 0",
+    ));
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(300),
+        AssTime::from_cs(500),
+        "Line 1",
+    ));
+    let mut doc = DocumentController::new(script);
+    let mut st = EditBoxState::default();
+    st.sync_active_line(&doc, None);
+
+    // Edit text in-place (`amend_text`) and sync fast path before editing Start.
+    let _ = doc.amend_text(0, "typing", "Edited Line 0");
+    st.sync_active_line(&doc, None);
+    assert_eq!(st.text_buf, "Edited Line 0");
+
+    // Edit Start buffer and switch active line to 1.
+    st.start_buf = "0:00:02.00".to_owned();
+    st.dirty_time_field = Some(TimeFieldKind::Start);
+    doc.set_selection(Some(1), &[1]);
+    assert!(
+        commit_dirty_time_on_line_switch(&mut doc, &mut st, None),
+        "time edit after amend_text fast path must commit cleanly on line switch"
+    );
+    let ev0 = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev0");
+    assert_eq!(ev0.start(), AssTime::from_cs(200));
+    assert_eq!(ev0.text(), "Edited Line 0");
+}
+
+#[test]
+fn duration_edit_across_selected_rows_uses_modify_event_times() {
+    let mut script = ScriptFile::new_default();
+    {
+        let sec = script.ensure_events_section_mut();
+        for i in 0..10 {
+            sec.push_event(AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 50),
+                "Line",
+            ));
+        }
+    }
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &(0..10).collect::<Vec<_>>());
+    let mut st = EditBoxState::default();
+    st.sync_active_line(&doc, None);
+    st.dur_buf = "0:00:01.20".to_owned();
+    let snap = st.cached_event.clone().expect("snap");
+    assert!(commit_time_field(
+        &mut doc,
+        &mut st,
+        0,
+        &snap,
+        TimeFieldKind::Duration,
+        None
+    ));
+    let ev5 = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(5))
+        .expect("ev5");
+    assert_eq!(ev5.start(), AssTime::from_cs(500));
+    assert_eq!(ev5.end(), AssTime::from_cs(620));
+}
+
+#[test]
+fn radio_time_frame_switch_uses_latest_cached_event_after_start_edit() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "Line 0",
+        ));
+    let shared = Rc::new(RefCell::new((
+        DocumentController::new(script),
+        EditBoxState::default(),
+    )));
+    let pal = theme::palette(theme::ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    harness.run();
+    assert_eq!(shared.borrow().1.start_buf, "0:00:01.00");
+
+    // Focus Start, edit to 4.00s, then click the Frame radio (which loses Start focus & toggles
+    // frame_mode in the same UI pass).
+    harness.get_by_label("Start").focus();
+    harness.run();
+    shared.borrow_mut().1.start_buf = "0:00:04.00".to_owned();
+    harness.get_by_label("Frame").click();
+    harness.run();
+
+    let st = &shared.borrow().1;
+    assert!(st.frame_mode);
+    assert_ne!(
+        st.start_buf, "24",
+        "toggling Frame right after editing Start must not revert to stale 1.00s (frame 24)"
+    );
+    assert_eq!(
+        st.start_buf, "96",
+        "4.00s at fallback CFR 23.976fps is frame 96"
+    );
+}
+
+#[test]
+fn actor_effect_suggestion_cache_hits_on_unchanged_non_text_revision() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..500 {
+        let mut ev = AssEvent::dialogue(
+            AssTime::from_cs(i * 10),
+            AssTime::from_cs(i * 10 + 10),
+            "Line",
+        );
+        ev.set_name(if i % 2 == 0 { "Alice" } else { "Bob" }.to_owned());
+        sec.push_event(ev);
+    }
+    let mut cache = ComboSuggestionCache::default();
+    let s1 = cache.suggestions(&script, 1, true, "al", 8).to_vec();
+    assert_eq!(s1, vec!["Alice".to_owned()]);
+    assert!(cache.valid && cache.last_query_valid);
+    let ptr_before = cache.filtered.as_ptr();
+    let cap_before = cache.filtered.capacity();
+
+    let s2 = cache.suggestions(&script, 1, true, "al", 8).to_vec();
+    assert_eq!(s2, vec!["Alice".to_owned()]);
+    assert_eq!(cache.filtered.as_ptr(), ptr_before);
+    assert_eq!(cache.filtered.capacity(), cap_before);
 }
