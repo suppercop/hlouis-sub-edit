@@ -663,6 +663,8 @@ mod native {
             lp_caption: *const u16,
             u_type: u32,
         ) -> i32;
+        #[cfg(test)]
+        fn GetSystemMetrics(n_index: i32) -> i32;
     }
 
     #[link(name = "comctl32")]
@@ -766,7 +768,7 @@ mod native {
             }
         }
         if let Ok(exe) = std::env::current_exe() {
-            for ancestor in exe.ancestors().skip(1).take(4) {
+            for ancestor in exe.ancestors().skip(1).take(8) {
                 let candidate = ancestor.join(".native").join("bin");
                 if let Some(clean) = clean_win32_dir_for_add_dll(&candidate) {
                     let wide = to_wide_null(&clean.to_string_lossy());
@@ -1817,10 +1819,10 @@ mod native {
                     class_name.as_ptr(),
                     title.as_ptr(),
                     WS_OVERLAPPEDWINDOW_U32,
-                    100,
-                    100,
-                    960,
-                    700,
+                    40,
+                    40,
+                    640,
+                    480,
                     0,
                     0,
                     hinst,
@@ -1863,24 +1865,36 @@ mod native {
             assert_eq!(active_subclass_count(), baseline_count);
         }
 
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
         fn test_two_round_height_preservation(class_name: &[u16], title: &[u16]) {
+            const SM_CXMAXTRACK: i32 = 59;
+            const SM_CYMAXTRACK: i32 = 60;
+
+            let work = super::super::primary_work_area();
+            // SAFETY: `GetSystemMetrics` queries the OS window max-track limits so tests on
+            // headless 1024x768 CI runners never exceed `SM_CYMAXTRACK`.
+            let (max_track_x, max_track_y) = unsafe {
+                (
+                    GetSystemMetrics(SM_CXMAXTRACK),
+                    GetSystemMetrics(SM_CYMAXTRACK),
+                )
+            };
+            let cap_w = (max_track_x - 32).max(400) as f32;
+            let cap_h = (max_track_y - 48).max(300) as f32;
+            let normal_w = (work.width * 0.55).round().clamp(360.0, 960.0).min(cap_w);
+            let normal_h = (work.height * 0.65).round().clamp(280.0, 700.0).min(cap_h);
+            let snap_w = (work.width * 0.5).floor().clamp(340.0, cap_w);
+            let snap_h = work.height.min(cap_h);
+
             for (start_w, start_h, expected_x, expected_y) in [
-                (960.0_f32, 700.0_f32, 80.0_f32, 40.0_f32),
-                (960.0_f32, 1032.0_f32, -7.0_f32, 0.0_f32),
+                (normal_w, normal_h, work.x + 40.0, work.y + 30.0),
+                (snap_w, snap_h, work.x - 7.0, work.y),
             ] {
                 let mut normal = NormalWindowRect {
                     x: expected_x,
                     y: expected_y,
                     width: start_w,
                     height: start_h,
-                };
-                let work = WorkArea {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 1920.0,
-                    height: 1032.0,
-                    scale: 1.0,
                 };
                 for round in 0..2 {
                     let (init_outer_w, init_outer_h) = unsafe {
