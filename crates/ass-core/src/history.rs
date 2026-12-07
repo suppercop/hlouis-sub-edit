@@ -549,6 +549,13 @@ fn revert_batch_range(
     Ok(())
 }
 
+#[inline]
+fn script_has_extradata(script: &ScriptFile) -> bool {
+    script.sections.iter().any(|sec| {
+        matches!(sec, Section::Unknown(r) if r.header.eq_ignore_ascii_case(crate::extradata::EXTRADATA_HEADER))
+    })
+}
+
 /// Applies/reverts a contiguous prefix (or reverse suffix) of `ModifyEventText` commands in a
 /// single pass with zero `line_endings` churn, returning how many leading/trailing elements were
 /// processed before hitting a non-`ModifyEventText` command (or `cmds.len()` if uniform).
@@ -557,6 +564,7 @@ fn apply_modify_text_batch(
     cmds: &[EditCommand],
     forward: bool,
 ) -> Result<usize, AssError> {
+    let has_extradata = script_has_extradata(script);
     let Some(sec) = script.events_section_mut() else {
         let probe = if forward { cmds.first() } else { cmds.last() };
         let first_idx = match probe {
@@ -566,13 +574,29 @@ fn apply_modify_text_batch(
         return Err(AssError::EventIndexOutOfRange(first_idx));
     };
     if let Some(entries) = sec.entries_mut_dense() {
-        apply_modify_text_batch_dense(entries, cmds, forward)
+        if has_extradata {
+            apply_modify_text_batch_dense::<true>(entries, cmds, forward)
+        } else {
+            apply_modify_text_batch_dense::<false>(entries, cmds, forward)
+        }
+    } else if has_extradata {
+        apply_modify_text_batch_sparse::<true>(sec, cmds, forward)
     } else {
-        apply_modify_text_batch_sparse(sec, cmds, forward)
+        apply_modify_text_batch_sparse::<false>(sec, cmds, forward)
     }
 }
 
-fn apply_modify_text_batch_dense(
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn set_event_text_maybe_preserve<const PRESERVE_EXTRADATA: bool>(ev: &mut AssEvent, text: &str) {
+    if PRESERVE_EXTRADATA {
+        set_event_text_preserving_extradata(ev, text);
+    } else {
+        ev.set_text_str(text);
+    }
+}
+
+fn apply_modify_text_batch_dense<const PRESERVE_EXTRADATA: bool>(
     entries: &mut [EventEntry],
     cmds: &[EditCommand],
     forward: bool,
@@ -583,7 +607,7 @@ fn apply_modify_text_batch_dense(
                 return Ok(applied);
             };
             if let Some(EventEntry::Event(ev)) = entries.get_mut(*index) {
-                set_event_text_preserving_extradata(ev, after);
+                set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, after);
             } else {
                 for prev in cmds[..applied].iter().rev() {
                     if let EditCommand::ModifyEventText {
@@ -591,7 +615,7 @@ fn apply_modify_text_batch_dense(
                     } = prev
                         && let Some(EventEntry::Event(ev)) = entries.get_mut(*pi)
                     {
-                        set_event_text_preserving_extradata(ev, before);
+                        set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, before);
                     }
                 }
                 return Err(AssError::EventIndexOutOfRange(*index));
@@ -603,7 +627,7 @@ fn apply_modify_text_batch_dense(
                 return Ok(reverted);
             };
             if let Some(EventEntry::Event(ev)) = entries.get_mut(*index) {
-                set_event_text_preserving_extradata(ev, before);
+                set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, before);
             } else {
                 let start = cmds.len() - reverted;
                 for prev in &cmds[start..] {
@@ -612,7 +636,7 @@ fn apply_modify_text_batch_dense(
                     } = prev
                         && let Some(EventEntry::Event(ev)) = entries.get_mut(*pi)
                     {
-                        set_event_text_preserving_extradata(ev, after);
+                        set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, after);
                     }
                 }
                 return Err(AssError::EventIndexOutOfRange(*index));
@@ -624,7 +648,7 @@ fn apply_modify_text_batch_dense(
 
 #[cold]
 #[inline(never)]
-fn apply_modify_text_batch_sparse(
+fn apply_modify_text_batch_sparse<const PRESERVE_EXTRADATA: bool>(
     sec: &mut crate::model::EventsSection,
     cmds: &[EditCommand],
     forward: bool,
@@ -635,7 +659,7 @@ fn apply_modify_text_batch_sparse(
                 return Ok(applied);
             };
             if let Some(ev) = sec.get_event_mut(*index) {
-                set_event_text_preserving_extradata(ev, after);
+                set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, after);
             } else {
                 for prev in cmds[..applied].iter().rev() {
                     if let EditCommand::ModifyEventText {
@@ -643,7 +667,7 @@ fn apply_modify_text_batch_sparse(
                     } = prev
                         && let Some(ev) = sec.get_event_mut(*pi)
                     {
-                        set_event_text_preserving_extradata(ev, before);
+                        set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, before);
                     }
                 }
                 return Err(AssError::EventIndexOutOfRange(*index));
@@ -655,7 +679,7 @@ fn apply_modify_text_batch_sparse(
                 return Ok(reverted);
             };
             if let Some(ev) = sec.get_event_mut(*index) {
-                set_event_text_preserving_extradata(ev, before);
+                set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, before);
             } else {
                 let start = cmds.len() - reverted;
                 for prev in &cmds[start..] {
@@ -664,7 +688,7 @@ fn apply_modify_text_batch_sparse(
                     } = prev
                         && let Some(ev) = sec.get_event_mut(*pi)
                     {
-                        set_event_text_preserving_extradata(ev, after);
+                        set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, after);
                     }
                 }
                 return Err(AssError::EventIndexOutOfRange(*index));
