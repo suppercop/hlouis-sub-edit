@@ -458,22 +458,72 @@ fn compact_srt_lines_in_place(out: &mut String, nl: &str) {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
-    out.clear();
-    if !text.as_bytes().iter().any(|&b| b == b'{' || b == b'\\') {
-        if !text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
-            if !text.trim().is_empty() {
-                out.push_str(text);
-            }
-            return;
+#[inline]
+const fn has_zero_byte_u64(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn has_special_srt_bytes(bytes: &[u8]) -> bool {
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let hit = has_zero_byte_u64(w ^ (u64::from(b'{') * LO_BITS))
+            | has_zero_byte_u64(w ^ (u64::from(b'\\') * LO_BITS))
+            | has_zero_byte_u64(w ^ (u64::from(b'\n') * LO_BITS))
+            | has_zero_byte_u64(w ^ (u64::from(b'\r') * LO_BITS));
+        if hit != 0 {
+            return true;
         }
+    }
+    rem.iter()
+        .any(|&b| matches!(b, b'{' | b'\\' | b'\n' | b'\r'))
+}
+
+#[cold]
+#[inline(never)]
+fn is_whitespace_only_slow(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+#[inline]
+fn fast_plain_srt_text(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if has_special_srt_bytes(bytes) {
+        return None;
+    }
+    if !matches!(bytes.first(), Some(b'!'..=b'~')) && is_whitespace_only_slow(text) {
+        return Some("");
+    }
+    Some(text)
+}
+
+#[inline]
+fn ass_to_srt_append(text: &str, nl: &str, cue_buf: &mut String, out: &mut String) {
+    if let Some(clean) = fast_plain_srt_text(text) {
+        out.push_str(clean);
+        return;
+    }
+    cue_buf.clear();
+    ass_to_srt_slow_into(text, nl, cue_buf);
+    out.push_str(cue_buf);
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
+    if !text.as_bytes().iter().any(|&b| b == b'{' || b == b'\\') {
         push_normalized_raw_lines(out, text, nl, true);
         return;
     }
 
     let mut state = SrtWriteState::default();
     let mut alignment_prefix: Option<u8> = None;
+    let mut saw_nl = false;
+    let mut line_has_non_ws = false;
+    let mut needs_compact = false;
 
     for block in parse_text_blocks(text) {
         match block {
@@ -481,14 +531,27 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
                 if !s.is_empty() {
                     state.sync_font(out);
                     if s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+                        saw_nl = true;
+                        needs_compact = true;
                         push_normalized_raw_lines(out, &s, nl, false);
                     } else {
+                        if !line_has_non_ws
+                            && (matches!(s.as_bytes().first(), Some(b'!'..=b'~'))
+                                || !s.trim().is_empty())
+                        {
+                            line_has_non_ws = true;
+                        }
                         out.push_str(&s);
                     }
                 }
             }
             TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
                 state.sync_font(out);
+                if !line_has_non_ws {
+                    needs_compact = true;
+                }
+                saw_nl = true;
+                line_has_non_ws = false;
                 out.push_str(nl);
             }
             TextBlock::Escape(EscapeKind::HardSpace) => {
@@ -572,7 +635,9 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
         }
     }
 
-    compact_srt_lines_in_place(out, nl);
+    if needs_compact || (saw_nl && !line_has_non_ws) || (!line_has_non_ws && !out.is_empty()) {
+        compact_srt_lines_in_place(out, nl);
+    }
     state.close_all(out);
 
     if let Some(an) = alignment_prefix {
@@ -588,8 +653,8 @@ pub fn write_srt(script: &ScriptFile) -> String {
     let event_count = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
-    let mut out = String::with_capacity(event_count * 64);
-    let mut cue_buf = String::with_capacity(128);
+    let mut out = String::with_capacity(event_count * 80);
+    let mut cue_buf = String::new();
     let mut cue_num = 0usize;
 
     for ev in script.events() {
@@ -605,8 +670,7 @@ pub fn write_srt(script: &ScriptFile) -> String {
         out.push_str(" --> ");
         format_srt_time(ev.end(), &mut out);
         out.push_str(nl);
-        ass_to_srt_into(ev.text(), nl, &mut cue_buf);
-        out.push_str(&cue_buf);
+        ass_to_srt_append(ev.text(), nl, &mut cue_buf, &mut out);
         out.push_str(nl);
     }
 
