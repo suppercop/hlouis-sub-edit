@@ -233,6 +233,8 @@ pub struct AudioPanelState {
     waveform_peak_lut: Vec<Color32>,
     waveform_lut_key: Option<(usize, Color32, Color32, Color32)>,
     pixel_buf: Vec<Color32>,
+    pixel_buf_any_stale: bool,
+    pixel_buf_stale_cols: Vec<u64>,
     partial_pixel_buf: Vec<Color32>,
     shapes_buf: Vec<Shape>,
     spectrum_renderer: Option<RealtimeSpectrumRenderer>,
@@ -872,6 +874,8 @@ impl AudioPanelState {
             waveform_peak_lut: Vec::new(),
             waveform_lut_key: None,
             pixel_buf: Vec::new(),
+            pixel_buf_any_stale: false,
+            pixel_buf_stale_cols: Vec::new(),
             partial_pixel_buf: Vec::new(),
             shapes_buf: Vec::new(),
             spectrum_renderer: None,
@@ -1585,6 +1589,9 @@ pub fn show_audio_panel_with_snap(
                         tex_w,
                         tex_h,
                     );
+                    if state.pixel_buf_any_stale {
+                        clear_stale_ring_cols(&mut state.pixel_buf_stale_cols, write_x, d, tex_w);
+                    }
                     state.spectrum_refine_cursor = if c1 >= tex_w { usize::MAX } else { c1 };
                     state.texture_uploads += 1;
                     state.last_computed_columns = d;
@@ -1697,14 +1704,20 @@ pub fn show_audio_panel_with_snap(
                                 &mut state.spectrum_rgba_buf[..strip_total],
                             );
                         }
-                        write_spectrum_ring_strip(
+                        upload_spectrum_ring_strip(
                             &state.spectrum_rgba_buf[..strip_total],
-                            &mut state.pixel_buf,
                             state.texture.as_mut(),
                             write_x,
                             d,
                             tex_w,
                             tex_h,
+                        );
+                        mark_stale_ring_cols(
+                            &mut state.pixel_buf_stale_cols,
+                            &mut state.pixel_buf_any_stale,
+                            write_x,
+                            d,
+                            tex_w,
                         );
                         state.spectrum_refine_cursor = adjust_refine_cursor_on_scroll(
                             state.spectrum_refine_cursor,
@@ -1820,7 +1833,15 @@ pub fn show_audio_panel_with_snap(
                                         )]
                                         let oi = ox as usize;
                                         if oi < tex_w {
-                                            *dst_col = (oi + prev_ring) % tex_w;
+                                            let phys = (oi + prev_ring) % tex_w;
+                                            if !state.pixel_buf_any_stale
+                                                || !is_ring_col_stale(
+                                                    &state.pixel_buf_stale_cols,
+                                                    phys,
+                                                )
+                                            {
+                                                *dst_col = phys;
+                                            }
                                         }
                                     }
                                 }
@@ -1839,6 +1860,7 @@ pub fn show_audio_panel_with_snap(
                                     &mut state.pixel_buf,
                                     &mut state.spectrum_resample_scratch,
                                 );
+                                state.pixel_buf_any_stale = false;
                             } else if prev_key.is_some_and(|pk| {
                                 pk.width_px == tex_w
                                     && pk.height_px == tex_h
@@ -1851,9 +1873,15 @@ pub fn show_audio_panel_with_snap(
                                 // Large line jump (e.g. selection click): skip 400 KB pixel_buf
                                 // fill/clone/upload on frame 0; incremental refinement starts on next frame.
                                 skip_full_upload = true;
+                                mark_all_ring_cols_stale(
+                                    &mut state.pixel_buf_stale_cols,
+                                    &mut state.pixel_buf_any_stale,
+                                    tex_w,
+                                );
                             } else {
                                 state.pixel_buf.resize(total, bg32);
                                 state.pixel_buf.fill(bg32);
+                                state.pixel_buf_any_stale = false;
                             }
                             // Defer FFT refinement to the next frame so selection_click jumps
                             // never stall the UI thread with synchronous FFTs.
@@ -1912,6 +1940,7 @@ pub fn show_audio_panel_with_snap(
                                     &mut state.pixel_buf,
                                 );
                                 computed_cols = render_w;
+                                state.pixel_buf_any_stale = false;
                                 state.spectrum_refine_cursor = 0;
                                 ui.ctx()
                                     .request_repaint_after(std::time::Duration::from_millis(8));
@@ -1923,6 +1952,7 @@ pub fn show_audio_panel_with_snap(
                                         .iter()
                                         .map(|c| Color32::from_rgb(c.r, c.g, c.b)),
                                 );
+                                state.pixel_buf_any_stale = false;
                                 state.spectrum_refine_cursor = usize::MAX;
                             }
                         }
@@ -1968,6 +1998,7 @@ pub fn show_audio_panel_with_snap(
                     }
 
                     if !skip_full_upload {
+                        state.pixel_buf_any_stale = false;
                         let img = ColorImage {
                             size: [tex_w, tex_h],
                             source_size: Vec2::new(tex_w as f32, tex_h as f32),
@@ -4326,6 +4357,197 @@ pub(crate) fn adjust_refine_cursor_on_scroll(
     }
 }
 
+#[inline]
+fn set_bit_range(mask: &mut [u64], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    if first_word >= mask.len() {
+        return;
+    }
+    let capped_last = last_word.min(mask.len() - 1);
+    let start_bit = start & 63;
+    let end_bit = end & 63;
+    let end_mask = if end_bit == 0 {
+        u64::MAX
+    } else {
+        (1u64 << end_bit) - 1
+    };
+    let start_mask = !0u64 << start_bit;
+    if first_word == last_word {
+        mask[first_word] |= start_mask & end_mask;
+    } else {
+        mask[first_word] |= start_mask;
+        for w in &mut mask[(first_word + 1)..capped_last] {
+            *w = u64::MAX;
+        }
+        if capped_last == last_word {
+            mask[capped_last] |= end_mask;
+        } else {
+            mask[capped_last] = u64::MAX;
+        }
+    }
+}
+
+#[inline]
+fn clear_bit_range(mask: &mut [u64], start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    if first_word >= mask.len() {
+        return;
+    }
+    let capped_last = last_word.min(mask.len() - 1);
+    let start_bit = start & 63;
+    let end_bit = end & 63;
+    let end_mask = if end_bit == 0 {
+        u64::MAX
+    } else {
+        (1u64 << end_bit) - 1
+    };
+    let start_mask = !0u64 << start_bit;
+    if first_word == last_word {
+        mask[first_word] &= !(start_mask & end_mask);
+    } else {
+        mask[first_word] &= !start_mask;
+        for w in &mut mask[(first_word + 1)..capped_last] {
+            *w = 0;
+        }
+        if capped_last == last_word {
+            mask[capped_last] &= !end_mask;
+        } else {
+            mask[capped_last] = 0;
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn mark_stale_ring_cols(
+    mask: &mut Vec<u64>,
+    any_stale: &mut bool,
+    write_x: usize,
+    d: usize,
+    tex_w: usize,
+) {
+    if d == 0 || tex_w == 0 {
+        return;
+    }
+    let words = tex_w.div_ceil(64);
+    if !*any_stale || mask.len() != words {
+        mask.resize(words, 0);
+        mask.fill(0);
+        *any_stale = true;
+    }
+    let clamped_d = d.min(tex_w);
+    let first_w = clamped_d.min(tex_w.saturating_sub(write_x));
+    let second_w = clamped_d - first_w;
+    set_bit_range(mask, write_x, write_x + first_w);
+    if second_w > 0 {
+        set_bit_range(mask, 0, second_w);
+    }
+}
+
+#[inline]
+fn mark_all_ring_cols_stale(mask: &mut Vec<u64>, any_stale: &mut bool, tex_w: usize) {
+    if tex_w == 0 {
+        return;
+    }
+    let words = tex_w.div_ceil(64);
+    mask.resize(words, u64::MAX);
+    mask.fill(u64::MAX);
+    *any_stale = true;
+}
+
+#[inline]
+pub(crate) fn clear_stale_ring_cols(mask: &mut [u64], write_x: usize, d: usize, tex_w: usize) {
+    if d == 0 || tex_w == 0 || mask.is_empty() {
+        return;
+    }
+    let clamped_d = d.min(tex_w);
+    let first_w = clamped_d.min(tex_w.saturating_sub(write_x));
+    let second_w = clamped_d - first_w;
+    clear_bit_range(mask, write_x, write_x + first_w);
+    if second_w > 0 {
+        clear_bit_range(mask, 0, second_w);
+    }
+}
+
+#[inline]
+pub(crate) fn is_ring_col_stale(mask: &[u64], col: usize) -> bool {
+    let word = col >> 6;
+    mask.get(word)
+        .is_some_and(|&w| (w & (1u64 << (col & 63))) != 0)
+}
+
+fn upload_spectrum_ring_strip(
+    rgba_buf: &[Rgba8],
+    tex: Option<&mut egui::TextureHandle>,
+    write_x: usize,
+    d: usize,
+    tex_w: usize,
+    tex_h: usize,
+) {
+    let Some(tex) = tex else {
+        return;
+    };
+    if d == 0 || tex_w == 0 || tex_h == 0 {
+        return;
+    }
+    let first_w = d.min(tex_w.saturating_sub(write_x));
+    let second_w = d - first_w;
+    let strip_total = d.saturating_mul(tex_h);
+    if second_w == 0 {
+        let pixels: Vec<Color32> = rgba_buf[..strip_total]
+            .iter()
+            .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+            .collect();
+        let img = ColorImage {
+            size: [d, tex_h],
+            source_size: Vec2::new(d as f32, tex_h as f32),
+            pixels,
+        };
+        tex.set_partial([write_x, 0], img, TextureOptions::NEAREST);
+    } else {
+        let mut p1 = Vec::with_capacity(first_w.saturating_mul(tex_h));
+        let mut p2 = Vec::with_capacity(second_w.saturating_mul(tex_h));
+        for y in 0..tex_h {
+            let row = y * d;
+            p1.extend(
+                rgba_buf[row..(row + first_w)]
+                    .iter()
+                    .map(|c| Color32::from_rgb(c.r, c.g, c.b)),
+            );
+            p2.extend(
+                rgba_buf[(row + first_w)..(row + d)]
+                    .iter()
+                    .map(|c| Color32::from_rgb(c.r, c.g, c.b)),
+            );
+        }
+        tex.set_partial(
+            [write_x, 0],
+            ColorImage {
+                size: [first_w, tex_h],
+                source_size: Vec2::new(first_w as f32, tex_h as f32),
+                pixels: p1,
+            },
+            TextureOptions::NEAREST,
+        );
+        tex.set_partial(
+            [0, 0],
+            ColorImage {
+                size: [second_w, tex_h],
+                source_size: Vec2::new(second_w as f32, tex_h as f32),
+                pixels: p2,
+            },
+            TextureOptions::NEAREST,
+        );
+    }
+}
+
 pub(crate) fn write_spectrum_ring_strip(
     rgba_buf: &[Rgba8],
     pixel_buf: &mut [Color32],
@@ -4340,44 +4562,58 @@ pub(crate) fn write_spectrum_ring_strip(
     }
     let first_w = d.min(tex_w.saturating_sub(write_x));
     let second_w = d - first_w;
-    if pixel_buf.len() == tex_w.saturating_mul(tex_h) {
-        for y in 0..tex_h {
-            let dst_row = y * tex_w;
-            let src_row = y * d;
-            for lx in 0..first_w {
-                let c = rgba_buf[src_row + lx];
-                pixel_buf[dst_row + write_x + lx] = Color32::from_rgb(c.r, c.g, c.b);
-            }
-            for lx in 0..second_w {
-                let c = rgba_buf[src_row + first_w + lx];
-                pixel_buf[dst_row + lx] = Color32::from_rgb(c.r, c.g, c.b);
+    let strip_total = d.saturating_mul(tex_h);
+    let sync_buf = pixel_buf.len() == tex_w.saturating_mul(tex_h);
+    if second_w == 0 {
+        let pixels: Vec<Color32> = rgba_buf[..strip_total]
+            .iter()
+            .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+            .collect();
+        if sync_buf {
+            for (src_row, dst_row) in pixels
+                .chunks_exact(d)
+                .zip(pixel_buf.chunks_exact_mut(tex_w))
+                .take(tex_h)
+            {
+                dst_row[write_x..(write_x + d)].copy_from_slice(src_row);
             }
         }
-    }
-    if let Some(tex) = tex {
-        if second_w == 0 {
-            let mut pixels = Vec::with_capacity(d.saturating_mul(tex_h));
-            for c in rgba_buf.iter().take(d.saturating_mul(tex_h)) {
-                pixels.push(Color32::from_rgb(c.r, c.g, c.b));
-            }
+        if let Some(tex) = tex {
             let img = ColorImage {
                 size: [d, tex_h],
                 source_size: Vec2::new(d as f32, tex_h as f32),
                 pixels,
             };
             tex.set_partial([write_x, 0], img, TextureOptions::NEAREST);
-        } else {
-            let mut p1 = Vec::with_capacity(first_w.saturating_mul(tex_h));
-            let mut p2 = Vec::with_capacity(second_w.saturating_mul(tex_h));
-            for y in 0..tex_h {
-                let row = y * d;
-                for c in &rgba_buf[row..(row + first_w)] {
-                    p1.push(Color32::from_rgb(c.r, c.g, c.b));
-                }
-                for c in &rgba_buf[(row + first_w)..(row + d)] {
-                    p2.push(Color32::from_rgb(c.r, c.g, c.b));
-                }
+        }
+    } else {
+        let mut p1 = Vec::with_capacity(first_w.saturating_mul(tex_h));
+        let mut p2 = Vec::with_capacity(second_w.saturating_mul(tex_h));
+        for y in 0..tex_h {
+            let row = y * d;
+            p1.extend(
+                rgba_buf[row..(row + first_w)]
+                    .iter()
+                    .map(|c| Color32::from_rgb(c.r, c.g, c.b)),
+            );
+            p2.extend(
+                rgba_buf[(row + first_w)..(row + d)]
+                    .iter()
+                    .map(|c| Color32::from_rgb(c.r, c.g, c.b)),
+            );
+        }
+        if sync_buf {
+            for ((s1, s2), dst_row) in p1
+                .chunks_exact(first_w)
+                .zip(p2.chunks_exact(second_w))
+                .zip(pixel_buf.chunks_exact_mut(tex_w))
+                .take(tex_h)
+            {
+                dst_row[write_x..(write_x + first_w)].copy_from_slice(s1);
+                dst_row[..second_w].copy_from_slice(s2);
             }
+        }
+        if let Some(tex) = tex {
             tex.set_partial(
                 [write_x, 0],
                 ColorImage {

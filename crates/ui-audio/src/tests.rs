@@ -3435,6 +3435,36 @@ fn cpu_spectrum_scroll_keeps_pixel_buf_ring_synced_and_preserves_refine_cursor()
     assert_eq!(pixel_buf[1], Color32::from_rgb(4, 128, 255));
     assert_eq!(pixel_buf[tex_w + 8], Color32::from_rgb(5, 128, 255));
     assert_eq!(pixel_buf[tex_w + 1], Color32::from_rgb(8, 128, 255));
+
+    // Stale-column bitset tracks scrolled ring slices across 64-bit word boundaries and wrap.
+    let mut stale_mask = Vec::new();
+    let mut any_stale = false;
+    mark_stale_ring_cols(&mut stale_mask, &mut any_stale, 62, 6, 130);
+    assert!(any_stale);
+    for c in 0..130 {
+        assert_eq!(is_ring_col_stale(&stale_mask, c), (62..68).contains(&c));
+    }
+    // Wrapped mark at 126..130 + 0..2.
+    mark_stale_ring_cols(&mut stale_mask, &mut any_stale, 126, 6, 130);
+    for c in [0, 1, 62, 63, 64, 67, 126, 129] {
+        assert!(is_ring_col_stale(&stale_mask, c), "col {c} should be stale");
+    }
+    assert!(!is_ring_col_stale(&stale_mask, 2));
+    assert!(!is_ring_col_stale(&stale_mask, 61));
+    assert!(!is_ring_col_stale(&stale_mask, 68));
+    assert!(!is_ring_col_stale(&stale_mask, 125));
+    // Clear refined columns crossing word boundary & wrap.
+    clear_stale_ring_cols(&mut stale_mask, 63, 4, 130);
+    assert!(is_ring_col_stale(&stale_mask, 62));
+    for c in 63..67 {
+        assert!(!is_ring_col_stale(&stale_mask, c));
+    }
+    assert!(is_ring_col_stale(&stale_mask, 67));
+    clear_stale_ring_cols(&mut stale_mask, 128, 4, 130);
+    assert!(is_ring_col_stale(&stale_mask, 127));
+    for c in [128, 129, 0, 1] {
+        assert!(!is_ring_col_stale(&stale_mask, c));
+    }
 }
 
 #[test]
