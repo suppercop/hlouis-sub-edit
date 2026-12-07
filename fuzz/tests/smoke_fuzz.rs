@@ -6,6 +6,21 @@
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "../fuzz_targets/bodies/ass_tools.rs"]
+mod body_ass_tools;
+#[path = "../fuzz_targets/bodies/edit_box_ops.rs"]
+mod body_edit_box_ops;
+#[path = "../fuzz_targets/bodies/edit_ops.rs"]
+mod body_edit_ops;
+#[path = "../fuzz_targets/bodies/hlouis_tools.rs"]
+mod body_hlouis_tools;
+#[path = "../fuzz_targets/bodies/kara_templater.rs"]
+mod body_kara_templater;
+#[path = "../fuzz_targets/bodies/mkv_import.rs"]
+mod body_mkv_import;
+#[path = "../fuzz_targets/bodies/visual_tools_extra.rs"]
+mod body_visual_tools_extra;
+
 struct XorShift64(u64);
 
 impl XorShift64 {
@@ -75,6 +90,26 @@ fn run_target(name: &str, f: fn(&[u8]), rng: &mut XorShift64) {
     }
 }
 
+fn run_target_with_extra_seeds(
+    name: &str,
+    extra_seeds: &[&[u8]],
+    f: fn(&[u8]),
+    rng: &mut XorShift64,
+) {
+    let mut seeds = load_seeds(name);
+    for s in extra_seeds {
+        seeds.push((*s).to_vec());
+    }
+    for seed in &seeds {
+        f(seed);
+    }
+    for i in 0..500usize {
+        let base = &seeds[i % seeds.len()];
+        let mutated = rng.mutate(base);
+        f(&mutated);
+    }
+}
+
 #[test]
 fn smoke_fuzz_all_eleven_parsers_zero_panics() {
     let mut rng = XorShift64(0x5EED_CAFE_BABE_1337);
@@ -104,6 +139,13 @@ fn smoke_fuzz_all_eleven_parsers_zero_panics() {
         hlouis_fuzz::fuzz_visual_tools,
         &mut rng,
     );
+    let ae_motion_seed: &[u8] = b"Adobe After Effects 8.0 Keyframe Data\n\tUnits Per Second\t23.976\n\tSource Width\t1920\n\tSource Height\t1080\nTransform\tPosition\n\tFrame\tX pixels\tY pixels\tZ pixels\n\t0\t960\t540\t0\n\t10\t1000\t560\t0\nEnd of Keyframe Data\n";
+    run_target_with_extra_seeds(
+        "fuzz_visual_tools",
+        &[ae_motion_seed],
+        body_visual_tools_extra::run,
+        &mut rng,
+    );
     run_target(
         "fuzz_template_doctor",
         hlouis_fuzz::fuzz_template_doctor,
@@ -123,6 +165,31 @@ fn smoke_fuzz_all_eleven_parsers_zero_panics() {
     run_target(
         "fuzz_dialogs_model",
         hlouis_fuzz::fuzz_dialogs_model,
+        &mut rng,
+    );
+
+    let ass_seed: &[u8] = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{=1}{\\pos(100,200)\\k50}Xin {\\b1}chao{\\b0}\nDialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,Second line\n";
+    let kara_seed: &[u8] = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{\\pos($x,$y)}$syl\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}ka{\\k50}ra\n";
+    let srt_seed: &[u8] = b"<b>Hello</b> <i>world</i>\nLine 2";
+    run_target_with_extra_seeds("fuzz_ass_core", &[ass_seed], body_ass_tools::run, &mut rng);
+    run_target_with_extra_seeds("fuzz_ass_core", &[ass_seed], body_edit_ops::run, &mut rng);
+    run_target_with_extra_seeds(
+        "fuzz_syntax_highlight",
+        &[ass_seed, br"{\b1}Xin chao"],
+        body_edit_box_ops::run,
+        &mut rng,
+    );
+    run_target_with_extra_seeds(
+        "fuzz_ass_core",
+        &[ass_seed, br"{=1}{\b1}{\b0}Hello  world"],
+        body_hlouis_tools::run,
+        &mut rng,
+    );
+    run_target_with_extra_seeds("fuzz_mkv_subs", &[srt_seed], body_mkv_import::run, &mut rng);
+    run_target_with_extra_seeds(
+        "fuzz_karaskel",
+        &[kara_seed],
+        body_kara_templater::run,
         &mut rng,
     );
 }

@@ -17,9 +17,15 @@ libfuzzer = ["dep:libfuzzer-sys"]
 libfuzzer-sys = { version = "0.4", optional = true }
 aegisub-config = { path = "../crates/aegisub-config" }
 ass-core = { path = "../crates/ass-core" }
+ass-tools = { path = "../crates/ass-tools" }
 dialogs-model = { path = "../crates/dialogs-model" }
+edit-box-ops = { path = "../crates/edit-box-ops" }
+edit-ops = { path = "../crates/edit-ops" }
+hlouis-tools = { path = "../crates/hlouis-tools" }
+kara-templater = { path = "../crates/kara-templater" }
 karaskel = { path = "../crates/karaskel" }
 keyframes = { path = "../crates/keyframes" }
+mkv-import = { path = "../crates/mkv-import" }
 mkv-subs = { path = "../crates/mkv-subs" }
 perf-metrics = { path = "../crates/perf-metrics" }
 project = { path = "../crates/project" }
@@ -146,6 +152,54 @@ required-features = ["libfuzzer"]
 [[bin]]
 name = "fuzz_dialogs_model"
 path = "fuzz_targets/fuzz_dialogs_model.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_ass_tools"
+path = "fuzz_targets/fuzz_ass_tools.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_edit_ops"
+path = "fuzz_targets/fuzz_edit_ops.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_edit_box_ops"
+path = "fuzz_targets/fuzz_edit_box_ops.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_hlouis_tools"
+path = "fuzz_targets/fuzz_hlouis_tools.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_mkv_import"
+path = "fuzz_targets/fuzz_mkv_import.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_kara_templater"
+path = "fuzz_targets/fuzz_kara_templater.rs"
 test = false
 doc = false
 bench = false

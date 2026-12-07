@@ -42,16 +42,24 @@ jobs:
           - fuzz_spellcheck
           - fuzz_perf_metrics
           - fuzz_dialogs_model
+          - fuzz_ass_tools
+          - fuzz_edit_ops
+          - fuzz_edit_box_ops
+          - fuzz_hlouis_tools
+          - fuzz_mkv_import
+          - fuzz_kara_templater
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust nightly + cargo-fuzz
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@6a52aad76a94a5fbc50d567bb5be24419801c1fb
+        with:
+          toolchain: nightly
 
       - name: Cache cargo-fuzz & fuzz target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/bin/cargo-fuzz
@@ -62,6 +70,14 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-fuzz-${{ matrix.target }}-
             ${{ runner.os }}-fuzz-
+
+      - name: Restore fuzz corpus cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-
 
       - name: Install cargo-fuzz if missing
         run: |
@@ -76,10 +92,10 @@ jobs:
           cargo +nightly check --manifest-path fuzz/Cargo.toml
           mkdir -p "fuzz/corpus/${{ matrix.target }}"
           case "${{ matrix.target }}" in
-            fuzz_ass_core|fuzz_project|fuzz_karaskel|fuzz_template_doctor|fuzz_subtitle_formats)
+            fuzz_ass_core|fuzz_project|fuzz_karaskel|fuzz_template_doctor|fuzz_subtitle_formats|fuzz_ass_tools|fuzz_edit_ops|fuzz_edit_box_ops|fuzz_hlouis_tools|fuzz_kara_templater)
               find crates -path '*/tests/fixtures/*' -type f -size -256k \( -name '*.ass' -o -name '*.ssa' -o -name '*.srt' -o -name '*.vtt' -o -name '*.ttxt' -o -name '*.sub' -o -name '*.txt' \) -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
               ;;
-            fuzz_mkv_subs)
+            fuzz_mkv_subs|fuzz_mkv_import)
               find crates -path '*/tests/fixtures/*' -type f -size -256k \( -name '*.mkv' -o -name '*.mks' -o -name '*.mka' -o -name '*.ebml' \) -exec cp -n {} "fuzz/corpus/${{ matrix.target }}/" \; 2>/dev/null || true
               ;;
             fuzz_keyframes)
@@ -114,9 +130,16 @@ jobs:
             "fuzz/corpus/${{ matrix.target }}" \
             -- -max_total_time="${SECONDS_LIMIT}" -max_len=65536 -rss_limit_mb=2048
 
+      - name: Save fuzz corpus cache
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
       - name: Upload crash artifacts
         if: steps.fuzz_run.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-crash-${{ matrix.target }}-${{ github.run_id }}
           path: fuzz/artifacts/${{ matrix.target }}
@@ -128,18 +151,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TITLE="[fuzz] Crash in ${{ matrix.target }}"
-          EXISTING=$(gh issue list --state open --search "\"${TITLE}\" in:title" --json number --jq 'length')
+          CRASH_FILE=$(find "fuzz/artifacts/${{ matrix.target }}" -maxdepth 1 -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "${CRASH_FILE}" ] && [ -f "${CRASH_FILE}" ]; then
+            CRASH_HASH=$(sha256sum "${CRASH_FILE}" | cut -c1-12)
+          else
+            CRASH_HASH="unknown"
+          fi
+          TARGET_NAME="${{ matrix.target }}"
+          TITLE="[fuzz] Crash in ${TARGET_NAME} (${CRASH_HASH})"
+          EXISTING=$(gh issue list --state open --label fuzz --limit 200 --json title --jq --arg title "${TITLE}" --arg prefix "[fuzz] Crash in ${TARGET_NAME} (${CRASH_HASH})" '[.[] | select(.title == $title or (.title | startswith($prefix)))] | length')
           if [ "${EXISTING}" = "0" ]; then
             gh label create fuzz --description "Fuzzer crash" --color d73a4a --force >/dev/null 2>&1 || true
-            BODY=$(printf 'Nightly fuzzing found a crash in `%s`.\n\nWorkflow run: %s/%s/actions/runs/%s\n\nDownload the `fuzz-crash-%s-%s` artifact to reproduce locally with:\n```bash\ncargo +nightly fuzz run --fuzz-dir fuzz --features libfuzzer %s <crash-file>\n```\n' \
-              "${{ matrix.target }}" \
+            BODY=$(printf 'Nightly fuzzing found a crash in `%s` (crash artifact hash `%s`).\n\nWorkflow run: %s/%s/actions/runs/%s\n\nDownload the `fuzz-crash-%s-%s` artifact to reproduce locally with:\n```bash\ncargo +nightly fuzz run --fuzz-dir fuzz --features libfuzzer %s <crash-file>\n```\n' \
+              "${TARGET_NAME}" \
+              "${CRASH_HASH}" \
               "${{ github.server_url }}" \
               "${{ github.repository }}" \
               "${{ github.run_id }}" \
-              "${{ matrix.target }}" \
+              "${TARGET_NAME}" \
               "${{ github.run_id }}" \
-              "${{ matrix.target }}")
+              "${TARGET_NAME}")
             gh issue create \
               --title "${TITLE}" \
               --label "bug,fuzz" \

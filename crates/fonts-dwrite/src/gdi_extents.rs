@@ -11,7 +11,19 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 
 const MAX_GDI_FONT_CACHE: usize = 512;
+const MAX_RETAINED_UTF16_CAP: usize = 4096;
 const HGDI_ERROR_PTR: *mut core::ffi::c_void = (-1isize) as *mut core::ffi::c_void;
+
+struct Utf16ScratchGuard<'a>(std::cell::RefMut<'a, Vec<u16>>);
+
+impl Drop for Utf16ScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+        if self.0.capacity() > MAX_RETAINED_UTF16_CAP {
+            self.0.shrink_to(MAX_RETAINED_UTF16_CAP);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GdiFontKey {
@@ -117,7 +129,7 @@ impl GdiTextExtents {
         let lf_height = (fontsize.max(1.0) * 64.0).round().clamp(64.0, 655_360.0) as i32;
         let weight = ass_bold_to_gdi_weight(bold);
         let key = GdiFontKey {
-            family_lower: fam.to_ascii_lowercase(),
+            family_lower: fam.to_lowercase(),
             lf_height,
             weight,
             italic,
@@ -130,17 +142,18 @@ impl GdiTextExtents {
             return Some((0.0, cached.height, cached.descent, cached.ext_lead));
         }
 
-        let mut buf = self.utf16_buf.borrow_mut();
-        buf.clear();
-        buf.extend(text.encode_utf16());
-        let Ok(len_i32) = i32::try_from(buf.len()) else {
+        let mut buf_guard = Utf16ScratchGuard(self.utf16_buf.borrow_mut());
+        buf_guard.0.clear();
+        buf_guard.0.extend(text.encode_utf16());
+        let Ok(len_i32) = i32::try_from(buf_guard.0.len()) else {
             return None;
         };
         let mut size = SIZE::default();
-        // SAFETY: `self.hdc` has `cached.hfont` selected, `buf` holds `len_i32` UTF-16 code units,
-        // and `size` is valid writable memory.
-        let ok_ext =
-            unsafe { GetTextExtentPoint32W(self.hdc, buf.as_ptr(), len_i32, &raw mut size) };
+        // SAFETY: `self.hdc` has `cached.hfont` selected, `buf_guard.0` holds `len_i32` UTF-16
+        // code units, and `size` is valid writable memory.
+        let ok_ext = unsafe {
+            GetTextExtentPoint32W(self.hdc, buf_guard.0.as_ptr(), len_i32, &raw mut size)
+        };
         if ok_ext == 0 {
             return None;
         }
@@ -291,6 +304,28 @@ mod tests {
             ext.cache.borrow().len() <= MAX_GDI_FONT_CACHE,
             "GDI font cache must stay bounded <= {MAX_GDI_FONT_CACHE}, got {}",
             ext.cache.borrow().len()
+        );
+    }
+
+    #[test]
+    fn w14_gdi_font_key_unicode_case_folds_and_caps_utf16_scratch_capacity() {
+        let Some(ext) = GdiTextExtents::new() else {
+            return;
+        };
+        let _ = ext.measure_raw("ÜnicodeFontW14", 24.0, 0, false, "hi");
+        let _ = ext.measure_raw("ünicodefontw14", 24.0, 0, false, "hi");
+        assert_eq!(
+            ext.cache.borrow().len(),
+            1,
+            "non-ASCII family case variants must hit one GdiFontKey cache entry"
+        );
+
+        let long_text = "A".repeat(20_000);
+        let _ = ext.measure_raw("Segoe UI", 24.0, 0, false, &long_text);
+        assert!(
+            ext.utf16_buf.borrow().capacity() <= MAX_RETAINED_UTF16_CAP,
+            "retained utf16_buf capacity {} exceeded cap {MAX_RETAINED_UTF16_CAP}",
+            ext.utf16_buf.borrow().capacity()
         );
     }
 }

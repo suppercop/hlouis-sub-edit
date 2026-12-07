@@ -28,7 +28,7 @@ mod ffi;
 pub use ffi::{FaceAttrs, Slant};
 
 use fonts::{FontProvider, FontSpec};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -326,9 +326,11 @@ pub struct DWriteFontProvider {
     custom_paths: Vec<PathBuf>,
     custom: RefCell<Option<(Rc<ffi::Collection>, usize)>>,
     system: Option<Rc<ffi::Collection>>,
-    /// Font files from `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, loaded lazily on the first
-    /// lookup that neither `custom` nor `system` can answer.
-    user_paths: Vec<PathBuf>,
+    /// Font files from `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, scanned and loaded lazily on
+    /// the first lookup that neither `custom` nor `system` can answer.
+    user_fonts: bool,
+    user_fonts_dir_override: Option<PathBuf>,
+    user_paths: OnceCell<Vec<PathBuf>>,
     user: RefCell<Option<(Rc<ffi::Collection>, usize)>>,
     resolved: RefCell<HashMap<FontSpec, Option<Rc<Resolved>>>>,
 }
@@ -338,7 +340,8 @@ impl std::fmt::Debug for DWriteFontProvider {
         f.debug_struct("DWriteFontProvider")
             .field("system", &self.system.is_some())
             .field("custom_paths", &self.custom_paths.len())
-            .field("user_paths", &self.user_paths.len())
+            .field("user_fonts", &self.user_fonts)
+            .field("user_paths_scanned", &self.user_paths.get().is_some())
             .field("resolved", &self.resolved.borrow().len())
             .finish_non_exhaustive()
     }
@@ -411,12 +414,6 @@ impl DWriteFontProvider {
         for dir in &sources.dirs {
             font_files_in(dir, &mut custom_paths);
         }
-        let mut user_paths = Vec::new();
-        if sources.user_fonts
-            && let Some(dir) = user_fonts_dir()
-        {
-            font_files_in(&dir, &mut user_paths);
-        }
         let system = if sources.system {
             Some(Rc::new(ffi::Collection::system()?))
         } else {
@@ -426,7 +423,9 @@ impl DWriteFontProvider {
             custom_paths,
             custom: RefCell::new(None),
             system,
-            user_paths,
+            user_fonts: sources.user_fonts,
+            user_fonts_dir_override: None,
+            user_paths: OnceCell::new(),
             user: RefCell::new(None),
             resolved: RefCell::new(HashMap::new()),
         })
@@ -437,7 +436,17 @@ impl DWriteFontProvider {
     }
 
     fn user(&self) -> Result<Option<Rc<ffi::Collection>>, FontsDwriteError> {
-        load_collection(&self.user, &self.user_paths)
+        if !self.user_fonts {
+            return Ok(None);
+        }
+        let paths = self.user_paths.get_or_init(|| {
+            let mut out = Vec::new();
+            if let Some(dir) = self.user_fonts_dir_override.clone().or_else(user_fonts_dir) {
+                font_files_in(&dir, &mut out);
+            }
+            out
+        });
+        load_collection(&self.user, paths)
     }
 
     /// Number of font files accepted from the user font folder and extra folders (loads them
@@ -677,6 +686,40 @@ mod tests {
         let missing = FontSpec::new("DefinitelyAbsent", 400, false);
         cache_if_definitive(&mut cache, &missing, Ok::<Option<u32>, &str>(None));
         assert_eq!(cache.get(&missing), Some(&None));
+    }
+
+    #[test]
+    fn w14_user_fonts_scan_is_deferred_until_user_fallback() {
+        let dir = std::env::temp_dir().join(format!("hlouis-dwrite-lazy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut provider = DWriteFontProvider::with_sources(&FontSources {
+            system: true,
+            user_fonts: true,
+            dirs: Vec::new(),
+        })
+        .expect("DWriteFontProvider::with_sources");
+        provider.user_fonts_dir_override = Some(dir.clone());
+
+        assert!(
+            provider.user_paths.get().is_none(),
+            "constructor must defer user_fonts folder scan until needed"
+        );
+        // System font resolves without touching user_paths.
+        assert!(provider.has_font(&FontSpec::new("Segoe UI", 400, false)));
+        assert!(
+            provider.user_paths.get().is_none(),
+            "system font hit must not trigger lazy user_fonts scan"
+        );
+        // Unresolved font triggers lazy scan in `user()`.
+        assert!(!provider.has_font(&FontSpec::new("DefinitelyMissingFont_W14_Lazy", 400, false)));
+        assert!(
+            provider.user_paths.get().is_some(),
+            "fallback lookup must lazily initialize user_paths"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

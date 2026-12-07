@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! `hlouis-sub-edit`: the real subtitle editor. Opens a video and an `.ass` file (menus, drag
 //! and drop or `hlouis-sub-edit.exe video.mkv subs.ass`) and edits them with libass-rendered
 //! subtitles on the video, audio playback in sync (with pitch-preserving variable speed and
@@ -7,8 +9,11 @@ mod win32_window;
 
 use app_core::EditorApp;
 use app_native::{InstantClock, NativeAudioControl, native_editor_with_gpu_and_control};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 fn settings_file_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
@@ -85,6 +90,8 @@ struct EditorShellConfig {
     preloaded_settings: Option<PreloadedSettings>,
     normal_rect: win32_window::NormalWindowRect,
     initial_maximized: bool,
+    ring_log: log_window::RingLogBuffer,
+    initial_hwnd: isize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +99,200 @@ enum StartupPhase {
     Pending,
     FirstFrameRendered,
     RecoveryChecked,
+}
+
+static LAST_PANIC_SUMMARY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn last_panic_slot() -> &'static Mutex<Option<String>> {
+    LAST_PANIC_SUMMARY.get_or_init(|| Mutex::new(None))
+}
+
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+fn install_crash_panic_hook() {
+    static HOOK_ONCE: OnceLock<()> = OnceLock::new();
+    HOOK_ONCE.get_or_init(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread_name = std::thread::current()
+                .name()
+                .unwrap_or("unnamed")
+                .to_owned();
+            let loc = info
+                .location()
+                .map_or_else(|| "unknown location".to_owned(), ToString::to_string);
+            let msg = format_panic_payload(info.payload());
+            let summary = format!("[{thread_name}] {loc}: {msg}");
+            if let Ok(mut guard) = last_panic_slot().try_lock() {
+                *guard = Some(summary.clone());
+            }
+            tracing::error!(target: "panic", "{summary}");
+            prev(info);
+        }));
+    });
+}
+
+fn install_tracing_ring_layer(ring_log: &log_window::RingLogBuffer) {
+    let subscriber =
+        tracing_subscriber::registry().with(log_window::TracingRingLayer::new(ring_log.clone()));
+    let _ = tracing::subscriber::set_global_default(subscriber);
+}
+
+fn sanitize_recovery_stem(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if out.len() >= 60 {
+            break;
+        }
+        let mapped = match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        };
+        out.push(mapped);
+    }
+    let trimmed = out.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "untitled".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn write_recovery_ass_file(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, content.as_bytes()).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, content.as_bytes())
+}
+
+fn save_crash_recovery_files(app: &EditorApp) -> Vec<PathBuf> {
+    let mut saved = Vec::new();
+    let dir = if std::fs::create_dir_all(&app.autosave_cfg.autosave_dir).is_ok() {
+        app.autosave_cfg.autosave_dir.clone()
+    } else {
+        let fallback = std::env::temp_dir().join("hlouis-sub-edit-recovery");
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
+    };
+    let unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+
+    let main_dirty = app.shell.doc.is_dirty() || app.shell.doc.amended_text_line().is_some();
+    let main_stem = sanitize_recovery_stem(
+        app.current_path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .or_else(|| {
+                Path::new(&app.shell.script_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+            })
+            .unwrap_or("untitled"),
+    );
+    if main_dirty {
+        let dest = dir.join(format!("{main_stem}-{unix_ms}-CRASH-RECOVERY.ass"));
+        let serialized = ass_core::serialize_ass(app.shell.doc.script());
+        if write_recovery_ass_file(&dest, &serialized).is_ok() {
+            saved.push(dest);
+        }
+    }
+
+    if let Some(ref sec) = app.second_sub
+        && (sec.has_unsaved_changes() || sec.doc.amended_text_line().is_some())
+    {
+        let mut sec_stem = sanitize_recovery_stem(
+            sec.path
+                .as_deref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("second_sub"),
+        );
+        if sec_stem == main_stem {
+            sec_stem.push_str(".second");
+        }
+        let dest = dir.join(format!("{sec_stem}-{unix_ms}-CRASH-RECOVERY.ass"));
+        let serialized = ass_core::serialize_ass(sec.doc.script());
+        if write_recovery_ass_file(&dest, &serialized).is_ok() {
+            saved.push(dest);
+        }
+    }
+
+    saved
+}
+
+fn format_crash_recovery_message(
+    panic_summary: &str,
+    saved_paths: &[PathBuf],
+    is_vi: bool,
+) -> (String, String) {
+    let title = if is_vi {
+        "hlouis-sub-edit gặp lỗi nghiêm trọng".to_owned()
+    } else {
+        "hlouis-sub-edit encountered a fatal error".to_owned()
+    };
+    let mut body = String::new();
+    if saved_paths.is_empty() {
+        if is_vi {
+            body.push_str(
+                "Ứng dụng đã dừng để bảo toàn dữ liệu (không có thay đổi chưa lưu nào).\n\n",
+            );
+        } else {
+            body.push_str(
+                "The application stopped unexpectedly (no unsaved subtitle edits needed recovery).\n\n",
+            );
+        }
+    } else {
+        if is_vi {
+            body.push_str("Các bản cứu hộ phụ đề chưa lưu đã được ghi tại:\n");
+        } else {
+            body.push_str("Crash recovery copies of your unsaved subtitle(s) were saved to:\n");
+        }
+        for p in saved_paths {
+            body.push_str("  ");
+            body.push_str(&p.display().to_string());
+            body.push('\n');
+        }
+        body.push('\n');
+    }
+    if !panic_summary.is_empty() {
+        body.push_str("Details: ");
+        body.push_str(panic_summary);
+    }
+    (title, body)
+}
+
+fn hwnd_from_handle(handle: &impl HasWindowHandle) -> isize {
+    match handle.window_handle() {
+        Ok(wh) => match wh.as_raw() {
+            RawWindowHandle::Win32(h) => h.hwnd.get(),
+            _ => 0,
+        },
+        Err(_) => 0,
+    }
+}
+
+struct AudioSyncCache {
+    speed_bits: u64,
+    volume_bits: u32,
+    eq_enabled: bool,
+    eq_bands: [f32; 10],
+    spatial_mode: settings::SpatialSoundMode,
 }
 
 struct EditorShell {
@@ -103,14 +304,11 @@ struct EditorShell {
     last_titlebar_dark: Option<bool>,
     titlebar_sync_frames: u8,
     last_title: String,
-    last_synced_speed_bits: u64,
-    last_synced_volume_bits: u32,
-    last_synced_eq_enabled: bool,
-    last_synced_eq_bands: [f32; 10],
-    last_synced_spatial_mode: settings::SpatialSoundMode,
+    audio_sync: AudioSyncCache,
     last_autosave_prefs: (bool, u64, usize, u32),
     win32_hwnd: isize,
-    caption_attach_attempts: u8,
+    initial_placement_applied: bool,
+    crashed: bool,
     normal_rect: win32_window::NormalWindowRect,
     initial_maximized: bool,
     last_modal_caption_state: Option<(bool, bool)>,
@@ -134,6 +332,16 @@ impl EditorShell {
         let gpu_target_format = cfg.gpu.as_ref().map(|rs| rs.target_format);
         let (mut app, audio_ctrl, problems) =
             native_editor_with_gpu_and_control(EditorApp::default_untitled_script(), cfg.gpu);
+        if !app.shell.ring_log.is_empty() {
+            for rec in app
+                .shell
+                .ring_log
+                .snapshot_filtered(log_window::LogLevel::Trace, "", "")
+            {
+                cfg.ring_log.push(rec);
+            }
+        }
+        app.shell.ring_log = Arc::new(cfg.ring_log);
         app.shell.system_is_dark = cfg.os_is_dark;
         app.shell.audio.use_gpu_spectrum = true;
         app.shell.audio.gpu_target_format = gpu_target_format;
@@ -165,7 +373,7 @@ impl EditorShell {
         audio_ctrl.set_volume(volume);
         audio_ctrl.set_eq(eq_enabled, eq_bands);
         audio_ctrl.set_spatial_mode(app_native::spatial_mode_to_audio_out(spatial_mode));
-        Self {
+        let mut shell = Self {
             app,
             audio_ctrl,
             clock: InstantClock::default(),
@@ -174,14 +382,17 @@ impl EditorShell {
             last_titlebar_dark: None,
             titlebar_sync_frames: 0,
             last_title: String::new(),
-            last_synced_speed_bits: speed.to_bits(),
-            last_synced_volume_bits: volume.to_bits(),
-            last_synced_eq_enabled: eq_enabled,
-            last_synced_eq_bands: eq_bands,
-            last_synced_spatial_mode: spatial_mode,
+            audio_sync: AudioSyncCache {
+                speed_bits: speed.to_bits(),
+                volume_bits: volume.to_bits(),
+                eq_enabled,
+                eq_bands,
+                spatial_mode,
+            },
             last_autosave_prefs,
             win32_hwnd: 0,
-            caption_attach_attempts: 0,
+            initial_placement_applied: false,
+            crashed: false,
             normal_rect: cfg.normal_rect,
             initial_maximized: cfg.initial_maximized,
             last_modal_caption_state: None,
@@ -192,21 +403,43 @@ impl EditorShell {
             caption_galley_epoch: ui_theme::GalleyEpoch::default(),
             #[cfg(windows)]
             caption_title_cache: None,
+        };
+        if cfg.initial_hwnd != 0 {
+            shell.attach_win32_hwnd(cfg.initial_hwnd);
+        }
+        shell
+    }
+
+    fn attach_win32_hwnd(&mut self, hwnd: isize) {
+        if hwnd == 0 || self.win32_hwnd == hwnd {
+            return;
+        }
+        self.win32_hwnd = hwnd;
+        app_native::set_file_dialog_owner_hwnd(hwnd);
+        win32_window::install_caption_subclass(hwnd);
+        if !self.initial_placement_applied {
+            self.initial_placement_applied = true;
+            win32_window::apply_initial_window_placement(
+                hwnd,
+                self.normal_rect,
+                self.initial_maximized,
+            );
         }
     }
 
-    fn ensure_win32_hwnd(&mut self, ctx: &egui::Context) {
+    fn ensure_win32_hwnd(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.win32_hwnd == 0 {
-            let hwnd = win32_window::find_main_hwnd();
-            if hwnd != 0 {
-                self.win32_hwnd = hwnd;
-                app_native::set_file_dialog_owner_hwnd(hwnd);
-                win32_window::install_caption_subclass(hwnd);
-                if self.initial_maximized {
-                    win32_window::sanitize_maximized_normal_placement(hwnd, self.normal_rect);
+            let hwnd = {
+                let direct = hwnd_from_handle(frame);
+                if direct != 0 {
+                    direct
+                } else {
+                    win32_window::find_main_hwnd()
                 }
-            } else if self.caption_attach_attempts < 5 {
-                self.caption_attach_attempts = self.caption_attach_attempts.saturating_add(1);
+            };
+            if hwnd != 0 {
+                self.attach_win32_hwnd(hwnd);
+            } else {
                 ctx.request_repaint();
             }
         }
@@ -215,8 +448,8 @@ impl EditorShell {
     fn sync_audio_and_playback_speed(&mut self) {
         let speed = playback::snap_playback_speed(self.app.shell.settings.playback_speed);
         let speed_bits = speed.to_bits();
-        if speed_bits != self.last_synced_speed_bits {
-            self.last_synced_speed_bits = speed_bits;
+        if speed_bits != self.audio_sync.speed_bits {
+            self.audio_sync.speed_bits = speed_bits;
             self.audio_ctrl.set_playback_speed(speed);
         }
         // Always ensure PlaybackController matches the active speed (also covers newly attached
@@ -229,30 +462,30 @@ impl EditorShell {
 
         let volume = self.app.shell.audio.volume;
         let volume_bits = volume.to_bits();
-        if volume_bits != self.last_synced_volume_bits {
-            self.last_synced_volume_bits = volume_bits;
+        if volume_bits != self.audio_sync.volume_bits {
+            self.audio_sync.volume_bits = volume_bits;
             self.audio_ctrl.set_volume(volume);
         }
 
         let eq_enabled = self.app.shell.settings.audio_eq_enabled;
         let eq_bands = self.app.shell.settings.audio_eq_bands_db;
         // Bitwise compare (like volume above): exact change detection, NaN-safe.
-        if eq_enabled != self.last_synced_eq_enabled
-            || eq_bands.map(f32::to_bits) != self.last_synced_eq_bands.map(f32::to_bits)
+        if eq_enabled != self.audio_sync.eq_enabled
+            || eq_bands.map(f32::to_bits) != self.audio_sync.eq_bands.map(f32::to_bits)
         {
-            self.last_synced_eq_enabled = eq_enabled;
-            self.last_synced_eq_bands = eq_bands;
+            self.audio_sync.eq_enabled = eq_enabled;
+            self.audio_sync.eq_bands = eq_bands;
             self.audio_ctrl.set_eq(eq_enabled, eq_bands);
         }
 
         if let Some(mode) = self.app.take_pending_spatial_mode() {
-            self.last_synced_spatial_mode = mode;
+            self.audio_sync.spatial_mode = mode;
             self.audio_ctrl
                 .set_spatial_mode(app_native::spatial_mode_to_audio_out(mode));
         } else {
             let spatial_mode = self.app.shell.settings.audio.effective_spatial_mode();
-            if spatial_mode != self.last_synced_spatial_mode {
-                self.last_synced_spatial_mode = spatial_mode;
+            if spatial_mode != self.audio_sync.spatial_mode {
+                self.audio_sync.spatial_mode = spatial_mode;
                 self.audio_ctrl
                     .set_spatial_mode(app_native::spatial_mode_to_audio_out(spatial_mode));
             }
@@ -260,13 +493,44 @@ impl EditorShell {
     }
 
     fn capture_viewport_geometry(&mut self, ctx: &egui::Context) {
-        let (inner, outer, maximized, minimized) = ctx.input(|i| {
+        if self.win32_hwnd != 0 {
+            if !self.initial_placement_applied {
+                return;
+            }
+            if let Some((x_px, y_px, w_px, h_px, maximized, minimized)) =
+                win32_window::capture_window_physical_geometry(self.win32_hwnd)
+            {
+                if minimized {
+                    return;
+                }
+                if maximized {
+                    self.app.shell.settings.ui_state.window_maximized = true;
+                    return;
+                }
+                if w_px.is_finite()
+                    && h_px.is_finite()
+                    && w_px >= 200.0
+                    && h_px >= 150.0
+                    && x_px.is_finite()
+                    && y_px.is_finite()
+                    && x_px > -30_000.0
+                    && y_px > -30_000.0
+                {
+                    self.app
+                        .capture_window_geometry(w_px, h_px, Some(x_px), Some(y_px), false);
+                }
+                return;
+            }
+        }
+
+        let (inner, outer, maximized, minimized, ppp) = ctx.input(|i| {
             let vp = i.viewport();
             (
                 vp.inner_rect,
                 vp.outer_rect,
                 vp.maximized.unwrap_or(false),
                 vp.minimized.unwrap_or(false),
+                i.pixels_per_point().max(1.0),
             )
         });
         if minimized {
@@ -279,29 +543,24 @@ impl EditorShell {
             return;
         }
         if let Some(rect) = inner {
-            if !rect.width().is_finite()
-                || !rect.height().is_finite()
-                || rect.width() < 200.0
-                || rect.height() < 150.0
-            {
+            let w_px = rect.width() * ppp;
+            let h_px = rect.height() * ppp;
+            if !w_px.is_finite() || !h_px.is_finite() || w_px < 200.0 || h_px < 150.0 {
                 return;
             }
-            if let Some(r) = outer
-                && (!r.min.x.is_finite()
-                    || !r.min.y.is_finite()
-                    || r.min.x <= -30_000.0
-                    || r.min.y <= -30_000.0)
-            {
-                return;
+            if let Some(r) = outer {
+                let x_px = r.min.x * ppp;
+                let y_px = r.min.y * ppp;
+                if !x_px.is_finite() || !y_px.is_finite() || x_px <= -30_000.0 || y_px <= -30_000.0
+                {
+                    return;
+                }
+                self.app
+                    .capture_window_geometry(w_px, h_px, Some(x_px), Some(y_px), false);
+            } else {
+                self.app
+                    .capture_window_geometry(w_px, h_px, None, None, false);
             }
-            let pos = outer.map(|r| (r.min.x, r.min.y));
-            self.app.capture_window_geometry(
-                rect.width(),
-                rect.height(),
-                pos.map(|(x, _)| x),
-                pos.map(|(_, y)| y),
-                false,
-            );
         }
     }
 
@@ -311,59 +570,118 @@ impl EditorShell {
         self.app.video.set_hdr_display_mode(hdr_mode);
         self.app.video.set_deinterlace_mode(deint_mode);
 
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let popup_open = egui::Popup::is_any_open(ctx);
-        let vs = &self.app.shell.video;
-        let video_visible = self.app.shell.playback.is_some()
-            && self.app.shell.layout_state.mode.shows_video()
-            && !self.app.shell.layout_state.detached_video.detached;
-        let visual_overlay_active = !matches!(vs.active_tool, ui_video::ActiveVisualTool::Cross)
-            || vs.overlay.is_dragging()
-            || vs.overlay.hover_script_pos.is_some()
-            || vs.show_visual_help;
-        let overlay_blocked = !video_visible
-            || self.app.has_any_modal_open()
-            || popup_open
-            || visual_overlay_active
-            || minimized;
-
-        let video_rect = vs.last_video_rect;
-        let visible_rect = video_rect.intersect(vs.last_canvas_rect);
-        let (rect_px, uv_subrect) = if !overlay_blocked
-            && video_rect.is_positive()
-            && visible_rect.is_positive()
-            && video_rect.width() > 0.0
-            && video_rect.height() > 0.0
-        {
-            let px = win32_window::physical_rect_from_logical(visible_rect, ctx.pixels_per_point());
-            let uv = [
-                ((visible_rect.min.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0),
-                ((visible_rect.min.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0),
-                ((visible_rect.max.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0),
-                ((visible_rect.max.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0),
-            ];
-            (px.map(|r| [r.left, r.top, r.right, r.bottom]), uv)
+        let detached = self.app.shell.layout_state.detached_video.detached;
+        let main_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let (target_hwnd, target_minimized, target_ppp) = if detached {
+            if ctx.embed_viewports() {
+                (self.win32_hwnd, main_minimized, ctx.pixels_per_point())
+            } else {
+                let det_hwnd = win32_window::find_detached_video_hwnd(self.win32_hwnd);
+                let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
+                let (vp_min, vp_ppp) = ctx.input(|i| {
+                    let vp = i.raw.viewports.get(&vp_id);
+                    (
+                        vp.and_then(|v| v.minimized).unwrap_or(false),
+                        vp.and_then(|v| v.native_pixels_per_point),
+                    )
+                });
+                let iconic = win32_window::is_window_iconic(det_hwnd);
+                let ppp = vp_ppp.unwrap_or_else(|| win32_window::window_dpi_scale(det_hwnd));
+                (det_hwnd, vp_min || iconic, ppp)
+            }
         } else {
-            (None, [0.0, 0.0, 1.0, 1.0])
+            (self.win32_hwnd, main_minimized, ctx.pixels_per_point())
         };
 
-        let rot_bits: u8 = match vs.display.rotation {
-            video_geometry::Rotation::Deg0 => 0,
-            video_geometry::Rotation::Deg90 => 1,
-            video_geometry::Rotation::Deg180 => 2,
-            video_geometry::Rotation::Deg270 => 3,
-        };
-        let rotation_flags =
-            rot_bits | (u8::from(vs.display.flip_h) << 2) | (u8::from(vs.display.flip_v) << 3);
+        let popup_open = egui::Popup::is_any_open(ctx);
+        let plan = compute_hdr_sync_plan(
+            &self.app,
+            target_hwnd,
+            target_minimized,
+            popup_open,
+            target_ppp,
+        );
 
         self.app.video.sync_hdr_surface(
-            self.win32_hwnd,
-            rect_px,
-            uv_subrect,
-            rotation_flags,
-            overlay_blocked,
+            plan.target_hwnd,
+            plan.rect_px,
+            plan.uv_subrect,
+            plan.rotation_flags,
+            plan.overlay_blocked,
             hdr_mode,
         );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct HdrSyncPlan {
+    target_hwnd: isize,
+    rect_px: Option<[i32; 4]>,
+    uv_subrect: [f32; 4],
+    rotation_flags: u8,
+    overlay_blocked: bool,
+}
+
+fn compute_hdr_sync_plan(
+    app: &EditorApp,
+    target_hwnd: isize,
+    target_minimized: bool,
+    popup_open: bool,
+    pixels_per_point: f32,
+) -> HdrSyncPlan {
+    let vs = &app.shell.video;
+    let detached = app.shell.layout_state.detached_video.detached;
+    let video_visible =
+        app.shell.playback.is_some() && (app.shell.layout_state.mode.shows_video() || detached);
+    let visual_overlay_active = !matches!(vs.active_tool, ui_video::ActiveVisualTool::Cross)
+        || vs.overlay.is_dragging()
+        || vs.overlay.hover_script_pos.is_some()
+        || vs.show_visual_help
+        || vs.show_overscan
+        || vs.guide_mode != ui_video::VideoGuideMode::None
+        || vs.tracker_overlay.is_some();
+    let overlay_blocked = target_hwnd == 0
+        || !video_visible
+        || app.has_any_modal_open()
+        || popup_open
+        || visual_overlay_active
+        || target_minimized;
+
+    let video_rect = vs.last_video_rect;
+    let visible_rect = video_rect.intersect(vs.last_canvas_rect);
+    let (rect_px, uv_subrect) = if !overlay_blocked
+        && video_rect.is_positive()
+        && visible_rect.is_positive()
+        && video_rect.width() > 0.0
+        && video_rect.height() > 0.0
+    {
+        let px = win32_window::physical_rect_from_logical(visible_rect, pixels_per_point);
+        let uv = [
+            ((visible_rect.min.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0),
+            ((visible_rect.min.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0),
+            ((visible_rect.max.x - video_rect.min.x) / video_rect.width()).clamp(0.0, 1.0),
+            ((visible_rect.max.y - video_rect.min.y) / video_rect.height()).clamp(0.0, 1.0),
+        ];
+        (px.map(|r| [r.left, r.top, r.right, r.bottom]), uv)
+    } else {
+        (None, [0.0, 0.0, 1.0, 1.0])
+    };
+
+    let rot_bits: u8 = match vs.display.rotation {
+        video_geometry::Rotation::Deg0 => 0,
+        video_geometry::Rotation::Deg90 => 1,
+        video_geometry::Rotation::Deg180 => 2,
+        video_geometry::Rotation::Deg270 => 3,
+    };
+    let rotation_flags =
+        rot_bits | (u8::from(vs.display.flip_h) << 2) | (u8::from(vs.display.flip_v) << 3);
+
+    HdrSyncPlan {
+        target_hwnd,
+        rect_px,
+        uv_subrect,
+        rotation_flags,
+        overlay_blocked,
     }
 }
 
@@ -371,13 +689,17 @@ impl EditorShell {
     fn advance_startup_phase(&mut self, ctx: &egui::Context) {
         match self.startup_phase {
             StartupPhase::Pending => {
-                self.startup_phase = StartupPhase::FirstFrameRendered;
                 for p in std::mem::take(&mut self.startup) {
                     if let Err(e) = self.app.open_any(&p, ctx) {
                         self.app
                             .notify_error(format!("Cannot open {}: {e}", p.display()));
                     }
                 }
+                self.startup_phase = if self.app.current_path.is_some() {
+                    StartupPhase::RecoveryChecked
+                } else {
+                    StartupPhase::FirstFrameRendered
+                };
                 ctx.request_repaint();
             }
             StartupPhase::FirstFrameRendered => {
@@ -416,6 +738,7 @@ impl EditorShell {
     fn sync_autosave_and_chrome(
         &mut self,
         ctx: &egui::Context,
+        frame: &eframe::Frame,
         initial_modal_open: bool,
         initial_is_dark: bool,
     ) {
@@ -451,7 +774,7 @@ impl EditorShell {
             self.last_title.clone_from(&self.title_scratch);
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.last_title.clone()));
         }
-        self.ensure_win32_hwnd(ctx);
+        self.ensure_win32_hwnd(ctx, frame);
         let modal_open = self.app.has_any_modal_open();
         if self.win32_hwnd != 0 && self.last_modal_caption_state != Some((modal_open, is_dark)) {
             self.last_modal_caption_state = Some((modal_open, is_dark));
@@ -463,16 +786,68 @@ impl EditorShell {
         self.sync_fast_play_state(ctx, modal_open);
         self.sync_video_modes_and_hdr(ctx);
     }
-}
 
-impl eframe::App for EditorShell {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn handle_ui_panic(
+        &mut self,
+        ctx: &egui::Context,
+        payload: &(dyn std::any::Any + Send),
+        show_dialog: bool,
+    ) -> Vec<PathBuf> {
+        if self.crashed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return Vec::new();
+        }
+        self.crashed = true;
+        self.app.close_confirmed = true;
+
+        self.last_fast_play_target = None;
+        win32_window::sync_fast_play_target(None);
+        win32_window::set_fast_play_control(None);
+        if let Some(pb) = self.app.shell.playback.as_mut() {
+            pb.pause();
+        }
+        if let Some(mut audio) = self.app.audio.take() {
+            audio.stop();
+            drop(audio);
+        }
+        self.app.video.sync_hdr_surface(
+            0,
+            None,
+            [0.0, 0.0, 1.0, 1.0],
+            0,
+            true,
+            self.app.shell.settings.video.hdr_mode,
+        );
+
+        let saved_paths = save_crash_recovery_files(&self.app);
+        let hook_summary = last_panic_slot()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| format_panic_payload(payload));
+        let is_vi = self
+            .app
+            .shell
+            .settings
+            .general
+            .language
+            .to_ascii_lowercase()
+            .starts_with("vi");
+        let (title, body) = format_crash_recovery_message(&hook_summary, &saved_paths, is_vi);
+        if show_dialog {
+            win32_window::show_crash_recovery_message_box(self.win32_hwnd, &title, &body);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        saved_paths
+    }
+
+    fn ui_inner(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.advance_startup_phase(&ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.app.request_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        self.ensure_win32_hwnd(&ctx);
+        self.ensure_win32_hwnd(&ctx, frame);
         let initial_is_dark = self.app.is_dark_theme();
         let initial_modal_open = self.app.has_any_modal_open();
         if self.win32_hwnd != 0
@@ -508,10 +883,24 @@ impl eframe::App for EditorShell {
         // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
         self.sync_audio_and_playback_speed();
         self.capture_viewport_geometry(&ctx);
-        self.sync_autosave_and_chrome(&ctx, initial_modal_open, initial_is_dark);
+        self.sync_autosave_and_chrome(&ctx, frame, initial_modal_open, initial_is_dark);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit_inner(&mut self) {
+        if !self.crashed {
+            self.app.flush_ui_state_save();
+        }
+        // Teardown order (#102): disarm fast-play before stopping & dropping audio before video/HWND.
+        self.last_fast_play_target = None;
+        win32_window::sync_fast_play_target(None);
+        win32_window::set_fast_play_control(None);
+        if let Some(pb) = self.app.shell.playback.as_mut() {
+            pb.pause();
+        }
+        if let Some(mut audio) = self.app.audio.take() {
+            audio.stop();
+            drop(audio);
+        }
         self.app.video.sync_hdr_surface(
             0,
             None,
@@ -520,9 +909,6 @@ impl eframe::App for EditorShell {
             true,
             self.app.shell.settings.video.hdr_mode,
         );
-        self.last_fast_play_target = None;
-        win32_window::sync_fast_play_target(None);
-        win32_window::set_fast_play_control(None);
         app_native::set_file_dialog_owner_hwnd(0);
         if self.win32_hwnd != 0 {
             win32_window::sync_modal_caption_state(
@@ -530,8 +916,38 @@ impl eframe::App for EditorShell {
                 false,
                 self.app.is_dark_theme(),
             );
+            win32_window::remove_caption_subclass(self.win32_hwnd);
         }
-        self.app.flush_ui_state_save();
+    }
+}
+
+impl Drop for EditorShell {
+    fn drop(&mut self) {
+        win32_window::sync_fast_play_target(None);
+        win32_window::set_fast_play_control(None);
+        if let Some(mut audio) = self.app.audio.take() {
+            audio.stop();
+            drop(audio);
+        }
+    }
+}
+
+impl eframe::App for EditorShell {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.crashed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.ui_inner(ui, frame)))
+        {
+            let _ = self.handle_ui_panic(&ctx, &*payload, true);
+        }
+    }
+
+    fn on_exit(&mut self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.on_exit_inner()));
     }
 }
 
@@ -970,6 +1386,14 @@ fn render_windows_caption_bar(
         });
 }
 
+const fn requested_max_texture_dimension_2d(adapter_max: u32) -> u32 {
+    if adapter_max < 16_384 {
+        adapter_max
+    } else {
+        16_384
+    }
+}
+
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     if std::env::var_os("HLOUIS_VSYNC").is_none() {
@@ -992,7 +1416,9 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
             wgpu::DeviceDescriptor {
                 label: Some("hlouis_wgpu_device"),
                 required_limits: wgpu::Limits {
-                    max_texture_dimension_2d: 8192,
+                    max_texture_dimension_2d: requested_max_texture_dimension_2d(
+                        adapter.limits().max_texture_dimension_2d,
+                    ),
                     ..base_limits
                 },
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -1022,6 +1448,7 @@ fn parse_cli_args() -> anyhow::Result<CliAction> {
                 continue;
             }
             if s == "-h" || s == "--help" {
+                win32_window::attach_parent_console_if_present();
                 println!(
                     "Usage: hlouis-sub-edit [OPTIONS] [FILES...]\n\n\
                      Opens any combination of video, audio, and subtitle (.ass/.ssa/.srt) files.\n\n\
@@ -1032,10 +1459,12 @@ fn parse_cli_args() -> anyhow::Result<CliAction> {
                 return Ok(CliAction::ExitOk);
             }
             if s == "-V" || s == "--version" {
+                win32_window::attach_parent_console_if_present();
                 println!("hlouis-sub-edit {}", env!("CARGO_PKG_VERSION"));
                 return Ok(CliAction::ExitOk);
             }
             if s.starts_with('-') && s.len() > 1 {
+                win32_window::attach_parent_console_if_present();
                 anyhow::bail!("unknown option '{s}' (use --help for usage)");
             }
         }
@@ -1046,22 +1475,11 @@ fn parse_cli_args() -> anyhow::Result<CliAction> {
     Ok(CliAction::Run(files))
 }
 
-fn main() -> anyhow::Result<()> {
-    if media::dispatch_verify_helper()? {
-        return Ok(());
-    }
-    let files = match parse_cli_args()? {
-        CliAction::Run(f) => f,
-        CliAction::ExitOk => return Ok(()),
-    };
-    // Treat an unsupported QoS API as a scheduling hint failure. Startup can continue.
-    let _ = media::set_current_process_high_qos();
-    let _ = media::set_current_thread_eco_qos(false);
-
-    let app_title = EditorApp::app_display_title();
-    let mut preloaded_settings = settings_file_path().map(preload_startup_settings);
+fn resolve_initial_theme_and_geometry(
+    preloaded_settings: Option<&mut PreloadedSettings>,
+) -> (bool, bool, win32_window::NormalWindowRect, bool) {
     let (os_is_dark, initial_dark) = match preloaded_settings
-        .as_ref()
+        .as_deref()
         .and_then(|pre| pre.loaded.as_ref())
         .map(|s| s.appearance.theme_mode)
     {
@@ -1082,7 +1500,7 @@ fn main() -> anyhow::Result<()> {
     let work_area = win32_window::primary_work_area();
     let monitors = win32_window::all_monitor_work_areas();
     let (normal_rect, initial_maximized) =
-        if let Some(s) = preloaded_settings.as_mut().and_then(|p| p.loaded.as_mut()) {
+        if let Some(s) = preloaded_settings.and_then(|p| p.loaded.as_mut()) {
             let normal = win32_window::sanitize_loaded_geometry_on_monitors(
                 &mut s.ui_state,
                 &monitors,
@@ -1090,17 +1508,49 @@ fn main() -> anyhow::Result<()> {
             );
             (normal, s.ui_state.window_maximized)
         } else {
-            (win32_window::centered_normal_rect(work_area), true)
+            (win32_window::centered_normal_rect_physical(work_area), true)
         };
+    (os_is_dark, initial_dark, normal_rect, initial_maximized)
+}
 
-    let min_w = 840.0_f32.min(normal_rect.width);
-    let min_h = 520.0_f32.min(normal_rect.height);
+fn main() -> anyhow::Result<()> {
+    let _ = win32_window::harden_dll_search_order();
+    if media::dispatch_verify_helper()? {
+        return Ok(());
+    }
+    let files = match parse_cli_args()? {
+        CliAction::Run(f) => f,
+        CliAction::ExitOk => return Ok(()),
+    };
+    let ring_log = log_window::RingLogBuffer::new(4096);
+    install_tracing_ring_layer(&ring_log);
+    install_crash_panic_hook();
+
+    // Treat an unsupported QoS API as a scheduling hint failure. Startup can continue.
+    let _ = media::set_current_process_high_qos();
+    let _ = media::set_current_thread_eco_qos(false);
+
+    let app_title = EditorApp::app_display_title();
+    let mut preloaded_settings = settings_file_path().map(preload_startup_settings);
+    let (os_is_dark, initial_dark, normal_rect, initial_maximized) =
+        resolve_initial_theme_and_geometry(preloaded_settings.as_mut());
+
+    let work_area = win32_window::primary_work_area();
+    let init_scale = if work_area.scale.is_finite() && work_area.scale > 0.0 {
+        work_area.scale
+    } else {
+        1.0
+    };
+    let logical_w = (normal_rect.width / init_scale).max(320.0);
+    let logical_h = (normal_rect.height / init_scale).max(240.0);
+    let min_w = 840.0_f32.min(logical_w);
+    let min_h = 520.0_f32.min(logical_h);
     let viewport = egui::ViewportBuilder::default()
         .with_min_inner_size([min_w, min_h])
         .with_drag_and_drop(true)
         .with_title(app_title.clone())
-        .with_inner_size([normal_rect.width, normal_rect.height])
-        .with_position([normal_rect.x, normal_rect.y])
+        .with_inner_size([logical_w, logical_h])
+        .with_position([normal_rect.x / init_scale, normal_rect.y / init_scale])
         .with_maximized(initial_maximized);
 
     let native_options = eframe::NativeOptions {
@@ -1114,6 +1564,12 @@ fn main() -> anyhow::Result<()> {
         &app_title,
         native_options,
         Box::new(move |cc| {
+            // Attach non-panicking uncaptured error handler before GPU work starts (#22).
+            if let Some(ref rs) = cc.wgpu_render_state {
+                rs.device.on_uncaptured_error(Arc::new(|err| {
+                    tracing::error!(target: "wgpu", "Uncaptured wgpu device error: {err}");
+                }));
+            }
             // Title bar theme on the very first frame (light theme started with a black title bar).
             cc.egui_ctx
                 .send_viewport_cmd(egui::ViewportCommand::SetTheme(if initial_dark {
@@ -1121,6 +1577,7 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     egui::SystemTheme::Light
                 }));
+            let initial_hwnd = hwnd_from_handle(cc);
             let gpu = if std::env::var_os("HLOUIS_SOFTWARE_VIDEO").is_some() {
                 None
             } else {
@@ -1133,6 +1590,8 @@ fn main() -> anyhow::Result<()> {
                 preloaded_settings,
                 normal_rect,
                 initial_maximized,
+                ring_log,
+                initial_hwnd,
             })))
         }),
     )
@@ -1533,6 +1992,249 @@ mod tests {
             app.shell.audio.gpu_target_format,
             Some(wgpu::TextureFormat::Bgra8UnormSrgb)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_shell(files: Vec<PathBuf>) -> (EditorShell, log_window::RingLogBuffer) {
+        let ring = log_window::RingLogBuffer::new(128);
+        let shell = EditorShell::new(EditorShellConfig {
+            files,
+            gpu: None,
+            os_is_dark: false,
+            preloaded_settings: None,
+            normal_rect: win32_window::NormalWindowRect {
+                x: 100.0,
+                y: 100.0,
+                width: 1000.0,
+                height: 700.0,
+            },
+            initial_maximized: false,
+            ring_log: ring.clone(),
+            initial_hwnd: 0,
+        });
+        (shell, ring)
+    }
+
+    #[test]
+    fn w14_panic_recovery_saves_dirty_main_and_second_sub_ass_files() {
+        let dir = std::env::temp_dir().join(format!("hlouis-crash-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (mut shell, _) = make_test_shell(Vec::new());
+        shell.app.autosave_cfg.autosave_dir = dir.clone();
+        shell.app.shell.script_name = "episode_01.ass".to_owned();
+
+        // Make main document dirty via a real EditCommand.
+        let before = shell
+            .app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("default event")
+            .text()
+            .to_owned();
+        shell
+            .app
+            .shell
+            .doc
+            .commit(
+                "crash test edit",
+                ass_core::EditCommand::ModifyEventText {
+                    index: 0,
+                    before,
+                    after: "Main unsaved line".to_owned(),
+                },
+                document::CommitType::TEXT,
+            )
+            .expect("commit main");
+
+        // Attach a dirty Editable second_sub as well.
+        let mut sec_script = ScriptFile::new_default();
+        sec_script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::ZERO,
+                ass_core::AssTime::from_cs(200),
+                "Second unsaved line",
+            ));
+        shell.app.open_second_subtitle_script(
+            sec_script,
+            Some(dir.join("notes_vi.ass")),
+            second_sub::SecondSubFormat::Ass,
+        );
+        shell
+            .app
+            .set_second_subtitle_mode(second_sub::SecondSubMode::Editable);
+        if let Some(ref mut sec) = shell.app.second_sub {
+            sec.doc
+                .commit(
+                    "second edit",
+                    ass_core::EditCommand::ModifyEventText {
+                        index: 0,
+                        before: "Second unsaved line".to_owned(),
+                        after: "Second recovered line".to_owned(),
+                    },
+                    document::CommitType::TEXT,
+                )
+                .expect("commit second");
+        }
+
+        // Simulate catching an unwind inside EditorShell::ui.
+        let ctx = egui::Context::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> ! {
+            panic!("simulated UI panic");
+        }));
+        let err = caught.expect_err("must unwind");
+        let saved = shell.handle_ui_panic(&ctx, &*err, false);
+        assert!(shell.crashed);
+        assert_eq!(saved.len(), 2, "must save both dirty main and second_sub");
+        for path in &saved {
+            let name = path.file_name().and_then(|n| n.to_str()).expect("filename");
+            assert!(
+                name.ends_with("-CRASH-RECOVERY.ass"),
+                "unexpected recovery filename: {name}"
+            );
+            let raw = std::fs::read_to_string(path).expect("read recovery");
+            let parsed = ass_core::parse_ass(&raw).value;
+            assert!(parsed.events().count() >= 1);
+        }
+        let main_raw = std::fs::read_to_string(&saved[0]).expect("read main recovery");
+        assert!(main_raw.contains("Main unsaved line"));
+        let sec_raw = std::fs::read_to_string(&saved[1]).expect("read second recovery");
+        assert!(sec_raw.contains("Second recovered line"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w14_wgpu_texture_limit_and_tracing_ring_layer() {
+        assert_eq!(requested_max_texture_dimension_2d(8_192), 8_192);
+        assert_eq!(requested_max_texture_dimension_2d(16_384), 16_384);
+        assert_eq!(requested_max_texture_dimension_2d(32_768), 16_384);
+        assert!(requested_max_texture_dimension_2d(16_384) >= 8_194);
+
+        let ring = log_window::RingLogBuffer::new(64);
+        let sub =
+            tracing_subscriber::registry().with(log_window::TracingRingLayer::new(ring.clone()));
+        tracing::subscriber::with_default(sub, || {
+            tracing::error!(target: "wgpu", "test error event");
+            tracing::warn!(target: "media", "test warn event");
+        });
+        let entries = ring.snapshot_filtered(log_window::LogLevel::Warn, "", "");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].level, log_window::LogLevel::Error);
+        assert!(entries[0].message.contains("test error event"));
+        assert_eq!(entries[1].level, log_window::LogLevel::Warn);
+        assert!(entries[1].message.contains("test warn event"));
+    }
+
+    #[test]
+    fn w14_hdr_sync_plan_lowers_for_overlays_and_tracks_detached_video_hwnd() {
+        let mut app = EditorApp::new(EditorApp::default_untitled_script());
+        app.shell.video.last_video_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, 360.0));
+        app.shell.video.last_canvas_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, 360.0));
+
+        // Normal docked playback: not blocked.
+        let p_ok = compute_hdr_sync_plan(&app, 101, false, false, 1.0);
+        assert!(!p_ok.overlay_blocked);
+        assert_eq!(p_ok.target_hwnd, 101);
+        assert!(p_ok.rect_px.is_some());
+
+        // Overscan mask active -> lowers HDR child.
+        app.shell.video.show_overscan = true;
+        assert!(compute_hdr_sync_plan(&app, 101, false, false, 1.0).overlay_blocked);
+        app.shell.video.show_overscan = false;
+
+        // Grid/safe guides active -> lowers HDR child.
+        app.shell.video.guide_mode = ui_video::VideoGuideMode::SafeTitle;
+        assert!(compute_hdr_sync_plan(&app, 101, false, false, 1.0).overlay_blocked);
+        app.shell.video.guide_mode = ui_video::VideoGuideMode::None;
+
+        // Sign tracker quad overlay active -> lowers HDR child.
+        app.shell.video.tracker_overlay = Some(ui_video::TrackerQuadOverlay {
+            quad: [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]],
+            confidence_tier: Some(0),
+        });
+        assert!(compute_hdr_sync_plan(&app, 101, false, false, 1.0).overlay_blocked);
+        app.shell.video.tracker_overlay = None;
+
+        // Detached video uses detached HWND cleanly (allowed when non-zero, blocked when zero).
+        app.shell.layout_state.detached_video.detached = true;
+        let p_det_ok = compute_hdr_sync_plan(&app, 202, false, false, 1.5);
+        assert!(!p_det_ok.overlay_blocked);
+        assert_eq!(p_det_ok.target_hwnd, 202);
+        assert!(compute_hdr_sync_plan(&app, 0, false, false, 1.5).overlay_blocked);
+    }
+
+    #[test]
+    fn w14_startup_phase_skips_duplicate_recovery_when_cli_opens_subtitle_on_frame_0() {
+        let dir = std::env::temp_dir().join(format!("hlouis-startup-phase-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ass_path = dir.join("cli_sub.ass");
+        std::fs::write(
+            &ass_path,
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,CLI line\n",
+        )
+        .expect("write ass");
+
+        let ctx = egui::Context::default();
+        // With CLI subtitle: Frame 0 jumps directly to RecoveryChecked (no duplicate Frame 1 scan).
+        let (mut shell_cli, _) = make_test_shell(vec![ass_path]);
+        shell_cli.app.autosave_cfg.autosave_dir = dir.join("autosave");
+        assert_eq!(shell_cli.startup_phase, StartupPhase::Pending);
+        shell_cli.advance_startup_phase(&ctx);
+        assert_eq!(shell_cli.startup_phase, StartupPhase::RecoveryChecked);
+        assert!(shell_cli.app.current_path.is_some());
+
+        // Without CLI files: Pending -> FirstFrameRendered -> RecoveryChecked.
+        let (mut shell_empty, _) = make_test_shell(Vec::new());
+        shell_empty.app.autosave_cfg.autosave_dir = dir.join("autosave2");
+        shell_empty.advance_startup_phase(&ctx);
+        assert_eq!(shell_empty.startup_phase, StartupPhase::FirstFrameRendered);
+        shell_empty.advance_startup_phase(&ctx);
+        assert_eq!(shell_empty.startup_phase, StartupPhase::RecoveryChecked);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w14_on_exit_teardown_stops_and_drops_audio_cleanly() {
+        let (mut shell, _) = make_test_shell(Vec::new());
+        let dir = std::env::temp_dir().join(format!("hlouis-exit-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let wav_path = dir.join("tiny.wav");
+        let mut wav = Vec::with_capacity(52);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&44u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&8u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 8]);
+        std::fs::write(&wav_path, &wav).expect("write wav");
+
+        shell.app.open_wav_audio(&wav_path).expect("open wav");
+        shell.app.shell.audio.h_zoom = 2.5;
+        assert!(shell.app.audio.is_some());
+
+        shell.on_exit_inner();
+        assert!(shell.app.audio.is_none());
+        assert_eq!(shell.app.shell.audio.h_zoom, 2.5);
+        assert!(shell.last_fast_play_target.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

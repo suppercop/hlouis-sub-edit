@@ -3,6 +3,7 @@ name = "hlouis-sub-edit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -17,10 +18,14 @@ egui-wgpu.workspace = true
 egui_extras.workspace = true
 fluent.workspace = true
 i18n = { path = "../i18n" }
+log-window = { path = "../log-window" }
 media = { path = "../media" }
+raw-window-handle = "0.6"
 render = { path = "../render" }
 rfd.workspace = true
 settings = { path = "../settings" }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 ui-theme = { path = "../ui-theme" }
 ui-video = { path = "../ui-video" }
 video-geometry = { path = "../video-geometry" }
@@ -29,6 +34,8 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+document = { path = "../document" }
+second-sub = { path = "../second-sub" }
 
 [lib]
 bench = false

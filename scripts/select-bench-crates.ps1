@@ -6,7 +6,8 @@ param(
     [switch]$NoBaselineSanity,
     [int]$ShardCount = 0,
     [double]$MinShardSeconds = 0.0,
-    [string]$TimesPath = ""
+    [string]$TimesPath = "",
+    [string[]]$ChangedFiles = @()
 )
 
 Set-StrictMode -Version Latest
@@ -105,11 +106,13 @@ if ($All -or $IncludePackages.Trim() -eq "--workspace") {
         }
     }
 } else {
-    $changedFiles = @()
-    if (-not [string]::IsNullOrWhiteSpace($BaseSha)) {
-        $changedFiles = @(git diff --name-only "$BaseSha..HEAD" 2>$null)
+    $changedFilesList = @()
+    if ($ChangedFiles.Count -gt 0) {
+        $changedFilesList = @($ChangedFiles)
+    } elseif (-not [string]::IsNullOrWhiteSpace($BaseSha)) {
+        $changedFilesList = @(git diff --name-only "$BaseSha..HEAD" 2>$null)
         if ($LASTEXITCODE -ne 0) {
-            $changedFiles = @(git diff --name-only "$BaseSha...HEAD" 2>$null)
+            $changedFilesList = @(git diff --name-only "$BaseSha...HEAD" 2>$null)
             if ($LASTEXITCODE -ne 0) {
                 throw "Failed to compute git diff against BaseSha '$BaseSha'"
             }
@@ -118,26 +121,26 @@ if ($All -or $IncludePackages.Trim() -eq "--workspace") {
         $diffTarget = "origin/$BaseRef...HEAD"
         $null = git rev-parse --verify "origin/$BaseRef" 2>$null
         if ($LASTEXITCODE -eq 0) {
-            $changedFiles = @(git diff --name-only $diffTarget)
+            $changedFilesList = @(git diff --name-only $diffTarget)
         } else {
-            $changedFiles = @(git diff --name-only "HEAD~1..HEAD" 2>$null)
+            $changedFilesList = @(git diff --name-only "HEAD~1..HEAD" 2>$null)
         }
     }
 
     $selectAllWorkspace = $false
     $directlyChanged = New-Object System.Collections.Generic.HashSet[string]
 
-    foreach ($file in $changedFiles) {
+    foreach ($file in $changedFilesList) {
         if ([string]::IsNullOrWhiteSpace($file)) { continue }
         $norm = $file.Replace('\', '/')
-        if ($norm -eq "Cargo.toml" -or $norm -eq "Cargo.lock" -or $norm -eq "rust-toolchain.toml" -or $norm.StartsWith(".cargo/", [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($norm -eq "Cargo.toml" -or $norm -eq "Cargo.lock" -or $norm -eq "rust-toolchain.toml" -or $norm.StartsWith(".cargo/", [System.StringComparison]::OrdinalIgnoreCase) -or $norm.StartsWith("scripts/", [System.StringComparison]::OrdinalIgnoreCase) -or $norm -eq "ci/bench-ceilings.json" -or $norm -like "vcpkg*.json") {
             $selectAllWorkspace = $true
             break
         }
         foreach ($prefix in $dirRelToPkg.Keys) {
             if ($norm.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $rel = $norm.Substring($prefix.Length)
-                if ($rel -match '^(src/|benches/|dicts/|locales/|assets/|Cargo\.toml$|build\.rs$)') {
+                if ($rel -match '^(src/|benches/|dicts/|locales/|assets/|shim/|Cargo\.toml$|build\.rs$)') {
                     [void]$directlyChanged.Add($dirRelToPkg[$prefix])
                 }
             }

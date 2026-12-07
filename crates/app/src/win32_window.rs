@@ -279,8 +279,9 @@ pub struct NormalWindowRect {
     pub height: f32,
 }
 
-/// Computes a centered normal ("Restore Down") rectangle covering ~78% x 80% of `work`, clamped to
-/// `[min 880x540, max 1360x820]` when space allows and strictly `<= 84%` of `work` at any DPI.
+/// Computes a centered normal ("Restore Down") rectangle in logical points covering ~78% x 80%
+/// of `work`, clamped to `[min 880x540, max 1360x820]` when space allows and strictly `<= 84%` of
+/// `work` at any DPI.
 #[must_use]
 pub fn centered_normal_rect(work: WorkArea) -> NormalWindowRect {
     let work_w = work.width.max(320.0);
@@ -303,6 +304,31 @@ pub fn centered_normal_rect(work: WorkArea) -> NormalWindowRect {
         y,
         width,
         height,
+    }
+}
+
+/// Computes a centered normal ("Restore Down") rectangle in physical virtual-screen pixels from a
+/// physical [`WorkArea`] (scaling logical caps by `work.scale`).
+#[must_use]
+pub fn centered_normal_rect_physical(work: WorkArea) -> NormalWindowRect {
+    let scale = if work.scale.is_finite() && work.scale > 0.0 {
+        work.scale
+    } else {
+        1.0
+    };
+    let logical_work = WorkArea {
+        x: work.x / scale,
+        y: work.y / scale,
+        width: work.width / scale,
+        height: work.height / scale,
+        scale,
+    };
+    let r = centered_normal_rect(logical_work);
+    NormalWindowRect {
+        x: (r.x * scale).round(),
+        y: (r.y * scale).round(),
+        width: (r.width * scale).round(),
+        height: (r.height * scale).round(),
     }
 }
 
@@ -340,9 +366,16 @@ pub fn is_polluted_geometry_on_monitors(
         monitors
     };
     // Maximized Win32 windows often record outer border offsets like (-8, -8), and Windows
-    // normal/snapped windows include an invisible ~7px left DWM resize border.
-    let margin_tolerance = if ui_state.window_maximized { 2.0 } else { 10.0 };
+    // normal/snapped windows include an invisible ~7px (scaled by DPI) left/right/bottom DWM
+    // resize border.
     for &work in list {
+        let scale = if work.scale.is_finite() && work.scale > 0.0 {
+            work.scale
+        } else {
+            1.0
+        };
+        let margin_tolerance = (if ui_state.window_maximized { 2.0 } else { 10.0 }) * scale;
+        let edge_tolerance = 16.0 * scale;
         let maximized_bleed = if ui_state.window_maximized {
             width >= work.width * 0.90 || height >= work.height * 0.90
         } else {
@@ -355,8 +388,8 @@ pub fn is_polluted_geometry_on_monitors(
         let work_bottom = work.y + work.height;
         if pos_x >= work.x - margin_tolerance
             && pos_y >= work.y - margin_tolerance
-            && pos_x + width <= work_right + 16.0
-            && pos_y + height <= work_bottom + 16.0
+            && pos_x + width <= work_right + edge_tolerance
+            && pos_y + height <= work_bottom + edge_tolerance
         {
             return false;
         }
@@ -372,9 +405,9 @@ pub fn sanitize_loaded_geometry(u: &mut UiStatePrefs, work: WorkArea) -> NormalW
     sanitize_loaded_geometry_on_monitors(u, std::slice::from_ref(&work), work)
 }
 
-/// Multi-monitor version of [`sanitize_loaded_geometry`] (`D-28`): preserves valid window rects on
-/// any attached monitor (including negative secondary-monitor coordinates) and resets polluted ones
-/// onto `primary`.
+/// Multi-monitor version of [`sanitize_loaded_geometry`] (`D-28`): preserves valid physical
+/// virtual-screen window rects on any attached monitor (including negative secondary-monitor
+/// coordinates and mixed-DPI monitors) and resets polluted ones onto `primary`.
 #[must_use]
 pub fn sanitize_loaded_geometry_on_monitors(
     u: &mut UiStatePrefs,
@@ -382,7 +415,7 @@ pub fn sanitize_loaded_geometry_on_monitors(
     primary: WorkArea,
 ) -> NormalWindowRect {
     if is_polluted_geometry_on_monitors(u, monitors, primary) {
-        let fallback = centered_normal_rect(primary);
+        let fallback = centered_normal_rect_physical(primary);
         u.window_width = Some(fallback.width);
         u.window_height = Some(fallback.height);
         u.window_x = Some(fallback.x);
@@ -401,16 +434,15 @@ pub fn sanitize_loaded_geometry_on_monitors(
 #[cfg(windows)]
 mod native {
     use super::{FastPlayTargetConfig, NormalWindowRect, WorkArea};
-    use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock, PoisonError};
 
     const GW_OWNER: u32 = 4;
     const SPI_GETWORKAREA: u32 = 0x0030;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SW_SHOWMAXIMIZED: u32 = 3;
-    const GWLP_WNDPROC: i32 = -4;
 
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_NCCALCSIZE: u32 = 0x0083;
@@ -449,14 +481,23 @@ mod native {
     const DWMWA_TEXT_COLOR: u32 = 36;
     const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
 
-    static SUBCLASSED_WNDPROCS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+    const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // (DWORD)-11
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_OVERLAPPEDWINDOW_U32: u32 = 0x00CF_0000;
+
+    const CAPTION_SUBCLASS_ID: usize = 0x484C_5345;
+    static ACTIVE_SUBCLASS_COUNT: AtomicUsize = AtomicUsize::new(0);
     static MODAL_CAPTION_BLOCKED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_ENABLED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_SLOT: OnceLock<Mutex<FastPlaySlot>> = OnceLock::new();
-
-    fn subclassed_wndprocs() -> &'static Mutex<HashMap<isize, isize>> {
-        SUBCLASSED_WNDPROCS.get_or_init(|| Mutex::new(HashMap::new()))
-    }
 
     #[derive(Default)]
     struct FastPlaySlot {
@@ -523,11 +564,35 @@ mod native {
     const MDT_EFFECTIVE_DPI: u32 = 0;
     const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
+    type SubclassProc = unsafe extern "system" fn(
+        hwnd: isize,
+        umsg: u32,
+        wparam: usize,
+        lparam: isize,
+        uid_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
-        fn LoadLibraryA(lp_lib_file_name: *const std::ffi::c_char) -> isize;
+        fn LoadLibraryExW(lp_lib_file_name: *const u16, h_file: isize, dw_flags: u32) -> isize;
         fn GetProcAddress(hmodule: isize, lp_proc_name: *const std::ffi::c_char) -> *const c_void;
+        fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
+        fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        fn AddDllDirectory(new_directory: *const u16) -> *mut c_void;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        #[cfg(test)]
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        #[cfg(test)]
+        fn FindResourceW(hmodule: isize, lp_name: *const u16, lp_type: *const u16) -> isize;
+        #[cfg(test)]
+        fn LoadResource(hmodule: isize, hres_info: isize) -> isize;
+        #[cfg(test)]
+        fn LockResource(hres_data: isize) -> *const c_void;
+        #[cfg(test)]
+        fn SizeofResource(hmodule: isize, hres_info: isize) -> u32;
     }
 
     #[link(name = "user32")]
@@ -543,10 +608,21 @@ mod native {
         fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
         fn GetWindow(hwnd: isize, u_cmd: u32) -> isize;
         fn GetWindowTextLengthW(hwnd: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetClientRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
+        fn GetWindowRect(hwnd: isize, lp_rect: *mut Rect) -> i32;
         fn ClientToScreen(hwnd: isize, lp_point: *mut Point) -> i32;
         fn GetDpiForSystem() -> u32;
         fn GetDpiForWindow(hwnd: isize) -> u32;
+        #[cfg_attr(target_pointer_width = "32", link_name = "GetWindowLongW")]
+        fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
+        fn AdjustWindowRectExForDpi(
+            lp_rect: *mut Rect,
+            dw_style: u32,
+            b_menu: i32,
+            dw_ex_style: u32,
+            dpi: u32,
+        ) -> i32;
         fn SetThreadDpiAwarenessContext(dpi_context: isize) -> isize;
         #[cfg(test)]
         fn GetThreadDpiAwarenessContext() -> isize;
@@ -581,15 +657,34 @@ mod native {
         fn GetSystemMenu(hwnd: isize, b_revert: i32) -> isize;
         fn EnableMenuItem(hmenu: isize, u_id_enable_item: u32, u_enable: u32) -> i32;
         fn DrawMenuBar(hwnd: isize) -> i32;
-        #[cfg_attr(target_pointer_width = "32", link_name = "SetWindowLongW")]
-        fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
-        fn CallWindowProcW(
-            lp_prev_wnd_func: isize,
+        fn MessageBoxW(
             hwnd: isize,
-            msg: u32,
-            wparam: usize,
-            lparam: isize,
-        ) -> isize;
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(
+            hwnd: isize,
+            pfn_subclass: SubclassProc,
+            uid_subclass: usize,
+            dw_ref_data: usize,
+        ) -> i32;
+        fn GetWindowSubclass(
+            hwnd: isize,
+            pfn_subclass: SubclassProc,
+            uid_subclass: usize,
+            pdw_ref_data: *mut usize,
+        ) -> i32;
+        fn RemoveWindowSubclass(
+            hwnd: isize,
+            pfn_subclass: SubclassProc,
+            uid_subclass: usize,
+        ) -> i32;
+        fn DefSubclassProc(hwnd: isize, umsg: u32, wparam: usize, lparam: isize) -> isize;
     }
 
     #[link(name = "dwmapi")]
@@ -628,15 +723,116 @@ mod native {
         }
     }
 
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn clean_win32_dir_for_add_dll(dir: &Path) -> Option<PathBuf> {
+        if !dir.is_dir() {
+            return None;
+        }
+        let canon = std::fs::canonicalize(dir).ok()?;
+        let s = canon.to_string_lossy();
+        let clean = if let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with("UNC\\")
+        {
+            PathBuf::from(stripped)
+        } else {
+            canon
+        };
+        clean.is_absolute().then_some(clean)
+    }
+
+    /// Hardens the process DLL search path against current-working-directory hijacking while
+    /// preserving the application directory, `System32`, and optional dev `.native\bin`.
+    pub fn harden_dll_search_order() -> bool {
+        let empty: [u16; 1] = [0];
+        // SAFETY: Passing a valid NUL-terminated empty UTF-16 string removes CWD from the legacy
+        // DLL search path; `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` restricts dynamic loads to
+        // `APPLICATION_DIR | USER_DIRS | SYSTEM32`.
+        let (dir_ok, def_ok) = unsafe {
+            let d = SetDllDirectoryW(empty.as_ptr());
+            let f = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            (d, f)
+        };
+        if let Some(native_dir) = std::env::var_os("HLOUIS_NATIVE_DIR") {
+            let bin = PathBuf::from(native_dir).join("bin");
+            if let Some(clean) = clean_win32_dir_for_add_dll(&bin) {
+                let wide = to_wide_null(&clean.to_string_lossy());
+                // SAFETY: `wide` is a valid NUL-terminated absolute directory path.
+                unsafe {
+                    let _ = AddDllDirectory(wide.as_ptr());
+                }
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for ancestor in exe.ancestors().skip(1).take(4) {
+                let candidate = ancestor.join(".native").join("bin");
+                if let Some(clean) = clean_win32_dir_for_add_dll(&candidate) {
+                    let wide = to_wide_null(&clean.to_string_lossy());
+                    // SAFETY: `wide` is a valid NUL-terminated absolute directory path.
+                    unsafe {
+                        let _ = AddDllDirectory(wide.as_ptr());
+                    }
+                    break;
+                }
+            }
+        }
+        dir_ok != 0 && def_ok != 0
+    }
+
+    /// Attaches to the parent terminal's console when launched as a GUI-subsystem binary without
+    /// redirected standard handles so `--help`, `--version`, and CLI errors still print.
+    pub fn attach_parent_console_if_present() {
+        // SAFETY: `GetStdHandle` queries process std handles; `AttachConsole(ATTACH_PARENT_PROCESS)`
+        // attaches only if a parent console exists and never allocates a new console window.
+        unsafe {
+            let out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let err = GetStdHandle(STD_ERROR_HANDLE);
+            if out == 0 || out == -1 || err == 0 || err == -1 {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+
+    /// Displays a native Win32 modal error dialog reporting crash recovery paths.
+    pub fn show_crash_recovery_message_box(hwnd: isize, title: &str, body: &str) {
+        let title_w = to_wide_null(title);
+        let body_w = to_wide_null(body);
+        // SAFETY: Both UTF-16 strings are NUL-terminated and live across the synchronous `MessageBoxW` call.
+        unsafe {
+            let _ = MessageBoxW(
+                hwnd,
+                body_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+            );
+        }
+    }
+
     type GetDpiForMonitorFn = unsafe extern "system" fn(isize, u32, *mut u32, *mut u32) -> i32;
 
     fn get_dpi_for_monitor_fn() -> Option<GetDpiForMonitorFn> {
         static FN: std::sync::OnceLock<Option<GetDpiForMonitorFn>> = std::sync::OnceLock::new();
         *FN.get_or_init(|| {
-            // SAFETY: `"shcore.dll\0"` and `"GetDpiForMonitor\0"` are static NUL-terminated C strings.
-            // Loaded `shcore.dll` stays mapped for the lifetime of the process.
+            const SHCORE_W: [u16; 11] = [
+                b's' as u16,
+                b'h' as u16,
+                b'c' as u16,
+                b'o' as u16,
+                b'r' as u16,
+                b'e' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            // SAFETY: `SHCORE_W` is a NUL-terminated UTF-16 string and `LOAD_LIBRARY_SEARCH_SYSTEM32`
+            // pins loading strictly to `%SystemRoot%\System32`. Loaded `shcore.dll` stays mapped
+            // for the lifetime of the process.
             unsafe {
-                let module = LoadLibraryA(c"shcore.dll".as_ptr());
+                let module = LoadLibraryExW(SHCORE_W.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
                 if module == 0 {
                     return None;
                 }
@@ -688,7 +884,7 @@ mod native {
         }
     }
 
-    /// Queries primary Windows monitor work area in logical points plus DPI scale.
+    /// Queries primary Windows monitor work area in physical virtual-screen pixels plus DPI scale.
     #[must_use]
     pub fn primary_work_area() -> WorkArea {
         let _dpi_guard = ThreadDpiAwarenessGuard::enter_per_monitor_v2();
@@ -716,15 +912,15 @@ mod native {
         };
         let scale = monitor_scale(hmon, fallback_scale);
         WorkArea {
-            x: rc.left as f32 / scale,
-            y: rc.top as f32 / scale,
-            width: (rc.right - rc.left) as f32 / scale,
-            height: (rc.bottom - rc.top) as f32 / scale,
+            x: rc.left as f32,
+            y: rc.top as f32,
+            width: (rc.right - rc.left) as f32,
+            height: (rc.bottom - rc.top) as f32,
             scale,
         }
     }
 
-    /// Enumerates all attached display work areas in logical points (`D-28`).
+    /// Enumerates all attached display work areas in physical virtual-screen pixels (`D-28`).
     #[must_use]
     pub fn all_monitor_work_areas() -> Vec<WorkArea> {
         struct EnumCtx {
@@ -756,10 +952,10 @@ mod native {
                     let ctx = &mut *ctx_ptr;
                     let scale = monitor_scale(hmon, ctx.fallback_scale);
                     ctx.areas.push(WorkArea {
-                        x: mi.rc_work.left as f32 / scale,
-                        y: mi.rc_work.top as f32 / scale,
-                        width: (mi.rc_work.right - mi.rc_work.left) as f32 / scale,
-                        height: (mi.rc_work.bottom - mi.rc_work.top) as f32 / scale,
+                        x: mi.rc_work.left as f32,
+                        y: mi.rc_work.top as f32,
+                        width: (mi.rc_work.right - mi.rc_work.left) as f32,
+                        height: (mi.rc_work.bottom - mi.rc_work.top) as f32,
                         scale,
                     });
                 }
@@ -823,6 +1019,237 @@ mod native {
         found
     }
 
+    /// Finds the visible detached `"Video"` viewport `HWND` on the current UI thread without
+    /// heap allocations.
+    #[must_use]
+    pub fn find_detached_video_hwnd(main_hwnd: isize) -> isize {
+        struct Search {
+            main_hwnd: isize,
+            found: isize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+            const VIDEO_TITLE: [u16; 5] = [
+                b'V' as u16,
+                b'i' as u16,
+                b'd' as u16,
+                b'e' as u16,
+                b'o' as u16,
+            ];
+            let ctx_ptr = lparam as *mut Search;
+            if ctx_ptr.is_null() {
+                return 1;
+            }
+            // SAFETY: `hwnd` is supplied by `EnumThreadWindows` and `ctx_ptr` points to live `Search`.
+            unsafe {
+                let ctx = &mut *ctx_ptr;
+                if hwnd != ctx.main_hwnd && IsWindowVisible(hwnd) != 0 {
+                    let mut buf = [0u16; 16];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), 16);
+                    if len == 5 && buf[..5] == VIDEO_TITLE {
+                        ctx.found = hwnd;
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+
+        let mut search = Search {
+            main_hwnd,
+            found: 0,
+        };
+        // SAFETY: `GetCurrentThreadId` has no preconditions, and `&raw mut search` remains valid
+        // for the synchronous duration of `EnumThreadWindows`.
+        unsafe {
+            EnumThreadWindows(
+                GetCurrentThreadId(),
+                Some(enum_proc),
+                (&raw mut search) as isize,
+            );
+        }
+        search.found
+    }
+
+    /// Returns `true` when `hwnd` is currently minimized (`IsIconic`).
+    #[must_use]
+    pub fn is_window_iconic(hwnd: isize) -> bool {
+        // SAFETY: `IsIconic` safely returns 0 on null/invalid handles.
+        hwnd != 0 && unsafe { IsIconic(hwnd) } != 0
+    }
+
+    /// Returns the monitor DPI scale factor (`>= 1.0`) for `hwnd`.
+    #[must_use]
+    pub fn window_dpi_scale(hwnd: isize) -> f32 {
+        if hwnd == 0 {
+            return 1.0;
+        }
+        // SAFETY: `GetDpiForWindow` returns the DPI for `hwnd` (or 0 if invalid).
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        dpi as f32 / 96.0
+    }
+
+    /// Captures `(outer_x_px, outer_y_px, client_w_px, client_h_px, maximized, minimized)` in
+    /// physical virtual-screen pixels directly from `hwnd`.
+    #[must_use]
+    pub fn capture_window_physical_geometry(
+        hwnd: isize,
+    ) -> Option<(f32, f32, f32, f32, bool, bool)> {
+        if hwnd == 0 {
+            return None;
+        }
+        let mut outer = Rect::default();
+        let mut client = Rect::default();
+        // SAFETY: `hwnd` is checked non-zero and `outer`/`client` are stack-allocated out structs.
+        let (minimized, maximized, ok) = unsafe {
+            let min = IsIconic(hwnd) != 0;
+            let max = IsZoomed(hwnd) != 0;
+            let ok = GetWindowRect(hwnd, &raw mut outer) != 0
+                && GetClientRect(hwnd, &raw mut client) != 0;
+            (min, max, ok)
+        };
+        if !ok {
+            return None;
+        }
+        Some((
+            outer.left as f32,
+            outer.top as f32,
+            (client.right - client.left) as f32,
+            (client.bottom - client.top) as f32,
+            maximized,
+            minimized,
+        ))
+    }
+
+    fn measure_borderless_top_frame_deltas(hwnd: isize) -> (i32, i32) {
+        let mut outer = Rect::default();
+        let mut client = Rect::default();
+        // SAFETY: `hwnd` is a valid window handle and `outer`/`client` are writable stack locals.
+        let ok = unsafe {
+            GetWindowRect(hwnd, &raw mut outer) != 0 && GetClientRect(hwnd, &raw mut client) != 0
+        };
+        if ok {
+            let fw = ((outer.right - outer.left) - (client.right - client.left)).max(0);
+            let fh = ((outer.bottom - outer.top) - (client.bottom - client.top)).max(0);
+            return (fw, fh);
+        }
+        // Fallback using DPI-scaled style deltas with top borderless inset (`0`).
+        // SAFETY: `GetDpiForWindow`, `GetWindowLongPtrW`, and `AdjustWindowRectExForDpi` take
+        // valid stack pointers and `hwnd`.
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let style = u32::try_from(GetWindowLongPtrW(hwnd, GWL_STYLE).max(0))
+                .unwrap_or(WS_OVERLAPPEDWINDOW_U32);
+            let ex_style = u32::try_from(GetWindowLongPtrW(hwnd, GWL_EXSTYLE).max(0)).unwrap_or(0);
+            let mut rc = Rect::default();
+            if AdjustWindowRectExForDpi(&raw mut rc, style, 0, ex_style, dpi) != 0 {
+                return ((rc.right - rc.left).max(0), rc.bottom.max(0));
+            }
+        }
+        (0, 0)
+    }
+
+    /// Applies physical virtual-screen placement (`normal`, `initial_maximized`) on Frame 0 after
+    /// `install_caption_subclass` strips the ~31 px native titlebar, keeping exact `inner_rect`
+    /// height and placing windows on mixed-DPI secondary monitors without off-screen jumps.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn apply_initial_window_placement(
+        hwnd: isize,
+        normal: NormalWindowRect,
+        initial_maximized: bool,
+    ) {
+        if hwnd == 0 {
+            return;
+        }
+        let x_px = normal.x.round() as i32;
+        let y_px = normal.y.round() as i32;
+        let client_width_px = normal.width.round().max(320.0) as i32;
+        let client_height_px = normal.height.round().max(240.0) as i32;
+
+        // SAFETY: `IsZoomed` and `IsIconic` query valid `hwnd` state.
+        let is_zoomed = unsafe { IsZoomed(hwnd) } != 0;
+        let is_iconic = unsafe { IsIconic(hwnd) } != 0;
+        if is_iconic {
+            return;
+        }
+
+        if !initial_maximized && !is_zoomed {
+            // Move first so `hwnd` adopts the target monitor's DPI before measuring frame borders.
+            // SAFETY: Moves `hwnd` to `(x_px, y_px)` without altering size/activation/z-order.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    0,
+                    x_px,
+                    y_px,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let (frame_w, frame_h) = measure_borderless_top_frame_deltas(hwnd);
+            let outer_w = client_width_px.saturating_add(frame_w);
+            let outer_h = client_height_px.saturating_add(frame_h);
+            // SAFETY: Sets exact outer position and frame-adjusted size on `hwnd`.
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    0,
+                    x_px,
+                    y_px,
+                    outer_w,
+                    outer_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            return;
+        }
+
+        let mut primary_work = Rect::default();
+        // SAFETY: `SPI_GETWORKAREA` writes primary monitor work area into `primary_work`.
+        let primary_ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                (&raw mut primary_work).cast::<c_void>(),
+                0,
+            )
+        };
+        let (frame_w, frame_h) = measure_borderless_top_frame_deltas(hwnd);
+        let outer_w = client_width_px.saturating_add(frame_w);
+        let outer_h = client_height_px.saturating_add(frame_h);
+        if primary_ok != 0 {
+            let Ok(wp_len) = u32::try_from(std::mem::size_of::<WindowPlacement>()) else {
+                return;
+            };
+            let mut wp = WindowPlacement {
+                length: wp_len,
+                ..Default::default()
+            };
+            // SAFETY: `wp.length` is set to `size_of::<WindowPlacement>()`.
+            if unsafe { GetWindowPlacement(hwnd, &raw mut wp) } != 0 {
+                let left = x_px - primary_work.left;
+                let top = y_px - primary_work.top;
+                wp.rc_normal_position = Rect {
+                    left,
+                    top,
+                    right: left.saturating_add(outer_w),
+                    bottom: top.saturating_add(outer_h),
+                };
+                if initial_maximized {
+                    wp.show_cmd = SW_SHOWMAXIMIZED;
+                }
+                // SAFETY: `wp` is initialized with valid workspace coords for `hwnd`.
+                unsafe {
+                    let _ = SetWindowPlacement(hwnd, &raw const wp);
+                }
+            }
+        }
+        if initial_maximized {
+            sanitize_maximized_normal_placement(hwnd, normal);
+        }
+    }
+
     /// Ensures a maximized window's underlying `WINDOWPLACEMENT.rcNormalPosition` points to the
     /// sanitized centered normal rectangle instead of maximized screen coordinates.
     pub fn sanitize_maximized_normal_placement(hwnd: isize, normal: NormalWindowRect) {
@@ -870,14 +1297,13 @@ mod native {
         if !polluted {
             return;
         }
-        // SAFETY: `GetDpiForWindow` safely returns current window DPI (falls back to 96 if 0).
-        let scale = (unsafe { GetDpiForWindow(hwnd) }.max(96)) as f32 / 96.0;
+        // `normal` is already in physical pixels; pass scale 1.0 to avoid double-scaling on high-DPI.
         let (target_width, target_height) = compute_clamped_normal_size(
             work_width_px,
             work_height_px,
             normal.width,
             normal.height,
-            scale,
+            1.0,
         );
         let mut primary_work = Rect::default();
         // SAFETY: `SPI_GETWORKAREA` writes one initialized `Rect` into `primary_work`.
@@ -999,39 +1425,29 @@ mod native {
         msg: u32,
         wparam: usize,
         lparam: isize,
+        uid_subclass: usize,
+        _dw_ref_data: usize,
     ) -> isize {
-        let prev = subclassed_wndprocs()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&hwnd)
-            .copied()
-            .unwrap_or(0);
         if msg == WM_NCDESTROY {
-            if prev != 0 {
-                // SAFETY: Restores original wndproc before forwarding `WM_NCDESTROY`.
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev);
-                }
-            }
-            let remaining = {
-                let mut map = subclassed_wndprocs()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let _ = map.remove(&hwnd);
-                map.len()
-            };
-            if remaining == 0 {
+            // SAFETY: `comctl32` requires subclass callbacks to remove themselves on `WM_NCDESTROY`
+            // and forward via `DefSubclassProc` so outer/inner subclasses tear down cleanly.
+            let removed =
+                unsafe { RemoveWindowSubclass(hwnd, caption_subclass_proc, uid_subclass) };
+            if removed != 0 && ACTIVE_SUBCLASS_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
                 MODAL_CAPTION_BLOCKED.store(false, Ordering::Release);
                 reset_fast_play_on_destroy();
             }
-        } else if msg == WM_NCCALCSIZE && wparam != 0 {
+            // SAFETY: Forwards `WM_NCDESTROY` down the `comctl32` subclass chain.
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_NCCALCSIZE && wparam != 0 {
             // SAFETY: `IsIconic` queries minimized state of `hwnd`.
-            if prev != 0 && unsafe { IsIconic(hwnd) } == 0 {
+            if unsafe { IsIconic(hwnd) } == 0 {
                 let nccsp = lparam as *mut NcCalcSizeParams;
                 // SAFETY: Win32 guarantees `lparam` points to `NCCALCSIZE_PARAMS` when `wparam != 0`.
                 let orig_top = unsafe { (*nccsp).rgrc[0].top };
-                // SAFETY: Let `DefWindowProcW` compute exact DPI-aware left/right/bottom borders.
-                let ret = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
+                // SAFETY: Let `DefSubclassProc` compute exact DPI-aware left/right/bottom borders.
+                let ret = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
                 // SAFETY: `hwnd` is valid; `nccsp` remains valid for the duration of `WM_NCCALCSIZE`.
                 unsafe {
                     (*nccsp).rgrc[0].top = if IsZoomed(hwnd) != 0 {
@@ -1072,14 +1488,12 @@ mod native {
                     return hit;
                 }
             }
-            if prev != 0 {
-                // SAFETY: Forwards hit-test outside custom caption strip to original wndproc.
-                let hit = unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) };
-                if blocked && is_blocked_caption_hit(hit) {
-                    return super::HTNOWHERE;
-                }
-                return hit;
+            // SAFETY: Forwards hit-test outside custom caption strip through `DefSubclassProc`.
+            let hit = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if blocked && is_blocked_caption_hit(hit) {
+                return super::HTNOWHERE;
             }
+            return hit;
         } else if msg == WM_LBUTTONDOWN {
             handle_fast_play_lbuttondown(lparam);
         } else if MODAL_CAPTION_BLOCKED.load(Ordering::Acquire) {
@@ -1103,41 +1517,35 @@ mod native {
                 _ => {}
             }
         }
-        if prev != 0 {
-            // SAFETY: Forwards unhandled messages to the original winit window procedure.
-            unsafe { CallWindowProcW(prev, hwnd, msg, wparam, lparam) }
-        } else {
-            0
-        }
+        // SAFETY: Forwards unhandled messages through `DefSubclassProc`.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
 
-    /// Installs the Win32 caption-button subclass once per `hwnd` (`I-19` per-HWND map) and
-    /// extends the DWM frame 1 px into the top client edge so Windows 11 rounded corners and drop
-    /// shadow remain intact.
+    /// Installs the `comctl32` Win32 caption-button subclass once per `hwnd` and extends the DWM
+    /// frame 1 px into the top client edge so Windows 11 rounded corners and drop shadow remain
+    /// intact without locking a `Mutex` on every message.
     pub fn install_caption_subclass(hwnd: isize) {
         if hwnd == 0 {
             return;
         }
+        let mut ref_data = 0usize;
+        // SAFETY: Checks whether `(caption_subclass_proc, CAPTION_SUBCLASS_ID)` is already attached.
+        if unsafe {
+            GetWindowSubclass(
+                hwnd,
+                caption_subclass_proc,
+                CAPTION_SUBCLASS_ID,
+                &raw mut ref_data,
+            )
+        } != 0
         {
-            let map = subclassed_wndprocs()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if map.contains_key(&hwnd) {
-                return;
-            }
+            return;
         }
-        let proc_ptr = caption_subclass_proc as *const () as usize;
-        #[allow(clippy::cast_possible_wrap)]
-        let new_proc = proc_ptr as isize;
-        // SAFETY: Called on the UI thread owning `hwnd`; stores original wndproc per HWND.
-        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc) };
-        if prev != 0 && prev != new_proc {
-            {
-                let mut map = subclassed_wndprocs()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let _ = map.insert(hwnd, prev);
-            }
+        // SAFETY: Called on the UI thread owning `hwnd`; attaches `comctl32` subclass safely.
+        let installed =
+            unsafe { SetWindowSubclass(hwnd, caption_subclass_proc, CAPTION_SUBCLASS_ID, 0) };
+        if installed != 0 {
+            ACTIVE_SUBCLASS_COUNT.fetch_add(1, Ordering::AcqRel);
             let margins = Margins {
                 cx_left_width: 0,
                 cx_right_width: 0,
@@ -1158,6 +1566,20 @@ mod native {
                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+        }
+    }
+
+    /// Detaches the `comctl32` Win32 caption subclass from `hwnd` if currently installed.
+    pub fn remove_caption_subclass(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        // SAFETY: Removes only our `(caption_subclass_proc, CAPTION_SUBCLASS_ID)` entry safely.
+        let removed =
+            unsafe { RemoveWindowSubclass(hwnd, caption_subclass_proc, CAPTION_SUBCLASS_ID) };
+        if removed != 0 && ACTIVE_SUBCLASS_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
+            MODAL_CAPTION_BLOCKED.store(false, Ordering::Release);
+            reset_fast_play_on_destroy();
         }
     }
 
@@ -1246,13 +1668,307 @@ mod native {
             }
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn read_embedded_manifest() -> Option<String> {
+        const CREATEPROCESS_MANIFEST_RESOURCE_ID: usize = 1;
+        const RT_MANIFEST: usize = 24;
+        // SAFETY: Queries the current module's embedded `RT_MANIFEST` resource (#1).
+        unsafe {
+            let hmod = GetModuleHandleW(std::ptr::null());
+            let hrsrc = FindResourceW(
+                hmod,
+                CREATEPROCESS_MANIFEST_RESOURCE_ID as *const u16,
+                RT_MANIFEST as *const u16,
+            );
+            if hrsrc == 0 {
+                return None;
+            }
+            let hdata = LoadResource(hmod, hrsrc);
+            if hdata == 0 {
+                return None;
+            }
+            let size = SizeofResource(hmod, hrsrc) as usize;
+            let ptr = LockResource(hdata);
+            if ptr.is_null() || size == 0 {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), size);
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_subclass_count() -> usize {
+        ACTIVE_SUBCLASS_COUNT.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_nested_subclass_and_height_tests() {
+        test_helpers::run_all();
+    }
+
+    #[cfg(test)]
+    mod test_helpers {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        #[repr(C)]
+        struct WndClassExW {
+            cb_size: u32,
+            style: u32,
+            lpfn_wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
+            cb_cls_extra: i32,
+            cb_wnd_extra: i32,
+            h_instance: isize,
+            h_icon: isize,
+            h_cursor: isize,
+            hbr_background: isize,
+            lpsz_menu_name: *const u16,
+            lpsz_class_name: *const u16,
+            h_icon_sm: isize,
+        }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+            fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+            fn CreateWindowExW(
+                dw_ex_style: u32,
+                lp_class_name: *const u16,
+                lp_window_name: *const u16,
+                dw_style: u32,
+                x: i32,
+                y: i32,
+                n_width: i32,
+                n_height: i32,
+                hwnd_parent: isize,
+                h_menu: isize,
+                h_instance: isize,
+                lp_param: *const c_void,
+            ) -> isize;
+            fn DestroyWindow(hwnd: isize) -> i32;
+        }
+
+        unsafe extern "system" fn base_wnd_proc(
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            // SAFETY: Delegates all messages to `DefWindowProcW`.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        unsafe extern "system" fn extra_subclass_proc(
+            hwnd: isize,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+            uid_subclass: usize,
+            dw_ref_data: usize,
+        ) -> isize {
+            if msg == WM_NCDESTROY {
+                let counter = dw_ref_data as *const AtomicUsize;
+                if !counter.is_null() {
+                    // SAFETY: `counter` points to stack-pinned `AtomicUsize` valid until after `DestroyWindow`.
+                    unsafe {
+                        (*counter).fetch_add(1, Ordering::Relaxed);
+                        let _ = RemoveWindowSubclass(hwnd, extra_subclass_proc, uid_subclass);
+                    }
+                }
+            }
+            // SAFETY: Forwards all messages along `comctl32` subclass chain.
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+
+        fn register_test_class(class_name: &[u16]) {
+            // SAFETY: Registers a test window class once in this process.
+            unsafe {
+                let hinst = GetModuleHandleW(std::ptr::null());
+                let wcx = WndClassExW {
+                    cb_size: u32::try_from(std::mem::size_of::<WndClassExW>()).unwrap_or(0),
+                    style: 0,
+                    lpfn_wnd_proc: Some(base_wnd_proc),
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinst,
+                    h_icon: 0,
+                    h_cursor: 0,
+                    hbr_background: 0,
+                    lpsz_menu_name: std::ptr::null(),
+                    lpsz_class_name: class_name.as_ptr(),
+                    h_icon_sm: 0,
+                };
+                let _ = RegisterClassExW(&raw const wcx);
+            }
+        }
+
+        fn test_nested_subclass_teardown(class_name: &[u16], title: &[u16]) {
+            let baseline_count = active_subclass_count();
+            let outer_destroyed = AtomicUsize::new(0);
+            let inner_destroyed = AtomicUsize::new(0);
+
+            // SAFETY: Creates a hidden test window (no WS_VISIBLE) and tests `comctl32` subclass chain.
+            let hwnd = unsafe {
+                let hinst = GetModuleHandleW(std::ptr::null());
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_OVERLAPPEDWINDOW_U32,
+                    100,
+                    100,
+                    960,
+                    700,
+                    0,
+                    0,
+                    hinst,
+                    std::ptr::null(),
+                )
+            };
+            assert_ne!(hwnd, 0, "CreateWindowExW test window must succeed");
+            // SAFETY: Attaches outer and inner test subclasses around `install_caption_subclass`.
+            unsafe {
+                assert_ne!(
+                    SetWindowSubclass(
+                        hwnd,
+                        extra_subclass_proc,
+                        1,
+                        (&raw const outer_destroyed) as usize,
+                    ),
+                    0
+                );
+            }
+            install_caption_subclass(hwnd);
+            // SAFETY: Attaches inner subclass after caption subclass.
+            unsafe {
+                assert_ne!(
+                    SetWindowSubclass(
+                        hwnd,
+                        extra_subclass_proc,
+                        2,
+                        (&raw const inner_destroyed) as usize,
+                    ),
+                    0
+                );
+            }
+            assert_eq!(active_subclass_count(), baseline_count + 1);
+            // SAFETY: Destroying `hwnd` must invoke WM_NCDESTROY on inner, caption, and outer subclasses.
+            unsafe {
+                assert_ne!(DestroyWindow(hwnd), 0);
+            }
+            assert_eq!(outer_destroyed.load(Ordering::Relaxed), 1);
+            assert_eq!(inner_destroyed.load(Ordering::Relaxed), 1);
+            assert_eq!(active_subclass_count(), baseline_count);
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        fn test_two_round_height_preservation(class_name: &[u16], title: &[u16]) {
+            for (start_w, start_h, expected_x, expected_y) in [
+                (960.0_f32, 700.0_f32, 80.0_f32, 40.0_f32),
+                (960.0_f32, 1032.0_f32, -7.0_f32, 0.0_f32),
+            ] {
+                let mut normal = NormalWindowRect {
+                    x: expected_x,
+                    y: expected_y,
+                    width: start_w,
+                    height: start_h,
+                };
+                let work = WorkArea {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1032.0,
+                    scale: 1.0,
+                };
+                for round in 0..2 {
+                    let (init_outer_w, init_outer_h) = unsafe {
+                        let mut rc = Rect {
+                            left: 0,
+                            top: 0,
+                            right: normal.width.round() as i32,
+                            bottom: normal.height.round() as i32,
+                        };
+                        let dpi = GetDpiForSystem().max(96);
+                        let _ = AdjustWindowRectExForDpi(
+                            &raw mut rc,
+                            WS_OVERLAPPEDWINDOW_U32,
+                            0,
+                            0,
+                            dpi,
+                        );
+                        (rc.right - rc.left, rc.bottom - rc.top)
+                    };
+                    // SAFETY: Hidden test window simulating restart round.
+                    let h = unsafe {
+                        let hinst = GetModuleHandleW(std::ptr::null());
+                        CreateWindowExW(
+                            0,
+                            class_name.as_ptr(),
+                            title.as_ptr(),
+                            WS_OVERLAPPEDWINDOW_U32,
+                            normal.x.round() as i32,
+                            normal.y.round() as i32,
+                            init_outer_w,
+                            init_outer_h,
+                            0,
+                            0,
+                            hinst,
+                            std::ptr::null(),
+                        )
+                    };
+                    assert_ne!(h, 0);
+                    install_caption_subclass(h);
+                    apply_initial_window_placement(h, normal, false);
+                    let (ox, oy, cw, ch, _, _) =
+                        capture_window_physical_geometry(h).expect("capture physical geometry");
+                    assert!(
+                        (ch - start_h).abs() <= 1.0 && (cw - start_w).abs() <= 1.0,
+                        "round {round}: expected exact client size {start_w}x{start_h} without +31px growth, got {cw}x{ch}"
+                    );
+                    let prefs = super::super::UiStatePrefs {
+                        window_x: Some(ox),
+                        window_y: Some(oy),
+                        window_width: Some(cw),
+                        window_height: Some(ch),
+                        window_maximized: false,
+                        ..super::super::UiStatePrefs::default()
+                    };
+                    assert!(
+                        !super::super::is_polluted_geometry_on_monitors(&prefs, &[work], work),
+                        "round {round}: captured placement ({ox}, {oy}, {cw}x{ch}) must remain unpolluted"
+                    );
+                    normal.x = ox;
+                    normal.y = oy;
+                    normal.width = cw;
+                    normal.height = ch;
+                    // SAFETY: Clean up hidden test window.
+                    unsafe {
+                        let _ = DestroyWindow(h);
+                    }
+                }
+            }
+        }
+
+        pub(super) fn run_all() {
+            let class_name = to_wide_null("HlouisW14TestWindowClass");
+            let title = to_wide_null("HlouisW14Test");
+            register_test_class(&class_name);
+            test_nested_subclass_teardown(&class_name, &title);
+            test_two_round_height_preservation(&class_name, &title);
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use native::{
-    all_monitor_work_areas, find_main_hwnd, install_caption_subclass, is_window_maximized,
-    minimize_window, primary_work_area, sanitize_maximized_normal_placement, set_fast_play_control,
-    sync_fast_play_target, sync_modal_caption_state, toggle_maximize_restore,
+    all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
+    capture_window_physical_geometry, find_detached_video_hwnd, find_main_hwnd,
+    harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
+    minimize_window, primary_work_area, remove_caption_subclass, set_fast_play_control,
+    show_crash_recovery_message_box, sync_fast_play_target, sync_modal_caption_state,
+    toggle_maximize_restore, window_dpi_scale,
 };
 
 #[cfg(not(windows))]
@@ -1273,15 +1989,61 @@ mod stub {
 
     /// No-op on non-Windows hosts.
     #[must_use]
+    pub const fn harden_dll_search_order() -> bool {
+        true
+    }
+
+    /// No-op on non-Windows hosts.
+    pub const fn attach_parent_console_if_present() {}
+
+    /// No-op on non-Windows hosts.
+    pub const fn show_crash_recovery_message_box(_hwnd: isize, _title: &str, _body: &str) {}
+
+    /// No-op on non-Windows hosts.
+    #[must_use]
     pub const fn find_main_hwnd() -> isize {
         0
     }
 
     /// No-op on non-Windows hosts.
-    pub const fn sanitize_maximized_normal_placement(_hwnd: isize, _normal: NormalWindowRect) {}
+    #[must_use]
+    pub const fn find_detached_video_hwnd(_main_hwnd: isize) -> isize {
+        0
+    }
+
+    /// No-op on non-Windows hosts.
+    #[must_use]
+    pub const fn is_window_iconic(_hwnd: isize) -> bool {
+        false
+    }
+
+    /// No-op on non-Windows hosts.
+    #[must_use]
+    pub const fn window_dpi_scale(_hwnd: isize) -> f32 {
+        1.0
+    }
+
+    /// No-op on non-Windows hosts.
+    #[must_use]
+    pub const fn capture_window_physical_geometry(
+        _hwnd: isize,
+    ) -> Option<(f32, f32, f32, f32, bool, bool)> {
+        None
+    }
+
+    /// No-op on non-Windows hosts.
+    pub const fn apply_initial_window_placement(
+        _hwnd: isize,
+        _normal: NormalWindowRect,
+        _initial_maximized: bool,
+    ) {
+    }
 
     /// No-op on non-Windows hosts.
     pub const fn install_caption_subclass(_hwnd: isize) {}
+
+    /// No-op on non-Windows hosts.
+    pub const fn remove_caption_subclass(_hwnd: isize) {}
 
     /// No-op on non-Windows hosts.
     #[must_use]
@@ -1307,9 +2069,12 @@ mod stub {
 
 #[cfg(not(windows))]
 pub use stub::{
-    all_monitor_work_areas, find_main_hwnd, install_caption_subclass, is_window_maximized,
-    minimize_window, primary_work_area, sanitize_maximized_normal_placement, set_fast_play_control,
-    sync_fast_play_target, sync_modal_caption_state, toggle_maximize_restore,
+    all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
+    capture_window_physical_geometry, find_detached_video_hwnd, find_main_hwnd,
+    harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
+    minimize_window, primary_work_area, remove_caption_subclass, set_fast_play_control,
+    show_crash_recovery_message_box, sync_fast_play_target, sync_modal_caption_state,
+    toggle_maximize_restore, window_dpi_scale,
 };
 
 #[cfg(test)]
@@ -1768,5 +2533,110 @@ mod tests {
         assert_eq!(placed.bottom, 840);
 
         native::assert_monitor_queries_restore_thread_dpi_awareness();
+    }
+
+    #[test]
+    fn w14_mixed_dpi_1_0_and_2_0_monitors_preserve_physical_coordinates() {
+        // Case 1: Primary 4K@200% (0..3840 x 0..2080) + Secondary 1080p@100% right (3840..5760 x 0..1040).
+        let mon_4k = WorkArea {
+            x: 0.0,
+            y: 0.0,
+            width: 3840.0,
+            height: 2080.0,
+            scale: 2.0,
+        };
+        let mon_1080p = WorkArea {
+            x: 3840.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1040.0,
+            scale: 1.0,
+        };
+        let monitors = [mon_4k, mon_1080p];
+        let mut prefs_on_1080p = UiStatePrefs {
+            window_x: Some(4000.0),
+            window_y: Some(100.0),
+            window_width: Some(1280.0),
+            window_height: Some(720.0),
+            window_maximized: false,
+            ..UiStatePrefs::default()
+        };
+        assert!(!is_polluted_geometry_on_monitors(
+            &prefs_on_1080p,
+            &monitors,
+            mon_4k
+        ));
+        let kept = sanitize_loaded_geometry_on_monitors(&mut prefs_on_1080p, &monitors, mon_4k);
+        assert_eq!(kept.x, 4000.0);
+        assert_eq!(kept.y, 100.0);
+        assert_eq!(kept.width, 1280.0);
+        assert_eq!(kept.height, 720.0);
+
+        // Case 2: Primary 1080p@100% (0..1920 x 0..1040) + Secondary 4K@200% (1920..5760 x 0..2080),
+        // including Win+Left snapped normal window with 14px DWM border (`2.0 * 7px`).
+        let monitors_rev = [
+            WorkArea {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1040.0,
+                scale: 1.0,
+            },
+            WorkArea {
+                x: 1920.0,
+                y: 0.0,
+                width: 3840.0,
+                height: 2080.0,
+                scale: 2.0,
+            },
+        ];
+        let mut snapped_on_4k = UiStatePrefs {
+            window_x: Some(1920.0 - 14.0),
+            window_y: Some(0.0),
+            window_width: Some(1920.0),
+            window_height: Some(2080.0),
+            window_maximized: false,
+            ..UiStatePrefs::default()
+        };
+        assert!(!is_polluted_geometry_on_monitors(
+            &snapped_on_4k,
+            &monitors_rev,
+            monitors_rev[0]
+        ));
+        let kept_4k = sanitize_loaded_geometry_on_monitors(
+            &mut snapped_on_4k,
+            &monitors_rev,
+            monitors_rev[0],
+        );
+        assert_eq!(kept_4k.x, 1906.0);
+        assert_eq!(kept_4k.height, 2080.0);
+
+        // Fallback on 4K@200% centers comfortably inside 4K bounds (`~2720x1640`).
+        let centered_4k = centered_normal_rect_physical(mon_4k);
+        assert!(centered_4k.width > 1920.0 && centered_4k.width <= mon_4k.width * 0.84 + 1.0);
+        assert!(centered_4k.height > 1080.0 && centered_4k.height <= mon_4k.height * 0.84 + 1.0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w14_dll_hardening_manifest_nested_subclass_and_height_preservation() {
+        assert!(
+            harden_dll_search_order(),
+            "DLL search order hardening must succeed on Windows"
+        );
+        // `shcore.dll` System32 pinned load via `LoadLibraryExW` works after hardening.
+        assert_ne!(all_monitor_work_areas(), []);
+
+        let manifest = native::read_embedded_manifest()
+            .expect("hlouis-sub-edit binary must embed Windows application manifest");
+        assert!(
+            manifest.contains("longPathAware") && manifest.contains(">true</longPathAware>"),
+            "unexpected embedded manifest: {manifest}"
+        );
+        assert!(manifest.contains("PerMonitorV2"));
+        assert!(manifest.contains("{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"));
+        assert!(manifest.contains("asInvoker"));
+
+        native::run_nested_subclass_and_height_tests();
     }
 }
