@@ -682,23 +682,16 @@ fn push_change_end(
 ///
 /// # Errors
 /// Returns [`FrameToolsError::MissingEventsSection`] if `[Events]` is absent.
+/// Adaptive-hybrid multi-pass line recombination:
+/// - Fast zero-hash inline pass for normal sparse scripts (breaks immediately at `cand.start > cur.end`).
+/// - Automatically switches to `O(N)` indexed `(meta, text)` chaining (`IdentityU64Hasher`) if
+///   `overlap_probes > 8` indicates dense overlapping lines.
 #[allow(clippy::too_many_lines)]
 pub fn recombine_lines(
     script: &ScriptFile,
     selected: &[usize],
 ) -> Result<EditCommand, FrameToolsError> {
-    enum WorkOrigin {
-        Existing(usize),
-        Inserted(usize),
-    }
-    struct WorkItem {
-        origin: WorkOrigin,
-        ev: AssEvent,
-    }
-    enum Structural {
-        Insert(usize, AssEvent),
-        Delete(usize, AssEvent),
-    }
+    const DENSE_OVERLAP_THRESHOLD: usize = 8;
 
     let sec = script
         .events_section()
@@ -718,166 +711,192 @@ pub fn recombine_lines(
     // Sort by start time (then end time, then original index) to match Aegisub's sort order.
     idxs.sort_by_key(|&i| (evs[i].start(), evs[i].end(), i));
 
-    let mut work: Vec<Option<WorkItem>> = idxs
+    let mut work: Vec<Option<RecombineWorkItem>> = idxs
         .iter()
         .map(|&i| {
-            Some(WorkItem {
-                origin: WorkOrigin::Existing(i),
+            Some(RecombineWorkItem {
+                origin: RecombineOrigin::Existing(i),
                 ev: evs[i].clone(),
             })
         })
         .collect();
-    let mut coalesced: Vec<Option<WorkItem>> = Vec::with_capacity(work.len());
-    let mut next_work: Vec<Option<WorkItem>> = Vec::with_capacity(work.len());
-    let mut buckets: std::collections::HashMap<u64, usize> =
-        std::collections::HashMap::with_capacity(work.len());
-    let mut prev_same_hash: Vec<usize> = Vec::with_capacity(work.len());
+    let mut next_work: Vec<Option<RecombineWorkItem>> = Vec::with_capacity(work.len());
+    let mut coalesced: Vec<Option<RecombineWorkItem>> = Vec::new();
+    let mut buckets: RecombineBuckets = RecombineBuckets::default();
+    let mut prev_same_hash: Vec<usize> = Vec::new();
     let mut deleted: Vec<(usize, AssEvent)> = Vec::new();
+    let mut dense_mode = false;
 
-    // Fixed-point multi-pass recombination (O(N) per pass via indexed chaining + double-buffering).
     let max_passes = work.len();
     for _pass in 0..max_passes {
         let mut changed = false;
-        coalesced.clear();
-        buckets.clear();
-        prev_same_hash.clear();
+        next_work.clear();
 
-        // 1. O(N) coalesce chains of identical touching/overlapping lines keyed by (meta, text).
-        for item in work.drain(..).flatten() {
-            let h = hash_event_merge_key(&item.ev);
-            let mut matched_idx = None;
-            let mut cur_bucket = buckets.get(&h).copied();
-            while let Some(idx) = cur_bucket {
-                if let Some(Some(target)) = coalesced.get(idx)
-                    && same_meta(&target.ev, &item.ev)
-                    && target.ev.text() == item.ev.text()
-                {
-                    matched_idx = Some(idx);
+        if !dense_mode {
+            let len = work.len();
+            let mut i = 0usize;
+            while i < len {
+                let Some(mut cur) = work[i].take() else {
+                    i += 1;
+                    continue;
+                };
+
+                let mut j = i + 1;
+                let mut next_live: Option<usize> = None;
+                let mut overlap_probes = 0usize;
+                let mut switch_dense = false;
+                while j < len {
+                    let Some(ref cand) = work[j] else {
+                        j += 1;
+                        continue;
+                    };
+                    if cand.ev.start() > cur.ev.end() {
+                        if next_live.is_none() {
+                            next_live = Some(j);
+                        }
+                        break;
+                    }
+                    let can_merge = same_meta(&cur.ev, &cand.ev)
+                        && cur.ev.text() == cand.ev.text()
+                        && cand.ev.end() >= cur.ev.start();
+                    if can_merge {
+                        if let Some(removed) = work[j].take() {
+                            let a_start = cur.ev.start().min(removed.ev.start());
+                            let a_end = cur.ev.end().max(removed.ev.end());
+                            cur.ev.set_start(a_start);
+                            cur.ev.set_end(a_end);
+                            if let RecombineOrigin::Existing(orig_idx) = removed.origin {
+                                deleted.push((orig_idx, evs[orig_idx].clone()));
+                            }
+                            changed = true;
+                        }
+                    } else {
+                        if next_live.is_none() {
+                            next_live = Some(j);
+                        }
+                        if cand.ev.end() >= cur.ev.start() {
+                            overlap_probes += 1;
+                            if overlap_probes > DENSE_OVERLAP_THRESHOLD {
+                                switch_dense = true;
+                                break;
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+
+                if switch_dense {
+                    work[i] = Some(cur);
+                    dense_mode = true;
                     break;
                 }
-                cur_bucket = prev_same_hash
-                    .get(idx)
-                    .copied()
-                    .filter(|&p| p != usize::MAX);
+
+                let mut k_idx = next_live;
+                if k_idx.is_none() {
+                    let mut scan = j;
+                    while scan < len {
+                        if work[scan].is_some() {
+                            k_idx = Some(scan);
+                            break;
+                        }
+                        scan += 1;
+                    }
+                }
+
+                if let Some(k) = k_idx
+                    && let Some(ref mut nxt) = work[k]
+                {
+                    let mut mid_item = None;
+                    if try_split_overlap_pair(&mut cur, nxt, &mut mid_item) {
+                        next_work.push(Some(cur));
+                        if let Some(mid) = mid_item {
+                            next_work.push(Some(mid));
+                        }
+                        changed = true;
+                        i = k;
+                        continue;
+                    }
+                }
+
+                next_work.push(Some(cur));
+                i += 1;
             }
-            if let Some(idx) = matched_idx
-                && let Some(Some(target)) = coalesced.get_mut(idx)
-                && item.ev.start() <= target.ev.end()
-                && item.ev.end() >= target.ev.start()
+        }
+
+        if dense_mode {
+            // O(N) indexed pass using identity u64 buckets over pre-mixed FxHash keys.
+            coalesced.clear();
+            buckets.clear();
+            prev_same_hash.clear();
+            if coalesced.capacity() < work.len() {
+                coalesced.reserve(work.len());
+                prev_same_hash.reserve(work.len());
+                buckets.reserve(work.len());
+            }
+
+            for item in next_work
+                .drain(..)
+                .flatten()
+                .chain(work.drain(..).flatten())
             {
-                let a_start = target.ev.start().min(item.ev.start());
-                let a_end = target.ev.end().max(item.ev.end());
-                target.ev.set_start(a_start);
-                target.ev.set_end(a_end);
-                if let WorkOrigin::Existing(orig_idx) = item.origin {
-                    deleted.push((orig_idx, evs[orig_idx].clone()));
+                let h = hash_event_merge_key(&item.ev);
+                let mut matched_idx = None;
+                let mut cur_bucket = buckets.get(&h).copied();
+                while let Some(idx) = cur_bucket {
+                    if let Some(Some(target)) = coalesced.get(idx)
+                        && item.ev.start() <= target.ev.end()
+                        && item.ev.end() >= target.ev.start()
+                        && same_meta(&target.ev, &item.ev)
+                        && target.ev.text() == item.ev.text()
+                    {
+                        matched_idx = Some(idx);
+                        break;
+                    }
+                    cur_bucket = prev_same_hash
+                        .get(idx)
+                        .copied()
+                        .filter(|&p| p != usize::MAX);
                 }
-                changed = true;
-                continue;
+                if let Some(idx) = matched_idx
+                    && let Some(Some(target)) = coalesced.get_mut(idx)
+                {
+                    let a_start = target.ev.start().min(item.ev.start());
+                    let a_end = target.ev.end().max(item.ev.end());
+                    target.ev.set_start(a_start);
+                    target.ev.set_end(a_end);
+                    if let RecombineOrigin::Existing(orig_idx) = item.origin {
+                        deleted.push((orig_idx, evs[orig_idx].clone()));
+                    }
+                    changed = true;
+                    continue;
+                }
+                let new_idx = coalesced.len();
+                let prev = buckets.insert(h, new_idx).unwrap_or(usize::MAX);
+                prev_same_hash.push(prev);
+                coalesced.push(Some(item));
             }
-            let new_idx = coalesced.len();
-            let prev = buckets.insert(h, new_idx).unwrap_or(usize::MAX);
-            prev_same_hash.push(prev);
-            coalesced.push(Some(item));
-        }
 
-        // 2. O(N) adjacent two-line split-overlap check on coalesced lines.
-        next_work.clear();
-        let len = coalesced.len();
-        for i in 0..len {
-            let Some(mut cur) = coalesced[i].take() else {
-                continue;
-            };
-            if let Some(Some(nxt)) = coalesced.get_mut(i + 1) {
-                let overlaps = !cur.ev.text().is_empty()
-                    && !nxt.ev.text().is_empty()
-                    && same_meta(&cur.ev, &nxt.ev)
-                    && nxt.ev.start() <= cur.ev.end()
-                    && nxt.ev.end() >= cur.ev.start();
-                if overlaps {
-                    let a_text = cur.ev.text().to_owned();
-                    let b_text = nxt.ev.text().to_owned();
-                    let comb_start = cur.ev.start().min(nxt.ev.start());
-                    let comb_end = cur.ev.end().max(nxt.ev.end());
-
-                    // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-                    if let Some(rest) = b_text.strip_prefix(a_text.as_str())
-                        && let Some(b_only) = rest.strip_prefix(r"\N")
-                        && !b_only.is_empty()
-                    {
-                        cur.ev.set_start(comb_start);
-                        cur.ev.set_end(comb_end);
-                        nxt.ev.set_text(b_only);
+            next_work.clear();
+            let len = coalesced.len();
+            for i in 0..len {
+                let Some(mut cur) = coalesced[i].take() else {
+                    continue;
+                };
+                if let Some(Some(nxt)) = coalesced.get_mut(i + 1) {
+                    let mut mid_item = None;
+                    if try_split_overlap_pair(&mut cur, nxt, &mut mid_item) {
                         next_work.push(Some(cur));
-                        changed = true;
-                        continue;
-                    }
-                    // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-                    if let Some(rest) = b_text.strip_suffix(a_text.as_str())
-                        && let Some(b_only) = rest.strip_suffix(r"\N")
-                        && !b_only.is_empty()
-                    {
-                        cur.ev.set_start(comb_start);
-                        cur.ev.set_end(comb_end);
-                        nxt.ev.set_text(b_only);
-                        next_work.push(Some(cur));
-                        changed = true;
-                        continue;
-                    }
-                    // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
-                    if let Some(rest) = a_text.strip_suffix(b_text.as_str())
-                        && let Some(a_only) = rest.strip_suffix(r"\N")
-                        && !a_only.is_empty()
-                    {
-                        cur.ev.set_text(a_only);
-                        nxt.ev.set_start(comb_start);
-                        nxt.ev.set_end(comb_end);
-                        next_work.push(Some(cur));
-                        changed = true;
-                        continue;
-                    }
-                    // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
-                    if let Some(rest) = a_text.strip_prefix(b_text.as_str())
-                        && let Some(a_only) = rest.strip_prefix(r"\N")
-                        && !a_only.is_empty()
-                    {
-                        cur.ev.set_text(a_only);
-                        nxt.ev.set_start(comb_start);
-                        nxt.ev.set_end(comb_end);
-                        next_work.push(Some(cur));
-                        changed = true;
-                        continue;
-                    }
-                    // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
-                    if let Some((a_first, a_second)) = a_text.split_once(r"\N")
-                        && let Some((b_first, b_second)) = b_text.split_once(r"\N")
-                        && a_second == b_first
-                        && !a_first.is_empty()
-                        && !a_second.is_empty()
-                        && !b_second.is_empty()
-                    {
-                        let mut mid_ev = cur.ev.clone();
-                        mid_ev.set_start(comb_start);
-                        mid_ev.set_end(comb_end);
-                        mid_ev.set_text(a_second);
-                        cur.ev.set_text(a_first);
-                        nxt.ev.set_text(b_second);
-                        let insert_anchor = match nxt.origin {
-                            WorkOrigin::Existing(idx) | WorkOrigin::Inserted(idx) => idx,
-                        };
-                        next_work.push(Some(cur));
-                        next_work.push(Some(WorkItem {
-                            origin: WorkOrigin::Inserted(insert_anchor),
-                            ev: mid_ev,
-                        }));
+                        if let Some(mid) = mid_item {
+                            next_work.push(Some(mid));
+                        }
                         changed = true;
                         continue;
                     }
                 }
+                next_work.push(Some(cur));
             }
-
-            next_work.push(Some(cur));
         }
+
         std::mem::swap(&mut work, &mut next_work);
         if !changed {
             break;
@@ -885,11 +904,11 @@ pub fn recombine_lines(
     }
 
     let mut mods = Vec::new();
-    let mut structural: Vec<Structural> = Vec::with_capacity(deleted.len() + work.len());
+    let mut structural: Vec<RecombineStructural> = Vec::with_capacity(deleted.len() + work.len());
 
     for item in work.into_iter().flatten() {
         match item.origin {
-            WorkOrigin::Existing(idx) => {
+            RecombineOrigin::Existing(idx) => {
                 if item.ev != *evs[idx] {
                     mods.push(EditCommand::ModifyEvent {
                         index: idx,
@@ -898,34 +917,159 @@ pub fn recombine_lines(
                     });
                 }
             }
-            WorkOrigin::Inserted(anchor_idx) => {
-                structural.push(Structural::Insert(anchor_idx, item.ev));
+            RecombineOrigin::Inserted(anchor_idx) => {
+                structural.push(RecombineStructural::Insert(anchor_idx, item.ev));
             }
         }
     }
     for (idx, ev) in deleted {
-        structural.push(Structural::Delete(idx, ev));
+        structural.push(RecombineStructural::Delete(idx, ev));
     }
 
     // Apply inserts and deletes in descending index order after modifications so indices remain
     // valid. When a Delete and an Insert target the same index, run Delete before Insert so the
     // Delete removes the original event rather than the newly inserted one.
     structural.sort_by_key(|s| match s {
-        Structural::Delete(i, _) => (std::cmp::Reverse(*i), 0u8),
-        Structural::Insert(i, _) => (std::cmp::Reverse(*i), 1u8),
+        RecombineStructural::Delete(i, _) => (std::cmp::Reverse(*i), 0u8),
+        RecombineStructural::Insert(i, _) => (std::cmp::Reverse(*i), 1u8),
     });
     for op in structural {
         match op {
-            Structural::Delete(index, event) => {
+            RecombineStructural::Delete(index, event) => {
                 mods.push(EditCommand::DeleteEvent { index, event });
             }
-            Structural::Insert(index, event) => {
+            RecombineStructural::Insert(index, event) => {
                 mods.push(EditCommand::InsertEvent { index, event });
             }
         }
     }
 
     Ok(EditCommand::Batch(mods))
+}
+
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl std::hash::Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3) ^ u64::from(b);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type RecombineBuckets =
+    std::collections::HashMap<u64, usize, std::hash::BuildHasherDefault<IdentityU64Hasher>>;
+
+enum RecombineOrigin {
+    Existing(usize),
+    Inserted(usize),
+}
+
+struct RecombineWorkItem {
+    origin: RecombineOrigin,
+    ev: AssEvent,
+}
+
+enum RecombineStructural {
+    Insert(usize, AssEvent),
+    Delete(usize, AssEvent),
+}
+
+#[inline]
+fn try_split_overlap_pair(
+    cur: &mut RecombineWorkItem,
+    nxt: &mut RecombineWorkItem,
+    mid_out: &mut Option<RecombineWorkItem>,
+) -> bool {
+    let overlaps = !cur.ev.text().is_empty()
+        && !nxt.ev.text().is_empty()
+        && same_meta(&cur.ev, &nxt.ev)
+        && nxt.ev.start() <= cur.ev.end()
+        && nxt.ev.end() >= cur.ev.start();
+    if !overlaps {
+        return false;
+    }
+    let a_text = cur.ev.text().to_owned();
+    let b_text = nxt.ev.text().to_owned();
+    let comb_start = cur.ev.start().min(nxt.ev.start());
+    let comb_end = cur.ev.end().max(nxt.ev.end());
+
+    // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
+    if let Some(rest) = b_text.strip_prefix(a_text.as_str())
+        && let Some(b_only) = rest.strip_prefix(r"\N")
+        && !b_only.is_empty()
+    {
+        cur.ev.set_start(comb_start);
+        cur.ev.set_end(comb_end);
+        nxt.ev.set_text(b_only);
+        return true;
+    }
+    // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
+    if let Some(rest) = b_text.strip_suffix(a_text.as_str())
+        && let Some(b_only) = rest.strip_suffix(r"\N")
+        && !b_only.is_empty()
+    {
+        cur.ev.set_start(comb_start);
+        cur.ev.set_end(comb_end);
+        nxt.ev.set_text(b_only);
+        return true;
+    }
+    // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
+    if let Some(rest) = a_text.strip_suffix(b_text.as_str())
+        && let Some(a_only) = rest.strip_suffix(r"\N")
+        && !a_only.is_empty()
+    {
+        cur.ev.set_text(a_only);
+        nxt.ev.set_start(comb_start);
+        nxt.ev.set_end(comb_end);
+        return true;
+    }
+    // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
+    if let Some(rest) = a_text.strip_prefix(b_text.as_str())
+        && let Some(a_only) = rest.strip_prefix(r"\N")
+        && !a_only.is_empty()
+    {
+        cur.ev.set_text(a_only);
+        nxt.ev.set_start(comb_start);
+        nxt.ev.set_end(comb_end);
+        return true;
+    }
+    // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
+    if let Some((a_first, a_second)) = a_text.split_once(r"\N")
+        && let Some((b_first, b_second)) = b_text.split_once(r"\N")
+        && a_second == b_first
+        && !a_first.is_empty()
+        && !a_second.is_empty()
+        && !b_second.is_empty()
+    {
+        let mut mid_ev = cur.ev.clone();
+        mid_ev.set_start(comb_start);
+        mid_ev.set_end(comb_end);
+        mid_ev.set_text(a_second);
+        cur.ev.set_text(a_first);
+        nxt.ev.set_text(b_second);
+        let insert_anchor = match nxt.origin {
+            RecombineOrigin::Existing(idx) | RecombineOrigin::Inserted(idx) => idx,
+        };
+        *mid_out = Some(RecombineWorkItem {
+            origin: RecombineOrigin::Inserted(insert_anchor),
+            ev: mid_ev,
+        });
+        return true;
+    }
+    false
 }
 
 #[inline]
@@ -952,6 +1096,9 @@ fn hash_event_merge_key(ev: &AssEvent) -> u64 {
     feed(ev.name().as_bytes());
     feed(ev.effect().as_bytes());
     feed(ev.text().as_bytes());
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
     h
 }
 

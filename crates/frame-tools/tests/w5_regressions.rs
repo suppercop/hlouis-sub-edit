@@ -129,3 +129,42 @@ fn w14_recombine_lines_overlapping_chains_and_split_merge() {
     );
     assert_eq!(split_evs[2].text(), "SplitC");
 }
+
+#[test]
+fn w14_recombine_lines_dense_overlap_2k_triggers_linear_chaining() {
+    let mut raw = String::with_capacity(2_000 * 64);
+    raw.push_str("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    // 2,000 events all overlapping 0:00:00.00..0:00:20.00: 1,950 distinct lines plus a 50-line identical chain.
+    for i in 0..1_950u32 {
+        let _ = writeln!(
+            raw,
+            "Dialogue: 0,0:00:00.00,0:00:20.00,Default,,0,0,0,,DenseSign_{i}"
+        );
+    }
+    for i in 0..50u32 {
+        let s = i * 40;
+        let e = s + 60;
+        let _ = writeln!(
+            raw,
+            "Dialogue: 0,0:{:02}:{:02}.{:02},0:{:02}:{:02}.{:02},Default,,0,0,0,,SharedDenseChain",
+            (s / 6000) % 60,
+            (s / 100) % 60,
+            s % 100,
+            (e / 6000) % 60,
+            (e / 100) % 60,
+            e % 100
+        );
+    }
+    let mut script = ass_core::parse_ass(&raw).value;
+    let sel: Vec<usize> = (0..script.events().count()).collect();
+    let cmd = recombine_lines(&script, &sel).expect("recombine dense");
+    cmd.apply(&mut script).expect("apply dense");
+    assert_eq!(script.events().count(), 1_951);
+    let shared: Vec<_> = script
+        .events()
+        .filter(|e| e.text() == "SharedDenseChain")
+        .collect();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].start().as_cs(), 0);
+    assert_eq!(shared[0].end().as_cs(), 2020);
+}
