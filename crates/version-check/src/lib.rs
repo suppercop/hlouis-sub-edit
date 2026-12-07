@@ -18,10 +18,27 @@ pub const RELEASES_API_URL: &str =
 
 const ALLOWED_RELEASE_URL_PREFIX: &[u8] = b"https://github.com/suppercop/hlouis-sub-edit/";
 
-#[inline]
+#[inline(always)]
+#[allow(clippy::inline_always)]
 fn is_valid_release_html_url(url: &str) -> bool {
-    let bytes = url.as_bytes();
-    bytes.starts_with(ALLOWED_RELEASE_URL_PREFIX) && !bytes.iter().any(|&b| b <= b' ' || b == 0x7f)
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LE_SPACE: u64 = 0x2121_2121_2121_2121;
+    const DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+    let Some(rest) = url.as_bytes().strip_prefix(ALLOWED_RELEASE_URL_PREFIX) else {
+        return false;
+    };
+    let (chunks, rem) = rest.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        let ctrl_or_space = w.wrapping_sub(LE_SPACE) & !w & HI;
+        let del = (w ^ DEL).wrapping_sub(LO) & !(w ^ DEL) & HI;
+        if (ctrl_or_space | del) != 0 {
+            return false;
+        }
+    }
+    !rem.iter().any(|&b| b <= b' ' || b == 0x7f)
 }
 
 /// Default network timeout for update checks.
@@ -253,6 +270,314 @@ struct GitHubReleaseDto {
     prerelease: bool,
 }
 
+#[derive(Clone, Copy)]
+struct FastReleaseSpans {
+    tag_name: (usize, usize),
+    name: Option<(usize, usize)>,
+    html_url: Option<(usize, usize)>,
+    body: Option<(usize, usize)>,
+    published_at: Option<(usize, usize)>,
+    draft: bool,
+    prerelease: bool,
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn skip_json_ws(b: &[u8], i: &mut usize) {
+    if let Some(&ch) = b.get(*i)
+        && ch <= b' '
+        && matches!(ch, b' ' | b'\t' | b'\r' | b'\n')
+    {
+        *i += 1;
+        while let Some(&c) = b.get(*i) {
+            if matches!(c, b' ' | b'\t' | b'\r' | b'\n') {
+                *i += 1;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+fn scan_plain_span(b: &[u8], i: &mut usize) -> Option<(usize, usize)> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const SP: u64 = 0x2020_2020_2020_2020;
+    const QT: u64 = 0x2222_2222_2222_2222;
+    const BS: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    if *b.get(*i)? != b'"' {
+        return None;
+    }
+    let start = *i + 1;
+    let rest = b.get(start..)?;
+    let mut pos = 0usize;
+    let (chunks, rem) = rest.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        let ctrl = w.wrapping_sub(SP) & !w & HI;
+        let q = (w ^ QT).wrapping_sub(LO) & !(w ^ QT) & HI;
+        let bs = (w ^ BS).wrapping_sub(LO) & !(w ^ BS) & HI;
+        let hit = ctrl | q | bs;
+        if hit != 0 {
+            let rel = pos + ((hit.trailing_zeros() as usize) >> 3);
+            if *rest.get(rel)? != b'"' {
+                return None;
+            }
+            let end = start + rel;
+            *i = end + 1;
+            return Some((start, end));
+        }
+        pos += 8;
+    }
+    for &ch in rem {
+        if ch == b'"' {
+            let end = start + pos;
+            *i = end + 1;
+            return Some((start, end));
+        }
+        if ch < 0x20 || ch == b'\\' {
+            return None;
+        }
+        pos += 1;
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum OptSpan {
+    Null,
+    Span(usize, usize),
+}
+
+impl OptSpan {
+    #[inline]
+    const fn into_option(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Null => None,
+            Self::Span(s, e) => Some((s, e)),
+        }
+    }
+}
+
+#[inline]
+fn parse_opt_plain_span(b: &[u8], i: &mut usize) -> Option<OptSpan> {
+    match b.get(*i).copied()? {
+        b'"' => scan_plain_span(b, i).map(|(s, e)| OptSpan::Span(s, e)),
+        b'n' if b.get(*i..*i + 4) == Some(b"null") => {
+            *i += 4;
+            Some(OptSpan::Null)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_json_bool(b: &[u8], i: &mut usize) -> Option<bool> {
+    if b.get(*i..*i + 4) == Some(b"true") {
+        *i += 4;
+        Some(true)
+    } else if b.get(*i..*i + 5) == Some(b"false") {
+        *i += 5;
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn skip_flat_unknown_value(b: &[u8], i: &mut usize) -> Option<()> {
+    match b.get(*i).copied()? {
+        b'"' => {
+            scan_plain_span(b, i)?;
+            Some(())
+        }
+        b'n' if b.get(*i..*i + 4) == Some(b"null") => {
+            *i += 4;
+            Some(())
+        }
+        b't' if b.get(*i..*i + 4) == Some(b"true") => {
+            *i += 4;
+            Some(())
+        }
+        b'f' if b.get(*i..*i + 5) == Some(b"false") => {
+            *i += 5;
+            Some(())
+        }
+        // Defer numbers, nested `{...}` / `[...]`, escapes, and malformed syntax to `serde_json`.
+        _ => None,
+    }
+}
+
+#[inline]
+fn mark_seen_once(seen_mask: &mut u8, bit: u8) -> Option<()> {
+    if (*seen_mask & bit) != 0 {
+        return None;
+    }
+    *seen_mask |= bit;
+    Some(())
+}
+
+/// Fast-path parser for flat, unescaped GitHub release JSON objects returning byte spans inside
+/// `raw` with zero heap allocations. Returns `None` on any escaped string, nested object/array,
+/// unknown number, duplicate key, or malformed input so `serde_json` handles it with identical
+/// semantics and error reporting.
+#[inline]
+fn try_parse_release_dto_fast(raw: &str) -> Option<FastReleaseSpans> {
+    const SEEN_TAG: u8 = 1 << 0;
+    const SEEN_NAME: u8 = 1 << 1;
+    const SEEN_HTML_URL: u8 = 1 << 2;
+    const SEEN_BODY: u8 = 1 << 3;
+    const SEEN_PUBLISHED_AT: u8 = 1 << 4;
+    const SEEN_DRAFT: u8 = 1 << 5;
+    const SEEN_PRERELEASE: u8 = 1 << 6;
+
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    skip_json_ws(b, &mut i);
+    if b.get(i).copied() != Some(b'{') {
+        return None;
+    }
+    i += 1;
+    skip_json_ws(b, &mut i);
+    if b.get(i).copied() == Some(b'}') {
+        return None;
+    }
+
+    let mut seen = 0u8;
+    let mut tag_name: Option<(usize, usize)> = None;
+    let mut name: Option<(usize, usize)> = None;
+    let mut html_url: Option<(usize, usize)> = None;
+    let mut body: Option<(usize, usize)> = None;
+    let mut published_at: Option<(usize, usize)> = None;
+    let mut draft = false;
+    let mut prerelease = false;
+
+    loop {
+        let (ks, ke) = scan_plain_span(b, &mut i)?;
+        let key = b.get(ks..ke)?;
+        skip_json_ws(b, &mut i);
+        if b.get(i).copied() != Some(b':') {
+            return None;
+        }
+        i += 1;
+        skip_json_ws(b, &mut i);
+
+        match key {
+            b"tag_name" => {
+                mark_seen_once(&mut seen, SEEN_TAG)?;
+                tag_name = Some(scan_plain_span(b, &mut i)?);
+            }
+            b"name" => {
+                mark_seen_once(&mut seen, SEEN_NAME)?;
+                name = parse_opt_plain_span(b, &mut i)?.into_option();
+            }
+            b"html_url" => {
+                mark_seen_once(&mut seen, SEEN_HTML_URL)?;
+                html_url = parse_opt_plain_span(b, &mut i)?.into_option();
+            }
+            b"body" => {
+                mark_seen_once(&mut seen, SEEN_BODY)?;
+                body = parse_opt_plain_span(b, &mut i)?.into_option();
+            }
+            b"published_at" => {
+                mark_seen_once(&mut seen, SEEN_PUBLISHED_AT)?;
+                published_at = parse_opt_plain_span(b, &mut i)?.into_option();
+            }
+            b"draft" => {
+                mark_seen_once(&mut seen, SEEN_DRAFT)?;
+                draft = parse_json_bool(b, &mut i)?;
+            }
+            b"prerelease" => {
+                mark_seen_once(&mut seen, SEEN_PRERELEASE)?;
+                prerelease = parse_json_bool(b, &mut i)?;
+            }
+            _ => skip_flat_unknown_value(b, &mut i)?,
+        }
+
+        skip_json_ws(b, &mut i);
+        match b.get(i).copied() {
+            Some(b',') => {
+                i += 1;
+                skip_json_ws(b, &mut i);
+            }
+            Some(b'}') => {
+                i += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+
+    skip_json_ws(b, &mut i);
+    if i != b.len() {
+        return None;
+    }
+
+    Some(FastReleaseSpans {
+        tag_name: tag_name?,
+        name,
+        html_url,
+        body,
+        published_at,
+        draft,
+        prerelease,
+    })
+}
+
+#[inline]
+fn take_span_reusing(mut raw: String, span: (usize, usize)) -> String {
+    let (start, end) = span;
+    if start <= end && end <= raw.len() && raw.is_char_boundary(start) && raw.is_char_boundary(end)
+    {
+        raw.truncate(end);
+        if start > 0 {
+            raw.drain(..start);
+        }
+        raw
+    } else {
+        String::new()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn check_for_updates_slow(current: SemVerWithPre, raw: &str) -> Result<UpdateStatus, UpdateError> {
+    let dto: GitHubReleaseDto =
+        serde_json::from_str(raw).map_err(|e| UpdateError::InvalidPayload(e.to_string()))?;
+    let latest_ver = SemVerWithPre::parse(&dto.tag_name)
+        .ok_or_else(|| UpdateError::InvalidVersion(dto.tag_name.clone()))?;
+    if dto.draft || dto.prerelease || latest_ver.is_prerelease {
+        return Ok(UpdateStatus::UpToDate {
+            current: current.core,
+        });
+    }
+
+    if latest_ver > current {
+        let name = dto.name.unwrap_or_default();
+        let html_url = dto
+            .html_url
+            .filter(|url| is_valid_release_html_url(url))
+            .unwrap_or_default();
+        Ok(UpdateStatus::UpdateAvailable {
+            current: current.core,
+            latest: ReleaseInfo {
+                version: latest_ver.core,
+                tag_name: dto.tag_name,
+                name,
+                html_url,
+                body: dto.body.unwrap_or_default(),
+                published_at: dto.published_at.unwrap_or_default(),
+            },
+        })
+    } else {
+        Ok(UpdateStatus::UpToDate {
+            current: current.core,
+        })
+    }
+}
+
 /// Checks for updates against [`RELEASES_API_URL`] only when `opt_in_enabled` is `true`.
 ///
 /// # Errors
@@ -289,38 +614,50 @@ pub fn check_for_updates_semver(
         return Err(UpdateError::OptInDisabled);
     }
     let raw = transport.fetch_latest_json(RELEASES_API_URL, timeout)?;
-    let dto: GitHubReleaseDto =
-        serde_json::from_str(&raw).map_err(|e| UpdateError::InvalidPayload(e.to_string()))?;
-    let latest_ver = SemVerWithPre::parse(&dto.tag_name)
-        .ok_or_else(|| UpdateError::InvalidVersion(dto.tag_name.clone()))?;
-    if dto.draft || dto.prerelease || latest_ver.is_prerelease {
+    let Some(spans) = try_parse_release_dto_fast(&raw) else {
+        return check_for_updates_slow(current, &raw);
+    };
+    let tag_slice = raw.get(spans.tag_name.0..spans.tag_name.1).unwrap_or("");
+    let Some(latest_ver) = SemVerWithPre::parse(tag_slice) else {
+        return Err(UpdateError::InvalidVersion(take_span_reusing(
+            raw,
+            spans.tag_name,
+        )));
+    };
+    if spans.draft || spans.prerelease || latest_ver.is_prerelease || latest_ver <= current {
         return Ok(UpdateStatus::UpToDate {
             current: current.core,
         });
     }
-
-    if latest_ver > current {
-        let name = dto.name.unwrap_or_default();
-        let html_url = dto
-            .html_url
-            .filter(|url| is_valid_release_html_url(url))
-            .unwrap_or_default();
-        Ok(UpdateStatus::UpdateAvailable {
-            current: current.core,
-            latest: ReleaseInfo {
-                version: latest_ver.core,
-                tag_name: dto.tag_name,
-                name,
-                html_url,
-                body: dto.body.unwrap_or_default(),
-                published_at: dto.published_at.unwrap_or_default(),
-            },
-        })
-    } else {
-        Ok(UpdateStatus::UpToDate {
-            current: current.core,
-        })
-    }
+    let name = spans
+        .name
+        .and_then(|(s, e)| raw.get(s..e))
+        .map_or_else(String::new, str::to_owned);
+    let html_url = spans
+        .html_url
+        .and_then(|(s, e)| raw.get(s..e))
+        .filter(|url| is_valid_release_html_url(url))
+        .map_or_else(String::new, str::to_owned);
+    let body = spans
+        .body
+        .and_then(|(s, e)| raw.get(s..e))
+        .map_or_else(String::new, str::to_owned);
+    let published_at = spans
+        .published_at
+        .and_then(|(s, e)| raw.get(s..e))
+        .map_or_else(String::new, str::to_owned);
+    let tag_name = take_span_reusing(raw, spans.tag_name);
+    Ok(UpdateStatus::UpdateAvailable {
+        current: current.core,
+        latest: ReleaseInfo {
+            version: latest_ver.core,
+            tag_name,
+            name,
+            html_url,
+            body,
+            published_at,
+        },
+    })
 }
 
 /// Non-blocking variant of [`show_update_dialog`]: renders the dialog without performing HTTP I/O
@@ -616,6 +953,12 @@ mod tests {
             }
             assert!(!is_valid_release_html_url(bad_url));
         }
+        assert!(!is_valid_release_html_url(
+            "https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0\x7f"
+        ));
+        assert!(is_valid_release_html_url(
+            "https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0-αβγ"
+        ));
 
         let good_url = "https://github.com/suppercop/hlouis-sub-edit/releases/tag/v1.0.0";
         assert!(is_valid_release_html_url(good_url));
@@ -630,6 +973,74 @@ mod tests {
                 assert_eq!(latest.html_url, good_url);
             }
             UpdateStatus::UpToDate { .. } => panic!("expected UpdateAvailable"),
+        }
+    }
+
+    #[test]
+    fn w14_p2_fast_release_json_parser_matches_serde_across_fast_and_fallback_payloads() {
+        let cur = SemVer::parse("0.2.0").expect("cur");
+
+        // Flat unescaped JSON exercises the zero-escape fast path (`try_parse_release_dto_fast`),
+        // including unknown string/bool/null fields and surrounding whitespace.
+        let fast_json = concat!(
+            "  { \"unknown_s\" : \"skip\" , \"unknown_b\" : true , \"unknown_n\" : null , ",
+            "\"tag_name\": \"v0.3.0\", \"name\": \"0.3.0\", ",
+            "\"html_url\": \"https://github.com/suppercop/hlouis-sub-edit/releases/tag/v0.3.0\", ",
+            "\"body\": \"notes\", \"published_at\": \"2026-11-27T12:00:00Z\" } \n"
+        );
+        assert!(try_parse_release_dto_fast(fast_json).is_some());
+        let fast_status = check_for_updates(
+            cur,
+            true,
+            DEFAULT_TIMEOUT,
+            &MockTransport {
+                response: Ok(fast_json.to_owned()),
+            },
+        )
+        .expect("fast parse ok");
+        assert!(matches!(fast_status, UpdateStatus::UpdateAvailable { .. }));
+
+        // Escaped strings (`\n`, `\"`) and nested objects/arrays (`"author"`, `"assets"`) must
+        // cleanly fall back to `serde_json` and still parse identically.
+        let nested_json = r#"{"author":{"login":"suppercop"},"assets":[1,2],"tag_name":"v0.3.0","name":"v0.3 \"Final\"","html_url":"https://github.com/suppercop/hlouis-sub-edit/releases/tag/v0.3.0","body":"Line 1\nLine 2","published_at":null}"#;
+        assert!(try_parse_release_dto_fast(nested_json).is_none());
+        let nested_status = check_for_updates(
+            cur,
+            true,
+            DEFAULT_TIMEOUT,
+            &MockTransport {
+                response: Ok(nested_json.to_owned()),
+            },
+        )
+        .expect("fallback parse ok");
+        match nested_status {
+            UpdateStatus::UpdateAvailable { latest, .. } => {
+                assert_eq!(latest.name, "v0.3 \"Final\"");
+                assert_eq!(latest.body, "Line 1\nLine 2");
+                assert_eq!(latest.published_at, "");
+            }
+            UpdateStatus::UpToDate { .. } => panic!("expected UpdateAvailable"),
+        }
+
+        // Malformed JSON (trailing comma, trailing tokens, missing tag_name) must fall back to
+        // `serde_json` and return `UpdateError::InvalidPayload`.
+        for bad_json in [
+            r#"{"tag_name":"v0.3.0",}"#,
+            r#"{"tag_name":"v0.3.0"} trailing"#,
+            r#"{"name":"missing tag"}"#,
+            "{\"tag_name\":\"raw\nnewline\"}",
+        ] {
+            assert!(try_parse_release_dto_fast(bad_json).is_none());
+            let err = check_for_updates(
+                cur,
+                true,
+                DEFAULT_TIMEOUT,
+                &MockTransport {
+                    response: Ok(bad_json.to_owned()),
+                },
+            )
+            .expect_err("bad JSON must error");
+            assert!(matches!(err, UpdateError::InvalidPayload(_)));
         }
     }
 }
