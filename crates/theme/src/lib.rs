@@ -651,24 +651,26 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
     p.text_primary = nudge_contrast(p.text_primary, p.window_bg, 7.2, body_max);
     p.text_primary = nudge_contrast(p.text_primary, p.grid_bg, 7.1, body_max);
     p.syntax_plain = p.text_primary;
-    p.text_secondary = nudge_contrast(p.text_secondary, p.window_bg, 4.7, 7.5);
-    p.text_disabled = nudge_contrast(p.text_disabled, p.window_bg, 3.2, 4.4);
-    if base == BaseTheme::Dark {
-        // Ensure grid second-sub columns (`text_secondary`/`text_disabled`) stay readable over
-        // active/selected row highlights in Dark & EyeComfort(Dark).
-        if contrast(p.text_secondary, p.grid_selected_bg) < 4.55 {
-            p.text_secondary = nudge_contrast(p.text_secondary, p.grid_selected_bg, 4.65, 9.5);
-        }
-        if contrast(p.text_secondary, p.grid_active_bg) < 4.55 {
-            p.text_secondary = nudge_contrast(p.text_secondary, p.grid_active_bg, 4.65, 9.5);
-        }
-        if contrast(p.text_disabled, p.grid_selected_bg) < 3.05 {
-            p.text_disabled = nudge_contrast(p.text_disabled, p.grid_selected_bg, 3.15, 7.0);
-        }
-        if contrast(p.text_disabled, p.grid_active_bg) < 3.05 {
-            p.text_disabled = nudge_contrast(p.text_disabled, p.grid_active_bg, 3.15, 7.0);
-        }
-    }
+    let (sec_bg, dis_bg, sec_max, dis_max) = if base == BaseTheme::Dark {
+        // Dark second-sub columns (`text_secondary`/`text_disabled`) sit above dark backgrounds;
+        // passing WCAG contrast against the single brightest dark surface among `window_bg`,
+        // `grid_selected_bg`, and `grid_active_bg` satisfies all three in one nudge pass.
+        let lw = relative_luminance(p.window_bg);
+        let ls = relative_luminance(p.grid_selected_bg);
+        let la = relative_luminance(p.grid_active_bg);
+        let brightest = if ls >= lw && ls >= la {
+            p.grid_selected_bg
+        } else if la >= lw {
+            p.grid_active_bg
+        } else {
+            p.window_bg
+        };
+        (brightest, brightest, 9.5, 7.0)
+    } else {
+        (p.window_bg, p.window_bg, 7.5, 4.4)
+    };
+    p.text_secondary = nudge_contrast(p.text_secondary, sec_bg, 4.7, sec_max);
+    p.text_disabled = nudge_contrast(p.text_disabled, dis_bg, 3.2, dis_max);
     if base == BaseTheme::AquaSplash {
         // Aqua Splash pairs light `#FFFEF9` selection text on mid-teal `#227E84`, while light
         // `grid_selected_bg` (`#CEECEE`) renders grid text with `text_primary`.

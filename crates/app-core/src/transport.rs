@@ -1354,26 +1354,7 @@ impl EditorApp {
             self.notify_error(err.to_string());
         }
         self.poll_new_window_launchers();
-        if let Some(rx) = self.transport.vad_scan_rx.take() {
-            match rx.try_recv() {
-                Ok((key, segs)) => {
-                    self.transport.vad_scan_pending_key = None;
-                    if self
-                        .audio_path
-                        .as_ref()
-                        .is_some_and(|p| p.to_string_lossy() == key)
-                    {
-                        self.vad_cache.set_ready(key, segs);
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.transport.vad_scan_rx = Some(rx);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.transport.vad_scan_pending_key = None;
-                }
-            }
-        }
+        self.poll_vad_scan_rx();
         self.shell.file_menu.video_path_loaded = self.video_path.is_some();
         self.shell.video.frame_accuracy = if self
             .shell
@@ -2190,6 +2171,7 @@ impl EditorApp {
                 }
             }
             "timing/jump_to_next_speech" => {
+                self.poll_vad_scan_rx();
                 if let Some(segs) = self.vad_cache.segments()
                     && self.shell.audio.vad_segments != segs
                 {
@@ -2795,6 +2777,29 @@ impl EditorApp {
         self.kickoff_vad_for_current_audio(key);
     }
 
+    fn poll_vad_scan_rx(&mut self) {
+        if let Some(rx) = self.transport.vad_scan_rx.take() {
+            match rx.try_recv() {
+                Ok((key, segs)) => {
+                    self.transport.vad_scan_pending_key = None;
+                    if self
+                        .audio_path
+                        .as_ref()
+                        .is_some_and(|p| p.to_string_lossy() == key)
+                    {
+                        self.vad_cache.set_ready(key, segs);
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.transport.vad_scan_rx = Some(rx);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.transport.vad_scan_pending_key = None;
+                }
+            }
+        }
+    }
+
     /// Starts background VAD for the currently attached [`AudioProvider`] under `key`.
     pub fn kickoff_vad_for_current_audio(&mut self, key: String) {
         if !self.shell.settings.audio.smart_timing {
@@ -2823,7 +2828,6 @@ impl EditorApp {
             let (tx, rx) = std::sync::mpsc::channel();
             self.transport.vad_scan_pending_key = Some(key.clone());
             self.transport.vad_scan_rx = Some(rx);
-            let wake = self.wake_ctx.clone();
             let _ = std::thread::Builder::new()
                 .name("hlouis-vad-scan".to_owned())
                 .spawn(move || {
@@ -2834,9 +2838,6 @@ impl EditorApp {
                         |off, take, buf| reader(off, take, buf),
                     ) {
                         let _ = tx.send((key, segs));
-                        if let Some(ctx) = wake {
-                            ctx.request_repaint();
-                        }
                     }
                 });
             return;
@@ -2859,6 +2860,7 @@ impl EditorApp {
         if !self.shell.settings.audio.smart_timing {
             return None;
         }
+        self.poll_vad_scan_rx();
         self.vad_cache.poll();
         let segs = self.vad_cache.segments()?;
         let dur_ms = self.audio.as_ref().map_or(0, |a| a.duration_ms());
@@ -4764,5 +4766,45 @@ mod w14_6b_transport_tests {
         // #90: constant PTS rejects VFR and normalizes zero FPS to 24000/1001.
         let tc = timecodes_from(&[1000, 1000, 1000], 0, 0).expect("fallback tc");
         assert_eq!(tc.cfr_rational(), Some((24_000, 1_001)));
+    }
+
+    #[test]
+    fn w14_vad_scan_skips_phantom_repaint_and_smart_time_polls_rx() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::Relaxed);
+        });
+        app.wake_ctx = Some(ctx);
+        let path = PathBuf::from("synth_vad.wav");
+        app.audio_path = Some(path.clone());
+        app.audio = Some(Box::new(crate::media::WavAudioProvider::synthetic(
+            3_000, 48_000,
+        )));
+        app.shell.settings.audio.smart_timing = true;
+        app.kickoff_vad_for_current_audio(path.to_string_lossy().into_owned());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut snapped = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(range) = app.smart_time_after(0) {
+                snapped = Some(range);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            snapped.is_some(),
+            "smart_time_after must drain vad_scan_rx on demand"
+        );
+        assert_eq!(
+            repaints.load(Ordering::Relaxed),
+            0,
+            "background VAD cache readiness must not force a phantom UI repaint"
+        );
     }
 }

@@ -601,74 +601,388 @@ pub enum PrefsDialogAction {
     Cancel,
 }
 
-pub(crate) fn fast_selectable_inner(
+/// Renders the 6-item sidebar strip as one widget when AccessKit is off, or individual
+/// selectable buttons when AccessKit is active (keeping full accessibility & focus parity).
+struct SidebarLayout {
+    strip_rect: egui::Rect,
+    strip_id: egui::Id,
+    item_sizes: [Vec2; 6],
+    y_offsets: [f32; 6],
+    pad_x: f32,
+}
+
+fn show_sidebar_strip_a11y(
     ui: &mut Ui,
-    selected: bool,
-    galley: &Arc<Galley>,
-    min_width: f32,
-    center_text: bool,
-) -> egui::Response {
-    let pad = ui.spacing().button_padding;
-    let size = Vec2::new(
-        (galley.size().x + pad.x * 2.0).max(min_width),
-        (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
-    );
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, galley.text())
-    });
-    if ui.is_rect_visible(rect) {
-        let visuals = ui.style().interact_selectable(&resp, selected);
-        let painter = ui.painter();
-        if selected || resp.hovered() || resp.has_focus() {
+    layout: &SidebarLayout,
+    sidebar: &[Arc<Galley>; 6],
+    active_page: &mut PrefsPage,
+    just_opened: bool,
+) {
+    let enabled = ui.is_enabled();
+    for (i, (page, galley)) in PrefsPage::ALL
+        .iter()
+        .copied()
+        .zip(sidebar.iter())
+        .enumerate()
+    {
+        let item_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                layout.strip_rect.min.x,
+                layout.strip_rect.min.y + layout.y_offsets[i],
+            ),
+            layout.item_sizes[i],
+        );
+        let resp = ui.interact(
+            item_rect,
+            layout.strip_id.with(("pref_sb", i)),
+            Sense::click(),
+        );
+        let selected = *active_page == page;
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, galley.text())
+        });
+        if just_opened && page == PrefsPage::General {
+            resp.request_focus();
+        }
+        if resp.clicked() {
+            *active_page = page;
+        }
+        if ui.is_rect_visible(item_rect) {
+            let visuals = ui.style().interact_selectable(&resp, selected);
+            let painter = ui.painter();
+            if selected || resp.hovered() || resp.has_focus() {
+                painter.rect(
+                    item_rect,
+                    visuals.corner_radius,
+                    visuals.bg_fill,
+                    visuals.bg_stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let pos = egui::pos2(
+                item_rect.min.x + layout.pad_x,
+                item_rect.center().y - galley.size().y * 0.5,
+            );
+            painter.galley(pos, Arc::clone(galley), visuals.text_color());
+        }
+    }
+}
+
+fn paint_sidebar_strip(
+    ui: &Ui,
+    layout: &SidebarLayout,
+    sidebar: &[Arc<Galley>; 6],
+    active_page: PrefsPage,
+    hovered_idx: Option<usize>,
+) {
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+    let inactive_fg = visuals.widgets.inactive.fg_stroke.color;
+    let active_sel = &visuals.selection;
+    let hovered_w = &visuals.widgets.hovered;
+    let inactive_cr = visuals.widgets.inactive.corner_radius;
+    for (i, (page, galley)) in PrefsPage::ALL
+        .iter()
+        .copied()
+        .zip(sidebar.iter())
+        .enumerate()
+    {
+        let item_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                layout.strip_rect.min.x,
+                layout.strip_rect.min.y + layout.y_offsets[i],
+            ),
+            layout.item_sizes[i],
+        );
+        let selected = active_page == page;
+        let hovered = hovered_idx == Some(i);
+        let text_color = if selected {
+            let (cr, stroke) = if hovered {
+                (hovered_w.corner_radius, hovered_w.bg_stroke)
+            } else {
+                (inactive_cr, active_sel.stroke)
+            };
             painter.rect(
-                rect,
-                visuals.corner_radius,
-                visuals.bg_fill,
-                visuals.bg_stroke,
+                item_rect,
+                cr,
+                active_sel.bg_fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            active_sel.stroke.color
+        } else if hovered {
+            painter.rect(
+                item_rect,
+                hovered_w.corner_radius,
+                hovered_w.weak_bg_fill,
+                hovered_w.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+            hovered_w.fg_stroke.color
+        } else {
+            inactive_fg
+        };
+        let pos = egui::pos2(
+            item_rect.min.x + layout.pad_x,
+            item_rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), text_color);
+    }
+}
+
+/// Renders the 6-item sidebar strip as one widget when AccessKit is off, or individual
+/// selectable buttons when AccessKit is active (keeping full accessibility & focus parity).
+fn show_sidebar_strip(
+    ui: &mut Ui,
+    sidebar: &[Arc<Galley>; 6],
+    active_page: &mut PrefsPage,
+    just_opened: bool,
+    has_accesskit: bool,
+) {
+    let spacing = ui.spacing();
+    let pad = spacing.button_padding;
+    let gap_y = spacing.item_spacing.y;
+    let min_h = spacing.interact_size.y;
+    let mut item_sizes = [Vec2::ZERO; 6];
+    let mut y_offsets = [0.0_f32; 6];
+    let mut max_w = 150.0_f32;
+    let mut total_h = 0.0_f32;
+    for (i, g) in sidebar.iter().enumerate() {
+        if i > 0 {
+            total_h += gap_y;
+        }
+        y_offsets[i] = total_h;
+        let sz = Vec2::new(
+            (g.size().x + pad.x * 2.0).max(142.0),
+            (g.size().y + pad.y * 2.0).max(min_h),
+        );
+        item_sizes[i] = sz;
+        max_w = max_w.max(sz.x);
+        total_h += sz.y;
+    }
+
+    let (strip_rect, strip_resp) =
+        ui.allocate_exact_size(Vec2::new(max_w, total_h), Sense::click());
+    let layout = SidebarLayout {
+        strip_rect,
+        strip_id: strip_resp.id,
+        item_sizes,
+        y_offsets,
+        pad_x: pad.x,
+    };
+
+    if has_accesskit {
+        show_sidebar_strip_a11y(ui, &layout, sidebar, active_page, just_opened);
+        return;
+    }
+
+    if just_opened {
+        strip_resp.request_focus();
+    }
+    let hit_idx = |pos: egui::Pos2| -> Option<usize> {
+        let local_x = pos.x - strip_rect.min.x;
+        let local_y = pos.y - strip_rect.min.y;
+        if local_x < 0.0 || local_y < 0.0 || local_y > total_h {
+            return None;
+        }
+        let idx = y_offsets
+            .partition_point(|&y| y <= local_y)
+            .saturating_sub(1);
+        (idx < 6 && local_x <= item_sizes[idx].x && local_y <= y_offsets[idx] + item_sizes[idx].y)
+            .then_some(idx)
+    };
+    let hovered_idx = strip_resp.hover_pos().and_then(hit_idx);
+    if strip_resp.clicked()
+        && let Some(idx) =
+            hovered_idx.or_else(|| strip_resp.interact_pointer_pos().and_then(hit_idx))
+    {
+        *active_page = PrefsPage::ALL[idx];
+    }
+
+    if ui.is_rect_visible(strip_rect) {
+        paint_sidebar_strip(ui, &layout, sidebar, *active_page, hovered_idx);
+    }
+}
+
+struct FooterButtonsLayout {
+    xs: [f32; 4],
+    widths: [f32; 4],
+    top: f32,
+    btn_h: f32,
+}
+
+fn paint_prefs_footer_buttons(
+    ui: &Ui,
+    galleys: [&Arc<Galley>; 4],
+    layout: &FooterButtonsLayout,
+    hovered_idx: Option<usize>,
+    down: bool,
+) {
+    let visuals = ui.visuals();
+    let painter = ui.painter();
+    let w_inactive = &visuals.widgets.inactive;
+    let w_hovered = &visuals.widgets.hovered;
+    let w_active = &visuals.widgets.active;
+    let primary_col = if visuals.window_fill.r() > 128 {
+        Color32::from_rgb(0, 103, 192)
+    } else {
+        visuals.hyperlink_color
+    };
+    for (i, galley) in galleys.iter().enumerate() {
+        let btn_rect = egui::Rect::from_min_size(
+            egui::pos2(layout.xs[i], layout.top),
+            Vec2::new(layout.widths[i], layout.btn_h),
+        );
+        let is_hov = hovered_idx == Some(i);
+        let is_act = is_hov && down;
+        let wv = if is_act {
+            w_active
+        } else if is_hov {
+            w_hovered
+        } else {
+            w_inactive
+        };
+        painter.rect(
+            btn_rect,
+            wv.corner_radius,
+            wv.weak_bg_fill,
+            wv.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            btn_rect.center().x - galley.size().x * 0.5,
+            btn_rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, Arc::clone(galley), wv.text_color());
+        if i == 1 && !is_hov && !is_act {
+            painter.rect_stroke(
+                btn_rect,
+                egui::CornerRadius::same(3),
+                egui::Stroke::new(1.15, primary_col),
                 egui::StrokeKind::Inside,
             );
         }
-        let x = if center_text {
-            rect.center().x - galley.size().x * 0.5
-        } else {
-            rect.min.x + pad.x
-        };
-        let pos = egui::pos2(x, rect.center().y - galley.size().y * 0.5);
-        painter.galley(pos, Arc::clone(galley), visuals.text_color());
     }
-    resp
 }
 
-/// Renders a cached sidebar selectable row directly without `WidgetText` overhead.
-fn fast_sidebar_item(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> egui::Response {
-    fast_selectable_inner(ui, selected, galley, 142.0, false)
+/// Renders the right-aligned `[Reset Page] [OK] [Apply] [Cancel]` footer strip with zero child
+/// `Ui` scopes and one batched interaction when AccessKit is inactive.
+fn show_prefs_footer_strip(
+    ui: &mut Ui,
+    has_accesskit: bool,
+    galleys: [&Arc<Galley>; 4],
+) -> [bool; 4] {
+    if has_accesskit {
+        return ui_theme::fast_dialog_footer_buttons_a11y(
+            ui,
+            true,
+            [
+                (galleys[0], true, false),
+                (galleys[1], true, true),
+                (galleys[2], true, false),
+                (galleys[3], true, false),
+            ],
+        );
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let spacing = ui.spacing();
+    let pad_x = spacing.button_padding.x * 2.0;
+    let pad_y = spacing.button_padding.y * 2.0;
+    let gap = spacing.item_spacing.x;
+    let mut widths = [0.0_f32; 4];
+    let mut strip_w = 0.0_f32;
+    let mut btn_h = 25.0_f32;
+    for (idx, galley) in galleys.iter().enumerate() {
+        if idx > 0 {
+            strip_w += gap;
+        }
+        let bw = (galley.size().x + pad_x).max(78.0);
+        widths[idx] = bw;
+        strip_w += bw;
+        btn_h = btn_h.max(galley.size().y + pad_y);
+    }
+    let row_h = btn_h.max(27.0);
+    let avail = if ui.is_sizing_pass() {
+        strip_w
+    } else {
+        ui.available_width().max(strip_w)
+    };
+    let (strip_rect, strip_resp) = ui.allocate_exact_size(Vec2::new(avail, row_h), Sense::click());
+    let start_x = (strip_rect.right() - strip_w).max(strip_rect.left());
+    let top = strip_rect.center().y - btn_h * 0.5;
+    let mut xs = [0.0_f32; 4];
+    let mut cur_x = start_x;
+    for i in 0..4 {
+        xs[i] = cur_x;
+        cur_x += widths[i] + gap;
+    }
+
+    let hit_idx = |pos: egui::Pos2| -> Option<usize> {
+        if pos.y < top || pos.y > top + btn_h || pos.x < start_x {
+            return None;
+        }
+        (0..4).find(|&i| pos.x >= xs[i] && pos.x <= xs[i] + widths[i])
+    };
+
+    let hovered_idx = strip_resp.hover_pos().and_then(hit_idx);
+    let down = strip_resp.is_pointer_button_down_on();
+    let mut clicked = [false; 4];
+    if strip_resp.clicked()
+        && let Some(idx) =
+            hovered_idx.or_else(|| strip_resp.interact_pointer_pos().and_then(hit_idx))
+    {
+        clicked[idx] = true;
+    }
+
+    if ui.is_rect_visible(strip_rect) {
+        let layout = FooterButtonsLayout {
+            xs,
+            widths,
+            top,
+            btn_h,
+        };
+        paint_prefs_footer_buttons(ui, galleys, &layout, hovered_idx, down);
+    }
+    clicked
 }
 
 /// Renders a cached checkbox directly without `WidgetText` overhead.
 pub(crate) fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
-    let icon_w = ui.spacing().icon_width;
-    let icon_gap = ui.spacing().icon_spacing;
+    let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    fast_checkbox_a11y(ui, checked, galley, has_accesskit);
+}
+
+#[inline]
+pub(crate) fn fast_checkbox_a11y(
+    ui: &mut Ui,
+    checked: &mut bool,
+    galley: &Arc<Galley>,
+    has_accesskit: bool,
+) {
+    let spacing = ui.spacing();
+    let icon_w = spacing.icon_width;
+    let icon_gap = spacing.icon_spacing;
     let size = Vec2::new(
         icon_w + icon_gap + galley.size().x,
-        galley
-            .size()
-            .y
-            .max(icon_w)
-            .max(ui.spacing().interact_size.y),
+        galley.size().y.max(icon_w).max(spacing.interact_size.y),
     );
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
         *checked = !*checked;
     }
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::CheckBox,
-            ui.is_enabled(),
-            *checked,
-            galley.text(),
-        )
-    });
+    if has_accesskit || resp.clicked() || resp.gained_focus() {
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::CheckBox,
+                ui.is_enabled(),
+                *checked,
+                galley.text(),
+            )
+        });
+    }
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&resp);
         let painter = ui.painter();
@@ -708,9 +1022,10 @@ pub(crate) fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley
     }
 }
 
-/// Renders a cached label directly on `ui` without `WidgetText` overhead.
+/// Renders a cached label directly on `ui` without `WidgetText` or `Sense::hover()` overhead.
+#[inline]
 pub(crate) fn paint_galley(ui: &mut Ui, galley: &Arc<Galley>) {
-    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    let (_, rect) = ui.allocate_space(galley.size());
     if ui.is_rect_visible(rect) {
         ui.painter()
             .galley(rect.min, Arc::clone(galley), ui.visuals().text_color());
@@ -719,15 +1034,23 @@ pub(crate) fn paint_galley(ui: &mut Ui, galley: &Arc<Galley>) {
 
 /// Renders a cached button directly on `ui` without `WidgetText` overhead.
 pub(crate) fn fast_button(ui: &mut Ui, galley: &Arc<Galley>) -> bool {
+    let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
+    fast_button_a11y(ui, galley, has_accesskit)
+}
+
+#[inline]
+pub(crate) fn fast_button_a11y(ui: &mut Ui, galley: &Arc<Galley>, has_accesskit: bool) -> bool {
     let pad = ui.spacing().button_padding;
     let size = Vec2::new(
         galley.size().x + pad.x * 2.0,
         (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
     );
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), galley.text())
-    });
+    if has_accesskit || resp.clicked() || resp.gained_focus() {
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), galley.text())
+        });
+    }
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&resp);
         let painter = ui.painter();
@@ -877,29 +1200,28 @@ pub fn show_preferences_dialog(
     let just_opened = cur_pass.saturating_sub(state.chrome_cache.last_pass) > 1;
     state.chrome_cache.last_pass = cur_pass;
     state.chrome_cache.sync(ui, catalog);
+    let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
 
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_min_width(150.0);
-            if let Some(ref sidebar) = state.chrome_cache.sidebar {
-                for (page, galley) in PrefsPage::ALL.iter().copied().zip(sidebar.iter()) {
-                    let resp = fast_sidebar_item(ui, state.active_page == page, galley);
-                    if just_opened && page == PrefsPage::General {
-                        resp.request_focus();
-                    }
-                    if resp.clicked() {
-                        state.active_page = page;
-                    }
-                }
-            }
-        });
+        if let Some(sidebar) = state.chrome_cache.sidebar.take() {
+            show_sidebar_strip(
+                ui,
+                &sidebar,
+                &mut state.active_page,
+                just_opened,
+                has_accesskit,
+            );
+            state.chrome_cache.sidebar = Some(sidebar);
+        }
 
         ui.separator();
 
         ui.vertical(|ui| {
             ui.set_min_width(430.0);
             match state.active_page {
-                PrefsPage::General => show_general_page(ui, state, settings, catalog),
+                PrefsPage::General => {
+                    show_general_page(ui, state, settings, catalog, has_accesskit);
+                }
                 PrefsPage::Audio => show_audio_page(ui, settings, catalog),
                 PrefsPage::Video => show_video_page(ui, settings, catalog),
                 PrefsPage::InterfaceColours => {
@@ -927,22 +1249,22 @@ pub fn show_preferences_dialog(
         state.chrome_cache.apply_btn.as_ref(),
         state.chrome_cache.cancel_btn.as_ref(),
     ) {
-        ui_theme::fast_dialog_footer_right(ui, &[reset_g, ok_g, apply_g, cancel_g], |ui| {
-            if ui_theme::fast_dialog_button(ui, true, reset_g, false).clicked() {
-                reset_page_clicked = true;
-            }
-            if ui_theme::fast_dialog_button(ui, true, ok_g, true).clicked() {
-                settings.validate_and_clamp();
-                action = PrefsDialogAction::ApplyAndClose;
-            }
-            if ui_theme::fast_dialog_button(ui, true, apply_g, false).clicked() {
-                settings.validate_and_clamp();
-                action = PrefsDialogAction::Apply;
-            }
-            if ui_theme::fast_dialog_button(ui, true, cancel_g, false).clicked() {
-                action = PrefsDialogAction::Cancel;
-            }
-        });
+        let [reset_c, ok_c, apply_c, cancel_c] =
+            show_prefs_footer_strip(ui, has_accesskit, [reset_g, ok_g, apply_g, cancel_g]);
+        if reset_c {
+            reset_page_clicked = true;
+        }
+        if ok_c {
+            settings.validate_and_clamp();
+            action = PrefsDialogAction::ApplyAndClose;
+        }
+        if apply_c {
+            settings.validate_and_clamp();
+            action = PrefsDialogAction::Apply;
+        }
+        if cancel_c {
+            action = PrefsDialogAction::Cancel;
+        }
     }
     if reset_page_clicked {
         reset_active_page_to_defaults(state.active_page, state, settings, commands, theme_ctl, ui);
@@ -1034,7 +1356,9 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
     let box_resp = ui.interact(box_rect, box_id, Sense::click_and_drag());
 
     let val_f64 = value.to_f64();
-    box_resp.widget_info(|| egui::WidgetInfo::drag_value(enabled, val_f64));
+    if has_accesskit || box_resp.clicked() || box_resp.gained_focus() {
+        box_resp.widget_info(|| egui::WidgetInfo::drag_value(enabled, val_f64));
+    }
 
     if has_accesskit {
         let min_f64 = range.start().to_f64();
@@ -1160,6 +1484,322 @@ fn show_labeled_cached_drag<T: egui::emath::Numeric>(
         }
     }
 }
+enum NumericTarget<'a> {
+    Usize(&'a mut usize),
+    U32(&'a mut u32),
+    U64(&'a mut u64),
+}
+
+impl NumericTarget<'_> {
+    #[inline]
+    fn as_u64(&self) -> u64 {
+        match self {
+            Self::Usize(v) => **v as u64,
+            Self::U32(v) => u64::from(**v),
+            Self::U64(v) => **v,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn set_clamped(&mut self, val: f64, min: f64, max: f64) {
+        let clamped = val.round().clamp(min, max).max(0.0);
+        match self {
+            Self::Usize(v) => **v = clamped as usize,
+            Self::U32(v) => **v = clamped as u32,
+            Self::U64(v) => **v = clamped as u64,
+        }
+    }
+}
+
+enum FastPrefRow<'a> {
+    Check {
+        label: Option<&'a Arc<Galley>>,
+        checked: &'a mut bool,
+        enabled: bool,
+    },
+    Drag {
+        slot: usize,
+        label: Option<&'a Arc<Galley>>,
+        num_galley: Arc<Galley>,
+        target: NumericTarget<'a>,
+        min_f64: f64,
+        max_f64: f64,
+        enabled: bool,
+    },
+}
+
+/// Batches a vertical stack of cached checkboxes and idle numeric `DragValue` rows into a single
+/// `ui.allocate_exact_size(..., Sense::click_and_drag())` interaction, handing off cleanly to native
+/// `egui::DragValue` on hover/click/drag.
+#[allow(clippy::too_many_lines)]
+fn show_fast_pref_rows<const N: usize>(
+    ui: &mut Ui,
+    active_drag_slot: &mut Option<usize>,
+    pending_focus_slot: &mut Option<usize>,
+    mut rows: [FastPrefRow<'_>; N],
+) {
+    let spacing = ui.spacing();
+    let pad = spacing.button_padding;
+    let gap_x = spacing.item_spacing.x;
+    let gap_y = spacing.item_spacing.y;
+    let interact_sz = spacing.interact_size;
+    let icon_w = spacing.icon_width;
+    let icon_gap = spacing.icon_spacing;
+    let outer_enabled = ui.is_enabled();
+
+    let mut row_sizes = [Vec2::ZERO; N];
+    let mut y_offsets = [0.0_f32; N];
+    let mut box_sizes = [Vec2::ZERO; N];
+    let mut max_w = 0.0_f32;
+    let mut total_h = 0.0_f32;
+
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            total_h += gap_y;
+        }
+        y_offsets[i] = total_h;
+        match row {
+            FastPrefRow::Check { label, .. } => {
+                let g_sz = label.map_or(Vec2::ZERO, |g| g.size());
+                let sz = Vec2::new(
+                    icon_w + icon_gap + g_sz.x,
+                    g_sz.y.max(icon_w).max(interact_sz.y),
+                );
+                row_sizes[i] = sz;
+                max_w = max_w.max(sz.x);
+                total_h += sz.y;
+            }
+            FastPrefRow::Drag {
+                label, num_galley, ..
+            } => {
+                let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+                let bsz = Vec2::new(
+                    (num_galley.size().x + pad.x * 2.0).max(interact_sz.x),
+                    (num_galley.size().y + pad.y * 2.0).max(interact_sz.y),
+                );
+                let sz = Vec2::new(lbl_sz.x + gap_x + bsz.x, bsz.y.max(lbl_sz.y));
+                box_sizes[i] = bsz;
+                row_sizes[i] = sz;
+                max_w = max_w.max(sz.x);
+                total_h += sz.y;
+            }
+        }
+    }
+
+    let (strip_rect, strip_resp) =
+        ui.allocate_exact_size(Vec2::new(max_w, total_h), Sense::click_and_drag());
+    let hover_pos = strip_resp.hover_pos();
+    let pointer_pos = strip_resp.interact_pointer_pos();
+    let clicked = strip_resp.clicked();
+    let dragging = strip_resp.dragged() || strip_resp.is_pointer_button_down_on();
+    let drag_delta = if dragging {
+        strip_resp.drag_delta()
+    } else {
+        Vec2::ZERO
+    };
+
+    let hit_row = |pos: egui::Pos2| -> Option<usize> {
+        let local_y = pos.y - strip_rect.min.y;
+        if local_y < 0.0 || local_y > total_h {
+            return None;
+        }
+        let idx = y_offsets
+            .partition_point(|&y| y <= local_y)
+            .saturating_sub(1);
+        (idx < N && local_y <= y_offsets[idx] + row_sizes[idx].y).then_some(idx)
+    };
+
+    let hovered_row = hover_pos.and_then(|pos| {
+        let idx = hit_row(pos)?;
+        let rx = strip_rect.min.x;
+        let ry = strip_rect.min.y + y_offsets[idx];
+        match &rows[idx] {
+            FastPrefRow::Check { enabled, .. } => {
+                (*enabled && outer_enabled && pos.x >= rx && pos.x <= rx + row_sizes[idx].x)
+                    .then_some(idx)
+            }
+            FastPrefRow::Drag { label, enabled, .. } => {
+                let lbl_w = label.map_or(0.0, |g| g.size().x);
+                let bx = rx + lbl_w + gap_x;
+                let by = ry + (row_sizes[idx].y - box_sizes[idx].y) * 0.5;
+                let box_rect = egui::Rect::from_min_size(egui::pos2(bx, by), box_sizes[idx]);
+                (*enabled && outer_enabled && box_rect.contains(pos)).then_some(idx)
+            }
+        }
+    });
+
+    if let Some(idx) = hovered_row
+        && let FastPrefRow::Drag { slot, .. } = &rows[idx]
+    {
+        *active_drag_slot = Some(*slot);
+        ui.ctx().request_repaint();
+    }
+
+    if clicked || dragging {
+        let act_pos = hover_pos.or(pointer_pos);
+        if let Some(pos) = act_pos
+            && let Some(idx) = hit_row(pos)
+        {
+            let rx = strip_rect.min.x;
+            let ry = strip_rect.min.y + y_offsets[idx];
+            match &mut rows[idx] {
+                FastPrefRow::Check {
+                    checked, enabled, ..
+                } => {
+                    if clicked
+                        && *enabled
+                        && outer_enabled
+                        && pos.x >= rx
+                        && pos.x <= rx + row_sizes[idx].x
+                    {
+                        **checked = !**checked;
+                    }
+                }
+                FastPrefRow::Drag {
+                    slot,
+                    label,
+                    target,
+                    min_f64,
+                    max_f64,
+                    enabled,
+                    ..
+                } => {
+                    let lbl_w = label.map_or(0.0, |g| g.size().x);
+                    let bx = rx + lbl_w + gap_x;
+                    let by = ry + (row_sizes[idx].y - box_sizes[idx].y) * 0.5;
+                    let box_rect = egui::Rect::from_min_size(egui::pos2(bx, by), box_sizes[idx]);
+                    if *enabled && outer_enabled && box_rect.contains(pos) {
+                        *active_drag_slot = Some(*slot);
+                        if clicked {
+                            *pending_focus_slot = Some(*slot);
+                        }
+                        if dragging {
+                            let delta = f64::from(drag_delta.x - drag_delta.y);
+                            if delta != 0.0 {
+                                let box_id = ui.scope_id().with(("pref_drag_box", *slot));
+                                let base = target.as_u64() as f64;
+                                let precise =
+                                    ui.data_mut(|d| d.get_temp::<f64>(box_id)).unwrap_or(base)
+                                        + delta;
+                                ui.data_mut(|d| d.insert_temp::<f64>(box_id, precise));
+                                target.set_clamped(precise, *min_f64, *max_f64);
+                            }
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
+    }
+
+    if ui.is_rect_visible(strip_rect) {
+        let visuals = ui.visuals();
+        let painter = ui.painter();
+        let text_enabled = visuals.text_color();
+        let w_inactive = &visuals.widgets.inactive;
+        let w_hovered = &visuals.widgets.hovered;
+        let w_disabled = &visuals.widgets.noninteractive;
+        let text_disabled = w_disabled.fg_stroke.color;
+
+        for (i, row) in rows.iter().enumerate() {
+            let rx = strip_rect.min.x;
+            let ry = strip_rect.min.y + y_offsets[i];
+            let rh = row_sizes[i].y;
+            let is_hov = hovered_row == Some(i);
+            match row {
+                FastPrefRow::Check {
+                    label,
+                    checked,
+                    enabled,
+                } => {
+                    let eff_en = *enabled && outer_enabled;
+                    let wv = if !eff_en {
+                        w_disabled
+                    } else if is_hov {
+                        w_hovered
+                    } else {
+                        w_inactive
+                    };
+                    let cy = ry + rh * 0.5;
+                    let box_rect = egui::Rect::from_center_size(
+                        egui::pos2(rx + icon_w * 0.5, cy),
+                        Vec2::splat(icon_w),
+                    );
+                    painter.rect(
+                        box_rect,
+                        wv.corner_radius,
+                        wv.bg_fill,
+                        wv.bg_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    if **checked {
+                        let s = box_rect.shrink(3.0);
+                        painter.line_segment(
+                            [
+                                egui::pos2(s.min.x, s.center().y),
+                                egui::pos2(s.center().x - 1.0, s.max.y),
+                            ],
+                            wv.fg_stroke,
+                        );
+                        painter.line_segment(
+                            [
+                                egui::pos2(s.center().x - 1.0, s.max.y),
+                                egui::pos2(s.max.x, s.min.y),
+                            ],
+                            wv.fg_stroke,
+                        );
+                    }
+                    if let Some(g) = label {
+                        let text_pos = egui::pos2(rx + icon_w + icon_gap, cy - g.size().y * 0.5);
+                        painter.galley(text_pos, Arc::clone(g), wv.text_color());
+                    }
+                }
+                FastPrefRow::Drag {
+                    label,
+                    num_galley,
+                    enabled,
+                    ..
+                } => {
+                    let eff_en = *enabled && outer_enabled;
+                    let wv = if !eff_en {
+                        w_disabled
+                    } else if is_hov {
+                        w_hovered
+                    } else {
+                        w_inactive
+                    };
+                    let lbl_sz = label.map_or(Vec2::ZERO, |g| g.size());
+                    if let Some(lbl) = label {
+                        let lbl_y = ry + ((interact_sz.y.max(lbl_sz.y) - lbl_sz.y) * 0.5).floor();
+                        painter.galley(
+                            egui::pos2(rx, lbl_y),
+                            Arc::clone(lbl),
+                            if eff_en { text_enabled } else { text_disabled },
+                        );
+                    }
+                    let box_rect = egui::Rect::from_min_size(
+                        egui::pos2(rx + lbl_sz.x + gap_x, ry + (rh - box_sizes[i].y) * 0.5),
+                        box_sizes[i],
+                    );
+                    painter.rect(
+                        box_rect,
+                        wv.corner_radius,
+                        wv.weak_bg_fill,
+                        wv.bg_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    let text_pos = egui::pos2(
+                        box_rect.center().x - num_galley.size().x * 0.5,
+                        box_rect.center().y - num_galley.size().y * 0.5,
+                    );
+                    painter.galley(text_pos, Arc::clone(num_galley), wv.text_color());
+                }
+            }
+        }
+    }
+}
+
 fn show_autosave_fields(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
@@ -1219,10 +1859,20 @@ fn show_autosave_fields(
     state.chrome_cache.autosave_max_age_label = age_lbl;
 
     if let Some(ref chk) = state.chrome_cache.autosave_on_every_change {
-        fast_checkbox(ui, &mut settings.autosave.on_every_change, chk);
+        fast_checkbox_a11y(
+            ui,
+            &mut settings.autosave.on_every_change,
+            chk,
+            has_accesskit,
+        );
     }
     if let Some(ref chk) = state.chrome_cache.autosave_backup_enabled {
-        fast_checkbox(ui, &mut settings.autosave.backup_enabled, chk);
+        fast_checkbox_a11y(
+            ui,
+            &mut settings.autosave.backup_enabled,
+            chk,
+            has_accesskit,
+        );
     }
 
     if let Some(ref info) = state.chrome_cache.autosave_retention_info {
@@ -1230,17 +1880,155 @@ fn show_autosave_fields(
     }
 }
 
-fn show_general_page(
+fn show_general_top_fast(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
-    catalog: &Catalog,
 ) {
-    let has_accesskit = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
-    let focused_id = ui.memory(egui::Memory::focused);
-    if let Some(ref heading) = state.chrome_cache.general_heading {
+    let g_undo = state
+        .chrome_cache
+        .numeric_galley(ui, 0, u64::from(settings.general.undo_levels));
+    let g_mem =
+        state
+            .chrome_cache
+            .numeric_galley(ui, 1, u64::from(settings.general.undo_memory_mb));
+    let g_rec =
+        state
+            .chrome_cache
+            .numeric_galley(ui, 2, u64::from(settings.general.max_recent_files));
+    let top_rows = [
+        FastPrefRow::Drag {
+            slot: 0,
+            label: state.chrome_cache.undo_label.as_ref(),
+            num_galley: g_undo,
+            target: NumericTarget::U32(&mut settings.general.undo_levels),
+            min_f64: 10.0,
+            max_f64: 10_000.0,
+            enabled: true,
+        },
+        FastPrefRow::Drag {
+            slot: 1,
+            label: state.chrome_cache.undo_memory_label.as_ref(),
+            num_galley: g_mem,
+            target: NumericTarget::U32(&mut settings.general.undo_memory_mb),
+            min_f64: 16.0,
+            max_f64: 4096.0,
+            enabled: true,
+        },
+        FastPrefRow::Drag {
+            slot: 2,
+            label: state.chrome_cache.max_recent_label.as_ref(),
+            num_galley: g_rec,
+            target: NumericTarget::U32(&mut settings.general.max_recent_files),
+            min_f64: 1.0,
+            max_f64: 64.0,
+            enabled: true,
+        },
+        FastPrefRow::Check {
+            label: state.chrome_cache.update_check.as_ref(),
+            checked: &mut settings.general.check_for_updates,
+            enabled: true,
+        },
+    ];
+    show_fast_pref_rows(
+        ui,
+        &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
+        top_rows,
+    );
+}
+
+fn show_general_autosave_fast(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+) {
+    if let Some(ref heading) = state.chrome_cache.autosave_heading {
         paint_galley(ui, heading);
     }
+
+    let as_en = settings.autosave.enabled;
+    let g_int = state
+        .chrome_cache
+        .numeric_galley(ui, 3, settings.autosave.interval_seconds);
+    let g_keep = state
+        .chrome_cache
+        .numeric_galley(ui, 4, settings.autosave.keep_count as u64);
+    let g_age = state
+        .chrome_cache
+        .numeric_galley(ui, 5, u64::from(settings.autosave.max_age_days));
+    let as_rows = [
+        FastPrefRow::Check {
+            label: state.chrome_cache.autosave_enabled.as_ref(),
+            checked: &mut settings.autosave.enabled,
+            enabled: true,
+        },
+        FastPrefRow::Drag {
+            slot: 3,
+            label: state.chrome_cache.autosave_interval_label.as_ref(),
+            num_galley: g_int,
+            target: NumericTarget::U64(&mut settings.autosave.interval_seconds),
+            min_f64: 10.0,
+            max_f64: 3600.0,
+            enabled: as_en,
+        },
+        FastPrefRow::Drag {
+            slot: 4,
+            label: state.chrome_cache.autosave_keep_label.as_ref(),
+            num_galley: g_keep,
+            target: NumericTarget::Usize(&mut settings.autosave.keep_count),
+            min_f64: 1.0,
+            max_f64: 100.0,
+            enabled: as_en,
+        },
+        FastPrefRow::Drag {
+            slot: 5,
+            label: state.chrome_cache.autosave_max_age_label.as_ref(),
+            num_galley: g_age,
+            target: NumericTarget::U32(&mut settings.autosave.max_age_days),
+            min_f64: 0.0,
+            max_f64: 365.0,
+            enabled: as_en,
+        },
+        FastPrefRow::Check {
+            label: state.chrome_cache.autosave_on_every_change.as_ref(),
+            checked: &mut settings.autosave.on_every_change,
+            enabled: as_en,
+        },
+        FastPrefRow::Check {
+            label: state.chrome_cache.autosave_backup_enabled.as_ref(),
+            checked: &mut settings.autosave.backup_enabled,
+            enabled: as_en,
+        },
+    ];
+    show_fast_pref_rows(
+        ui,
+        &mut state.active_drag_slot,
+        &mut state.pending_drag_focus_slot,
+        as_rows,
+    );
+    if let Some(ref info) = state.chrome_cache.autosave_retention_info {
+        paint_galley(ui, info);
+    }
+}
+
+fn show_general_page_fast(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+) {
+    show_general_top_fast(ui, state, settings);
+    ui.separator();
+    show_general_autosave_fast(ui, state, settings);
+}
+
+fn show_general_page_a11y(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+    has_accesskit: bool,
+) {
+    let focused_id = ui.memory(egui::Memory::focused);
 
     let v_undo = u64::from(settings.general.undo_levels);
     let undo_lbl = state.chrome_cache.undo_label.take();
@@ -1294,7 +2082,12 @@ fn show_general_page(
     state.chrome_cache.max_recent_label = recent_lbl;
 
     if let Some(ref chk) = state.chrome_cache.update_check {
-        fast_checkbox(ui, &mut settings.general.check_for_updates, chk);
+        fast_checkbox_a11y(
+            ui,
+            &mut settings.general.check_for_updates,
+            chk,
+            has_accesskit,
+        );
     }
 
     ui.separator();
@@ -1302,7 +2095,7 @@ fn show_general_page(
         paint_galley(ui, heading);
     }
     if let Some(ref chk) = state.chrome_cache.autosave_enabled {
-        fast_checkbox(ui, &mut settings.autosave.enabled, chk);
+        fast_checkbox_a11y(ui, &mut settings.autosave.enabled, chk, has_accesskit);
     }
     if settings.autosave.enabled {
         show_autosave_fields(ui, state, settings, has_accesskit, focused_id);
@@ -1311,13 +2104,31 @@ fn show_general_page(
             show_autosave_fields(ui, state, settings, has_accesskit, focused_id);
         });
     }
+}
+
+fn show_general_page(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+    catalog: &Catalog,
+    has_accesskit: bool,
+) {
+    if let Some(ref heading) = state.chrome_cache.general_heading {
+        paint_galley(ui, heading);
+    }
+
+    if !has_accesskit && state.active_drag_slot.is_none() {
+        show_general_page_fast(ui, state, settings);
+    } else {
+        show_general_page_a11y(ui, state, settings, has_accesskit);
+    }
 
     ui.separator();
     let import_clicked = state
         .chrome_cache
         .import_btn
         .as_ref()
-        .is_some_and(|g| fast_button(ui, g));
+        .is_some_and(|g| fast_button_a11y(ui, g, has_accesskit));
     if import_clicked {
         match import_aegisub_settings_from_path_with_catalog(
             &state.aegisub_config_path,
@@ -3609,5 +4420,179 @@ mod tests {
         harness.get_by_label("Layer").click();
         harness.run();
         assert!(!settings.borrow().interface.show_col_layer);
+    }
+
+    #[test]
+    fn batched_non_accesskit_general_shape_parity() {
+        use egui::epaint::{ClippedShape, Shape};
+        use egui::{Pos2, RawInput, Rect, Vec2};
+
+        fn collect_shapes(shapes: &[ClippedShape], out: &mut Vec<String>) {
+            fn push(s: &Shape, out: &mut Vec<String>) {
+                match s {
+                    Shape::Rect(r) => out.push(format!(
+                        "rect:{:?}:{:?}:{:?}:{:?}",
+                        r.rect, r.corner_radius, r.fill, r.stroke
+                    )),
+                    Shape::Text(t) => out.push(format!(
+                        "text:{:?}:{}:{}",
+                        t.pos,
+                        t.galley.text(),
+                        t.override_text_color
+                            .map_or_else(|| "none".to_owned(), |c| format!("{c:?}"))
+                    )),
+                    Shape::LineSegment { points, stroke } => {
+                        out.push(format!("line:{points:?}:{stroke:?}"));
+                    }
+                    Shape::Vec(v) => {
+                        for child in v {
+                            push(child, out);
+                        }
+                    }
+                    other => out.push(format!("other:{other:?}")),
+                }
+            }
+            for cs in shapes {
+                push(&cs.shape, out);
+            }
+        }
+
+        let cat = Catalog::for_locale(Locale::En);
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 520.0))),
+            ..Default::default()
+        };
+
+        let ctx_fast = egui::Context::default();
+        ctx_fast.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+        let mut fast_dlg = PreferencesDialogState::default();
+        let mut fast_cfg = AppSettings::default();
+
+        let ctx_a11y = egui::Context::default();
+        ctx_a11y.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+        let mut a11y_dlg = PreferencesDialogState::default();
+        let mut a11y_cfg = AppSettings::default();
+
+        let mut out_fast = ctx_fast.run_ui(raw.clone(), |ui| {
+            fast_dlg.chrome_cache.sync(ui, &cat);
+            show_general_page(ui, &mut fast_dlg, &mut fast_cfg, &cat, false);
+        });
+        out_fast.textures_delta.clear();
+        let mut out_a11y = ctx_a11y.run_ui(raw, |ui| {
+            a11y_dlg.chrome_cache.sync(ui, &cat);
+            show_general_page(ui, &mut a11y_dlg, &mut a11y_cfg, &cat, true);
+        });
+        out_a11y.textures_delta.clear();
+
+        let mut fast_shapes = Vec::new();
+        let mut a11y_shapes = Vec::new();
+        collect_shapes(&out_fast.shapes, &mut fast_shapes);
+        collect_shapes(&out_a11y.shapes, &mut a11y_shapes);
+        assert_eq!(
+            fast_shapes, a11y_shapes,
+            "batched non-AccessKit General page shapes diverged from per-widget path"
+        );
+    }
+
+    #[test]
+    fn batched_non_accesskit_interactions_work() {
+        use egui::epaint::{ClippedShape, Shape};
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+
+        fn find_text_rect(shapes: &[ClippedShape], needle: &str) -> Option<Rect> {
+            fn walk(s: &Shape, needle: &str) -> Option<Rect> {
+                match s {
+                    Shape::Text(t) if t.galley.text() == needle => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    Shape::Vec(v) => v.iter().find_map(|c| walk(c, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        let cat = Catalog::for_locale(Locale::En);
+        let raw = |events: Vec<Event>| RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 520.0))),
+            events,
+            ..Default::default()
+        };
+        let click_at = |p: Pos2| {
+            vec![
+                Event::PointerMoved(p),
+                Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+        let mut state = PreferencesDialogState::default();
+        let mut settings = AppSettings::default();
+        let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let mut cmds = CommandRegistry::new_default();
+
+        let mut step_frame = |state: &mut PreferencesDialogState,
+                              settings: &mut AppSettings,
+                              events: Vec<Event>|
+         -> (PrefsDialogAction, Vec<ClippedShape>) {
+            let mut act = PrefsDialogAction::None;
+            let mut out = ctx.run_ui(raw(events), |ui| {
+                act = show_preferences_dialog(ui, state, settings, &mut theme_ctl, &mut cmds, &cat);
+            });
+            out.textures_delta.clear();
+            (act, out.shapes)
+        };
+
+        let (_, shapes1) = step_frame(&mut state, &mut settings, Vec::new());
+        let check_pos = find_text_rect(&shapes1, "Opt-in update check")
+            .expect("checkbox text")
+            .center();
+        let undo_str = settings.general.undo_levels.to_string();
+        let undo_box_pos = find_text_rect(&shapes1, &undo_str)
+            .expect("undo numeric text")
+            .center();
+        let sidebar_audio_pos = find_text_rect(&shapes1, "Audio")
+            .expect("Audio sidebar item")
+            .center();
+        let apply_pos = find_text_rect(&shapes1, "Apply")
+            .expect("Apply footer button")
+            .center();
+
+        let prev_chk = settings.general.check_for_updates;
+        step_frame(&mut state, &mut settings, click_at(check_pos));
+        assert_ne!(settings.general.check_for_updates, prev_chk);
+        assert!(state.active_drag_slot.is_none());
+
+        step_frame(
+            &mut state,
+            &mut settings,
+            vec![Event::PointerMoved(undo_box_pos)],
+        );
+        assert_eq!(state.active_drag_slot, Some(0));
+
+        step_frame(
+            &mut state,
+            &mut settings,
+            vec![Event::PointerMoved(apply_pos)],
+        );
+        assert!(state.active_drag_slot.is_none());
+
+        let (apply_act, _) = step_frame(&mut state, &mut settings, click_at(apply_pos));
+        assert_eq!(apply_act, PrefsDialogAction::Apply);
+
+        step_frame(&mut state, &mut settings, click_at(sidebar_audio_pos));
+        assert_eq!(state.active_page, PrefsPage::Audio);
     }
 }

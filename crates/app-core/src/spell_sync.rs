@@ -89,6 +89,7 @@ pub(crate) struct SpellSync {
     updated: Vec<usize>,
     dirty: Vec<usize>,
     span_buf: Vec<SpellSpan>,
+    text_scratch: String,
     pub(crate) wakeup_registered: bool,
 }
 
@@ -236,7 +237,7 @@ impl EditorApp {
     }
 
     fn should_skip_row_spellcheck(&self, row: usize, raw: &str) -> bool {
-        if has_karaoke_override_tag(raw) {
+        if raw.trim().is_empty() || has_karaoke_override_tag(raw) {
             return true;
         }
         if let Some((is_comment, effect)) = self.shell.grid.row_meta_for_spell(row) {
@@ -409,45 +410,45 @@ impl EditorApp {
 
     /// Requests / applies the spans of one grid row (keeps the previous spans while pending).
     fn refresh_grid_row(&mut self, row: usize, lang: &SpellLanguage) {
-        let Some(raw) = self.shell.doc.effective_event_text(row).map(str::to_owned) else {
+        let Some(raw_ref) = self.shell.doc.effective_event_text(row) else {
             return;
         };
-        if self.should_skip_row_spellcheck(row, &raw) {
+        if self.should_skip_row_spellcheck(row, raw_ref) {
             self.shell.grid.spell.set_row(row, &[]);
             return;
         }
-        let Some(spans) = self
+        let mut raw = std::mem::take(&mut self.spell_sync.text_scratch);
+        raw.clear();
+        raw.push_str(raw_ref);
+        if let Some(spans) = self
             .spellcheck
             .get_or_queue_ready(GRID_KEY_BASE + row, &raw, lang, 0)
-        else {
-            return;
-        };
-        let Some(disp) = self.shell.grid.row_display_text(row) else {
-            return;
-        };
-        let mode = self.shell.grid.display_cfg.mode;
-        let buf = &mut self.spell_sync.span_buf;
-        Self::map_spans_to_display(&raw, disp, mode, spans, buf);
-        self.shell.grid.spell.set_row(row, buf);
+            && let Some(disp) = self.shell.grid.row_display_text(row)
+        {
+            let mode = self.shell.grid.display_cfg.mode;
+            let buf = &mut self.spell_sync.span_buf;
+            Self::map_spans_to_display(&raw, disp, mode, spans, buf);
+            self.shell.grid.spell.set_row(row, buf);
+        }
+        self.spell_sync.text_scratch = raw;
     }
 
-    fn active_spell_target(&self, active_idx: usize) -> (bool, usize, usize, Option<String>) {
+    fn active_spell_target(&self, active_idx: usize) -> (bool, usize, usize, Option<&str>) {
         let edit_second = crate::second_sub_bridge::edit_target_is_second(self);
         if edit_second && let Some(ref sec) = self.second_sub {
             let s_idx = sec.doc.active_line().unwrap_or(0);
-            let raw = sec.doc.effective_event_text(s_idx).map(str::to_owned);
+            let raw = sec.doc.effective_event_text(s_idx);
             (true, s_idx, SECOND_KEY_BASE + s_idx, raw)
         } else {
-            let raw = self
-                .shell
-                .doc
-                .effective_event_text(active_idx)
-                .map(str::to_owned);
+            let raw = self.shell.doc.effective_event_text(active_idx);
             (false, active_idx, active_idx, raw)
         }
     }
 
     fn should_skip_spell_for_target(&self, edit_second: bool, idx: usize, raw: &str) -> bool {
+        if raw.trim().is_empty() {
+            return true;
+        }
         if !edit_second {
             return self.should_skip_row_spellcheck(idx, raw);
         }
@@ -464,6 +465,21 @@ impl EditorApp {
                         )
                     })
             })
+    }
+
+    fn clear_active_spell_underlines(
+        &mut self,
+        edit_second: bool,
+        target_idx: usize,
+        key_hash: Option<u64>,
+    ) {
+        if !self.shell.editbox.spell_errors.is_empty() {
+            self.shell.editbox.spell_errors.clear();
+        }
+        self.shell.editbox.spell_errors_key = key_hash.map(|h| (target_idx, h));
+        if !edit_second && key_hash.is_some() {
+            self.shell.grid.spell.set_row(target_idx, &[]);
+        }
     }
 
     fn sync_active_line_spell(&mut self, active_idx: usize, active_arrived: bool, now_ns: u64) {
@@ -485,15 +501,26 @@ impl EditorApp {
 
         // Defer spellcheck work on rapid typing AND on immediate line-switch frame 0 so
         // selection clicks/arrows pay 0 us for spellcheck (stale underlines are cleared at once
-        // and the background check runs on the next frame).
+        // and the background check runs on the next frame). Empty / skipped lines settle
+        // immediately without arming a repaint timer or waking the background worker.
         if !active_arrived && key_changed {
+            let skipped = match self.active_spell_target(active_idx).3 {
+                None => Some(None),
+                Some(raw) if self.should_skip_spell_for_target(edit_second, target_idx, raw) => {
+                    Some(Some(ui_editbox::spell_text_hash(raw)))
+                }
+                Some(_) => None,
+            };
             self.spell_sync.active_key = Some(key);
             self.spell_sync.active_last_idx = Some(spell_key);
-            self.spell_sync.active_grid_pending = !edit_second;
-            if !self.shell.editbox.spell_errors.is_empty() {
-                self.shell.editbox.spell_errors.clear();
+            if let Some(key_hash) = skipped {
+                self.spell_sync.active_grid_pending = false;
+                self.spell_sync.active_dirty_since = None;
+                self.clear_active_spell_underlines(edit_second, target_idx, key_hash);
+                return;
             }
-            self.shell.editbox.spell_errors_key = None;
+            self.spell_sync.active_grid_pending = !edit_second;
+            self.clear_active_spell_underlines(edit_second, target_idx, None);
             self.spell_sync.active_dirty_since = Some(if switched_line {
                 SpellStamp::NextFrame
             } else {
@@ -517,22 +544,21 @@ impl EditorApp {
         let Some(cfg) = self.spell_sync.cfg.take() else {
             return;
         };
-        let (_, _, _, target_raw) = self.active_spell_target(active_idx);
-        let Some(raw_text) = target_raw else {
-            self.shell.editbox.spell_errors.clear();
-            self.shell.editbox.spell_errors_key = None;
+        let mut raw_text = std::mem::take(&mut self.spell_sync.text_scratch);
+        raw_text.clear();
+        if let Some(raw_ref) = self.active_spell_target(active_idx).3 {
+            raw_text.push_str(raw_ref);
+        } else {
+            self.clear_active_spell_underlines(edit_second, target_idx, None);
+            self.spell_sync.text_scratch = raw_text;
             self.spell_sync.cfg = Some(cfg);
             self.spell_sync.active_key = Some(key);
             self.spell_sync.active_last_idx = Some(spell_key);
             return;
-        };
+        }
         let text_hash = ui_editbox::spell_text_hash(&raw_text);
         if self.should_skip_spell_for_target(edit_second, target_idx, &raw_text) {
-            self.shell.editbox.spell_errors.clear();
-            self.shell.editbox.spell_errors_key = Some((target_idx, text_hash));
-            if !edit_second {
-                self.shell.grid.spell.set_row(target_idx, &[]);
-            }
+            self.clear_active_spell_underlines(edit_second, target_idx, Some(text_hash));
         } else {
             let spans = self
                 .spellcheck
@@ -549,6 +575,7 @@ impl EditorApp {
                 self.shell.grid.spell.set_row(target_idx, buf);
             }
         }
+        self.spell_sync.text_scratch = raw_text;
         self.spell_sync.cfg = Some(cfg);
         self.spell_sync.active_key = Some(key);
         self.spell_sync.active_last_idx = Some(spell_key);
@@ -690,12 +717,13 @@ impl EditorApp {
         };
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
         let (edit_second, target_idx, spell_key, raw_opt) = self.active_spell_target(active_idx);
+        let raw_owned = raw_opt.map(str::to_owned);
         let target_commit_id = if edit_second && let Some(ref sec) = self.second_sub {
             sec.doc.commit_id()
         } else {
             self.shell.doc.commit_id()
         };
-        if let Some(raw_text) = raw_opt {
+        if let Some(raw_text) = raw_owned {
             let text_hash = ui_editbox::spell_text_hash(&raw_text);
             if self.should_skip_spell_for_target(edit_second, target_idx, &raw_text) {
                 self.shell.editbox.spell_errors.clear();
@@ -777,7 +805,7 @@ mod w14_6b_spell_tests {
         assert!(edit_second);
         assert_eq!(target_idx, 2);
         assert_eq!(spell_key, SECOND_KEY_BASE + 2);
-        assert_eq!(raw.as_deref(), Some("Sec two wrdd"));
+        assert_eq!(raw, Some("Sec two wrdd"));
 
         // #74: next_debounce_wait returns Some(dur) while pending and None once elapsed.
         app.spell_sync.active_dirty_since = Some(SpellStamp::now(1_000_000));
@@ -854,5 +882,56 @@ mod w14_6b_spell_tests {
         app.collect_visible_rows_into(&mut vis);
         assert_eq!(vis, vec![10, 11, 12, 13, 14]);
         let _ = PathBuf::new();
+    }
+
+    #[test]
+    fn w14_empty_and_whitespace_lines_skip_spell_queue_and_debounce() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 0-event script (ScriptFile::new_default) also skips without arming debounce.
+        let mut empty_app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        empty_app.sync_spellcheck(0, 0);
+        assert!(empty_app.spell_sync.active_dirty_since.is_none());
+        assert!(empty_app.spell_sync.next_debounce_wait(0).is_none());
+
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        app.spellcheck = spellcheck::AsyncSpellChecker::new_with_wakeup(
+            spellcheck::SpellChecker::empty(),
+            Arc::new(move || {
+                woke_cb.store(true, Ordering::Release);
+            }),
+        );
+
+        // Blank default line with ZeroClock (now_ns == 0) must not arm a repaint timer or queue work.
+        app.shell.grid.spell.visible_rows = vec![0];
+        app.sync_spellcheck(0, 0);
+        assert!(app.spell_sync.active_dirty_since.is_none());
+        assert!(app.spell_sync.next_debounce_wait(0).is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!app.spellcheck.poll_results());
+        assert!(!woke.load(Ordering::Acquire));
+
+        // Whitespace-only edit also skips spellcheck queueing and timers.
+        app.shell
+            .doc
+            .commit(
+                "whitespace line",
+                ass_core::EditCommand::ModifyEventText {
+                    index: 0,
+                    before: String::new(),
+                    after: "   \t  ".to_owned(),
+                },
+                document::CommitType::TEXT,
+            )
+            .expect("commit");
+        app.sync_spellcheck(0, 0);
+        assert!(app.spell_sync.active_dirty_since.is_none());
+        assert!(app.spell_sync.next_debounce_wait(0).is_none());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!app.spellcheck.poll_results());
+        assert!(!woke.load(Ordering::Acquire));
     }
 }

@@ -6924,6 +6924,90 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert!(!app.shell.fonts_check.running);
         assert!(app.shell.fonts_check.report.is_none());
     }
+
+    #[test]
+    fn w14_multi_audio_zero_clock_harness_settles_within_budget() {
+        struct ZeroClock;
+        impl playback::Clock for ZeroClock {
+            fn now_ns(&self) -> u64 {
+                0
+            }
+        }
+        struct MultiAudioMock;
+        impl media::MediaFactory for MultiAudioMock {
+            fn open_video(
+                &mut self,
+                _path: &Path,
+                _ctx: &egui::Context,
+                _ass_text: String,
+            ) -> Result<Box<dyn media::VideoProvider>, String> {
+                Ok(Box::new(DummyVideoProvider::new(1920, 1080, 24_000, 240)))
+            }
+            fn open_audio(
+                &mut self,
+                path: &Path,
+                ctx: &egui::Context,
+            ) -> Result<Box<dyn media::AudioProvider>, String> {
+                self.open_audio_track(path, -1, ctx)
+            }
+            fn list_audio_tracks(
+                &self,
+                _path: &Path,
+            ) -> Result<Vec<media::AudioTrackEntry>, String> {
+                Ok(vec![
+                    media::AudioTrackEntry {
+                        stream_index: 1,
+                        label: "#1: eac3 [jpn]".to_owned(),
+                        channels: 2,
+                        sample_rate: 48_000,
+                        codec: "eac3".to_owned(),
+                        language: "jpn".to_owned(),
+                        title: String::new(),
+                        is_default: true,
+                    },
+                    media::AudioTrackEntry {
+                        stream_index: 2,
+                        label: "#2: eac3 [eng]".to_owned(),
+                        channels: 2,
+                        sample_rate: 48_000,
+                        codec: "eac3".to_owned(),
+                        language: "eng".to_owned(),
+                        title: "Commentary".to_owned(),
+                        is_default: false,
+                    },
+                ])
+            }
+            fn open_audio_track(
+                &mut self,
+                _path: &Path,
+                _track: i32,
+                _ctx: &egui::Context,
+            ) -> Result<Box<dyn media::AudioProvider>, String> {
+                Ok(Box::new(media::WavAudioProvider::synthetic(12_000, 48_000)))
+            }
+        }
+
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.factory = Some(Box::new(MultiAudioMock));
+        let shared = std::rc::Rc::new(std::cell::RefCell::new(app));
+        let ui_app = std::rc::Rc::clone(&shared);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                ui_app.borrow_mut().show(ui, &ZeroClock);
+            });
+        let init_steps = harness.try_run().expect("initial frame settles");
+        shared
+            .borrow_mut()
+            .open_video(Path::new("multi_audio_settle.mkv"), &harness.ctx)
+            .expect("open video");
+        let open_steps = harness
+            .try_run()
+            .expect("ChooseAudioTrack modal settles <= 4 steps");
+        assert!(init_steps <= 4, "init_steps={init_steps}");
+        assert!(open_steps <= 4, "open_steps={open_steps}");
+    }
 }
 
 pub mod file_menu;
