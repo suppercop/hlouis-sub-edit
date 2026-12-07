@@ -1114,18 +1114,28 @@ fn push_space_i32_buf(buf: &mut [u8; 256], mut blen: usize, n: i32) -> usize {
 }
 
 #[inline]
-#[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
+#[allow(clippy::cast_possible_truncation)]
 fn round_i32(v: f64) -> i32 {
+    if (-1_000_000.0..=1_000_000.0).contains(&v) {
+        // Exact round-half-away-from-zero without CRT/libm `round()` call;
+        // `v - f64::from(t)` is rounding-error-free by Sterbenz's lemma for |v| <= 1e6.
+        let t = v as i32;
+        let frac = v - f64::from(t);
+        return t + i32::from(frac >= 0.5) - i32::from(frac <= -0.5);
+    }
+    round_i32_edge(v)
+}
+
+#[cold]
+#[inline(never)]
+fn round_i32_edge(v: f64) -> i32 {
     if !v.is_finite() {
-        return 0;
+        0
+    } else if v < 0.0 {
+        -1_000_000
+    } else {
+        1_000_000
     }
-    let clamped = v.clamp(-1_000_000.0, 1_000_000.0);
-    // Fast path for exact integer coordinates (avoids CRT `round()` call on x86_64 MSVC).
-    let t = clamped as i32;
-    if f64::from(t) == clamped {
-        return t;
-    }
-    clamped.round() as i32
 }
 
 #[inline]

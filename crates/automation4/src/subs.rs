@@ -330,6 +330,14 @@ impl SubsState {
                 new_entries.push(EventEntry::Event(ev));
             }
             events_sec.set_entries(new_entries);
+        } else if let Some(entries) = events_sec.entries_mut_dense() {
+            for (idx, slot) in events.into_iter().enumerate() {
+                if let EventSlot::Edited(ev) = slot
+                    && let Some(EventEntry::Event(dst)) = entries.get_mut(idx)
+                {
+                    *dst = ev;
+                }
+            }
         } else {
             for (idx, slot) in events.into_iter().enumerate() {
                 if let EventSlot::Edited(ev) = slot
@@ -345,7 +353,7 @@ impl SubsState {
         &self,
         lua: &Lua,
         idx1: isize,
-        event_mt: Option<&Table>,
+        event_mt: Option<Table>,
     ) -> mlua::Result<Value> {
         if idx1 <= 0 {
             return Ok(Value::Nil);
@@ -596,7 +604,7 @@ fn retain_excluding_sorted<T>(vec: &mut Vec<T>, base0: usize, sorted_1based: &[u
     });
 }
 
-fn event_to_lua(lua: &Lua, ev: &AssEvent, event_mt: Option<&Table>) -> mlua::Result<Value> {
+fn event_to_lua(lua: &Lua, ev: &AssEvent, event_mt: Option<Table>) -> mlua::Result<Value> {
     let tbl = lua.create_table_with_capacity(0, 15)?;
     tbl.raw_set("class", "dialogue")?;
     tbl.raw_set("section", "[Events]")?;
@@ -620,7 +628,7 @@ fn event_to_lua(lua: &Lua, ev: &AssEvent, event_mt: Option<&Table>) -> mlua::Res
     tbl.raw_set("effect", ev.effect())?;
     tbl.raw_set("text", ev.text())?;
     if let Some(mt) = event_mt {
-        let _ = tbl.set_metatable(Some(mt.clone()));
+        let _ = tbl.set_metatable(Some(mt));
     }
     Ok(Value::Table(tbl))
 }
@@ -657,10 +665,30 @@ pub(crate) fn style_to_lua(lua: &Lua, st: &AssStyle) -> mlua::Result<Value> {
     Ok(Value::Table(tbl))
 }
 
-fn read_str(tbl: &Table, key: &str, default: &str) -> mlua::Result<String> {
-    match tbl.get::<Value>(key)? {
-        Value::Nil => Ok(default.to_owned()),
-        Value::String(s) => Ok(s.to_str()?.to_owned()),
+#[inline]
+fn tbl_field<const USE_GET: bool>(tbl: &Table, key: &str) -> mlua::Result<Value> {
+    if USE_GET {
+        tbl.get(key)
+    } else {
+        tbl.raw_get(key)
+    }
+}
+
+fn read_str<const USE_GET: bool>(tbl: &Table, key: &str, default: &str) -> mlua::Result<String> {
+    match tbl_field::<USE_GET>(tbl, key)? {
+        Value::Nil => Ok(if default.is_empty() {
+            String::new()
+        } else {
+            default.to_owned()
+        }),
+        Value::String(s) => {
+            let text = s.to_str()?;
+            Ok(if text.is_empty() {
+                String::new()
+            } else {
+                text.to_owned()
+            })
+        }
         Value::Integer(i) => Ok(i.to_string()),
         Value::Number(f) => Ok(f.to_string()),
         Value::Boolean(b) => Ok(b.to_string()),
@@ -672,8 +700,8 @@ fn read_str(tbl: &Table, key: &str, default: &str) -> mlua::Result<String> {
     }
 }
 
-fn read_opt_i64(tbl: &Table, key: &str) -> mlua::Result<Option<i64>> {
-    match tbl.get::<Value>(key)? {
+fn read_opt_i64<const USE_GET: bool>(tbl: &Table, key: &str) -> mlua::Result<Option<i64>> {
+    match tbl_field::<USE_GET>(tbl, key)? {
         Value::Nil => Ok(None),
         Value::Integer(i) => Ok(Some(i)),
         Value::Number(f) if f.is_finite() =>
@@ -689,8 +717,24 @@ fn read_opt_i64(tbl: &Table, key: &str) -> mlua::Result<Option<i64>> {
     }
 }
 
-fn read_i64(tbl: &Table, key: &str, default: i64) -> mlua::Result<i64> {
-    Ok(read_opt_i64(tbl, key)?.unwrap_or(default))
+#[inline]
+fn resolve_margin_for_parse<const USE_GET: bool>(
+    tbl: &Table,
+    lazy_orig: Option<(&Rc<RefCell<SubsState>>, usize)>,
+    default: i64,
+) -> Result<i64, AutomationError> {
+    let mt = read_opt_i64::<USE_GET>(tbl, "margin_t")?;
+    let mb = read_opt_i64::<USE_GET>(tbl, "margin_b")?;
+    let mv_raw = read_opt_i64::<USE_GET>(tbl, "margin_v")?;
+    if mt == mv_raw && mb == mv_raw {
+        return Ok(mv_raw.unwrap_or(default));
+    }
+    let orig_mv = lazy_orig.and_then(|(cell, idx)| cell.borrow().margin_v_at(idx));
+    Ok(resolve_margin_v(mt, mb, mv_raw, orig_mv, default))
+}
+
+fn read_i64<const USE_GET: bool>(tbl: &Table, key: &str, default: i64) -> mlua::Result<i64> {
+    Ok(read_opt_i64::<USE_GET>(tbl, key)?.unwrap_or(default))
 }
 
 #[inline]
@@ -740,8 +784,8 @@ fn resolve_margin_v(
     }
 }
 
-fn read_f64(tbl: &Table, key: &str, default: f64) -> mlua::Result<f64> {
-    match tbl.get::<Value>(key)? {
+fn read_f64<const USE_GET: bool>(tbl: &Table, key: &str, default: f64) -> mlua::Result<f64> {
+    match tbl_field::<USE_GET>(tbl, key)? {
         Value::Nil => Ok(default),
         Value::Integer(i) => Ok(i as f64),
         Value::Number(f) if f.is_finite() => Ok(f),
@@ -789,8 +833,8 @@ fn val_to_usize(v: &Value, min_val: usize) -> Option<usize> {
     }
 }
 
-fn read_flag_i32(tbl: &Table, key: &str, default: i32) -> mlua::Result<i32> {
-    match tbl.get::<Value>(key)? {
+fn read_flag_i32<const USE_GET: bool>(tbl: &Table, key: &str, default: i32) -> mlua::Result<i32> {
+    match tbl_field::<USE_GET>(tbl, key)? {
         Value::Boolean(b) => Ok(if b { -1 } else { 0 }),
         Value::Integer(i) => Ok(if i == 0 { 0 } else { -1 }),
         Value::Number(f) => Ok(if f == 0.0 { 0 } else { -1 }),
@@ -798,92 +842,132 @@ fn read_flag_i32(tbl: &Table, key: &str, default: i32) -> mlua::Result<i32> {
     }
 }
 
+enum LineClassKind {
+    Dialogue,
+    Info,
+    Style,
+}
+
+#[inline]
+fn read_line_class_kind<const USE_GET: bool>(
+    tbl: &Table,
+) -> Result<LineClassKind, AutomationError> {
+    match tbl_field::<USE_GET>(tbl, "class")? {
+        Value::Nil => Ok(LineClassKind::Dialogue),
+        Value::String(s) => match s.as_bytes().as_ref() {
+            b"dialogue" | b"" => Ok(LineClassKind::Dialogue),
+            b"info" => Ok(LineClassKind::Info),
+            b"style" => Ok(LineClassKind::Style),
+            _ => {
+                let text = s.to_str()?;
+                Err(AutomationError::SubsError(format!(
+                    "unsupported subtitle line class '{text}'"
+                )))
+            }
+        },
+        other => Err(mlua::Error::FromLuaConversionError {
+            from: other.type_name(),
+            to: "string field 'class'".to_owned(),
+            message: None,
+        }
+        .into()),
+    }
+}
+
 fn parse_lua_line_table(
     tbl: &Table,
-    orig_mv: Option<i64>,
+    lazy_orig: Option<(&Rc<RefCell<SubsState>>, usize)>,
+    known_event_mt: Option<&Table>,
 ) -> Result<ParsedLuaLine, AutomationError> {
-    let class = read_str(tbl, "class", "dialogue")?;
-    match class.as_str() {
-        "info" => {
-            let key = read_str(tbl, "key", "")?;
+    let use_get = match tbl.metatable() {
+        None => false,
+        Some(mt) => known_event_mt != Some(&mt),
+    };
+    if use_get {
+        parse_lua_line_table_inner::<true>(tbl, lazy_orig)
+    } else {
+        parse_lua_line_table_inner::<false>(tbl, lazy_orig)
+    }
+}
+
+fn parse_lua_line_table_inner<const USE_GET: bool>(
+    tbl: &Table,
+    lazy_orig: Option<(&Rc<RefCell<SubsState>>, usize)>,
+) -> Result<ParsedLuaLine, AutomationError> {
+    match read_line_class_kind::<USE_GET>(tbl)? {
+        LineClassKind::Info => {
+            let key = read_str::<USE_GET>(tbl, "key", "")?;
             if key.is_empty() {
                 return Err(AutomationError::SubsError(
                     "info line requires non-empty 'key'".to_owned(),
                 ));
             }
-            let value = read_str(tbl, "value", "")?;
+            let value = read_str::<USE_GET>(tbl, "value", "")?;
             Ok(ParsedLuaLine::Info { key, value })
         }
-        "style" => {
+        LineClassKind::Style => {
             let mut st = AssStyle::default();
-            st.set_name(read_str(tbl, "name", "Default")?);
-            st.set_fontname(read_str(tbl, "fontname", "Arial")?);
-            st.set_fontsize(read_f64(tbl, "fontsize", 48.0)?);
-            st.set_primary_colour(read_str(tbl, "color1", "&H00FFFFFF")?);
-            st.set_secondary_colour(read_str(tbl, "color2", "&H000000FF")?);
-            st.set_outline_colour(read_str(tbl, "color3", "&H00000000")?);
-            st.set_back_colour(read_str(tbl, "color4", "&H00000000")?);
-            st.set_bold(read_flag_i32(tbl, "bold", 0)?);
-            st.set_italic(read_flag_i32(tbl, "italic", 0)?);
-            st.set_underline(read_flag_i32(tbl, "underline", 0)?);
-            st.set_strike_out(read_flag_i32(tbl, "strikeout", 0)?);
-            st.set_scale_x(read_f64(tbl, "scale_x", 100.0)?);
-            st.set_scale_y(read_f64(tbl, "scale_y", 100.0)?);
-            st.set_spacing(read_f64(tbl, "spacing", 0.0)?);
-            st.set_angle(read_f64(tbl, "angle", 0.0)?);
-            let bs = match tbl.get::<Value>("borderstyle")? {
-                Value::Nil => read_i64(tbl, "border_style", 1)?,
-                _ => read_i64(tbl, "borderstyle", 1)?,
+            st.set_name(read_str::<USE_GET>(tbl, "name", "Default")?);
+            st.set_fontname(read_str::<USE_GET>(tbl, "fontname", "Arial")?);
+            st.set_fontsize(read_f64::<USE_GET>(tbl, "fontsize", 48.0)?);
+            st.set_primary_colour(read_str::<USE_GET>(tbl, "color1", "&H00FFFFFF")?);
+            st.set_secondary_colour(read_str::<USE_GET>(tbl, "color2", "&H000000FF")?);
+            st.set_outline_colour(read_str::<USE_GET>(tbl, "color3", "&H00000000")?);
+            st.set_back_colour(read_str::<USE_GET>(tbl, "color4", "&H00000000")?);
+            st.set_bold(read_flag_i32::<USE_GET>(tbl, "bold", 0)?);
+            st.set_italic(read_flag_i32::<USE_GET>(tbl, "italic", 0)?);
+            st.set_underline(read_flag_i32::<USE_GET>(tbl, "underline", 0)?);
+            st.set_strike_out(read_flag_i32::<USE_GET>(tbl, "strikeout", 0)?);
+            st.set_scale_x(read_f64::<USE_GET>(tbl, "scale_x", 100.0)?);
+            st.set_scale_y(read_f64::<USE_GET>(tbl, "scale_y", 100.0)?);
+            st.set_spacing(read_f64::<USE_GET>(tbl, "spacing", 0.0)?);
+            st.set_angle(read_f64::<USE_GET>(tbl, "angle", 0.0)?);
+            let bs = match tbl_field::<USE_GET>(tbl, "borderstyle")? {
+                Value::Nil => read_i64::<USE_GET>(tbl, "border_style", 1)?,
+                _ => read_i64::<USE_GET>(tbl, "borderstyle", 1)?,
             };
             st.set_border_style(clamp_i32(bs));
-            st.set_outline(read_f64(tbl, "outline", 2.0)?);
-            st.set_shadow(read_f64(tbl, "shadow", 2.0)?);
-            let align = match tbl.get::<Value>("align")? {
-                Value::Nil => read_i64(tbl, "alignment", 2)?,
-                _ => read_i64(tbl, "align", 2)?,
+            st.set_outline(read_f64::<USE_GET>(tbl, "outline", 2.0)?);
+            st.set_shadow(read_f64::<USE_GET>(tbl, "shadow", 2.0)?);
+            let align = match tbl_field::<USE_GET>(tbl, "align")? {
+                Value::Nil => read_i64::<USE_GET>(tbl, "alignment", 2)?,
+                _ => read_i64::<USE_GET>(tbl, "align", 2)?,
             };
             st.set_alignment(clamp_i32(align));
-            st.set_margin_l(clamp_i32(read_i64(tbl, "margin_l", 10)?));
-            st.set_margin_r(clamp_i32(read_i64(tbl, "margin_r", 10)?));
-            let mt = read_opt_i64(tbl, "margin_t")?;
-            let mb = read_opt_i64(tbl, "margin_b")?;
-            let mv_raw = read_opt_i64(tbl, "margin_v")?;
-            let mv = resolve_margin_v(mt, mb, mv_raw, orig_mv, 10);
+            st.set_margin_l(clamp_i32(read_i64::<USE_GET>(tbl, "margin_l", 10)?));
+            st.set_margin_r(clamp_i32(read_i64::<USE_GET>(tbl, "margin_r", 10)?));
+            let mv = resolve_margin_for_parse::<USE_GET>(tbl, lazy_orig, 10)?;
             st.set_margin_v(clamp_i32(mv));
-            st.set_encoding(clamp_i32(read_i64(tbl, "encoding", 1)?));
+            st.set_encoding(clamp_i32(read_i64::<USE_GET>(tbl, "encoding", 1)?));
             Ok(ParsedLuaLine::Style(st))
         }
-        "dialogue" | "" => {
-            let start_ms = u64::try_from(read_i64(tbl, "start_time", 0)?.max(0)).unwrap_or(0);
-            let end_ms = u64::try_from(read_i64(tbl, "end_time", 5000)?.max(0)).unwrap_or(5000);
-            let text = read_str(tbl, "text", "")?;
+        LineClassKind::Dialogue => {
+            let start_ms =
+                u64::try_from(read_i64::<USE_GET>(tbl, "start_time", 0)?.max(0)).unwrap_or(0);
+            let end_ms =
+                u64::try_from(read_i64::<USE_GET>(tbl, "end_time", 5000)?.max(0)).unwrap_or(5000);
+            let text = read_str::<USE_GET>(tbl, "text", "")?;
             let mut ev = AssEvent::dialogue(
                 AssTime::from_ms_rounded(start_ms),
                 AssTime::from_ms_rounded(end_ms),
                 text,
             );
-            let is_comment = matches!(tbl.get::<Value>("comment")?, Value::Boolean(true));
+            let is_comment = matches!(tbl_field::<USE_GET>(tbl, "comment")?, Value::Boolean(true));
             ev.set_kind(if is_comment {
                 EventKind::Comment
             } else {
                 EventKind::Dialogue
             });
-            ev.set_layer(clamp_i32(read_i64(tbl, "layer", 0)?));
-            ev.set_style(read_str(tbl, "style", "Default")?);
-            ev.set_name(read_str(tbl, "actor", "")?);
-            ev.set_margin_l(clamp_i32(read_i64(tbl, "margin_l", 0)?));
-            ev.set_margin_r(clamp_i32(read_i64(tbl, "margin_r", 0)?));
-            let mt = read_opt_i64(tbl, "margin_t")?;
-            let mb = read_opt_i64(tbl, "margin_b")?;
-            let mv_raw = read_opt_i64(tbl, "margin_v")?;
-            let mv = resolve_margin_v(mt, mb, mv_raw, orig_mv, 0);
+            ev.set_layer(clamp_i32(read_i64::<USE_GET>(tbl, "layer", 0)?));
+            ev.set_style(read_str::<USE_GET>(tbl, "style", "Default")?);
+            ev.set_name(read_str::<USE_GET>(tbl, "actor", "")?);
+            ev.set_margin_l(clamp_i32(read_i64::<USE_GET>(tbl, "margin_l", 0)?));
+            ev.set_margin_r(clamp_i32(read_i64::<USE_GET>(tbl, "margin_r", 0)?));
+            let mv = resolve_margin_for_parse::<USE_GET>(tbl, lazy_orig, 0)?;
             ev.set_margin_v(clamp_i32(mv));
-            ev.set_effect(read_str(tbl, "effect", "")?);
+            ev.set_effect(read_str::<USE_GET>(tbl, "effect", "")?);
             Ok(ParsedLuaLine::Event(ev))
         }
-        other => Err(AutomationError::SubsError(format!(
-            "unsupported subtitle line class '{other}'"
-        ))),
     }
 }
 
@@ -1015,12 +1099,14 @@ fn build_append_fn(lua: &Lua, handle: SubsInner) -> mlua::Result<mlua::Function>
                 for i in 1..=len {
                     if let Value::Table(sub_t) = t.raw_get::<Value>(i)? {
                         parsed_lines.push(
-                            parse_lua_line_table(&sub_t, None).map_err(mlua::Error::external)?,
+                            parse_lua_line_table(&sub_t, None, None)
+                                .map_err(mlua::Error::external)?,
                         );
                     }
                 }
             } else {
-                parsed_lines.push(parse_lua_line_table(&t, None).map_err(mlua::Error::external)?);
+                parsed_lines
+                    .push(parse_lua_line_table(&t, None, None).map_err(mlua::Error::external)?);
             }
         }
         let mut st = handle.state.borrow_mut();
@@ -1062,7 +1148,7 @@ fn build_insert_fn(lua: &Lua, handle: SubsInner) -> mlua::Result<mlua::Function>
                     "subs.insert expects line tables".to_owned(),
                 )));
             };
-            parsed_lines.push(parse_lua_line_table(&t, None).map_err(mlua::Error::external)?);
+            parsed_lines.push(parse_lua_line_table(&t, None, None).map_err(mlua::Error::external)?);
         }
         let mut st = handle.state.borrow_mut();
         if st.len().saturating_add(parsed_lines.len()) > MAX_SUBS_BATCH {
@@ -1167,7 +1253,7 @@ impl UserData for SubsHandle {
                     .inner
                     .state
                     .borrow()
-                    .get_lua_line_with_mt(lua, idx, Some(&mt));
+                    .get_lua_line_with_mt(lua, idx, Some(mt));
             }
             let Value::String(s) = key else {
                 return Ok(Value::Nil);
@@ -1211,13 +1297,14 @@ impl UserData for SubsHandle {
                             .map_err(mlua::Error::external)
                     }
                     Value::Table(tbl) => {
-                        let orig_mv = if idx > 0 {
-                            this.inner.state.borrow().margin_v_at(idx.cast_unsigned())
+                        let lazy_orig = if idx > 0 {
+                            Some((&this.inner.state, idx.cast_unsigned()))
                         } else {
                             None
                         };
-                        let parsed =
-                            parse_lua_line_table(&tbl, orig_mv).map_err(mlua::Error::external)?;
+                        let known_mt = this.lua_cache.borrow().event_mt.clone();
+                        let parsed = parse_lua_line_table(&tbl, lazy_orig, known_mt.as_ref())
+                            .map_err(mlua::Error::external)?;
                         let mut st = this.inner.state.borrow_mut();
                         match idx.cmp(&0) {
                             std::cmp::Ordering::Equal => {
