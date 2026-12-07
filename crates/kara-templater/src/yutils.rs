@@ -182,11 +182,36 @@ fn load_cached_path_uncontended(
     Some((arc, face_idx))
 }
 
-fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u8>>, u32)> {
+fn safe_font_family(family: &str) -> Option<&str> {
     let clean = family.trim().trim_start_matches('@');
-    if clean.is_empty() {
+    if clean.is_empty() || clean.contains(['/', '\\', ':', '\0']) || clean.contains("..") {
         return None;
     }
+    let mut comps = std::path::Path::new(clean).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Some(clean),
+        _ => None,
+    }
+}
+
+fn read_font_within_dir(
+    dir: &std::path::Path,
+    candidate: &std::path::Path,
+) -> Option<(PathBuf, Vec<u8>)> {
+    if !candidate.is_file() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let canon_p = std::fs::canonicalize(candidate).ok()?;
+    if !canon_p.starts_with(&canon_dir) {
+        return None;
+    }
+    let raw = std::fs::read(&canon_p).ok()?;
+    Some((canon_p, raw))
+}
+
+fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u8>>, u32)> {
+    let clean = safe_font_family(family)?;
     let fam_lower = clean.to_ascii_lowercase();
     let lock = SYSTEM_FONT_INDEX.get_or_init(|| Mutex::new(SystemFontIndex::default()));
 
@@ -207,13 +232,11 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
     for dir in &dirs {
         for cand in known_font_candidates(&fam_lower, bold, italic) {
             let p = dir.join(cand);
-            if p.is_file()
-                && let Ok(raw) = std::fs::read(&p)
-            {
+            if let Some((canon_p, raw)) = read_font_within_dir(dir, &p) {
                 let arc = Arc::new(raw);
                 if let Ok(mut guard) = lock.lock() {
-                    guard.loaded.insert(p.clone(), Arc::clone(&arc));
-                    guard.faces.insert((fam_lower, bold, italic), (p, 0));
+                    guard.loaded.insert(canon_p.clone(), Arc::clone(&arc));
+                    guard.faces.insert((fam_lower, bold, italic), (canon_p, 0));
                 }
                 return Some((arc, 0));
             }
@@ -221,13 +244,11 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
         if !bold && !italic {
             for ext in ["ttf", "otf", "ttc"] {
                 let p = dir.join(format!("{clean}.{ext}"));
-                if p.is_file()
-                    && let Ok(raw) = std::fs::read(&p)
-                {
+                if let Some((canon_p, raw)) = read_font_within_dir(dir, &p) {
                     let arc = Arc::new(raw);
                     if let Ok(mut guard) = lock.lock() {
-                        guard.loaded.insert(p.clone(), Arc::clone(&arc));
-                        guard.faces.insert((fam_lower, false, false), (p, 0));
+                        guard.loaded.insert(canon_p.clone(), Arc::clone(&arc));
+                        guard.faces.insert((fam_lower, false, false), (canon_p, 0));
                     }
                     return Some((arc, 0));
                 }
@@ -1811,4 +1832,45 @@ pub(crate) fn install_yutils(
 
     lua.load(PURE_LUA_YUTILS_HELPERS).exec()?;
     Ok(yutils_tbl)
+}
+
+#[cfg(test)]
+mod w14_tests {
+    use super::*;
+
+    #[test]
+    fn safe_font_family_and_dir_containment_block_path_traversal() {
+        assert_eq!(safe_font_family("Arial"), Some("Arial"));
+        assert_eq!(safe_font_family(" @MS Gothic "), Some("MS Gothic"));
+        for bad in [
+            "../secret",
+            "a/b",
+            r"a\b",
+            "C:evil",
+            "a..b",
+            "bad\0font",
+            ".",
+        ] {
+            assert!(
+                safe_font_family(bad).is_none(),
+                "must reject unsafe font family {bad:?}"
+            );
+        }
+
+        let base = std::env::temp_dir().join(format!("kt_font_test_{}", std::process::id()));
+        let allowed = base.join("fonts");
+        let outside = base.join("outside.ttf");
+        std::fs::create_dir_all(&allowed).expect("mkdir");
+        std::fs::write(&outside, b"SECRET").expect("write outside");
+        let traversal = allowed.join("..").join("outside.ttf");
+        assert!(
+            read_font_within_dir(&allowed, &traversal).is_none(),
+            "parent-traversal path outside font dir must be rejected"
+        );
+        let inside = allowed.join("ok.ttf");
+        std::fs::write(&inside, b"OKFONT").expect("write inside");
+        let hit = read_font_within_dir(&allowed, &inside).expect("inside font");
+        assert_eq!(hit.1, b"OKFONT");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

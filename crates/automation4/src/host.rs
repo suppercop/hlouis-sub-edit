@@ -21,7 +21,7 @@ use crate::dialog::{
 };
 use crate::error::AutomationError;
 use crate::stdlib::{CancelledSentinel, RuntimeState, install_aegisub_runtime};
-use crate::subs::{SubsHandle, SubsState};
+use crate::subs::{MAX_SUBS_BATCH, SubsHandle, SubsState};
 
 /// Sandbox execution guardrails enforced by [`AutomationHost`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,6 +377,7 @@ fn make_registration_runtime(
     }))
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_registration(
     input: &ScriptRegInput,
     policy: &AutomationSandboxPolicy,
@@ -452,6 +453,26 @@ fn eval_registration(
     if let (Ok(rm), Ok(rf)) = (register_macro_fn, register_filter_fn) {
         let _ = aegisub_tbl.raw_set("register_macro", rm);
         let _ = aegisub_tbl.raw_set("register_filter", rf);
+    }
+
+    if policy.safe_sandbox && input.source.as_bytes().starts_with(b"\x1b") {
+        return (
+            AutomationScriptInfo {
+                script_id: input.script_id.clone(),
+                path: input.path.clone(),
+                filename: input.filename.clone(),
+                name: input.filename.clone(),
+                description: String::new(),
+                author: String::new(),
+                version: String::new(),
+                namespace: String::new(),
+                is_bundled: input.is_bundled,
+                is_autoload: input.is_autoload,
+                load_error: Some("binary bytecode chunk blocked in sandbox".to_owned()),
+            },
+            macros,
+            filters,
+        );
     }
 
     runtime.borrow_mut().begin_exec_slice();
@@ -606,7 +627,14 @@ impl MacroSession {
                     }
                 };
                 if let Some(Value::Table(sel_tbl)) = ret_vec.first() {
-                    for i in 1..=sel_tbl.raw_len() {
+                    let sel_len = sel_tbl.raw_len();
+                    if sel_len > MAX_SUBS_BATCH {
+                        return Err(AutomationError::ResourceLimit(format!(
+                            "returned selection table length {sel_len} exceeds maximum {MAX_SUBS_BATCH}"
+                        )));
+                    }
+                    lua_sel.reserve(sel_len.min(1024));
+                    for i in 1..=sel_len {
                         if let Some(idx) = parse_isize(&sel_tbl.raw_get::<Value>(i)?) {
                             lua_sel.push(idx);
                         }
@@ -635,37 +663,60 @@ impl MacroSession {
                 Ok((None, MacroStep::Finished(Box::new(outcome))))
             }
             Err(err) => {
-                if self.is_cancelled_error(&err) {
+                let mapped = {
+                    let rt = self.runtime.borrow();
+                    map_lua_exec_error(err, &rt)
+                };
+                if matches!(mapped, AutomationError::Cancelled) {
                     let logs = std::mem::take(&mut self.runtime.borrow_mut().logs);
                     return Ok((None, MacroStep::Cancelled { logs }));
                 }
-                let msg = err.to_string();
-                if msg.contains("budget exceeded")
-                    || msg.contains("timeout exceeded")
-                    || msg.contains("not enough memory")
-                {
-                    return Err(AutomationError::ResourceLimit(msg));
-                }
-                if msg.contains("blocked include") {
-                    return Err(AutomationError::SandboxViolation(msg));
-                }
-                Err(AutomationError::Lua(err))
+                Err(mapped)
             }
         }
     }
+}
 
-    fn is_cancelled_error(&self, err: &mlua::Error) -> bool {
-        if self.runtime.borrow().is_cancelled() {
-            return true;
-        }
-        if err.downcast_ref::<CancelledSentinel>().is_some() {
-            return true;
-        }
-        if let mlua::Error::CallbackError { cause, .. } = err {
-            return cause.downcast_ref::<CancelledSentinel>().is_some();
-        }
-        false
+fn find_error_cause<T: std::error::Error + 'static>(err: &mlua::Error) -> Option<&T> {
+    if let Some(found) = err.downcast_ref::<T>() {
+        return Some(found);
     }
+    if let mlua::Error::CallbackError { cause, .. } = err {
+        return find_error_cause::<T>(cause);
+    }
+    None
+}
+
+fn map_lua_exec_error(err: mlua::Error, runtime: &RuntimeState) -> AutomationError {
+    if runtime.is_cancelled() || find_error_cause::<CancelledSentinel>(&err).is_some() {
+        return AutomationError::Cancelled;
+    }
+    if let Some(auto_err) = find_error_cause::<AutomationError>(&err) {
+        match auto_err {
+            AutomationError::SandboxViolation(s) => {
+                return AutomationError::SandboxViolation(s.clone());
+            }
+            AutomationError::ResourceLimit(s) => return AutomationError::ResourceLimit(s.clone()),
+            AutomationError::Cancelled => return AutomationError::Cancelled,
+            AutomationError::SubsError(s) => return AutomationError::SubsError(s.clone()),
+            AutomationError::InvalidDialogSpec(s) => {
+                return AutomationError::InvalidDialogSpec(s.clone());
+            }
+            AutomationError::InvalidScript(s) => return AutomationError::InvalidScript(s.clone()),
+            _ => {}
+        }
+    }
+    let msg = err.to_string();
+    if msg.contains("budget exceeded")
+        || msg.contains("timeout exceeded")
+        || msg.contains("not enough memory")
+    {
+        return AutomationError::ResourceLimit(msg);
+    }
+    if msg.contains("blocked include") || msg.contains("blocked binary bytecode") {
+        return AutomationError::SandboxViolation(msg);
+    }
+    AutomationError::Lua(err)
 }
 
 /// Evaluates an export filter over `script`, returning the modified script and recorded logs.
@@ -861,7 +912,22 @@ impl AutomationHost {
             .map(|s| (s.info.path.clone(), s.info.is_autoload));
         match found {
             Some((Some(path), is_autoload)) => {
-                let _ = self.load_script_internal(&path, is_autoload)?;
+                if let Err(err) = self.load_script_internal(&path, is_autoload) {
+                    let _ = self.remove_script_by_id(script_id);
+                    let filename = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("script.lua")
+                        .to_owned();
+                    self.register_broken_script(
+                        script_id.to_owned(),
+                        Some(path),
+                        filename,
+                        err.to_string(),
+                        is_autoload,
+                    );
+                    return Err(err);
+                }
                 Ok(())
             }
             Some((None, _)) => {
@@ -1242,11 +1308,20 @@ impl AutomationHost {
             lua.create_function(|_, _: mlua::Variadic<Value>| Ok(()))?,
         )?;
 
+        if self.policy.safe_sandbox && script_rec.source.as_bytes().starts_with(b"\x1b") {
+            return Err(AutomationError::SandboxViolation(
+                "binary bytecode chunk blocked in sandbox".to_owned(),
+            ));
+        }
         runtime.borrow_mut().begin_exec_slice();
-        lua.load(&script_rec.source)
+        let load_res = lua
+            .load(&script_rec.source)
             .set_name(&script_rec.info.filename)
-            .exec()?;
+            .exec();
         runtime.borrow_mut().pause_exec_slice();
+        if let Err(err) = load_res {
+            return Err(map_lua_exec_error(err, &runtime.borrow()));
+        }
 
         let target_fn = proc_fns
             .borrow()
@@ -1282,6 +1357,7 @@ impl AutomationHost {
     }
 
     /// Runs a registered export filter synchronously over `script`.
+    #[allow(clippy::too_many_lines)]
     pub fn run_filter(
         &self,
         filter_id: &str,
@@ -1299,6 +1375,9 @@ impl AutomationHost {
             .iter()
             .find(|s| s.info.script_id == filter_spec.script_id)
             .ok_or_else(|| AutomationError::FilterNotFound(filter_id.to_owned()))?;
+        if let Some(ref err) = script_rec.info.load_error {
+            return Err(AutomationError::InvalidScript(err.clone()));
+        }
         let local_idx = self
             .filters
             .iter()
@@ -1352,9 +1431,20 @@ impl AutomationHost {
                 },
             )?,
         )?;
-        lua.load(&script_rec.source)
+        if self.policy.safe_sandbox && script_rec.source.as_bytes().starts_with(b"\x1b") {
+            return Err(AutomationError::SandboxViolation(
+                "binary bytecode chunk blocked in sandbox".to_owned(),
+            ));
+        }
+        runtime.borrow_mut().begin_exec_slice();
+        let load_res = lua
+            .load(&script_rec.source)
             .set_name(&script_rec.info.filename)
-            .exec()?;
+            .exec();
+        runtime.borrow_mut().pause_exec_slice();
+        if let Err(err) = load_res {
+            return Err(map_lua_exec_error(err, &runtime.borrow()));
+        }
         let target_fn = proc_fns
             .borrow()
             .get(local_idx)
@@ -1371,8 +1461,14 @@ impl AutomationHost {
             }
         }
         runtime.borrow_mut().begin_exec_slice();
-        target_fn.call::<()>((subs_ud, cfg_tbl))?;
+        let call_res = target_fn.call::<()>((subs_ud, cfg_tbl));
         runtime.borrow_mut().pause_exec_slice();
+        if let Err(err) = call_res {
+            return Err(map_lua_exec_error(err, &runtime.borrow()));
+        }
+        if runtime.borrow().is_cancelled() {
+            return Err(AutomationError::Cancelled);
+        }
 
         let out_script = subs_state.borrow().clone().into_script();
         let logs = runtime.borrow().logs.clone();
@@ -1415,6 +1511,9 @@ fn eval_script_validations(
         safe_sandbox: policy.safe_sandbox,
     }));
 
+    if policy.safe_sandbox && source.as_bytes().starts_with(b"\x1b") {
+        return Vec::new();
+    }
     let Ok((lua, aegisub_tbl)) = configure_sandbox_vm(policy, &runtime) else {
         return Vec::new();
     };
@@ -1429,10 +1528,14 @@ fn eval_script_validations(
                     String,
                     Option<String>,
                     Value,
-                    Option<mlua::Function>,
+                    Option<Value>,
                     Option<Value>,
                 )| {
-                    vf_c.borrow_mut().push(val_fn);
+                    let f = match val_fn {
+                        Some(Value::Function(func)) => Some(func),
+                        _ => None,
+                    };
+                    vf_c.borrow_mut().push(f);
                     Ok(())
                 },
             )
@@ -1448,7 +1551,10 @@ fn eval_script_validations(
             .ok(),
     );
 
-    if lua.load(source).set_name(filename).exec().is_err() {
+    runtime.borrow_mut().begin_exec_slice();
+    let load_res = lua.load(source).set_name(filename).exec();
+    runtime.borrow_mut().pause_exec_slice();
+    if load_res.is_err() {
         return Vec::new();
     }
 

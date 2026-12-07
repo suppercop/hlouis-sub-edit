@@ -10,6 +10,9 @@ use mlua::{Lua, MetaMethod, Table, UserData, UserDataMethods, Value, Variadic};
 
 use crate::error::AutomationError;
 
+/// Maximum batch size for `subs.append` / `subs.delete` / returned selection tables.
+pub(crate) const MAX_SUBS_BATCH: usize = 500_000;
+
 /// Stored `[Script Info]` entry alongside whether it was modified inside Lua.
 #[derive(Debug, Clone)]
 pub(crate) struct InfoRow {
@@ -98,6 +101,31 @@ impl SubsState {
             styles_deleted_or_reordered: false,
             events_deleted_or_reordered: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn info_rows(&self) -> &[InfoRow] {
+        &self.info
+    }
+
+    #[inline]
+    pub(crate) fn style_rows(&self) -> &[StyleRow] {
+        &self.styles
+    }
+
+    fn margin_v_at(&self, idx1: usize) -> Option<i64> {
+        let idx0 = idx1.checked_sub(1)?;
+        if idx0 < self.info.len() {
+            return None;
+        }
+        let s_idx = idx0 - self.info.len();
+        if s_idx < self.styles.len() {
+            return Some(i64::from(self.styles[s_idx].style.margin_v()));
+        }
+        let e_idx = s_idx - self.styles.len();
+        self.events
+            .get(e_idx)
+            .map(|r| i64::from(r.event.margin_v()))
     }
 
     /// Number of exposed lines (`#subs`), ordered `[Script Info]` -> `[V4+ Styles]` -> `[Events]`.
@@ -475,7 +503,7 @@ fn event_to_lua(lua: &Lua, ev: &AssEvent) -> mlua::Result<Value> {
     Ok(Value::Table(tbl))
 }
 
-fn style_to_lua(lua: &Lua, st: &AssStyle) -> mlua::Result<Value> {
+pub(crate) fn style_to_lua(lua: &Lua, st: &AssStyle) -> mlua::Result<Value> {
     let tbl = lua.create_table_with_capacity(0, 27)?;
     tbl.raw_set("class", "style")?;
     tbl.raw_set("section", "[V4+ Styles]")?;
@@ -522,20 +550,56 @@ fn read_str(tbl: &Table, key: &str, default: &str) -> mlua::Result<String> {
     }
 }
 
-fn read_i64(tbl: &Table, key: &str, default: i64) -> mlua::Result<i64> {
+fn read_opt_i64(tbl: &Table, key: &str) -> mlua::Result<Option<i64>> {
     match tbl.get::<Value>(key)? {
-        Value::Nil => Ok(default),
-        Value::Integer(i) => Ok(i),
+        Value::Nil => Ok(None),
+        Value::Integer(i) => Ok(Some(i)),
         Value::Number(f) if f.is_finite() =>
         {
             #[allow(clippy::cast_possible_truncation)]
-            Ok(f.round() as i64)
+            Ok(Some(f.round() as i64))
         }
         other => Err(mlua::Error::FromLuaConversionError {
             from: other.type_name(),
             to: format!("integer field '{key}'"),
             message: None,
         }),
+    }
+}
+
+fn read_i64(tbl: &Table, key: &str, default: i64) -> mlua::Result<i64> {
+    Ok(read_opt_i64(tbl, key)?.unwrap_or(default))
+}
+
+#[inline]
+fn resolve_margin_v(
+    mt: Option<i64>,
+    mb: Option<i64>,
+    mv: Option<i64>,
+    orig_mv: Option<i64>,
+    default: i64,
+) -> i64 {
+    match (mt, mv) {
+        (Some(t), Some(v)) => {
+            if t == v {
+                t
+            } else if let Some(orig) = orig_mv {
+                if t != orig && v == orig {
+                    t
+                } else if v != orig && t == orig {
+                    v
+                } else {
+                    t
+                }
+            } else if let Some(b) = mb {
+                if t == b && v != b { v } else { t }
+            } else {
+                t
+            }
+        }
+        (Some(t), None) => t,
+        (None, Some(v)) => v,
+        (None, None) => mb.unwrap_or(default),
     }
 }
 
@@ -592,7 +656,10 @@ fn read_flag_i32(tbl: &Table, key: &str, default: i32) -> mlua::Result<i32> {
     }
 }
 
-fn parse_lua_line_table(tbl: &Table) -> Result<ParsedLuaLine, AutomationError> {
+fn parse_lua_line_table(
+    tbl: &Table,
+    orig_mv: Option<i64>,
+) -> Result<ParsedLuaLine, AutomationError> {
     let class = read_str(tbl, "class", "dialogue")?;
     match class.as_str() {
         "info" => {
@@ -636,10 +703,10 @@ fn parse_lua_line_table(tbl: &Table) -> Result<ParsedLuaLine, AutomationError> {
             st.set_alignment(clamp_i32(align));
             st.set_margin_l(clamp_i32(read_i64(tbl, "margin_l", 10)?));
             st.set_margin_r(clamp_i32(read_i64(tbl, "margin_r", 10)?));
-            let mv = match tbl.get::<Value>("margin_t")? {
-                Value::Nil => read_i64(tbl, "margin_v", 10)?,
-                _ => read_i64(tbl, "margin_t", 10)?,
-            };
+            let mt = read_opt_i64(tbl, "margin_t")?;
+            let mb = read_opt_i64(tbl, "margin_b")?;
+            let mv_raw = read_opt_i64(tbl, "margin_v")?;
+            let mv = resolve_margin_v(mt, mb, mv_raw, orig_mv, 10);
             st.set_margin_v(clamp_i32(mv));
             st.set_encoding(clamp_i32(read_i64(tbl, "encoding", 1)?));
             Ok(ParsedLuaLine::Style(st))
@@ -664,10 +731,10 @@ fn parse_lua_line_table(tbl: &Table) -> Result<ParsedLuaLine, AutomationError> {
             ev.set_name(read_str(tbl, "actor", "")?);
             ev.set_margin_l(clamp_i32(read_i64(tbl, "margin_l", 0)?));
             ev.set_margin_r(clamp_i32(read_i64(tbl, "margin_r", 0)?));
-            let mv = match tbl.get::<Value>("margin_v")? {
-                Value::Nil => read_i64(tbl, "margin_t", 0)?,
-                _ => read_i64(tbl, "margin_v", 0)?,
-            };
+            let mt = read_opt_i64(tbl, "margin_t")?;
+            let mb = read_opt_i64(tbl, "margin_b")?;
+            let mv_raw = read_opt_i64(tbl, "margin_v")?;
+            let mv = resolve_margin_v(mt, mb, mv_raw, orig_mv, 0);
             ev.set_margin_v(clamp_i32(mv));
             ev.set_effect(read_str(tbl, "effect", "")?);
             Ok(ParsedLuaLine::Event(ev))
@@ -709,7 +776,7 @@ fn build_append_fn(lua: &Lua, handle: SubsHandle) -> mlua::Result<mlua::Function
     lua.create_function(move |_, args: Variadic<Value>| {
         ensure_writable(handle.read_only)?;
         let items = strip_self_arg(args);
-        let mut st = handle.state.borrow_mut();
+        let mut parsed_lines = Vec::with_capacity(items.len().min(1024));
         for item in items {
             let Value::Table(t) = item else {
                 return Err(mlua::Error::external(AutomationError::SubsError(format!(
@@ -718,16 +785,27 @@ fn build_append_fn(lua: &Lua, handle: SubsHandle) -> mlua::Result<mlua::Function
                 ))));
             };
             if t.raw_get::<Value>("class")?.is_nil() && t.raw_len() > 0 {
-                for i in 1..=t.raw_len() {
+                let len = t.raw_len();
+                if len > MAX_SUBS_BATCH {
+                    return Err(mlua::Error::external(AutomationError::SubsError(format!(
+                        "subs.append table length {len} exceeds maximum batch size {MAX_SUBS_BATCH}"
+                    ))));
+                }
+                parsed_lines.reserve(len.min(1024));
+                for i in 1..=len {
                     if let Value::Table(sub_t) = t.raw_get::<Value>(i)? {
-                        st.append_line(
-                            parse_lua_line_table(&sub_t).map_err(mlua::Error::external)?,
+                        parsed_lines.push(
+                            parse_lua_line_table(&sub_t, None).map_err(mlua::Error::external)?,
                         );
                     }
                 }
             } else {
-                st.append_line(parse_lua_line_table(&t).map_err(mlua::Error::external)?);
+                parsed_lines.push(parse_lua_line_table(&t, None).map_err(mlua::Error::external)?);
             }
+        }
+        let mut st = handle.state.borrow_mut();
+        for parsed in parsed_lines {
+            st.append_line(parsed);
         }
         Ok(())
     })
@@ -745,14 +823,23 @@ fn build_insert_fn(lua: &Lua, handle: SubsHandle) -> mlua::Result<mlua::Function
                     "subs.insert index must be >= 1".to_owned(),
                 ))
             })?;
-        let mut st = handle.state.borrow_mut();
-        for (offset, item) in items.into_iter().skip(1).enumerate() {
+        let mut parsed_lines = Vec::with_capacity(items.len().saturating_sub(1).min(1024));
+        for item in items.into_iter().skip(1) {
             let Value::Table(t) = item else {
                 return Err(mlua::Error::external(AutomationError::SubsError(
                     "subs.insert expects line tables".to_owned(),
                 )));
             };
-            let parsed = parse_lua_line_table(&t).map_err(mlua::Error::external)?;
+            parsed_lines.push(parse_lua_line_table(&t, None).map_err(mlua::Error::external)?);
+        }
+        let mut st = handle.state.borrow_mut();
+        if base_idx > st.len() + 1 {
+            return Err(mlua::Error::external(AutomationError::SubsError(format!(
+                "insert index {base_idx} out of range (1..={})",
+                st.len() + 1
+            ))));
+        }
+        for (offset, parsed) in parsed_lines.into_iter().enumerate() {
             st.insert_before(base_idx + offset, parsed)
                 .map_err(mlua::Error::external)?;
         }
@@ -769,7 +856,14 @@ fn build_delete_fn(lua: &Lua, handle: SubsHandle) -> mlua::Result<mlua::Function
             if let Some(idx) = val_to_usize(&item, 1) {
                 indices.push(idx);
             } else if let Value::Table(t) = item {
-                for k in 1..=t.raw_len() {
+                let len = t.raw_len();
+                if len > MAX_SUBS_BATCH {
+                    return Err(mlua::Error::external(AutomationError::SubsError(format!(
+                        "subs.delete table length {len} exceeds maximum batch size {MAX_SUBS_BATCH}"
+                    ))));
+                }
+                indices.reserve(len.min(1024));
+                for k in 1..=len {
                     let elem = t.raw_get::<Value>(k)?;
                     let Some(idx) = val_to_usize(&elem, 1) else {
                         return Err(mlua::Error::external(AutomationError::SubsError(format!(
@@ -862,7 +956,6 @@ impl UserData for SubsHandle {
                         key.type_name()
                     )))
                 })?;
-                let mut st = this.state.borrow_mut();
                 match val {
                     Value::Nil => {
                         if idx <= 0 {
@@ -870,18 +963,27 @@ impl UserData for SubsHandle {
                                 format!("cannot delete line at non-positive index {idx}"),
                             )));
                         }
-                        st.delete_indices(vec![idx.cast_unsigned()])
+                        this.state
+                            .borrow_mut()
+                            .delete_indices(vec![idx.cast_unsigned()])
                             .map_err(mlua::Error::external)
                     }
                     Value::Table(tbl) => {
-                        let parsed = parse_lua_line_table(&tbl).map_err(mlua::Error::external)?;
+                        let orig_mv = if idx > 0 {
+                            this.state.borrow().margin_v_at(idx.cast_unsigned())
+                        } else {
+                            None
+                        };
+                        let parsed =
+                            parse_lua_line_table(&tbl, orig_mv).map_err(mlua::Error::external)?;
+                        let mut st = this.state.borrow_mut();
                         match idx.cmp(&0) {
                             std::cmp::Ordering::Equal => {
                                 st.append_line(parsed);
                                 Ok(())
                             }
                             std::cmp::Ordering::Less => st
-                                .insert_before((-idx).cast_unsigned(), parsed)
+                                .insert_before(idx.unsigned_abs(), parsed)
                                 .map_err(mlua::Error::external),
                             std::cmp::Ordering::Greater => st
                                 .replace_line(idx.cast_unsigned(), parsed)

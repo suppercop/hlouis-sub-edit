@@ -1,7 +1,9 @@
 //! Exact-equivalence tests for `frame-tools` fast paths (`make_times_continuous` & `tag_time`).
 
 use ass_core::ScriptFile;
-use frame_tools::{ContinuousMode, make_times_continuous, transform_text_time_tags};
+use frame_tools::{
+    ContinuousMode, make_times_continuous, recombine_lines, transform_text_time_tags,
+};
 use keyframes::Timecodes;
 use std::fmt::Write as _;
 
@@ -72,4 +74,58 @@ fn equivalence_tag_time_edge_cases_unicode_unclosed_and_negative_values() {
         &tc_in,
         &tc_out,
     );
+}
+
+#[test]
+fn w14_recombine_lines_overlapping_chains_and_split_merge() {
+    let mut raw = String::from(
+        "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
+    // Overlapping non-matching distractors interleaved with identical-text chains:
+    for i in 0..200u32 {
+        let s = i * 5;
+        let e = s + 200;
+        let _ = writeln!(
+            raw,
+            "Dialogue: 0,0:{:02}:{:02}.{:02},0:{:02}:{:02}.{:02},Default,,0,0,0,,Unique_{i}",
+            (s / 6000) % 60,
+            (s / 100) % 60,
+            s % 100,
+            (e / 6000) % 60,
+            (e / 100) % 60,
+            e % 100
+        );
+    }
+    raw.push_str(
+        "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,ChainText\n\
+         Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,ChainText\n\
+         Dialogue: 0,0:00:01.80,0:00:03.00,Default,,0,0,0,,ChainText\n\
+         Dialogue: 0,0:00:20.00,0:00:21.00,Default,,0,0,0,,SplitA\\NSplitB\n\
+         Dialogue: 0,0:00:21.00,0:00:22.00,Default,,0,0,0,,SplitB\\NSplitC\n",
+    );
+    let mut script = ass_core::parse_ass(&raw).value;
+    let total = script.events().count();
+    let sel: Vec<usize> = (0..total).collect();
+    let cmd = recombine_lines(&script, &sel).expect("recombine");
+    cmd.apply(&mut script).expect("apply");
+    let chain_evs: Vec<_> = script
+        .events()
+        .filter(|e| e.text() == "ChainText")
+        .collect();
+    assert_eq!(chain_evs.len(), 1);
+    assert_eq!(chain_evs[0].start().as_cs(), 0);
+    assert_eq!(chain_evs[0].end().as_cs(), 300);
+
+    let split_evs: Vec<_> = script
+        .events()
+        .filter(|e| e.text().starts_with("Split"))
+        .collect();
+    assert_eq!(split_evs.len(), 3);
+    assert_eq!(split_evs[0].text(), "SplitA");
+    assert_eq!(split_evs[1].text(), "SplitB");
+    assert_eq!(
+        (split_evs[1].start().as_cs(), split_evs[1].end().as_cs()),
+        (2000, 2200)
+    );
+    assert_eq!(split_evs[2].text(), "SplitC");
 }

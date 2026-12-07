@@ -1279,3 +1279,46 @@ fn h04_h05_h07_mutex_free_font_retime_expr_vars_and_multi_k_keeptags() {
     let (_, yutils_rep) = run_ass_both(&yutils_ass);
     assert_eq!(yutils_rep.generated_fx_lines, 1);
 }
+
+#[test]
+fn w14_basesyl_char_furi_keeptags_hash_and_dollar_ci_cn() {
+    // 1) `basesyl` stays bound to the parent syllable inside both `template char` and `template furi`.
+    let char_furi_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char noblank,!basesyl.text_stripped!:!syl.text_stripped!-\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template furi noblank,!basesyl.text_stripped!>!syl.text_stripped!-\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}漢|か{{\\k50}}字|じ\n",
+        base_header()
+    );
+    let (cf_script, cf_rep) = run_ass_both(&char_furi_ass);
+    assert_eq!(cf_rep.generated_fx_lines, 4);
+    let cf_texts: Vec<&str> = fx_lines(&cf_script).iter().map(|e| e.text()).collect();
+    assert!(cf_texts.contains(&"漢:漢-漢"), "{cf_texts:?}");
+    assert!(cf_texts.contains(&"字:字-字"), "{cf_texts:?}");
+    assert!(cf_texts.contains(&"漢>か-か"), "{cf_texts:?}");
+    assert!(cf_texts.contains(&"字>じ-じ"), "{cf_texts:?}");
+
+    // 2) `keeptags` syncs syllable indices across `#` / fullwidth `＃` highlights and strips `|furi`.
+    let keep_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl keeptags noblank,\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k20}}Ka|か{{\\k15}}#{{\\k15}}＃{{\\k30\\b1}}ra|ら\n",
+        base_header()
+    );
+    let (keep_script, keep_rep) = run_ass_both(&keep_ass);
+    assert_eq!(keep_rep.generated_fx_lines, 2);
+    let kfx = fx_lines(&keep_script);
+    assert_eq!(kfx[0].text(), "Ka");
+    assert_eq!(kfx[1].text(), r"{\b1}ra");
+
+    // 3) Plain `ci`/`cn` still resolve Lua globals, while `$ci`/`$cn` evaluate fast char vars.
+    let var_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,ci = 99; cn = 88\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char noblank,!ci!:!cn!|!$ci!:!$cn!-\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ab\n",
+        base_header()
+    );
+    let (var_script, var_rep) = run_ass_both(&var_ass);
+    assert_eq!(var_rep.generated_fx_lines, 2);
+    let vfx = fx_lines(&var_script);
+    assert_eq!(vfx[0].text(), "99:88|1:2-a");
+    assert_eq!(vfx[1].text(), "99:88|2:2-b");
+}

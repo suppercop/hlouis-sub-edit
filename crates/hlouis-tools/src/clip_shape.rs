@@ -188,19 +188,28 @@ fn extract_drawing_shape(text: &str) -> Option<(u8, String)> {
     let mut pos_x = 0.0_f32;
     let mut pos_y = 0.0_f32;
     let mut active_scale: Option<u8> = None;
+    let mut drawing_scale: Option<u8> = None;
     let mut body = String::new();
     let mut i = 0usize;
     let bytes = text.as_bytes();
 
     while i < bytes.len() {
         let Some(rel_open) = text[i..].find('{') else {
-            if active_scale.unwrap_or(0) > 0 {
-                body.push_str(&text[i..]);
+            if let Some(sc) = active_scale.filter(|&s| s > 0) {
+                let tail = &text[i..];
+                if !tail.trim().is_empty() {
+                    drawing_scale.get_or_insert(sc);
+                }
+                body.push_str(tail);
             }
             break;
         };
-        if active_scale.unwrap_or(0) > 0 {
-            body.push_str(&text[i..i + rel_open]);
+        if let Some(sc) = active_scale.filter(|&s| s > 0) {
+            let chunk = &text[i..i + rel_open];
+            if !chunk.trim().is_empty() {
+                drawing_scale.get_or_insert(sc);
+            }
+            body.push_str(chunk);
         }
         let brace_pos = i + rel_open;
         let (after, _) = scan_override_block(text, brace_pos + 1, |item| {
@@ -223,7 +232,7 @@ fn extract_drawing_shape(text: &str) -> Option<(u8, String)> {
         i = after;
     }
 
-    let scale = active_scale.filter(|&s| s > 0)?;
+    let scale = drawing_scale.or(active_scale).filter(|&s| s > 0)?;
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return None;
@@ -459,5 +468,42 @@ mod tests {
                 .text(),
             r"{\clip(m 50 100 l 60 100 60 120)}"
         );
+    }
+
+    #[test]
+    fn w14_shape_to_clip_handles_trailing_p0_reset() {
+        let mut s = ScriptFile::new_default();
+        let sec = s.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\p1}m 0 0 l 10 0 10 20{\p0}",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\p1}{\p0}",
+        ));
+        let (cmd, n) = apply_clip_shape(
+            &s,
+            &[0],
+            &ClipShapeConfig {
+                direction: ClipShapeDirection::ShapeToClip,
+                ..ClipShapeConfig::default()
+            },
+        )
+        .expect("ok")
+        .expect("edit");
+        assert_eq!(n, 1);
+        cmd.apply(&mut s).expect("apply");
+        assert_eq!(
+            s.events_section()
+                .expect("sec")
+                .get_event(0)
+                .expect("e0")
+                .text(),
+            r"{\clip(m 0 0 l 10 0 10 20)}"
+        );
+        assert!(extract_drawing_shape(r"{\p1}{\p0}").is_none());
     }
 }

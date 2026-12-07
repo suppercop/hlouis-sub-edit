@@ -1818,8 +1818,23 @@ pub(crate) fn set_syl_globals(
     syl_fx: &str,
     karaskel_out: &KaraskelOutput,
 ) {
+    set_syl_globals_inner(lua, tables, line, syl, syl_text, syl_fx, karaskel_out, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_syl_globals_inner(
+    lua: &Lua,
+    tables: &LuaEnvTables,
+    line: &PreprocessedLine,
+    syl: &KaraskelSyllable,
+    syl_text: &str,
+    syl_fx: &str,
+    karaskel_out: &KaraskelOutput,
+    update_basesyl: bool,
+) {
     let fields = tables.usage.syl_fields;
-    let need_style = (fields & SYL_FIELD_STYLE != 0) || tables.usage.need_basesyl;
+    let need_style =
+        (fields & SYL_FIELD_STYLE != 0) || (update_basesyl && tables.usage.need_basesyl);
     let style_guard = need_style.then(|| tables.current_style_tbl.borrow());
     let style_ref = style_guard.as_ref().and_then(|g| g.as_ref());
     if fields != 0
@@ -1837,7 +1852,8 @@ pub(crate) fn set_syl_globals(
             fields,
         );
     }
-    if tables.usage.need_basesyl
+    if update_basesyl
+        && tables.usage.need_basesyl
         && let Some(ref basesyl_tbl) = tables.basesyl
     {
         populate_syl_table(
@@ -1867,7 +1883,16 @@ pub(crate) fn set_char_globals(
     syl_fx: &str,
     karaskel_out: &KaraskelOutput,
 ) {
-    set_syl_globals(lua, tables, line, char_syl, char_text, syl_fx, karaskel_out);
+    set_syl_globals_inner(
+        lua,
+        tables,
+        line,
+        char_syl,
+        char_text,
+        syl_fx,
+        karaskel_out,
+        parent_syl.is_none(),
+    );
     if !tables.usage.need_char {
         return;
     }
@@ -1909,21 +1934,38 @@ pub(crate) fn set_char_globals(
     if let Some(st) = style_ref {
         let _ = char_tbl.raw_set("style", st.clone());
     }
-    if let Some(ps) = parent_syl
-        && let Some(ref ps_tbl) = tables.char_parent_syl_tbl
-    {
-        populate_syl_table(
-            lua,
-            ps_tbl,
-            line,
-            ps,
-            karaskel_out.syllable_text(ps),
-            karaskel_out.syllable_fx(ps),
-            style_ref,
-            karaskel_out,
-            SYL_FIELD_ALL,
-        );
-        let _ = char_tbl.raw_set("syl", ps_tbl.clone());
+    if let Some(ps) = parent_syl {
+        let ps_text = karaskel_out.syllable_text(ps);
+        let ps_fx = karaskel_out.syllable_fx(ps);
+        if tables.usage.need_basesyl
+            && let Some(ref basesyl_tbl) = tables.basesyl
+        {
+            populate_syl_table(
+                lua,
+                basesyl_tbl,
+                line,
+                ps,
+                ps_text,
+                ps_fx,
+                style_ref,
+                karaskel_out,
+                SYL_FIELD_ALL,
+            );
+        }
+        if let Some(ref ps_tbl) = tables.char_parent_syl_tbl {
+            populate_syl_table(
+                lua,
+                ps_tbl,
+                line,
+                ps,
+                ps_text,
+                ps_fx,
+                style_ref,
+                karaskel_out,
+                SYL_FIELD_ALL,
+            );
+            let _ = char_tbl.raw_set("syl", ps_tbl.clone());
+        }
     } else {
         let _ = char_tbl.raw_set("syl", Value::Nil);
     }
@@ -1974,10 +2016,5 @@ pub(crate) fn set_furi_globals(
         populate_furi_table(furi_tbl, line, fi, furi, furi_text);
         let _ = furi_tbl.raw_set("n", fn_count);
         let _ = furi_tbl.raw_set("syl_i", syl_i);
-    }
-    if tables.usage.need_basesyl
-        && let Some(ref basesyl_tbl) = tables.basesyl
-    {
-        populate_furi_table(basesyl_tbl, line, syl_i, furi, furi_text);
     }
 }

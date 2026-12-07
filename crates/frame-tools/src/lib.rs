@@ -727,77 +727,68 @@ pub fn recombine_lines(
             })
         })
         .collect();
+    let mut coalesced: Vec<Option<WorkItem>> = Vec::with_capacity(work.len());
     let mut next_work: Vec<Option<WorkItem>> = Vec::with_capacity(work.len());
+    let mut buckets: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::with_capacity(work.len());
+    let mut prev_same_hash: Vec<usize> = Vec::with_capacity(work.len());
     let mut deleted: Vec<(usize, AssEvent)> = Vec::new();
 
-    // Fixed-point multi-pass recombination (O(N) per pass via double-buffering, bounded passes).
+    // Fixed-point multi-pass recombination (O(N) per pass via indexed chaining + double-buffering).
     let max_passes = work.len();
     for _pass in 0..max_passes {
         let mut changed = false;
-        next_work.clear();
-        let len = work.len();
-        let mut i = 0usize;
-        while i < len {
-            let Some(mut cur) = work[i].take() else {
-                i += 1;
-                continue;
-            };
+        coalesced.clear();
+        buckets.clear();
+        prev_same_hash.clear();
 
-            // 1. Accumulate any chain of 2+ identical touching/overlapping lines (even if
-            // another non-matching line shares the same start timestamp).
-            let mut j = i + 1;
-            let mut next_live: Option<usize> = None;
-            while j < len {
-                let Some(ref cand) = work[j] else {
-                    j += 1;
-                    continue;
-                };
-                if cand.ev.start() > cur.ev.end() {
-                    if next_live.is_none() {
-                        next_live = Some(j);
-                    }
+        // 1. O(N) coalesce chains of identical touching/overlapping lines keyed by (meta, text).
+        for item in work.drain(..).flatten() {
+            let h = hash_event_merge_key(&item.ev);
+            let mut matched_idx = None;
+            let mut cur_bucket = buckets.get(&h).copied();
+            while let Some(idx) = cur_bucket {
+                if let Some(Some(target)) = coalesced.get(idx)
+                    && same_meta(&target.ev, &item.ev)
+                    && target.ev.text() == item.ev.text()
+                {
+                    matched_idx = Some(idx);
                     break;
                 }
-                let can_merge = same_meta(&cur.ev, &cand.ev)
-                    && cur.ev.text() == cand.ev.text()
-                    && cand.ev.end() >= cur.ev.start();
-                if can_merge {
-                    if let Some(removed) = work[j].take() {
-                        let a_start = cur.ev.start().min(removed.ev.start());
-                        let a_end = cur.ev.end().max(removed.ev.end());
-                        cur.ev.set_start(a_start);
-                        cur.ev.set_end(a_end);
-                        if let WorkOrigin::Existing(orig_idx) = removed.origin {
-                            deleted.push((orig_idx, evs[orig_idx].clone()));
-                        }
-                        changed = true;
-                    }
-                } else if next_live.is_none() {
-                    next_live = Some(j);
-                }
-                j += 1;
+                cur_bucket = prev_same_hash
+                    .get(idx)
+                    .copied()
+                    .filter(|&p| p != usize::MAX);
             }
-
-            // Locate the immediate next live item after `i` if not already found in loop 1.
-            let k = if let Some(idx) = next_live {
-                Some(idx)
-            } else {
-                let mut scan = j;
-                let mut found = None;
-                while scan < len {
-                    if work[scan].is_some() {
-                        found = Some(scan);
-                        break;
-                    }
-                    scan += 1;
-                }
-                found
-            };
-
-            // 2. Check two-line split overlaps between `cur` and `work[k]`.
-            if let Some(k_idx) = k
-                && let Some(ref mut nxt) = work[k_idx]
+            if let Some(idx) = matched_idx
+                && let Some(Some(target)) = coalesced.get_mut(idx)
+                && item.ev.start() <= target.ev.end()
+                && item.ev.end() >= target.ev.start()
             {
+                let a_start = target.ev.start().min(item.ev.start());
+                let a_end = target.ev.end().max(item.ev.end());
+                target.ev.set_start(a_start);
+                target.ev.set_end(a_end);
+                if let WorkOrigin::Existing(orig_idx) = item.origin {
+                    deleted.push((orig_idx, evs[orig_idx].clone()));
+                }
+                changed = true;
+                continue;
+            }
+            let new_idx = coalesced.len();
+            let prev = buckets.insert(h, new_idx).unwrap_or(usize::MAX);
+            prev_same_hash.push(prev);
+            coalesced.push(Some(item));
+        }
+
+        // 2. O(N) adjacent two-line split-overlap check on coalesced lines.
+        next_work.clear();
+        let len = coalesced.len();
+        for i in 0..len {
+            let Some(mut cur) = coalesced[i].take() else {
+                continue;
+            };
+            if let Some(Some(nxt)) = coalesced.get_mut(i + 1) {
                 let overlaps = !cur.ev.text().is_empty()
                     && !nxt.ev.text().is_empty()
                     && same_meta(&cur.ev, &nxt.ev)
@@ -819,7 +810,6 @@ pub fn recombine_lines(
                         nxt.ev.set_text(b_only);
                         next_work.push(Some(cur));
                         changed = true;
-                        i = k_idx;
                         continue;
                     }
                     // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
@@ -832,7 +822,6 @@ pub fn recombine_lines(
                         nxt.ev.set_text(b_only);
                         next_work.push(Some(cur));
                         changed = true;
-                        i = k_idx;
                         continue;
                     }
                     // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
@@ -845,7 +834,6 @@ pub fn recombine_lines(
                         nxt.ev.set_end(comb_end);
                         next_work.push(Some(cur));
                         changed = true;
-                        i = k_idx;
                         continue;
                     }
                     // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
@@ -858,7 +846,6 @@ pub fn recombine_lines(
                         nxt.ev.set_end(comb_end);
                         next_work.push(Some(cur));
                         changed = true;
-                        i = k_idx;
                         continue;
                     }
                     // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
@@ -884,14 +871,12 @@ pub fn recombine_lines(
                             ev: mid_ev,
                         }));
                         changed = true;
-                        i = k_idx;
                         continue;
                     }
                 }
             }
 
             next_work.push(Some(cur));
-            i = k.unwrap_or(len);
         }
         std::mem::swap(&mut work, &mut next_work);
         if !changed {
@@ -941,6 +926,33 @@ pub fn recombine_lines(
     }
 
     Ok(EditCommand::Batch(mods))
+}
+
+#[inline]
+fn hash_event_merge_key(ev: &AssEvent) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let kind_b = match ev.kind() {
+        ass_core::EventKind::Dialogue => 0u8,
+        ass_core::EventKind::Comment => 1u8,
+    };
+    feed(&[kind_b]);
+    feed(&ev.layer().to_le_bytes());
+    feed(&ev.margin_l().to_le_bytes());
+    feed(&ev.margin_r().to_le_bytes());
+    feed(&ev.margin_v().to_le_bytes());
+    feed(ev.style().as_bytes());
+    feed(ev.name().as_bytes());
+    feed(ev.effect().as_bytes());
+    feed(ev.text().as_bytes());
+    h
 }
 
 #[inline]

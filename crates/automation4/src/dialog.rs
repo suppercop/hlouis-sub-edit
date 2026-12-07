@@ -8,6 +8,10 @@ use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::error::AutomationError;
 
+const MAX_DIALOG_CONTROLS: usize = 4_096;
+const MAX_DIALOG_ITEMS: usize = 16_384;
+const MAX_DIALOG_BUTTONS: usize = 64;
+
 /// Aegisub Automation 4 dialog control class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LuaControlClass {
@@ -205,7 +209,8 @@ pub fn parse_lua_color_rgba(raw: &str) -> [u8; 4] {
     let s = raw.trim();
     if let Some(hex) = s.strip_prefix('#') {
         let b = hex.as_bytes();
-        if b.len() == 6
+        if hex.is_ascii()
+            && b.len() == 6
             && let (Ok(r), Ok(g), Ok(bl)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
@@ -214,7 +219,8 @@ pub fn parse_lua_color_rgba(raw: &str) -> [u8; 4] {
         {
             return [r, g, bl, 0];
         }
-        if b.len() == 8
+        if hex.is_ascii()
+            && b.len() == 8
             && let (Ok(r), Ok(g), Ok(bl), Ok(a)) = (
                 u8::from_str_radix(&hex[0..2], 16),
                 u8::from_str_radix(&hex[2..4], 16),
@@ -230,7 +236,8 @@ pub fn parse_lua_color_rgba(raw: &str) -> [u8; 4] {
         .or_else(|| s.strip_prefix("&h"))
         .unwrap_or(s)
         .trim_end_matches('&');
-    if clean.len() == 6
+    if clean.is_ascii()
+        && clean.len() == 6
         && let (Ok(bl), Ok(g), Ok(r)) = (
             u8::from_str_radix(&clean[0..2], 16),
             u8::from_str_radix(&clean[2..4], 16),
@@ -239,7 +246,8 @@ pub fn parse_lua_color_rgba(raw: &str) -> [u8; 4] {
     {
         return [r, g, bl, 0];
     }
-    if clean.len() == 8
+    if clean.is_ascii()
+        && clean.len() == 8
         && let (Ok(a), Ok(bl), Ok(g), Ok(r)) = (
             u8::from_str_radix(&clean[0..2], 16),
             u8::from_str_radix(&clean[2..4], 16),
@@ -286,6 +294,7 @@ pub fn parse_lua_alpha(raw: &str) -> u8 {
         .unwrap_or_else(|| raw.trim().trim_start_matches('#'))
         .trim_end_matches('&');
     if s.len() >= 2
+        && s.is_ascii()
         && let Ok(v) = u8::from_str_radix(&s[..2], 16)
     {
         return v;
@@ -345,11 +354,16 @@ fn clamp_i32(v: i64) -> i32 {
     }
 }
 
-fn parse_control_items(ctrl_tbl: &Table) -> mlua::Result<Vec<String>> {
+fn parse_control_items(ctrl_tbl: &Table) -> Result<Vec<String>, AutomationError> {
     let mut items = Vec::new();
     if let Ok(Value::Table(items_tbl)) = ctrl_tbl.get::<Value>("items") {
         let len = items_tbl.raw_len();
-        items.reserve(len);
+        if len > MAX_DIALOG_ITEMS {
+            return Err(AutomationError::InvalidDialogSpec(format!(
+                "dialog dropdown item count {len} exceeds limit {MAX_DIALOG_ITEMS}"
+            )));
+        }
+        items.reserve(len.min(256));
         for idx in 1..=len {
             if let Ok(val) = items_tbl.raw_get::<Value>(idx) {
                 match val {
@@ -482,6 +496,7 @@ fn parse_control(ctrl_tbl: &Table, fallback_y: i32) -> Result<LuaDialogControl, 
 }
 
 /// Parses `(dialog_config, buttons, button_ids)` yielded by `aegisub.dialog.display`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn parse_dialog_yield_args(
     title: String,
     cfg: Value,
@@ -495,7 +510,12 @@ pub(crate) fn parse_dialog_yield_args(
     };
 
     let len = cfg_tbl.raw_len();
-    let mut controls = Vec::with_capacity(len);
+    if len > MAX_DIALOG_CONTROLS {
+        return Err(AutomationError::InvalidDialogSpec(format!(
+            "dialog control count {len} exceeds limit {MAX_DIALOG_CONTROLS}"
+        )));
+    }
+    let mut controls = Vec::with_capacity(len.min(256));
     for idx in 1..=len {
         let entry = cfg_tbl.raw_get::<Value>(idx)?;
         let Value::Table(ctrl_tbl) = entry else {
@@ -534,9 +554,14 @@ pub(crate) fn parse_dialog_yield_args(
     let mut custom_buttons_provided = false;
     if let Value::Table(btns_tbl) = buttons_val {
         let btn_len = btns_tbl.raw_len();
+        if btn_len > MAX_DIALOG_BUTTONS {
+            return Err(AutomationError::InvalidDialogSpec(format!(
+                "dialog button count {btn_len} exceeds limit {MAX_DIALOG_BUTTONS}"
+            )));
+        }
         if btn_len > 0 {
             custom_buttons_provided = true;
-            buttons.reserve(btn_len);
+            buttons.reserve(btn_len.min(16));
             for idx in 1..=btn_len {
                 if let Value::String(s) = btns_tbl.raw_get::<Value>(idx)? {
                     let raw_label = s.to_str()?.to_owned();

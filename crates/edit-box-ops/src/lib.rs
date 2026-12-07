@@ -258,10 +258,21 @@ pub fn effective_state_at(
     state.into_owned()
 }
 
-/// Scans forward from `start` to the next top-level `\` (outside `(...)`) in `bytes`.
+/// Scans forward from `start` (the first byte after `\`) to the next top-level `\` in `bytes`.
+/// Per Aegisub / libass, only `\t(...)` may contain nested `\` override tags inside parens;
+/// unbalanced `(` in any other tag (e.g. `\fnFont(`) ends at the next `\`.
 #[inline]
 fn find_tag_end(bytes: &[u8], start: usize) -> usize {
     let len = bytes.len();
+    let is_transform = start < len
+        && bytes[start] == b't'
+        && !bytes.get(start + 1).is_some_and(u8::is_ascii_alphabetic);
+    if !is_transform {
+        return match find_byte(&bytes[start..], b'\\') {
+            Some(rel) => start + rel,
+            None => len,
+        };
+    }
     let mut j = start;
     let mut parens = 0usize;
     while j < len {
@@ -873,7 +884,7 @@ pub fn set_alignment(
     let tag_bytes = tag_str.as_bytes();
 
     let bytes = text.as_bytes();
-    let (new_text, delta, insert_pos) = if bytes.first() == Some(&b'{')
+    let (new_text, span_start, span_end, emitted_end) = if bytes.first() == Some(&b'{')
         && let Some(rel_close) = find_byte(&bytes[1..], b'}')
     {
         let close_idx = 1 + rel_close;
@@ -927,9 +938,9 @@ pub fn set_alignment(
                 "an",
                 Some(AN_DIGITS[align_idx]),
             );
+            let emitted_end = out.len();
             out.push_str(&text[close_idx..]);
-            let d = out.len().cast_signed() - text.len().cast_signed();
-            (out, d, 1usize)
+            (out, 1usize, close_idx, emitted_end)
         } else if let Some((s, e)) = first_span {
             if &bytes[s..e] == tag_bytes {
                 return Ok(TextEditResult {
@@ -941,38 +952,27 @@ pub fn set_alignment(
             let mut out = String::with_capacity(text.len() - old_len + 4);
             out.push_str(&text[..s]);
             out.push_str(tag_str);
+            let emitted_end = out.len();
             out.push_str(&text[e..]);
-            let d = 4isize - old_len.cast_signed();
-            (out, d, s)
+            (out, s, e, emitted_end)
         } else {
             let mut out = String::with_capacity(text.len() + 4);
             out.push_str(&text[..close_idx]);
             out.push_str(tag_str);
+            let emitted_end = out.len();
             out.push_str(&text[close_idx..]);
-            (out, 4isize, close_idx)
+            (out, close_idx, close_idx, emitted_end)
         }
     } else {
         let mut out = String::with_capacity(text.len() + 6);
         out.push_str(AN_WRAPPED[align_idx]);
         out.push_str(text);
-        (out, 6isize, 0usize)
+        (out, 0usize, 0usize, 6usize)
     };
 
-    let selection = if delta == 0 {
-        sel
-    } else {
-        let new_start = if sel.start >= insert_pos {
-            sel.start.saturating_add_signed(delta)
-        } else {
-            sel.start
-        };
-        let new_end = if sel.end >= insert_pos {
-            sel.end.saturating_add_signed(delta)
-        } else {
-            sel.end
-        };
-        TextSelection::clamped(new_start, new_end, &new_text)
-    };
+    let new_start = adjust_offset_after_span(sel.start, span_start, span_end, emitted_end);
+    let new_end = adjust_offset_after_span(sel.end, span_start, span_end, emitted_end);
+    let selection = TextSelection::clamped(new_start, new_end, &new_text);
     Ok(TextEditResult {
         text: new_text,
         selection,
@@ -1450,6 +1450,31 @@ fn apply_block_binary_flag(
     flag: &mut bool,
     ignore_target_tag: bool,
 ) {
+    apply_block_binary_flag_depth(
+        block,
+        tag_byte,
+        base_flag,
+        styles,
+        base_flag_of,
+        cur_base_flag,
+        flag,
+        ignore_target_tag,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_block_binary_flag_depth(
+    block: &str,
+    tag_byte: u8,
+    base_flag: bool,
+    styles: &[AssStyle],
+    base_flag_of: fn(&AssStyle) -> bool,
+    cur_base_flag: &mut bool,
+    flag: &mut bool,
+    ignore_target_tag: bool,
+    depth: u8,
+) {
     let bytes = block.as_bytes();
     if !has_relevant_binary_tag(bytes, tag_byte, has_nd_style(styles)) {
         return;
@@ -1469,7 +1494,7 @@ fn apply_block_binary_flag(
             break;
         }
         let first = bytes[tag_start];
-        let j = find_tag_end(bytes, tag_start + 1);
+        let j = find_tag_end(bytes, tag_start);
         if !ignore_target_tag && first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
             if rest.is_empty() {
@@ -1479,6 +1504,23 @@ fn apply_block_binary_flag(
             {
                 *flag = nz;
             }
+        } else if first == b't'
+            && depth < 16
+            && let Some(inner_tags) = extract_t_inner_tags(&block[tag_start + 1..j])
+        {
+            // `\t(...)` tags are never stripped by top-level `write_block_with_tag_with_styles`,
+            // so evaluate `inner_tags` even when `ignore_target_tag` is set.
+            apply_block_binary_flag_depth(
+                inner_tags,
+                tag_byte,
+                base_flag,
+                styles,
+                base_flag_of,
+                cur_base_flag,
+                flag,
+                false,
+                depth + 1,
+            );
         } else if is_r_reset_tag(&bytes[tag_start..j], styles) {
             let rest = &block[tag_start + 1..j];
             let reset_val = if rest.is_empty() {
@@ -1529,7 +1571,7 @@ fn apply_block_binary_dual(
             break;
         }
         let first = bytes[tag_start];
-        let j = find_tag_end(bytes, tag_start + 1);
+        let j = find_tag_end(bytes, tag_start);
         if first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
             if rest.is_empty() {
@@ -1539,6 +1581,34 @@ fn apply_block_binary_dual(
             {
                 *flag_with = nz;
             }
+        } else if first == b't'
+            && let Some(inner_tags) = extract_t_inner_tags(&block[tag_start + 1..j])
+        {
+            // `\t(...)` remains intact when top-level `\<tag>` is stripped, so its effect
+            // applies to both `flag_with` and `flag_without`.
+            let mut base_wo = *cur_base_flag;
+            apply_block_binary_flag_depth(
+                inner_tags,
+                tag_byte,
+                base_flag,
+                styles,
+                base_flag_of,
+                cur_base_flag,
+                flag_with,
+                false,
+                1,
+            );
+            apply_block_binary_flag_depth(
+                inner_tags,
+                tag_byte,
+                base_flag,
+                styles,
+                base_flag_of,
+                &mut base_wo,
+                flag_without,
+                false,
+                1,
+            );
         } else if is_r_reset_tag(&bytes[tag_start..j], styles) {
             let rest = &block[tag_start + 1..j];
             let reset_val = if rest.is_empty() {
@@ -1824,16 +1894,39 @@ fn toggle_binary_tag(
     };
 
     // Build final string in a single allocation.
-    let mut out = String::with_capacity(text.len() + 12);
-    out.push_str(&text[..start_edit.span_start()]);
-    emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
-    let delta_start = out.len().cast_signed() - start_edit.span_end().cast_signed();
-    out.push_str(&text[start_edit.span_end()..end_edit.span_start()]);
-    emit_boundary_edit(&mut out, text, tag_byte, end_edit, styles);
-    out.push_str(&text[end_edit.span_end()..]);
+    let s_span_start = start_edit.span_start();
+    let s_span_end = start_edit.span_end();
+    let e_span_start = end_edit.span_start();
+    let e_span_end = end_edit.span_end();
 
-    let new_start = sel.start.saturating_add_signed(delta_start);
-    let new_end = sel.end.saturating_add_signed(delta_start);
+    let mut out = String::with_capacity(text.len() + 12);
+    out.push_str(&text[..s_span_start]);
+    emit_boundary_edit(&mut out, text, tag_byte, start_edit, styles);
+    let s_emitted_end = out.len();
+    let delta_start = s_emitted_end.cast_signed() - s_span_end.cast_signed();
+    out.push_str(&text[s_span_end..e_span_start]);
+    let e_shifted_start = out.len();
+    let e_shifted_end = e_span_end.saturating_add_signed(delta_start);
+    emit_boundary_edit(&mut out, text, tag_byte, end_edit, styles);
+    let e_emitted_end = out.len();
+    out.push_str(&text[e_span_end..]);
+
+    let new_start = adjust_offset_after_span(sel.start, s_span_start, s_span_end, s_emitted_end);
+    let end_after_start =
+        adjust_offset_after_span(sel.end, s_span_start, s_span_end, s_emitted_end);
+    // Keep `sel.end` positioned before `end_edit` when `sel.end` lay at/before `e_span_start`
+    // (preserving selected text when wrapping/unwrapping), while properly clamping/shifting if
+    // `sel.end` was inside or after `end_edit`.
+    let new_end = if end_after_start > e_shifted_start {
+        adjust_offset_after_span(
+            end_after_start,
+            e_shifted_start,
+            e_shifted_end,
+            e_emitted_end,
+        )
+    } else {
+        end_after_start
+    };
     let selection = TextSelection::clamped(new_start, new_end, &out);
     TextEditResult {
         text: out,
@@ -2036,12 +2129,11 @@ fn find_enclosing_or_adjacent_block(bytes: &[u8], pos: usize) -> Option<(usize, 
         return None;
     }
     // Case 2: strictly inside `{...}` — single backwards SWAR scan stops at first `{` or `}`.
-    if let Some(i) = rfind_byte2(&bytes[..pos], b'{', b'}') {
-        if bytes[i] == b'{' {
-            let rel_close = find_byte(&bytes[pos..], b'}')?;
-            return Some((i, pos + rel_close));
-        }
-        return None;
+    if let Some(i) = rfind_byte2(&bytes[..pos], b'{', b'}')
+        && bytes[i] == b'{'
+    {
+        let rel_close = find_byte(&bytes[pos..], b'}')?;
+        return Some((i, pos + rel_close));
     }
     // Case 3: immediately before `{` (e.g. `|{\an8}Hello`)
     if pos < bytes.len()

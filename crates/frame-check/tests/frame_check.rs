@@ -296,3 +296,20 @@ Dialogue: 0:00:00.10,0:00:00.50,Default,Visible Line
         "custom [Events] Format order must not cause false ZeroFrames/NoBitmap/Mismatch"
     );
 }
+
+#[test]
+fn w14_boundary_shifted_event_reports_mismatch_not_no_bitmap() {
+    // 24fps reference timecodes, while frame 1 PTS is early (35ms) and event spans 40ms..85ms
+    // (`first = 1, last = 1`): `!on_first && !on_last` YET `after_last = true` at frame 2 (83ms).
+    let pts = [0i64, 35, 83, 130, 167];
+    let tc = timecodes_from_pts(&[0i64, 42, 83, 125, 167]).expect("tc");
+    let raw = format!("{HEADER}Dialogue: 0,0:00:00.04,0:00:00.09,Default,,0,0,0,,Shifted\n");
+    let script = parse_ass(&raw).value;
+    let report = check_script(&script, &pts, &tc, 64, 48).expect("check");
+    assert_eq!(report.results.len(), 1);
+    assert!(
+        matches!(report.results[0].verdict, Verdict::Mismatch(_)),
+        "1-frame boundary shift must report Mismatch, got {:?}",
+        report.results[0].verdict
+    );
+}

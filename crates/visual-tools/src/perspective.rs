@@ -482,18 +482,30 @@ fn upsert_persp_tag_into(
     out: &mut String,
 ) {
     out.clear();
-    let bytes = text.as_bytes();
+    let prefix_len = if text.as_bytes().starts_with(b"{=") {
+        ass_core::extradata::event_extradata_prefix_len(text)
+    } else {
+        0
+    };
+    out.push_str(&text[..prefix_len]);
+    let rest = &text[prefix_len..];
+    let bytes = rest.as_bytes();
     if bytes.first() == Some(&b'{')
         && let Some(close) = bytes.iter().position(|&b| b == b'}')
     {
-        let inner = &text[1..close];
+        let inner = &rest[1..close];
         out.push('{');
-        // Copy tags outside `\t(...)` skipping matching tag_name / also_remove
+        // Copy tags outside `\t(...)` skipping matching tag_name / also_remove,
+        // copying non-matching UTF-8 spans intact.
         let ib = inner.as_bytes();
         let mut i = 0usize;
         let mut parens = 0usize;
+        let mut span_start = 0usize;
         while i < ib.len() {
             if ib[i] == b'\\' && parens == 0 {
+                if span_start < i {
+                    out.push_str(&inner[span_start..i]);
+                }
                 let mut end = i + 1;
                 let mut local_p = 0usize;
                 while end < ib.len() {
@@ -513,23 +525,26 @@ fn upsert_persp_tag_into(
                     out.push_str(&inner[i..end]);
                 }
                 i = end;
+                span_start = i;
             } else {
                 if ib[i] == b'(' {
                     parens += 1;
                 } else if ib[i] == b')' {
                     parens = parens.saturating_sub(1);
                 }
-                out.push(ib[i] as char);
                 i += 1;
             }
         }
+        if span_start < ib.len() {
+            out.push_str(&inner[span_start..]);
+        }
         out.push_str(formatted);
-        out.push_str(&text[close..]);
+        out.push_str(&rest[close..]);
     } else {
         out.push('{');
         out.push_str(formatted);
         out.push('}');
-        out.push_str(text);
+        out.push_str(rest);
     }
 }
 
@@ -538,6 +553,7 @@ fn matches_tag_name(seg_after_slash: &str, tag_name: &str) -> bool {
     let Some(rest) = seg_after_slash.strip_prefix(tag_name) else {
         return false;
     };
+    let rest = rest.trim_ascii_start();
     rest.is_empty()
         || rest.starts_with('(')
         || rest.starts_with('-')
@@ -681,5 +697,39 @@ mod tests {
         assert!(out.contains(r"\org("));
         assert!(out.contains(r"\fnArial"));
         assert!(out.ends_with("Hello"));
+    }
+
+    #[test]
+    fn w14_perspective_preserves_extradata_utf8_and_trims_tag_whitespace() {
+        let mut tbuf = String::new();
+        let mut scratch = String::new();
+        let mut out = String::new();
+        let tags = PerspectiveTags {
+            pos: Vec2::new(320.0, 240.0),
+            org: Vec2::new(320.0, 240.0),
+            frx: 1.0,
+            fry: 2.0,
+            frz: 3.0,
+            fax: 0.0,
+            fay: 0.0,
+            fscx: 100.0,
+            fscy: 100.0,
+        };
+        let input = r"{=42}{\pos (10,20)\fnTiếng Việt}Chào bạn";
+        apply_perspective_tags_into(input, &tags, &mut tbuf, &mut scratch, &mut out);
+        assert!(
+            out.starts_with("{=42}{"),
+            "extradata prefix must stay at start: {out}"
+        );
+        assert!(
+            out.contains(r"\fnTiếng Việt"),
+            "UTF-8 font name must not suffer mojibake: {out}"
+        );
+        assert_eq!(
+            out.matches(r"\pos").count(),
+            1,
+            "whitespace after tag name must still match and replace \\pos: {out}"
+        );
+        assert!(out.ends_with("Chào bạn"), "{out}");
     }
 }

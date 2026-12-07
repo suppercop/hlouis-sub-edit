@@ -297,16 +297,14 @@ fn try_parse_const_int_expr(raw: &str) -> Option<i64> {
     (res.abs() <= (1i64 << 53)).then_some(res)
 }
 
-/// Matches the four loop/char variables (`ci`, `cn`, `j`, `maxj`, with or without `$`)
+/// Matches the four loop/char variables (`$ci`, `$cn`, `j`/`$j`, `maxj`/`$maxj`)
 /// for zero-Lua-call evaluation when no `code` or expression can mutate them.
 fn try_parse_fast_loop_var(raw: &str) -> Option<InlineVar> {
-    let s = raw.trim();
-    let name = s.strip_prefix('$').unwrap_or(s);
-    match name {
-        "ci" => Some(InlineVar::Ci),
-        "cn" => Some(InlineVar::Cn),
-        "j" => Some(InlineVar::J),
-        "maxj" => Some(InlineVar::MaxJ),
+    match raw.trim() {
+        "$ci" => Some(InlineVar::Ci),
+        "$cn" => Some(InlineVar::Cn),
+        "j" | "$j" => Some(InlineVar::J),
+        "maxj" | "$maxj" => Some(InlineVar::MaxJ),
         _ => None,
     }
 }

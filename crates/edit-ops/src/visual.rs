@@ -935,6 +935,7 @@ pub fn upsert_tag_replacing_into(
                     Some(((ls, le), tag_with_value)),
                     None,
                     None,
+                    &[],
                 );
             } else {
                 out.push_str(&body[..ls]);
@@ -999,7 +1000,7 @@ fn upsert_two_tags_replacing_into(
         let rep2 = active_2.or(last2);
 
         out.push('{');
-        if active_1.is_some() || active_2.is_some() {
+        if (active_1.is_some() || active_2.is_some()) && !dup1 && !dup2 {
             let mut edits: [((usize, usize), &str); 2] = [((0, 0), ""), ((0, 0), "")];
             let mut edit_count = 0usize;
             if let Some(sp1) = rep1 {
@@ -1031,18 +1032,42 @@ fn upsert_two_tags_replacing_into(
                 out.push_str(tag2_with_value);
             }
         } else {
+            let mut inline_edits: [((usize, usize), &str); 2] = [((0, 0), ""), ((0, 0), "")];
+            let mut inline_count = 0usize;
+            if let Some(sp1) = active_1 {
+                inline_edits[inline_count] = (sp1, tag1_with_value);
+                inline_count += 1;
+            }
+            if let Some(sp2) = active_2 {
+                inline_edits[inline_count] = (sp2, tag2_with_value);
+                inline_count += 1;
+            }
+            if inline_count == 2 && inline_edits[1].0.0 < inline_edits[0].0.0 {
+                inline_edits.swap(0, 1);
+            }
+            let top1 = if active_1.is_some() {
+                last1.map(|sp| (sp, &body[sp.0..sp.1]))
+            } else {
+                last1.map(|sp| (sp, tag1_with_value))
+            };
+            let top2 = if active_2.is_some() {
+                last2.map(|sp| (sp, &body[sp.0..sp.1]))
+            } else {
+                last2.map(|sp| (sp, tag2_with_value))
+            };
             emit_body_stripping_earlier_and_replacing(
                 body,
                 out,
                 (tag1, None),
-                last1.map(|sp| (sp, tag1_with_value)),
+                top1,
                 Some(tag2),
-                last2.map(|sp| (sp, tag2_with_value)),
+                top2,
+                &inline_edits[..inline_count],
             );
-            if last1.is_none() {
+            if rep1.is_none() {
                 out.push_str(tag1_with_value);
             }
-            if last2.is_none() {
+            if rep2.is_none() {
                 out.push_str(tag2_with_value);
             }
         }
@@ -1104,6 +1129,33 @@ fn scan_last_two_top_level_spans(
     }
 }
 
+#[inline]
+fn push_span_with_inline_edits(
+    body: &str,
+    from: usize,
+    to: usize,
+    inline_edits: &[((usize, usize), &str)],
+    out: &mut String,
+) {
+    if inline_edits.is_empty() {
+        out.push_str(&body[from..to]);
+        return;
+    }
+    let mut cursor = from;
+    for &((s, e), rep) in inline_edits {
+        if s >= cursor && e <= to {
+            if s > cursor {
+                out.push_str(&body[cursor..s]);
+            }
+            out.push_str(rep);
+            cursor = e;
+        }
+    }
+    if cursor < to {
+        out.push_str(&body[cursor..to]);
+    }
+}
+
 fn emit_body_stripping_earlier_and_replacing(
     body: &str,
     out: &mut String,
@@ -1111,6 +1163,7 @@ fn emit_body_stripping_earlier_and_replacing(
     primary_rep: Option<((usize, usize), &str)>,
     secondary_name: Option<&str>,
     secondary_rep: Option<((usize, usize), &str)>,
+    inline_edits: &[((usize, usize), &str)],
 ) {
     let bytes = body.as_bytes();
     let t1 = primary_names.0.as_bytes();
@@ -1131,7 +1184,7 @@ fn emit_body_stripping_earlier_and_replacing(
         let is_two = !is_one && t2.is_some_and(|alt| tag_raw_matches(raw, alt));
         if is_one || is_two {
             if copy_from < start {
-                out.push_str(&body[copy_from..start]);
+                push_span_with_inline_edits(body, copy_from, start, inline_edits, out);
             }
             if is_one
                 && let Some(((ls, le), rep)) = primary_rep
@@ -1149,13 +1202,14 @@ fn emit_body_stripping_earlier_and_replacing(
         i = j;
     }
     if copy_from < len {
-        out.push_str(&body[copy_from..len]);
+        push_span_with_inline_edits(body, copy_from, len, inline_edits, out);
     }
 }
 
 #[inline]
 fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 { 0.0 } else { r }
 }
 
 fn leading_block_body(text: &str) -> Option<&str> {
@@ -1181,9 +1235,13 @@ fn find_active_transform_tag_span(
             continue;
         }
         let inner = &body[tb.tags_span.0..tb.tags_span.1];
-        if let Some((s, e)) = find_last_top_level_tag_span(inner, tag_name)
-            .or_else(|| also_remove.and_then(|a| find_last_top_level_tag_span(inner, a)))
-        {
+        let span_primary = find_last_top_level_tag_span(inner, tag_name);
+        let span_alt = also_remove.and_then(|a| find_last_top_level_tag_span(inner, a));
+        let chosen = match (span_primary, span_alt) {
+            (Some(a), Some(b)) => Some(if a.1 >= b.1 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        if let Some((s, e)) = chosen {
             best = Some((tb.tags_span.0 + s, tb.tags_span.0 + e));
         }
     }
@@ -2028,5 +2086,31 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, r"{\fscy120\fscx150}Hi");
+    }
+
+    #[test]
+    fn w14_round2_no_neg_zero_transform_later_alt_and_two_tag_dedup_with_transform() {
+        assert_eq!(round2(-0.001).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(round2(-0.0).to_bits(), 0.0_f64.to_bits());
+
+        // When both `tag_name` (`\frz`) and `also_remove` (`\fr`) appear inside `\t`, pick whichever
+        // occurs later (`\fr10`), since libass evaluates tags left-to-right.
+        let body = r"\frz0\t(0,500,\frz45\fr10)";
+        let span = find_active_transform_tag_span(body, "frz", Some("fr"), 250).expect("active");
+        assert_eq!(&body[span.0..span.1], r"\fr10");
+
+        // Earlier duplicate top-level `\fscx`/`\fscy` must still be stripped even when an active
+        // `\t(...)` transform is also being edited in `upsert_two_tags_replacing_into`.
+        let mut out = String::new();
+        upsert_two_tags_replacing_into(
+            r"{\fscx50\fscx80\t(0,500,\fscx100\fscy100)\fscy50\fscy80}Hi",
+            "fscx",
+            r"\fscx140",
+            "fscy",
+            r"\fscy120",
+            Some((250, 500)),
+            &mut out,
+        );
+        assert_eq!(out, r"{\fscx80\t(0,500,\fscx140\fscy120)\fscy80}Hi");
     }
 }

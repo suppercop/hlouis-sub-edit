@@ -355,9 +355,15 @@ pub fn build_align_edit_command(
     let text = event.text();
     let strip_an = valid_an.is_some();
     let mut after = String::with_capacity(text.len() + 36);
-    let mut rest = text;
+    let prefix_len = if text.as_bytes().starts_with(b"{=") {
+        ass_core::extradata::event_extradata_prefix_len(text)
+    } else {
+        0
+    };
+    after.push_str(&text[..prefix_len]);
+    let mut rest = &text[prefix_len..];
 
-    if let Some(after_open) = text.strip_prefix('{')
+    if let Some(after_open) = rest.strip_prefix('{')
         && let Some(close) = after_open.find('}')
     {
         after.push('{');
@@ -1217,5 +1223,50 @@ mod tests {
         .expect("finite fallback");
         assert!(res.script_pos.0.is_finite());
         assert!(res.script_pos.1.is_finite());
+    }
+
+    #[test]
+    fn w14_build_align_edit_command_preserves_extradata_prefix() {
+        let mut script = ass_core::ScriptFile::new_default();
+        let ev_plain =
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "{=42}Aligned line");
+        let ev_tags = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{=7}{\an2\fnArial}Tagged line",
+        );
+        let ev_multi =
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), r"{=1=2}{\an2}Multi");
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(ev_plain.clone());
+        sec.push_event(ev_tags.clone());
+        sec.push_event(ev_multi.clone());
+
+        let rgba = vec![200u8; 4 * 4 * 4];
+        let mut scratch = AlignScratch::new();
+        let mut res = align_to_video(&rgba, 4, 4, 16, 1, 1, AlignOptions::default(), &mut scratch)
+            .expect("align");
+        res.script_pos = (100.0, 200.0);
+
+        let c0 = build_align_edit_command(0, &ev_plain, res, Some(7)).expect("c0");
+        c0.apply(&mut script).expect("apply c0");
+        assert_eq!(
+            script.events().next().expect("e0").text(),
+            r"{=42}{\an7\pos(100,200)}Aligned line"
+        );
+
+        let c1 = build_align_edit_command(1, &ev_tags, res, Some(7)).expect("c1");
+        c1.apply(&mut script).expect("apply c1");
+        assert_eq!(
+            script.events().nth(1).expect("e1").text(),
+            r"{=7}{\fnArial\an7\pos(100,200)}Tagged line"
+        );
+
+        let c2 = build_align_edit_command(2, &ev_multi, res, Some(5)).expect("c2");
+        c2.apply(&mut script).expect("apply c2");
+        assert_eq!(
+            script.events().nth(2).expect("e2").text(),
+            r"{=1=2}{\an5\pos(100,200)}Multi"
+        );
     }
 }

@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::ops::Bound;
 
 use ass_core::{AssEvent, EditCommand, ScriptFile};
 
@@ -125,7 +126,10 @@ impl ScalarTrack {
             return exact;
         }
         let prev = self.keys.range(..frame).next_back();
-        let next = self.keys.range((frame + 1)..).next();
+        let next = self
+            .keys
+            .range((Bound::Excluded(frame), Bound::Unbounded))
+            .next();
         match (prev, next) {
             (Some((&f0, &v0)), Some((&f1, &v1))) if f1 > f0 => {
                 let t = f64::from(frame - f0) / f64::from(f1 - f0);
@@ -162,7 +166,10 @@ impl Vec2Track {
             return exact;
         }
         let prev = self.keys.range(..frame).next_back();
-        let next = self.keys.range((frame + 1)..).next();
+        let next = self
+            .keys
+            .range((Bound::Excluded(frame), Bound::Unbounded))
+            .next();
         match (prev, next) {
             (Some((&f0, &v0)), Some((&f1, &v1))) if f1 > f0 => {
                 let t = f64::from(frame - f0) / f64::from(f1 - f0);
@@ -177,7 +184,6 @@ impl Vec2Track {
 
 #[derive(Debug, Default)]
 struct ParseAccum {
-    header_seen: bool,
     units_per_second: Option<f64>,
     source_width: Option<u32>,
     source_height: Option<u32>,
@@ -233,7 +239,6 @@ fn classify_section(line: &str) -> Option<ActiveSection> {
 fn parse_metadata_line(line: &str, acc: &mut ParseAccum) -> bool {
     let lower = line.trim().to_ascii_lowercase();
     if lower.contains("after effects") && lower.contains("keyframe data") {
-        acc.header_seen = true;
         return true;
     }
     let val_tok = line.trim().rsplit(['\t', ' ']).find(|s| !s.is_empty());
@@ -285,17 +290,37 @@ fn parse_frame_num(tok: &str) -> Option<u32> {
     if !val.is_finite() || val < 0.0 {
         return None;
     }
+    let rounded = val.round();
+    if !rounded.is_finite() || rounded < 0.0 || rounded > f64::from(u32::MAX) {
+        return None;
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some(val.round() as u32)
+    Some(rounded as u32)
 }
 
 fn parse_data_row(
     line: &str,
     frame_col_idx: Option<usize>,
+    saw_frame_header: Option<bool>,
     arity: usize,
 ) -> Option<(Option<u32>, Vec<f64>)> {
     if line.contains('\t') {
         let cols: Vec<&str> = line.split('\t').collect();
+        if saw_frame_header == Some(false) {
+            let mut vals = Vec::with_capacity(arity);
+            for tok in &cols {
+                let trimmed = tok.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = trimmed.parse::<f64>()
+                    && v.is_finite()
+                {
+                    vals.push(v);
+                }
+            }
+            return (vals.len() >= arity).then_some((None, vals));
+        }
         let f_col = frame_col_idx.unwrap_or(1);
         if cols.len() <= f_col + arity {
             return None;
@@ -325,12 +350,12 @@ fn parse_data_row(
     if tokens.len() < arity {
         return None;
     }
-    if tokens.len() == arity {
+    if saw_frame_header == Some(false) || tokens.len() == arity {
         let vals: Option<Vec<f64>> = tokens
             .iter()
             .map(|t| t.parse::<f64>().ok().filter(|v| v.is_finite()))
             .collect();
-        return vals.map(|v| (None, v));
+        return vals.filter(|v| v.len() >= arity).map(|v| (None, v));
     }
     let frame = parse_frame_num(tokens[0])?;
     let vals: Option<Vec<f64>> = tokens[1..]
@@ -497,12 +522,14 @@ pub fn parse_motion_data(
     let mut acc = ParseAccum::default();
     let mut current_section: Option<ActiveSection> = None;
     let mut frame_col_idx: Option<usize> = None;
+    let mut saw_frame_header: Option<bool> = None;
 
     for raw_line in input.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             current_section = None;
             frame_col_idx = None;
+            saw_frame_header = None;
             continue;
         }
         if parse_metadata_line(raw_line, &mut acc) {
@@ -511,24 +538,30 @@ pub fn parse_motion_data(
         if let Some(sec) = classify_section(raw_line) {
             current_section = Some(sec);
             frame_col_idx = None;
+            saw_frame_header = None;
             continue;
         }
         if let Some(sec) = current_section {
             let lower = trimmed.to_ascii_lowercase();
-            if lower.contains("frame")
-                && (lower.contains("pixel")
-                    || lower.contains("percent")
-                    || lower.contains("degree"))
-            {
-                if raw_line.contains('\t') {
-                    frame_col_idx = raw_line
+            if lower.contains("pixel") || lower.contains("percent") || lower.contains("degree") {
+                let has_frame_col = if raw_line.contains('\t') {
+                    let pos = raw_line
                         .split('\t')
                         .position(|c| c.trim().eq_ignore_ascii_case("frame"));
-                }
+                    frame_col_idx = pos;
+                    pos.is_some()
+                } else {
+                    lower.split_whitespace().any(|w| w == "frame")
+                };
+                saw_frame_header = Some(has_frame_col);
                 continue;
             }
-            if let Some((frame, vals)) = parse_data_row(raw_line, frame_col_idx, section_arity(sec))
-            {
+            if let Some((frame, vals)) = parse_data_row(
+                raw_line,
+                frame_col_idx,
+                saw_frame_header,
+                section_arity(sec),
+            ) {
                 record_row(&mut acc, sec, frame, &vals);
             }
         }
@@ -667,7 +700,7 @@ fn apply_motion_kf_to_text(
         if is_valid_perspective_quad(cur_q) {
             let anc_h = solve_planar_homography(anc_q, 1.0, 1.0);
             let cur_h = solve_planar_homography(cur_q, 1.0, 1.0);
-            let mut text = if opts.track_clip_tags {
+            let text = if opts.track_clip_tags {
                 transform_clip_tags_with(
                     base_text,
                     |pt| {
@@ -710,8 +743,7 @@ fn apply_motion_kf_to_text(
                 );
                 return applied;
             }
-            text = apply_affine_motion_tags(&text, kf, ref_kf, sx, sy, opts, scratch);
-            return text;
+            return apply_affine_motion_tags(base_text, kf, ref_kf, sx, sy, opts, scratch);
         }
     }
 
@@ -883,11 +915,18 @@ pub fn apply_motion_data_to_script(
     };
 
     let ref_kf = &data.keyframes[0];
+    let frame_times_sorted = frame_times_ms.windows(2).all(|w| w[0].0 <= w[1].0);
     let mut emitted = Vec::with_capacity(data.keyframes.len() * source_events.len());
     let mut scratch = String::with_capacity(128);
 
     for kf in &data.keyframes {
-        let (start, end) = frame_time_window_cs(kf.frame, kf.time_ms, frame_times_ms, fallback_dur);
+        let (start, end) = frame_time_window_cs(
+            kf.frame,
+            kf.time_ms,
+            frame_times_ms,
+            frame_times_sorted,
+            fallback_dur,
+        );
         for (_, src_ev) in &source_events {
             let next_text = apply_motion_kf_to_text(
                 src_ev.text(),
@@ -918,4 +957,131 @@ pub fn apply_motion_data_to_script(
     }
 
     Ok((EditCommand::Batch(cmds), emitted_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w14_motion_data_frame_overflow_u32_max_sample_and_static_ae() {
+        // Overflowing frame index (> u32::MAX) must be rejected cleanly instead of truncating.
+        let overflow_ae = "\
+Adobe After Effects 6.0 Keyframe Data\n\
+\tFrame\tX pixels\tY pixels\n\
+\t4294967296\t100\t200\n\
+End of Keyframe Data\n";
+        assert!(parse_motion_data(overflow_ae, 24.0, 0, 0).is_err());
+
+        // Static 3-col X Y Z AE data without Frame header must parse as frame 0 at (100, 200),
+        // NOT mistake X=100 for frame 100 and (200, 0) for (X, Y).
+        let static_xyz = "\
+Adobe After Effects 6.0 Keyframe Data\n\
+Transform\tPosition\n\
+\tX pixels\tY pixels\tZ pixels\n\
+\t100\t200\t0\n\
+End of Keyframe Data\n";
+        let parsed = parse_motion_data(static_xyz, 24.0, 0, 0).expect("static 3-col AE");
+        assert_eq!(parsed.keyframes.len(), 1);
+        assert_eq!(parsed.keyframes[0].frame, 0);
+        assert_eq!(parsed.keyframes[0].position, Vec2::new(100.0, 200.0));
+    }
+
+    #[test]
+    fn w14_motion_data_track_u32_max_and_perspective_fallback() {
+        // ScalarTrack::sample & Vec2Track::sample must not overflow at frame == u32::MAX.
+        let mut st = ScalarTrack::default();
+        st.keys.insert(u32::MAX, 42.0);
+        assert_eq!(st.sample(u32::MAX, 0.0), 42.0);
+        let mut vt = Vec2Track::default();
+        vt.keys.insert(u32::MAX, Vec2::new(7.0, 9.0));
+        assert_eq!(
+            vt.sample(u32::MAX, Vec2::new(0.0, 0.0)),
+            Vec2::new(7.0, 9.0)
+        );
+
+        // Perspective fallback to affine uses `base_text` (never transformed `text`).
+        let ref_kf = MotionKeyframe {
+            frame: 0,
+            time_ms: 0,
+            position: Vec2::new(100.0, 100.0),
+            anchor: None,
+            scale_x: 100.0,
+            scale_y: 100.0,
+            rotation_z: 0.0,
+            rotation_x: 0.0,
+            rotation_y: 0.0,
+            opacity: None,
+            corner_quad: Some([
+                Vec2::new(0.0, 0.0),
+                Vec2::new(100.0, 0.0),
+                Vec2::new(100.0, 100.0),
+                Vec2::new(0.0, 100.0),
+            ]),
+        };
+        let cur_kf = MotionKeyframe {
+            frame: 1,
+            time_ms: 42,
+            position: Vec2::new(150.0, 150.0),
+            anchor: None,
+            scale_x: 100.0,
+            scale_y: 100.0,
+            rotation_z: 0.0,
+            rotation_x: 0.0,
+            rotation_y: 0.0,
+            opacity: None,
+            corner_quad: Some([
+                Vec2::new(100.0, 100.0),
+                Vec2::new(100.001, 100.0),
+                Vec2::new(100.0, 100.001),
+                Vec2::new(99.999, 100.0),
+            ]),
+        };
+        let mut scratch = String::new();
+        let fallback_out = apply_motion_kf_to_text(
+            r"{\clip(m 0 0 l 10 0 10 10)}Line",
+            &cur_kf,
+            &ref_kf,
+            (1.0, 1.0),
+            1080.0,
+            &MotionApplyOptions {
+                apply_perspective: true,
+                track_clip_tags: true,
+                ..MotionApplyOptions::default()
+            },
+            &mut scratch,
+        );
+        assert!(fallback_out.contains(r"\clip(m "), "{fallback_out}");
+        assert!(fallback_out.ends_with("Line"), "{fallback_out}");
+
+        // Unsorted `frame_times_ms` still resolves exact window in `apply_motion_data_to_script`.
+        let mut script = ass_core::ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::ZERO,
+                ass_core::AssTime::from_cs(200),
+                "Motion",
+            ));
+        let pdata = ParsedMotionData {
+            format: MotionDataFormat::AfterEffectsTransform,
+            units_per_second: 24.0,
+            source_width: None,
+            source_height: None,
+            keyframes: vec![ref_kf, cur_kf],
+        };
+        let unsorted = [(1u32, 42i64, 83i64), (0u32, 0i64, 42i64)];
+        let (cmd, n) = apply_motion_data_to_script(
+            &script,
+            &[0],
+            &pdata,
+            &unsorted,
+            &MotionApplyOptions::default(),
+        )
+        .expect("unsorted apply");
+        assert_eq!(n, 2);
+        cmd.apply(&mut script).expect("apply");
+        assert_eq!(script.events().next().expect("e0").start().as_cs(), 0);
+        assert_eq!(script.events().next().expect("e0").end().as_cs(), 4);
+    }
 }

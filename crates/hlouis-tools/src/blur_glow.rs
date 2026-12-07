@@ -233,7 +233,7 @@ fn push_blur_glow_row(
         ev,
         &core_cleaned,
         &core_tags,
-        orig_layer + 1,
+        orig_layer.saturating_add(1),
     ));
 
     let (bottom, upper) = stacked.split_first()?;
@@ -364,5 +364,25 @@ mod tests {
         let s_soft = estimate_video_blur_sigma(&soft, w, h, None);
         assert!((0.4..=6.0).contains(&s_sharp));
         assert!(s_soft > s_sharp, "expected soft={s_soft} > sharp={s_sharp}");
+    }
+
+    #[test]
+    fn w14_blur_glow_saturates_i32_max_layer_without_overflow() {
+        let mut s = ScriptFile::new_default();
+        let mut ev = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "Top layer");
+        ev.set_layer(i32::MAX);
+        s.ensure_events_section_mut().push_event(ev);
+
+        let cfg = BlurGlowConfig::default();
+        let (cmd, rep) = apply_blur_and_glow(&s, &[0], &cfg)
+            .expect("ok")
+            .expect("some");
+        assert_eq!(rep.processed_lines, 1);
+        cmd.apply(&mut s).expect("apply");
+        let sec = s.events_section().expect("sec");
+        assert_eq!(
+            sec.get_event(sec.event_count() - 1).expect("core").layer(),
+            i32::MAX
+        );
     }
 }

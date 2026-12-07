@@ -704,3 +704,399 @@ aegisub.register_macro("Ext/Fade", "desc", run_add_fade, function(_, sel) return
     let ev1 = out.script.events().nth(1).expect("ev1");
     assert!(ev1.text().starts_with(r"{\fad(250,500)}Second line"));
 }
+
+#[test]
+fn w14_sandbox_blocks_require_loaders_os_bytecode_and_absolute_include() {
+    let tmp = TempDir::new().expect("tempdir");
+    let autoload = tmp.path().join("autoload");
+    let include = tmp.path().join("include");
+    fs::create_dir_all(&autoload).expect("mkdir autoload");
+    fs::create_dir_all(&include).expect("mkdir include");
+    fs::write(tmp.path().join("escaped.lua"), "ESCAPED = true").expect("write escaped");
+    fs::write(include.join("helper.lua"), "H = 1").expect("write helper");
+
+    let escape_pattern = format!(
+        "{}{}?.lua",
+        tmp.path().to_string_lossy().replace('\\', "/"),
+        "/"
+    );
+    let script_path = autoload.join("escape_checks.lua");
+    fs::write(
+        &script_path,
+        format!(
+            r#"
+script_name = "Escape Checks"
+local function run(subs, sel)
+    assert(package.path == "", "package.path must be empty")
+    assert(#package.loaders == 2, "package.loaders must only have preload + custom")
+    assert(os.getenv == nil, "os.getenv must be nil")
+    assert(os.date == nil, "os.date must be nil")
+    assert(type(os.clock()) == "number")
+    assert(type(os.time()) == "number")
+    assert(type(os.difftime(10, 4)) == "number")
+
+    -- Even if script mutates package.path, loader_Lua was removed so outside files cannot be required.
+    package.path = {escape_pattern:?}
+    local ok_req = pcall(require, "escaped")
+    assert(not ok_req, "arbitrary external file must not be require-able via package.path")
+
+    local f_ls, err_ls = loadstring("\27Lua\81\0")
+    assert(f_ls == nil and err_ls ~= nil, "loadstring must reject Lua bytecode")
+    local f_ld, err_ld = load(function() return "\27Lua" end)
+    assert(f_ld == nil and err_ld ~= nil, "load must reject Lua bytecode reader chunks")
+end
+
+local function abs_slash(subs, sel) include("/helper.lua") end
+local function abs_bslash(subs, sel) include("\\helper.lua") end
+local function drive_rel(subs, sel) include("C:helper.lua") end
+local function unc_inc(subs, sel) include("\\\\server\\share\\helper.lua") end
+
+aegisub.register_macro("Sec/Inspect", "", run)
+aegisub.register_macro("Sec/AbsSlash", "", abs_slash)
+aegisub.register_macro("Sec/AbsBSlash", "", abs_bslash)
+aegisub.register_macro("Sec/DriveRel", "", drive_rel)
+aegisub.register_macro("Sec/Unc", "", unc_inc)
+"#
+        ),
+    )
+    .expect("write");
+
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.set_isolated_dirs(vec![autoload], vec![include], Vec::new());
+    host.reload_all().expect("reload");
+    let script = sample_script();
+    let find_id = |name: &str| -> String {
+        host.macros()
+            .iter()
+            .find(|m| m.name == name)
+            .expect("macro")
+            .macro_id
+            .clone()
+    };
+
+    let (_, step) = host
+        .start_macro(
+            &find_id("Sec/Inspect"),
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start")
+        .step_initial()
+        .expect("run");
+    assert!(matches!(step, MacroStep::Finished(_)));
+
+    for name in ["Sec/AbsSlash", "Sec/AbsBSlash", "Sec/DriveRel", "Sec/Unc"] {
+        let err = host
+            .start_macro(
+                &find_id(name),
+                &script,
+                &[0],
+                Some(0),
+                MacroRunContext::default(),
+            )
+            .expect("start")
+            .step_initial()
+            .expect_err("must reject unsafe include path");
+        assert!(
+            matches!(err, AutomationError::SandboxViolation(_)),
+            "{name} -> {err:?}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w14_sparse_tables_utf8_colors_reentrancy_and_isize_min() {
+    let tmp = TempDir::new().expect("tempdir");
+    let p = tmp.path().join("bounds_and_safety.lua");
+    fs::write(
+        &p,
+        r##"
+script_name = "Bounds"
+local function make_sparse(val)
+    local t = {}
+    -- Pre-allocate 64 hash nodes with sizearray == 0 so setting 2^0..2^21 fits
+    -- without rehashing and forces Lua's #t / raw_len() binary search to 2^21.
+    for k = 1, 64 do
+        t["k" .. k] = 1
+    end
+    for k = 1, 64 do
+        t["k" .. k] = nil
+    end
+    local p = 1
+    for _ = 1, 22 do
+        t[p] = val
+        p = p * 2
+    end
+    assert(#t >= 2000000, "expected huge sparse raw_len, got " .. tostring(#t))
+    return t
+end
+local function sparse_dialog(subs, sel)
+    aegisub.dialog.display(make_sparse({ class = "label", label = "x" }))
+end
+local function sparse_items(subs, sel)
+    aegisub.dialog.display({{ class = "dropdown", name = "d", items = make_sparse("x") }})
+end
+local function sparse_buttons(subs, sel)
+    aegisub.dialog.display({}, make_sparse("OK"))
+end
+local function sparse_append(subs, sel)
+    subs.append(make_sparse(subs[sel[1]]))
+end
+local function sparse_delete(subs, sel)
+    subs.delete(make_sparse(sel[1]))
+end
+local function sparse_ret_sel(subs, sel)
+    return make_sparse(sel[1])
+end
+local function utf8_colors(subs, sel)
+    local btn, res = aegisub.dialog.display({
+        { class = "color", name = "c", value = "ábcd#1" },
+        { class = "coloralpha", name = "ca", value = "#ábcd12" },
+        { class = "alpha", name = "a", value = "á" },
+    })
+    local idx = sel[1]
+    local l = subs[idx]
+    l.text = tostring(res.c) .. "|" .. tostring(res.a)
+    subs[idx] = l
+end
+local function reentrant_subs(subs, sel)
+    local idx = sel[1]
+    local old_len = #subs
+    local line = subs[idx]
+    local proxy = setmetatable({}, {
+        __index = function(_, k)
+            if k == "text" then
+                subs:append(line)
+                return "nested"
+            end
+            return line[k]
+        end
+    })
+    subs[idx] = proxy
+    assert(#subs == old_len + 1, "reentrant append during line read must succeed without panic")
+    assert(subs[idx].text == "nested")
+    local ok_min = pcall(function() subs[math.ldexp(-1, 63)] = line end)
+    assert(not ok_min, "isize::MIN insert index must error cleanly without panic")
+end
+
+aegisub.register_macro("B/Dialog", "", sparse_dialog)
+aegisub.register_macro("B/Items", "", sparse_items)
+aegisub.register_macro("B/Buttons", "", sparse_buttons)
+aegisub.register_macro("B/Append", "", sparse_append)
+aegisub.register_macro("B/Delete", "", sparse_delete)
+aegisub.register_macro("B/RetSel", "", sparse_ret_sel)
+aegisub.register_macro("B/Utf8Colors", "", utf8_colors)
+aegisub.register_macro("B/ReentrantAndMin", "", reentrant_subs)
+"##,
+    )
+    .expect("write");
+
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.set_isolated_dirs(Vec::new(), Vec::new(), vec![p]);
+    host.reload_all().expect("reload");
+    let script = sample_script();
+    let find_id = |name: &str| -> String {
+        host.macros()
+            .iter()
+            .find(|m| m.name == name)
+            .expect("macro")
+            .macro_id
+            .clone()
+    };
+
+    for name in [
+        "B/Dialog",
+        "B/Items",
+        "B/Buttons",
+        "B/Append",
+        "B/Delete",
+        "B/RetSel",
+    ] {
+        let err = host
+            .start_macro(
+                &find_id(name),
+                &script,
+                &[0],
+                Some(0),
+                MacroRunContext::default(),
+            )
+            .expect("start")
+            .step_initial()
+            .expect_err("sparse table must fail safely");
+        assert!(!format!("{err}").is_empty(), "{name}");
+    }
+
+    let (s1, step1) = host
+        .start_macro(
+            &find_id("B/Utf8Colors"),
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start utf8")
+        .step_initial()
+        .expect("dialog utf8");
+    assert!(matches!(step1, MacroStep::ShowDialog(_)));
+    let (_, done) = s1
+        .expect("s1")
+        .resume_dialog(Some(&LuaDialogResult {
+            pressed_button: Some("OK".to_owned()),
+            values: HashMap::new(),
+        }))
+        .expect("resume utf8");
+    assert!(matches!(done, MacroStep::Finished(_)));
+
+    let (_, done_re) = host
+        .start_macro(
+            &find_id("B/ReentrantAndMin"),
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start reentrant")
+        .step_initial()
+        .expect("run reentrant");
+    assert!(matches!(done_re, MacroStep::Finished(_)));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w14_margin_t_roundtrip_filter_lifecycle_reload_and_stdlib_fixes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let p = tmp.path().join("p1_p2.lua");
+    fs::write(
+        &p,
+        r#"
+include("karaskel.lua")
+include("utils.lua")
+include("cleantags.lua")
+local re = require("aegisub.re")
+script_name = "W14 P1P2"
+
+local function run_margin_and_stdlib(subs, sel)
+    local meta, styles = karaskel.collect_head(subs)
+    assert(meta.res_x == 1920 and styles["Default"] ~= nil)
+
+    local idx = sel[1]
+    local l = subs[idx]
+    l.margin_t = 33
+    subs[idx] = l
+    local l2 = subs[idx]
+    assert(l2.margin_t == 33, "margin_t edit must survive subs roundtrip")
+
+    l2.margin_v = 44
+    subs.append(l2)
+    assert(subs[#subs].margin_v == 44)
+
+    -- numeric max_count in re.sub must NOT collide with re.ICASE
+    assert(re.sub("A a A a", "a", "x", 2) == "A x A x")
+    assert(re.sub("A a A a", "a", "x", re.ICASE) == "x x x x")
+
+    -- aegisub.log numeric level_hint
+    aegisub.log(0.0, "lvl0 %d", 5)
+
+    -- utils.frames(NaN) must terminate immediately without hanging
+    local fn = 0/0
+    local cnt = 0
+    for _ in utils.frames(fn, 10, 1) do
+        cnt = cnt + 1
+    end
+    assert(cnt == 0)
+
+    -- clean_ass_tags must not merge {comment} onto unparenthesized tags like \fnArial
+    local c = cleantags("{\\fnArial}{comment}Hi")
+    assert(c == "{\\fnArial}{comment}Hi", "got: " .. c)
+end
+
+-- validation arg `false` (non-function) must not break eval_script_validations
+aegisub.register_macro("W14/DisabledVal", "", function() end, false)
+aegisub.register_macro("W14/Run", "", run_margin_and_stdlib, function(_, sel) return #sel > 0 end)
+aegisub.register_filter("W14/InfFilter", "", 0, function(subs, cfg)
+    while true do end
+end)
+aegisub.register_filter("W14/CancelFilter", "", 0, function(subs, cfg)
+    aegisub.cancel()
+end)
+aegisub.register_filter("W14/TravFilter", "", 0, function(subs, cfg)
+    include("../outside.lua")
+end)
+"#,
+    )
+    .expect("write");
+
+    let mut host = AutomationHost::new(
+        AutomationSandboxPolicy {
+            max_instructions: 100_000,
+            max_wall_time: Duration::from_secs(2),
+            ..AutomationSandboxPolicy::default()
+        },
+        false,
+    );
+    host.set_isolated_dirs(Vec::new(), Vec::new(), vec![p.clone()]);
+    host.reload_all().expect("reload");
+
+    let script = sample_script();
+    let val_map = host.validate_all_macros(&script, &[0], Some(0));
+    let disabled_id = host
+        .macros()
+        .iter()
+        .find(|m| m.name == "W14/DisabledVal")
+        .expect("m1")
+        .macro_id
+        .clone();
+    let run_id = host
+        .macros()
+        .iter()
+        .find(|m| m.name == "W14/Run")
+        .expect("m2")
+        .macro_id
+        .clone();
+    assert_eq!(val_map.get(&disabled_id), Some(&true));
+    assert_eq!(val_map.get(&run_id), Some(&true));
+
+    let (_, step) = host
+        .start_macro(&run_id, &script, &[0], Some(0), MacroRunContext::default())
+        .expect("start")
+        .step_initial()
+        .expect("run");
+    let MacroStep::Finished(out) = step else {
+        panic!("expected finished");
+    };
+    assert_eq!(out.script.events().next().expect("e0").margin_v(), 33);
+    assert_eq!(out.script.events().last().expect("last").margin_v(), 44);
+    assert!(out.logs.iter().any(|l| l.message == "lvl0 5"));
+
+    let find_filter = |name: &str| -> String {
+        host.filters()
+            .iter()
+            .find(|f| f.name == name)
+            .expect("filter")
+            .filter_id
+            .clone()
+    };
+    let err_filter = host
+        .run_filter(&find_filter("W14/InfFilter"), &script, None)
+        .expect_err("infinite filter must hit ResourceLimit");
+    assert!(matches!(err_filter, AutomationError::ResourceLimit(_)));
+    let err_cancel = host
+        .run_filter(&find_filter("W14/CancelFilter"), &script, None)
+        .expect_err("cancelled filter must map Cancelled");
+    assert!(matches!(err_cancel, AutomationError::Cancelled));
+    let err_trav = host
+        .run_filter(&find_filter("W14/TravFilter"), &script, None)
+        .expect_err("sandbox traversal in filter must map SandboxViolation");
+    assert!(matches!(err_trav, AutomationError::SandboxViolation(_)));
+
+    // reload_script with broken file registers broken script record and strips stale macros/filters.
+    let sid = host.scripts()[0].script_id.clone();
+    fs::remove_file(&p).expect("remove");
+    assert!(host.reload_script(&sid).is_err());
+    assert_eq!(host.macros(), []);
+    assert_eq!(host.filters(), []);
+    assert!(host.scripts().iter().any(|s| s.load_error.is_some()));
+}

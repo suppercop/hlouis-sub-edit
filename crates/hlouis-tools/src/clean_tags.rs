@@ -68,16 +68,26 @@ fn flush_merged_block(tokens: &[BlockToken<'_>], seen_first: &mut [bool; 5], out
     }
 
     out.push('{');
+    let mut need_close_before_comment = false;
     for (idx, tok) in tokens.iter().enumerate() {
         if !keep[idx] {
             continue;
         }
         match *tok {
-            BlockToken::Comment(c) => out.push_str(c),
+            BlockToken::Comment(c) => {
+                // Never let bare comment text merge directly onto an unparenthesized tag arg
+                // (e.g. `\fnArial` + `comment` -> `\fnArialcomment` or `\r` + `comment`).
+                if need_close_before_comment {
+                    out.push_str("}{");
+                }
+                out.push_str(c);
+                need_close_before_comment = false;
+            }
             BlockToken::Tag { name, raw_args } => {
                 out.push('\\');
                 out.push_str(name);
                 out.push_str(raw_args);
+                need_close_before_comment = !raw_args.ends_with(')');
             }
         }
     }
@@ -108,18 +118,38 @@ pub fn clean_override_text(text: &str) -> String {
         tokens.clear();
         while i < len && bytes[i] == b'{' {
             let block_start = i;
+            let prev_len = tokens.len();
+            let mut block_has_tag = false;
             let (after, closed) = scan_override_block(text, i + 1, |item| match item {
                 RawOverrideItem::Comment(c) => tokens.push(BlockToken::Comment(c)),
                 RawOverrideItem::Tag { name, raw_args } => {
+                    block_has_tag = true;
                     tokens.push(BlockToken::Tag { name, raw_args });
                 }
             });
             if !closed {
-                flush_merged_block(&tokens, &mut seen_first, &mut out);
+                flush_merged_block(&tokens[..prev_len], &mut seen_first, &mut out);
                 tokens.clear();
                 out.push_str(&text[block_start..after]);
                 i = after;
                 break;
+            }
+            if !block_has_tag {
+                // Keep pure `{comment}` blocks separate from tag blocks (drop empty `{}`).
+                flush_merged_block(&tokens[..prev_len], &mut seen_first, &mut out);
+                let has_comment = tokens[prev_len..]
+                    .iter()
+                    .any(|t| matches!(t, BlockToken::Comment(c) if !c.is_empty()));
+                if has_comment {
+                    out.push('{');
+                    for tok in &tokens[prev_len..] {
+                        if let BlockToken::Comment(c) = *tok {
+                            out.push_str(c);
+                        }
+                    }
+                    out.push('}');
+                }
+                tokens.clear();
             }
             i = after;
         }
@@ -215,6 +245,30 @@ mod tests {
                 .expect("e0")
                 .text(),
             r"{\b0}Test"
+        );
+    }
+
+    #[test]
+    fn w14_clean_and_inject_preserve_comments_and_extradata() {
+        assert_eq!(
+            clean_override_text(r"{\fnArial}{comment}Hello"),
+            r"{\fnArial}{comment}Hello"
+        );
+        assert_eq!(
+            clean_override_text(r"{\fnArial}{comment\b1}Hello"),
+            r"{\fnArial}{comment\b1}Hello"
+        );
+        assert_eq!(
+            clean_override_text(r"{\r}{comment}Hello"),
+            r"{\r}{comment}Hello"
+        );
+        assert_eq!(
+            crate::tag_util::inject_leading_tags(r"{=5}{comment}Hello", r"\fad(100,100)"),
+            r"{=5}{\fad(100,100)}{comment}Hello"
+        );
+        assert_eq!(
+            crate::tag_util::inject_leading_tags(r"{=5}{\an8}Hello", r"\fad(100,100)"),
+            r"{=5}{\fad(100,100)\an8}Hello"
         );
     }
 }

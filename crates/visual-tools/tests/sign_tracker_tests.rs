@@ -621,3 +621,60 @@ End of Keyframe Data\n";
     cmd.revert(&mut script).expect("revert");
     assert_eq!(script.events().count(), 1);
 }
+
+#[test]
+fn w14_sign_tracker_nan_config_unsorted_times_and_extradata_export() {
+    let cfg = SignTrackConfig {
+        search_radius_px: Some(f32::NAN),
+        velocity_weight: f32::INFINITY,
+        ..SignTrackConfig::default()
+    };
+    let anchor = [
+        Vec2::new(60.0, 40.0),
+        Vec2::new(140.0, 40.0),
+        Vec2::new(140.0, 100.0),
+        Vec2::new(60.0, 100.0),
+    ];
+    let frame0 = render_textured_sign(200, 140, anchor, 1.0, false);
+    let mut sess = SignTrackerSession::new(0, anchor, &frame0, 200, 140, cfg).expect("anchor");
+    let pose0 = TrackedFramePose {
+        frame: 0,
+        time_ms: 0,
+        quad: anchor,
+        center: Vec2::new(100.0, 70.0),
+        scale_x: 1.0,
+        scale_y: 1.0,
+        rotation_deg: 0.0,
+        confidence: FrameConfidence::Tracked(1.0),
+    };
+    let pose1 = sess.track_step(1, 42, &frame0, 200, 140);
+    assert!(
+        pose1
+            .quad
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite())
+    );
+
+    let mut script = parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{=9}{\\fnTiếng Việt}SIGN\n",
+    )
+    .value;
+    // Unsorted frame_times_ms must still find exact frame window via linear fallback.
+    let unsorted_times = vec![(1, 42, 83), (0, 0, 42)];
+    let (cmd, report) = apply_sign_track_to_script(
+        &script,
+        &[0],
+        &[pose0, pose1],
+        &unsorted_times,
+        Some((&frame0, 200, 140)),
+        &SignExportConfig::default(),
+    )
+    .expect("export");
+    assert_eq!(report.lines_emitted, 2);
+    cmd.apply(&mut script).expect("apply");
+    let ev = script.events().next().expect("ev");
+    assert_eq!(ev.start().as_cs(), 0);
+    assert_eq!(ev.end().as_cs(), 4);
+    assert!(ev.text().starts_with("{=9}"), "got {}", ev.text());
+    assert!(ev.text().contains(r"\fnTiếng Việt"), "got {}", ev.text());
+}

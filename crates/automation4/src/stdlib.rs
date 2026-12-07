@@ -1,11 +1,11 @@
 //! Embedded Aegisub Automation 4 Lua libraries (`aegisub.*`, `re`, `unicode`, `utils`,
 //! `karaskel`, `cleantags`, `bit`, `clipboard`) and sandboxed `include`/`require` resolution.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,7 @@ use regex::RegexBuilder;
 use crate::dialog::MacroLogLevel;
 use crate::error::AutomationError;
 use crate::host::{AutomationPathContext, AutomationVideoContext};
+use crate::subs::{SubsHandle, style_to_lua};
 
 /// Shared runtime state accessible across `aegisub.*` bindings and coroutine execution.
 pub(crate) struct RuntimeState {
@@ -334,12 +335,23 @@ const RE_FLAG_ICASE: i64 = 1;
 const RE_FLAG_NOSUB: i64 = 2;
 const RE_FLAG_NEWLINE_ALT: i64 = 4;
 
+#[derive(Clone, Copy)]
+struct ReFlag(i64);
+
+impl UserData for ReFlag {}
+
 fn parse_re_flags(args: &[Value]) -> i64 {
     let mut flags = 0i64;
     for v in args {
-        if let Value::Integer(i) = v {
+        if let Value::UserData(ud) = v
+            && let Ok(rf) = ud.borrow::<ReFlag>()
+        {
+            flags |= rf.0;
+        } else if let Value::Integer(i) = v {
             flags |= *i;
-        } else if let Value::Number(f) = v {
+        } else if let Value::Number(f) = v
+            && f.is_finite()
+        {
             #[allow(clippy::cast_possible_truncation)]
             {
                 flags |= f.trunc() as i64;
@@ -638,11 +650,11 @@ fn value_to_nonneg_usize(v: &Value) -> Option<usize> {
 
 pub(crate) fn build_re_table(lua: &Lua) -> mlua::Result<Table> {
     let tbl = lua.create_table_with_capacity(0, 14)?;
-    tbl.raw_set("ICASE", RE_FLAG_ICASE)?;
-    tbl.raw_set("NOSUB", RE_FLAG_NOSUB)?;
-    tbl.raw_set("NEWLINE_ALT", RE_FLAG_NEWLINE_ALT)?;
-    tbl.raw_set("NOT_BOL", 8i64)?;
-    tbl.raw_set("NOT_EOL", 16i64)?;
+    tbl.raw_set("ICASE", ReFlag(RE_FLAG_ICASE))?;
+    tbl.raw_set("NOSUB", ReFlag(RE_FLAG_NOSUB))?;
+    tbl.raw_set("NEWLINE_ALT", ReFlag(RE_FLAG_NEWLINE_ALT))?;
+    tbl.raw_set("NOT_BOL", ReFlag(8))?;
+    tbl.raw_set("NOT_EOL", ReFlag(16))?;
     register_re_search(&tbl, lua)?;
     register_re_transform(&tbl, lua)?;
     Ok(tbl)
@@ -741,13 +753,13 @@ fn register_re_transform(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
                     "aegisub.re.sub expects (str, pattern, repl, ...)".to_owned(),
                 ));
             };
-            let max_count = vals.get(3).and_then(value_to_nonneg_usize);
-            let flags_start = if vals.len() > 4 { 4 } else { 3 };
-            let flags = if vals.len() > 3 && matches!(vals[3], Value::Integer(_) | Value::Number(_))
-            {
-                parse_re_flags(&vals[flags_start..])
-            } else {
-                parse_re_flags(&vals[3..])
+            let (max_count, flags) = match vals.get(3) {
+                Some(v @ (Value::Integer(_) | Value::Number(_))) => {
+                    (value_to_nonneg_usize(v), parse_re_flags(&vals[4..]))
+                }
+                Some(Value::Nil) => (None, parse_re_flags(&vals[4..])),
+                Some(_) => (None, parse_re_flags(&vals[3..])),
+                None => (None, 0),
             };
             let rx = compile_lua_regex(&pat.to_str()?, flags)?;
             let (out, cnt) = regex_sub_lua(lua, &rx, &s.to_str()?, repl, max_count)?;
@@ -765,10 +777,21 @@ fn register_re_transform(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
                     "aegisub.re.split expects (str, pattern, ...)".to_owned(),
                 ));
             };
-            let skip_empty = matches!(vals.get(2), Some(Value::Boolean(true)));
-            let max_split = vals.get(3).and_then(value_to_nonneg_usize);
-            let flags = if vals.len() > 4 {
-                parse_re_flags(&vals[4..])
+            let is_re_flag =
+                |v: Option<&Value>| matches!(v, Some(Value::UserData(ud)) if ud.is::<ReFlag>());
+            let (skip_empty, max_split, flags_start) = if is_re_flag(vals.get(2)) {
+                (false, None, 2)
+            } else if is_re_flag(vals.get(3)) {
+                (matches!(vals.get(2), Some(Value::Boolean(true))), None, 3)
+            } else {
+                (
+                    matches!(vals.get(2), Some(Value::Boolean(true))),
+                    vals.get(3).and_then(value_to_nonneg_usize),
+                    4,
+                )
+            };
+            let flags = if vals.len() > flags_start {
+                parse_re_flags(&vals[flags_start..])
             } else {
                 0
             };
@@ -815,6 +838,39 @@ pub fn clean_ass_tags(text: &str) -> String {
                 out.push_str(&commands);
             }
             TextBlock::Override { items, .. } => {
+                let has_tag = items.iter().any(|it| matches!(it, OverrideItem::Tag(_)));
+                if !has_tag {
+                    if !merged_tags.is_empty() {
+                        out.push('{');
+                        out.push_str(&merged_tags);
+                        out.push('}');
+                        merged_tags.clear();
+                    }
+                    let mut comment_buf = String::new();
+                    for item in items {
+                        if let OverrideItem::Comment(c) = item
+                            && !c.trim().is_empty()
+                        {
+                            comment_buf.push_str(&c);
+                        }
+                    }
+                    if !comment_buf.is_empty() {
+                        out.push('{');
+                        out.push_str(&comment_buf);
+                        out.push('}');
+                    }
+                    continue;
+                }
+                let leading_comment = matches!(
+                    items.first(),
+                    Some(OverrideItem::Comment(c)) if !c.trim().is_empty()
+                );
+                if leading_comment && !merged_tags.is_empty() {
+                    out.push('{');
+                    out.push_str(&merged_tags);
+                    out.push('}');
+                    merged_tags.clear();
+                }
                 let mut block_buf = String::new();
                 for item in items {
                     match item {
@@ -1031,14 +1087,14 @@ utils = {
     words = string.words,
     frames = function(starts, ends, step)
         if _type(starts) ~= "number" or _type(ends) ~= "number" or _type(step) ~= "number"
-            or step <= 0 or starts >= ends then
+            or not (step > 0) or not (starts < ends) or not ((ends - starts) < (1 / 0)) then
             return function() return nil end
         end
         local cur = starts
         local i = 0
         local n = _ceil((ends - starts) / step)
         return function()
-            if cur >= ends then return nil end
+            if not (cur < ends) then return nil end
             i = i + 1
             local s = cur
             local e = cur + step
@@ -1105,10 +1161,11 @@ fn style_table_to_ass_style(tbl: &Table) -> mlua::Result<AssStyle> {
     if let Ok(v) = tbl.get::<i32>("margin_r") {
         st.set_margin_r(v);
     }
-    if let Ok(v) = tbl.get::<i32>("margin_v") {
-        st.set_margin_v(v);
-    } else if let Ok(v) = tbl.get::<i32>("margin_t") {
-        st.set_margin_v(v);
+    match (tbl.get::<i32>("margin_t"), tbl.get::<i32>("margin_v")) {
+        (Ok(mt), Ok(mv)) => st.set_margin_v(if mt == mv { mv } else { mt }),
+        (Ok(mt), Err(_)) => st.set_margin_v(mt),
+        (Err(_), Ok(mv)) => st.set_margin_v(mv),
+        (Err(_), Err(_)) => {}
     }
     Ok(st)
 }
@@ -1152,7 +1209,30 @@ fn register_karaskel_head(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
             let Value::UserData(ud) = subs else {
                 return Ok((meta, styles));
             };
-            let total = ud.get::<i64>("n").unwrap_or(0);
+            if let Ok(handle) = ud.borrow::<SubsHandle>() {
+                let st = handle.state.borrow();
+                for row in st.info_rows() {
+                    if row.key.eq_ignore_ascii_case("PlayResX")
+                        && let Ok(n) = row.value.trim().parse::<i64>()
+                    {
+                        meta.raw_set("res_x", n)?;
+                    } else if row.key.eq_ignore_ascii_case("PlayResY")
+                        && let Ok(n) = row.value.trim().parse::<i64>()
+                    {
+                        meta.raw_set("res_y", n)?;
+                    }
+                    meta.raw_set(row.key.to_ascii_lowercase(), row.value.as_str())?;
+                }
+                let style_rows = st.style_rows();
+                for (idx, srow) in style_rows.iter().enumerate() {
+                    let st_val = style_to_lua(lua, &srow.style)?;
+                    styles.raw_set(idx + 1, st_val.clone())?;
+                    styles.raw_set(srow.style.name(), st_val)?;
+                }
+                styles.raw_set("n", style_rows.len())?;
+                return Ok((meta, styles));
+            }
+            let total = ud.get::<i64>("n").unwrap_or(0).clamp(0, 100_000);
             let mut style_idx = 0usize;
             for i in 1..=total {
                 let row: Value = ud.get(i)?;
@@ -1437,7 +1517,22 @@ fn canonicalize_allowed_include(
     requested: &str,
 ) -> Result<Option<PathBuf>, AutomationError> {
     let req_path = Path::new(requested);
-    if req_path.is_absolute() || requested.contains("..") {
+    let has_drive_prefix = requested.len() >= 2
+        && requested.as_bytes()[1] == b':'
+        && requested.as_bytes()[0].is_ascii_alphabetic();
+    if requested.is_empty()
+        || requested.contains('\0')
+        || has_drive_prefix
+        || req_path.is_absolute()
+        || req_path.has_root()
+        || requested.contains("..")
+        || req_path.components().any(|c| {
+            matches!(
+                c,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+    {
         return Err(AutomationError::SandboxViolation(format!(
             "blocked include outside sandbox directories: '{requested}'"
         )));
@@ -1465,6 +1560,104 @@ fn canonicalize_allowed_include(
     Ok(None)
 }
 
+fn install_safe_load_wrappers(lua: &Lua, globals: &Table) -> mlua::Result<()> {
+    if let Ok(Value::Function(orig_loadstring)) = globals.raw_get::<Value>("loadstring") {
+        globals.raw_set(
+            "loadstring",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let vals: Vec<Value> = args.into_iter().collect();
+                if let Some(Value::String(s)) = vals.first()
+                    && s.as_bytes().first() == Some(&0x1B)
+                {
+                    let mut mv = MultiValue::new();
+                    mv.push_back(Value::Nil);
+                    mv.push_back(Value::String(
+                        lua.create_string("binary bytecode chunk blocked in sandbox")?,
+                    ));
+                    return Ok(mv);
+                }
+                let mut mv = MultiValue::new();
+                for v in vals {
+                    mv.push_back(v);
+                }
+                orig_loadstring.call::<MultiValue>(mv)
+            })?,
+        )?;
+    }
+
+    if let Ok(Value::Function(orig_load)) = globals.raw_get::<Value>("load") {
+        globals.raw_set(
+            "load",
+            lua.create_function(move |lua, args: Variadic<Value>| {
+                let mut vals: Vec<Value> = args.into_iter().collect();
+                if let Some(Value::String(s)) = vals.first()
+                    && s.as_bytes().first() == Some(&0x1B)
+                {
+                    let mut mv = MultiValue::new();
+                    mv.push_back(Value::Nil);
+                    mv.push_back(Value::String(
+                        lua.create_string("binary bytecode chunk blocked in sandbox")?,
+                    ));
+                    return Ok(mv);
+                }
+                if let Some(Value::String(mode)) = vals.get(2)
+                    && mode.as_bytes().contains(&b'b')
+                {
+                    let mut mv = MultiValue::new();
+                    mv.push_back(Value::Nil);
+                    mv.push_back(Value::String(
+                        lua.create_string("binary bytecode chunk blocked in sandbox")?,
+                    ));
+                    return Ok(mv);
+                }
+                if let Some(Value::Function(reader)) = vals.first().cloned() {
+                    let seen_non_empty = Rc::new(Cell::new(false));
+                    let blocked = Rc::new(Cell::new(false));
+                    let seen_c = Rc::clone(&seen_non_empty);
+                    let blocked_c = Rc::clone(&blocked);
+                    let wrapped_reader =
+                        lua.create_function(move |_, ()| -> mlua::Result<Value> {
+                            let chunk = reader.call::<Value>(())?;
+                            if let Value::String(ref s) = chunk
+                                && !s.as_bytes().is_empty()
+                                && !seen_c.get()
+                            {
+                                seen_c.set(true);
+                                if s.as_bytes()[0] == 0x1B {
+                                    blocked_c.set(true);
+                                    return Ok(Value::Nil);
+                                }
+                            }
+                            Ok(chunk)
+                        })?;
+                    vals[0] = Value::Function(wrapped_reader);
+                    let mut mv = MultiValue::new();
+                    for v in vals {
+                        mv.push_back(v);
+                    }
+                    let res = orig_load.call::<MultiValue>(mv)?;
+                    if blocked.get() {
+                        let mut err_mv = MultiValue::new();
+                        err_mv.push_back(Value::Nil);
+                        err_mv.push_back(Value::String(
+                            lua.create_string("binary bytecode chunk blocked in sandbox")?,
+                        ));
+                        return Ok(err_mv);
+                    }
+                    return Ok(res);
+                }
+                let mut mv = MultiValue::new();
+                for v in vals {
+                    mv.push_back(v);
+                }
+                orig_load.call::<MultiValue>(mv)
+            })?,
+        )?;
+    }
+
+    Ok(())
+}
+
 /// Applies Aegisub globals, sandbox stdlib restrictions, and `include` / `require`.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn install_aegisub_runtime(
@@ -1476,24 +1669,24 @@ pub(crate) fn install_aegisub_runtime(
 
     if runtime.borrow().safe_sandbox {
         if let Ok(os_tbl) = globals.raw_get::<Table>("os") {
-            for blocked in [
-                "execute",
-                "exit",
-                "remove",
-                "rename",
-                "setenv",
-                "setlocale",
-                "tmpname",
-            ] {
-                os_tbl.raw_set(blocked, Value::Nil)?;
+            let safe_os = lua.create_table_with_capacity(0, 3)?;
+            for allowed in ["clock", "time", "difftime"] {
+                if let Ok(val) = os_tbl.raw_get::<Value>(allowed)
+                    && !matches!(val, Value::Nil)
+                {
+                    safe_os.raw_set(allowed, val)?;
+                }
             }
+            globals.raw_set("os", safe_os)?;
         }
         globals.raw_set("io", Value::Nil)?;
         globals.raw_set("dofile", Value::Nil)?;
         globals.raw_set("loadfile", Value::Nil)?;
+        install_safe_load_wrappers(lua, &globals)?;
         if let Ok(pkg_tbl) = globals.raw_get::<Table>("package") {
             pkg_tbl.raw_set("loadlib", Value::Nil)?;
             pkg_tbl.raw_set("cpath", "")?;
+            pkg_tbl.raw_set("path", "")?;
         }
     }
 
@@ -1577,9 +1770,18 @@ fn install_progress_and_logging(
     aegisub_tbl.raw_set(
         "log",
         lua.create_function(move |lua, args: Variadic<Value>| {
-            let level_hint = match args.first() {
-                Some(Value::Integer(n)) => Some(*n),
-                _ => None,
+            let level_hint = if args.len() > 1 {
+                match args.first() {
+                    Some(Value::Integer(n)) => Some(*n),
+                    Some(Value::Number(f)) if f.is_finite() =>
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        Some(f.trunc() as i64)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
             };
             let msg = format_lua_log_args(lua, args);
             let mut st = log_rt.borrow_mut();
@@ -1771,6 +1973,11 @@ fn install_media_and_clipboard(
                     source: e,
                 })
             })?;
+            if include_rt.borrow().safe_sandbox && src.as_bytes().starts_with(b"\x1b") {
+                return Err(mlua::Error::external(AutomationError::SandboxViolation(
+                    format!("blocked binary bytecode include: '{name}'"),
+                )));
+            }
             lua.load(&src).set_name(name).call::<Value>(())
         })?,
     )?;
@@ -1817,14 +2024,15 @@ fn install_media_and_clipboard(
         let custom_loader =
             lua.create_function(move |lua, modname: String| -> mlua::Result<Value> {
                 let rel = format!("{}.lua", modname.replace('.', "/"));
-                let resolved = {
+                let (resolved, safe_sandbox) = {
                     let st = require_rt.borrow();
-                    match canonicalize_allowed_include(&st.allowed_include_dirs, &rel) {
+                    let p = match canonicalize_allowed_include(&st.allowed_include_dirs, &rel) {
                         Ok(p) => p,
                         Err(err) => {
                             return Err(mlua::Error::external(err));
                         }
-                    }
+                    };
+                    (p, st.safe_sandbox)
                 };
                 let Some(path) = resolved else {
                     return Ok(Value::String(
@@ -1832,10 +2040,28 @@ fn install_media_and_clipboard(
                     ));
                 };
                 let src = fs::read_to_string(&path).map_err(mlua::Error::external)?;
+                if safe_sandbox && src.as_bytes().starts_with(b"\x1b") {
+                    return Err(mlua::Error::external(AutomationError::SandboxViolation(
+                        format!("blocked binary bytecode module: '{modname}'"),
+                    )));
+                }
                 let chunk = lua.load(&src).set_name(modname).into_function()?;
                 Ok(Value::Function(chunk))
             })?;
-        loaders.raw_set(loaders.raw_len() + 1, custom_loader)?;
+        if runtime.borrow().safe_sandbox {
+            let new_loaders = lua.create_table_with_capacity(2, 0)?;
+            if let Ok(preload_loader) = loaders.raw_get::<Value>(1)
+                && !matches!(preload_loader, Value::Nil)
+            {
+                new_loaders.raw_set(1, preload_loader)?;
+                new_loaders.raw_set(2, custom_loader)?;
+            } else {
+                new_loaders.raw_set(1, custom_loader)?;
+            }
+            pkg_tbl.raw_set("loaders", new_loaders)?;
+        } else {
+            loaders.raw_set(loaders.raw_len() + 1, custom_loader)?;
+        }
     }
 
     Ok(())

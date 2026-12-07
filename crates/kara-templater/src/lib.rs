@@ -3616,7 +3616,9 @@ fn append_without_linebreaks(s: &str, out: &mut String) {
     out.push_str(&s[last..]);
 }
 
-/// Preserves non-karaoke override tags belonging to syllable `target_syl_i` when `keeptags` is set.
+/// Preserves non-karaoke override tags belonging to syllable `target_syl_i` when `keeptags` is set,
+/// syncing multi-highlight `#`/`＃` segments with `karaskel` and stripping `|furigana` suffixes.
+#[allow(clippy::too_many_lines)]
 fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out: &mut String) {
     if target_syl_i == 0 {
         out.push_str(stripped);
@@ -3625,8 +3627,28 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
     let bytes = raw_line.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
-    let mut cur_syl = 0usize;
-    let mut found = false;
+    let mut logical_syl = 0usize;
+    let mut in_k_seg = false;
+    let mut seg_buf = String::with_capacity(32);
+    let mut seg_plain = String::with_capacity(32);
+    let mut saw_pipe = false;
+
+    let mut finalize_seg =
+        |logical_syl: &mut usize, seg_buf: &mut String, seg_plain: &mut String| -> bool {
+            let trimmed = seg_plain.trim();
+            let is_hash = *logical_syl > 0 && (trimmed == "#" || trimmed == "＃");
+            if !is_hash {
+                *logical_syl += 1;
+                if *logical_syl == target_syl_i {
+                    out.push_str(seg_buf);
+                    return true;
+                }
+            }
+            seg_buf.clear();
+            seg_plain.clear();
+            false
+        };
+
     while pos < len {
         if bytes[pos] == b'{' {
             if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
@@ -3635,40 +3657,51 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
                 let mut wrote_brace = false;
                 for part in block.split('\\').skip(1) {
                     if is_k_tag_prefix(part) {
-                        cur_syl += 1;
-                        if cur_syl > target_syl_i {
-                            if wrote_brace {
-                                out.push('}');
-                            }
+                        if in_k_seg && finalize_seg(&mut logical_syl, &mut seg_buf, &mut seg_plain)
+                        {
                             return;
                         }
+                        if wrote_brace {
+                            seg_buf.push('}');
+                            wrote_brace = false;
+                        }
+                        if in_k_seg {
+                            seg_buf.clear();
+                            seg_plain.clear();
+                        }
+                        in_k_seg = true;
+                        saw_pipe = false;
                         continue;
                     }
                     if part.starts_with('-') {
                         continue;
                     }
-                    let include_tag = cur_syl == target_syl_i
-                        || (cur_syl == 0 && target_syl_i == 1 && block_has_k);
-                    if include_tag {
-                        found = true;
+                    if in_k_seg || (logical_syl == 0 && target_syl_i == 1 && block_has_k) {
                         if !wrote_brace {
-                            out.push('{');
+                            seg_buf.push('{');
                             wrote_brace = true;
                         }
-                        out.push('\\');
-                        out.push_str(part);
+                        seg_buf.push('\\');
+                        seg_buf.push_str(part);
                     }
                 }
                 if wrote_brace {
-                    out.push('}');
+                    seg_buf.push('}');
                 }
                 pos += rel_close + 2;
                 continue;
             }
             // Unclosed `{`: treat the remainder as literal text instead of looping forever.
-            if cur_syl == target_syl_i {
-                found = true;
-                out.push_str(&raw_line[pos..]);
+            if in_k_seg {
+                let rem = &raw_line[pos..];
+                seg_plain.push_str(rem);
+                if !saw_pipe {
+                    if let Some(pipe_idx) = rem.find('|') {
+                        seg_buf.push_str(&rem[..pipe_idx]);
+                    } else {
+                        seg_buf.push_str(rem);
+                    }
+                }
             }
             break;
         }
@@ -3676,15 +3709,25 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
             .iter()
             .position(|&c| c == b'{')
             .map_or(len, |r| pos + r);
-        if cur_syl == target_syl_i {
-            found = true;
-            out.push_str(&raw_line[pos..next_open]);
+        if in_k_seg {
+            let chunk = &raw_line[pos..next_open];
+            seg_plain.push_str(chunk);
+            if !saw_pipe {
+                if let Some(pipe_idx) = chunk.find('|') {
+                    seg_buf.push_str(&chunk[..pipe_idx]);
+                    saw_pipe = true;
+                } else {
+                    seg_buf.push_str(chunk);
+                }
+            }
         }
         pos = next_open;
     }
-    if !found {
-        out.push_str(stripped);
+
+    if in_k_seg && finalize_seg(&mut logical_syl, &mut seg_buf, &mut seg_plain) {
+        return;
     }
+    out.push_str(stripped);
 }
 
 #[inline]

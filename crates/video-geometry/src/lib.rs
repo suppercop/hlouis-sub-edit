@@ -520,9 +520,11 @@ impl VideoDisplayState {
     #[must_use]
     pub fn to_visual_coord_transform(&self, play_res_x: f64, play_res_y: f64) -> CoordTransform {
         let (rect, _, _, vw, vh, scale) = self.video_rect_fast();
-        let zoom = match (self.aspect_mode, self.rotation) {
-            (AspectRatioMode::Default, Rotation::Deg0 | Rotation::Deg180) => self.sar * scale,
-            _ => rect.w / vw,
+        let (zoom, zoom_y) = match (self.aspect_mode, self.rotation) {
+            (AspectRatioMode::Default, Rotation::Deg0 | Rotation::Deg180) => {
+                (self.sar * scale, scale)
+            }
+            _ => (rect.w / vw, rect.h / vh),
         };
         CoordTransform {
             play_res_x,
@@ -531,6 +533,7 @@ impl VideoDisplayState {
             video_h: vh,
             viewport_offset: Vec2::new(rect.x, rect.y),
             zoom,
+            zoom_y,
         }
     }
 }
@@ -801,5 +804,57 @@ mod tests {
             );
         }
         assert!((st.zoom - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn w14_to_visual_coord_transform_handles_sar_override_and_90deg_rotation() {
+        // 1) Non-1:1 SAR (1.5): rendered rect is wider in X than raw video pixels.
+        let mut st_sar = VideoDisplayState::new(1920.0, 1080.0, 1920.0, 1080.0);
+        st_sar.sar = 1.5;
+        st_sar.zoom = 1.0;
+        let ct_sar = st_sar.to_visual_coord_transform(1920.0, 1080.0);
+        let rect_sar = st_sar.video_rect();
+        assert!(
+            (ct_sar.script_to_screen(Vec2::new(1920.0, 1080.0)).x - (rect_sar.x + rect_sar.w))
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (ct_sar.script_to_screen(Vec2::new(1920.0, 1080.0)).y - (rect_sar.y + rect_sar.h))
+                .abs()
+                < 1e-6
+        );
+
+        // 2) Forced 4:3 aspect override on 16:9 storage resolution.
+        let mut st_43 = VideoDisplayState::new(1920.0, 1080.0, 1920.0, 1080.0);
+        st_43.aspect_mode = AspectRatioMode::Fullscreen4x3;
+        st_43.zoom = 1.0;
+        let ct_43 = st_43.to_visual_coord_transform(1920.0, 1080.0);
+        let rect_43 = st_43.video_rect();
+        assert!(
+            (ct_43.script_to_screen(Vec2::new(1920.0, 1080.0)).x - (rect_43.x + rect_43.w)).abs()
+                < 1e-6
+        );
+        assert!(
+            (ct_43.script_to_screen(Vec2::new(1920.0, 1080.0)).y - (rect_43.y + rect_43.h)).abs()
+                < 1e-6
+        );
+
+        // 3) 90-degree rotation swaps display width/height while script PlayRes maps onto rotated rect.
+        let mut st_rot = VideoDisplayState::new(1920.0, 1080.0, 1080.0, 1920.0);
+        st_rot.rotation = Rotation::Deg90;
+        st_rot.zoom = 1.0;
+        let ct_rot = st_rot.to_visual_coord_transform(1080.0, 1920.0);
+        let rect_rot = st_rot.video_rect();
+        assert!(
+            (ct_rot.script_to_screen(Vec2::new(1080.0, 1920.0)).x - (rect_rot.x + rect_rot.w))
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (ct_rot.script_to_screen(Vec2::new(1080.0, 1920.0)).y - (rect_rot.y + rect_rot.h))
+                .abs()
+                < 1e-6
+        );
     }
 }
