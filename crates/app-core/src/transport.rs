@@ -38,12 +38,21 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 /// Minimum interval between foreground-activity notifications to the background verifier (100 ms).
 const ACTIVITY_DEBOUNCE_NS: u64 = 100_000_000;
 
+/// `(doc_instance_id, doc_revision, video_gen, receiver)` for async frame-check results (`#122`).
+pub(crate) type FrameCheckReceiver = (
+    u64,
+    u64,
+    u64,
+    std::sync::mpsc::Receiver<Result<frame_check::FrameCheckReport, String>>,
+);
+
 /// Maximum number of earlier non-active overlapping lines pulled in for ASS transitive collisions.
 const MAX_TRANSITIVE_COLLISION_EXTRA: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveLinePlayback {
     line_index: usize,
+    stable_id: u64,
     start_ms: i64,
     end_ms: i64,
 }
@@ -58,18 +67,22 @@ pub struct TransportState {
     /// Whether the renderer currently holds the complete script (rather than a per-frame snippet).
     renderer_has_full_script: bool,
     playback_script_revision: Option<u64>,
-    /// Cached `(start_cs, end_cs, event_idx)` sorted by `start_cs`, plus prefix-max `end_cs`,
-    /// for exact O(log N + k) lookup of events overlapping any frame timestamp.
+    /// Cached `(start_cs, end_cs, event_idx)` sorted by `start_cs`, plus binary max-end
+    /// segment tree for O(k log N) lookup of overlapping events (`#113`).
     snippet_time_index: Vec<(u32, u32, usize)>,
-    snippet_prefix_max_end: Vec<u32>,
+    snippet_seg_tree: Vec<u32>,
+    snippet_seg_cap: usize,
+    snippet_tree_stack: Vec<(usize, usize, usize)>,
     /// Cached non-event sections (`[Script Info]`, `[V4+ Styles]`, `[Fonts]`, `[Graphics]`,
-    /// plus `[Events]` header & `Format:` line) rebuilt only on `(non_text_revision, using_second)`.
+    /// plus `[Events]` header & `Format:` line) rebuilt only when static script parts change.
     snippet_header_prefix: String,
+    snippet_static_rev: Option<(u64, u64, bool)>,
     snippet_cache_rev: Option<(u64, bool)>,
     /// Reusable per-frame event hit buffer (`D-27`, zero allocations on idle/playback scrub).
     snippet_hits_scratch: Vec<usize>,
     pub(crate) requested_frame: Option<u32>,
     pub(crate) last_active_line: Option<usize>,
+    pub(crate) last_active_line_id: Option<u64>,
     was_playing: bool,
     audio_running: bool,
     last_activity_ns: Option<u64>,
@@ -86,16 +99,24 @@ pub struct TransportState {
     /// True once `open_video` begins loading audio from the same video container so discovering
     /// 2+ audio tracks triggers the Aegisub-style "Choose audio track" modal once.
     pub(crate) pending_video_audio_track_prompt: bool,
-    /// Background `frame-check` report receiver (polled cleanly off the UI thread).
-    pub(crate) frame_check_rx:
-        Option<std::sync::mpsc::Receiver<Result<frame_check::FrameCheckReport, String>>>,
+    /// Monotonic generation bumped on every video / timecode swap so stale frame-check workers
+    /// never overwrite results (`#122`).
+    pub(crate) video_gen: u64,
+    /// Background `frame-check` report receiver keyed by `(doc_instance_id, doc_rev, video_gen)`.
+    pub(crate) frame_check_rx: Option<FrameCheckReceiver>,
+    /// Per-instance background MKV subtitle stream probe receiver (`#103`).
+    pub(crate) video_sub_probe_rx: Option<(std::path::PathBuf, std::sync::mpsc::Receiver<bool>)>,
     /// Opt-in background `version-check` release status receiver.
     pub(crate) update_check_rx:
         Option<std::sync::mpsc::Receiver<Result<version_check::UpdateStatus, String>>>,
     /// Active off-thread Fonts Collector job handle (`Part A #4`).
     pub(crate) fonts_collect_job: Option<crate::file_menu::FontsCollectJob>,
-    /// Off-thread VAD audio PCM read + downsample receiver (`C-02`, `D-21`).
-    pub(crate) vad_scan_rx: Option<std::sync::mpsc::Receiver<(String, Vec<i16>, u32)>>,
+    /// Active off-thread WAV clip export handle (`#35`).
+    pub(crate) wav_export_job: Option<crate::tools_host::WavExportJob>,
+    pub(crate) retired_wav_handles: Vec<std::thread::JoinHandle<()>>,
+    /// Off-thread windowed VAD segment scan receiver (`#109`).
+    pub(crate) vad_scan_rx:
+        Option<std::sync::mpsc::Receiver<(String, Vec<timing_controller::SpeechSegment>)>>,
     pub(crate) vad_scan_pending_key: Option<String>,
     /// Cached `(frame_count, cfr_or_hash, frame_times_cs)` table for frame-shift operations (`D-25`).
     pub(crate) cached_frame_times: Option<(u32, u64, std::sync::Arc<Vec<u32>>)>,
@@ -118,12 +139,16 @@ impl Default for TransportState {
             renderer_has_full_script: false,
             playback_script_revision: None,
             snippet_time_index: Vec::new(),
-            snippet_prefix_max_end: Vec::new(),
+            snippet_seg_tree: Vec::new(),
+            snippet_seg_cap: 0,
+            snippet_tree_stack: Vec::with_capacity(64),
             snippet_header_prefix: String::new(),
+            snippet_static_rev: None,
             snippet_cache_rev: None,
             snippet_hits_scratch: Vec::with_capacity(16),
             requested_frame: None,
             last_active_line: None,
+            last_active_line_id: None,
             was_playing: false,
             audio_running: false,
             last_activity_ns: None,
@@ -134,9 +159,13 @@ impl Default for TransportState {
             last_composited_key: None,
             pending_track_restore: None,
             pending_video_audio_track_prompt: false,
+            video_gen: 0,
             frame_check_rx: None,
+            video_sub_probe_rx: None,
             update_check_rx: None,
             fonts_collect_job: None,
+            wav_export_job: None,
+            retired_wav_handles: Vec::new(),
             vad_scan_rx: None,
             vad_scan_pending_key: None,
             cached_frame_times: None,
@@ -158,6 +187,15 @@ impl std::fmt::Debug for TransportState {
 
 impl Drop for TransportState {
     fn drop(&mut self) {
+        if let Some(mut job) = self.wav_export_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(h) = job.join_handle.take() {
+                let _ = h.join();
+            }
+        }
+        for h in self.retired_wav_handles.drain(..) {
+            let _ = h.join();
+        }
         for (_, handle) in self.new_window_launchers.drain(..) {
             let _ = handle.join();
         }
@@ -179,11 +217,13 @@ pub(crate) struct PendingVideoTrackRestore {
 impl TransportState {
     /// Forces the next frame to re-push the script and re-request the displayed frame.
     pub fn invalidate(&mut self) {
+        self.video_gen = self.video_gen.wrapping_add(1);
         self.last_commit = None;
         self.last_marker_rev = None;
         self.last_snippet_frame_cs = None;
         self.renderer_has_full_script = false;
         self.playback_script_revision = None;
+        self.snippet_static_rev = None;
         self.snippet_cache_rev = None;
         self.requested_frame = None;
         self.active_line_play = None;
@@ -222,11 +262,17 @@ pub fn is_audio_path(path: &Path) -> bool {
 
 fn timecodes_from(meta_pts: &[i64], fps_num: u64, fps_den: u64) -> Option<Timecodes> {
     if meta_pts.len() > 1
+        && meta_pts.first() != meta_pts.last()
         && let Ok(tc) = Timecodes::from_vfr_ms(meta_pts.to_vec())
     {
         return Some(tc);
     }
-    Timecodes::from_cfr(fps_num.max(1), fps_den.max(1)).ok()
+    let (num, den) = if fps_num == 0 || fps_den == 0 {
+        (24_000, 1_001)
+    } else {
+        (fps_num, fps_den)
+    };
+    Timecodes::from_cfr(num, den).ok()
 }
 
 /// Builds [`Timecodes`] from per-frame presentation timestamps, falling back to CFR.
@@ -283,10 +329,10 @@ impl EditorApp {
             .map_err(AppError::Media)?;
         // Drop the previous source first (cancels its background indexing).
         self.stop_playback();
-        self.frame_cache.clear();
         self.scene_detect.cancel();
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = video;
+        self.sync_frame_cache_budget();
         self.video
             .set_hdr_display_mode(self.shell.settings.video.hdr_mode);
         self.video
@@ -306,12 +352,20 @@ impl EditorApp {
         self.transport.invalidate();
         self.ensure_default_untitled_line();
         self.sync_or_defer_video_tracks(path);
+        if self.shell.settings.video.scene_detection {
+            self.maybe_start_scene_detection();
+        }
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             self.notify_status(format!("Opening video {name} ..."));
         }
         // Audio of the same container (silently skipped by the provider when there is none).
         if self.audio_path.as_deref() != Some(path) {
-            match self.factory.as_mut().map(|f| f.open_audio(path, ctx)) {
+            self.close_audio();
+            let aud_ram_mb = self.shell.settings.audio.cache_ram_mb;
+            match self.factory.as_mut().map(|f| {
+                f.set_audio_cache_ram_mb(aud_ram_mb);
+                f.open_audio(path, ctx)
+            }) {
                 Some(Ok(audio)) => {
                     self.audio = Some(audio);
                     self.audio_path = Some(path.to_path_buf());
@@ -329,7 +383,9 @@ impl EditorApp {
 
     /// Opens `path` as an audio-only source (waveform, spectrum and playback).
     pub fn open_audio(&mut self, path: &Path, ctx: &egui::Context) -> Result<(), AppError> {
+        let aud_ram_mb = self.shell.settings.audio.cache_ram_mb;
         if let Some(factory) = self.factory.as_mut() {
+            factory.set_audio_cache_ram_mb(aud_ram_mb);
             let audio = factory.open_audio(path, ctx).map_err(AppError::Media)?;
             self.stop_audio_only();
             self.audio = Some(audio);
@@ -424,10 +480,10 @@ impl EditorApp {
         };
         let tracks = std::mem::take(&mut self.shell.video_tracks);
         self.stop_playback();
-        self.frame_cache.clear();
         self.scene_detect.cancel();
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = video;
+        self.sync_frame_cache_budget();
         self.shell.video_indexing_progress = None;
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
@@ -461,14 +517,13 @@ impl EditorApp {
         let h = provider.height();
 
         self.stop_playback();
-        self.frame_cache.clear();
         self.scene_detect.cancel();
         crate::sign_tracker_host::reset_for_video_change(self);
         self.video = Box::new(provider);
         self.video_path = None;
         self.shell.file_menu.video_path_loaded = false;
         self.shell.file_menu.video_has_subtitles = false;
-        crate::file_menu::clear_video_sub_probes();
+        self.transport.video_sub_probe_rx = None;
         self.shell.video_indexing_progress = None;
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
@@ -544,13 +599,14 @@ impl EditorApp {
                 .and_then(|s| s.get_event(amended_idx))
                 .is_some_and(|ev| ev.text() != effective)
         {
-            let mut patched = doc.script().clone();
-            if let Some(ev) = patched
-                .events_section_mut()
-                .and_then(|s| s.get_event_mut(amended_idx))
-            {
-                ev.set_text(effective.to_owned());
-            }
+            let frame_ms = self
+                .video
+                .timecodes()
+                .frame_to_time_ms(frame, keyframes::TimeType::Exact);
+            let cur_cs =
+                AssTime::from_ms_rounded(u64::try_from(frame_ms.max(0)).unwrap_or(0)).as_cs();
+            let patched =
+                build_composite_patch_script(doc.script(), cur_cs, amended_idx, effective);
             self.video
                 .composite_subtitles_with(frame, &patched, &*self.renderer);
         } else {
@@ -984,6 +1040,7 @@ impl EditorApp {
     /// subtitle line after attaching audio.
     pub(crate) fn sync_audio_selection_after_attach(&mut self) {
         self.transport.last_active_line = None;
+        self.transport.last_active_line_id = None;
         self.sync_audio_selection_from_active_line();
         if self.shell.audio.auto_scroll {
             let sel = self.shell.audio.active_selection;
@@ -1245,19 +1302,19 @@ impl EditorApp {
         self.poll_scene_detection();
         crate::tools_host::poll_background_frame_check(self);
         crate::tools_host::poll_background_update_check(self);
+        crate::tools_host::poll_wav_export(self);
         crate::file_menu::poll_fonts_collector(self);
         self.poll_new_window_launchers();
         if let Some(rx) = self.transport.vad_scan_rx.take() {
             match rx.try_recv() {
-                Ok((key, mono, eff_sr)) => {
+                Ok((key, segs)) => {
                     self.transport.vad_scan_pending_key = None;
-                    if !mono.is_empty() {
-                        self.vad_cache.request_i16(
-                            key,
-                            mono,
-                            eff_sr,
-                            timing_controller::VadConfig::default(),
-                        );
+                    if self
+                        .audio_path
+                        .as_ref()
+                        .is_some_and(|p| p.to_string_lossy() == key)
+                    {
+                        self.vad_cache.set_ready(key, segs);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1297,9 +1354,16 @@ impl EditorApp {
         let _ = self.composite_dummy_video_if_needed();
     }
 
-    fn arm_active_line_play(&mut self, line_index: usize, start_ms: i64, end_ms: i64) {
+    fn arm_active_line_play(
+        &mut self,
+        line_index: usize,
+        stable_id: u64,
+        start_ms: i64,
+        end_ms: i64,
+    ) {
         self.transport.active_line_play = Some(ActiveLinePlayback {
             line_index,
+            stable_id,
             start_ms: start_ms.max(0),
             end_ms: end_ms.max(0),
         });
@@ -1326,11 +1390,11 @@ impl EditorApp {
             self.transport.active_line_play = None;
             return;
         }
-        let Some((cur_idx, new_start_ms, new_end_ms)) = self.active_event_times() else {
+        let Some((cur_idx, cur_sid, new_start_ms, new_end_ms)) = self.active_event_times() else {
             self.transport.active_line_play = None;
             return;
         };
-        if cur_idx != active.line_index {
+        if cur_idx != active.line_index || cur_sid != active.stable_id {
             self.transport.active_line_play = None;
             return;
         }
@@ -1382,11 +1446,12 @@ impl EditorApp {
         }
     }
 
-    fn active_event_times(&self) -> Option<(usize, i64, i64)> {
+    fn active_event_times(&self) -> Option<(usize, u64, i64, i64)> {
         let idx = self.shell.doc.active_line()?;
         let ev = self.shell.doc.script().events_section()?.get_event(idx)?;
         Some((
             idx,
+            ev.stable_id(),
             i64::from(ev.start().as_cs()) * 10,
             i64::from(ev.end().as_cs()) * 10,
         ))
@@ -1406,10 +1471,14 @@ impl EditorApp {
         let idx = self.shell.doc.active_line()?;
         let ev = self.shell.doc.script().events_section()?.get_event(idx)?;
         let sel = self.shell.audio.active_selection;
-        let mut ctl = DialogueTimingController::new(
-            TimingControllerConfig::default(),
-            self.audio.as_ref().map_or(0, |a| a.duration_ms()),
-        );
+        let audio_dur = self.audio.as_ref().map_or(0, |a| {
+            if a.is_decoding() {
+                i64::MAX / 4
+            } else {
+                a.duration_ms()
+            }
+        });
+        let mut ctl = DialogueTimingController::new(TimingControllerConfig::default(), audio_dur);
         let mut shown = ev.clone();
         shown.set_start(AssTime::from_ms_rounded(
             u64::try_from(sel.start_ms.max(0)).unwrap_or(0),
@@ -1496,10 +1565,13 @@ impl EditorApp {
                         .playback
                         .as_ref()
                         .map_or(0, playback::PlaybackController::current_time_ms);
-                    let end = self
-                        .audio
-                        .as_ref()
-                        .map_or(i64::MAX / 4, |a| a.duration_ms());
+                    let end = self.audio.as_ref().map_or(i64::MAX / 4, |a| {
+                        if a.is_decoding() {
+                            i64::MAX / 4
+                        } else {
+                            a.duration_ms()
+                        }
+                    });
                     self.transport.active_line_play = None;
                     self.start_audio(t, end);
                 } else {
@@ -1507,9 +1579,9 @@ impl EditorApp {
                 }
             }
             VideoPanelAction::PlayLine => {
-                if let Some((idx, s, e)) = self.active_event_times() {
+                if let Some((idx, sid, s, e)) = self.active_event_times() {
                     self.play_range(s, e, clock);
-                    self.arm_active_line_play(idx, s, e);
+                    self.arm_active_line_play(idx, sid, s, e);
                 }
             }
             VideoPanelAction::Stop | VideoPanelAction::StepFrame(_) => self.stop_audio_only(),
@@ -1525,10 +1597,13 @@ impl EditorApp {
                         .playback
                         .as_ref()
                         .map_or(0, playback::PlaybackController::current_time_ms);
-                    let end = self
-                        .audio
-                        .as_ref()
-                        .map_or(i64::MAX / 4, |a| a.duration_ms());
+                    let end = self.audio.as_ref().map_or(i64::MAX / 4, |a| {
+                        if a.is_decoding() {
+                            i64::MAX / 4
+                        } else {
+                            a.duration_ms()
+                        }
+                    });
                     self.transport.active_line_play = None;
                     self.start_audio(t, end);
                 }
@@ -1580,6 +1655,20 @@ impl EditorApp {
         }
     }
 
+    /// Synchronizes both `transport.last_active_line` and `transport.last_active_line_id` so
+    /// programmatic selection updates (`JumpTo`, `QuickTiming`) don't trigger a redundant auto-seek.
+    pub(crate) fn sync_transport_active_line_marker(&mut self, row: Option<usize>) {
+        self.transport.last_active_line = row;
+        self.transport.last_active_line_id = row.and_then(|idx| {
+            self.shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(idx))
+                .map(ass_core::AssEvent::stable_id)
+        });
+    }
+
     // One dispatch match over every audio-panel action; splitting it would scatter the routing.
     #[allow(clippy::too_many_lines)]
     fn handle_audio_action(&mut self, act: AudioPanelAction, clock: &dyn Clock) {
@@ -1588,9 +1677,9 @@ impl EditorApp {
                 if let Some(r) = self.range_for(kind) {
                     self.play_range(r.start_ms, r.end_ms, clock);
                     if kind == PlayRangeKind::CurrentLine
-                        && let Some((idx, s, e)) = self.active_event_times()
+                        && let Some((idx, sid, s, e)) = self.active_event_times()
                     {
-                        self.arm_active_line_play(idx, s, e);
+                        self.arm_active_line_play(idx, sid, s, e);
                     }
                 }
             }
@@ -1731,7 +1820,6 @@ impl EditorApp {
     pub fn close_video(&mut self) {
         self.stop_playback();
         self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
-        self.frame_cache.clear();
         self.scene_detect.cancel();
         crate::sign_tracker_host::reset_for_video_change(self);
         self.shell.detach_video();
@@ -1743,6 +1831,7 @@ impl EditorApp {
         self.video_path = None;
         self.shell.file_menu.video_path_loaded = false;
         self.shell.file_menu.video_has_subtitles = false;
+        self.transport.video_sub_probe_rx = None;
         self.keyframe_ms.clear();
         self.transport.manual_rotation_override = false;
         self.transport.pending_track_restore = None;
@@ -1997,7 +2086,8 @@ impl EditorApp {
                 }
                 self.stop_playback();
                 if self.shell.quick_timing_jump_to_next_speech() {
-                    self.transport.last_active_line = self.shell.doc.active_line();
+                    let active = self.shell.doc.active_line();
+                    self.sync_transport_active_line_marker(active);
                     self.notify_status("Jumped to next speech");
                 } else {
                     self.notify_status("No speech segment found after previous line");
@@ -2018,10 +2108,8 @@ impl EditorApp {
             | "file/non_ass_save_confirmed" => {
                 crate::file_menu::run_file_menu_host_command(self, cmd, ctx)?;
             }
-            "app/prefs/applied" => {
-                self.apply_settings_to_shell();
-                self.spell_sync.reset_keys();
-                self.ui_state_persist.mark_dirty_for_persist();
+            "app/prefs/applied" | "app/hotkeys/applied" => {
+                self.on_prefs_or_hotkeys_applied();
             }
             "internal/editbox_paste" => {
                 if self.shell.editbox.pending_paste_text.is_none() {
@@ -2035,14 +2123,14 @@ impl EditorApp {
                 }
             }
             "dialog/styling/play_audio" | "dialog/translation/play_audio" => {
-                if let Some((_, s, e)) = self.active_event_times() {
+                if let Some((_, _, s, e)) = self.active_event_times() {
                     self.start_audio(s, e);
                 }
             }
             "dialog/styling/play_video" | "dialog/translation/play_video" => {
-                if let Some((idx, s, e)) = self.active_event_times() {
+                if let Some((idx, sid, s, e)) = self.active_event_times() {
                     self.play_range(s, e, clock);
-                    self.arm_active_line_play(idx, s, e);
+                    self.arm_active_line_play(idx, sid, s, e);
                 }
             }
             "playback/speed_sync" => {
@@ -2205,10 +2293,21 @@ impl EditorApp {
 
         // Active line changed: mirror it into the audio selection and (AUTO) the video position.
         let active_idx = self.shell.doc.active_line();
+        let active_sid = active_idx.and_then(|idx| {
+            self.shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(idx))
+                .map(ass_core::AssEvent::stable_id)
+        });
         let mut pending_seek_present: Option<u32> = None;
-        if active_idx != self.transport.last_active_line {
+        if active_idx != self.transport.last_active_line
+            || active_sid != self.transport.last_active_line_id
+        {
             self.transport.last_active_line = active_idx;
-            if let Some((_, s, e)) = self.active_event_times() {
+            self.transport.last_active_line_id = active_sid;
+            if let Some((_, _, s, e)) = self.active_event_times() {
                 self.shell.audio.start_snapped_keyframe_ms = None;
                 self.shell.audio.end_snapped_keyframe_ms = None;
                 self.shell.audio.active_selection = TimeRangeMs {
@@ -2266,26 +2365,30 @@ impl EditorApp {
         {
             pb.set_speed_at(self.shell.settings.playback_speed, clock);
         }
-        if self.transport.frame_check_rx.is_some() || self.transport.update_check_rx.is_some() {
-            ctx.request_repaint();
-        }
     }
 
     fn ensure_snippet_cache(&mut self) {
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
-        let rev = (self.active_video_doc().non_text_revision(), using_second);
+        let (rev, static_rev) = {
+            let doc = self.active_video_doc();
+            let script = doc.script();
+            let non_text = doc.non_text_revision();
+            let static_key = (
+                doc.fonts_revision(),
+                hash_snippet_static_parts(script),
+                using_second,
+            );
+            ((non_text, using_second), static_key)
+        };
         if self.transport.snippet_cache_rev == Some(rev) {
             return;
         }
         self.transport.snippet_cache_rev = Some(rev);
-        self.transport.snippet_time_index.clear();
-        self.transport.snippet_prefix_max_end.clear();
 
-        let mut time_index = std::mem::take(&mut self.transport.snippet_time_index);
-        let prefix = {
+        let rebuild_header = self.transport.snippet_static_rev != Some(static_rev);
+        if rebuild_header {
+            self.transport.snippet_static_rev = Some(static_rev);
             let script = self.active_video_doc().script();
-            // Build cached header prefix containing all non-Events sections ([Script Info],
-            // [V4+ Styles], [Fonts], [Graphics]) plus the `[Events]` header and `Format:` line.
             let mut sections = Vec::with_capacity(script.sections.len());
             let mut events_header: Option<(String, Option<String>, Vec<String>, bool)> = None;
             for sec in &script.sections {
@@ -2297,12 +2400,6 @@ impl EditorApp {
                             ev_sec.format.clone(),
                             ev_sec.should_emit_format_if_missing(),
                         ));
-                        time_index.reserve(ev_sec.event_count());
-                        for (idx, ev) in ev_sec.events().enumerate() {
-                            if ev.kind() != ass_core::EventKind::Comment {
-                                time_index.push((ev.start().as_cs(), ev.end().as_cs(), idx));
-                            }
-                        }
                     }
                     other => sections.push(other.clone()),
                 }
@@ -2335,25 +2432,42 @@ impl EditorApp {
                     }
                 }
             }
-            prefix
-        };
-        time_index.sort_unstable_by_key(|&(s, _, idx)| (s, idx));
-        self.transport.snippet_header_prefix = prefix;
-        self.transport.snippet_time_index = time_index;
-        self.transport
-            .snippet_prefix_max_end
-            .reserve(self.transport.snippet_time_index.len());
-        let mut max_end = 0u32;
-        for &(_, e, _) in &self.transport.snippet_time_index {
-            if e > max_end {
-                max_end = e;
+            self.transport.snippet_header_prefix = prefix;
+        }
+
+        let mut time_index = std::mem::take(&mut self.transport.snippet_time_index);
+        time_index.clear();
+        if let Some(ev_sec) = self.active_video_doc().script().events_section() {
+            time_index.reserve(ev_sec.event_count());
+            for (idx, ev) in ev_sec.events().enumerate() {
+                if ev.kind() != ass_core::EventKind::Comment {
+                    time_index.push((ev.start().as_cs(), ev.end().as_cs(), idx));
+                }
             }
-            self.transport.snippet_prefix_max_end.push(max_end);
+        }
+        time_index.sort_unstable_by_key(|&(s, _, idx)| (s, idx));
+        let n = time_index.len();
+        self.transport.snippet_time_index = time_index;
+
+        let tree = &mut self.transport.snippet_seg_tree;
+        tree.clear();
+        if n == 0 {
+            self.transport.snippet_seg_cap = 0;
+        } else {
+            let cap = n.next_power_of_two();
+            self.transport.snippet_seg_cap = cap;
+            tree.resize(cap.saturating_mul(2), 0);
+            for (i, &(_, e, _)) in self.transport.snippet_time_index.iter().enumerate() {
+                tree[cap + i] = e;
+            }
+            for node in (1..cap).rev() {
+                tree[node] = tree[node * 2].max(tree[node * 2 + 1]);
+            }
         }
     }
 
-    /// O(log N + k) per-frame snippet builder using the cached header, sorted time index, and
-    /// direct single-event serialization (zero intermediate `EventsSection` or `AssEvent` clones).
+    /// O(k log N) per-frame snippet builder using the cached static header, sorted time index,
+    /// max-end binary segment tree, and direct single-event serialization (`#113`).
     /// Returns `(ass_text, is_full_script)`.
     pub(crate) fn build_fast_snippet_for_time_cs(&mut self, frame_cs: u32) -> (String, bool) {
         let total_events = self
@@ -2367,46 +2481,13 @@ impl EditorApp {
         self.ensure_snippet_cache();
 
         let idx_slice = &self.transport.snippet_time_index;
-        let max_ends = &self.transport.snippet_prefix_max_end;
-        let hi = idx_slice.partition_point(|&(s, _, _)| s <= frame_cs);
+        let tree = &self.transport.snippet_seg_tree;
+        let cap = self.transport.snippet_seg_cap;
         let mut hits = std::mem::take(&mut self.transport.snippet_hits_scratch);
         hits.clear();
-        let mut min_start: Option<u32> = None;
-        let mut transitive_extra = 0usize;
-        let mut i = hi;
-        while i > 0 {
-            i -= 1;
-            let (s, e, ev_idx) = idx_slice[i];
-            if let Some(ms) = min_start {
-                if max_ends[i] <= frame_cs
-                    && (max_ends[i] <= ms || transitive_extra >= MAX_TRANSITIVE_COLLISION_EXTRA)
-                {
-                    break;
-                }
-                let direct = frame_cs < e;
-                if direct {
-                    hits.push(ev_idx);
-                    if s < ms {
-                        min_start = Some(s);
-                    }
-                } else if e > ms && transitive_extra < MAX_TRANSITIVE_COLLISION_EXTRA {
-                    hits.push(ev_idx);
-                    transitive_extra += 1;
-                    if s < ms {
-                        min_start = Some(s);
-                    }
-                }
-            } else {
-                if max_ends[i] <= frame_cs {
-                    break;
-                }
-                if frame_cs < e {
-                    hits.push(ev_idx);
-                    min_start = Some(s);
-                }
-            }
-        }
-        hits.sort_unstable();
+        let mut stack = std::mem::take(&mut self.transport.snippet_tree_stack);
+        collect_snippet_hits_for_cs(idx_slice, tree, cap, frame_cs, &mut stack, &mut hits);
+        self.transport.snippet_tree_stack = stack;
 
         let doc = self.active_video_doc();
         let script = doc.script();
@@ -2488,7 +2569,7 @@ impl EditorApp {
         // `commit_id` every keystroke) must not rescan every event.
         let marker_rev = self.shell.doc.non_text_revision();
         let structure_changed = self.transport.last_marker_rev != Some(marker_rev);
-        if structure_changed {
+        if structure_changed && self.shell.audio.dragging.is_none() {
             self.transport.last_marker_rev = Some(marker_rev);
             if self.audio.is_some() {
                 self.rebuild_markers();
@@ -2625,36 +2706,35 @@ impl EditorApp {
             return;
         }
         if let Some(reader) = audio.tile_pcm_reader() {
-            let mut probe = Vec::with_capacity(16);
-            reader(0, 16, &mut probe);
-            if probe.is_empty() {
-                return;
-            }
             let (tx, rx) = std::sync::mpsc::channel();
             self.transport.vad_scan_pending_key = Some(key.clone());
             self.transport.vad_scan_rx = Some(rx);
+            let wake = self.wake_ctx.clone();
             let _ = std::thread::Builder::new()
                 .name("hlouis-vad-scan".to_owned())
                 .spawn(move || {
-                    let (mono, eff_sr) = collect_mono_vad_samples(dur_ms, sr, |off, take, buf| {
-                        reader(off, take, buf);
-                    });
-                    let _ = tx.send((key, mono, eff_sr));
+                    if let Some(segs) = scan_vad_segments_chunked(
+                        dur_ms,
+                        sr,
+                        timing_controller::VadConfig::default(),
+                        |off, take, buf| reader(off, take, buf),
+                    ) {
+                        let _ = tx.send((key, segs));
+                        if let Some(ctx) = wake {
+                            ctx.request_repaint();
+                        }
+                    }
                 });
             return;
         }
         // Fallback for synchronous test/procedural providers without a tile reader:
-        let mut probe = Vec::with_capacity(16);
-        audio.read_mono_i16(0, 16, &mut probe);
-        if probe.is_empty() {
-            return;
-        }
-        let (mono, eff_sr) = collect_mono_vad_samples(dur_ms, sr, |off, take, buf| {
-            audio.read_mono_i16(off, take, buf);
-        });
-        if !mono.is_empty() {
-            self.vad_cache
-                .request_i16(key, mono, eff_sr, timing_controller::VadConfig::default());
+        if let Some(segs) = scan_vad_segments_chunked(
+            dur_ms,
+            sr,
+            timing_controller::VadConfig::default(),
+            |off, take, buf| audio.read_mono_i16(off, take, buf),
+        ) {
+            self.vad_cache.set_ready(key, segs);
         }
     }
 
@@ -2751,47 +2831,320 @@ impl EditorApp {
     }
 }
 
-fn collect_mono_vad_samples(
+fn collect_snippet_hits_for_cs(
+    idx_slice: &[(u32, u32, usize)],
+    tree: &[u32],
+    cap: usize,
+    frame_cs: u32,
+    stack: &mut Vec<(usize, usize, usize)>,
+    hits: &mut Vec<usize>,
+) {
+    let hi = idx_slice.partition_point(|&(s, _, _)| s <= frame_cs);
+    if hi == 0 || cap == 0 || tree.get(1).copied().unwrap_or(0) <= frame_cs {
+        return;
+    }
+
+    let mut min_start: Option<u32> = None;
+    let mut transitive_extra = 0usize;
+    stack.clear();
+    stack.push((1, 0, cap));
+    // Visit `idx_slice[..hi]` in strict descending `(s, ev_idx)` order (right child before left)
+    // so `min_start` mirrors `render_ass_snippet_for_time_cs` identically in O((k + extra) log N).
+    while let Some((node, l, r)) = stack.pop() {
+        let threshold = if transitive_extra < MAX_TRANSITIVE_COLLISION_EXTRA {
+            min_start.unwrap_or(frame_cs)
+        } else {
+            frame_cs
+        };
+        if l >= hi || tree[node] <= threshold {
+            continue;
+        }
+        if node >= cap {
+            let i = node - cap;
+            let (s, e, ev_idx) = idx_slice[i];
+            if e > frame_cs {
+                hits.push(ev_idx);
+                min_start = Some(min_start.map_or(s, |ms| ms.min(s)));
+            } else if let Some(ms) = min_start
+                && e > ms
+                && transitive_extra < MAX_TRANSITIVE_COLLISION_EXTRA
+            {
+                hits.push(ev_idx);
+                transitive_extra += 1;
+                if s < ms {
+                    min_start = Some(s);
+                }
+            }
+        } else {
+            let mid = l + (r - l) / 2;
+            let left = node * 2;
+            // Push `left` without pre-pruning against current `threshold`, because visiting `right`
+            // first can lower `min_start` before `left` is popped; `left` is still checked on pop.
+            if tree[left] > 0 {
+                stack.push((left, l, mid));
+            }
+            let right = node * 2 + 1;
+            if mid < hi && tree[right] > threshold {
+                stack.push((right, mid, r));
+            }
+        }
+    }
+    hits.sort_unstable();
+}
+
+fn hash_kv_section<H: std::hash::Hasher>(kv: &ass_core::KeyValueSection, h: &mut H) {
+    use std::hash::Hash;
+    kv.header.hash(h);
+    kv.entries.len().hash(h);
+    for entry in &kv.entries {
+        match entry {
+            ass_core::KeyValueEntry::KeyValue {
+                key,
+                separator,
+                value,
+            } => {
+                1u8.hash(h);
+                key.hash(h);
+                separator.hash(h);
+                value.hash(h);
+            }
+            ass_core::KeyValueEntry::Comment(c) => {
+                2u8.hash(h);
+                c.hash(h);
+            }
+            ass_core::KeyValueEntry::Blank => 3u8.hash(h),
+            ass_core::KeyValueEntry::Raw(r) => {
+                4u8.hash(h);
+                r.hash(h);
+            }
+        }
+    }
+}
+
+fn hash_snippet_static_parts(script: &ass_core::ScriptFile) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    script.has_bom.hash(&mut h);
+    (script.line_ending as u8).hash(&mut h);
+    script.sections.len().hash(&mut h);
+    for sec in &script.sections {
+        match sec {
+            ass_core::Section::Preamble(lines) => {
+                0u8.hash(&mut h);
+                lines.hash(&mut h);
+            }
+            ass_core::Section::ScriptInfo(info) => {
+                1u8.hash(&mut h);
+                hash_kv_section(info, &mut h);
+            }
+            ass_core::Section::AegisubGarbage(kv) => {
+                7u8.hash(&mut h);
+                hash_kv_section(kv, &mut h);
+            }
+            ass_core::Section::Styles(styles) => {
+                2u8.hash(&mut h);
+                styles.header.hash(&mut h);
+                styles.raw_format_line.hash(&mut h);
+                styles.format.hash(&mut h);
+                styles.styles().count().hash(&mut h);
+                for st in styles.styles() {
+                    st.name().hash(&mut h);
+                    st.fontname().hash(&mut h);
+                    st.fontsize().to_bits().hash(&mut h);
+                    st.primary_colour().hash(&mut h);
+                    st.secondary_colour().hash(&mut h);
+                    st.outline_colour().hash(&mut h);
+                    st.back_colour().hash(&mut h);
+                    st.bold().hash(&mut h);
+                    st.italic().hash(&mut h);
+                    st.underline().hash(&mut h);
+                    st.strike_out().hash(&mut h);
+                    st.scale_x().to_bits().hash(&mut h);
+                    st.scale_y().to_bits().hash(&mut h);
+                    st.spacing().to_bits().hash(&mut h);
+                    st.angle().to_bits().hash(&mut h);
+                    st.border_style().hash(&mut h);
+                    st.outline().to_bits().hash(&mut h);
+                    st.shadow().to_bits().hash(&mut h);
+                    st.alignment().hash(&mut h);
+                    st.margin_l().hash(&mut h);
+                    st.margin_r().hash(&mut h);
+                    st.margin_v().hash(&mut h);
+                    st.encoding().hash(&mut h);
+                }
+            }
+            ass_core::Section::Events(ev_sec) => {
+                3u8.hash(&mut h);
+                ev_sec.header.hash(&mut h);
+                ev_sec.raw_format_line.hash(&mut h);
+                ev_sec.format.hash(&mut h);
+                (ev_sec.raw_format_line.is_none() && ev_sec.should_emit_format_if_missing())
+                    .hash(&mut h);
+            }
+            ass_core::Section::Fonts(raw) => {
+                4u8.hash(&mut h);
+                raw.header.hash(&mut h);
+                raw.lines.len().hash(&mut h);
+            }
+            ass_core::Section::Graphics(raw) => {
+                5u8.hash(&mut h);
+                raw.header.hash(&mut h);
+                raw.lines.len().hash(&mut h);
+            }
+            ass_core::Section::Unknown(raw) => {
+                6u8.hash(&mut h);
+                raw.header.hash(&mut h);
+                raw.lines.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+fn build_composite_patch_script(
+    script: &ass_core::ScriptFile,
+    frame_cs: u32,
+    amended_idx: usize,
+    effective: &str,
+) -> ass_core::ScriptFile {
+    let mut sections = Vec::with_capacity(script.sections.len());
+    for sec in &script.sections {
+        match sec {
+            ass_core::Section::ScriptInfo(_) | ass_core::Section::Styles(_) => {
+                sections.push(sec.clone());
+            }
+            ass_core::Section::Events(ev_sec) => {
+                let mut filtered = ass_core::EventsSection::new(ev_sec.header.clone());
+                filtered.format.clone_from(&ev_sec.format);
+                filtered.raw_format_line.clone_from(&ev_sec.raw_format_line);
+                for (idx, ev) in ev_sec.events().enumerate() {
+                    if ev.kind() == ass_core::EventKind::Comment {
+                        continue;
+                    }
+                    let s = ev.start().as_cs();
+                    let e = ev.end().as_cs();
+                    if s <= frame_cs && frame_cs < e {
+                        let mut cloned = ev.clone();
+                        if idx == amended_idx {
+                            cloned.set_text(effective.to_owned());
+                        }
+                        filtered.push_event(cloned);
+                    }
+                }
+                sections.push(ass_core::Section::Events(filtered));
+            }
+            ass_core::Section::Preamble(_)
+            | ass_core::Section::AegisubGarbage(_)
+            | ass_core::Section::Fonts(_)
+            | ass_core::Section::Graphics(_)
+            | ass_core::Section::Unknown(_) => {}
+        }
+    }
+    ass_core::ScriptFile {
+        line_ending: script.line_ending,
+        line_endings: None,
+        has_bom: script.has_bom,
+        trailing_newline: false,
+        sections,
+    }
+}
+
+fn scan_vad_segments_chunked(
     dur_ms: i64,
     sr: u32,
+    cfg: timing_controller::VadConfig,
     mut read_fn: impl FnMut(usize, usize, &mut Vec<i16>),
-) -> (Vec<i16>, u32) {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let total_samples = ((dur_ms as u64).saturating_mul(u64::from(sr)) / 1000) as usize;
+) -> Option<Vec<timing_controller::SpeechSegment>> {
+    if sr == 0 || dur_ms <= 0 {
+        return None;
+    }
+    let mut probe = Vec::with_capacity(16);
+    read_fn(0, 16, &mut probe);
+    if probe.is_empty() {
+        return None;
+    }
+    let cfg = cfg.sanitized();
     let stride = (sr / 16_000).max(1) as usize;
     let eff_sr = (sr / u32::try_from(stride).unwrap_or(1)).max(1);
-    let max_out = 16_000usize * 60 * 45;
-    let cap = (total_samples / stride).min(max_out);
-    let mut mono = Vec::with_capacity(cap);
+    let win_ms_len = 60_000i64;
+    let overlap_ms = (cfg.min_speech_ms + cfg.merge_gap_ms + 1_000).clamp(2_000, 10_000);
+    let step_ms = win_ms_len - overlap_ms;
+    let max_win_mono = usize::try_from(win_ms_len)
+        .unwrap_or(60_000)
+        .saturating_mul(usize::try_from(eff_sr).unwrap_or(16_000))
+        / 1000
+        + 16;
+    let mut win_mono = Vec::with_capacity(max_win_mono);
     let mut chunk = Vec::with_capacity(65_536);
-    let mut offset = 0usize;
-    let mut phase = 0usize;
-    while offset < total_samples && mono.len() < max_out {
-        let take = (total_samples - offset).min(65_536);
-        chunk.clear();
-        read_fn(offset, take, &mut chunk);
-        if chunk.is_empty() {
+    let mut merged: Vec<timing_controller::SpeechSegment> = Vec::new();
+    let mut win_start_ms = 0i64;
+
+    while win_start_ms < dur_ms {
+        let win_end_ms = (win_start_ms + win_ms_len).min(dur_ms);
+        let win_dur_ms = win_end_ms - win_start_ms;
+        let sample_start = usize::try_from(
+            u64::try_from(win_start_ms)
+                .unwrap_or(0)
+                .saturating_mul(u64::from(sr))
+                / 1000,
+        )
+        .unwrap_or(usize::MAX);
+        let win_samples = usize::try_from(
+            u64::try_from(win_dur_ms)
+                .unwrap_or(0)
+                .saturating_mul(u64::from(sr))
+                / 1000,
+        )
+        .unwrap_or(0);
+        win_mono.clear();
+        let mut offset = 0usize;
+        let mut phase = 0usize;
+        while offset < win_samples {
+            let take = (win_samples - offset).min(65_536);
+            chunk.clear();
+            read_fn(sample_start.saturating_add(offset), take, &mut chunk);
+            if chunk.is_empty() {
+                break;
+            }
+            if stride == 1 {
+                win_mono.extend_from_slice(&chunk);
+            } else if phase < chunk.len() {
+                win_mono.extend(chunk[phase..].iter().copied().step_by(stride));
+                let rem = (chunk.len() - phase) % stride;
+                phase = if rem == 0 { 0 } else { stride - rem };
+            } else {
+                phase -= chunk.len();
+            }
+            offset += chunk.len();
+        }
+        if !win_mono.is_empty() {
+            let local_segs = timing_controller::detect_speech_segments_i16(&win_mono, eff_sr, cfg);
+            for seg in local_segs {
+                let start_ms = seg.start_ms.saturating_add(win_start_ms).clamp(0, dur_ms);
+                let end_ms = seg
+                    .end_ms
+                    .saturating_add(win_start_ms)
+                    .clamp(start_ms, dur_ms);
+                if end_ms <= start_ms {
+                    continue;
+                }
+                if let Some(last) = merged.last_mut()
+                    && start_ms <= last.end_ms.saturating_add(cfg.merge_gap_ms)
+                {
+                    if end_ms > last.end_ms {
+                        last.end_ms = end_ms;
+                    }
+                    continue;
+                }
+                merged.push(timing_controller::SpeechSegment { start_ms, end_ms });
+            }
+        }
+        if win_end_ms >= dur_ms {
             break;
         }
-        if stride == 1 {
-            let rem = max_out - mono.len();
-            let n = chunk.len().min(rem);
-            mono.extend_from_slice(&chunk[..n]);
-        } else if phase < chunk.len() {
-            for &s in chunk[phase..].iter().step_by(stride) {
-                if mono.len() >= max_out {
-                    break;
-                }
-                mono.push(s);
-            }
-            let rem = (chunk.len() - phase) % stride;
-            phase = if rem == 0 { 0 } else { stride - rem };
-        } else {
-            phase -= chunk.len();
-        }
-        offset += chunk.len();
+        win_start_ms = win_start_ms.saturating_add(step_ms);
     }
-    (mono, eff_sr)
+    Some(merged)
 }
 
 fn serialize_ass_with_text_override(
@@ -3987,5 +4340,315 @@ mod debounce_tests {
         let rt = app.shell.grid.model.row_timing(1);
         assert_eq!(rt.start_cs, ev.start().as_cs());
         assert_eq!(rt.end_cs, ev.end().as_cs());
+    }
+}
+
+#[cfg(test)]
+mod w14_6b_transport_tests {
+    use super::*;
+    use crate::{DummyVideoProvider, EditCommand, VideoProvider};
+    use document::CommitType;
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct DecodingAudioMock {
+        played: Arc<Mutex<Vec<(i64, i64)>>>,
+        decoding: bool,
+        dur_ms: i64,
+        reader_calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::media::AudioProvider for DecodingAudioMock {
+        fn sample_rate(&self) -> u32 {
+            16_000
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn duration_ms(&self) -> i64 {
+            self.dur_ms
+        }
+        fn is_decoding(&self) -> bool {
+            self.decoding
+        }
+        fn play(&mut self, start_ms: i64, end_ms: i64) {
+            self.played.lock().expect("lock").push((start_ms, end_ms));
+        }
+        fn stop(&mut self) {}
+        fn position_ms(&self) -> Option<i64> {
+            None
+        }
+        fn read_mono_i16(&self, _start_sample: usize, _count: usize, out: &mut Vec<i16>) {
+            out.clear();
+        }
+        fn query_peaks_into(
+            &self,
+            _start_ms: i64,
+            _end_ms: i64,
+            _width_px: usize,
+            out: &mut Vec<audio_peaks::PeakBucket>,
+        ) {
+            out.clear();
+        }
+        fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
+            let calls = Arc::clone(&self.reader_calls);
+            Some(Arc::new(move |_off, _take, out| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                out.clear();
+            }))
+        }
+    }
+
+    struct DummyClock(u64);
+    impl playback::Clock for DummyClock {
+        fn now_ns(&self) -> u64 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn w14_play_toggle_passes_unbounded_end_while_audio_decoding() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let played = Arc::new(Mutex::new(Vec::new()));
+        app.audio = Some(Box::new(DecodingAudioMock {
+            played: Arc::clone(&played),
+            decoding: true,
+            dur_ms: 500,
+            reader_calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        app.shell.playback = Some(playback::PlaybackController::new(
+            keyframes::Timecodes::from_cfr(24, 1).expect("cfr"),
+            2400,
+            vec![0],
+            playback::PlaybackConfig::default(),
+        ));
+        let clk = DummyClock(1_000);
+        if let Some(pb) = app.shell.playback.as_mut() {
+            pb.play(&clk);
+        }
+        app.handle_video_action(VideoPanelAction::PlayToggle, &clk);
+        let calls = played.lock().expect("lock");
+        assert_eq!(
+            calls.last().copied(),
+            Some((0, i64::MAX / 4)),
+            "while progressive audio is decoding, PlayToggle must pass i64::MAX/4 rather than provisional duration_ms"
+        );
+    }
+
+    #[test]
+    fn w14_vad_chunked_scans_over_45min_and_skips_ui_thread_probe() {
+        let mut app = EditorApp::new_without_demo_media(EditorApp::default_untitled_script());
+        let calls = Arc::new(AtomicUsize::new(0));
+        app.audio = Some(Box::new(DecodingAudioMock {
+            played: Arc::new(Mutex::new(Vec::new())),
+            decoding: false,
+            dur_ms: 60_000,
+            reader_calls: Arc::clone(&calls),
+        }));
+        app.shell.settings.audio.smart_timing = true;
+        app.kickoff_vad_for_current_audio("mock-key".to_owned());
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "UI thread kickoff_vad_for_current_audio must NEVER invoke tile_pcm_reader synchronously"
+        );
+
+        // Now verify scan_vad_segments_chunked detects speech at minute 50 (past old 45-min cap).
+        let dur_ms = 52 * 60 * 1000i64;
+        let sr = 16_000u32;
+        let speech_start_s = 50 * 60 * 16_000usize;
+        let speech_end_s = speech_start_s + 16_000; // 1.0 s voiced speech at t = 50 min
+        let segs = scan_vad_segments_chunked(
+            dur_ms,
+            sr,
+            timing_controller::VadConfig::default(),
+            |off, take, out| {
+                out.clear();
+                let mut seed = 0x1234_5678u32.wrapping_add(u32::try_from(off).unwrap_or(0));
+                for i in off..off + take {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let white = ((seed >> 8) as f32 / 8_388_608.0) - 1.0;
+                    let mut v = white * 0.005;
+                    if i >= speech_start_s && i < speech_end_s {
+                        let t = i as f32 / 16_000.0;
+                        let mut voice = 0.0f32;
+                        for k in 1..=8 {
+                            voice += (2.0 * std::f32::consts::PI * 160.0 * (k as f32) * t).sin()
+                                / (k as f32);
+                        }
+                        v += voice * 0.25;
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    out.push((v.clamp(-1.0, 1.0) * 32_767.0) as i16);
+                }
+            },
+        )
+        .expect("segs");
+        assert!(
+            segs.iter().any(|s| s.start_ms >= 49 * 60 * 1000),
+            "expected speech segment past 45-min mark, got {segs:?}"
+        );
+    }
+
+    #[test]
+    fn w14_snippet_cache_reuses_static_prefix_and_handles_long_line0() {
+        let mut raw = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Fonts]\nfontname: test_0.ttf\nAAAA\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        // Line 0 spans 0:00:00.00 -> 1:00:00.00 (adversarial full-movie line).
+        raw.push_str("Dialogue: 0,0:00:00.00,1:00:00.00,Default,,0,0,0,,FullSpan\n");
+        for i in 1..200u32 {
+            let s_cs = i * 100;
+            let e_cs = s_cs + 50;
+            let _ = writeln!(
+                raw,
+                "Dialogue: 0,{},{},Default,,0,0,0,,Line {i}",
+                AssTime::from_cs(s_cs),
+                AssTime::from_cs(e_cs),
+            );
+        }
+        let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(&raw).value);
+        let (snip1, full1) = app.build_fast_snippet_for_time_cs(15_020);
+        assert!(!full1);
+        assert!(
+            snip1.contains("FullSpan")
+                && snip1.contains("Line 150")
+                && !snip1.contains("Line 10\n")
+        );
+        let static_rev1 = app.transport.snippet_static_rev;
+        let hdr_ptr1 = app.transport.snippet_header_prefix.as_ptr();
+
+        // Commit TIMES edit: static header prefix must NOT be reconstructed or cloned.
+        app.commit_and_sync(
+            "retime",
+            EditCommand::ModifyEventTime(ass_core::EventTimeChange {
+                index: 150,
+                before_start: AssTime::from_cs(15_000),
+                before_end: AssTime::from_cs(15_050),
+                after_start: AssTime::from_cs(15_010),
+                after_end: AssTime::from_cs(15_060),
+            }),
+            CommitType::TIMES,
+        )
+        .expect("times");
+        let (snip2, _) = app.build_fast_snippet_for_time_cs(15_020);
+        assert!(snip2.contains("Line 150"));
+        assert_eq!(app.transport.snippet_static_rev, static_rev1);
+        assert_eq!(app.transport.snippet_header_prefix.as_ptr(), hdr_ptr1);
+    }
+
+    #[test]
+    fn w14_active_line_play_invalidates_when_stable_id_changes_at_same_index() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Line A\nDialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Line B\n";
+        let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(raw).value);
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.shell.playback = Some(playback::PlaybackController::new(
+            keyframes::Timecodes::from_cfr(24, 1).expect("cfr"),
+            500,
+            vec![0],
+            playback::PlaybackConfig::default(),
+        ));
+        let clk = DummyClock(1_000);
+        let (idx, sid, s, e) = app.active_event_times().expect("active");
+        app.play_range(s, e, &clk);
+        app.arm_active_line_play(idx, sid, s, e);
+        assert!(app.transport.active_line_play.is_some());
+
+        // Delete line 0: line B shifts into index 0 with the exact same start/end times,
+        // but a DIFFERENT stable_id!
+        let ev0 = app.shell.doc.script().events().next().expect("ev0").clone();
+        app.commit_and_sync(
+            "delete line 0",
+            EditCommand::DeleteEvents(vec![(0, ev0)]),
+            CommitType::ORDER,
+        )
+        .expect("delete");
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.sync_active_line_play_end(&clk);
+        assert!(
+            app.transport.active_line_play.is_none(),
+            "active_line_play must cancel when stable_id at the same row index changes"
+        );
+    }
+
+    #[test]
+    fn w14_build_composite_patch_script_skips_inactive_lines_and_fonts() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Fonts]\nfontname: big.ttf\nAAAA\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Active\nDialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,Inactive\n";
+        let script = ass_core::parse_ass(raw).value;
+        let patched = build_composite_patch_script(&script, 150, 0, "Live Edit");
+        assert!(
+            patched
+                .sections
+                .iter()
+                .all(|s| !matches!(s, ass_core::Section::Fonts(_)))
+        );
+        let evs: Vec<_> = patched.events().map(ass_core::AssEvent::text).collect();
+        assert_eq!(evs, vec!["Live Edit"]);
+    }
+
+    struct NoAudioVideoFactory;
+    impl crate::media::MediaFactory for NoAudioVideoFactory {
+        fn open_video(
+            &mut self,
+            _path: &Path,
+            _ctx: &egui::Context,
+            _ass_text: String,
+        ) -> Result<Box<dyn VideoProvider>, String> {
+            Ok(Box::new(DummyVideoProvider::new(64, 64, 10, 1)))
+        }
+        fn open_audio(
+            &mut self,
+            _path: &Path,
+            _ctx: &egui::Context,
+        ) -> Result<Box<dyn crate::media::AudioProvider>, String> {
+            Err("container has no audio".to_owned())
+        }
+        fn list_video_tracks(
+            &self,
+            _path: &Path,
+        ) -> Result<Vec<crate::media::VideoTrackInfo>, String> {
+            Ok(Vec::new())
+        }
+        fn list_audio_tracks(
+            &self,
+            _path: &Path,
+        ) -> Result<Vec<crate::media::AudioTrackEntry>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn w14_jump_start_end_stops_playback_and_open_video_closes_stale_audio() {
+        let mut app = EditorApp::new(EditorApp::default_untitled_script());
+        let clk = DummyClock(1_000);
+        if let Some(pb) = app.shell.playback.as_mut() {
+            pb.play(&clk);
+            assert!(pb.is_playing());
+        }
+        app.execute_command("video/jump/start").expect("jump start");
+        assert!(
+            !app.shell
+                .playback
+                .as_ref()
+                .is_some_and(playback::PlaybackController::is_playing),
+            "video/jump/start must stop active playback"
+        );
+
+        // open_video with failing container audio must close previously attached audio rather than keeping stale audio.
+        app.audio_path = Some(PathBuf::from("video_a.mkv"));
+        app.factory = Some(Box::new(NoAudioVideoFactory));
+        let ctx = egui::Context::default();
+        app.open_video(Path::new("video_b_silent.mkv"), &ctx)
+            .expect("open video b");
+        assert!(
+            app.audio.is_none() && app.audio_path.is_none(),
+            "stale audio from previous video must be closed even when new container has no audio"
+        );
+
+        // #90: constant PTS rejects VFR and normalizes zero FPS to 24000/1001.
+        let tc = timecodes_from(&[1000, 1000, 1000], 0, 0).expect("fallback tc");
+        assert_eq!(tc.cfr_rational(), Some((24_000, 1_001)));
     }
 }

@@ -592,6 +592,11 @@ impl EditorApp {
             h = hash_str(h, k);
             h = hash_str(h, v);
         }
+        h = hash_u64(h, ui_st.recent_line_filter_for_sub.len() as u64);
+        for (k, v) in &ui_st.recent_line_filter_for_sub {
+            h = hash_str(h, k);
+            h = hash_str(h, v);
+        }
         h = hash_u64(h, self.shell.settings.unknown.len() as u64);
         for (k, v) in &self.shell.settings.unknown {
             h = hash_str(h, k);
@@ -767,6 +772,22 @@ impl EditorApp {
         self.shell.video.playback_speed = self.shell.settings.playback_speed;
         self.shell.apply_layout_presets_from_settings();
 
+        {
+            let v = &self.shell.settings.video;
+            let dv = &mut self.shell.layout_state.detached_video;
+            dv.detached = v.detached_video;
+            let raw_x = v.detached_video_x as f32;
+            let raw_y = v.detached_video_y as f32;
+            if raw_x.is_finite() && raw_x > -30_000.0 {
+                dv.x = raw_x;
+            }
+            if raw_y.is_finite() && raw_y > -30_000.0 {
+                dv.y = raw_y;
+            }
+            dv.w = (v.detached_video_w as f32).max(240.0);
+            dv.h = (v.detached_video_h as f32).max(180.0);
+        }
+
         self.restore_recent_and_hotkey_overrides();
         self.restore_export_options();
 
@@ -775,30 +796,32 @@ impl EditorApp {
     }
 
     fn restore_recent_and_hotkey_overrides(&mut self) {
+        let max_recent = usize::try_from(self.shell.settings.general.max_recent_files.clamp(1, 50))
+            .unwrap_or(10);
         let u = &self.shell.settings.ui_state;
         self.shell.file_menu.recent_videos = u
             .recent_videos
             .iter()
             .filter(|s| !s.starts_with("?dummy:"))
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(PathBuf::from)
             .collect();
         self.shell.file_menu.recent_timecodes = u
             .recent_timecodes
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(PathBuf::from)
             .collect();
         self.shell.file_menu.recent_keyframes = u
             .recent_keyframes
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(PathBuf::from)
             .collect();
         self.shell.file_menu.recent_audios = u
             .recent_audios
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(PathBuf::from)
             .collect();
         if let Some(arr) = self
@@ -811,7 +834,7 @@ impl EditorApp {
             self.shell.file_menu.recent_files = arr
                 .iter()
                 .filter_map(|v| v.as_str().map(PathBuf::from))
-                .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+                .take(max_recent)
                 .collect();
         }
         if let Some(sup) = self
@@ -836,6 +859,20 @@ impl EditorApp {
                 .replace_from_aegisub_hotkey_json(hk_json);
         } else {
             self.shell.commands.reset_to_defaults();
+        }
+    }
+
+    /// Flushes active custom hotkey overrides from `shell.commands` into
+    /// `shell.settings.unknown["custom_hotkeys_json"]` (removing the key when all defaults).
+    pub fn sync_custom_hotkeys_into_settings(&mut self) {
+        if self.shell.commands.has_custom_bindings() {
+            let hk_json = self.shell.commands.export_aegisub_hotkeys_json();
+            self.shell.settings.unknown.insert(
+                "custom_hotkeys_json".to_owned(),
+                serde_json::Value::String(hk_json),
+            );
+        } else {
+            self.shell.settings.unknown.remove("custom_hotkeys_json");
         }
     }
 
@@ -879,6 +916,27 @@ impl EditorApp {
         u.video_zoom_fit = self.shell.video.zoom_mode == ZoomMode::Fit;
         u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(125, 1000);
 
+        let dv = self.shell.layout_state.detached_video;
+        self.shell.settings.video.detached_video = dv.detached;
+        if dv.x.is_finite() && dv.x > -30_000.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.shell.settings.video.detached_video_x = dv.x.round() as i32;
+            }
+        }
+        if dv.y.is_finite() && dv.y > -30_000.0 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.shell.settings.video.detached_video_y = dv.y.round() as i32;
+            }
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            self.shell.settings.video.detached_video_w = dv.w.round().max(240.0) as u32;
+            self.shell.settings.video.detached_video_h = dv.h.round().max(180.0) as u32;
+        }
+        let u = &mut self.shell.settings.ui_state;
+
         // Keep `dialogs_json` as `None` on fresh default instances that never changed dialog state,
         // so exiting without opening dialogs never clobbers another instance's saved dialog state.
         if u.dialogs_json.is_some() || dialogs_val != DialogsState::default().save_json().ok() {
@@ -920,31 +978,33 @@ impl EditorApp {
     }
 
     fn snapshot_recent_and_hotkey_overrides(&mut self) {
+        let max_recent = usize::try_from(self.shell.settings.general.max_recent_files.clamp(1, 50))
+            .unwrap_or(10);
         let fm = &self.shell.file_menu;
         let u = &mut self.shell.settings.ui_state;
         u.recent_videos = fm
             .recent_videos
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(|p| p.to_string_lossy().into_owned())
             .filter(|s| !s.starts_with("?dummy:"))
             .collect();
         u.recent_timecodes = fm
             .recent_timecodes
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         u.recent_keyframes = fm
             .recent_keyframes
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         u.recent_audios = fm
             .recent_audios
             .iter()
-            .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+            .take(max_recent)
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         if self.shell.file_menu.recent_files.is_empty() {
@@ -955,7 +1015,7 @@ impl EditorApp {
                 .file_menu
                 .recent_files
                 .iter()
-                .take(ui_shell::file_menu_state::MAX_RECENT_FILES)
+                .take(max_recent)
                 .map(|p| serde_json::Value::String(p.to_string_lossy().into_owned()))
                 .collect();
             self.shell.settings.unknown.insert(
@@ -974,15 +1034,7 @@ impl EditorApp {
                 .unknown
                 .remove("suppress_non_ass_save_notice");
         }
-        if self.shell.commands.has_custom_bindings() {
-            let hk_json = self.shell.commands.export_aegisub_hotkeys_json();
-            self.shell.settings.unknown.insert(
-                "custom_hotkeys_json".to_owned(),
-                serde_json::Value::String(hk_json),
-            );
-        } else {
-            self.shell.settings.unknown.remove("custom_hotkeys_json");
-        }
+        self.sync_custom_hotkeys_into_settings();
     }
 
     /// Records the OS window geometry into `settings.ui_state` (for host apps / `eframe`).

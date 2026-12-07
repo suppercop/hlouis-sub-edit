@@ -27,7 +27,7 @@ use std::fs;
 use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use subtitle_formats::{
     OpenOptions, SubtitleFormat, SubtitleFormatError, WriteOptions, open_subtitle_bytes,
     write_subtitle_bytes,
@@ -38,8 +38,6 @@ use ui_dialogs_extra::{
     inspect_charset,
 };
 use ui_shell::file_menu_state::{FileModal, UnsavedPendingAction};
-
-static VIDEO_SUB_PROBE_RX: Mutex<Vec<(PathBuf, mpsc::Receiver<bool>)>> = Mutex::new(Vec::new());
 
 const OPEN_ALL_SUB_EXTS: &[&str] = &[
     "ass", "ssa", "srt", "sub", "txt", "ttxt", "vtt", "mkv", "mks", "mka",
@@ -262,25 +260,24 @@ pub fn open_mkv_subtitles_or_auto_import(app: &mut EditorApp, path: &Path) -> Re
         };
         let imported_lines = script.events().count();
         app.shell.doc = DocumentController::new(script);
+        app.on_new_subtitle_doc_loaded();
         app.transport.invalidate();
         app.visual_drag.invalidate();
         app.shell.video.overlay.pending_events.clear();
         app.spell_sync.reset_keys();
-        app.autosave_enqueued_commit = None;
         app.close_confirmed = false;
         app.stage1_tracker.reset_lines();
         app.pending_reconcile = None;
         app.pending_post_open = None;
-        app.release_session_lock();
         app.current_path = None;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("imported");
         app.shell.script_name = format!("{stem}.ass");
+        app.acquire_session_lock_inner(false);
         app.sync_ui_from_doc();
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
-        app.shell.dialogs.open = None;
         let lines_str = imported_lines.to_string();
         let path_disp = path.display().to_string();
         let mut msg = String::new();
@@ -513,12 +510,11 @@ fn apply_opened_subtitle_script(
         doc.associate_open_file(path, stamp);
     }
     app.shell.doc = doc;
-    app.autosave_slice.cancel();
+    app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
     app.visual_drag.invalidate();
     app.shell.video.overlay.pending_events.clear();
     app.spell_sync.reset_keys();
-    app.autosave_enqueued_commit = None;
     app.close_confirmed = false;
     app.stage1_tracker.reset_lines();
     app.pending_reconcile = None;
@@ -533,13 +529,13 @@ fn apply_opened_subtitle_script(
         app.acquire_session_lock_for_current_doc();
         app.finish_subtitle_open_hooks(path);
     } else {
-        app.release_session_lock();
         app.current_path = None;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("imported");
         app.shell.script_name = format!("{stem}.ass");
+        app.acquire_session_lock_inner(false);
         app.sync_ui_from_doc();
         app.shell.record_recent_file(path.to_path_buf());
         app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
@@ -590,6 +586,7 @@ fn map_write_subtitle_error(catalog: &Catalog, err: &SubtitleFormatError) -> App
 /// Saves or exports either the main script (`is_second == false`) or the second subtitle
 /// (`is_second == true`) in any supported format, preserving ASS in memory and dirty state when
 /// writing a non-ASS format.
+#[allow(clippy::too_many_lines)]
 pub fn save_subtitle_any_format_for(
     app: &mut EditorApp,
     dest: &Path,
@@ -617,6 +614,46 @@ pub fn save_subtitle_any_format_for(
         encoding: encoding.to_owned(),
         microdvd_fps: microdvd_fps.unwrap_or(23.976),
     };
+    let Some(_save_guard) =
+        autosave::SaveLockGuard::try_acquire(&app.autosave_cfg.autosave_dir, dest)
+            .map_err(|e| AppError::Autosave(e.to_string()))?
+    else {
+        let key = "save-document-busy";
+        return Err(AppError::Document(
+            app.shell.catalog.get(key).unwrap_or(key).to_owned(),
+        ));
+    };
+    let dest_key = autosave::canonical_path_hash(dest);
+    let stale_disk = if is_second {
+        app.second_sub
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .is_some_and(|p| p == dest || autosave::canonical_path_hash(p) == dest_key)
+            && app
+                .second_sub
+                .as_ref()
+                .is_some_and(|s| s.doc.needs_reload_from_disk())
+    } else {
+        app.current_path
+            .as_deref()
+            .is_some_and(|p| p == dest || autosave::canonical_path_hash(p) == dest_key)
+            && app.shell.doc.needs_reload_from_disk()
+    };
+    if stale_disk {
+        let key = "save-document-changed";
+        return Err(AppError::Document(
+            app.shell.catalog.get(key).unwrap_or(key).to_owned(),
+        ));
+    }
+    if app.shell.settings.autosave.backup_enabled
+        && dest.try_exists()?
+        && let Err(err) = autosave::create_autobackup_namespaced(dest, &app.autosave_cfg.backup_dir)
+    {
+        app.notify_error(format!("Autobackup failed: {err}"));
+    }
+    if !is_second && fmt == SubtitleFormat::Ass {
+        app.cancel_pending_autosaves();
+    }
     let bytes = if is_second {
         let sec = app.second_sub.as_mut().ok_or_else(|| {
             AppError::Document(
@@ -795,7 +832,9 @@ pub(crate) fn on_video_attached(app: &mut EditorApp) {
     app.ensure_default_untitled_line();
     if let Some(vpath) = app.video_path.clone() {
         apply_video_attachment_script_props(app);
-        spawn_mkv_subtitle_probe(&vpath);
+        spawn_mkv_subtitle_probe(app, &vpath);
+    } else {
+        app.transport.video_sub_probe_rx = None;
     }
 }
 
@@ -926,7 +965,7 @@ fn apply_video_mismatch_decision(
     }
 }
 
-fn spawn_mkv_subtitle_probe(vpath: &Path) {
+fn spawn_mkv_subtitle_probe(app: &mut EditorApp, vpath: &Path) {
     let ext = vpath
         .extension()
         .and_then(|e| e.to_str())
@@ -935,10 +974,7 @@ fn spawn_mkv_subtitle_probe(vpath: &Path) {
     if SubtitleFormat::is_matroska_extension(&ext) {
         let probe_path = vpath.to_path_buf();
         let (tx, rx) = mpsc::channel();
-        if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.lock() {
-            slot.retain(|(p, _)| p != vpath);
-            slot.push((vpath.to_path_buf(), rx));
-        }
+        app.transport.video_sub_probe_rx = Some((vpath.to_path_buf(), rx));
         let _ = std::thread::Builder::new()
             .name("hlouis-mkv-sub-probe".to_owned())
             .spawn(move || {
@@ -953,35 +989,27 @@ fn spawn_mkv_subtitle_probe(vpath: &Path) {
                     });
                 let _ = tx.send(has_subs);
             });
+    } else {
+        app.transport.video_sub_probe_rx = None;
     }
 }
 
-/// Polls any background MKV subtitle stream probe result without blocking the UI thread.
+/// Polls any per-instance background MKV subtitle stream probe result without blocking the UI thread.
 pub(crate) fn poll_video_sub_probe(app: &mut EditorApp) {
-    if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.try_lock() {
-        let Some(vpath) = app.video_path.as_ref() else {
-            slot.clear();
-            return;
-        };
-        slot.retain(|(p, _)| p == vpath);
-        if let Some(idx) = slot.iter().position(|(p, _)| p == vpath) {
-            match slot[idx].1.try_recv() {
-                Ok(has_subs) => {
-                    app.shell.file_menu.video_has_subtitles = has_subs;
-                    slot.swap_remove(idx);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    slot.swap_remove(idx);
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
+    let Some((probe_path, rx)) = app.transport.video_sub_probe_rx.take() else {
+        return;
+    };
+    if app.video_path.as_deref() != Some(probe_path.as_path()) {
+        return;
     }
-}
-
-pub(crate) fn clear_video_sub_probes() {
-    if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.try_lock() {
-        slot.clear();
+    match rx.try_recv() {
+        Ok(has_subs) => {
+            app.shell.file_menu.video_has_subtitles = has_subs;
+        }
+        Err(mpsc::TryRecvError::Empty) => {
+            app.transport.video_sub_probe_rx = Some((probe_path, rx));
+        }
+        Err(mpsc::TryRecvError::Disconnected) => {}
     }
 }
 
@@ -999,20 +1027,22 @@ pub(crate) struct FontsCollectOutcome {
 }
 
 pub(crate) struct FontsCollectJob {
+    pub doc_instance_id: u64,
     pub cancel: Arc<AtomicBool>,
     pub progress_rx: mpsc::Receiver<FontsCollectProgress>,
     pub done_rx: mpsc::Receiver<Result<FontsCollectOutcome, String>>,
 }
 
 struct SnapshotFontProvider {
-    available: HashSet<String>,
+    available: HashSet<(String, u16, bool)>,
     missing_glyphs_map: BTreeMap<(String, u16, bool), Vec<char>>,
     files_map: HashMap<(String, u16, bool), Vec<PathBuf>>,
 }
 
 impl CoreFontProvider for SnapshotFontProvider {
     fn has_font(&self, spec: &FontSpec) -> bool {
-        self.available.contains(&spec.family.to_ascii_lowercase())
+        self.available
+            .contains(&(spec.family.to_ascii_lowercase(), spec.weight, spec.italic))
     }
 
     fn missing_glyphs(&self, spec: &FontSpec, _glyphs: &BTreeSet<char>) -> Vec<char> {
@@ -1048,7 +1078,7 @@ fn build_snapshot_font_provider(
             used.spec.italic,
         );
         if provider_bridge.has_font(&used.spec) {
-            available.insert(key.0.clone());
+            available.insert(key.clone());
         }
         let paths = provider_bridge.font_files(&used.spec);
         files_map.insert(key, paths);
@@ -1150,6 +1180,7 @@ fn run_standard_fonts_collect(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
     app.shell
         .doc
@@ -1183,8 +1214,14 @@ fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
         ));
     }
 
+    let doc_instance_id = app.shell.doc.instance_id();
     let script = app.shell.doc.script().clone();
-    let (snapshot_provider, pre_report) = build_snapshot_font_provider(&script, app.fonts.as_ref());
+    let worker_factory = app.fonts.worker_factory();
+    let sync_snapshot = if worker_factory.is_none() {
+        Some(build_snapshot_font_provider(&script, app.fonts.as_ref()))
+    } else {
+        None
+    };
     let is_vi = app.shell.catalog.locale() == Locale::Vi;
 
     app.shell.fonts_check.running = true;
@@ -1214,8 +1251,9 @@ fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
         .spawn(move || {
             let dest_opt = (!dest_str.is_empty()).then(|| PathBuf::from(&dest_str));
             let res = if worker_cancel.load(Ordering::Relaxed) {
+                let empty_report = sync_snapshot.map_or_default(|(_, rep)| rep);
                 Ok(FontsCollectOutcome {
-                    report: pre_report,
+                    report: empty_report,
                     log_lines: Vec::new(),
                     attached_fonts: Vec::new(),
                     output_dir: None,
@@ -1226,6 +1264,19 @@ fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
                     fraction: 0.25,
                     status: collecting_status,
                 });
+                let snapshot_provider = if let Some((snap, _)) = sync_snapshot {
+                    snap
+                } else if let Some(factory) = worker_factory
+                    && let Some(prov) = factory()
+                {
+                    build_snapshot_font_provider(&script, prov.as_ref()).0
+                } else {
+                    SnapshotFontProvider {
+                        available: HashSet::new(),
+                        missing_glyphs_map: BTreeMap::new(),
+                        files_map: HashMap::new(),
+                    }
+                };
                 let out = run_standard_fonts_collect(
                     mode,
                     &script,
@@ -1248,6 +1299,7 @@ fn start_background_fonts_collect(app: &mut EditorApp) -> Result<(), AppError> {
         })?;
 
     app.transport.fonts_collect_job = Some(FontsCollectJob {
+        doc_instance_id,
         cancel,
         progress_rx,
         done_rx,
@@ -1259,6 +1311,13 @@ pub(crate) fn poll_fonts_collector(app: &mut EditorApp) {
     let Some(ref job) = app.transport.fonts_collect_job else {
         return;
     };
+    if job.doc_instance_id != app.shell.doc.instance_id() {
+        job.cancel.store(true, Ordering::Relaxed);
+        app.transport.fonts_collect_job = None;
+        app.shell.fonts_check.running = false;
+        app.shell.fonts_check.cancel_requested = false;
+        return;
+    }
     if app.shell.fonts_check.cancel_requested {
         job.cancel.store(true, Ordering::Relaxed);
     }

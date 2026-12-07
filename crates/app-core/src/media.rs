@@ -285,6 +285,9 @@ pub trait VideoProvider {
         Some([slice[0], slice[1], slice[2], slice[3]])
     }
 
+    /// Configures the decoded video frame cache RAM limit (`#91`).
+    fn set_frame_cache_max_mb(&mut self, _max_mb: u64) {}
+
     /// Updates live HDR presentation mode (`Auto` / `HdrPassthrough` / `ToneMapSdr`).
     fn set_hdr_display_mode(&mut self, _mode: settings::HdrDisplayMode) {}
 
@@ -331,6 +334,14 @@ pub trait ClipFrameReader {
 }
 
 /// Trait supplying PCM audio samples and waveform peak columns.
+/// Deferred clip reader constructor sent to the WAV export worker thread (`#35`).
+pub type ClipReaderFactory = Box<dyn FnOnce() -> Result<Box<dyn ClipFrameReader>, String> + Send>;
+/// Deferred atomic WAV export writer invoked on a worker thread (`#35`).
+pub type DirectWavClipWriter =
+    Box<dyn FnOnce(&std::sync::atomic::AtomicBool) -> Result<(), String> + Send>;
+/// Deferred worker-thread [`FontProvider`] constructor (`#152`).
+pub type FontProviderFactory = Box<dyn FnOnce() -> Option<Box<dyn FontProvider>> + Send>;
+
 pub trait AudioProvider {
     fn sample_rate(&self) -> u32;
     fn channels(&self) -> u16;
@@ -403,6 +414,20 @@ pub trait AudioProvider {
     fn open_clip_reader(&self) -> Option<Result<Box<dyn ClipFrameReader>, String>> {
         None
     }
+    /// Prepares a `Send` closure returning a streaming clip reader opened on the worker thread.
+    fn prepare_clip_reader(&self) -> Option<ClipReaderFactory> {
+        None
+    }
+    /// Prepares a `Send` closure exporting `[start_ms..end_ms]` to `path` on a background thread
+    /// (`None` falls back to `open_clip_reader` or chunked mono PCM export).
+    fn prepare_wav_export(
+        &self,
+        _path: &Path,
+        _start_ms: i64,
+        _end_ms: i64,
+    ) -> Option<DirectWavClipWriter> {
+        None
+    }
 }
 
 /// Track metadata entry surfaced to UI track-selection menus without exposing native types.
@@ -422,6 +447,8 @@ pub struct AudioTrackEntry {
 pub trait MediaFactory {
     /// Applies the video cache preferences before opening a source.
     fn set_video_index_preferences(&mut self, _preindex: bool, _max_mb: u64) {}
+    /// Configures the audio PCM RAM spill cache budget in MiB (`#136`).
+    fn set_audio_cache_ram_mb(&mut self, _ram_mb: u32) {}
     /// Starts opening `path` as a video (returns immediately; readiness arrives as events).
     fn open_video(
         &mut self,
@@ -543,6 +570,15 @@ pub trait SubtitleRenderer {
 /// Trait querying installed font families, glyph coverage, and backing font files.
 pub trait FontProvider {
     fn has_font(&self, family: &str) -> bool;
+    /// Queries exact-style font availability `(family, weight, italic)` (`#152`).
+    fn has_font_styled(&self, family: &str, _weight: u16, _italic: bool) -> bool {
+        self.has_font(family)
+    }
+    /// Optional factory constructing a fresh worker-thread [`FontProvider`] so heavy system font
+    /// enumeration (such as DirectWrite) never runs on the UI thread (`#152`).
+    fn worker_factory(&self) -> Option<FontProviderFactory> {
+        None
+    }
     fn available_fonts(&self) -> Vec<String>;
     /// Returns any characters from `glyphs` not covered by the face matching `(family, weight, italic)`.
     fn missing_glyphs(
@@ -1091,6 +1127,20 @@ impl WavSourcePcm {
     }
 
     fn export_wav(&self, path: &Path, start_ms: i64, end_ms: i64) -> Result<(), String> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        self.export_wav_cancellable(path, start_ms, end_ms, &cancel)
+    }
+
+    fn export_wav_cancellable(
+        &self,
+        path: &Path,
+        start_ms: i64,
+        end_ms: i64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), String> {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("WAV export cancelled.".to_owned());
+        }
         let sr = self.sample_rate.max(1);
         let total_frames = self.total_frames();
         let dur_ms =
@@ -1119,6 +1169,11 @@ impl WavSourcePcm {
             WavSourceSamples::Int32(_) => (32, hound::SampleFormat::Int),
             WavSourceSamples::Float32(_) => (32, hound::SampleFormat::Float),
         };
+        let frame_count = u64::try_from(end_f.saturating_sub(start_f)).unwrap_or(u64::MAX);
+        let payload_bytes = frame_count
+            .saturating_mul(u64::from(self.channels.max(1)))
+            .saturating_mul(u64::from(bits_per_sample / 8));
+        crate::tools_host::check_wav_payload_limit(payload_bytes)?;
         let spec = hound::WavSpec {
             channels: self.channels.max(1),
             sample_rate: sr,
@@ -1126,23 +1181,39 @@ impl WavSourcePcm {
             sample_format,
         };
         crate::tools_host::write_wav_atomic(path, spec, |writer| {
+            let check_cancel = || -> Result<(), String> {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    Err("WAV export cancelled.".to_owned())
+                } else {
+                    Ok(())
+                }
+            };
             match &self.samples {
                 WavSourceSamples::Int16(v) => {
-                    for &s in &v[s_idx..e_idx.min(v.len())] {
+                    for (i, &s) in v[s_idx..e_idx.min(v.len())].iter().enumerate() {
+                        if i.trailing_zeros() >= 14 {
+                            check_cancel()?;
+                        }
                         writer
                             .write_sample(s)
                             .map_err(|e| format!("WAV write error: {e}"))?;
                     }
                 }
                 WavSourceSamples::Int24(v) | WavSourceSamples::Int32(v) => {
-                    for &s in &v[s_idx..e_idx.min(v.len())] {
+                    for (i, &s) in v[s_idx..e_idx.min(v.len())].iter().enumerate() {
+                        if i.trailing_zeros() >= 14 {
+                            check_cancel()?;
+                        }
                         writer
                             .write_sample(s)
                             .map_err(|e| format!("WAV write error: {e}"))?;
                     }
                 }
                 WavSourceSamples::Float32(v) => {
-                    for &s in &v[s_idx..e_idx.min(v.len())] {
+                    for (i, &s) in v[s_idx..e_idx.min(v.len())].iter().enumerate() {
+                        if i.trailing_zeros() >= 14 {
+                            check_cancel()?;
+                        }
                         let safe = if s.is_finite() { s } else { 0.0 };
                         writer
                             .write_sample(safe)
@@ -1161,7 +1232,19 @@ pub struct WavAudioProvider {
     sample_rate: u32,
     channels: u16,
     mono_samples: std::sync::Arc<Vec<i16>>,
+    bg_pcm_reader: Option<ui_audio::TilePcmReader>,
     source_pcm: Option<std::sync::Arc<WavSourcePcm>>,
+}
+
+fn make_mono_tile_reader(pcm: std::sync::Arc<Vec<i16>>) -> ui_audio::TilePcmReader {
+    std::sync::Arc::new(move |start, count, out| {
+        out.clear();
+        if start >= pcm.len() || count == 0 {
+            return;
+        }
+        let end = start.saturating_add(count).min(pcm.len());
+        out.extend_from_slice(&pcm[start..end]);
+    })
 }
 
 fn parse_wav_int_samples<R: std::io::Read>(
@@ -1258,10 +1341,13 @@ impl WavAudioProvider {
         };
         let sr = spec.sample_rate.max(1);
         let channels = spec.channels.max(1);
+        let mono_arc = std::sync::Arc::new(mono);
+        let bg_pcm_reader = Some(make_mono_tile_reader(std::sync::Arc::clone(&mono_arc)));
         Ok(Self {
             sample_rate: sr,
             channels,
-            mono_samples: std::sync::Arc::new(mono),
+            mono_samples: mono_arc,
+            bg_pcm_reader,
             source_pcm: Some(std::sync::Arc::new(WavSourcePcm {
                 channels,
                 sample_rate: sr,
@@ -1372,26 +1458,26 @@ impl WavAudioProvider {
             let v = (mixed * 32_767.0) as i16;
             mono.push(v);
         }
+        let mono_arc = std::sync::Arc::new(mono);
+        let bg_pcm_reader = Some(make_mono_tile_reader(std::sync::Arc::clone(&mono_arc)));
         Self {
             sample_rate: sr,
             channels: 1,
-            mono_samples: std::sync::Arc::new(mono),
+            mono_samples: mono_arc,
+            bg_pcm_reader,
             source_pcm: None,
         }
     }
 }
 
 impl AudioProvider for WavAudioProvider {
+    fn background_spectrum(&self) -> Option<&ui_audio::TilePcmReader> {
+        self.bg_pcm_reader.as_ref()
+    }
     fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
-        let pcm = std::sync::Arc::clone(&self.mono_samples);
-        Some(std::sync::Arc::new(move |start, count, out| {
-            out.clear();
-            if start >= pcm.len() || count == 0 {
-                return;
-            }
-            let end = start.saturating_add(count).min(pcm.len());
-            out.extend_from_slice(&pcm[start..end]);
-        }))
+        Some(make_mono_tile_reader(std::sync::Arc::clone(
+            &self.mono_samples,
+        )))
     }
     fn sample_rate(&self) -> u32 {
         self.sample_rate
@@ -1424,6 +1510,18 @@ impl AudioProvider for WavAudioProvider {
         self.source_pcm
             .as_ref()
             .map(|src| src.export_wav(path, start_ms, end_ms))
+    }
+    fn prepare_wav_export(
+        &self,
+        path: &Path,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<Box<dyn FnOnce(&std::sync::atomic::AtomicBool) -> Result<(), String> + Send>> {
+        let src = self.source_pcm.as_ref().map(std::sync::Arc::clone)?;
+        let dest = path.to_path_buf();
+        Some(Box::new(move |cancel| {
+            src.export_wav_cancellable(&dest, start_ms, end_ms, cancel)
+        }))
     }
     fn query_peaks_into(
         &self,
@@ -1513,11 +1611,22 @@ const fn procedural_noise_sample(sample_idx: u64) -> i16 {
 
 /// O(1)-memory synthetic audio provider supporting 2h30m (`9_000_000 ms`) Blank / Noise timing
 /// tracks without multi-hundred-megabyte PCM buffers.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct ProceduralAudioProvider {
     sample_rate: u32,
     duration_ms: i64,
     kind: ProceduralAudioKind,
+    bg_pcm_reader: ui_audio::TilePcmReader,
+}
+
+impl std::fmt::Debug for ProceduralAudioProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProceduralAudioProvider")
+            .field("sample_rate", &self.sample_rate)
+            .field("duration_ms", &self.duration_ms)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ProceduralAudioProvider {
@@ -1525,61 +1634,79 @@ impl ProceduralAudioProvider {
     pub const DEFAULT_DURATION_MS: i64 = 150 * 60 * 1_000;
     pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
-    #[must_use]
-    pub const fn blank_2h30m() -> Self {
+    fn new_with_params(sample_rate: u32, duration_ms: i64, kind: ProceduralAudioKind) -> Self {
+        let total = Self::compute_total_samples(sample_rate, duration_ms);
+        let bg_pcm_reader: ui_audio::TilePcmReader =
+            std::sync::Arc::new(move |start, count, out| {
+                out.clear();
+                if start >= total || count == 0 {
+                    return;
+                }
+                let end = start.saturating_add(count).min(total);
+                match kind {
+                    ProceduralAudioKind::Blank => out.resize(end - start, 0),
+                    ProceduralAudioKind::Noise => {
+                        out.reserve(end - start);
+                        for i in start..end {
+                            out.push(procedural_noise_sample(i as u64));
+                        }
+                    }
+                }
+            });
         Self {
-            sample_rate: Self::DEFAULT_SAMPLE_RATE,
-            duration_ms: Self::DEFAULT_DURATION_MS,
-            kind: ProceduralAudioKind::Blank,
+            sample_rate,
+            duration_ms,
+            kind,
+            bg_pcm_reader,
         }
     }
 
     #[must_use]
-    pub const fn noise_2h30m() -> Self {
-        Self {
-            sample_rate: Self::DEFAULT_SAMPLE_RATE,
-            duration_ms: Self::DEFAULT_DURATION_MS,
-            kind: ProceduralAudioKind::Noise,
-        }
+    pub fn blank_2h30m() -> Self {
+        Self::new_with_params(
+            Self::DEFAULT_SAMPLE_RATE,
+            Self::DEFAULT_DURATION_MS,
+            ProceduralAudioKind::Blank,
+        )
+    }
+
+    #[must_use]
+    pub fn noise_2h30m() -> Self {
+        Self::new_with_params(
+            Self::DEFAULT_SAMPLE_RATE,
+            Self::DEFAULT_DURATION_MS,
+            ProceduralAudioKind::Noise,
+        )
     }
 
     #[inline]
     #[must_use]
-    const fn total_samples(&self) -> usize {
-        if self.duration_ms <= 0 {
+    const fn compute_total_samples(sample_rate: u32, duration_ms: i64) -> usize {
+        if duration_ms <= 0 {
             return 0;
         }
-        let total = (self.duration_ms.cast_unsigned() as u128)
-            .saturating_mul(self.sample_rate as u128)
-            / 1_000;
+        let total =
+            (duration_ms.cast_unsigned() as u128).saturating_mul(sample_rate as u128) / 1_000;
         if total > usize::MAX as u128 {
             usize::MAX
         } else {
             total as usize
         }
     }
+
+    #[inline]
+    #[must_use]
+    const fn total_samples(&self) -> usize {
+        Self::compute_total_samples(self.sample_rate, self.duration_ms)
+    }
 }
 
 impl AudioProvider for ProceduralAudioProvider {
+    fn background_spectrum(&self) -> Option<&ui_audio::TilePcmReader> {
+        Some(&self.bg_pcm_reader)
+    }
     fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
-        let total = self.total_samples();
-        let kind = self.kind;
-        Some(std::sync::Arc::new(move |start, count, out| {
-            out.clear();
-            if start >= total || count == 0 {
-                return;
-            }
-            let end = start.saturating_add(count).min(total);
-            match kind {
-                ProceduralAudioKind::Blank => out.resize(end - start, 0),
-                ProceduralAudioKind::Noise => {
-                    out.reserve(end - start);
-                    for i in start..end {
-                        out.push(procedural_noise_sample(i as u64));
-                    }
-                }
-            }
-        }))
+        Some(std::sync::Arc::clone(&self.bg_pcm_reader))
     }
     fn sample_rate(&self) -> u32 {
         self.sample_rate
@@ -1711,6 +1838,9 @@ impl AudioColumnProvider for AudioColumnAdapter<'_> {
     }
     fn request_spectrum_audio(&self, center_ms: i64) {
         self.0.request_spectrum_audio(center_ms);
+    }
+    fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
+        self.0.read_mono_i16(start_sample, count, out);
     }
 }
 

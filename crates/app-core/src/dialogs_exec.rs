@@ -7,7 +7,7 @@ use crate::media::PickKind;
 use crate::{AppError, EditorApp};
 use ass_core::{AssEvent, AssStyle, AssTime, EditCommand, EventKind};
 use ass_tools::{
-    AspectRatioMode, ResampleOptions, SearchScope, find_and_replace_filtering, shift_times,
+    AspectRatioMode, ResampleOptions, SearchScope, find_next_matching_event, shift_times,
 };
 use dialogs_model::{JumpToMode, ShiftAffectKind, ShiftModeKind};
 use document::CommitType;
@@ -142,6 +142,15 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
 /// Returns `Ok(true)` if `cmd_id` was handled, `Ok(false)` otherwise.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool, AppError> {
+    try_run_dialog_command_with_ctx(app, cmd_id, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn try_run_dialog_command_with_ctx(
+    app: &mut EditorApp,
+    cmd_id: &str,
+    ctx: Option<&egui::Context>,
+) -> Result<bool, AppError> {
     let _ = app.shell.doc.flush_amend();
     match cmd_id {
         "dialog/shift_times/apply" => {
@@ -191,11 +200,11 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             Ok(true)
         }
         "dialog/frame_check/run" => {
-            crate::tools_host::start_background_frame_check(app);
+            crate::tools_host::start_background_frame_check(app, ctx.cloned());
             Ok(true)
         }
         "dialog/check_updates/run" => {
-            crate::tools_host::start_background_update_check(app);
+            crate::tools_host::start_background_update_check(app, ctx.cloned());
             Ok(true)
         }
         "dialog/find/next" => {
@@ -268,15 +277,40 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
                     "no recovery candidates available".to_owned(),
                 ));
             }
-            app.recover_candidate(0)?;
+            let idx = app
+                .shell
+                .dialogs
+                .recovery_selected_idx
+                .min(app.recovery_candidates.len() - 1);
+            app.recover_candidate(idx)?;
             Ok(true)
         }
         "dialog/recovery/discard" => {
+            let mut remaining = Vec::new();
+            let mut failed = Vec::new();
             for cand in app.recovery_candidates.drain(..) {
-                let _ = std::fs::remove_file(&cand.path);
+                match std::fs::remove_file(&cand.path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        failed.push(format!("{}: {err}", cand.path.display()));
+                        remaining.push(cand);
+                    }
+                }
             }
-            app.shell.dialogs.recovery_files.clear();
-            "Discarded crash recovery snapshots.".clone_into(&mut app.shell.status_message);
+            app.recovery_candidates = remaining;
+            app.sync_recovery_dialog_list();
+            if failed.is_empty() {
+                app.shell.dialogs.recovery_status = None;
+                app.shell.dialogs.recovery_selected_idx = 0;
+                app.shell.dialogs.open = None;
+                "Discarded crash recovery snapshots.".clone_into(&mut app.shell.status_message);
+            } else {
+                let msg = format!("Failed to discard recovery file(s): {}", failed.join("; "));
+                app.shell.dialogs.recovery_status = Some(msg.clone());
+                app.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::CrashRecovery);
+                app.notify_error(msg);
+            }
             Ok(true)
         }
         "dialog/mismatch/resample" => {
@@ -723,7 +757,21 @@ fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     Ok(())
 }
 
-fn collect_matching_indices(app: &EditorApp) -> Result<Vec<usize>, AppError> {
+fn filtered_search_scope(app: &EditorApp, base_scope: SearchScope<'_>) -> Option<BTreeSet<usize>> {
+    app.shell
+        .grid
+        .model
+        .visible_slice()
+        .map(|vis| match base_scope {
+            SearchScope::All => vis.iter().copied().collect(),
+            SearchScope::Selected(sel) => vis.iter().copied().filter(|r| sel.contains(r)).collect(),
+        })
+}
+
+fn find_next_match_with_filter(
+    app: &EditorApp,
+    after_index: Option<usize>,
+) -> Result<Option<usize>, AppError> {
     let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
     let mut opts = app
         .shell
@@ -732,69 +780,22 @@ fn collect_matching_indices(app: &EditorApp) -> Result<Vec<usize>, AppError> {
         .find_replace
         .to_find_replace_options(&sel_set)
         .map_err(|e| AppError::Edit(e.to_string()))?;
-    // Probe with a sentinel replacement guaranteed not to equal `query` so every matched row
-    // produces a ModifyEvent entry even when `query == replacement`.
-    let probe = if opts.query == "\u{1}" {
-        "\u{2}"
-    } else {
-        "\u{1}"
-    };
-    opts.replacement = probe;
-
-    let filtered_scope: Option<BTreeSet<usize>> =
-        app.shell
-            .grid
-            .model
-            .visible_slice()
-            .map(|vis| match opts.scope {
-                SearchScope::All => vis.iter().copied().collect(),
-                SearchScope::Selected(sel) => {
-                    vis.iter().copied().filter(|r| sel.contains(r)).collect()
-                }
-            });
+    let filtered_scope = filtered_search_scope(app, opts.scope);
     if let Some(ref set) = filtered_scope {
         opts.scope = SearchScope::Selected(set);
     }
-
-    let (cmd, count) = find_and_replace_filtering(
+    find_next_matching_event(
         app.shell.doc.script(),
         opts,
+        after_index,
         app.shell.dialogs.find_skip_comments,
     )
-    .map_err(|e| AppError::Edit(e.to_string()))?;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut indices = Vec::new();
-    collect_cmd_indices(&cmd, &mut indices);
-    indices.sort_unstable();
-    indices.dedup();
-    Ok(indices)
-}
-
-fn collect_cmd_indices(cmd: &EditCommand, out: &mut Vec<usize>) {
-    match cmd {
-        EditCommand::ModifyEvent { index, .. } | EditCommand::ModifyEventText { index, .. } => {
-            out.push(*index);
-        }
-        EditCommand::ModifyEventTimes(changes) => {
-            out.extend(changes.iter().map(|c| c.index));
-        }
-        EditCommand::ModifyEventTime(change) => {
-            out.push(change.index);
-        }
-        EditCommand::Batch(items) => {
-            for item in items {
-                collect_cmd_indices(item, out);
-            }
-        }
-        _ => {}
-    }
+    .map_err(|e| AppError::Edit(e.to_string()))
 }
 
 fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
-    let matches = collect_matching_indices(app)?;
-    if matches.is_empty() {
+    let active = app.shell.doc.active_line();
+    let Some(target) = find_next_match_with_filter(app, active)? else {
         let msg = app
             .shell
             .catalog
@@ -804,11 +805,7 @@ fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         app.shell.dialogs.find_status_msg = Some(msg.clone());
         app.shell.status_message = msg;
         return Ok(());
-    }
-    let active = app.shell.doc.active_line();
-    let target = active
-        .and_then(|cur| matches.iter().copied().find(|&idx| idx > cur))
-        .unwrap_or(matches[0]);
+    };
     app.select_line(target);
     app.shell.grid.scroll_to_active();
     let line_str = (target + 1).to_string();
@@ -826,8 +823,42 @@ fn apply_find_next_dialog(app: &mut EditorApp) -> Result<(), AppError> {
 }
 
 fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
-    let matches = collect_matching_indices(app)?;
-    if matches.is_empty() {
+    let active = app.shell.doc.active_line();
+    let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
+    let active_target = if let Some(cur) = active {
+        let model = &app.shell.dialogs.models.find_replace;
+        let in_selection = !model.selected_only || sel_set.contains(&cur);
+        let in_visible = app
+            .shell
+            .grid
+            .model
+            .visible_slice()
+            .is_none_or(|vis| vis.contains(&cur));
+        if in_selection && in_visible {
+            let single = BTreeSet::from([cur]);
+            let mut probe_opts = model
+                .to_find_replace_options(&single)
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+            probe_opts.scope = SearchScope::Selected(&single);
+            find_next_matching_event(
+                app.shell.doc.script(),
+                probe_opts,
+                None,
+                app.shell.dialogs.find_skip_comments,
+            )
+            .map_err(|e| AppError::Edit(e.to_string()))?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let target = match active_target {
+        Some(idx) => Some(idx),
+        None => find_next_match_with_filter(app, active)?,
+    };
+    let Some(target) = target else {
         let msg = app
             .shell
             .catalog
@@ -837,16 +868,6 @@ fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         app.shell.dialogs.find_status_msg = Some(msg.clone());
         app.shell.status_message = msg;
         return Ok(());
-    }
-    let active = app.shell.doc.active_line();
-    let target = if let Some(cur) = active
-        && matches.binary_search(&cur).is_ok()
-    {
-        cur
-    } else {
-        active
-            .and_then(|cur| matches.iter().copied().find(|&idx| idx > cur))
-            .unwrap_or(matches[0])
     };
     let single = BTreeSet::from([target]);
     let model = app.shell.dialogs.models.find_replace.clone();
@@ -856,11 +877,10 @@ fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     opts.scope = SearchScope::Selected(&single);
     let count = app.apply_find_replace(opts)?;
     if count > 0 {
-        if let Some(next_idx) = matches.iter().copied().find(|&idx| idx > target) {
-            app.select_line(next_idx);
-        } else {
-            app.select_line(target);
-        }
+        let next_idx = find_next_match_with_filter(app, Some(target))?
+            .filter(|&idx| idx > target)
+            .unwrap_or(target);
+        app.select_line(next_idx);
         app.shell.grid.scroll_to_active();
         let cnt_str = count.to_string();
         let mut msg = String::new();
@@ -922,8 +942,8 @@ fn apply_replace_all_dialog(app: &mut EditorApp) -> Result<(), AppError> {
 
 fn select_row_synced(app: &mut EditorApp, row: usize) {
     app.select_line(row);
-    app.shell.editbox.active_line = None;
-    app.transport.last_active_line = Some(row);
+    app.shell.editbox.invalidate_cache();
+    app.sync_transport_active_line_marker(Some(row));
     app.sync_audio_selection_from_active_line();
 }
 
@@ -1437,7 +1457,7 @@ pub(crate) fn execute_select_overlaps(app: &mut EditorApp) {
     if let Some(&first) = sel.first() {
         app.shell.doc.set_selection(Some(first), &sel);
         app.shell.grid.model.set_selection(Some(first), &sel);
-        app.shell.editbox.active_line = None;
+        app.shell.editbox.invalidate_cache();
         let msg = format_auto_count(
             app,
             "status-auto-overlaps-found",

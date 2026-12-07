@@ -1127,6 +1127,45 @@ impl VideoProvider for NativeVideo {
             let _ = self.handle.send(PlayerCmd::SetDeinterlaceMode(mode));
         }
     }
+
+    fn set_frame_cache_max_mb(&mut self, max_mb: u64) {
+        NativeVideo::set_frame_cache_max_mb(self, max_mb);
+    }
+
+    fn sample_pixel_uv_rgba(&self, frame: u32, u: f64, v: f64) -> Option<[u8; 4]> {
+        if !u.is_finite() || !v.is_finite() {
+            return None;
+        }
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|f| f.frame_index == frame as usize)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            if let Some((px, _, _)) = self.sample_current_uv_rgba(u as f32, v as f32) {
+                return Some(px);
+            }
+        }
+        let w = usize::try_from(self.width).ok()?;
+        let h = usize::try_from(self.height).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let px = usize::try_from((u.clamp(0.0, 0.999_999) * w as f64).floor() as i64)
+            .unwrap_or(w - 1)
+            .min(w - 1);
+        #[allow(clippy::cast_possible_truncation)]
+        let py = usize::try_from((v.clamp(0.0, 0.999_999) * h as f64).floor() as i64)
+            .unwrap_or(h - 1)
+            .min(h - 1);
+        let rgba = self
+            .frame_rgba(frame)
+            .or_else(|| self.raw_frame_rgba(frame))?;
+        let off = py.checked_mul(w)?.checked_add(px)?.checked_mul(4)?;
+        let slice = rgba.get(off..off + 4)?;
+        Some([slice[0], slice[1], slice[2], slice[3]])
+    }
     fn technical_details(&self) -> Option<VideoTechDetails> {
         let mut details = VideoTechDetails {
             decoder_name: "BestSource",
@@ -1224,6 +1263,7 @@ impl VideoProvider for NativeVideo {
             s.set_max_bytes(self.index_cache_max_mb.saturating_mul(1024 * 1024));
             s
         });
+        let cancel = Arc::clone(&self.scene_cancel);
         let source = media::CachedLumaSource::new(
             self.video_path.clone(),
             store,
@@ -1232,8 +1272,8 @@ impl VideoProvider for NativeVideo {
             self.height,
             self.frame_count,
         )
-        .with_cancel(Arc::clone(&self.scene_cancel));
-        Some(Box::new(NativeSceneSourceAdapter(source)))
+        .with_cancel(Arc::clone(&cancel));
+        Some(Box::new(NativeSceneSourceAdapter(source, cancel)))
     }
     fn raw_frame_source(&self) -> Option<Box<dyn app_core::media::RawFrameSource>> {
         if self.width == 0 || self.height == 0 || self.frame_count == 0 {
@@ -1299,7 +1339,7 @@ impl media::SceneFrameConsumer for AppCoreSceneConsumerAdapter {
     }
 }
 
-struct NativeSceneSourceAdapter(media::CachedLumaSource);
+struct NativeSceneSourceAdapter(media::CachedLumaSource, Arc<AtomicBool>);
 
 impl app_core::scene_detection::SceneFrameSource for NativeSceneSourceAdapter {
     fn frame_count(&self) -> u32 {
@@ -1316,6 +1356,10 @@ impl app_core::scene_detection::SceneFrameSource for NativeSceneSourceAdapter {
 
     fn read_luma_frame(&mut self, frame: u32, out_y8: &mut Vec<u8>) -> bool {
         media::SceneFrameSource::read_luma_frame(&mut self.0, frame, out_y8)
+    }
+
+    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.1))
     }
 }
 
@@ -1603,5 +1647,66 @@ mod tests {
         assert!(!cancel_flag.load(Ordering::Acquire));
         drop(provider);
         assert!(cancel_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn w14_video_provider_forwards_cache_budget_and_samples_pixel_uv() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        VideoProvider::set_frame_cache_max_mb(&mut provider, 96);
+        let mut nv12_planes = vec![235u8; 4 * 4];
+        nv12_planes.extend([128u8; 4 * 2]);
+        provider.latest = Some(ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 2,
+            pts_ms: 80,
+            source_pts: None,
+            exact: true,
+            width: 4,
+            height: 4,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(crate::video_player::ReadyYuv {
+                depth: 8,
+                strides: [4, 4],
+                color: render::yuv::Color {
+                    coefficients: [117_489, 138_438, 13_975, 34_925],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps {
+                    colorspace: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    ..media::VideoFrameProps::default()
+                },
+                hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+                deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(nv12_planes)),
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        });
+        assert!(
+            VideoProvider::frame_rgba(&provider, 2).is_none(),
+            "YUV hardware path has no CPU RGBA buffer"
+        );
+        let px = VideoProvider::sample_pixel_uv_rgba(&provider, 2, 0.25, 0.25)
+            .expect("VideoProvider::sample_pixel_uv_rgba must delegate YUV frames cleanly");
+        assert_eq!(px, [255, 255, 255, 255]);
     }
 }

@@ -74,6 +74,11 @@ pub trait SceneFrameSource: Send {
     /// Writes a tightly packed Y8 luma plane (`width * height` bytes) for `frame` into `out_y8`.
     /// Returns `false` if `frame` cannot be read.
     fn read_luma_frame(&mut self, frame: u32, out_y8: &mut Vec<u8>) -> bool;
+    /// Optional cancellation flag checked by the underlying decoder so `cancel()` aborts
+    /// blocking frame decodes immediately (`#89`).
+    fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
 }
 
 /// Incremental events emitted from background scene detection to the UI thread.
@@ -267,7 +272,7 @@ impl DetectorConsumer {
 impl SceneFrameConsumer for DetectorConsumer {
     fn on_downscaled_y8(
         &mut self,
-        _frame_index: u32,
+        frame_index: u32,
         y_plane: &[u8],
         width: usize,
         height: usize,
@@ -278,7 +283,7 @@ impl SceneFrameConsumer for DetectorConsumer {
         }
         match self
             .detector
-            .push_downscaled_frame(y_plane, width, height, stride)
+            .push_downscaled_frame_at(frame_index, y_plane, width, height, stride)
         {
             Ok(m) => self.handle_confirmed(m.confirmed_keyframe),
             Err(e) => {
@@ -290,7 +295,7 @@ impl SceneFrameConsumer for DetectorConsumer {
 
     fn on_y8(
         &mut self,
-        _frame_index: u32,
+        frame_index: u32,
         y_plane: &[u8],
         width: usize,
         height: usize,
@@ -299,7 +304,10 @@ impl SceneFrameConsumer for DetectorConsumer {
         if self.cancel.load(Ordering::Relaxed) {
             return false;
         }
-        match self.detector.push_frame(y_plane, width, height, stride) {
+        match self
+            .detector
+            .push_frame_at(frame_index, y_plane, width, height, stride)
+        {
             Ok(m) => self.handle_confirmed(m.confirmed_keyframe),
             Err(e) => {
                 let _ = self.tx.send(SceneDetectEvent::Error(e.to_string()));
@@ -310,7 +318,7 @@ impl SceneFrameConsumer for DetectorConsumer {
 
     fn on_y16(
         &mut self,
-        _frame_index: u32,
+        frame_index: u32,
         y_plane: &[u16],
         width: usize,
         height: usize,
@@ -320,10 +328,14 @@ impl SceneFrameConsumer for DetectorConsumer {
         if self.cancel.load(Ordering::Relaxed) {
             return false;
         }
-        match self
-            .detector
-            .push_frame_u16(y_plane, width, height, stride, bit_depth)
-        {
+        match self.detector.push_frame_u16_at(
+            frame_index,
+            y_plane,
+            width,
+            height,
+            stride,
+            bit_depth,
+        ) {
             Ok(m) => self.handle_confirmed(m.confirmed_keyframe),
             Err(e) => {
                 let _ = self.tx.send(SceneDetectEvent::Error(e.to_string()));
@@ -341,8 +353,10 @@ impl SceneFrameConsumer for DetectorConsumer {
             let batch = std::mem::take(&mut self.pending_batch);
             let _ = self.tx.send(SceneDetectEvent::Batch(batch));
         }
+        let had_gap = self.detector.gap_seen();
         let kfs = self.detector.finish().to_vec();
-        if let (Some(dir), Some(key)) = (self.cache_dir.as_deref(), self.cache_key.as_deref())
+        if !had_gap
+            && let (Some(dir), Some(key)) = (self.cache_dir.as_deref(), self.cache_key.as_deref())
             && !kfs.is_empty()
             && let Err(e) = save_cached_keyframes(dir, key, &kfs, self.fps)
         {
@@ -357,6 +371,7 @@ impl SceneFrameConsumer for DetectorConsumer {
 
 struct ActiveJob {
     cancel: Arc<AtomicBool>,
+    source_cancel: Option<Arc<AtomicBool>>,
     rx: mpsc::Receiver<SceneDetectEvent>,
     worker: Option<JoinHandle<()>>,
 }
@@ -366,6 +381,7 @@ pub struct SceneDetectController {
     cache_dir: Option<PathBuf>,
     activity_ns: Arc<AtomicU64>,
     active: Option<ActiveJob>,
+    retired_workers: Vec<JoinHandle<()>>,
     keyframes: Vec<u32>,
     completed: bool,
     from_cache: bool,
@@ -387,6 +403,7 @@ impl SceneDetectController {
             cache_dir,
             activity_ns: Arc::new(AtomicU64::new(0)),
             active: None,
+            retired_workers: Vec::new(),
             keyframes: Vec::new(),
             completed: false,
             from_cache: false,
@@ -451,11 +468,17 @@ impl SceneDetectController {
     pub fn cancel(&mut self) {
         if let Some(mut job) = self.active.take() {
             job.cancel.store(true, Ordering::Relaxed);
+            if let Some(src_c) = job.source_cancel.take() {
+                src_c.store(true, Ordering::Relaxed);
+            }
             drop(job.rx);
-            if let Some(handle) = job.worker.take()
-                && handle.is_finished()
-            {
-                let _ = handle.join();
+            self.retired_workers.retain(|h| !h.is_finished());
+            if let Some(handle) = job.worker.take() {
+                if handle.is_finished() {
+                    let _ = handle.join();
+                } else {
+                    self.retired_workers.push(handle);
+                }
             }
         }
         self.keyframes.clear();
@@ -494,7 +517,9 @@ impl SceneDetectController {
         cache_key: Option<String>,
         fps: Option<f64>,
     ) -> Box<dyn SceneFrameConsumer> {
+        let preserved_err = self.pending_error.take();
         self.cancel();
+        self.pending_error = preserved_err;
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let consumer = DetectorConsumer::new(
@@ -506,6 +531,7 @@ impl SceneDetectController {
         );
         self.active = Some(ActiveJob {
             cancel,
+            source_cancel: None,
             rx,
             worker: None,
         });
@@ -529,6 +555,7 @@ impl SceneDetectController {
         let cache_err = self.pending_error.take();
         self.cancel();
         self.pending_error = cache_err;
+        let source_cancel = source.cancel_flag();
         let (tx, rx) = mpsc::channel();
         let err_tx = tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -549,12 +576,14 @@ impl SceneDetectController {
                 .as_ref()
                 .is_some_and(|lock| lock.other_live_pid().is_some());
 
+            let tx_err = tx.clone();
             let mut consumer =
                 DetectorConsumer::new(tx, Arc::clone(&cancel_worker), cache_dir, key_worker, fps);
             let total = source.frame_count();
             let w = source.width();
             let h = source.height();
             let mut luma = Vec::with_capacity(w.saturating_mul(h));
+            let mut decoded_ok = 0u32;
 
             for f in 0..total {
                 if cancel_worker.load(Ordering::Relaxed) {
@@ -570,15 +599,23 @@ impl SceneDetectController {
                     thread::yield_now();
                 }
                 if !source.read_luma_frame(f, &mut luma) {
+                    if !cancel_worker.load(Ordering::Relaxed) {
+                        let _ = tx_err.send(SceneDetectEvent::Error(format!(
+                            "Scene detection stopped at frame {f} of {total}"
+                        )));
+                    }
                     break;
                 }
                 if !consumer.on_y8(f, &luma, w, h, w) {
                     return;
                 }
+                decoded_ok += 1;
             }
             // Release lock before emitting Finished so poll() does not race with lock cleanup.
             drop(boost_lock);
-            consumer.finish();
+            if !cancel_worker.load(Ordering::Relaxed) && decoded_ok == total {
+                consumer.finish();
+            }
         }) {
             Ok(handle) => Some(handle),
             Err(err) => {
@@ -589,7 +626,12 @@ impl SceneDetectController {
             }
         };
 
-        self.active = Some(ActiveJob { cancel, rx, worker });
+        self.active = Some(ActiveJob {
+            cancel,
+            source_cancel,
+            rx,
+            worker,
+        });
         self.active_key = cache_key;
         false
     }
@@ -653,6 +695,9 @@ impl SceneDetectController {
 impl Drop for SceneDetectController {
     fn drop(&mut self) {
         self.cancel();
+        for h in self.retired_workers.drain(..) {
+            let _ = h.join();
+        }
     }
 }
 
@@ -738,5 +783,121 @@ impl SipHash24 {
         self.sip_round();
         self.sip_round();
         self.v0 ^ self.v1 ^ self.v2 ^ self.v3
+    }
+}
+
+#[cfg(test)]
+mod w14_6b_unit_tests {
+    use super::*;
+
+    struct MockCancelableSource {
+        frames: u32,
+        fail_at: u32,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl SceneFrameSource for MockCancelableSource {
+        fn frame_count(&self) -> u32 {
+            self.frames
+        }
+        fn width(&self) -> usize {
+            16
+        }
+        fn height(&self) -> usize {
+            16
+        }
+        fn read_luma_frame(&mut self, frame: u32, out_y8: &mut Vec<u8>) -> bool {
+            if frame >= self.fail_at {
+                return false;
+            }
+            out_y8.clear();
+            out_y8.resize(16 * 16, if frame.is_multiple_of(2) { 16 } else { 235 });
+            true
+        }
+        fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+            Some(Arc::clone(&self.cancel))
+        }
+    }
+
+    #[test]
+    fn w14_detector_consumer_gap_seen_refuses_scenekf_cache_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let key = "gap_refuse_key".to_owned();
+        let mut consumer = DetectorConsumer::new(
+            tx,
+            cancel,
+            Some(dir.path().to_path_buf()),
+            Some(key.clone()),
+            Some(24.0),
+        );
+        let black = vec![16u8; 32 * 32];
+        let white = vec![235u8; 32 * 32];
+        assert!(consumer.on_y8(0, &black, 32, 32, 32));
+        // Skip frame 1 so detector records gap_seen() == true.
+        assert!(consumer.on_y8(2, &white, 32, 32, 32));
+        assert!(consumer.on_y8(3, &black, 32, 32, 32));
+        assert!(consumer.detector.gap_seen());
+        consumer.finish();
+        assert!(
+            !cache_file_path(dir.path(), &key).exists(),
+            ".scenekf must NOT be written when frames were dropped/skipped"
+        );
+    }
+
+    #[test]
+    fn w14_scene_detect_cancel_triggers_source_cancel_and_eof_skips_finish() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut ctrl = SceneDetectController::new(Some(dir.path().to_path_buf()));
+        ctrl.pending_error = Some("prior error".to_owned());
+        let _verifier = ctrl.prepare_verifier_consumer(Some("verif_key".to_owned()), Some(24.0));
+        assert_eq!(
+            ctrl.pending_error.as_deref(),
+            Some("prior error"),
+            "prepare_verifier_consumer must preserve pending_error across cancel"
+        );
+
+        let src = Box::new(MockCancelableSource {
+            frames: 10,
+            fail_at: 3,
+            cancel: Arc::clone(&cancel_flag),
+        });
+        assert!(!ctrl.start_with_source(src, Some("eof_key".to_owned()), Some(24.0)));
+        assert_eq!(ctrl.pending_error.as_deref(), Some("prior error"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut seen_eof_err = None;
+        while std::time::Instant::now() < deadline {
+            let (done, err) = ctrl.poll();
+            if let Some(e) = err
+                && e.contains("stopped at frame 3 of 10")
+            {
+                seen_eof_err = Some(e);
+            }
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(seen_eof_err.is_some(), "premature EOF must emit error");
+        assert!(
+            !cache_file_path(dir.path(), "eof_key").exists(),
+            "incomplete decode must never finish/write .scenekf"
+        );
+
+        let flag2 = Arc::new(AtomicBool::new(false));
+        let slow_src = Box::new(MockCancelableSource {
+            frames: 100_000,
+            fail_at: 100_000,
+            cancel: Arc::clone(&flag2),
+        });
+        ctrl.start_with_source(slow_src, None, Some(24.0));
+        ctrl.cancel();
+        assert!(
+            flag2.load(Ordering::Acquire),
+            "SceneDetectController::cancel must trigger source.cancel_flag()"
+        );
     }
 }

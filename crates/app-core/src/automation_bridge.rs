@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ass_core::{EditCommand, EventsSection, KeyValueEntry, ScriptFile};
+use ass_core::{AssEvent, EditCommand, EventsSection, KeyValueEntry, ScriptFile};
 use automation4::{
     AutomationHost, AutomationPathContext, AutomationSandboxPolicy, AutomationScriptInfo,
     AutomationVideoContext, MacroLogEntry, MacroLogLevel, MacroOutcome, MacroRunContext,
@@ -28,6 +29,7 @@ pub struct AutomationState {
     pub initialized: bool,
     pub active_session: Option<MacroSession>,
     pub last_validation_key: Option<(u64, Option<usize>, u64)>,
+    cached_script: Option<(u64, u64, Arc<ScriptFile>)>,
     config_fingerprint: Option<(Vec<String>, Vec<String>)>,
 }
 
@@ -43,6 +45,7 @@ impl AutomationState {
         if self.config_fingerprint.as_ref() != Some(&fp) {
             self.initialized = false;
             self.last_validation_key = None;
+            self.cached_script = None;
         }
     }
 }
@@ -171,16 +174,26 @@ pub fn sync_ui_state(app: &mut EditorApp) {
 /// Called strictly on frames where the Automation menu popup is open (`lazy init + cached validation`).
 pub fn on_automation_menu_open(app: &mut EditorApp) {
     ensure_loaded(app);
+    let commit_id = app.shell.doc.commit_id();
+    let instance_id = app.shell.doc.instance_id();
     let key = (
-        app.shell.doc.commit_id(),
+        commit_id,
         app.shell.doc.active_line(),
         hash_selection(app.shell.doc.selection()),
     );
     if app.automation.last_validation_key == Some(key) {
         return;
     }
-    let flags = app.automation.host.validate_all_macros(
-        app.shell.doc.script(),
+    let script_arc = match &app.automation.cached_script {
+        Some((inst, cid, arc)) if *inst == instance_id && *cid == commit_id => Arc::clone(arc),
+        _ => {
+            let arc = Arc::new(app.shell.doc.script().clone());
+            app.automation.cached_script = Some((instance_id, commit_id, Arc::clone(&arc)));
+            arc
+        }
+    };
+    let flags = app.automation.host.validate_all_macros_shared(
+        script_arc,
         app.shell.doc.selection(),
         app.shell.doc.active_line(),
     );
@@ -203,6 +216,8 @@ pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool,
         }
         "automation/reload" => {
             app.automation.initialized = false;
+            app.automation.last_validation_key = None;
+            app.automation.cached_script = None;
             ensure_loaded(app);
             let count_s = app.automation.host.scripts().len().to_string();
             let mut msg = String::new();
@@ -445,7 +460,7 @@ fn apply_macro_outcome(app: &mut EditorApp, outcome: MacroOutcome) -> Result<(),
         app.shell.doc.set_selection(active, &sel);
         app.shell.grid.model.set_selection(active, &sel);
         if did_full_sync {
-            app.shell.editbox.active_line = None;
+            app.shell.editbox.invalidate_cache();
             app.sync_audio_selection_from_active_line();
         } else {
             app.sync_ui_from_doc();
@@ -579,9 +594,24 @@ fn diff_events(
 ) {
     let b_events: Vec<_> = before.events().collect();
     let a_events: Vec<_> = after.events().collect();
-    let common = b_events.len().min(a_events.len());
+    let b_len = b_events.len();
+    let a_len = a_events.len();
+    let mut prefix = 0usize;
+    while prefix < b_len && prefix < a_len && b_events[prefix] == a_events[prefix] {
+        prefix += 1;
+    }
+    let mut b_end = b_len;
+    let mut a_end = a_len;
+    while b_end > prefix && a_end > prefix && b_events[b_end - 1] == a_events[a_end - 1] {
+        b_end -= 1;
+        a_end -= 1;
+    }
+    let b_mid = b_end - prefix;
+    let a_mid = a_end - prefix;
+    let common_mid = b_mid.min(a_mid);
 
-    for i in 0..common {
+    for offset in 0..common_mid {
+        let i = prefix + offset;
         let old = b_events[i];
         let new = a_events[i];
         if old != new {
@@ -610,20 +640,18 @@ fn diff_events(
             });
         }
     }
-    if a_events.len() < b_events.len() {
-        let items: Vec<_> = (a_events.len()..b_events.len())
+    if b_mid > a_mid {
+        let items: Vec<_> = (prefix + common_mid..b_end)
             .map(|i| (i, b_events[i].clone()))
             .collect();
         cmds.push(EditCommand::DeleteEvents(items));
         *commit_type = commit_type.union(CommitType::ORDER);
-    } else if a_events.len() > b_events.len() {
-        for (i, ev) in a_events.iter().enumerate().skip(b_events.len()) {
-            cmds.push(EditCommand::InsertEvent {
-                index: i,
-                event: (*ev).clone(),
-            });
-            *commit_type = commit_type.union(CommitType::ORDER);
-        }
+    } else if a_mid > b_mid {
+        let items: Vec<(usize, AssEvent)> = (prefix + common_mid..a_end)
+            .map(|i| (i, a_events[i].clone()))
+            .collect();
+        cmds.push(EditCommand::InsertEvents(items));
+        *commit_type = commit_type.union(CommitType::ORDER);
     }
 }
 
@@ -724,4 +752,93 @@ fn hash_selection(sel: &[usize]) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+#[cfg(test)]
+mod w14_6b_unit_tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime, parse_ass};
+    use std::fmt::Write as _;
+
+    #[test]
+    fn w14_on_automation_menu_open_caches_arc_script_across_selection_changes() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,One\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Two\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        on_automation_menu_open(&mut app);
+        let ptr1 = Arc::as_ptr(
+            &app.automation
+                .cached_script
+                .as_ref()
+                .expect("cached script after first open")
+                .2,
+        );
+
+        app.shell.doc.set_selection(Some(1), &[1]);
+        on_automation_menu_open(&mut app);
+        let ptr2 = Arc::as_ptr(&app.automation.cached_script.as_ref().expect("cached 2").2);
+        assert_eq!(
+            ptr1, ptr2,
+            "unchanged doc commit_id must reuse cached Arc<ScriptFile> across selection validation"
+        );
+
+        app.commit_and_sync(
+            "edit",
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "One".to_owned(),
+                after: "One!".to_owned(),
+            },
+            CommitType::TEXT,
+        )
+        .expect("commit");
+        on_automation_menu_open(&mut app);
+        let (inst3, cid3, _) = app.automation.cached_script.as_ref().expect("cached 3");
+        assert_eq!(*inst3, app.shell.doc.instance_id());
+        assert_eq!(*cid3, app.shell.doc.commit_id());
+    }
+
+    #[test]
+    fn w14_diff_events_trims_matching_prefix_and_suffix() {
+        let mut raw = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        for i in 0..200 {
+            let _ = writeln!(
+                raw,
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line {i}"
+            );
+        }
+        let before = parse_ass(&raw).value;
+        let mut after = before.clone();
+        if let Some(ev) = after
+            .events_section_mut()
+            .and_then(|s| s.get_event_mut(100))
+        {
+            ev.set_text("Line 100 modified".to_owned());
+        }
+        after
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(200),
+                AssTime::from_cs(300),
+                "Appended".to_owned(),
+            ));
+
+        let mut cmds = Vec::new();
+        let mut ct = CommitType::NONE;
+        diff_events(&before, &after, &mut cmds, &mut ct);
+        assert_eq!(
+            cmds.len(),
+            2,
+            "expected only 1 ModifyEvent + 1 InsertEvents, got {cmds:?}"
+        );
+        assert!(matches!(
+            cmds[0],
+            EditCommand::ModifyEvent { index: 100, .. }
+        ));
+        assert!(
+            matches!(cmds[1], EditCommand::InsertEvents(ref v) if v.len() == 1 && v[0].0 == 200)
+        );
+        assert!(ct.contains(CommitType::TEXT) && ct.contains(CommitType::ORDER));
+    }
 }

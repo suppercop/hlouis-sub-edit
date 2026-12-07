@@ -46,6 +46,7 @@ impl EditorApp {
         self.shell.settings.validate_and_clamp();
         self.apply_settings_to_shell();
         self.shell.commands.apply_aegisub_hotkeys(&imported.hotkeys);
+        self.sync_custom_hotkeys_into_settings();
 
         // Sync grid Layer column + audio spectrum + layout directly to live shell widgets.
         self.shell.grid.model.columns.layer = self.shell.settings.interface.show_col_layer;

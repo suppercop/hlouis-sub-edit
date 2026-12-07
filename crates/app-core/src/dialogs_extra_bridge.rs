@@ -166,7 +166,8 @@ pub struct FontFileProviderBridge<'a>(pub &'a dyn crate::media::FontProvider);
 
 impl fonts::FontProvider for FontFileProviderBridge<'_> {
     fn has_font(&self, spec: &fonts::FontSpec) -> bool {
-        self.0.has_font(&spec.family)
+        self.0
+            .has_font_styled(&spec.family, spec.weight, spec.italic)
     }
 
     fn missing_glyphs(&self, spec: &fonts::FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
@@ -418,21 +419,21 @@ fn load_with_stamp(
             parsed
         };
         app.shell.doc = DocumentController::new(script);
+        app.on_new_subtitle_doc_loaded();
         app.transport.invalidate();
         app.visual_drag.invalidate();
         app.shell.video.overlay.pending_events.clear();
         app.spell_sync.reset_keys();
-        app.autosave_enqueued_commit = None;
         app.close_confirmed = false;
         app.stage1_tracker.reset_lines();
         app.pending_reconcile = None;
-        app.release_session_lock();
         app.current_path = None;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("imported");
         app.shell.script_name = format!("{stem}.ass");
+        app.acquire_session_lock_inner(false);
         app.sync_ui_from_doc();
         return Ok(());
     }
@@ -454,11 +455,11 @@ fn load_with_stamp(
     let mut document = DocumentController::new(script);
     document.associate_open_file(path, stamp);
     app.shell.doc = document;
+    app.on_new_subtitle_doc_loaded();
     app.transport.invalidate();
     app.visual_drag.invalidate();
     app.shell.video.overlay.pending_events.clear();
     app.spell_sync.reset_keys();
-    app.autosave_enqueued_commit = None;
     app.close_confirmed = false;
     app.stage1_tracker.reset_lines();
     app.pending_reconcile = None;

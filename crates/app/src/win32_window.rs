@@ -41,6 +41,33 @@ pub struct FastPlayTargetConfig {
     pub end_ms: u64,
 }
 
+/// Maps a Win32 (`wparam`, `lparam`) keystroke to our platform-neutral numpad key tag
+/// (`300..=309` = Numpad0..9, `310` = `NumpadEnter`, `311..=315` = Add/Sub/Mul/Div/Decimal)
+/// before egui collapses them into main `Num0..9`/`Enter` (`#61-app`).
+#[must_use]
+pub const fn classify_win32_numpad_key(wparam: usize, lparam: isize) -> Option<u16> {
+    const VK_RETURN: usize = 0x0D;
+    const VK_NUMPAD0: usize = 0x60;
+    const VK_NUMPAD9: usize = 0x69;
+    const VK_MULTIPLY: usize = 0x6A;
+    const VK_ADD: usize = 0x6B;
+    const VK_SUBTRACT: usize = 0x6D;
+    const VK_DECIMAL: usize = 0x6E;
+    const VK_DIVIDE: usize = 0x6F;
+    const KF_EXTENDED_MASK: isize = 1 << 24;
+    #[allow(clippy::cast_possible_truncation)]
+    match wparam {
+        VK_NUMPAD0..=VK_NUMPAD9 => Some(300 + (wparam - VK_NUMPAD0) as u16),
+        VK_RETURN if (lparam & KF_EXTENDED_MASK) != 0 => Some(310),
+        VK_ADD => Some(311),
+        VK_SUBTRACT => Some(312),
+        VK_MULTIPLY => Some(313),
+        VK_DIVIDE => Some(314),
+        VK_DECIMAL => Some(315),
+        _ => None,
+    }
+}
+
 /// Converts a logical `egui::Rect` into client-space physical pixels at `pixels_per_point`.
 #[must_use]
 #[allow(clippy::cast_possible_truncation)]
@@ -451,8 +478,14 @@ mod native {
     const WM_NCLBUTTONUP: u32 = 0x00A2;
     const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
     const WM_NCRBUTTONDOWN: u32 = 0x00A4;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_SYSCOMMAND: u32 = 0x0112;
     const WM_LBUTTONDOWN: u32 = 0x0201;
+
+    const VK_SHIFT: i32 = 0x10;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_MENU: i32 = 0x12;
 
     const HTSYSMENU: isize = 3;
     const HTMINBUTTON: isize = 8;
@@ -498,6 +531,19 @@ mod native {
     static MODAL_CAPTION_BLOCKED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_ENABLED: AtomicBool = AtomicBool::new(false);
     static FAST_PLAY_SLOT: OnceLock<Mutex<FastPlaySlot>> = OnceLock::new();
+    static NUMPAD_CHORDS: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+
+    fn numpad_chords_slot() -> &'static Mutex<Vec<u32>> {
+        NUMPAD_CHORDS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// Drains packed `(mods << 16) | numpad_tag` chords captured from Win32 keystrokes (`#61-app`).
+    #[must_use]
+    pub fn drain_win32_numpad_chords() -> Vec<u32> {
+        numpad_chords_slot()
+            .lock()
+            .map_or_else(|_| Vec::new(), |mut g| std::mem::take(&mut *g))
+    }
 
     #[derive(Default)]
     struct FastPlaySlot {
@@ -657,6 +703,7 @@ mod native {
         fn GetSystemMenu(hwnd: isize, b_revert: i32) -> isize;
         fn EnableMenuItem(hmenu: isize, u_id_enable_item: u32, u_enable: u32) -> i32;
         fn DrawMenuBar(hwnd: isize) -> i32;
+        fn GetKeyState(n_virt_key: i32) -> i16;
         fn MessageBoxW(
             hwnd: isize,
             lp_text: *const u16,
@@ -1498,6 +1545,24 @@ mod native {
             return hit;
         } else if msg == WM_LBUTTONDOWN {
             handle_fast_play_lbuttondown(lparam);
+        } else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+            && let Some(code) = super::classify_win32_numpad_key(wparam, lparam)
+        {
+            // SAFETY: `GetKeyState` safely queries the current thread's modifier state.
+            let (ctrl, shift, alt) = unsafe {
+                (
+                    (GetKeyState(VK_CONTROL).cast_unsigned() & 0x8000) != 0,
+                    (GetKeyState(VK_SHIFT).cast_unsigned() & 0x8000) != 0,
+                    (GetKeyState(VK_MENU).cast_unsigned() & 0x8000) != 0,
+                )
+            };
+            let mods = u32::from(ctrl) | (u32::from(shift) << 1) | (u32::from(alt) << 2);
+            let packed = (mods << 16) | u32::from(code);
+            if let Ok(mut guard) = numpad_chords_slot().lock()
+                && guard.len() < 64
+            {
+                guard.push(packed);
+            }
         } else if MODAL_CAPTION_BLOCKED.load(Ordering::Acquire) {
             match msg {
                 WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN =>
@@ -1978,11 +2043,11 @@ mod native {
 #[cfg(windows)]
 pub use native::{
     all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
-    capture_window_physical_geometry, find_detached_video_hwnd, find_main_hwnd,
-    harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
-    minimize_window, primary_work_area, remove_caption_subclass, set_fast_play_control,
-    show_crash_recovery_message_box, sync_fast_play_target, sync_modal_caption_state,
-    toggle_maximize_restore, window_dpi_scale,
+    capture_window_physical_geometry, drain_win32_numpad_chords, find_detached_video_hwnd,
+    find_main_hwnd, harden_dll_search_order, install_caption_subclass, is_window_iconic,
+    is_window_maximized, minimize_window, primary_work_area, remove_caption_subclass,
+    set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
+    sync_modal_caption_state, toggle_maximize_restore, window_dpi_scale,
 };
 
 #[cfg(not(windows))]
@@ -2079,16 +2144,22 @@ mod stub {
 
     /// No-op on non-Windows hosts.
     pub const fn sync_modal_caption_state(_hwnd: isize, _blocked: bool, _is_dark: bool) {}
+
+    /// No-op on non-Windows hosts (`#61-app`).
+    #[must_use]
+    pub const fn drain_win32_numpad_chords() -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 #[cfg(not(windows))]
 pub use stub::{
     all_monitor_work_areas, apply_initial_window_placement, attach_parent_console_if_present,
-    capture_window_physical_geometry, find_detached_video_hwnd, find_main_hwnd,
-    harden_dll_search_order, install_caption_subclass, is_window_iconic, is_window_maximized,
-    minimize_window, primary_work_area, remove_caption_subclass, set_fast_play_control,
-    show_crash_recovery_message_box, sync_fast_play_target, sync_modal_caption_state,
-    toggle_maximize_restore, window_dpi_scale,
+    capture_window_physical_geometry, drain_win32_numpad_chords, find_detached_video_hwnd,
+    find_main_hwnd, harden_dll_search_order, install_caption_subclass, is_window_iconic,
+    is_window_maximized, minimize_window, primary_work_area, remove_caption_subclass,
+    set_fast_play_control, show_crash_recovery_message_box, sync_fast_play_target,
+    sync_modal_caption_state, toggle_maximize_restore, window_dpi_scale,
 };
 
 #[cfg(test)]
@@ -2652,5 +2723,25 @@ mod tests {
         assert!(manifest.contains("asInvoker"));
 
         native::run_nested_subclass_and_height_tests();
+    }
+
+    #[test]
+    fn w14_numpad_classify_and_drain_preserves_vk_numpad_and_extended_enter() {
+        for digit in 0..=9usize {
+            assert_eq!(
+                classify_win32_numpad_key(0x60 + digit, 0),
+                Some(300 + u16::try_from(digit).expect("digit"))
+            );
+        }
+        assert_eq!(classify_win32_numpad_key(0x6B, 0), Some(311)); // VK_ADD
+        assert_eq!(classify_win32_numpad_key(0x6D, 0), Some(312)); // VK_SUBTRACT
+        assert_eq!(classify_win32_numpad_key(0x6A, 0), Some(313)); // VK_MULTIPLY
+        assert_eq!(classify_win32_numpad_key(0x6F, 0), Some(314)); // VK_DIVIDE
+        assert_eq!(classify_win32_numpad_key(0x6E, 0), Some(315)); // VK_DECIMAL
+        // Extended Enter (lparam bit 24) => Numpad Enter (310); standard Enter => None.
+        assert_eq!(classify_win32_numpad_key(0x0D, 1 << 24), Some(310));
+        assert_eq!(classify_win32_numpad_key(0x0D, 0), None);
+        assert_eq!(classify_win32_numpad_key(usize::from(b'A'), 0), None);
+        let _ = drain_win32_numpad_chords();
     }
 }

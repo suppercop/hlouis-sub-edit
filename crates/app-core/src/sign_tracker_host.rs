@@ -38,10 +38,33 @@ pub(crate) struct SignTrackJobOutcome {
 #[derive(Default)]
 pub(crate) struct SignTrackerHostState {
     pub(crate) active_job: Option<SignTrackerJob>,
+    pub(crate) retired_handles: Vec<JoinHandle<()>>,
     pub(crate) forward_session: Option<SignTrackerSession>,
     pub(crate) anchor_frame: u32,
     pub(crate) anchor_rgba: Option<(Vec<u8>, u32, u32)>,
     pub(crate) frame_times_ms: Vec<(u32, i64, i64)>,
+}
+
+impl Drop for SignTrackerHostState {
+    fn drop(&mut self) {
+        if let Some(mut job) = self.active_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            if let Some(h) = job.join_handle.take() {
+                let _ = h.join();
+            }
+        }
+        for h in self.retired_handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn retire_tracker_job(state: &mut SignTrackerHostState, mut prev: SignTrackerJob) {
+    prev.cancel.store(true, Ordering::Relaxed);
+    state.retired_handles.retain(|h| !h.is_finished());
+    if let Some(h) = prev.join_handle.take() {
+        state.retired_handles.push(h);
+    }
 }
 
 #[inline]
@@ -325,7 +348,7 @@ pub(crate) fn sync_motion_tracker_on_open(app: &mut EditorApp) {
 /// Clears transient tracking results and cancels any active background tracker job when video changes.
 pub(crate) fn reset_for_video_change(app: &mut EditorApp) {
     if let Some(prev) = app.sign_tracker.active_job.take() {
-        prev.cancel.store(true, Ordering::Relaxed);
+        retire_tracker_job(&mut app.sign_tracker, prev);
     }
     app.sign_tracker.forward_session = None;
     app.sign_tracker.anchor_frame = 0;
@@ -385,7 +408,7 @@ pub(crate) fn estimate_blur_for_app(app: &mut EditorApp) -> Result<(), AppError>
 
 pub(crate) fn start_sign_tracker_job(app: &mut EditorApp) -> Result<(), AppError> {
     if let Some(prev) = app.sign_tracker.active_job.take() {
-        prev.cancel.store(true, Ordering::Relaxed);
+        retire_tracker_job(&mut app.sign_tracker, prev);
     }
     if app.shell.playback.is_none() || app.video.width() == 0 || app.video.height() == 0 {
         return Err(AppError::Media("Load a video before tracking.".to_owned()));
@@ -499,9 +522,15 @@ fn run_tracker_worker(
     progress: &AtomicU32,
     cancel: &AtomicBool,
 ) -> Result<SignTrackJobOutcome, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Tracking cancelled.".to_owned());
+    }
     let mut anchor_rgba = Vec::new();
     if !src.read_raw_rgba_frame(anchor, &mut anchor_rgba) {
         return Err(format!("Failed to decode anchor frame {anchor}"));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Tracking cancelled.".to_owned());
     }
     let verify_pixels = rectify_quad_rgba(&anchor_rgba, w, h, anchor_quad, 160, 64);
     let mut forward_session =
@@ -560,7 +589,9 @@ pub(crate) fn poll_sign_tracker_job(app: &mut EditorApp, ctx: Option<&egui::Cont
     match job.rx.try_recv() {
         Ok(res) => {
             let cancelled = job.cancel.load(Ordering::Relaxed);
-            app.sign_tracker.active_job = None;
+            if let Some(prev) = app.sign_tracker.active_job.take() {
+                retire_tracker_job(&mut app.sign_tracker, prev);
+            }
             if cancelled {
                 app.shell.dialogs.motion_tracker.tracking_active = false;
                 app.shell.dialogs.motion_tracker.status_msg =
@@ -575,7 +606,9 @@ pub(crate) fn poll_sign_tracker_job(app: &mut EditorApp, ctx: Option<&egui::Cont
             }
         }
         Err(mpsc::TryRecvError::Disconnected) => {
-            app.sign_tracker.active_job = None;
+            if let Some(prev) = app.sign_tracker.active_job.take() {
+                retire_tracker_job(&mut app.sign_tracker, prev);
+            }
             app.shell.dialogs.motion_tracker.tracking_active = false;
             app.shell.dialogs.motion_tracker.status_msg =
                 Some("Sign tracker worker exited unexpectedly.".to_owned());
@@ -828,24 +861,15 @@ pub(crate) fn apply_motion_data_cmd(app: &mut EditorApp) -> Result<(), AppError>
     let parsed =
         parse_motion_data(&mt.paste_text, fps, origin, start_time_ms).map_err(AppError::Edit)?;
 
-    let min_f = parsed
-        .keyframes
-        .iter()
-        .map(|k| k.frame)
-        .min()
-        .unwrap_or(origin);
-    let max_f = parsed
-        .keyframes
-        .iter()
-        .map(|k| k.frame)
-        .max()
-        .unwrap_or(origin);
-    let mut frame_times_ms = Vec::with_capacity((max_f.saturating_sub(min_f) + 1) as usize);
-    for f in min_f..=max_f {
+    let mut sorted_frames: Vec<u32> = parsed.keyframes.iter().map(|k| k.frame).collect();
+    sorted_frames.sort_unstable();
+    sorted_frames.dedup();
+    let mut frame_times_ms = Vec::with_capacity(sorted_frames.len());
+    for f in sorted_frames {
         let st = tc.frame_to_time_ms(f, TimeType::Exact);
         let en = tc
             .frame_to_time_ms(f.saturating_add(1), TimeType::Exact)
-            .max(st + 1);
+            .max(st.saturating_add(1));
         frame_times_ms.push((f, st, en));
     }
 
@@ -903,5 +927,76 @@ fn effective_video_fps_for_tracker(app: &EditorApp) -> f64 {
         let d = (tc.frame_to_time_ms(1, TimeType::Exact) - tc.frame_to_time_ms(0, TimeType::Exact))
             .max(1) as f64;
         1_000.0 / d
+    }
+}
+
+#[cfg(test)]
+mod w14_6b_unit_tests {
+    use super::*;
+    use ass_core::parse_ass;
+
+    #[test]
+    fn w14_sparse_frame_times_with_one_billion_frame_gap_completes_instantly() {
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,Sign\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.shell.dialogs.motion_tracker.start_frame = 0;
+        app.shell.dialogs.motion_tracker.paste_text = concat!(
+            "Adobe After Effects 8.0 Keyframe Data\n\n",
+            "\tUnits Per Second\t24\n",
+            "\tSource Width\t1920\n",
+            "\tSource Height\t1080\n",
+            "\tSource Pixel Aspect Ratio\t1\n",
+            "\tComp Pixel Aspect Ratio\t1\n\n",
+            "Transform\tPosition\n",
+            "\tFrame\tX pixels\tY pixels\tZ pixels\n",
+            "\t0\t100\t200\t0\n",
+            "\t1000000000\t300\t400\t0\n\n",
+            "End of Keyframe Data\n"
+        )
+        .to_owned();
+
+        let t0 = std::time::Instant::now();
+        apply_motion_data_cmd(&mut app)
+            .expect("sparse 1B frame gap must apply quickly without OOM");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "apply_motion_data_cmd must not iterate min_f..=max_f over 1B gap"
+        );
+        assert!(app.shell.doc.script().events().count() >= 1);
+    }
+
+    #[test]
+    fn w14_reset_for_video_change_retires_active_job_and_joins_on_drop() {
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&flag);
+        let done_signal = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done_signal);
+        let handle = std::thread::spawn(move || {
+            while !flag_bg.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            done_bg.store(true, Ordering::Release);
+        });
+        let (_tx, rx) = mpsc::channel();
+        app.sign_tracker.active_job = Some(SignTrackerJob {
+            progress_done: Arc::new(AtomicU32::new(0)),
+            total: 10,
+            cancel: Arc::clone(&flag),
+            rx,
+            join_handle: Some(handle),
+        });
+
+        reset_for_video_change(&mut app);
+        assert!(app.sign_tracker.active_job.is_none());
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(app.sign_tracker.retired_handles.len(), 1);
+
+        drop(app);
+        assert!(
+            done_signal.load(Ordering::Acquire),
+            "Drop for SignTrackerHostState must join retired handles cleanly"
+        );
     }
 }

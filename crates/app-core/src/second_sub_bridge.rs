@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use ui_editbox::SecondSubPanelAction;
 
 const SETTINGS_KEY: &str = "second_sub_per_file";
+const MAX_SECOND_SUB_PER_FILE: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 struct PerFileSecondSubPrefs {
@@ -97,7 +98,13 @@ pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
             "show_column".to_owned(),
             serde_json::Value::Bool(app.shell.grid.is_column_shown(ui_grid::GridColumn::Second)),
         );
-        map.insert(key, serde_json::Value::Object(rec));
+        map.insert(key.clone(), serde_json::Value::Object(rec));
+        while map.len() > MAX_SECOND_SUB_PER_FILE {
+            let Some(evict) = map.keys().find(|k| *k != &key).cloned() else {
+                break;
+            };
+            map.remove(&evict);
+        }
     } else {
         map.remove(&key);
     }
@@ -105,6 +112,13 @@ pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
 
 /// Restores remembered second-subtitle settings for `main_path` (if any exist on disk).
 pub(crate) fn restore_per_file_prefs(app: &mut EditorApp, main_path: &Path) {
+    if app
+        .second_sub
+        .as_ref()
+        .is_some_and(SecondSubController::has_unsaved_changes)
+    {
+        return;
+    }
     let Some(prefs) = read_per_file_prefs(app, main_path) else {
         return;
     };
@@ -176,6 +190,9 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
 
     // Keep grid line filter and main-script classification synced (0 allocs when unchanged).
     sec.set_active_line_filter(app.shell.grid.model.line_filter());
+    app.shell
+        .grid
+        .ensure_line_class_fresh(app.shell.doc.script());
     let main_cls = app.shell.grid.model.line_class_index();
     if sec.second_class_index().is_some()
         && main_cls.len()
@@ -203,17 +220,13 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
         app.shell.style_manager.target_second_sub = false;
     }
 
-    // Mode B waveform markers (hidden in Mode A and hidden when karaoke mode is on).
+    // Clear second_sub_range_sync_key when second_sub disappears; when unchanged on active drag,
+    // leave existing matched range untouched (including `None` on unmatched lines).
     if editable && !karaoke_on {
         sec.sync_index();
         let active_main = app.shell.doc.active_line();
         let sync_key = (active_main, app.shell.doc.revision(), sec.doc.revision());
-        // Refresh markers whenever selection or either document changed (including clearing to
-        // `None` on unmatched lines), while preserving live drag preview during an active drag
-        // on the same unchanged line.
-        if app.second_sub_range_sync_key != Some(sync_key)
-            || app.shell.audio.second_sub_range_ms.is_none()
-        {
+        if app.second_sub_range_sync_key != Some(sync_key) {
             let matched_range = active_main.and_then(|row| {
                 let main_ev = app.shell.doc.script().events_section()?.get_event(row)?;
                 let hit = sec.best_match_for_main_event(row, main_ev)?;
@@ -371,11 +384,60 @@ pub(crate) fn process_post_show(app: &mut EditorApp) {
     // 7. Re-sync second subtitle matcher after Main styles changed (`E-12`).
     if app.shell.second_sub_ui.styles_need_second_sync {
         app.shell.second_sub_ui.styles_need_second_sync = false;
+        app.shell
+            .grid
+            .ensure_line_class_fresh(app.shell.doc.script());
         if let Some(ref mut sec) = app.second_sub {
             sec.sync_index();
             sec.sync_main_classes_from(app.shell.grid.model.line_class_index());
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingSecondSubAction {
+    Close,
+    OpenFile,
+    OpenFromVideo,
+}
+
+pub(crate) fn open_second_sub_via_picker(app: &mut EditorApp) -> Result<(), AppError> {
+    if let Some(ref mut dialogs) = app.file_dialogs {
+        if let Some(path) = dialogs.pick_file(crate::media::PickKind::Subtitles) {
+            app.open_second_subtitle(&path)?;
+        }
+    } else {
+        app.notify_status("Open Second Subtitle requires a file dialog or path");
+    }
+    Ok(())
+}
+
+pub(crate) fn open_second_sub_from_video(app: &mut EditorApp) -> Result<(), AppError> {
+    let pick_path = if let Some(ref mkv_path) = app.mkv_source_path {
+        Some(mkv_path.clone())
+    } else if let Some(ref mut dialogs) = app.file_dialogs {
+        dialogs.pick_file(crate::media::PickKind::Video)
+    } else {
+        None
+    };
+    if let Some(path) = pick_path {
+        let resolved_track = std::fs::File::open(&path)
+            .ok()
+            .and_then(|f| mkv_subs::list_tracks(&mut std::io::BufReader::new(f)).ok())
+            .and_then(|tracks| {
+                let picker = mkv_import::TrackPickerModel::from_tracks(&tracks);
+                picker
+                    .rows()
+                    .iter()
+                    .find(|r| r.selectable)
+                    .map(|r| r.track_number)
+            })
+            .unwrap_or(1);
+        app.open_second_subtitle_from_mkv(&path, resolved_track)?;
+    } else {
+        app.notify_status("Open Second Subtitle from MKV requires a file path");
+    }
+    Ok(())
 }
 
 /// Dispatches `subtitle/second/*` commands. Returns `Ok(true)` if handled.
@@ -385,40 +447,29 @@ pub(crate) fn try_run_second_sub_command(
 ) -> Result<bool, AppError> {
     match cmd_id {
         "subtitle/second/open" => {
-            if let Some(ref mut dialogs) = app.file_dialogs {
-                if let Some(path) = dialogs.pick_file(crate::media::PickKind::Subtitles) {
-                    app.open_second_subtitle(&path)?;
-                }
-            } else {
-                app.notify_status("Open Second Subtitle requires a file dialog or path");
+            if app
+                .second_sub
+                .as_ref()
+                .is_some_and(SecondSubController::has_unsaved_changes)
+            {
+                app.pending_second_sub_action = Some(PendingSecondSubAction::OpenFile);
+                app.second_sub_close_prompt_open = true;
+                return Ok(true);
             }
+            open_second_sub_via_picker(app)?;
             Ok(true)
         }
         "subtitle/second/open_video" => {
-            let pick_path = if let Some(ref mkv_path) = app.mkv_source_path {
-                Some(mkv_path.clone())
-            } else if let Some(ref mut dialogs) = app.file_dialogs {
-                dialogs.pick_file(crate::media::PickKind::Video)
-            } else {
-                None
-            };
-            if let Some(path) = pick_path {
-                let resolved_track = std::fs::File::open(&path)
-                    .ok()
-                    .and_then(|f| mkv_subs::list_tracks(&mut std::io::BufReader::new(f)).ok())
-                    .and_then(|tracks| {
-                        let picker = mkv_import::TrackPickerModel::from_tracks(&tracks);
-                        picker
-                            .rows()
-                            .iter()
-                            .find(|r| r.selectable)
-                            .map(|r| r.track_number)
-                    })
-                    .unwrap_or(1);
-                app.open_second_subtitle_from_mkv(&path, resolved_track)?;
-            } else {
-                app.notify_status("Open Second Subtitle from MKV requires a file path");
+            if app
+                .second_sub
+                .as_ref()
+                .is_some_and(SecondSubController::has_unsaved_changes)
+            {
+                app.pending_second_sub_action = Some(PendingSecondSubAction::OpenFromVideo);
+                app.second_sub_close_prompt_open = true;
+                return Ok(true);
             }
+            open_second_sub_from_video(app)?;
             Ok(true)
         }
         "subtitle/second/mode_reference" => {
@@ -485,36 +536,37 @@ fn second_sub_autosave_stem(sec_path: Option<&Path>) -> String {
 /// [`autosave::AutosaveWorker`] using a path-namespaced `.second` stem. Returns `Ok(true)` if a job
 /// was enqueued.
 pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Result<bool, AppError> {
-    let interval_ns = app.shell.autosave_interval_ns;
-    if interval_ns == 0 {
+    if !app.shell.settings.autosave.enabled {
         return Ok(false);
     }
-    if now_ns.saturating_sub(app.second_sub_last_autosave_ns) < interval_ns {
+    let on_every_change = app.shell.settings.autosave.on_every_change;
+    let interval_ns = app.shell.autosave_interval_ns;
+    if !on_every_change
+        && (interval_ns == 0
+            || now_ns.saturating_sub(app.second_sub_last_autosave_ns) < interval_ns)
+    {
         return Ok(false);
     }
     if app.autosave_queue.iter().any(|&(is_sec, _)| is_sec) {
         return Ok(false);
     }
-    let (cid, stem, bytes) = {
-        let Some(ref mut sec) = app.second_sub else {
+    let (cid, stem, snap) = {
+        let Some(ref sec) = app.second_sub else {
             return Ok(false);
         };
         if !sec.has_unsaved_changes() {
             return Ok(false);
         }
-        sec.doc
-            .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
         let cid = sec.doc.commit_id();
         if sec.autosave_enqueued_commit == Some(cid) {
             return Ok(false);
         }
         let stem = second_sub_autosave_stem(sec.path.as_deref());
-        let bytes = ass_core::serialize_ass_bytes(sec.doc.script());
-        (cid, stem, bytes)
+        let snap = sec.doc.snapshot_script_with_pending_amend();
+        (cid, stem, snap)
     };
     app.ensure_autosave_worker()?
-        .enqueue_bytes(stem, bytes)
+        .enqueue_snapshot(stem, move || ass_core::serialize_ass_bytes(&snap))
         .map_err(|e| AppError::Autosave(e.to_string()))?;
     app.autosave_in_flight = app.autosave_in_flight.saturating_add(1);
     app.autosave_queue.push_back((true, cid));
@@ -540,6 +592,9 @@ impl EditorApp {
         if self.shell.second_sub_ui.editable {
             ctrl.set_mode(SecondSubMode::Editable);
         }
+        self.shell
+            .grid
+            .ensure_line_class_fresh(self.shell.doc.script());
         ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
         ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
         self.second_sub = Some(ctrl);
@@ -598,7 +653,25 @@ impl EditorApp {
     pub fn set_second_subtitle_mode(&mut self, mode: SecondSubMode) {
         self.shell.second_sub_ui.editable = mode == SecondSubMode::Editable;
         let was_video_second = video_target_is_second(self);
+        if mode == SecondSubMode::ReferenceOnly
+            && let Some(ref sec) = self.second_sub
+            && sec.edit_target == EditTarget::Second
+        {
+            if let Err(err) = self.shell.doc.flush_amend() {
+                self.notify_error(format!("Failed to flush pending main edit: {err}"));
+            }
+            self.shell.editbox.set_target_doc_slot(0);
+            self.shell.editbox.invalidate_cache();
+        }
+        let mut flush_err = None;
         if let Some(ref mut sec) = self.second_sub {
+            if mode == SecondSubMode::ReferenceOnly
+                && let Err(err) = sec.doc.flush_amend()
+            {
+                flush_err = Some(format!(
+                    "Failed to flush pending second subtitle edit: {err}"
+                ));
+            }
             sec.set_mode(mode);
             self.second_sub_range_sync_key = None;
             if was_video_second && mode == SecondSubMode::ReferenceOnly {
@@ -606,20 +679,40 @@ impl EditorApp {
             }
             save_per_file_prefs(self);
         }
+        if let Some(err) = flush_err {
+            self.notify_error(err);
+        }
     }
 
     /// Switches which subtitle the edit box and undo/redo target (Mode B only).
     pub fn set_second_subtitle_edit_target(&mut self, target: EditTarget) {
-        if let Some(ref mut sec) = self.second_sub {
-            // Karaoke mode works only on the main subtitle.
-            let karaoke_on = self.shell.audio.karaoke_mode || self.shell.karaoke.is_some();
-            if karaoke_on && target == EditTarget::Second {
+        let karaoke_on = self.shell.audio.karaoke_mode || self.shell.karaoke.is_some();
+        if karaoke_on && target == EditTarget::Second {
+            if let Some(ref mut sec) = self.second_sub {
                 sec.set_edit_target(EditTarget::Main);
-                self.notify_status("Karaoke mode works only on the main subtitle");
-                return;
+            }
+            self.shell.editbox.set_target_doc_slot(0);
+            self.notify_status("Karaoke mode works only on the main subtitle");
+            return;
+        }
+        let mut errs = Vec::new();
+        let need_flush = self
+            .second_sub
+            .as_ref()
+            .is_some_and(|sec| sec.edit_target != target);
+        if need_flush && let Err(err) = self.shell.doc.flush_amend() {
+            errs.push(format!("Failed to flush pending main edit: {err}"));
+        }
+        let mut switched_second = false;
+        if let Some(ref mut sec) = self.second_sub {
+            if need_flush && let Err(err) = sec.doc.flush_amend() {
+                errs.push(format!(
+                    "Failed to flush pending second subtitle edit: {err}"
+                ));
             }
             sec.set_edit_target(target);
-            if target == EditTarget::Second
+            switched_second = sec.edit_target == EditTarget::Second;
+            if switched_second
                 && let Some(row) = self.shell.doc.active_line()
                 && let Some(main_ev) = self
                     .shell
@@ -632,6 +725,15 @@ impl EditorApp {
                 sec.doc
                     .set_selection(Some(hit.second_row), &[hit.second_row]);
             }
+        }
+        if self.second_sub.is_some() {
+            self.shell
+                .editbox
+                .set_target_doc_slot(u8::from(switched_second));
+            self.shell.editbox.invalidate_cache();
+        }
+        for err in errs {
+            self.notify_error(err);
         }
     }
 
@@ -738,21 +840,58 @@ impl EditorApp {
 
     /// Saves the second subtitle to its current path (Mode B only).
     pub fn save_second_subtitle(&mut self) -> Result<PathBuf, AppError> {
-        let Some(ref mut sec) = self.second_sub else {
-            return Err(AppError::Document("no second subtitle is open".to_owned()));
-        };
-        let dest = sec.save().map_err(|e| AppError::Document(e.to_string()))?;
-        self.notify_status(format!("Saved second subtitle: {}", dest.display()));
+        let dest = self
+            .second_sub
+            .as_ref()
+            .and_then(|s| s.path.clone())
+            .ok_or_else(|| {
+                AppError::Document("second subtitle has no file path; use Save As".to_owned())
+            })?;
+        self.save_second_subtitle_as(&dest)?;
         Ok(dest)
     }
 
     /// Saves the second subtitle to `dest` (Mode B only).
     pub fn save_second_subtitle_as(&mut self, dest: &Path) -> Result<(), AppError> {
+        let Some(_save_guard) =
+            autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
+                .map_err(|e| AppError::Autosave(e.to_string()))?
+        else {
+            let key = "save-document-busy";
+            return Err(AppError::Document(
+                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
+            ));
+        };
+        let dest_key = autosave::canonical_path_hash(dest);
+        if self
+            .second_sub
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .is_some_and(|p| p == dest || autosave::canonical_path_hash(p) == dest_key)
+            && self
+                .second_sub
+                .as_ref()
+                .is_some_and(|s| s.doc.needs_reload_from_disk())
+        {
+            let key = "save-document-changed";
+            return Err(AppError::Document(
+                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
+            ));
+        }
+        if self.shell.settings.autosave.backup_enabled
+            && dest.try_exists()?
+            && let Err(err) =
+                autosave::create_autobackup_namespaced(dest, &self.autosave_cfg.backup_dir)
+        {
+            self.notify_error(format!("Autobackup failed: {err}"));
+        }
         let Some(ref mut sec) = self.second_sub else {
             return Err(AppError::Document("no second subtitle is open".to_owned()));
         };
         sec.save_as(dest)
             .map_err(|e| AppError::Document(e.to_string()))?;
+        sec.autosave_enqueued_commit = None;
+        self.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
         save_per_file_prefs(self);
         self.notify_status(format!("Saved second subtitle: {}", dest.display()));
         Ok(())
@@ -792,6 +931,7 @@ impl EditorApp {
             .as_ref()
             .is_some_and(SecondSubController::has_unsaved_changes)
         {
+            self.pending_second_sub_action = Some(PendingSecondSubAction::Close);
             self.second_sub_close_prompt_open = true;
             return false;
         }
@@ -799,21 +939,31 @@ impl EditorApp {
         true
     }
 
-    /// Closes the second subtitle unconditionally (used after Save or Discard in the close prompt).
-    pub fn force_close_second_subtitle(&mut self) {
+    /// Clears second-subtitle state without overwriting remembered per-file prefs (used on
+    /// `new_script` or opening another main document so previous file's prefs stay intact).
+    pub(crate) fn clear_second_subtitle_state(&mut self) {
         let was_video_second = video_target_is_second(self);
         self.second_sub = None;
         self.second_sub_close_prompt_open = false;
+        self.pending_second_sub_action = None;
         self.second_sub_range_sync_key = None;
+        self.shell.file_menu.second_sub_dirty = false;
         self.shell.second_sub_ui.panel_state.cache.clear();
         self.shell.audio.second_sub_range_ms = None;
         self.shell.video.second_sub_switch_visible = false;
         self.shell.video.show_second_sub_on_video = false;
         self.shell.style_manager.second_sub_available = false;
         self.shell.style_manager.target_second_sub = false;
+        self.shell.editbox.set_target_doc_slot(0);
+        self.shell.editbox.invalidate_cache();
         if was_video_second {
             self.transport.invalidate();
         }
+    }
+
+    /// Closes the second subtitle unconditionally (used after Save or Discard in the close prompt).
+    pub fn force_close_second_subtitle(&mut self) {
+        self.clear_second_subtitle_state();
         save_per_file_prefs(self);
     }
 
