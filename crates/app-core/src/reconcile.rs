@@ -114,16 +114,6 @@ impl Stage1TimingTracker {
         self.redo_stack.clear();
     }
 
-    /// Records a batch of boundary provenance updates as a single undoable step aligned
-    /// with a [`DocumentController`] commit (clearing any pending redo entries).
-    pub fn record_commit(&mut self, edits: &[(u64, BoundaryKind, TimingProvenance, AssTime)]) {
-        let next_depth = self
-            .undo_stack
-            .last()
-            .map_or(1, |(d, _)| d.saturating_add(1));
-        self.record_commit_at_depth(next_depth, edits);
-    }
-
     /// Records a batch of boundary provenance updates tagged with `doc_undo_depth`
     /// (`DocumentController::undo_len()` right after the commit), so intervening non-tracked
     /// commits (typing amends, style/shell edits) never desynchronise undo/redo.
@@ -155,18 +145,6 @@ impl Stage1TimingTracker {
         self.redo_stack.clear();
     }
 
-    /// Reverts the most recent tracked commit.
-    pub fn on_undo(&mut self) {
-        if !self.active {
-            return;
-        }
-        let Some((depth, delta)) = self.undo_stack.pop() else {
-            return;
-        };
-        self.apply_undo_delta(&delta);
-        self.redo_stack.push((depth, delta));
-    }
-
     /// Reverts all tracked commits recorded above `new_doc_undo_depth` (mirrors
     /// `DocumentController::undo` without drifting on non-tracked text/UI commits).
     pub fn on_undo_to_depth(&mut self, new_doc_undo_depth: usize) {
@@ -183,18 +161,6 @@ impl Stage1TimingTracker {
                 self.redo_stack.push((depth, delta));
             }
         }
-    }
-
-    /// Re-applies the most recently undone tracked commit.
-    pub fn on_redo(&mut self) {
-        if !self.active {
-            return;
-        }
-        let Some((depth, delta)) = self.redo_stack.pop() else {
-            return;
-        };
-        self.apply_redo_delta(&delta);
-        self.undo_stack.push((depth, delta));
     }
 
     /// Re-applies all undone tracked commits at or below `new_doc_undo_depth` (mirrors

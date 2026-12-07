@@ -125,6 +125,12 @@ pub const COMMANDS: &[CommandMeta] = &[
         "command/audio.cpp",
     ),
     cmd(
+        "audio/commit/prev",
+        "cmd-audio-commit-prev",
+        "cmd-audio-commit-prev-help",
+        "command/audio.cpp",
+    ),
+    cmd(
         "audio/commit/stay",
         "cmd-audio-commit-stay",
         "cmd-audio-commit-stay-help",

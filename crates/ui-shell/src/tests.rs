@@ -3511,3 +3511,82 @@ fn w13_standalone_hotkeys_modal_and_6_page_preferences_work() {
         Some(ActiveDialog::Help(ui_dialogs::HelpTopic::AudioEqualizer))
     );
 }
+
+#[test]
+fn w14_menu_checkbox_and_icon_tick_meet_contrast_on_all_themes() {
+    for spec in [
+        ThemeSpec::Light,
+        ThemeSpec::Dark,
+        ThemeSpec::AquaSplash,
+        ThemeSpec::EyeComfort {
+            base: BaseTheme::Light,
+            strength: 60,
+        },
+        ThemeSpec::EyeComfort {
+            base: BaseTheme::Dark,
+            strength: 60,
+        },
+        ThemeSpec::EyeComfort {
+            base: BaseTheme::AquaSplash,
+            strength: 60,
+        },
+    ] {
+        let pal = theme::palette(spec);
+        let style = ui_theme::build_style(&pal, spec.is_dark(), &ui_theme::FontConfig::default());
+        let icon_tick = crate::menus::checked_icon_row_tick_color(&style.visuals);
+        let menu_bg = style.visuals.widgets.open.bg_fill;
+        let c_icon = crate::menus::menu_contrast_ratio(icon_tick, menu_bg);
+        assert!(
+            c_icon >= 4.5,
+            "{spec:?} icon-row tick contrast {c_icon:.2}:1 below 4.5:1"
+        );
+        let fill = style.visuals.selection.bg_fill;
+        let chk_tick = crate::menus::checked_checkbox_tick_color(fill, &style.visuals);
+        let c_chk = crate::menus::menu_contrast_ratio(chk_tick, fill);
+        assert!(
+            c_chk >= 4.5,
+            "{spec:?} checkbox tick contrast {c_chk:.2}:1 below 4.5:1"
+        );
+    }
+}
+
+#[test]
+fn w14_local_minutes_eye_comfort_layout_reset_and_recent_errors() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.settings.appearance.theme_mode = settings::ThemeMode::Light;
+    shell.settings.appearance.eye_comfort_schedule_enabled = true;
+    shell.settings.appearance.eye_comfort_from_min = 20 * 60;
+    shell.settings.appearance.eye_comfort_to_min = 6 * 60;
+
+    shell.local_now_minutes = Some(22 * 60);
+    shell.sync_runtime_from_prefs();
+    assert!(shell.theme.spec().is_eye_comfort());
+
+    shell.local_now_minutes = Some(13 * 60);
+    shell.sync_runtime_from_prefs();
+    assert!(!shell.theme.spec().is_eye_comfort());
+
+    // Edit -> Spell Check & save_on_close sync bidirectionally.
+    shell.settings.general.save_on_close = false;
+    shell.sync_runtime_from_prefs();
+    assert!(!shell.editbox.auto_save);
+    shell.settings.spellcheck.enabled = false;
+    shell.sync_spellcheck_enabled();
+    assert!(!shell.editbox.spellcheck_enabled);
+    assert!(!shell.grid.spell.enabled);
+
+    // Recent Timecodes / Keyframes error reporting must not swallow errors.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bad_tc = dir.path().join("bad_tc.txt");
+    std::fs::write(&bad_tc, "corrupt timecode header\n").expect("write");
+    assert!(shell.open_timecodes_from_path(&bad_tc).is_err());
+    assert!(shell.pending_error.is_some());
+
+    // app/layout/reset clears Fixed zoom & restores Classic Auto split.
+    shell.video.zoom_mode = ui_video::ZoomMode::Fixed;
+    shell.video.zoom_tenths = 500;
+    shell.video_split = VideoSplit::Manual;
+    shell.execute_command("app/layout/reset");
+    assert_eq!(shell.video_split, VideoSplit::Auto);
+    assert_eq!(shell.video.zoom_mode, ui_video::ZoomMode::Fit);
+}

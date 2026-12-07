@@ -14,10 +14,34 @@ use video_geometry::{AspectRatioMode, Rotation, VideoDisplayState};
 use visual_tools::vector_clip::{VectorClipMode, VectorVertexKind};
 use visual_tools::{
     Modifiers, MoveTag, Vec2 as V2, compute_frxy_deg, compute_frz_deg, compute_scale_pct,
-    constrain_perspective_corner_drag, constrained_delta, format_move_tag_into,
-    interpolate_move_pos, rotate_quad_around_center, solve_perspective_quad,
-    solve_planar_homography,
+    constrain_perspective_corner_drag, constrained_delta, interpolate_move_pos,
+    rotate_quad_around_center, solve_perspective_quad, solve_planar_homography,
 };
+
+#[inline]
+pub(crate) fn rotate_z_screen_basis(
+    overlay: &VisualOverlayState,
+    display: &VideoDisplayState,
+    video_rect: Rect,
+) -> (Pos2, Vec2, Vec2) {
+    let ox = overlay.origin_pos[0];
+    let oy = overlay.origin_pos[1];
+    let orig = overlay.script_to_screen_transformed(display, video_rect, ox, oy);
+    let step = overlay.play_res_x.max(overlay.play_res_y).max(100.0) * 0.25;
+    let dx = overlay.script_to_screen_transformed(display, video_rect, ox + step, oy) - orig;
+    let dy = overlay.script_to_screen_transformed(display, video_rect, ox, oy + step) - orig;
+    let ex = if dx.length_sq() > 1e-6 {
+        dx.normalized()
+    } else {
+        Vec2::X
+    };
+    let ey = if dy.length_sq() > 1e-6 {
+        dy.normalized()
+    } else {
+        Vec2::Y
+    };
+    (orig, ex, ey)
+}
 
 #[inline]
 const fn has_view_transform(display: &VideoDisplayState) -> bool {
@@ -154,6 +178,8 @@ pub enum VisualOverlayEvent {
     },
     /// Toggle `\pos` <-> `\move` on active line(s).
     ToggleMoveMode,
+    /// Set or clear `\move` timestamp endpoints `(t1, t2)` in line-relative milliseconds.
+    SetMoveTimes { t1: Option<i64>, t2: Option<i64> },
     /// Live drag of `\org(x,y)` origin handle.
     SetOrigin { x: f64, y: f64 },
     /// Live Rotate Z angle (`\frz`).
@@ -218,13 +244,6 @@ pub struct VisualOverlayState {
     pub pending_events: Vec<VisualOverlayEvent>,
     /// Reusable buffer holding the formatted `\clip(...)` / `\iclip(...)` vector tag.
     pub vclip_tag_scratch: String,
-    /// Staged `\move(...)` override tag when timestamps or endpoints are modified in `ui-video`.
-    pub staged_move_tag: String,
-    /// Staged color tag (`\1c`/`\3c`/`\4c`) from the video pixel eyedropper.
-    pub staged_eyedropper_tag: String,
-    /// Most recent valid ASS perspective tag decomposition (`\pos`, `\org`, `\frx`, `\fry`,
-    /// `\frz`, `\fscx`, `\fscy`, `\fax`, `\fay`).
-    pub staged_perspective_tags: Option<visual_tools::PerspectiveTags>,
 
     drag_active: bool,
     drag_start_script: V2,
@@ -285,9 +304,6 @@ impl VisualOverlayState {
             hover_script_pos: None,
             pending_events: Vec::with_capacity(16),
             vclip_tag_scratch: String::with_capacity(8192),
-            staged_move_tag: String::with_capacity(64),
-            staged_eyedropper_tag: String::with_capacity(32),
-            staged_perspective_tags: None,
             drag_active: false,
             drag_start_script: V2::new(0.0, 0.0),
             drag_start_pos: [rx * 0.5, ry * 0.5],
@@ -829,16 +845,14 @@ pub(crate) fn handle_video_canvas_interaction(
                         .pending_events
                         .push(VisualOverlayEvent::SetOrigin { x: sp.x, y: sp.y });
                 } else {
-                    // Use screen-space vectors around origin so anamorphic DAR stays visually accurate.
-                    let orig_scr = state.overlay.script_to_screen_transformed(
-                        &state.display,
-                        video_rect,
-                        state.overlay.origin_pos[0],
-                        state.overlay.origin_pos[1],
-                    );
+                    // Project screen-space delta onto rotated/flipped screen basis around origin
+                    // so anamorphic DAR AND VideoDisplayState rotation/flip both stay visually exact.
+                    let (orig_scr, ex, ey) =
+                        rotate_z_screen_basis(&state.overlay, &state.display, video_rect);
+                    let d = pos - orig_scr;
                     let deg = compute_frz_deg(
-                        V2::new(f64::from(orig_scr.x), f64::from(orig_scr.y)),
-                        V2::new(f64::from(pos.x), f64::from(pos.y)),
+                        V2::new(0.0, 0.0),
+                        V2::new(f64::from(d.dot(ex)), f64::from(d.dot(ey))),
                         mods,
                     );
                     let delta_deg = deg - state.overlay.drag_start_rot[0];
@@ -1515,11 +1529,10 @@ fn handle_perspective_input(
 
         let hw = state.perspective_ref_half[0];
         let hh = state.perspective_ref_half[1];
-        if let Some(tags) = solve_perspective_quad(candidate, hw, hh, state.overlay.play_res_y) {
+        if solve_perspective_quad(candidate, hw, hh, state.overlay.play_res_y).is_some() {
             for (i, pt) in candidate.iter().enumerate() {
                 state.perspective_quad[i] = [pt.x, pt.y];
             }
-            state.overlay.staged_perspective_tags = Some(tags);
             state
                 .overlay
                 .pending_events
@@ -1547,7 +1560,12 @@ fn handle_perspective_input(
 
 /// Renders the sub-toolbar for tools that have sub-modes (`Drag`, `RectClip`, `VectorClip`).
 #[allow(clippy::too_many_lines)]
-pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, catalog: &Catalog) {
+pub(crate) fn show_tool_sub_toolbar(
+    ui: &mut Ui,
+    state: &mut VideoPanelState,
+    catalog: &Catalog,
+) -> Option<VideoPanelAction> {
+    let mut action = None;
     match state.active_tool {
         ActiveVisualTool::Drag => {
             ui.horizontal(|ui| {
@@ -1561,6 +1579,7 @@ pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, ca
                         .overlay
                         .pending_events
                         .push(VisualOverlayEvent::ToggleMoveMode);
+                    action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
                 ui.separator();
                 let rel_ms = state
@@ -1576,13 +1595,14 @@ pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, ca
                     if state.overlay.move_t2.is_some_and(|t2| t2 < rel_ms) {
                         state.overlay.move_t2 = Some(rel_ms);
                     }
-                    let mv = MoveTag {
-                        p1: V2::new(state.overlay.move_p1[0], state.overlay.move_p1[1]),
-                        p2: V2::new(state.overlay.move_p2[0], state.overlay.move_p2[1]),
-                        t1: state.overlay.move_t1,
-                        t2: state.overlay.move_t2,
-                    };
-                    format_move_tag_into(&mv, &mut state.overlay.staged_move_tag);
+                    state
+                        .overlay
+                        .pending_events
+                        .push(VisualOverlayEvent::SetMoveTimes {
+                            t1: state.overlay.move_t1,
+                            t2: state.overlay.move_t2,
+                        });
+                    action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
                 if ui
                     .button("t2")
@@ -1593,13 +1613,14 @@ pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, ca
                         state.overlay.move_t1 = Some(0);
                     }
                     state.overlay.move_t2 = Some(rel_ms);
-                    let mv = MoveTag {
-                        p1: V2::new(state.overlay.move_p1[0], state.overlay.move_p1[1]),
-                        p2: V2::new(state.overlay.move_p2[0], state.overlay.move_p2[1]),
-                        t1: state.overlay.move_t1,
-                        t2: state.overlay.move_t2,
-                    };
-                    format_move_tag_into(&mv, &mut state.overlay.staged_move_tag);
+                    state
+                        .overlay
+                        .pending_events
+                        .push(VisualOverlayEvent::SetMoveTimes {
+                            t1: state.overlay.move_t1,
+                            t2: state.overlay.move_t2,
+                        });
+                    action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
                 if state.overlay.move_t1.is_some() || state.overlay.move_t2.is_some() {
                     state.overlay.move_time_buf.clear();
@@ -1617,13 +1638,11 @@ pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, ca
                     {
                         state.overlay.move_t1 = None;
                         state.overlay.move_t2 = None;
-                        let mv = MoveTag {
-                            p1: V2::new(state.overlay.move_p1[0], state.overlay.move_p1[1]),
-                            p2: V2::new(state.overlay.move_p2[0], state.overlay.move_p2[1]),
-                            t1: None,
-                            t2: None,
-                        };
-                        format_move_tag_into(&mv, &mut state.overlay.staged_move_tag);
+                        state
+                            .overlay
+                            .pending_events
+                            .push(VisualOverlayEvent::SetMoveTimes { t1: None, t2: None });
+                        action = Some(VideoPanelAction::VisualOverlayEdited);
                     }
                 }
             });
@@ -1645,6 +1664,7 @@ pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, ca
                             inverted: false,
                             discrete: true,
                         });
+                    action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
                 if ui.selectable_label(inv, "Inverse (I)").clicked() && !inv {
                     state.overlay.rect_clip_inverted = true;
@@ -1660,6 +1680,7 @@ pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, ca
                             inverted: true,
                             discrete: true,
                         });
+                    action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
             });
         }
@@ -1698,11 +1719,13 @@ pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, ca
                         .push(VisualOverlayEvent::VectorClipCommit {
                             inverted: state.overlay.vclip_inverted,
                         });
+                    action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
             });
         }
         _ => {}
     }
+    action
 }
 
 #[inline]
@@ -2163,16 +2186,11 @@ pub(crate) fn paint_visual_overlay_impl(
             }
         }
         ActiveVisualTool::RotateZ => {
-            let orig = state.overlay.script_to_screen_transformed(
-                &state.display,
-                video_rect,
-                state.overlay.origin_pos[0],
-                state.overlay.origin_pos[1],
-            );
+            let (orig, ex, ey) = rotate_z_screen_basis(&state.overlay, &state.display, video_rect);
             let rad = (video_rect.height().min(video_rect.width()) * 0.22).clamp(24.0, 96.0);
             painter.circle_stroke(orig, rad, outline_stroke);
-            let theta = -(state.overlay.rot_z as f32).to_radians();
-            let arm = Pos2::new(orig.x + rad * theta.cos(), orig.y + rad * theta.sin());
+            let theta = (state.overlay.rot_z as f32).to_radians();
+            let arm = orig + (ex * theta.cos() - ey * theta.sin()) * rad;
             painter.line_segment([orig, arm], outline_stroke);
             painter.circle_filled(orig, 4.0, rgba(palette.warning));
             painter.circle_filled(arm, 3.5, handle_col);

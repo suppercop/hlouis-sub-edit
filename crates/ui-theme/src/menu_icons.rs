@@ -256,28 +256,6 @@ impl MenuIcon {
         slot_uv(self.slot_index(), MENU_ICON_COUNT)
     }
 
-    /// Converts a [`FileMenuIcon`] into the corresponding [`MenuIcon`].
-    #[inline]
-    #[must_use]
-    pub const fn from_file(icon: FileMenuIcon) -> Self {
-        match icon {
-            FileMenuIcon::NewSubtitles => Self::NewSubtitles,
-            FileMenuIcon::OpenSubtitles => Self::OpenSubtitles,
-            FileMenuIcon::OpenWithCharset => Self::OpenWithCharset,
-            FileMenuIcon::OpenFromVideo => Self::OpenFromVideo,
-            FileMenuIcon::OpenAutosaved => Self::OpenAutosaved,
-            FileMenuIcon::SaveSubtitles => Self::SaveSubtitles,
-            FileMenuIcon::SaveSubtitlesAs => Self::SaveSubtitlesAs,
-            FileMenuIcon::ExportSubtitles => Self::ExportSubtitles,
-            FileMenuIcon::Recent => Self::Recent,
-            FileMenuIcon::Properties => Self::Properties,
-            FileMenuIcon::Attachments => Self::Attachments,
-            FileMenuIcon::FontsCollector => Self::FontsCollector,
-            FileMenuIcon::NewWindow => Self::NewWindow,
-            FileMenuIcon::Exit => Self::Exit,
-        }
-    }
-
     #[inline]
     const fn as_file(self) -> Option<FileMenuIcon> {
         match self {

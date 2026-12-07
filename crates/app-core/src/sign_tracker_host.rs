@@ -317,9 +317,30 @@ pub(crate) fn sync_motion_tracker_on_open(app: &mut EditorApp) {
         mt.end_frame = max_f;
         mt.ref_frame = cur;
     }
-    if mt.tracked_poses.is_empty() && (!quad_bbox_valid(mt.region_quad, vw, vh) || has_vid) {
+    if mt.tracked_poses.is_empty() && !quad_bbox_valid(mt.region_quad, vw, vh) {
         mt.region_quad = default_quad;
     }
+}
+
+/// Clears transient tracking results and cancels any active background tracker job when video changes.
+pub(crate) fn reset_for_video_change(app: &mut EditorApp) {
+    if let Some(prev) = app.sign_tracker.active_job.take() {
+        prev.cancel.store(true, Ordering::Relaxed);
+    }
+    app.sign_tracker.forward_session = None;
+    app.sign_tracker.anchor_frame = 0;
+    app.sign_tracker.anchor_rgba = None;
+    app.sign_tracker.frame_times_ms.clear();
+    let mt = &mut app.shell.dialogs.motion_tracker;
+    mt.tracking_active = false;
+    mt.progress_done = 0;
+    mt.progress_total = 0;
+    mt.tracked_poses.clear();
+    mt.inspected_idx = 0;
+    mt.verify_thumb_rgba = None;
+    mt.status_msg = None;
+    mt.region_quad = [[0.0; 2]; 4];
+    app.shell.dialogs.blur_sampled_sigma = None;
 }
 
 pub(crate) fn set_region_from_selection(app: &mut EditorApp) {
@@ -538,8 +559,15 @@ pub(crate) fn poll_sign_tracker_job(app: &mut EditorApp, ctx: Option<&egui::Cont
     app.shell.dialogs.motion_tracker.progress_total = job.total;
     match job.rx.try_recv() {
         Ok(res) => {
+            let cancelled = job.cancel.load(Ordering::Relaxed);
             app.sign_tracker.active_job = None;
-            apply_tracker_job_outcome(app, res);
+            if cancelled {
+                app.shell.dialogs.motion_tracker.tracking_active = false;
+                app.shell.dialogs.motion_tracker.status_msg =
+                    Some("Sign tracker cancelled.".to_owned());
+            } else {
+                apply_tracker_job_outcome(app, res);
+            }
         }
         Err(mpsc::TryRecvError::Empty) => {
             if let Some(c) = ctx {

@@ -25,12 +25,16 @@ pub mod transport;
 mod ui_state_sync;
 pub mod visual_tools_bridge;
 
-use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile, parse_ass, serialize_ass};
+use ass_core::serializer::write_event_line_into;
+use ass_core::{
+    AssEvent, AssTime, EditCommand, EventEntry, EventKind, KeyValueEntry, KeyValueSection,
+    LineEnding, RawSection, ScriptFile, Section, parse_ass, serialize_ass, serialize_ass_into,
+};
 use ass_tools::{
     FindReplaceOptions, JoinMode, ResampleOptions, SelectLinesOptions, ShiftAffect, ShiftAmount,
     ShiftDirection, ShiftOptions, ShiftTarget, SplitMode, TppOptions, find_and_replace_filtering,
-    join_lines, resample_resolution, select_lines, shift_times, split_line,
-    split_selected_by_karaoke, timing_post_process,
+    join_lines, resample_resolution, resample_resolution_with_source_matrix, select_lines,
+    shift_times, split_line, split_selected_by_karaoke, timing_post_process,
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
@@ -44,7 +48,6 @@ use edit_ops::{
 };
 use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
-use i18n_catalog::Locale;
 use kara_templater::{EngineConfig, KaraTemplater, strip_fx_lines};
 use media::{
     AudioColumnAdapter, AudioProvider, BasicFontProvider, DummyVideoProvider, FontProvider,
@@ -65,6 +68,32 @@ use thiserror::Error;
 use ui_dialogs::ActiveDialog;
 use ui_mkv_import::MkvImportDialogState;
 use ui_shell::AppShell;
+
+const AUTOSAVE_SLICE_ENTRIES: usize = 4_000;
+
+/// Incremental frame-sliced ASS serializer state for zero-jank UI-thread autosaving on huge
+/// (`> 4,000`-line) scripts.
+#[derive(Default)]
+pub(crate) struct AutosaveSliceState {
+    active: bool,
+    commit_id: u64,
+    stem: String,
+    started_ns: u64,
+    events_sec_idx: usize,
+    next_entry_idx: usize,
+    line_idx: usize,
+    buf: String,
+}
+
+impl AutosaveSliceState {
+    #[inline]
+    pub(crate) fn cancel(&mut self) {
+        self.active = false;
+        self.next_entry_idx = 0;
+        self.line_idx = 0;
+        self.buf.clear();
+    }
+}
 
 /// Post-open work deferred until after the first grid paint on large scripts (`>= 2,000` lines).
 #[derive(Debug, Clone)]
@@ -155,6 +184,8 @@ pub struct EditorApp {
     autosave_in_flight: usize,
     autosave_enqueued_commit: Option<u64>,
     pub(crate) autosave_queue: VecDeque<(bool, u64)>,
+    pub(crate) autosave_slice: AutosaveSliceState,
+    local_now_cache: Option<(u64, u16)>,
     session_lock: Option<autosave::SessionLock>,
     /// Non-blocking notice shown when the currently open file is also open in another window.
     pub open_in_other_window_notice: Option<String>,
@@ -251,6 +282,8 @@ impl EditorApp {
             autosave_in_flight: 0,
             autosave_enqueued_commit: None,
             autosave_queue: VecDeque::new(),
+            autosave_slice: AutosaveSliceState::default(),
+            local_now_cache: None,
             session_lock: None,
             open_in_other_window_notice: None,
             settings_path: None,
@@ -325,6 +358,8 @@ impl EditorApp {
             autosave_in_flight: 0,
             autosave_enqueued_commit: None,
             autosave_queue: VecDeque::new(),
+            autosave_slice: AutosaveSliceState::default(),
+            local_now_cache: None,
             session_lock: None,
             open_in_other_window_notice: None,
             settings_path: None,
@@ -411,6 +446,7 @@ impl EditorApp {
     pub fn new_script(&mut self) {
         let script = Self::default_untitled_script();
         self.shell.doc = DocumentController::new(script);
+        self.autosave_slice.cancel();
         self.transport.invalidate();
         self.visual_drag.invalidate();
         self.shell.video.overlay.pending_events.clear();
@@ -491,6 +527,7 @@ impl EditorApp {
         {
             self.finish_subtitle_open_hooks(path);
         }
+        self.autosave_slice.cancel();
         Ok(())
     }
 
@@ -601,19 +638,21 @@ impl EditorApp {
                 self.shell.catalog.get(key).unwrap_or(key).to_owned(),
             ));
         }
-        let _ = fs::create_dir_all(&self.autosave_cfg.backup_dir);
-        if self.autosave_cfg.backup_dir.exists() && dest.try_exists()? {
-            let stem = autosave::namespaced_doc_stem(Some(dest), "untitled");
-            let backup = self
-                .autosave_cfg
-                .backup_dir
-                .join(format!("{stem}.ORIGINAL.ass"));
-            if !backup.exists()
-                && let Err(err) = fs::read(dest).map_err(|e| e.to_string()).and_then(|bytes| {
-                    autosave::write_atomic_fast(&backup, &bytes).map_err(|e| e.to_string())
-                })
-            {
-                self.notify_error(format!("Autobackup failed: {err}"));
+        if self.shell.settings.autosave.backup_enabled {
+            let _ = fs::create_dir_all(&self.autosave_cfg.backup_dir);
+            if self.autosave_cfg.backup_dir.exists() && dest.try_exists()? {
+                let stem = autosave::namespaced_doc_stem(Some(dest), "untitled");
+                let backup = self
+                    .autosave_cfg
+                    .backup_dir
+                    .join(format!("{stem}.ORIGINAL.ass"));
+                if !backup.exists()
+                    && let Err(err) = fs::read(dest).map_err(|e| e.to_string()).and_then(|bytes| {
+                        autosave::write_atomic_fast(&backup, &bytes).map_err(|e| e.to_string())
+                    })
+                {
+                    self.notify_error(format!("Autobackup failed: {err}"));
+                }
             }
         }
         self.shell
@@ -661,12 +700,22 @@ impl EditorApp {
     /// zero timer wakeups.
     #[must_use]
     pub fn next_autosave_repaint_delay(&self, now_ns: u64) -> Option<std::time::Duration> {
-        if !self.shell.settings.autosave.enabled || self.shell.autosave_interval_ns == 0 {
+        if !self.shell.settings.autosave.enabled {
+            return None;
+        }
+        if self.autosave_slice.active {
+            return Some(std::time::Duration::from_millis(1));
+        }
+        if self.shell.autosave_interval_ns == 0 && !self.shell.settings.autosave.on_every_change {
             return None;
         }
         let interval_ns = self.shell.autosave_interval_ns;
         let main_rem = self.shell.doc.is_autosave_dirty().then(|| {
-            interval_ns.saturating_sub(now_ns.saturating_sub(self.shell.last_autosave_ns))
+            if self.shell.settings.autosave.on_every_change {
+                0
+            } else {
+                interval_ns.saturating_sub(now_ns.saturating_sub(self.shell.last_autosave_ns))
+            }
         });
         let sec_rem = self
             .second_sub
@@ -675,7 +724,12 @@ impl EditorApp {
                 s.has_unsaved_changes() && s.autosave_enqueued_commit != Some(s.doc.commit_id())
             })
             .map(|_| {
-                interval_ns.saturating_sub(now_ns.saturating_sub(self.second_sub_last_autosave_ns))
+                if self.shell.settings.autosave.on_every_change {
+                    0
+                } else {
+                    interval_ns
+                        .saturating_sub(now_ns.saturating_sub(self.second_sub_last_autosave_ns))
+                }
             });
         let earliest_rem = match (main_rem, sec_rem) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -715,6 +769,7 @@ impl EditorApp {
             self.autosave_in_flight = 0;
             self.autosave_enqueued_commit = None;
             self.autosave_queue.clear();
+            self.autosave_slice.cancel();
         }
         self.autosave_worker
             .as_ref()
@@ -821,6 +876,113 @@ impl EditorApp {
         }
     }
 
+    fn enqueue_autosave_bytes(
+        &mut self,
+        stem: String,
+        bytes: Vec<u8>,
+        commit: u64,
+        last_autosave_ns: u64,
+    ) -> Result<(), AppError> {
+        self.ensure_autosave_worker()?
+            .enqueue_bytes(stem, bytes)
+            .map_err(|e| AppError::Autosave(e.to_string()))?;
+        self.autosave_in_flight = self.autosave_in_flight.saturating_add(1);
+        self.autosave_enqueued_commit = Some(commit);
+        self.autosave_queue.push_back((false, commit));
+        self.shell.last_autosave_ns = last_autosave_ns;
+        Ok(())
+    }
+
+    fn advance_autosave_slice(&mut self, now_ns: u64) -> Result<(), AppError> {
+        self.shell
+            .doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        let commit = self.shell.doc.commit_id();
+        if self.autosave_slice.active && self.autosave_slice.commit_id != commit {
+            self.autosave_slice.cancel();
+            return Ok(());
+        }
+        let stem_if_new = (!self.autosave_slice.active).then(|| self.current_autosave_stem());
+        let script = self.shell.doc.script();
+        let slice = &mut self.autosave_slice;
+        let per_line = script.line_endings.as_deref();
+        let default_le = script.line_ending;
+
+        if !slice.active {
+            let mut events_idx = None;
+            let mut events_sec_count = 0usize;
+            for (idx, sec) in script.sections.iter().enumerate() {
+                if matches!(sec, Section::Events(_)) {
+                    events_idx = Some(idx);
+                    events_sec_count += 1;
+                }
+            }
+            let Some(ev_sec_idx) = events_idx else {
+                let bytes = serialize_ass(script).into_bytes();
+                let stem = stem_if_new.unwrap_or_else(|| "untitled".to_owned());
+                return self.enqueue_autosave_bytes(stem, bytes, commit, now_ns);
+            };
+            let Section::Events(ev_sec) = &script.sections[ev_sec_idx] else {
+                return Ok(());
+            };
+            if events_sec_count != 1
+                || ev_sec.format.is_empty()
+                || ev_sec.entries().len() <= AUTOSAVE_SLICE_ENTRIES
+            {
+                let bytes = serialize_ass(script).into_bytes();
+                let stem = stem_if_new.unwrap_or_else(|| "untitled".to_owned());
+                return self.enqueue_autosave_bytes(stem, bytes, commit, now_ns);
+            }
+
+            let stem = stem_if_new.unwrap_or_else(|| "untitled".to_owned());
+            init_autosave_slice_preamble(slice, script, ev_sec_idx, stem, commit, now_ns);
+        }
+
+        let Some(Section::Events(ev_sec)) = script.sections.get(slice.events_sec_idx) else {
+            slice.cancel();
+            return Ok(());
+        };
+        let entries = ev_sec.entries();
+        let start = slice.next_entry_idx.min(entries.len());
+        let end = start
+            .saturating_add(AUTOSAVE_SLICE_ENTRIES)
+            .min(entries.len());
+        for entry in &entries[start..end] {
+            slice_start_line(&mut slice.buf, per_line, default_le, &mut slice.line_idx);
+            write_event_entry_body(&mut slice.buf, entry, &ev_sec.format);
+        }
+        slice.next_entry_idx = end;
+
+        if end < entries.len() {
+            return Ok(());
+        }
+
+        for sec in script.sections.iter().skip(slice.events_sec_idx + 1) {
+            write_trailing_section(
+                &mut slice.buf,
+                sec,
+                per_line,
+                default_le,
+                &mut slice.line_idx,
+            );
+        }
+        if script.trailing_newline && slice.line_idx > 0 {
+            let le = per_line
+                .and_then(|v| v.get(slice.line_idx - 1).copied())
+                .unwrap_or(default_le);
+            slice.buf.push_str(le.as_str());
+        }
+
+        let bytes = std::mem::take(&mut slice.buf).into_bytes();
+        let stem = std::mem::take(&mut slice.stem);
+        let started_ns = slice.started_ns;
+        slice.active = false;
+        slice.next_entry_idx = 0;
+        slice.line_idx = 0;
+        self.enqueue_autosave_bytes(stem, bytes, commit, now_ns.max(started_ns))
+    }
+
     /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
     /// atomic autosave on [`AutosaveWorker`] when due without blocking the UI thread on disk I/O.
     pub fn poll_autosave(&mut self, now_ns: u64) -> Result<Option<PathBuf>, AppError> {
@@ -843,21 +1005,27 @@ impl EditorApp {
             }
         }
 
-        if self.autosave_in_flight == 0 && self.shell.should_autosave(now_ns) {
+        if self.autosave_slice.active
+            && let Err(err) = self.advance_autosave_slice(now_ns)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+        if !self.autosave_slice.active
+            && self.autosave_in_flight == 0
+            && self.shell.should_autosave(now_ns)
+        {
             self.shell
                 .doc
                 .flush_amend()
                 .map_err(|e| AppError::Document(e.to_string()))?;
             let commit = self.shell.doc.commit_id();
-            let bytes = serialize_ass(self.shell.doc.script()).into_bytes();
-            let stem = self.current_autosave_stem();
-            self.ensure_autosave_worker()?
-                .enqueue_bytes(stem, bytes)
-                .map_err(|e| AppError::Autosave(e.to_string()))?;
-            self.autosave_in_flight = self.autosave_in_flight.saturating_add(1);
-            self.autosave_enqueued_commit = Some(commit);
-            self.autosave_queue.push_back((false, commit));
-            self.shell.last_autosave_ns = now_ns;
+            if self.autosave_enqueued_commit != Some(commit)
+                && let Err(err) = self.advance_autosave_slice(now_ns)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
 
         if let Err(err) = second_sub_bridge::poll_second_sub_autosave(self, now_ns)
@@ -874,6 +1042,10 @@ impl EditorApp {
 
     /// Waits for any in-flight background autosave job to finish and returns its written path.
     pub fn flush_autosave(&mut self) -> Result<Option<PathBuf>, AppError> {
+        while self.autosave_slice.active {
+            let t = self.autosave_slice.started_ns;
+            self.advance_autosave_slice(t)?;
+        }
         let mut completed = None;
         while self.autosave_in_flight > 0 {
             let Some(worker) = self.autosave_worker.as_ref() else {
@@ -914,6 +1086,60 @@ impl EditorApp {
         self.recovery_candidates.len()
     }
 
+    /// Recovers raw `.ass` bytes into memory as an untitled dirty document (`current_path = None`,
+    /// session lock released, and never recorded into `recent_files`).
+    pub(crate) fn recover_from_path_bytes(&mut self, path: &Path, bytes: &[u8], is_second: bool) {
+        let parsed = ass_core::parse_ass_bytes(bytes).0.value;
+        if is_second {
+            let was_video_second = second_sub_bridge::video_target_is_second(self);
+            let mut ctrl = second_sub::SecondSubController::from_script_classified(
+                parsed,
+                None,
+                second_sub::SecondSubFormat::Ass,
+            );
+            if self.shell.second_sub_ui.editable {
+                ctrl.set_mode(second_sub::SecondSubMode::Editable);
+            }
+            ctrl.doc.mark_recovered_dirty();
+            ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
+            ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
+            self.second_sub = Some(ctrl);
+            self.shell.file_menu.second_sub_dirty = true;
+            self.second_sub_close_prompt_open = false;
+            self.second_sub_range_sync_key = None;
+            self.shell.second_sub_ui.panel_state.cache.clear();
+            self.shell.second_sub_ui.open = true;
+            if was_video_second || second_sub_bridge::video_target_is_second(self) {
+                self.transport.invalidate();
+            }
+        } else {
+            let mut doc = DocumentController::new(parsed);
+            doc.mark_recovered_dirty();
+            self.shell.doc = doc;
+            self.current_path = None;
+            self.autosave_slice.cancel();
+            if self.shell.script_name.is_empty()
+                || path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains(".AUTOSAVE."))
+            {
+                "Recovered.ass".clone_into(&mut self.shell.script_name);
+            }
+            self.transport.invalidate();
+            self.visual_drag.invalidate();
+            self.shell.video.overlay.pending_events.clear();
+            self.spell_sync.reset_keys();
+            self.autosave_enqueued_commit = None;
+            self.close_confirmed = false;
+            self.stage1_tracker.reset_lines();
+            self.pending_reconcile = None;
+            self.pending_post_open = None;
+            self.release_session_lock();
+            self.sync_ui_from_doc();
+        }
+    }
+
     /// Opens the crash-recovery candidate at `index` directly into memory (`D-04`) so the
     /// temporary autosave path never replaces the user's real `current_path` and recovery starts
     /// marked dirty for explicit Save / Save As.
@@ -928,43 +1154,7 @@ impl EditorApp {
             .file_name()
             .and_then(|s| s.to_str())
             .is_some_and(|n| n.contains(".second."));
-        let parsed = ass_core::parse_ass_bytes(&bytes).0.value;
-        if is_second {
-            let mut ctrl = second_sub::SecondSubController::from_script_classified(
-                parsed,
-                None,
-                second_sub::SecondSubFormat::Ass,
-            );
-            if self.shell.second_sub_ui.editable {
-                ctrl.set_mode(second_sub::SecondSubMode::Editable);
-            }
-            ctrl.doc.mark_recovered_dirty();
-            ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
-            ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
-            self.second_sub = Some(ctrl);
-            self.second_sub_close_prompt_open = false;
-            self.second_sub_range_sync_key = None;
-            self.shell.second_sub_ui.panel_state.cache.clear();
-            self.shell.second_sub_ui.open = true;
-        } else {
-            let mut doc = DocumentController::new(parsed);
-            doc.mark_recovered_dirty();
-            self.shell.doc = doc;
-            self.current_path = None;
-            if self.shell.script_name.is_empty() {
-                "Recovered.ass".clone_into(&mut self.shell.script_name);
-            }
-            self.transport.invalidate();
-            self.visual_drag.invalidate();
-            self.shell.video.overlay.pending_events.clear();
-            self.spell_sync.reset_keys();
-            self.autosave_enqueued_commit = None;
-            self.close_confirmed = false;
-            self.stage1_tracker.reset_lines();
-            self.pending_reconcile = None;
-            self.release_session_lock();
-            self.sync_ui_from_doc();
-        }
+        self.recover_from_path_bytes(&path, &bytes, is_second);
         self.shell.dialogs.open = None;
         Ok(())
     }
@@ -1097,6 +1287,7 @@ impl EditorApp {
         };
         let imported_lines = script.events().count();
         self.shell.doc = DocumentController::new(script);
+        self.autosave_slice.cancel();
         self.transport.invalidate();
         self.visual_drag.invalidate();
         self.shell.video.overlay.pending_events.clear();
@@ -1122,9 +1313,7 @@ impl EditorApp {
         let wav = WavAudioProvider::from_path(wav_path).map_err(AppError::Audio)?;
         let dur = wav.duration_ms();
         let markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
-        let prev_link = self.shell.audio.link_zoom_volume;
-        self.shell.attach_audio(dur, markers);
-        self.shell.audio.link_zoom_volume = prev_link;
+        self.attach_audio_preserving_view_prefs(dur, markers);
         self.audio = Some(Box::new(wav));
         self.audio_path = Some(wav_path.to_path_buf());
         self.shell.record_recent_audio(wav_path.to_path_buf());
@@ -1170,45 +1359,69 @@ impl EditorApp {
         }
     }
 
-    /// Applies current `shell.settings` to live theme, language, and grid columns.
-    pub fn apply_settings_to_shell(&mut self) {
-        self.shell.theme.sync_from_prefs(
-            &self.shell.settings.appearance,
-            self.shell.system_is_dark,
-            12 * 60,
-        );
-        self.shell.sync_grid_theme_overrides();
-        let lang = self.shell.settings.general.language.to_ascii_lowercase();
-        if lang.starts_with("vi") {
-            self.shell.set_locale(Locale::Vi);
-        } else {
-            self.shell.set_locale(Locale::En);
+    fn resolve_local_now_minutes(&mut self) -> Option<u16> {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        let minute_epoch = secs / 60;
+        if let Some((cached_epoch, cached_min)) = self.local_now_cache
+            && cached_epoch == minute_epoch
+        {
+            return Some(cached_min);
         }
-        let iface = &self.shell.settings.interface;
-        self.shell.grid.model.columns.actor = iface.show_col_actor;
-        self.shell.grid.model.columns.effect = iface.show_col_effect;
-        self.shell.grid.model.columns.cps = iface.show_col_cps;
-        self.shell.grid.model.columns.margin_l = iface.show_col_margins;
-        self.shell.grid.model.columns.margin_r = iface.show_col_margins;
-        self.shell.grid.model.columns.margin_v = iface.show_col_margins;
-        let undo_bytes = usize::try_from(self.shell.settings.general.undo_memory_mb)
-            .unwrap_or(256)
-            .saturating_mul(1024 * 1024);
-        let undo_steps = usize::try_from(self.shell.settings.general.undo_levels.max(1))
-            .unwrap_or(ass_core::DEFAULT_MIN_HISTORY_STEPS);
-        self.shell.doc.set_undo_budget(undo_bytes, undo_steps);
+        let formatted = autosave::format_autosave_timestamp(secs);
+        let bytes = formatted.as_bytes();
+        if bytes.len() >= 16 && bytes[13] == b':' {
+            let hh = u16::from(bytes[11].wrapping_sub(b'0')) * 10
+                + u16::from(bytes[12].wrapping_sub(b'0'));
+            let mm = u16::from(bytes[14].wrapping_sub(b'0')) * 10
+                + u16::from(bytes[15].wrapping_sub(b'0'));
+            if hh < 24 && mm < 60 {
+                let total = hh * 60 + mm;
+                self.local_now_cache = Some((minute_epoch, total));
+                return Some(total);
+            }
+        }
+        let fallback = u16::try_from(minute_epoch % 1440).unwrap_or(0);
+        self.local_now_cache = Some((minute_epoch, fallback));
+        Some(fallback)
+    }
+
+    /// Applies current `shell.settings` to live theme, language, grid, audio, video, and paths.
+    pub fn apply_settings_to_shell(&mut self) {
+        let now_mins = self.resolve_local_now_minutes();
+        self.shell.local_now_minutes = now_mins;
+        self.shell.prefs_dialog.now_minutes = now_mins;
+        self.shell.sync_runtime_from_prefs();
         self.autosave_cfg = resolve_autosave_config(&self.shell.settings);
         self.shell.file_menu.autosave_dir = Some(self.autosave_cfg.autosave_dir.clone());
-        self.shell.sync_autosave_interval_from_settings();
-        let aud = &self.shell.settings.audio;
-        self.shell.audio.spectrum_mode = aud.spectrum;
-        self.shell.audio.spectrum_freq_scale =
-            ui_audio::SpectrumFreqScale::from_u8(aud.spectrum_freq_scale);
-        self.shell.audio.auto_commit = aud.auto_commit;
-        self.shell.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
-        self.shell.audio.snap_to_lines = aud.snap_to_lines;
-        self.shell.audio.snap_distance_px = aud.snap_distance_px as f32;
-        self.shell.dialogue_timing.config.auto_commit = aud.auto_commit;
+        let user_dir = app_user_data_dir();
+        let fallback_base = user_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("hlouis-sub-edit"));
+        let catalog_dir = resolve_path_token(
+            &self.shell.settings.paths.styles_catalog_dir,
+            user_dir.as_deref(),
+            fallback_base.join("catalog"),
+        );
+        if self.shell.style_manager.storage_dir.as_deref() != Some(catalog_dir.as_path())
+            && !self
+                .shell
+                .settings
+                .paths
+                .styles_catalog_dir
+                .trim()
+                .is_empty()
+            && self.shell.settings.paths.styles_catalog_dir != "?user/catalog"
+        {
+            let second_avail = self.shell.style_manager.second_sub_available;
+            let target_second = self.shell.style_manager.target_second_sub;
+            let mut mgr = ui_style_manager::StyleManagerState::with_storage_dir(catalog_dir);
+            mgr.second_sub_available = second_avail;
+            mgr.target_second_sub = target_second;
+            self.shell.style_manager = mgr;
+        }
         let sc = &self.shell.settings.spellcheck;
         self.shell.editbox.spellcheck_enabled = sc.enabled;
         self.shell.grid.spell.enabled = sc.enabled;
@@ -1252,6 +1465,11 @@ impl EditorApp {
         }
         self.restore_ui_state_from_settings();
         self.sync_frame_cache_budget();
+        let preindex = self.shell.settings.video.idle_preindex_siblings;
+        let idx_max_mb = self.shell.settings.video.index_cache_max_mb;
+        if let Some(factory) = self.factory.as_mut() {
+            factory.set_video_index_preferences(preindex, idx_max_mb);
+        }
         self.video
             .set_hdr_display_mode(self.shell.settings.video.hdr_mode);
         self.video
@@ -1430,8 +1648,16 @@ impl EditorApp {
     }
 
     /// Executes a canonical command ID end-to-end against `document` and logic crates.
-    #[allow(clippy::too_many_lines)]
     pub fn execute_command(&mut self, cmd_id: &str) -> Result<(), AppError> {
+        self.execute_command_with_origin(cmd_id, false)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn execute_command_with_origin(
+        &mut self,
+        cmd_id: &str,
+        from_pending_queue: bool,
+    ) -> Result<(), AppError> {
         if self.shell.video.is_approximate()
             && (cmd_id.starts_with("time/snap/")
                 || cmd_id.starts_with("video/frame/")
@@ -1457,7 +1683,11 @@ impl EditorApp {
         match cmd_id {
             "subtitle/new" => self.new_script(),
             "subtitle/save" => {
-                let _ = self.save()?;
+                if second_sub_bridge::edit_target_is_second(self) {
+                    let _ = self.save_second_subtitle_or_save_as()?;
+                } else {
+                    let _ = self.save_or_save_as()?;
+                }
             }
             "edit/undo" => {
                 if second_sub_bridge::edit_target_is_second(self)
@@ -2120,7 +2350,7 @@ impl EditorApp {
                 }
                 self.shell.status_message = format!("Removed {removed} fx line(s)");
             }
-            "audio/commit" => {
+            "audio/commit" | "audio/commit/stay" => {
                 self.commit_audio_selection(active)?;
             }
             "audio/commit/next" => {
@@ -2129,6 +2359,12 @@ impl EditorApp {
                 if let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
                     self.select_line(next_idx);
                     self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
+                }
+            }
+            "audio/commit/prev" => {
+                self.execute_command("audio/commit")?;
+                if let Some(prev_idx) = self.shell.grid.model.prev_visible_row(active) {
+                    self.select_line(prev_idx);
                 }
             }
             "grid/line/next" => {
@@ -2393,7 +2629,18 @@ impl EditorApp {
                     && !second_sub_bridge::try_run_second_sub_command(self, cmd_id)?
                     && !visual_tools_bridge::try_run_visual_command(self, cmd_id)
                 {
-                    self.shell.execute_command(cmd_id);
+                    if from_pending_queue {
+                        let mut deferred = std::mem::take(&mut self.shell.pending_commands);
+                        self.shell.execute_command(cmd_id);
+                        for next in self.shell.pending_commands.drain(..) {
+                            if next != cmd_id {
+                                deferred.push(next);
+                            }
+                        }
+                        self.shell.pending_commands = deferred;
+                    } else {
+                        self.shell.execute_command(cmd_id);
+                    }
                     if let Some(ref mut sec) = self.second_sub {
                         sec.set_active_line_filter(self.shell.grid.model.line_filter());
                     }
@@ -2447,56 +2694,6 @@ impl EditorApp {
         let tracked = self
             .collect_time_edits_for_cmd(&cmd, |_, _, _| reconcile::TimingProvenance::AudioOrTyped);
         self.commit_and_sync_tracked("shift times", cmd, CommitType::TIMES, &tracked)
-    }
-
-    /// Runs `ass_tools::shift_times` (frame-based) through `document` undo/redo, recording
-    /// `FrameLocked` provenance during Stage 1.
-    pub fn apply_shift_times_frames(
-        &mut self,
-        frames: u32,
-        forward: bool,
-        all_rows: bool,
-    ) -> Result<(), AppError> {
-        let tc = self.active_video_timecodes();
-        let frame_count = self
-            .stage1_timeline
-            .as_ref()
-            .map_or_else(
-                || self.video.frame_count(),
-                |(m, _)| u32::try_from(m.pts_ns.len()).unwrap_or(u32::MAX),
-            )
-            .max(1);
-        let frame_times_cs = self.cached_video_frame_times_cs(&tc, frame_count);
-        let sel_set: BTreeSet<usize> = self.shell.doc.selection().iter().copied().collect();
-        let opts = ShiftOptions {
-            amount: ShiftAmount::Frames {
-                frames,
-                frame_times_cs: &frame_times_cs,
-            },
-            direction: if forward {
-                ShiftDirection::Forward
-            } else {
-                ShiftDirection::Backward
-            },
-            target: ShiftTarget::Both,
-            affect: if all_rows {
-                ShiftAffect::All
-            } else {
-                ShiftAffect::Selected(&sel_set)
-            },
-        };
-        let cmd = shift_times(self.shell.doc.script(), opts)
-            .map_err(|e| AppError::Edit(e.to_string()))?;
-        let tracked = self.collect_time_edits_for_cmd(&cmd, |boundary, new_t, _| {
-            let tt = match boundary {
-                reconcile::BoundaryKind::Start => keyframes::TimeType::Start,
-                reconcile::BoundaryKind::End => keyframes::TimeType::End,
-            };
-            reconcile::TimingProvenance::FrameLocked {
-                frame: tc.time_cs_to_frame(new_t.as_cs(), tt),
-            }
-        });
-        self.commit_and_sync_tracked("shift times (frames)", cmd, CommitType::TIMES, &tracked)
     }
 
     /// Runs `ass_tools::timing_post_process` through `document` undo/redo, recording
@@ -2566,6 +2763,22 @@ impl EditorApp {
     pub fn apply_resample(&mut self, opts: &ResampleOptions) -> Result<(), AppError> {
         let cmd = resample_resolution(self.shell.doc.script(), opts)
             .map_err(|e| AppError::Edit(e.to_string()))?;
+        self.commit_and_sync("resample resolution", cmd, CommitType::EVERYTHING)
+    }
+
+    /// Runs `ass_tools::resample_resolution_with_source_matrix` honoring `source_ycbcr_matrix`
+    /// override and updates the document.
+    pub fn apply_resample_with_source_matrix(
+        &mut self,
+        opts: &ResampleOptions,
+        source_ycbcr_matrix: Option<&str>,
+    ) -> Result<(), AppError> {
+        let cmd = resample_resolution_with_source_matrix(
+            self.shell.doc.script(),
+            opts,
+            source_ycbcr_matrix,
+        )
+        .map_err(|e| AppError::Edit(e.to_string()))?;
         self.commit_and_sync("resample resolution", cmd, CommitType::EVERYTHING)
     }
 
@@ -3067,6 +3280,9 @@ impl EditorApp {
         second_sub_bridge::sync_pre_show(self);
         sign_tracker_host::poll_sign_tracker_job(self, Some(ui.ctx()));
         dialogs_exec::sync_dialog_on_open(self);
+        let now_mins = self.resolve_local_now_minutes();
+        self.shell.local_now_minutes = now_mins;
+        self.shell.prefs_dialog.now_minutes = now_mins;
         let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
         let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);
         let aud_ref: Option<&dyn ui_audio::AudioColumnProvider> = aud_adapter
@@ -3136,13 +3352,7 @@ impl EditorApp {
         };
         let res = reconcile::apply_reconciliation(&mut self.shell.doc, &proposal)
             .map_err(|e| AppError::Document(e.to_string()))?;
-        if let Some(sec) = self.shell.doc.script().events_section() {
-            for &row in &res.affected_rows {
-                if let Some(ev) = sec.get_event(row) {
-                    self.shell.grid.sync_row(row, ev);
-                }
-            }
-        }
+        self.sync_times_only_from_doc();
         self.rebuild_markers();
         let applied_s = res.applied.to_string();
         let skipped_s = res.skipped_stale.to_string();
@@ -3986,6 +4196,7 @@ impl EditorApp {
         self.stop_playback();
         self.frame_cache.clear();
         self.scene_detect.cancel();
+        sign_tracker_host::reset_for_video_change(self);
         self.video = video;
         self.video_path = video_path;
         let tc = self.video.timecodes().clone();
@@ -4247,6 +4458,215 @@ impl EditorApp {
             self.commit_and_sync("align subtitle to video", cmd, CommitType::TEXT)?;
         }
         Ok(result)
+    }
+}
+
+#[inline]
+fn count_section_lines(sec: &Section) -> usize {
+    match sec {
+        Section::Preamble(lines) => lines.len(),
+        Section::ScriptInfo(kv) | Section::AegisubGarbage(kv) => 1 + kv.entries.len(),
+        Section::Fonts(r) | Section::Graphics(r) | Section::Unknown(r) => 1 + r.lines.len(),
+        Section::Styles(st) => {
+            1 + st.pre_format_entries.len()
+                + usize::from(
+                    st.raw_format_line.is_some()
+                        || (st.should_emit_format_if_missing() && !st.format.is_empty()),
+                )
+                + st.entries.len()
+        }
+        Section::Events(ev) => {
+            1 + ev.pre_format_entries().len()
+                + usize::from(
+                    ev.raw_format_line.is_some()
+                        || (ev.should_emit_format_if_missing() && !ev.format.is_empty()),
+                )
+                + ev.entries().len()
+        }
+    }
+}
+
+fn init_autosave_slice_preamble(
+    slice: &mut AutosaveSliceState,
+    script: &ScriptFile,
+    ev_sec_idx: usize,
+    stem: String,
+    commit: u64,
+    now_ns: u64,
+) {
+    let Some(Section::Events(ev_sec)) = script.sections.get(ev_sec_idx) else {
+        return;
+    };
+    let per_line = script.line_endings.as_deref();
+    let default_le = script.line_ending;
+    slice.active = true;
+    slice.commit_id = commit;
+    slice.stem = stem;
+    slice.started_ns = now_ns;
+    slice.events_sec_idx = ev_sec_idx;
+    slice.next_entry_idx = 0;
+    slice.buf.clear();
+    slice.buf.reserve(
+        ev_sec
+            .entries()
+            .len()
+            .saturating_mul(152)
+            .saturating_add(1024),
+    );
+
+    if ev_sec_idx > 0 {
+        let prefix_script = ScriptFile {
+            has_bom: script.has_bom,
+            line_ending: script.line_ending,
+            line_endings: script.line_endings.clone(),
+            trailing_newline: false,
+            sections: script.sections[..ev_sec_idx].to_vec(),
+        };
+        serialize_ass_into(&prefix_script, &mut slice.buf);
+        slice.line_idx = prefix_script.sections.iter().map(count_section_lines).sum();
+    } else {
+        if script.has_bom {
+            slice.buf.push('\u{FEFF}');
+        }
+        slice.line_idx = 0;
+    }
+
+    slice_start_line(&mut slice.buf, per_line, default_le, &mut slice.line_idx);
+    slice.buf.push_str(&ev_sec.header);
+    for entry in ev_sec.pre_format_entries() {
+        slice_start_line(&mut slice.buf, per_line, default_le, &mut slice.line_idx);
+        write_event_entry_body(&mut slice.buf, entry, &ev_sec.format);
+    }
+    if let Some(raw_fmt) = &ev_sec.raw_format_line {
+        slice_start_line(&mut slice.buf, per_line, default_le, &mut slice.line_idx);
+        slice.buf.push_str(raw_fmt);
+    } else if ev_sec.should_emit_format_if_missing() && !ev_sec.format.is_empty() {
+        slice_start_line(&mut slice.buf, per_line, default_le, &mut slice.line_idx);
+        slice.buf.push_str("Format: ");
+        for (i, col) in ev_sec.format.iter().enumerate() {
+            if i > 0 {
+                slice.buf.push_str(", ");
+            }
+            slice.buf.push_str(col);
+        }
+    }
+}
+
+#[inline]
+fn slice_start_line(
+    out: &mut String,
+    per_line: Option<&[LineEnding]>,
+    default_le: LineEnding,
+    line_idx: &mut usize,
+) {
+    if *line_idx > 0 {
+        let le = per_line
+            .and_then(|v| v.get(*line_idx - 1).copied())
+            .unwrap_or(default_le);
+        out.push_str(le.as_str());
+    }
+    *line_idx += 1;
+}
+
+#[inline]
+fn write_event_entry_body(out: &mut String, entry: &EventEntry, format: &[String]) {
+    match entry {
+        EventEntry::Event(ev) => write_event_line_into(out, ev, None, format),
+        EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
+        EventEntry::Blank => {}
+    }
+}
+
+#[inline]
+fn push_sanitized_single_line(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        if !matches!(ch, '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+}
+
+fn write_trailing_kv(
+    out: &mut String,
+    kv: &KeyValueSection,
+    per_line: Option<&[LineEnding]>,
+    default_le: LineEnding,
+    line_idx: &mut usize,
+) {
+    slice_start_line(out, per_line, default_le, line_idx);
+    out.push_str(&kv.header);
+    for entry in &kv.entries {
+        slice_start_line(out, per_line, default_le, line_idx);
+        match entry {
+            KeyValueEntry::KeyValue {
+                key,
+                separator,
+                value,
+            } => {
+                push_sanitized_single_line(out, key);
+                out.push_str(separator);
+                push_sanitized_single_line(out, value);
+            }
+            KeyValueEntry::Comment(line) | KeyValueEntry::Raw(line) => out.push_str(line),
+            KeyValueEntry::Blank => {}
+        }
+    }
+}
+
+fn write_trailing_raw(
+    out: &mut String,
+    raw: &RawSection,
+    per_line: Option<&[LineEnding]>,
+    default_le: LineEnding,
+    line_idx: &mut usize,
+) {
+    slice_start_line(out, per_line, default_le, line_idx);
+    out.push_str(&raw.header);
+    for line in &raw.lines {
+        slice_start_line(out, per_line, default_le, line_idx);
+        out.push_str(line);
+    }
+}
+
+fn write_trailing_section(
+    out: &mut String,
+    sec: &Section,
+    per_line: Option<&[LineEnding]>,
+    default_le: LineEnding,
+    line_idx: &mut usize,
+) {
+    match sec {
+        Section::Preamble(lines) => {
+            for line in lines {
+                slice_start_line(out, per_line, default_le, line_idx);
+                out.push_str(line);
+            }
+        }
+        Section::ScriptInfo(kv) | Section::AegisubGarbage(kv) => {
+            write_trailing_kv(out, kv, per_line, default_le, line_idx);
+        }
+        Section::Fonts(raw) | Section::Graphics(raw) | Section::Unknown(raw) => {
+            write_trailing_raw(out, raw, per_line, default_le, line_idx);
+        }
+        Section::Styles(st) => {
+            let sub = ScriptFile {
+                has_bom: false,
+                line_ending: default_le,
+                line_endings: None,
+                trailing_newline: false,
+                sections: vec![Section::Styles(st.clone())],
+            };
+            let s = serialize_ass(&sub);
+            for line in s.split(default_le.as_str()) {
+                slice_start_line(out, per_line, default_le, line_idx);
+                out.push_str(line);
+            }
+        }
+        Section::Events(_) => {}
     }
 }
 
@@ -4742,6 +5162,411 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         let k0 = scene_detection::scene_cache_key_for_file_track(f.path(), Some(0)).expect("k0");
         let k1 = scene_detection::scene_cache_key_for_file_track(f.path(), Some(1)).expect("k1");
         assert_ne!(k0, k1);
+    }
+
+    struct DummyTestClock(u64);
+    impl playback::Clock for DummyTestClock {
+        fn now_ns(&self) -> u64 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn w14_all_catalog_commands_drain_pending_to_zero_in_one_tick() {
+        let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line 2\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        app.shell.doc.set_selection(Some(0), &[0, 1]);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        let clock = DummyTestClock(1_000_000_000);
+
+        for cmd in commands::COMMANDS {
+            if cmd.id == "app/new_window" {
+                continue;
+            }
+            app.shell.dialogs.open = None;
+            app.notice = None;
+            app.close_prompt_open = false;
+            app.second_sub_close_prompt_open = false;
+            app.shell.file_menu.modal = None;
+            app.shell.command_palette_open = false;
+
+            app.shell.execute_command(cmd.id);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.show(ui, &clock),
+            );
+            out.textures_delta.clear();
+            assert!(
+                app.shell.pending_commands.is_empty(),
+                "command '{}' must drain pending_commands to 0 in 1 tick, left {:?}",
+                cmd.id,
+                app.shell.pending_commands
+            );
+        }
+    }
+
+    #[test]
+    fn w14_open_autosave_selected_recovers_untitled_dirty_without_recent_pollution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let orig_path = dir.path().join("original.ass");
+        let autosave_path = dir.path().join("original.1234.AUTOSAVE.ass");
+        let ass_content = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Recovered line\n";
+        fs::write(&orig_path, ass_content).expect("write orig");
+        fs::write(&autosave_path, ass_content).expect("write autosave");
+
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.shell.settings.paths.autosave_dir =
+            dir.path().join("auto").to_string_lossy().into_owned();
+        app.apply_settings_to_shell();
+        app.open_file(&orig_path).expect("open orig");
+        assert!(app.session_lock.is_some());
+        assert_eq!(app.current_path.as_deref(), Some(orig_path.as_path()));
+        let recents_before = app.shell.file_menu.recent_files.clone();
+
+        app.shell.file_menu.pending_autosave_open = Some(autosave_path.clone());
+        app.shell
+            .pending_commands
+            .push("file/open_autosave_selected".to_owned());
+        let ctx = egui::Context::default();
+        let clock = DummyTestClock(2_000_000_000);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.show(ui, &clock),
+        );
+        out.textures_delta.clear();
+
+        assert!(
+            app.current_path.is_none(),
+            "autosave snapshot must open as untitled so Ctrl+S prompts Save As"
+        );
+        assert!(
+            app.shell.doc.is_dirty(),
+            "recovered autosave snapshot must be marked dirty"
+        );
+        assert!(
+            app.session_lock.is_none(),
+            "previous file session lock must be released"
+        );
+        assert_eq!(
+            app.shell.file_menu.recent_files, recents_before,
+            "autosave snapshot must not pollute recent_files"
+        );
+        assert_eq!(
+            app.shell.doc.script().events().next().map(AssEvent::text),
+            Some("Recovered line")
+        );
+    }
+
+    #[test]
+    fn w14_opus5_frame_sliced_autosave_5000_lines_and_mid_slice_invalidation() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut raw = String::from(
+            "\u{FEFF}[Script Info]\r\nTitle: Sliced 5k\r\nScriptType: v4.00+\r\nPlayResX: 1920\r\nPlayResY: 1080\r\n\r\n\
+             [V4+ Styles]\r\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\r\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\r\n\r\n\
+             [Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n",
+        );
+        for i in 0..5_000 {
+            let _ = write!(
+                raw,
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line {i}\r\n"
+            );
+        }
+        raw.push_str("\r\n[Aegisub Project Garbage]\r\nAudio File: dummy.wav\r\n");
+
+        let mut app = EditorApp::new_without_demo_media(parse_ass(&raw).value);
+        app.shell.settings.paths.autosave_dir = dir.path().to_string_lossy().into_owned();
+        app.shell.settings.autosave.enabled = true;
+        app.shell.settings.autosave.interval_seconds = 1;
+        app.apply_settings_to_shell();
+        app.shell.doc.mark_recovered_dirty();
+
+        // (a) 5,000 events completes across exactly 2 poll_autosave ticks, matching serialize_ass byte-for-byte.
+        app.poll_autosave(2_000_000_000).expect("slice 1");
+        assert!(
+            app.autosave_slice.active,
+            "first 4,000-event slice must keep remaining 1,000 events active for next tick"
+        );
+        assert_eq!(app.autosave_in_flight, 0);
+        assert!(app.next_autosave_repaint_delay(2_000_000_000).is_some());
+
+        app.poll_autosave(2_016_000_000).expect("slice 2");
+        assert!(
+            !app.autosave_slice.active,
+            "second tick finishes remaining 1,000 events + trailing sections"
+        );
+        assert_eq!(app.autosave_in_flight, 1);
+
+        let written_path = app
+            .flush_autosave()
+            .expect("flush")
+            .expect("autosave written path");
+        let written_bytes = fs::read(&written_path).expect("read autosave");
+        let expected_bytes = serialize_ass(app.shell.doc.script()).into_bytes();
+        assert_eq!(written_bytes, expected_bytes);
+
+        // (b) Editing mid-slice invalidates cleanly and restarts without corrupting the snapshot.
+        let before0 = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("ev0")
+            .text()
+            .to_owned();
+        app.commit_and_sync(
+            "dirty",
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: before0,
+                after: "Dirty 0".to_owned(),
+            },
+            CommitType::TEXT,
+        )
+        .expect("commit 0");
+
+        app.poll_autosave(10_000_000_000)
+            .expect("slice 1 restart test");
+        assert!(app.autosave_slice.active);
+        let old_slice_commit = app.autosave_slice.commit_id;
+
+        let before1 = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .nth(1)
+            .expect("ev1")
+            .text()
+            .to_owned();
+        app.commit_and_sync(
+            "mid-slice edit",
+            EditCommand::ModifyEventText {
+                index: 1,
+                before: before1,
+                after: "Edited mid-slice!".to_owned(),
+            },
+            CommitType::TEXT,
+        )
+        .expect("commit 1");
+
+        // Next tick detects changed commit_id, cancels stale slice, and starts fresh at slice 0!
+        app.poll_autosave(10_016_000_000)
+            .expect("restarted slice 1");
+        assert!(app.autosave_slice.active);
+        assert_ne!(app.autosave_slice.commit_id, old_slice_commit);
+
+        let updated_path = app
+            .flush_autosave()
+            .expect("flush updated")
+            .expect("updated path");
+        let updated_bytes = fs::read(&updated_path).expect("read updated");
+        let expected_updated = serialize_ass(app.shell.doc.script()).into_bytes();
+        assert_eq!(updated_bytes, expected_updated);
+    }
+
+    #[test]
+    fn w14_audio_commit_prev_reconcile_sync_and_subtitle_save_second_sub() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,A\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,B\n";
+        let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+        app.shell.doc.set_selection(Some(1), &[1]);
+        app.shell.audio.active_selection = timing_controller::TimeRangeMs {
+            start_ms: 3_100,
+            end_ms: 4_200,
+        };
+        app.execute_command("audio/commit/prev")
+            .expect("audio commit prev");
+        assert_eq!(app.shell.doc.active_line(), Some(0));
+        assert_eq!(
+            app.shell
+                .doc
+                .script()
+                .events()
+                .nth(1)
+                .expect("line 1")
+                .start()
+                .as_cs(),
+            310
+        );
+
+        // accept_reconciliation updates audio selection & dialogue timing cleanly.
+        let sid0 = app
+            .shell
+            .doc
+            .script()
+            .events()
+            .next()
+            .expect("ev0")
+            .stable_id();
+        app.pending_reconcile = Some(reconcile::ReconcileProposal {
+            diff: keyframes::TimelineDiffReport {
+                kind: keyframes::TimelineDiffKind::GlobalOffset {
+                    offset_ns: 500_000_000,
+                    mad_ns: 0,
+                },
+                sampled_anchors: 1,
+                median_delta_ns: 500_000_000,
+                mad_ns: 0,
+                max_abs_delta_ns: 500_000_000,
+                stage1_frames: 100,
+                verified_frames: 100,
+            },
+            updates: vec![reconcile::PendingLineUpdate {
+                stable_id: sid0,
+                expected_start: Some(AssTime::from_cs(100)),
+                expected_end: Some(AssTime::from_cs(200)),
+                new_start: Some(AssTime::from_cs(150)),
+                new_end: Some(AssTime::from_cs(250)),
+                frame_delta: 1,
+            }],
+            min_frame_delta: 1,
+            max_frame_delta: 1,
+        });
+        app.accept_reconciliation().expect("reconcile");
+        assert_eq!(app.shell.audio.active_selection.start_ms, 1_500);
+        assert_eq!(app.shell.audio.active_selection.end_ms, 2_500);
+        assert_eq!(app.shell.dialogue_timing.selection_ms().start_ms, 1_500);
+
+        // subtitle/save routes to active second subtitle when edit_target is Second.
+        let sec_path = dir.path().join("sec.ass");
+        fs::write(&sec_path, raw).expect("write sec");
+        app.open_second_subtitle(&sec_path).expect("open sec");
+        app.shell.second_sub_ui.editable = true;
+        if let Some(ref mut sec) = app.second_sub {
+            sec.set_mode(second_sub::SecondSubMode::Editable);
+            sec.set_edit_target(second_sub::EditTarget::Second);
+            let old = sec
+                .doc
+                .script()
+                .events()
+                .next()
+                .expect("ev")
+                .text()
+                .to_owned();
+            sec.commit_edit(
+                EditCommand::ModifyEventText {
+                    index: 0,
+                    before: old,
+                    after: "Sec edited".to_owned(),
+                },
+                CommitType::TEXT,
+                "edit",
+            )
+            .expect("commit");
+            assert!(sec.has_unsaved_changes());
+        }
+        app.execute_command("subtitle/save")
+            .expect("save second sub");
+        assert!(!app.second_sub.as_ref().expect("sec").has_unsaved_changes());
+    }
+
+    #[test]
+    fn w14_backup_enabled_default_zoom_fingerprint_tracker_and_vfr_automation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("backup_check.ass");
+        let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\n";
+        fs::write(&dest, ass).expect("seed dest");
+
+        let mut app = EditorApp::new_without_demo_media(parse_ass(ass).value);
+        app.shell.settings.paths.autobackup_dir =
+            dir.path().join("autoback").to_string_lossy().into_owned();
+        app.shell.settings.paths.autosave_dir =
+            dir.path().join("autosave").to_string_lossy().into_owned();
+        app.shell.settings.autosave.backup_enabled = false;
+        app.apply_settings_to_shell();
+        app.save_as(&dest).expect("save without backup");
+        assert_eq!(
+            fs::read_dir(&app.autosave_cfg.backup_dir).map_or(0, std::iter::Iterator::count),
+            0,
+            "backup_enabled=false must not create .ORIGINAL.ass"
+        );
+
+        app.shell.settings.autosave.backup_enabled = true;
+        app.apply_settings_to_shell();
+        app.save_as(&dest).expect("save with backup");
+        assert_eq!(
+            fs::read_dir(&app.autosave_cfg.backup_dir)
+                .expect("read backup")
+                .count(),
+            1,
+            "backup_enabled=true must create .ORIGINAL.ass"
+        );
+
+        // Fingerprint catches spectrum_freq_scale, EQ, Eye Comfort schedule, and layout_presets.
+        let fp0 = app.compute_ui_state_fingerprint();
+        app.shell.audio.spectrum_freq_scale = ui_audio::SpectrumFreqScale::Mel;
+        let fp1 = app.compute_ui_state_fingerprint();
+        assert_ne!(fp0, fp1);
+        app.shell.settings.audio_eq_bands_db[0] = 6.0;
+        let fp2 = app.compute_ui_state_fingerprint();
+        assert_ne!(fp1, fp2);
+        app.shell.settings.appearance.eye_comfort_schedule_enabled = true;
+        let fp3 = app.compute_ui_state_fingerprint();
+        assert_ne!(fp2, fp3);
+
+        // Sign tracker preserves custom region_quad across dialog reopen, resets on video change,
+        // and ignores cancelled background job results.
+        let vtc = keyframes::Timecodes::from_vfr_ms(vec![0, 42, 83, 125]).expect("vfr");
+        let vid = DummyVideoProvider::new(640, 360, 4, 2);
+        app.video = Box::new(vid);
+        app.shell.attach_video(vtc, 4, vec![0, 2], 640, 360);
+        let auto_ctx = automation_bridge::build_video_context(&mut app).expect("video ctx");
+        assert_eq!(auto_ctx.frame_times_ms.len(), 4);
+        assert_eq!(auto_ctx.keyframes, vec![0, 2]);
+
+        let custom_quad = [[10.0, 20.0], [110.0, 20.0], [110.0, 80.0], [10.0, 80.0]];
+        app.shell.dialogs.motion_tracker.region_quad = custom_quad;
+        sign_tracker_host::sync_motion_tracker_on_open(&mut app);
+        assert_eq!(app.shell.dialogs.motion_tracker.region_quad, custom_quad);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.sign_tracker.active_job = Some(sign_tracker_host::SignTrackerJob {
+            progress_done: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            total: 1,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            rx,
+            join_handle: None,
+        });
+        let _ = tx.send(Err("late result".to_owned()));
+        sign_tracker_host::poll_sign_tracker_job(&mut app, None);
+        assert_eq!(
+            app.shell.dialogs.motion_tracker.status_msg.as_deref(),
+            Some("Sign tracker cancelled.")
+        );
+
+        app.close_video();
+        assert_eq!(app.shell.dialogs.motion_tracker.region_quad, [[0.0; 2]; 4]);
+
+        // VisualOverlayEvent::SetMoveTimes writes \move(x1,y1,x2,y2,t1,t2) atomically.
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.shell
+            .video
+            .overlay
+            .pending_events
+            .push(ui_video::VisualOverlayEvent::SetMoveTimes {
+                t1: Some(120),
+                t2: Some(480),
+            });
+        visual_tools_bridge::process_pending_visual_events(&mut app);
+        let txt = app.shell.doc.script().events().next().expect("ev").text();
+        assert!(
+            txt.contains("\\move(") && txt.contains(",120,480)"),
+            "got {txt}"
+        );
     }
 }
 

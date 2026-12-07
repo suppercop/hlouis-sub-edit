@@ -636,9 +636,13 @@ impl AppShell {
             | DialogAction::ImportMkvTracks { .. }
             | DialogAction::ResolveMismatchResample
             | DialogAction::ResolveMismatchHeaderOnly
-            | DialogAction::ResolveMismatchIgnore
-            | DialogAction::AudioEqChanged => {
+            | DialogAction::ResolveMismatchIgnore => {
                 // Handled by dedicated modals / app-core bridges or live-applied in place.
+            }
+            DialogAction::AudioEqChanged => {
+                if self.hosted_by_app_core {
+                    self.forward_dialog_command("dialog/audio_eq/changed", false);
+                }
             }
             DialogAction::ApplyHlouisSelectByStyle { .. } => {
                 self.forward_dialog_command("dialog/hlouis_select_by_style/apply", true);

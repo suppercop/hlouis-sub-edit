@@ -253,8 +253,15 @@ impl EditorApp {
         let msg = msg.into();
         self.shell.status_message.clone_from(&msg);
         self.shell.dialogs.log_lines.push(format!("INFO  {msg}"));
-        if self.shell.dialogs.log_lines.len() > 2_000 {
-            self.shell.dialogs.log_lines.drain(..1_000);
+        let max_entries = self
+            .shell
+            .settings
+            .advanced
+            .log_max_entries
+            .clamp(100, 500_000);
+        if self.shell.dialogs.log_lines.len() > max_entries {
+            let excess = self.shell.dialogs.log_lines.len() - max_entries / 2;
+            self.shell.dialogs.log_lines.drain(..excess);
         }
     }
 
@@ -278,6 +285,7 @@ impl EditorApp {
         self.stop_playback();
         self.frame_cache.clear();
         self.scene_detect.cancel();
+        crate::sign_tracker_host::reset_for_video_change(self);
         self.video = video;
         self.video
             .set_hdr_display_mode(self.shell.settings.video.hdr_mode);
@@ -418,6 +426,7 @@ impl EditorApp {
         self.stop_playback();
         self.frame_cache.clear();
         self.scene_detect.cancel();
+        crate::sign_tracker_host::reset_for_video_change(self);
         self.video = video;
         self.shell.video_indexing_progress = None;
         self.stage1_tracker.clear();
@@ -454,6 +463,7 @@ impl EditorApp {
         self.stop_playback();
         self.frame_cache.clear();
         self.scene_detect.cancel();
+        crate::sign_tracker_host::reset_for_video_change(self);
         self.video = Box::new(provider);
         self.video_path = None;
         self.shell.file_menu.video_path_loaded = false;
@@ -984,9 +994,7 @@ impl EditorApp {
     fn handle_audio_ready(&mut self, duration_ms: i64) {
         self.shell.audio_indexing_progress = None;
         let markers = std::mem::take(&mut self.shell.audio_markers);
-        let prev_link = self.shell.audio.link_zoom_volume;
-        self.shell.attach_audio(duration_ms, markers);
-        self.shell.audio.link_zoom_volume = prev_link;
+        self.attach_audio_preserving_view_prefs(duration_ms, markers);
         self.rebuild_markers();
         if self.transport.pending_audio.is_none() {
             self.sync_audio_selection_after_attach();
@@ -1725,7 +1733,9 @@ impl EditorApp {
         self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
         self.frame_cache.clear();
         self.scene_detect.cancel();
+        crate::sign_tracker_host::reset_for_video_change(self);
         self.shell.detach_video();
+        self.shell.video_details = ui_dialogs_extra::VideoDetailsInfo::default();
         self.shell.video_indexing_progress = None;
         self.stage1_tracker.clear();
         self.stage1_timeline = None;
@@ -1963,11 +1973,13 @@ impl EditorApp {
                 if let Some(pb) = self.shell.playback.as_mut() {
                     let _ = pb.seek_keyframe(true);
                 }
+                self.stop_audio_only();
             }
             "video/frame/prev/keyframe" => {
                 if let Some(pb) = self.shell.playback.as_mut() {
                     let _ = pb.seek_keyframe(false);
                 }
+                self.stop_audio_only();
             }
             "video/focus_seek" => {
                 self.notify_status("Video seek focused");
@@ -2039,9 +2051,12 @@ impl EditorApp {
                     pb.set_speed_at(speed, clock);
                 }
             }
+            "dialog/audio_eq/changed" => {
+                self.ui_state_persist.mark_dirty_for_persist();
+            }
             other => {
                 // Remaining IDs are handled by the editing command layer.
-                self.execute_command(other)?;
+                self.execute_command_with_origin(other, true)?;
             }
         }
         Ok(())

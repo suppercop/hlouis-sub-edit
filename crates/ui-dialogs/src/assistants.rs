@@ -552,13 +552,19 @@ pub(crate) fn show_resample_dialog(
                 let mut sx = re.source_x;
                 let mut sy = re.source_y;
                 let width_resp = ui.add(egui::DragValue::new(&mut sx).range(1..=16384));
+                let source_width_a11y = catalog
+                    .get("dlg-resample-src-w-a11y")
+                    .unwrap_or("Source width");
                 width_resp.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(sx), "Source width")
+                    labeled_drag_info(ui.is_enabled(), f64::from(sx), source_width_a11y)
                 });
                 ui.label("×");
                 let height_resp = ui.add(egui::DragValue::new(&mut sy).range(1..=16384));
+                let source_height_a11y = catalog
+                    .get("dlg-resample-src-h-a11y")
+                    .unwrap_or("Source height");
                 height_resp.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(sy), "Source height")
+                    labeled_drag_info(ui.is_enabled(), f64::from(sy), source_height_a11y)
                 });
                 if width_resp.changed() || height_resp.changed() {
                     re.source_x = sx;
@@ -619,13 +625,19 @@ pub(crate) fn show_resample_dialog(
             ui.horizontal(|ui| {
                 let dx = ui.add(egui::DragValue::new(&mut d.dest_x).range(1..=16384));
                 focus_first_on_open(ui, ActiveDialog::Resample, &dx);
+                let width_lbl = catalog
+                    .get("dlg-resample-dst-w-a11y")
+                    .unwrap_or("Destination width");
                 dx.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_x), "Destination width")
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_x), width_lbl)
                 });
                 ui.label("×");
                 let dy = ui.add(egui::DragValue::new(&mut d.dest_y).range(1..=16384));
+                let height_lbl = catalog
+                    .get("dlg-resample-dst-h-a11y")
+                    .unwrap_or("Destination height");
                 dy.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_y), "Destination height")
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_y), height_lbl)
                 });
                 let vid_ok = re.video_loaded && re.video_width > 0 && re.video_height > 0;
                 if ui
@@ -746,8 +758,11 @@ pub(crate) fn show_resample_dialog(
                 ui.horizontal(|ui| {
                     ui.add_space(46.0);
                     let mt = ui.add(egui::DragValue::new(&mut d.margin_top).prefix("T:"));
+                    let mt_lbl = catalog
+                        .get("dlg-resample-margin-t-a11y")
+                        .unwrap_or("Margin Top");
                     mt.widget_info(|| {
-                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_top), "Margin Top")
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_top), mt_lbl)
                     });
                     if mt.changed() && re.symmetrical {
                         d.margin_bottom = d.margin_top;
@@ -755,19 +770,21 @@ pub(crate) fn show_resample_dialog(
                 });
                 ui.horizontal(|ui| {
                     let ml = ui.add(egui::DragValue::new(&mut d.margin_left).prefix("L:"));
+                    let left_label = catalog
+                        .get("dlg-resample-margin-l-a11y")
+                        .unwrap_or("Margin Left");
                     ml.widget_info(|| {
-                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_left), "Margin Left")
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_left), left_label)
                     });
                     if ml.changed() && re.symmetrical {
                         d.margin_right = d.margin_left;
                     }
                     let mr = ui.add(egui::DragValue::new(&mut d.margin_right).prefix("R:"));
+                    let right_label = catalog
+                        .get("dlg-resample-margin-r-a11y")
+                        .unwrap_or("Margin Right");
                     mr.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(d.margin_right),
-                            "Margin Right",
-                        )
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_right), right_label)
                     });
                     if mr.changed() && re.symmetrical {
                         d.margin_left = d.margin_right;
@@ -776,12 +793,11 @@ pub(crate) fn show_resample_dialog(
                 ui.horizontal(|ui| {
                     ui.add_space(46.0);
                     let mb = ui.add(egui::DragValue::new(&mut d.margin_bottom).prefix("B:"));
+                    let mb_lbl = catalog
+                        .get("dlg-resample-margin-b-a11y")
+                        .unwrap_or("Margin Bottom");
                     mb.widget_info(|| {
-                        labeled_drag_info(
-                            ui.is_enabled(),
-                            f64::from(d.margin_bottom),
-                            "Margin Bottom",
-                        )
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.margin_bottom), mb_lbl)
                     });
                     if mb.changed() && re.symmetrical {
                         d.margin_top = d.margin_bottom;

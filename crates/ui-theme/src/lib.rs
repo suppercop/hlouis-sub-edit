@@ -295,85 +295,24 @@ const DEFAULT_HEADING_SIZE: f32 = 14.0;
 const DEFAULT_EDIT_BOX_SIZE: f32 = 13.0;
 const CTRL_ROUNDING: CornerRadius = CornerRadius::same(3);
 
-const LIGHT_CTRL_INACTIVE: WidgetVisuals = WidgetVisuals {
-    bg_fill: Color32::from_rgb(252, 252, 252),
-    weak_bg_fill: Color32::from_rgb(252, 252, 252),
-    bg_stroke: Stroke {
-        width: 1.0,
-        color: Color32::from_rgb(196, 198, 204),
-    },
-    corner_radius: CTRL_ROUNDING,
-    fg_stroke: Stroke::NONE,
-    expansion: 0.0,
-};
-
-const LIGHT_CTRL_HOVERED: WidgetVisuals = WidgetVisuals {
-    bg_fill: Color32::from_rgb(224, 238, 252),
-    weak_bg_fill: Color32::from_rgb(224, 238, 252),
-    bg_stroke: Stroke {
-        width: 1.0,
-        color: Color32::from_rgb(0, 120, 212),
-    },
-    corner_radius: CTRL_ROUNDING,
-    fg_stroke: Stroke::NONE,
-    expansion: 0.0,
-};
-
-const LIGHT_CTRL_ACTIVE: WidgetVisuals = WidgetVisuals {
-    bg_fill: Color32::from_rgb(196, 224, 249),
-    weak_bg_fill: Color32::from_rgb(196, 224, 249),
-    bg_stroke: Stroke {
-        width: 1.2,
-        color: Color32::from_rgb(0, 90, 158),
-    },
-    corner_radius: CTRL_ROUNDING,
-    fg_stroke: Stroke::NONE,
-    expansion: 0.0,
-};
-
-const DARK_CTRL_INACTIVE: WidgetVisuals = WidgetVisuals {
-    bg_fill: Color32::from_rgb(50, 54, 62),
-    weak_bg_fill: Color32::from_rgb(50, 54, 62),
-    bg_stroke: Stroke {
-        width: 1.0,
-        color: Color32::from_rgb(84, 90, 102),
-    },
-    corner_radius: CTRL_ROUNDING,
-    fg_stroke: Stroke::NONE,
-    expansion: 0.0,
-};
-
-const DARK_CTRL_HOVERED: WidgetVisuals = WidgetVisuals {
-    bg_fill: Color32::from_rgb(56, 82, 114),
-    weak_bg_fill: Color32::from_rgb(56, 82, 114),
-    bg_stroke: Stroke::NONE,
-    corner_radius: CTRL_ROUNDING,
-    fg_stroke: Stroke {
-        width: 1.0,
-        color: Color32::from_rgb(242, 245, 250),
-    },
-    expansion: 0.0,
-};
-
-const DARK_CTRL_ACTIVE: WidgetVisuals = WidgetVisuals {
-    bg_fill: Color32::from_rgb(38, 102, 166),
-    weak_bg_fill: Color32::from_rgb(38, 102, 166),
-    bg_stroke: Stroke {
-        width: 1.2,
-        color: Color32::from_rgb(138, 196, 250),
-    },
-    corner_radius: CTRL_ROUNDING,
-    fg_stroke: Stroke {
-        width: 1.0,
-        color: Color32::WHITE,
-    },
-    expansion: 0.0,
-};
+/// Branchless integer RGB blend (`num / den`, power-of-2 `den` preferred) staying in `Palette`'s
+/// colour space (so Eye Comfort warmth and Aqua Splash accents are never polluted by raw blue).
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn mix_rgb_color(a: Rgba8, b: Rgba8, num: u16, den: u16) -> Color32 {
+    let inv = den - num;
+    Color32::from_rgb(
+        ((a.r as u16 * inv + b.r as u16 * num) / den) as u8,
+        ((a.g as u16 * inv + b.g as u16 * num) / den) as u8,
+        ((a.b as u16 * inv + b.b as u16 * num) / den) as u8,
+    )
+}
 
 #[inline]
 fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     let border_stroke = Stroke::new(1.0, rgba(pal.border));
     let focus_stroke = Stroke::new(1.0, rgba(pal.focus_ring));
+    let active_stroke = Stroke::new(1.2, rgba(pal.focus_ring));
     let text_primary_stroke = Stroke::new(1.0, rgba(pal.text_primary));
     let selection_text_stroke = Stroke::new(1.0, rgba(pal.selection_text));
     let rounding = CornerRadius::same(2);
@@ -405,18 +344,34 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
     v.text_cursor.preview = false;
     v.text_cursor.blink = false; // Caret blink OFF by default per UI spec
 
-    let (mut inactive_ctrl, mut hovered_ctrl, mut active_ctrl) = if pal.dialog_bg.r > 128 {
-        (LIGHT_CTRL_INACTIVE, LIGHT_CTRL_HOVERED, LIGHT_CTRL_ACTIVE)
-    } else {
-        (DARK_CTRL_INACTIVE, DARK_CTRL_HOVERED, DARK_CTRL_ACTIVE)
+    let inactive_fill = mix_rgb_color(pal.grid_bg, pal.panel_bg, 1, 2);
+    let hovered_fill = mix_rgb_color(pal.hover, pal.selection_bg, 1, 4);
+    let active_fill = mix_rgb_color(pal.hover, pal.selection_bg, 3, 8);
+
+    let inactive_ctrl = WidgetVisuals {
+        bg_fill: inactive_fill,
+        weak_bg_fill: inactive_fill,
+        bg_stroke: border_stroke,
+        corner_radius: CTRL_ROUNDING,
+        fg_stroke: text_primary_stroke,
+        expansion: 0.0,
     };
-    inactive_ctrl.fg_stroke = text_primary_stroke;
-    if pal.dialog_bg.r > 128 {
-        hovered_ctrl.fg_stroke = text_primary_stroke;
-        active_ctrl.fg_stroke = text_primary_stroke;
-    } else {
-        hovered_ctrl.bg_stroke = focus_stroke;
-    }
+    let hovered_ctrl = WidgetVisuals {
+        bg_fill: hovered_fill,
+        weak_bg_fill: hovered_fill,
+        bg_stroke: focus_stroke,
+        corner_radius: CTRL_ROUNDING,
+        fg_stroke: text_primary_stroke,
+        expansion: 0.0,
+    };
+    let active_ctrl = WidgetVisuals {
+        bg_fill: active_fill,
+        weak_bg_fill: active_fill,
+        bg_stroke: active_stroke,
+        corner_radius: CTRL_ROUNDING,
+        fg_stroke: text_primary_stroke,
+        expansion: 0.0,
+    };
 
     v.widgets = Widgets {
         noninteractive: WidgetVisuals {
@@ -439,19 +394,6 @@ fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
             expansion: 0.0,
         },
     };
-}
-
-/// Maps a [`theme::Palette`] into [`egui::Visuals`] with Aegisub 3.2.2 compact widget geometry,
-/// crisp 1-px borders, and caret blink disabled by default.
-#[must_use]
-pub fn build_visuals(pal: &Palette, dark: bool) -> Visuals {
-    let mut v = if dark {
-        Visuals::dark()
-    } else {
-        Visuals::light()
-    };
-    apply_palette_to_visuals(&mut v, pal);
-    v
 }
 
 fn init_base_style(dark: bool) -> Style {
@@ -894,6 +836,77 @@ mod tests {
     }
 
     #[test]
+    fn widget_visuals_meet_contrast_and_eye_comfort_bounds_across_all_themes() {
+        fn rel_lum(c: Color32) -> f64 {
+            let chan = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * chan(c.r()) + 0.7152 * chan(c.g()) + 0.0722 * chan(c.b())
+        }
+        let ratio = |fg: Color32, bg: Color32| {
+            let l1 = rel_lum(fg);
+            let l2 = rel_lum(bg);
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        };
+        for spec in [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength: 100,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 100,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength: 65,
+            },
+        ] {
+            let pal = theme::palette(spec);
+            let mut visuals = egui::Visuals::default();
+            apply_palette_to_visuals(&mut visuals, &pal);
+            for (name, wv) in [
+                ("noninteractive", visuals.widgets.noninteractive),
+                ("inactive", visuals.widgets.inactive),
+                ("hovered", visuals.widgets.hovered),
+                ("active", visuals.widgets.active),
+                ("open", visuals.widgets.open),
+            ] {
+                let c = ratio(wv.fg_stroke.color, wv.bg_fill);
+                assert!(
+                    c >= 4.5,
+                    "{spec:?} {name} contrast too low: {c:.2}:1 (fg={:?}, bg={:?})",
+                    wv.fg_stroke.color,
+                    wv.bg_fill
+                );
+                if spec.is_eye_comfort() && spec.base_theme() != BaseTheme::AquaSplash {
+                    assert!(
+                        c <= 10.0,
+                        "{spec:?} {name} contrast exceeds Eye Comfort ceiling: {c:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn modal_window_closes_on_first_x_click_blocks_backdrop_and_aligns_footer() {
         use egui_kittest::kittest::Queryable;
         use std::cell::Cell;
@@ -1131,7 +1144,7 @@ impl GalleyEpoch {
     pub fn sync(&mut self, ctx: &egui::Context) -> u64 {
         let fresh = ctx.fonts_mut(|f| {
             f.layout_no_wrap(
-                "x".to_owned(),
+                String::new(),
                 egui::FontId::proportional(10.0),
                 egui::Color32::WHITE,
             )

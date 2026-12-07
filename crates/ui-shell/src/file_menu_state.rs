@@ -5,6 +5,8 @@
 use crate::AppShell;
 use egui::{Rect, TextureHandle, TextureId, TextureOptions, Ui, Vec2};
 use recovery::{OpenAutosaveAction, OpenAutosaveDialogState, show_open_autosave_dialog};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 const AEGISUB_FPS_CHOICES: [(&str, Option<f64>); 12] = [
     ("From video (VFR)", None),
@@ -158,6 +160,9 @@ pub struct FileMenuState {
     pub confirmed_non_ass_save: Option<(PathBuf, String, bool, Option<f64>)>,
     /// Lazily built Cyber-HUD icon atlas covering File, Edit, and Subtitle menus.
     menu_icon_atlas: MenuIconAtlasCache,
+    /// Per-menu-session cache of `Path::exists()` checks so open Recent submenus do not hit disk
+    /// synchronously every frame.
+    recent_exists_cache: RefCell<HashMap<PathBuf, bool>>,
 }
 
 impl Default for FileMenuState {
@@ -191,6 +196,7 @@ impl Default for FileMenuState {
             non_ass_dont_show_again: false,
             confirmed_non_ass_save: None,
             menu_icon_atlas: MenuIconAtlasCache::default(),
+            recent_exists_cache: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -205,7 +211,11 @@ fn remove_mru_path(list: &mut Vec<PathBuf>, path: &Path) {
     list.retain(|p| p.as_path() != path);
 }
 
-fn build_mru_entries(list: &[PathBuf]) -> Vec<RecentMenuEntry> {
+fn build_mru_entries_cached(
+    list: &[PathBuf],
+    cache: &RefCell<HashMap<PathBuf, bool>>,
+) -> Vec<RecentMenuEntry> {
+    let mut cache_ref = cache.borrow_mut();
     let mut out = Vec::with_capacity(list.len().min(MAX_RECENT_FILES));
     for (idx, path) in list.iter().take(MAX_RECENT_FILES).enumerate() {
         let name = path
@@ -213,31 +223,45 @@ fn build_mru_entries(list: &[PathBuf]) -> Vec<RecentMenuEntry> {
             .and_then(|s| s.to_str())
             .map_or_else(|| path.to_string_lossy().into_owned(), str::to_owned);
         let num = idx + 1;
+        let exists = *cache_ref
+            .entry(path.clone())
+            .or_insert_with(|| path.exists());
         out.push(RecentMenuEntry {
             label: format!("{num}. {name}"),
             path: path.clone(),
-            exists: path.exists(),
+            exists,
         });
     }
     out
 }
 
 impl FileMenuState {
+    /// Clears cached `Path::exists()` results when menus close or recent lists mutate so the next
+    /// menu open refreshes disk status without blocking every frame while open.
+    pub fn invalidate_recent_exists_cache(&self) {
+        let mut c = self.recent_exists_cache.borrow_mut();
+        if !c.is_empty() {
+            c.clear();
+        }
+    }
+
     /// Records `path` as the most recently opened subtitle file (deduplicated, newest first,
     /// capped at [`MAX_RECENT_FILES`] = 10).
     pub fn record_recent(&mut self, path: PathBuf) {
+        self.invalidate_recent_exists_cache();
         record_mru_path(&mut self.recent_files, path);
     }
 
     /// Removes `path` from the subtitle Recent list (e.g. when a missing file is clicked).
     pub fn remove_recent(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_files, path);
     }
 
     /// Builds up to [`MAX_RECENT_FILES`] Recent subtitle submenu entries.
     #[must_use]
     pub fn build_recent_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_files)
+        build_mru_entries_cached(&self.recent_files, &self.recent_exists_cache)
     }
 
     /// Records `path` in `Video -> Recent >` (ignoring synthetic `?dummy:` URIs).
@@ -245,66 +269,74 @@ impl FileMenuState {
         if path.to_string_lossy().starts_with("?dummy:") {
             return;
         }
+        self.invalidate_recent_exists_cache();
         record_mru_path(&mut self.recent_videos, path);
     }
 
     /// Removes `path` from `Video -> Recent >`.
     pub fn remove_recent_video(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_videos, path);
     }
 
     /// Builds up to [`MAX_RECENT_FILES`] Recent video entries.
     #[must_use]
     pub fn build_recent_video_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_videos)
+        build_mru_entries_cached(&self.recent_videos, &self.recent_exists_cache)
     }
 
     /// Records `path` in `Video -> Timecodes -> Recent >`.
     pub fn record_recent_timecodes(&mut self, path: PathBuf) {
+        self.invalidate_recent_exists_cache();
         record_mru_path(&mut self.recent_timecodes, path);
     }
 
     /// Removes `path` from `Video -> Timecodes -> Recent >`.
     pub fn remove_recent_timecodes(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_timecodes, path);
     }
 
     /// Builds up to [`MAX_RECENT_FILES`] Recent timecode entries.
     #[must_use]
     pub fn build_recent_timecodes_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_timecodes)
+        build_mru_entries_cached(&self.recent_timecodes, &self.recent_exists_cache)
     }
 
     /// Records `path` in `Video -> Keyframes -> Recent >`.
     pub fn record_recent_keyframes(&mut self, path: PathBuf) {
+        self.invalidate_recent_exists_cache();
         record_mru_path(&mut self.recent_keyframes, path);
     }
 
     /// Removes `path` from `Video -> Keyframes -> Recent >`.
     pub fn remove_recent_keyframes(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_keyframes, path);
     }
 
     /// Builds up to [`MAX_RECENT_FILES`] Recent keyframe entries.
     #[must_use]
     pub fn build_recent_keyframes_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_keyframes)
+        build_mru_entries_cached(&self.recent_keyframes, &self.recent_exists_cache)
     }
 
     /// Records `path` in `Audio -> Recent >`.
     pub fn record_recent_audio(&mut self, path: PathBuf) {
+        self.invalidate_recent_exists_cache();
         record_mru_path(&mut self.recent_audios, path);
     }
 
     /// Removes `path` from `Audio -> Recent >`.
     pub fn remove_recent_audio(&mut self, path: &Path) {
+        self.invalidate_recent_exists_cache();
         remove_mru_path(&mut self.recent_audios, path);
     }
 
     /// Builds up to [`MAX_RECENT_FILES`] Recent audio entries.
     #[must_use]
     pub fn build_recent_audio_entries(&self) -> Vec<RecentMenuEntry> {
-        build_mru_entries(&self.recent_audios)
+        build_mru_entries_cached(&self.recent_audios, &self.recent_exists_cache)
     }
 
     /// Lazily ensures the unified File/Edit/Subtitle Cyber-HUD icon atlas is uploaded for the
@@ -885,7 +917,7 @@ impl AppShell {
             },
         );
 
-        if closed_x || close_modal {
+        if (closed_x || close_modal) && !self.external_modal_open {
             self.file_menu.modal = None;
         }
     }

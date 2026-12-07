@@ -109,7 +109,7 @@ pub(crate) fn open_procedural_audio(app: &mut EditorApp, kind: ProceduralAudioKi
     let dur_ms = provider.duration_ms();
     app.stop_audio_only();
     let markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
-    app.shell.attach_audio(dur_ms, markers);
+    app.attach_audio_preserving_view_prefs(dur_ms, markers);
     app.audio = Some(Box::new(provider));
     app.audio_path = None;
     app.shell.audio_tracks.clear();

@@ -102,12 +102,6 @@ pub fn default_scene_cache_dir() -> Option<PathBuf> {
     Some(base.join("hlouis-sub-edit").join("bsindex"))
 }
 
-/// Computes a stable content-addressed cache key for `video_path` using the same 5 × 64 KiB
-/// sample offsets (`0%, 25%, 50%, 75%, 100%`) and SipHash-2-4 hash as `media::IndexStore`.
-pub fn scene_cache_key_for_file(video_path: &Path) -> io::Result<String> {
-    scene_cache_key_for_file_track(video_path, None)
-}
-
 /// Computes a track-scoped cache key (`B-09`) so multi-video-track containers never collide on
 /// cached keyframes across video streams.
 pub fn scene_cache_key_for_file_track(

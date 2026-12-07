@@ -2,8 +2,8 @@
 //! Cyber-HUD vector icons on File / Edit / Subtitle, cached locale titles, and zero per-frame
 //! allocations when dropdowns are closed.
 
-use crate::AppShell;
 use crate::file_menu_state::FileMenuState;
+use crate::{AppShell, VideoSplit};
 use egui::containers::menu::{MenuConfig, MenuState, SubMenu, SubMenuButton};
 use egui::{
     Align, Color32, CornerRadius, FocusDirection, Frame, Galley, Layout, PointerButton, Popup,
@@ -20,6 +20,61 @@ use theme::{BaseTheme, ThemeSpec};
 use ui_dialogs::{ActiveDialog, HelpTopic};
 use ui_theme::MenuIcon;
 use ui_video::AspectRatioMode;
+
+#[inline]
+pub(crate) fn menu_contrast_ratio(fg: Color32, bg: Color32) -> f64 {
+    #[inline]
+    fn channel(v: u8) -> f64 {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let l1 = 0.2126 * channel(fg.r()) + 0.7152 * channel(fg.g()) + 0.0722 * channel(fg.b());
+    let l2 = 0.2126 * channel(bg.r()) + 0.7152 * channel(bg.g()) + 0.0722 * channel(bg.b());
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+#[inline]
+fn mix_c32(a: Color32, b: Color32, num: u16, den: u16) -> Color32 {
+    let inv = den - num;
+    Color32::from_rgb(
+        ((u16::from(a.r()) * inv + u16::from(b.r()) * num) / den) as u8,
+        ((u16::from(a.g()) * inv + u16::from(b.g()) * num) / den) as u8,
+        ((u16::from(a.b()) * inv + u16::from(b.b()) * num) / den) as u8,
+    )
+}
+
+#[inline]
+pub(crate) fn checked_checkbox_tick_color(fill: Color32, visuals: &egui::Visuals) -> Color32 {
+    let pref = visuals.selection.stroke.color;
+    if menu_contrast_ratio(pref, fill) >= 4.5 {
+        return pref;
+    }
+    let primary = visuals.text_color();
+    if menu_contrast_ratio(primary, fill) >= 4.5 {
+        return primary;
+    }
+    if menu_contrast_ratio(Color32::WHITE, fill) >= menu_contrast_ratio(Color32::BLACK, fill) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+#[inline]
+pub(crate) fn checked_icon_row_tick_color(visuals: &egui::Visuals) -> Color32 {
+    let menu_bg = visuals.widgets.open.bg_fill;
+    let focus = visuals.hyperlink_color;
+    if menu_contrast_ratio(focus, menu_bg) >= 4.5 {
+        focus
+    } else {
+        visuals.text_color()
+    }
+}
 
 const MENU_KEYS: [(&str, &str); 9] = [
     ("menu-file", "File"),
@@ -313,22 +368,14 @@ fn paint_menu_row_constrained(
             if pressed_chk {
                 box_rect = box_rect.shrink(0.6);
             }
-            let is_light = ui.visuals().window_fill.r() > 128;
-            let accent = if is_light {
-                Color32::from_rgb(0, 108, 218)
-            } else {
-                Color32::from_rgb(46, 134, 246)
-            };
-            let hover_accent = if is_light {
-                Color32::from_rgb(24, 132, 242)
-            } else {
-                Color32::from_rgb(82, 166, 255)
-            };
+            let accent = ui.visuals().selection.bg_fill;
+            let focus = ui.visuals().hyperlink_color;
+            let hover_accent = mix_c32(accent, focus, 1, 3);
             if hovered_chk {
                 painter.rect_filled(
                     box_rect.expand(2.5),
                     CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45),
+                    Color32::from_rgba_unmultiplied(focus.r(), focus.g(), focus.b(), 45),
                 );
             }
             if chk {
@@ -341,18 +388,14 @@ fn paint_menu_row_constrained(
                 };
                 painter.rect_filled(box_rect, CornerRadius::same(2), fill);
                 if hovered_chk {
-                    let contrast_border = if is_light {
-                        Color32::from_rgb(0, 62, 140)
-                    } else {
-                        Color32::from_rgb(205, 228, 255)
-                    };
                     painter.rect_stroke(
                         box_rect,
                         CornerRadius::same(2),
-                        Stroke::new(1.25, contrast_border),
+                        Stroke::new(1.25, focus),
                         egui::StrokeKind::Inside,
                     );
                 }
+                let tick_base = checked_checkbox_tick_color(fill, ui.visuals());
                 let tick_alpha = if !enabled {
                     150
                 } else if hovered_chk {
@@ -362,7 +405,12 @@ fn paint_menu_row_constrained(
                 };
                 let tick_stroke = Stroke::new(
                     1.75,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, tick_alpha),
+                    Color32::from_rgba_unmultiplied(
+                        tick_base.r(),
+                        tick_base.g(),
+                        tick_base.b(),
+                        tick_alpha,
+                    ),
                 );
                 painter.line_segment(
                     [
@@ -379,11 +427,7 @@ fn paint_menu_row_constrained(
                     tick_stroke,
                 );
             } else {
-                let base_fill = if is_light {
-                    Color32::WHITE
-                } else {
-                    Color32::from_rgb(28, 32, 40)
-                };
+                let base_fill = ui.visuals().extreme_bg_color;
                 let fill = if !enabled {
                     Color32::from_rgba_unmultiplied(
                         base_fill.r(),
@@ -392,21 +436,13 @@ fn paint_menu_row_constrained(
                         140,
                     )
                 } else if hovered_chk {
-                    if is_light {
-                        Color32::from_rgb(232, 243, 255)
-                    } else {
-                        Color32::from_rgb(38, 60, 88)
-                    }
+                    ui.visuals().widgets.hovered.bg_fill
                 } else {
                     base_fill
                 };
-                let base_border = if is_light {
-                    Color32::from_rgb(85, 96, 112)
-                } else {
-                    Color32::from_rgb(170, 180, 196)
-                };
+                let base_border = ui.visuals().widgets.noninteractive.bg_stroke.color;
                 let (border_w, border_col) = if hovered_chk {
-                    (1.5, accent)
+                    (1.5, focus)
                 } else if enabled {
                     (1.3, base_border)
                 } else {
@@ -430,7 +466,7 @@ fn paint_menu_row_constrained(
                 if hovered_chk {
                     let ghost_stroke = Stroke::new(
                         1.55,
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 95),
+                        Color32::from_rgba_unmultiplied(focus.r(), focus.g(), focus.b(), 95),
                     );
                     painter.line_segment(
                         [
@@ -469,7 +505,7 @@ fn paint_menu_row_constrained(
         } else if checked == Some(true) && has_icon {
             let cx = rect.right() - MENU_RIGHT_PAD - 6.0;
             let cy = rect.center().y;
-            let tick_col = ui.visuals().selection.bg_fill;
+            let tick_col = checked_icon_row_tick_color(ui.visuals());
             painter.line_segment(
                 [Pos2::new(cx - 4.0, cy), Pos2::new(cx - 1.2, cy + 3.2)],
                 Stroke::new(1.65, tick_col),
@@ -920,6 +956,7 @@ impl AppShell {
             let mut cmd_to_run: Option<&'static str> = None;
             let mut chosen_auto_macro: Option<String> = None;
             let mut auto_menu_open = false;
+            let mut recent_submenu_open = false;
             let mut recent_clicked: Option<(RecentMenuKind, PathBuf, bool)> = None;
             let mut next_help: Option<HelpTopic> = None;
             let btn_rects = self.menu_bar_btn_rects;
@@ -1114,6 +1151,7 @@ impl AppShell {
                         true,
                         Some(file_inner_w),
                         |ui| {
+                            recent_submenu_open = true;
                             let def_right_x = self
                                 .default_video_pane_right_x
                                 .unwrap_or(auto_mid_x + 220.0);
@@ -1364,7 +1402,7 @@ impl AppShell {
                         .catalog
                         .get("menu-edit-spellcheck")
                         .unwrap_or("Spell Check");
-                    let _ = styled_menu_checkbox_w(
+                    if styled_menu_checkbox_w(
                         ui,
                         tex_id,
                         None,
@@ -1372,7 +1410,12 @@ impl AppShell {
                         spell_lbl,
                         true,
                         Some(edit_inner_w),
-                    );
+                    )
+                    .0
+                    {
+                        self.sync_spellcheck_enabled();
+                        ui.close();
+                    }
                     let norm_all_lbl = self
                         .catalog
                         .get("menu-edit-normalize-tones")
@@ -2270,6 +2313,7 @@ impl AppShell {
                         true,
                         Some(video_inner_w),
                         |ui| {
+                            recent_submenu_open = true;
                             let def_right_x = self
                                 .default_video_pane_right_x
                                 .unwrap_or(auto_mid_x + 220.0);
@@ -2501,6 +2545,7 @@ impl AppShell {
                                 true,
                                 Some(sub_w),
                                 |ui| {
+                                    recent_submenu_open = true;
                                     let tc_rec_w =
                                         flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
                                     let entries = self.file_menu.build_recent_timecodes_entries();
@@ -2599,6 +2644,7 @@ impl AppShell {
                                 true,
                                 Some(sub_w),
                                 |ui| {
+                                    recent_submenu_open = true;
                                     let kf_rec_w =
                                         flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
                                     let entries = self.file_menu.build_recent_keyframes_entries();
@@ -3036,6 +3082,7 @@ impl AppShell {
                         true,
                         Some(audio_inner_w),
                         |ui| {
+                            recent_submenu_open = true;
                             let recent_w =
                                 flush_submenu_inner_w(ui, edit_box_comment_right_x, 220.0);
                             let entries = self.file_menu.build_recent_audio_entries();
@@ -3800,9 +3847,20 @@ impl AppShell {
                                     if styled_menu_item_w(ui, None, None, disp, "", true, sub_w)
                                         .clicked()
                                     {
-                                        let _ = self
+                                        if self
                                             .layout_presets
-                                            .apply_preset(&raw_name, &mut self.layout_state);
+                                            .apply_preset(&raw_name, &mut self.layout_state)
+                                        {
+                                            if raw_name == crate::layout_presets::BUILTIN_CLASSIC {
+                                                self.video_split = VideoSplit::Auto;
+                                                self.video.zoom_mode = ui_video::ZoomMode::Fit;
+                                            } else {
+                                                self.video_split = VideoSplit::Manual;
+                                            }
+                                            self.layout_state.video_aspect = None;
+                                            self.layout_state.preferred_video_size = None;
+                                            self.cached_layout = None;
+                                        }
                                         ui.close();
                                     }
                                 } else {
@@ -3819,9 +3877,15 @@ impl AppShell {
                                         )
                                         .clicked()
                                         {
-                                            let _ = self
+                                            if self
                                                 .layout_presets
-                                                .apply_preset(&raw_name, &mut self.layout_state);
+                                                .apply_preset(&raw_name, &mut self.layout_state)
+                                            {
+                                                self.video_split = VideoSplit::Manual;
+                                                self.layout_state.video_aspect = None;
+                                                self.layout_state.preferred_video_size = None;
+                                                self.cached_layout = None;
+                                            }
                                             ui.close();
                                         }
                                         ui.scope(|ui| {
@@ -3831,9 +3895,9 @@ impl AppShell {
                                             if ui
                                                 .add(egui::Button::new(del_lbl).stroke(btn_stroke))
                                                 .clicked()
+                                                && self.layout_presets.delete_preset(&raw_name)
                                             {
-                                                let _ =
-                                                    self.layout_presets.delete_preset(&raw_name);
+                                                self.sync_layout_presets_to_settings();
                                             }
                                         });
                                     });
@@ -3863,6 +3927,7 @@ impl AppShell {
                                         let n = self.layout_presets.new_preset_name.clone();
                                         if self.layout_presets.save_preset(&n, self.layout_state) {
                                             self.layout_presets.new_preset_name.clear();
+                                            self.sync_layout_presets_to_settings();
                                         }
                                     }
                                 });
@@ -4232,6 +4297,9 @@ impl AppShell {
             .rect,
         );
 
+            if !recent_submenu_open {
+                self.file_menu.invalidate_recent_exists_cache();
+            }
             if let Some(topic) = next_help {
                 self.dialogs.open = Some(ActiveDialog::Help(topic));
             }
@@ -4256,10 +4324,16 @@ impl AppShell {
                             self.pending_commands.push("video/open/recent".to_owned());
                         }
                         RecentMenuKind::Timecodes => {
-                            let _ = self.open_timecodes_from_path(&path);
+                            if let Err(err) = self.open_timecodes_from_path(&path) {
+                                self.status_message.clone_from(&err);
+                                self.pending_error = Some(err);
+                            }
                         }
                         RecentMenuKind::Keyframes => {
-                            let _ = self.open_keyframes_from_path(&path);
+                            if let Err(err) = self.open_keyframes_from_path(&path) {
+                                self.status_message.clone_from(&err);
+                                self.pending_error = Some(err);
+                            }
                         }
                         RecentMenuKind::Audio => {
                             self.file_menu.pending_recent_audio_open = Some(path);

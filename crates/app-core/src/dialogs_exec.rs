@@ -234,15 +234,17 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
                 .resample
                 .to_resample_options()
                 .map_err(|e| AppError::Edit(e.to_string()))?;
-            let re = &app.shell.dialogs.resample_extra;
-            if re.source_override_active && re.source_x > 0 && re.source_y > 0 {
-                opts.source_override = Some((re.source_x, re.source_y));
-            }
-            if re.manual_ar {
-                opts.ar_mode = AspectRatioMode::Manual;
-            }
-            let (dx, dy) = (opts.dest_x, opts.dest_y);
-            app.apply_resample(&opts)?;
+            let (source_ycbcr_matrix, dx, dy) = {
+                let re = &app.shell.dialogs.resample_extra;
+                if re.source_override_active && re.source_x > 0 && re.source_y > 0 {
+                    opts.source_override = Some((re.source_x, re.source_y));
+                }
+                if re.manual_ar {
+                    opts.ar_mode = AspectRatioMode::Manual;
+                }
+                (re.source_ycbcr_matrix.clone(), opts.dest_x, opts.dest_y)
+            };
+            app.apply_resample_with_source_matrix(&opts, Some(&source_ycbcr_matrix))?;
             app.shell.status_message = format!("Resampled script to {dx}x{dy}");
             Ok(true)
         }
@@ -943,8 +945,10 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     app.shell.audio.video_marker_ms = Some(target_ms);
     if let Some(pb) = app.shell.playback.as_mut() {
         pb.seek_frame(target_frame);
+        app.stop_audio_only();
         app.shell.status_message = format!("Jumped to frame {target_frame}");
     } else {
+        app.stop_audio_only();
         "Jump To: no video loaded.".clone_into(&mut app.shell.status_message);
     }
     let matching_row = app.shell.doc.script().events().position(|ev| {

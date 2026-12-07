@@ -1274,6 +1274,7 @@ fn parse_ui_state(sc: &mut Scanner<'_>, dst: &mut UiStatePrefs) -> Option<()> {
             "_recent_video_for_sub_mru" | "_recent_line_filter_for_sub_mru" => {
                 s.skip_string_array()?;
             }
+            // Delegate unknown fields and complex `layout_presets` arrays to serde fallback.
             _ => return None,
         }
         Some(())
@@ -1409,6 +1410,7 @@ fn empty_strings_default() -> AppSettings {
             recent_timecodes: Vec::new(),
             recent_keyframes: Vec::new(),
             recent_audios: Vec::new(),
+            layout_presets: Vec::new(),
         },
         unknown: Map::new(),
         playback_speed: 1.0,
@@ -2055,6 +2057,22 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
                 s.parse_string_vec(&mut out.ui_state.recent_audios)?;
             } else {
                 s.pos = recent_aud_pos;
+            }
+            let pos_before_presets = s.pos;
+            if s.comma_key_colon(br#""layout_presets""#) {
+                return None;
+            }
+            s.pos = pos_before_presets;
+            for mru_key in [
+                br#""_recent_video_for_sub_mru""#.as_slice(),
+                br#""_recent_line_filter_for_sub_mru""#.as_slice(),
+            ] {
+                let p = s.pos;
+                if s.comma_key_colon(mru_key) {
+                    s.skip_string_array()?;
+                } else {
+                    s.pos = p;
+                }
             }
             if !s.eat(b'}') {
                 return None;

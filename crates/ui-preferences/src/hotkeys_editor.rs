@@ -103,7 +103,32 @@ const KEY_CHOICES: &[&str] = &[
     "/",
     "\\",
     "`",
+    "KP_0",
+    "KP_1",
+    "KP_2",
+    "KP_3",
+    "KP_4",
+    "KP_5",
+    "KP_6",
+    "KP_7",
+    "KP_8",
+    "KP_9",
+    "KP_Enter",
+    "KP_Add",
+    "KP_Subtract",
+    "KP_Multiply",
+    "KP_Divide",
+    "KP_Decimal",
 ];
+
+fn fmt_catalog(catalog: &Catalog, key: &str, args: &[(&str, &str)], fallback: String) -> String {
+    let mut out = String::new();
+    if catalog.format_into(key, args, &mut out) {
+        out
+    } else {
+        fallback
+    }
+}
 
 #[derive(Debug, Clone)]
 struct CachedCommandRow {
@@ -355,7 +380,12 @@ impl HotkeyEditorState {
         }
         if key == Key::Escape {
             self.capturing = false;
-            self.status_message = Some("Key capture cancelled.".to_owned());
+            let cat = Catalog::for_locale(locale);
+            self.status_message = Some(
+                cat.get("prefs-hotkeys-capture-cancelled")
+                    .unwrap_or("Key capture cancelled.")
+                    .to_owned(),
+            );
             return true;
         }
         if let Some(name) = egui_key_to_name(key) {
@@ -364,9 +394,16 @@ impl HotkeyEditorState {
             self.mod_shift = modifiers.shift;
             name.clone_into(&mut self.key_name);
             self.capturing = false;
-            self.status_message = self
-                .build_chord()
-                .map(|c| format!("Captured {} (not yet saved).", format_chord(c, locale)));
+            let cat = Catalog::for_locale(locale);
+            self.status_message = self.build_chord().map(|c| {
+                let chord_str = format_chord(c, locale);
+                fmt_catalog(
+                    &cat,
+                    "prefs-hotkeys-captured",
+                    &[("chord", &chord_str)],
+                    format!("Captured {chord_str} (not yet saved)."),
+                )
+            });
             return true;
         }
         false
@@ -387,22 +424,34 @@ impl HotkeyEditorState {
 
     /// Binds the currently selected command to the editor's chord in `self.context`.
     pub fn apply_binding(&mut self, commands: &mut CommandRegistry) -> bool {
+        let loc = self.cache_locale.unwrap_or(Locale::En);
+        let cat = Catalog::for_locale(loc);
         let Some(ref cmd_id) = self.selected_command else {
-            self.status_message = Some("Select a command first.".to_owned());
+            self.status_message = Some(
+                cat.get("prefs-hotkeys-select-cmd-first")
+                    .unwrap_or("Select a command first.")
+                    .to_owned(),
+            );
             return false;
         };
         let Some(chord) = self.build_chord() else {
-            self.status_message = Some(format!("Invalid key: '{}'", self.key_name));
+            self.status_message = Some(fmt_catalog(
+                &cat,
+                "prefs-hotkeys-invalid-key",
+                &[("key", &self.key_name)],
+                format!("Invalid key: '{}'", self.key_name),
+            ));
             return false;
         };
         commands.rebind(self.context, chord, cmd_id);
         self.cache_valid = false;
-        let loc = self.cache_locale.unwrap_or(Locale::En);
-        self.status_message = Some(format!(
-            "Bound {} -> {} ({:?})",
-            format_chord(chord, loc),
-            cmd_id,
-            self.context
+        let chord_str = format_chord(chord, loc);
+        let ctx_str = self.chrome_cache.context_str(self.context);
+        self.status_message = Some(fmt_catalog(
+            &cat,
+            "prefs-hotkeys-bound",
+            &[("chord", &chord_str), ("cmd", cmd_id), ("context", ctx_str)],
+            format!("Bound {chord_str} -> {cmd_id} ({ctx_str})"),
         ));
         true
     }
@@ -1225,14 +1274,44 @@ pub fn import_aegisub_hotkeys_from_path(
     path: &Path,
     commands: &mut CommandRegistry,
 ) -> Result<String, String> {
-    let raw =
-        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-    let count = commands
-        .import_aegisub_hotkey_json(&raw)
-        .map_err(|e| format!("Invalid Aegisub hotkey.json: {e}"))?;
-    Ok(format!(
-        "Imported {count} Aegisub hotkey(s) from {}",
-        path.display()
+    import_aegisub_hotkeys_from_path_with_catalog(path, commands, &Catalog::for_locale(Locale::En))
+}
+
+/// Imports an Aegisub `hotkey.json` file from `path` into `commands`, formatting localized
+/// status/error text via `catalog`.
+///
+/// # Errors
+/// Returns a localized human-readable error if the file cannot be read or parsed.
+pub fn import_aegisub_hotkeys_from_path_with_catalog(
+    path: &Path,
+    commands: &mut CommandRegistry,
+    catalog: &Catalog,
+) -> Result<String, String> {
+    let path_str = path.display().to_string();
+    let raw = fs::read_to_string(path).map_err(|e| {
+        let err_str = e.to_string();
+        fmt_catalog(
+            catalog,
+            "prefs-hotkeys-read-failed",
+            &[("path", &path_str), ("err", &err_str)],
+            format!("Failed to read {path_str}: {err_str}"),
+        )
+    })?;
+    let count = commands.import_aegisub_hotkey_json(&raw).map_err(|e| {
+        let err_str = e.to_string();
+        fmt_catalog(
+            catalog,
+            "prefs-hotkeys-invalid-json",
+            &[("err", &err_str)],
+            format!("Invalid Aegisub hotkey.json: {err_str}"),
+        )
+    })?;
+    let count_str = count.to_string();
+    Ok(fmt_catalog(
+        catalog,
+        "prefs-hotkeys-imported-count",
+        &[("count", &count_str), ("path", &path_str)],
+        format!("Imported {count_str} Aegisub hotkey(s) from {path_str}"),
     ))
 }
 
@@ -1328,6 +1407,11 @@ impl StandaloneHotkeysState {
     pub fn begin_session(&mut self, commands: &CommandRegistry) {
         if self.session_snapshot.is_none() {
             self.session_snapshot = Some(commands.clone());
+            self.search.clear();
+            self.cache_search.clear();
+            self.status_message = None;
+            self.status_is_error = false;
+            self.capturing = false;
             self.cache_valid = false;
         }
     }
@@ -1348,6 +1432,8 @@ impl StandaloneHotkeysState {
     /// Restores `commands` back to the session baseline (`Cancel` / `[X]` / `Esc`).
     pub fn cancel_session(&mut self, commands: &mut CommandRegistry) -> bool {
         self.capturing = false;
+        self.search.clear();
+        self.cache_search.clear();
         self.cache_valid = false;
         self.status_message = None;
         self.status_is_error = false;
@@ -1393,11 +1479,12 @@ impl StandaloneHotkeysState {
         if key == Key::Escape {
             self.capturing = false;
             self.status_is_error = false;
-            self.status_message = Some(if locale == Locale::Vi {
-                "Đã hủy bắt phím tắt.".to_owned()
-            } else {
-                "Key capture cancelled.".to_owned()
-            });
+            let cat = Catalog::for_locale(locale);
+            self.status_message = Some(
+                cat.get("prefs-hotkeys-capture-cancelled")
+                    .unwrap_or("Key capture cancelled.")
+                    .to_owned(),
+            );
             return true;
         }
         if let Some(name) = egui_key_to_name(key) {
@@ -1409,11 +1496,13 @@ impl StandaloneHotkeysState {
             self.status_is_error = false;
             if let Some(c) = self.build_chord() {
                 let fmt = format_chord(c, locale);
-                self.status_message = Some(if locale == Locale::Vi {
-                    format!("Đã bắt phím {fmt} (chưa gán).")
-                } else {
-                    format!("Captured {fmt} (click Assign to apply).")
-                });
+                let cat = Catalog::for_locale(locale);
+                self.status_message = Some(fmt_catalog(
+                    &cat,
+                    "prefs-hotkeys-captured",
+                    &[("chord", &fmt)],
+                    format!("Captured {fmt} (not yet saved)."),
+                ));
             }
             return true;
         }
@@ -1475,18 +1564,25 @@ impl StandaloneHotkeysState {
         };
         let Some(chord) = self.build_chord() else {
             self.status_is_error = true;
-            self.status_message = Some(format!("Invalid key: '{}'", self.key_name));
+            self.status_message = Some(fmt_catalog(
+                catalog,
+                "prefs-hotkeys-invalid-key",
+                &[("key", &self.key_name)],
+                format!("Invalid key: '{}'", self.key_name),
+            ));
             return false;
         };
         commands.rebind(target_ctx, chord, cmd_id);
         self.invalidate_cache();
         let loc = catalog.locale();
         self.status_is_error = false;
-        self.status_message = Some(format!(
-            "{} -> {} ({})",
-            format_chord(chord, loc),
-            cmd_id,
-            context_label(target_ctx, catalog)
+        let chord_str = format_chord(chord, loc);
+        let ctx_str = context_label(target_ctx, catalog);
+        self.status_message = Some(fmt_catalog(
+            catalog,
+            "prefs-hotkeys-bound",
+            &[("chord", &chord_str), ("cmd", cmd_id), ("context", ctx_str)],
+            format!("{chord_str} -> {cmd_id} ({ctx_str})"),
         ));
         true
     }
@@ -1503,11 +1599,12 @@ impl StandaloneHotkeysState {
         self.invalidate_cache();
         let ctx_str = context_label(target_ctx, catalog);
         self.status_is_error = false;
-        self.status_message = Some(if catalog.locale() == Locale::Vi {
-            format!("Đã xóa phím tắt của '{cmd_id}' trong {ctx_str}.")
-        } else {
-            format!("Cleared shortcut for '{cmd_id}' in {ctx_str}.")
-        });
+        self.status_message = Some(fmt_catalog(
+            catalog,
+            "prefs-hotkeys-cleared-cmd",
+            &[("cmd", cmd_id), ("context", ctx_str)],
+            format!("Cleared shortcut for '{cmd_id}' in {ctx_str}."),
+        ));
         true
     }
 
@@ -1522,11 +1619,12 @@ impl StandaloneHotkeysState {
         self.invalidate_cache();
         self.select_row(target_ctx, cmd_id, commands);
         self.status_is_error = false;
-        self.status_message = Some(if catalog.locale() == Locale::Vi {
-            format!("Đã khôi phục mặc định cho '{cmd_id}'.")
-        } else {
-            format!("Restored default shortcut for '{cmd_id}'.")
-        });
+        self.status_message = Some(fmt_catalog(
+            catalog,
+            "prefs-hotkeys-reset-cmd-done",
+            &[("cmd", cmd_id)],
+            format!("Restored default shortcut for '{cmd_id}'."),
+        ));
         true
     }
 
@@ -1704,6 +1802,13 @@ fn apply_chord_to_fields(
         269 => Some("Up".to_owned()),
         270 => Some("Down".to_owned()),
         281..=292 => Some(format!("F{}", code - 280)),
+        300..=309 => Some(format!("KP_{}", code - 300)),
+        310 => Some("KP_Enter".to_owned()),
+        311 => Some("KP_Add".to_owned()),
+        312 => Some("KP_Subtract".to_owned()),
+        313 => Some("KP_Multiply".to_owned()),
+        314 => Some("KP_Divide".to_owned()),
+        315 => Some("KP_Decimal".to_owned()),
         32..=126 => u8::try_from(code).ok().map(|b| char::from(b).to_string()),
         _ => None,
     };
@@ -2707,5 +2812,47 @@ mod tests {
             harness.query_by_label("Lưu phụ đề").is_some(),
             "Vietnamese UTF-8 CI search must match Lưu phụ đề"
         );
+    }
+
+    #[test]
+    fn numpad_chords_300_to_315_populate_fields_and_standalone_search_resets_on_cancel() {
+        for (code, expected) in [
+            (300, "KP_0"),
+            (305, "KP_5"),
+            (309, "KP_9"),
+            (310, "KP_Enter"),
+            (311, "KP_Add"),
+            (312, "KP_Subtract"),
+            (313, "KP_Multiply"),
+            (314, "KP_Divide"),
+            (315, "KP_Decimal"),
+        ] {
+            assert!(KEY_CHOICES.contains(&expected), "missing {expected}");
+            let chord = KeyChord::from_parts(KeyChord::CTRL, expected).expect("valid numpad chord");
+            assert_eq!(chord.raw_code() & 0xFFFF, code);
+            let mut ctrl = false;
+            let mut alt = false;
+            let mut shift = false;
+            let mut key_name = String::from("Space");
+            apply_chord_to_fields(chord, &mut ctrl, &mut alt, &mut shift, &mut key_name);
+            assert!(ctrl);
+            assert_eq!(key_name, expected);
+        }
+
+        let mut reg = CommandRegistry::new_default();
+        let mut st = StandaloneHotkeysState::default();
+        st.begin_session(&reg);
+        st.search = "sticky query".to_owned();
+        st.status_message = Some("old msg".to_owned());
+        assert!(st.cancel_session(&mut reg));
+        assert_eq!(st.search, "");
+        assert!(st.status_message.is_none());
+
+        // Also clear stale search/status left across OK -> reopen.
+        st.begin_session(&reg);
+        st.search = "old filter".to_owned();
+        st.commit_session();
+        st.begin_session(&reg);
+        assert_eq!(st.search, "");
     }
 }

@@ -3,13 +3,14 @@
 //! amend per drag (both single-line and multi-line selections).
 
 use crate::EditorApp;
-use ass_core::AssEvent;
+use ass_core::{AssEvent, EditCommand};
 use document::CommitType;
 use edit_ops::visual::{
     MoveDragTarget, Point2, RectClipSpec, ScriptCoords, VisualEditOp, apply_perspective_tags_into,
     apply_vector_clip_tag_into, apply_visual_op_into, build_visual_edit_command,
     evaluate_visual_state_with_text, solve_perspective_quad, upsert_tag_replacing_into,
 };
+use std::fmt::Write as _;
 use ui_video::{
     ActiveVisualTool, EyedropperTarget, OverlayMoveTarget, VectorClipMode, VectorClipPath,
     VisualOverlayEvent,
@@ -376,6 +377,11 @@ pub fn process_pending_visual_events(app: &mut EditorApp) {
                     &VisualEditOp::SetPos(Point2::new(x, y)),
                 );
             }
+            VisualOverlayEvent::SetMoveTimes { t1, t2 } => {
+                app.shell.video.overlay.move_t1 = t1;
+                app.shell.video.overlay.move_t2 = t2;
+                commit_move_times(app, &coords, time_ms, t1, t2);
+            }
             VisualOverlayEvent::ToggleMoveMode => {
                 let p1 = Point2::new(app.shell.video.drag_pos[0], app.shell.video.drag_pos[1]);
                 let p2 = Point2::new((p1.x + 120.0).min(coords.play_res_x), p1.y);
@@ -652,6 +658,101 @@ fn end_drag_session(app: &mut EditorApp) {
     app.visual_drag.last_fast_key = None;
     app.visual_drag.last_synced_key = None;
     app.sync_ui_from_doc();
+}
+
+fn commit_move_times(
+    app: &mut EditorApp,
+    coords: &ScriptCoords,
+    time_ms: i64,
+    t1: Option<i64>,
+    t2: Option<i64>,
+) {
+    if let Err(err) = app.shell.doc.flush_amend() {
+        app.notify_error(format!("Visual edit flush failed: {err}"));
+        return;
+    }
+    let mut baselines = Vec::new();
+    let Some(_active) = collect_target_baselines(app, &mut baselines) else {
+        return;
+    };
+    let round2 = |v: f64| -> f64 { (v * 100.0).round() / 100.0 };
+    let mut cmds = Vec::with_capacity(baselines.len());
+    for (idx, base_text) in baselines {
+        let Some(ev) = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(idx))
+        else {
+            continue;
+        };
+        let eff = evaluate_visual_state_with_text(
+            app.shell.doc.script(),
+            ev,
+            &base_text,
+            coords,
+            time_ms,
+        );
+        let (p1, p2) = eff.move_tag.map_or_else(
+            || {
+                (
+                    eff.pos,
+                    Point2::new((eff.pos.x + 120.0).min(coords.play_res_x), eff.pos.y),
+                )
+            },
+            |mv| (mv.p1, mv.p2),
+        );
+        app.visual_drag.tag_scratch.clear();
+        if let (Some(a), Some(b)) = (t1, t2) {
+            let _ = write!(
+                app.visual_drag.tag_scratch,
+                "\\move({},{},{},{},{a},{b})",
+                round2(p1.x),
+                round2(p1.y),
+                round2(p2.x),
+                round2(p2.y),
+            );
+        } else {
+            let _ = write!(
+                app.visual_drag.tag_scratch,
+                "\\move({},{},{},{})",
+                round2(p1.x),
+                round2(p1.y),
+                round2(p2.x),
+                round2(p2.y),
+            );
+        }
+        upsert_tag_replacing_into(
+            &base_text,
+            "move",
+            Some("pos"),
+            &app.visual_drag.tag_scratch,
+            None,
+            &mut app.visual_drag.text_scratch,
+        );
+        if app.visual_drag.text_scratch != base_text {
+            cmds.push(EditCommand::ModifyEventText {
+                index: idx,
+                before: base_text,
+                after: app.visual_drag.text_scratch.clone(),
+            });
+        }
+    }
+    let cmd = match cmds.len() {
+        0 => return,
+        1 => match cmds.pop() {
+            Some(c) => c,
+            None => return,
+        },
+        _ => EditCommand::Batch(cmds),
+    };
+    if let Err(err) = app.commit_and_sync("visual move times", cmd, CommitType::TEXT) {
+        app.notify_error(format!("Visual edit failed: {err}"));
+        return;
+    }
+    app.visual_drag.last_fast_key = None;
+    app.visual_drag.last_synced_key = None;
 }
 
 fn commit_discrete_op(

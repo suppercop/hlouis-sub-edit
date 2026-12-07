@@ -1380,11 +1380,10 @@ impl CommandRegistry {
                 m.clear();
             }
         }
-        if let Some(ref mut eff) = self.custom_effective {
-            for m in eff.iter_mut() {
-                m.clear();
-            }
-        }
+        let empty_eff = Box::new(std::array::from_fn(|_| {
+            HashMap::with_hasher(BuildHasherDefault::default())
+        }));
+        self.custom_effective = Some(empty_eff);
         Ok(self.apply_aegisub_hotkeys_counted(&parsed))
     }
 
@@ -1452,68 +1451,6 @@ impl CommandRegistry {
                 }
                 let comma = if ci + 1 < total_cmds { "," } else { "" };
                 let _ = writeln!(out, "]{comma}");
-            }
-            out.push_str("  }");
-        }
-        out.push_str("\n}\n");
-        out
-    }
-
-    /// Exports all active bindings to a deterministic JSON string grouped by Aegisub context.
-    #[must_use]
-    pub fn export_hotkeys_json(&self) -> String {
-        use std::collections::BTreeMap;
-        use std::fmt::Write as _;
-
-        let mut grouped: BTreeMap<&'static str, Vec<(String, &str)>> = BTreeMap::new();
-        let ctx_names = [
-            "Always",
-            "Default",
-            "Main Frame",
-            "Subtitle Grid",
-            "Subtitle Edit Box",
-            "Audio",
-            "Video",
-            "Timing",
-            "Karaoke",
-            "Styling Assistant",
-        ];
-        if let Some(ref custom) = self.custom_bindings {
-            for (idx, map) in custom.iter().enumerate() {
-                if map.is_empty() {
-                    continue;
-                }
-                let entry = grouped.entry(ctx_names[idx]).or_default();
-                for (&chord, cmd) in map {
-                    entry.push((chord.display_en(), cmd.as_ref()));
-                }
-            }
-        } else {
-            for (idx, map) in default_bindings().iter().enumerate() {
-                if map.is_empty() {
-                    continue;
-                }
-                let entry = grouped.entry(ctx_names[idx]).or_default();
-                for (&chord, &cmd) in map {
-                    entry.push((chord.display_en(), cmd));
-                }
-            }
-        }
-        let mut out = String::from("{\n");
-        for (ci, (ctx_name, mut entries)) in grouped.into_iter().enumerate() {
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            if ci > 0 {
-                out.push_str(",\n");
-            }
-            let _ = writeln!(out, "  \"{}\": {{", escape_json_str(ctx_name));
-            for (ei, (chord_str, cmd)) in entries.iter().enumerate() {
-                let comma = if ei + 1 < entries.len() { "," } else { "" };
-                let _ = writeln!(
-                    out,
-                    "    \"{}\": \"{}\"{comma}",
-                    escape_json_str(chord_str),
-                    escape_json_str(cmd)
-                );
             }
             out.push_str("  }");
         }
@@ -1916,7 +1853,7 @@ mod tests {
         );
 
         // Verify export JSON contains both Audio and Styling Assistant sections.
-        let exported = reg.export_hotkeys_json();
+        let exported = reg.export_aegisub_hotkeys_json();
         assert!(exported.contains("\"Audio\""));
         assert!(exported.contains("\"Styling Assistant\""));
     }
@@ -1996,9 +1933,9 @@ mod tests {
             KeyChord::from_parts(0, "\"").expect("q"),
             "cmd/q",
         );
-        let exported = reg.export_hotkeys_json();
-        assert!(exported.contains("\"\\\\\": \"cmd/bs\""));
-        assert!(exported.contains("\"\\\"\": \"cmd/q\""));
+        let exported = reg.export_aegisub_hotkeys_json();
+        assert!(exported.contains("\"key\": \"\\\\\""));
+        assert!(exported.contains("\"key\": \"\\\"\""));
 
         // Conflict deduplication on repeated rebinds.
         let mut r2 = CommandRegistry::new_default();
@@ -2192,5 +2129,31 @@ mod tests {
             def_chords
         );
         assert!(!reg.reset_command_to_default(HotkeyContext::Always, "subtitle/save"));
+    }
+
+    #[test]
+    fn replace_from_aegisub_hotkey_json_with_zero_valid_bindings_clears_effective_defaults() {
+        let mut reg = CommandRegistry::new_default();
+        let ctrl_s = KeyChord::from_parts(KeyChord::CTRL, "S").expect("Ctrl+S");
+        assert_eq!(
+            reg.lookup(HotkeyContext::Always, ctrl_s),
+            Some("subtitle/save")
+        );
+
+        let count = reg
+            .replace_from_aegisub_hotkey_json(
+                r#"{"Default":{"unknown/cmd":[{"modifiers":["Ctrl"],"key":"S"}]}}"#,
+            )
+            .expect("valid json");
+        assert_eq!(count, 0);
+        assert_eq!(
+            reg.lookup(HotkeyContext::Always, ctrl_s),
+            None,
+            "0-binding replacement must clear custom_effective rather than resurrecting defaults"
+        );
+        assert!(
+            reg.get("audio/commit/prev").is_some(),
+            "audio/commit/prev must be registered in COMMANDS"
+        );
     }
 }

@@ -5,7 +5,7 @@
 use crate::{EditorApp, build_demo_script};
 use ass_tools::{FindReplaceOptions, ResampleOptions, SearchField, SearchScope};
 use egui::{Pos2, RawInput, Rect, Vec2};
-use perf_metrics::{HdrHistogram, ScenarioResult, load_ceilings_json};
+use perf_metrics::{HdrHistogram, ScenarioResult, try_load_ceilings_json};
 use playback::Clock;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -58,15 +58,40 @@ pub fn default_ceilings_us() -> BTreeMap<String, u64> {
     m
 }
 
+/// Loads `ci/bench-ceilings.json` if present (or returns an explicit parse/I/O error via
+/// [`try_load_ceilings_json`]), merging over [`default_ceilings_us`].
+///
+/// # Errors
+/// Returns an error if an explicit `ceilings_path` cannot be read/parsed or the default
+/// `ci/bench-ceilings.json` exists with invalid JSON.
+pub fn try_resolve_ceilings(ceilings_path: Option<&Path>) -> Result<BTreeMap<String, u64>, String> {
+    let mut map = default_ceilings_us();
+    let p = ceilings_path.unwrap_or_else(|| Path::new("ci/bench-ceilings.json"));
+    let loaded = match try_load_ceilings_json(p) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            if ceilings_path.is_none() && !p.exists() {
+                return Ok(map);
+            }
+            return Err(err);
+        }
+    };
+    for (k, v) in loaded {
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
 /// Loads `ci/bench-ceilings.json` if present, merging over [`default_ceilings_us`].
 #[must_use]
 pub fn resolve_ceilings(ceilings_path: Option<&Path>) -> BTreeMap<String, u64> {
-    let mut map = default_ceilings_us();
-    let p = ceilings_path.unwrap_or_else(|| Path::new("ci/bench-ceilings.json"));
-    for (k, v) in load_ceilings_json(p) {
-        map.insert(k, v);
+    match try_resolve_ceilings(ceilings_path) {
+        Ok(map) => map,
+        Err(err) => {
+            eprintln!("warning: {err}; falling back to default ceilings");
+            default_ceilings_us()
+        }
     }
-    map
 }
 
 fn finish_hist(

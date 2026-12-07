@@ -121,6 +121,11 @@ pub trait VideoFrameSupplier {
     }
     /// Borrows the RGBA8 pixels for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<RgbaFrameRef<'_>>;
+    /// Fallback per-pixel sampler at normalized video UV `(u, v)` in `[0.0, 1.0)` for GPU/zero-copy
+    /// backends where [`Self::frame_rgba`] and [`Self::frame_image`] return `None`.
+    fn sample_pixel_uv_rgba(&self, _frame: u32, _u: f64, _v: f64) -> Option<[u8; 4]> {
+        None
+    }
 }
 
 /// Action emitted by the video panel controls or visual tool drag.
@@ -980,6 +985,13 @@ fn sample_screen_uv_rgba(
     {
         return Some((px, img.size[0], img.size[1]));
     }
+    if let Some(px) = supplier.sample_pixel_uv_rgba(frame, f64::from(vu), f64::from(vv)) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fw = display.video_w.round().max(1.0) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fh = display.video_h.round().max(1.0) as usize;
+        return Some((px, fw, fh));
+    }
     None
 }
 
@@ -1106,7 +1118,7 @@ fn paint_eyedropper_loupe(
             } else if let Some(img) = img_opt {
                 sample_color_image_at_uv(img, vu, vv)
             } else {
-                None
+                supplier.sample_pixel_uv_rgba(frame, f64::from(vu), f64::from(vv))
             }
             .unwrap_or(center_rgba);
             let cell_r = Rect::from_min_size(
@@ -1642,8 +1654,6 @@ pub fn show_video_panel(
                     format_ass_color_tag_into(target, &ass_bgr, &mut ass_tag);
                     if target == EyedropperTarget::Clipboard {
                         ui.ctx().copy_text(ass_bgr.clone());
-                    } else {
-                        state.overlay.staged_eyedropper_tag.clone_from(&ass_tag);
                     }
                     state.last_eyedropper_pick = Some(EyedropperPick {
                         target,
@@ -1678,7 +1688,9 @@ pub fn show_video_panel(
     });
 
     // Sub-toolbar for Drag / RectClip / VectorClip modes.
-    overlay::show_tool_sub_toolbar(ui, state, catalog);
+    if let Some(sub_act) = overlay::show_tool_sub_toolbar(ui, state, catalog) {
+        action = action.or(Some(sub_act));
+    }
 
     // Row 1 below video: seek track + keyframe ticks + vertical handle thumb.
     let seek_w = (ui.available_width() - 4.0).max(80.0);
@@ -2967,7 +2979,75 @@ mod tests {
         assert_eq!(pick.hex_rgb, "#1234AB");
         assert_eq!(pick.ass_bgr, "&HAB3412&");
         assert_eq!(pick.ass_tag, r"\3c&HAB3412&");
-        assert_eq!(state.overlay.staged_eyedropper_tag, r"\3c&HAB3412&");
+    }
+
+    #[test]
+    fn gpu_uv_sampler_fallback_drives_eyedropper_without_frame_rgba_or_image() {
+        struct GpuOnlySupplier;
+        impl VideoFrameSupplier for GpuOnlySupplier {
+            fn total_frames(&self) -> u32 {
+                10
+            }
+            fn is_keyframe(&self, _f: u32) -> bool {
+                true
+            }
+            fn frame_revision(&self, _f: u32) -> u64 {
+                1
+            }
+            fn frame_rgba(&self, _f: u32) -> Option<RgbaFrameRef<'_>> {
+                None
+            }
+            fn sample_pixel_uv_rgba(&self, _frame: u32, u: f64, v: f64) -> Option<[u8; 4]> {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Some([
+                    (u.clamp(0.0, 1.0) * 200.0).round() as u8,
+                    (v.clamp(0.0, 1.0) * 150.0).round() as u8,
+                    77,
+                    255,
+                ])
+            }
+        }
+        let mut display = VideoDisplayState::new(1280.0, 720.0, 1280.0, 720.0);
+        display.rotation = Rotation::Deg90;
+        let (px, fw, fh) = sample_screen_uv_rgba(&GpuOnlySupplier, 0, None, &display, 0.5, 0.25)
+            .expect("GPU UV fallback must resolve pixel");
+        assert_eq!((fw, fh), (1280, 720));
+        assert_eq!(px[2], 77);
+    }
+
+    #[test]
+    fn rotate_z_drag_and_arm_stay_consistent_under_flip_and_rotation() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::RotateZ;
+        state.overlay.origin_pos = [640.0, 360.0];
+        state.overlay.rot_z = 90.0;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        for (rot, fh, fv) in [
+            (Rotation::Deg0, false, false),
+            (Rotation::Deg0, true, false),
+            (Rotation::Deg0, false, true),
+            (Rotation::Deg90, false, false),
+            (Rotation::Deg180, true, true),
+            (Rotation::Deg270, true, false),
+        ] {
+            state.display.rotation = rot;
+            state.display.flip_h = fh;
+            state.display.flip_v = fv;
+            let (orig, ex, ey) =
+                overlay::rotate_z_screen_basis(&state.overlay, &state.display, rect);
+            let theta = (state.overlay.rot_z as f32).to_radians();
+            let arm = orig + (ex * theta.cos() - ey * theta.sin()) * 48.0;
+            let d = arm - orig;
+            let computed = visual_tools::compute_frz_deg(
+                visual_tools::Vec2::new(0.0, 0.0),
+                visual_tools::Vec2::new(f64::from(d.dot(ex)), f64::from(d.dot(ey))),
+                visual_tools::Modifiers::default(),
+            );
+            assert!(
+                (computed - 90.0).abs() < 0.01,
+                "RotateZ handle/drag mismatch for {rot:?} flip=({fh},{fv}): {computed}"
+            );
+        }
     }
 
     #[test]
@@ -3180,8 +3260,23 @@ mod tests {
             state_cell
                 .borrow()
                 .overlay
-                .staged_move_tag
-                .contains(r"\move(")
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, VisualOverlayEvent::SetMoveTimes { t1: Some(_), .. })),
+            "clicking t1 must emit VisualOverlayEvent::SetMoveTimes"
+        );
+        state_cell.borrow_mut().overlay.pending_events.clear();
+        harness.get_by_label("×t").click();
+        harness.run();
+        assert!(state_cell.borrow().overlay.move_t1.is_none());
+        assert!(
+            state_cell
+                .borrow()
+                .overlay
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, VisualOverlayEvent::SetMoveTimes { t1: None, t2: None })),
+            "clicking ×t must emit VisualOverlayEvent::SetMoveTimes(None, None)"
         );
 
         // Perspective overlay renders 3x3 homography grid + Z-rotation ring + rejects degenerate quad drag cleanly.
@@ -3343,7 +3438,13 @@ mod tests {
             },
         );
         o4.textures_delta.clear();
-        assert!(p_state.overlay.staged_perspective_tags.is_some());
+        assert!(
+            p_state
+                .overlay
+                .pending_events
+                .iter()
+                .any(|ev| matches!(ev, VisualOverlayEvent::Perspective { .. }))
+        );
         let w = p_state.perspective_quad[1][0] - p_state.perspective_quad[0][0];
         let h = p_state.perspective_quad[2][1] - p_state.perspective_quad[1][1];
         assert!(

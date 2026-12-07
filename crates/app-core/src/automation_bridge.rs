@@ -251,13 +251,11 @@ pub(crate) fn try_run_command(app: &mut EditorApp, cmd_id: &str) -> Result<bool,
         "dialog/automation/reload_one" => {
             ensure_loaded(app);
             if let Some(script_id) = app.shell.automation_script_action_id.take() {
-                app.automation
-                    .host
-                    .reload_script(&script_id)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                let res = app.automation.host.reload_script(&script_id);
                 log_script_load_errors(&app.shell.ring_log, &app.automation.host.scripts());
                 sync_ui_state(app);
                 app.automation.last_validation_key = None;
+                res.map_err(|e| AppError::Edit(e.to_string()))?;
             }
             Ok(true)
         }
@@ -420,9 +418,11 @@ fn apply_macro_outcome(app: &mut EditorApp, outcome: MacroOutcome) -> Result<(),
     emit_logs(&app.shell.ring_log, &log_target, &outcome.logs);
 
     let before = app.shell.doc.script();
+    let mut did_full_sync = false;
     if let Some((cmd, commit_type)) = diff_script_to_edit_command(before, &outcome.script) {
         let desc = format!("Automation: {}", outcome.macro_name);
         app.commit_and_sync(&desc, cmd, commit_type)?;
+        did_full_sync = commit_type != CommitType::TIMES && commit_type != CommitType::TEXT;
     }
 
     if outcome.selected_events.is_some() || outcome.active_event.is_some() {
@@ -444,7 +444,12 @@ fn apply_macro_outcome(app: &mut EditorApp, outcome: MacroOutcome) -> Result<(),
             .or_else(|| sel.first().copied());
         app.shell.doc.set_selection(active, &sel);
         app.shell.grid.model.set_selection(active, &sel);
-        app.sync_ui_from_doc();
+        if did_full_sync {
+            app.shell.editbox.active_line = None;
+            app.sync_audio_selection_from_active_line();
+        } else {
+            app.sync_ui_from_doc();
+        }
         app.shell.grid.scroll_to_active();
     }
 
@@ -622,19 +627,28 @@ fn diff_events(
     }
 }
 
-fn build_video_context(app: &EditorApp) -> Option<AutomationVideoContext> {
+pub(crate) fn build_video_context(app: &mut EditorApp) -> Option<AutomationVideoContext> {
     app.shell.playback.as_ref()?;
     let width = app.video.width().max(1);
     let height = app.video.height().max(1);
     let tc = app.active_video_timecodes();
-    let (fps_num_u64, fps_den_u64) = tc.cfr_rational().unwrap_or((24_000, 1_001));
-    let fps_num = u32::try_from(fps_num_u64).unwrap_or(24_000);
-    let fps_den = u32::try_from(fps_den_u64).unwrap_or(1_001);
-    let keyframes = app
-        .shell
-        .loaded_keyframes
-        .iter()
-        .map(|&f| i64::from(f))
+    let (fps_num, fps_den, frame_times_ms) =
+        if let Some((fps_num_u64, fps_den_u64)) = tc.cfr_rational() {
+            (
+                u32::try_from(fps_num_u64).unwrap_or(24_000),
+                u32::try_from(fps_den_u64).unwrap_or(1_001),
+                Vec::new(),
+            )
+        } else {
+            let frame_count = app.video.frame_count().max(1);
+            let cs = app.cached_video_frame_times_cs(&tc, frame_count);
+            let ms = cs.iter().map(|&c| i64::from(c) * 10).collect();
+            (24_000, 1_001, ms)
+        };
+    let keyframes: Vec<i64> = app
+        .active_video_keyframes()
+        .into_iter()
+        .map(i64::from)
         .collect();
     Some(AutomationVideoContext {
         width,
@@ -643,7 +657,7 @@ fn build_video_context(app: &EditorApp) -> Option<AutomationVideoContext> {
         aspect_ratio_type: 0,
         fps_num,
         fps_den,
-        frame_times_ms: Vec::new(),
+        frame_times_ms,
         keyframes,
     })
 }

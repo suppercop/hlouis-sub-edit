@@ -110,7 +110,14 @@ impl IconColors {
         let cyber_rgba = if is_dark_surface {
             mix_rgba(base_cyan, palette.text_primary, 1, 5)
         } else {
-            mix_rgba(base_cyan, palette.selection_bg, 2, 5)
+            // Pull light-mode accent towards text_primary so graphical contrast stays >= 3.0:1
+            // on light/warm Eye Comfort menu and toolbar backgrounds.
+            mix_rgba(
+                palette.focus_ring,
+                mix_rgba(base_cyan, palette.text_primary, 2, 5),
+                1,
+                2,
+            )
         };
         let mut fg_rgba = palette.text_primary;
         if is_dark_surface {
@@ -505,6 +512,69 @@ mod tests {
                 single_img.pixels, atlas_slot,
                 "toolbar helper diverged from atlas for {icon:?}"
             );
+        }
+    }
+
+    #[test]
+    fn icon_colors_meet_graphical_contrast_on_all_themes() {
+        fn rel_lum(c: theme::Rgba8) -> f64 {
+            let chan = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * chan(c.r) + 0.7152 * chan(c.g) + 0.0722 * chan(c.b)
+        }
+        fn contrast_ratio(a: theme::Rgba8, b: theme::Rgba8) -> f64 {
+            let (l1, l2) = (rel_lum(a), rel_lum(b));
+            let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+        let themes = [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Light,
+                strength: 100,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength: 65,
+            },
+        ];
+        for spec in themes {
+            let pal = theme::palette(spec);
+            let colors = IconColors::from_palette(&pal);
+            let cyber = theme::Rgba8::rgb(colors.cyber.r(), colors.cyber.g(), colors.cyber.b());
+            let fg = theme::Rgba8::rgb(colors.fg.r(), colors.fg.g(), colors.fg.b());
+            for (bg_name, bg) in [
+                ("menu_bg", pal.menu_bg),
+                ("panel_bg", pal.panel_bg),
+                ("toolbar_bg", pal.toolbar_bg),
+            ] {
+                let c_cyber = contrast_ratio(cyber, bg);
+                assert!(
+                    c_cyber >= 3.0,
+                    "{spec:?} icon cyber accent contrast on {bg_name} below 3.0:1: {c_cyber:.2}:1"
+                );
+                let c_fg = contrast_ratio(fg, bg);
+                assert!(
+                    c_fg >= 4.5,
+                    "{spec:?} icon fg contrast on {bg_name} below 4.5:1: {c_fg:.2}:1"
+                );
+            }
         }
     }
 }

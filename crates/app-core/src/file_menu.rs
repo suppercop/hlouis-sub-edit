@@ -10,6 +10,7 @@ use crate::dialogs_extra_bridge::FontFileProviderBridge;
 use crate::media::PickKind;
 use crate::{AppError, EditorApp};
 use ass_core::{EditCommand, ScriptFile};
+use ass_tools::{AspectRatioMode, ResampleOptions};
 use document::{CommitType, DiskStamp, DocumentController};
 use fonts::{
     CollectorAction, CollectorLogSeverity, FontFileProvider, FontProvider as CoreFontProvider,
@@ -18,7 +19,9 @@ use fonts::{
 use i18n_catalog::{Catalog, Locale};
 use mkv_import::{MultiTrackMode, TrackPickerModel, import_tracks};
 use mkv_subs::list_tracks;
-use script_props::{ScriptProperties, YCbCrMatrix};
+use script_props::{
+    ResCheckPolicy, ResMismatchDecision, ScriptProperties, YCbCrMatrix, check_resolution_mismatch,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufReader, Seek, SeekFrom};
@@ -307,6 +310,9 @@ pub fn open_subtitle_interactive(
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if explicit_encoding.is_none() && (ext == "ass" || ext == "ssa") {
+        return app.open_file(path);
+    }
     if ext == "txt" {
         app.shell.file_menu.modal = Some(FileModal::TxtImportOptions {
             path: path.to_path_buf(),
@@ -507,6 +513,7 @@ fn apply_opened_subtitle_script(
         doc.associate_open_file(path, stamp);
     }
     app.shell.doc = doc;
+    app.autosave_slice.cancel();
     app.transport.invalidate();
     app.visual_drag.invalidate();
     app.shell.video.overlay.pending_events.clear();
@@ -522,6 +529,9 @@ fn apply_opened_subtitle_script(
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
             name.clone_into(&mut app.shell.script_name);
         }
+        app.sync_ui_from_doc();
+        app.acquire_session_lock_for_current_doc();
+        app.finish_subtitle_open_hooks(path);
     } else {
         app.release_session_lock();
         app.current_path = None;
@@ -530,11 +540,10 @@ fn apply_opened_subtitle_script(
             .and_then(|s| s.to_str())
             .unwrap_or("imported");
         app.shell.script_name = format!("{stem}.ass");
+        app.sync_ui_from_doc();
+        app.shell.record_recent_file(path.to_path_buf());
+        app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
     }
-
-    app.sync_ui_from_doc();
-    app.shell.record_recent_file(path.to_path_buf());
-    app.shell.file_menu.autosave_dir = Some(app.autosave_cfg.autosave_dir.clone());
     let mut opened_msg = String::new();
     if !app.shell.catalog.format_into(
         "status-opened-with-encoding",
@@ -638,8 +647,7 @@ pub fn save_subtitle_any_format_for(
     if fmt == SubtitleFormat::Ass {
         if is_second {
             if let Some(ref mut sec) = app.second_sub {
-                sec.doc.mark_saved_at(dest, encoding, stamp);
-                sec.path = Some(dest.to_path_buf());
+                sec.mark_saved_at_path(dest, second_sub::SecondSubFormat::Ass, encoding, stamp);
                 app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
             }
         } else {
@@ -650,6 +658,17 @@ pub fn save_subtitle_any_format_for(
             }
             app.acquire_session_lock_for_current_doc();
         }
+    } else if is_second
+        && let Some(sec_fmt) = match fmt {
+            SubtitleFormat::Ssa => Some(second_sub::SecondSubFormat::Ssa),
+            SubtitleFormat::Srt => Some(second_sub::SecondSubFormat::Srt),
+            SubtitleFormat::WebVtt => Some(second_sub::SecondSubFormat::WebVtt),
+            _ => None,
+        }
+        && let Some(ref mut sec) = app.second_sub
+    {
+        sec.mark_saved_at_path(dest, sec_fmt, encoding, stamp);
+        app.shell.file_menu.second_sub_dirty = sec.has_unsaved_changes();
     }
     app.shell.record_recent_file(dest.to_path_buf());
     Ok(())
@@ -733,13 +752,8 @@ pub fn apply_extended_properties(app: &mut EditorApp) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Spawns a new independent application window using the existing multi-instance process model.
-pub fn spawn_new_window() -> Result<(), AppError> {
-    let exe = std::env::current_exe()?;
-    let _child = std::process::Command::new(exe).spawn()?;
-    Ok(())
-}
-
+/// Persists live UI settings, spawns a new window, and closes without blocking UI.
+///
 /// Captures a live settings snapshot on the UI thread, persists it on a background thread before
 /// spawning a new window so child windows inherit the exact active theme, language, layout,
 /// grid widths, and audio/video preferences with zero UI hitch.
@@ -777,65 +791,168 @@ pub fn persist_live_settings_and_spawn_new_window(app: &mut EditorApp) -> Result
 /// 2. Starts a background thread to probe Matroska subtitle streams for `Open Subtitles from Video`.
 pub(crate) fn on_video_attached(app: &mut EditorApp) {
     app.shell.file_menu.video_has_subtitles = false;
+    app.shell.apply_default_video_zoom_from_prefs();
     app.ensure_default_untitled_line();
     if let Some(vpath) = app.video_path.clone() {
-        let video_mat = app.shell.video_details.ycbcr_matrix;
-        if video_mat != YCbCrMatrix::None {
-            let mut props = ScriptProperties::from_script(app.shell.doc.script());
-            if props.ycbcr_matrix != Some(video_mat) {
-                let untouched_blank_untitled = app.current_path.is_none()
-                    && !app.shell.doc.is_dirty()
-                    && app.shell.doc.undo_len() == 0
-                    && props.ycbcr_matrix.is_none()
-                    && app.shell.doc.script().events().count() <= 1
-                    && app.shell.doc.script().events().all(|e| e.text().is_empty());
+        apply_video_attachment_script_props(app);
+        spawn_mkv_subtitle_probe(&vpath);
+    }
+}
+
+fn apply_video_attachment_script_props(app: &mut EditorApp) {
+    let video_mat = app.shell.video_details.ycbcr_matrix;
+    let vw = app.video.width();
+    let vh = app.video.height();
+    let policy = match app.shell.settings.video.check_script_res {
+        0 => ResCheckPolicy::Never,
+        1 => ResCheckPolicy::Ask,
+        3 => ResCheckPolicy::ResampleToVideo,
+        _ => ResCheckPolicy::SetToVideo,
+    };
+    let mut props = ScriptProperties::from_script(app.shell.doc.script());
+    let has_events = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .is_some_and(|s| s.event_count() > 0);
+    let res_decision = check_resolution_mismatch(&props, vw, vh, has_events, policy);
+    let untouched_blank_untitled = app.current_path.is_none()
+        && !app.shell.doc.is_dirty()
+        && app.shell.doc.undo_len() == 0
+        && props.ycbcr_matrix.is_none()
+        && app.shell.doc.script().events().count() <= 1
+        && app.shell.doc.script().events().all(|e| e.text().is_empty());
+
+    if untouched_blank_untitled {
+        let mut changed = false;
+        if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
+            props.ycbcr_matrix = Some(video_mat);
+            changed = true;
+        }
+        if matches!(
+            res_decision,
+            ResMismatchDecision::SetToVideo { .. } | ResMismatchDecision::ResampleToVideo { .. }
+        ) && (props.play_res_x != vw || props.play_res_y != vh)
+            && vw > 0
+            && vh > 0
+        {
+            props.play_res_x = vw;
+            props.play_res_y = vh;
+            changed = true;
+        }
+        if changed {
+            let mut script = app.shell.doc.script().clone();
+            if let Ok(edit) = props.build_edit(&script)
+                && edit.apply(&mut script).is_ok()
+            {
+                app.shell.doc = DocumentController::new(script);
+                app.sync_ui_from_doc();
+            }
+        }
+    } else {
+        apply_video_mismatch_decision(app, &mut props, video_mat, res_decision);
+    }
+}
+
+fn apply_video_mismatch_decision(
+    app: &mut EditorApp,
+    props: &mut ScriptProperties,
+    video_mat: YCbCrMatrix,
+    res_decision: ResMismatchDecision,
+) {
+    let apply_ycbcr = |app: &mut EditorApp, props: &mut ScriptProperties, label: &str| {
+        if let Ok(edit) = props.build_edit(app.shell.doc.script())
+            && let Some(cmd) = edit.to_command()
+        {
+            let _ = app.commit_and_sync(label, cmd, CommitType::SCRIPT_INFO);
+        }
+    };
+    match res_decision {
+        ResMismatchDecision::ResampleToVideo { video_w, video_h } => {
+            let opts = ResampleOptions {
+                dest_x: video_w,
+                dest_y: video_h,
+                source_override: None,
+                ar_mode: AspectRatioMode::AddBorders,
+                margin_left: 0,
+                margin_right: 0,
+                margin_top: 0,
+                margin_bottom: 0,
+                ycbcr_matrix: (video_mat != YCbCrMatrix::None)
+                    .then(|| video_mat.as_str().to_owned()),
+            };
+            let _ = app.apply_resample(&opts);
+        }
+        ResMismatchDecision::PromptUser {
+            script_w,
+            script_h,
+            video_w,
+            video_h,
+        } => {
+            if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
                 props.ycbcr_matrix = Some(video_mat);
-                if untouched_blank_untitled {
-                    let mut script = app.shell.doc.script().clone();
-                    if let Ok(edit) = props.build_edit(&script)
-                        && edit.apply(&mut script).is_ok()
-                    {
-                        app.shell.doc = DocumentController::new(script);
-                        app.sync_ui_from_doc();
-                    }
-                } else if let Ok(edit) = props.build_edit(app.shell.doc.script())
-                    && let Some(cmd) = edit.to_command()
-                {
-                    let _ = app.commit_and_sync(
-                        "auto-apply video YCbCr Matrix",
-                        cmd,
-                        CommitType::SCRIPT_INFO,
-                    );
-                }
+                apply_ycbcr(app, props, "auto-apply video YCbCr Matrix");
+            }
+            app.shell.ycbcr_mismatch = ui_dialogs_extra::YCbCrMismatchInfo {
+                script_matrix: props.ycbcr_matrix.unwrap_or(YCbCrMatrix::None),
+                video_matrix: video_mat,
+                script_res: format!("{script_w}x{script_h}"),
+                video_res: format!("{video_w}x{video_h}"),
+            };
+            app.shell.dialogs.open = Some(ActiveDialog::MismatchPrompt);
+        }
+        ResMismatchDecision::SetToVideo { video_w, video_h } => {
+            let mut changed = false;
+            if props.play_res_x != video_w || props.play_res_y != video_h {
+                props.play_res_x = video_w;
+                props.play_res_y = video_h;
+                changed = true;
+            }
+            if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
+                props.ycbcr_matrix = Some(video_mat);
+                changed = true;
+            }
+            if changed {
+                apply_ycbcr(app, props, "auto-apply video resolution and YCbCr Matrix");
             }
         }
-        let ext = vpath
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if SubtitleFormat::is_matroska_extension(&ext) {
-            let probe_path = vpath.clone();
-            let (tx, rx) = mpsc::channel();
-            if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.lock() {
-                slot.retain(|(p, _)| p != &vpath);
-                slot.push((vpath, rx));
+        ResMismatchDecision::NoAction => {
+            if video_mat != YCbCrMatrix::None && props.ycbcr_matrix != Some(video_mat) {
+                props.ycbcr_matrix = Some(video_mat);
+                apply_ycbcr(app, props, "auto-apply video YCbCr Matrix");
             }
-            let _ = std::thread::Builder::new()
-                .name("hlouis-mkv-sub-probe".to_owned())
-                .spawn(move || {
-                    let has_subs = fs::File::open(&probe_path)
-                        .ok()
-                        .and_then(|f| list_tracks(&mut BufReader::new(f)).ok())
-                        .is_some_and(|tracks| {
-                            TrackPickerModel::from_tracks(&tracks)
-                                .rows()
-                                .iter()
-                                .any(|r| r.selectable)
-                        });
-                    let _ = tx.send(has_subs);
-                });
         }
+    }
+}
+
+fn spawn_mkv_subtitle_probe(vpath: &Path) {
+    let ext = vpath
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if SubtitleFormat::is_matroska_extension(&ext) {
+        let probe_path = vpath.to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut slot) = VIDEO_SUB_PROBE_RX.lock() {
+            slot.retain(|(p, _)| p != vpath);
+            slot.push((vpath.to_path_buf(), rx));
+        }
+        let _ = std::thread::Builder::new()
+            .name("hlouis-mkv-sub-probe".to_owned())
+            .spawn(move || {
+                let has_subs = fs::File::open(&probe_path)
+                    .ok()
+                    .and_then(|f| list_tracks(&mut BufReader::new(f)).ok())
+                    .is_some_and(|tracks| {
+                        TrackPickerModel::from_tracks(&tracks)
+                            .rows()
+                            .iter()
+                            .any(|r| r.selectable)
+                    });
+                let _ = tx.send(has_subs);
+            });
     }
 }
 
@@ -1283,7 +1400,25 @@ pub(crate) fn run_file_menu_host_command(
         }
         "file/open_autosave_selected" => {
             if let Some(path) = app.shell.file_menu.pending_autosave_open.take() {
-                open_subtitle_any_format(app, &path, None)?;
+                let bytes = fs::read(&path)?;
+                let is_second = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains(".second."));
+                app.recover_from_path_bytes(&path, &bytes, is_second);
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("autosave");
+                let mut msg = String::new();
+                if !app.shell.catalog.format_into(
+                    "status-opened-autosave",
+                    &[("file", name)],
+                    &mut msg,
+                ) {
+                    msg = format!("Recovered autosave snapshot '{name}' (Save As to save)");
+                }
+                app.shell.status_message = msg;
             }
         }
         "file/unsaved/save_and_continue" => {

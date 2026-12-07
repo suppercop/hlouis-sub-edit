@@ -241,6 +241,50 @@ pub trait VideoProvider {
     ) {
     }
 
+    /// Samples a pixel `[r, g, b, a]` at normalized video UV `(u, v)` in `[0.0, 1.0)` on `frame`,
+    /// allowing GPU-backed providers to read back without exposing full-frame CPU buffers.
+    fn sample_pixel_uv_rgba(&self, frame: u32, u: f64, v: f64) -> Option<[u8; 4]> {
+        if !u.is_finite() || !v.is_finite() {
+            return None;
+        }
+        let w = usize::try_from(self.width()).ok()?;
+        let h = usize::try_from(self.height()).ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let px = usize::try_from((u.clamp(0.0, 0.999_999) * w as f64).floor() as i64)
+            .unwrap_or(w - 1)
+            .min(w - 1);
+        #[allow(clippy::cast_possible_truncation)]
+        let py = usize::try_from((v.clamp(0.0, 0.999_999) * h as f64).floor() as i64)
+            .unwrap_or(h - 1)
+            .min(h - 1);
+        if let Some(rgba) = self.frame_rgba(frame) {
+            let off = py.checked_mul(w)?.checked_add(px)?.checked_mul(4)?;
+            let slice = rgba.get(off..off + 4)?;
+            return Some([slice[0], slice[1], slice[2], slice[3]]);
+        }
+        if let Some(img) = self.frame_image(frame) {
+            let [iw, ih] = img.size;
+            if iw > 0 && ih > 0 && img.pixels.len() == iw.saturating_mul(ih) {
+                #[allow(clippy::cast_possible_truncation)]
+                let ipx = usize::try_from((u.clamp(0.0, 0.999_999) * iw as f64).floor() as i64)
+                    .unwrap_or(iw - 1)
+                    .min(iw - 1);
+                #[allow(clippy::cast_possible_truncation)]
+                let ipy = usize::try_from((v.clamp(0.0, 0.999_999) * ih as f64).floor() as i64)
+                    .unwrap_or(ih - 1)
+                    .min(ih - 1);
+                return img.pixels.get(ipy * iw + ipx).map(egui::Color32::to_array);
+            }
+        }
+        let raw = self.raw_frame_rgba(frame)?;
+        let off = py.checked_mul(w)?.checked_add(px)?.checked_mul(4)?;
+        let slice = raw.get(off..off + 4)?;
+        Some([slice[0], slice[1], slice[2], slice[3]])
+    }
+
     /// Updates live HDR presentation mode (`Auto` / `HdrPassthrough` / `ToneMapSdr`).
     fn set_hdr_display_mode(&mut self, _mode: settings::HdrDisplayMode) {}
 
@@ -1017,6 +1061,9 @@ impl VideoFrameSupplier for VideoSupplierAdapter<'_> {
             height: self.0.height(),
             rgba,
         })
+    }
+    fn sample_pixel_uv_rgba(&self, frame: u32, u: f64, v: f64) -> Option<[u8; 4]> {
+        self.0.sample_pixel_uv_rgba(frame, u, v)
     }
 }
 

@@ -21,7 +21,7 @@ use ass_core::{
     parse_srt_bytes, serialize_ass_bytes, write_srt,
 };
 use autosave::write_atomic;
-use document::{CommitType, DocumentController, DocumentError};
+use document::{CommitType, DiskStamp, DocumentController, DocumentError};
 use mkv_import::{ImportError, ImportOutput, MultiTrackMode, import_tracks_with_warnings};
 use mkv_subs::MkvError;
 use std::fs::{self, File};
@@ -578,7 +578,8 @@ impl SecondSubController {
     #[must_use]
     pub fn has_unsaved_changes(&self) -> bool {
         self.mode == SecondSubMode::Editable
-            && (self.doc.commit_id() != self.saved_commit_id
+            && (self.doc.is_dirty()
+                || self.doc.commit_id() != self.saved_commit_id
                 || self.doc.amended_text_line().is_some())
     }
 
@@ -597,14 +598,6 @@ impl SecondSubController {
         if main_changed && self.index.revision() == rev_before {
             self.index.bump_revision();
         }
-    }
-
-    /// Resolves the [`MatchGroup`] for a main-script row (respecting `main_classes`,
-    /// `main_groups`, and `active_filter`).
-    #[inline]
-    #[must_use]
-    pub fn main_group_for(&self, main_row: usize, main_ev: &AssEvent) -> MatchGroup {
-        self.resolve_main_query(main_row, main_ev).0
     }
 
     #[inline]
@@ -693,13 +686,6 @@ impl SecondSubController {
             self.index.rebuild_from_script(self.doc.script());
         }
         self.last_indexed_state = state;
-    }
-
-    /// Incrementally updates a single edited row in the interval index and `second_class`
-    /// with zero heap allocations, and records `doc.commit_id()`.
-    #[inline]
-    pub fn notify_row_timing_edited(&mut self, row: usize) {
-        self.update_second_row(row);
     }
 
     /// Queries all matching second-subtitle lines for `main_ev` at `main_row`, sorted by
@@ -949,11 +935,27 @@ impl SecondSubController {
             self.doc.save_as(dest)?;
         } else {
             save_script_to_path(self.doc.script(), dest)?;
+            self.doc.mark_saved_at(dest, "UTF-8", None);
         }
         self.path = Some(dest.to_path_buf());
         self.format = format;
         self.saved_commit_id = self.doc.commit_id();
         Ok(())
+    }
+
+    /// Records an external save (such as encoded non-UTF-8 `save_as_utf8`) so `path`, `format`,
+    /// `saved_commit_id`, and `doc.is_dirty()` stay in sync without re-serializing via UTF-8.
+    pub fn mark_saved_at_path(
+        &mut self,
+        dest: &Path,
+        format: SecondSubFormat,
+        encoding: &str,
+        stamp: Option<DiskStamp>,
+    ) {
+        self.doc.mark_saved_at(dest, encoding, stamp);
+        self.path = Some(dest.to_path_buf());
+        self.format = format;
+        self.saved_commit_id = self.doc.commit_id();
     }
 
     /// Updates a single row's start/end timing directly (e.g. from waveform drag commit in Mode B).
@@ -1379,5 +1381,35 @@ mod tests {
             ctrl.second_class_index().and_then(|c| c.class_of(0)),
             Some(LineClass::Template)
         );
+    }
+
+    #[test]
+    fn has_unsaved_changes_tracks_recovered_dirty_and_mark_saved_at_path() {
+        let script = sample_script(&[(100, 300, "Recovered")]);
+        let mut ctrl =
+            SecondSubController::from_script_classified(script, None, SecondSubFormat::Ass);
+        ctrl.set_mode(SecondSubMode::Editable);
+        assert!(!ctrl.has_unsaved_changes());
+
+        ctrl.doc.mark_recovered_dirty();
+        assert!(
+            ctrl.has_unsaved_changes(),
+            "crash-recovered editable second subtitle must report unsaved changes"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("recovered.srt");
+        ctrl.save_as(&dest).expect("save_as srt");
+        assert!(
+            !ctrl.has_unsaved_changes(),
+            "save_as must clear doc dirty state even for non-ASS formats"
+        );
+
+        ctrl.doc.mark_recovered_dirty();
+        assert!(ctrl.has_unsaved_changes());
+        let ass_dest = dir.path().join("encoded.ass");
+        ctrl.mark_saved_at_path(&ass_dest, SecondSubFormat::Ass, "Shift_JIS", None);
+        assert!(!ctrl.has_unsaved_changes());
+        assert_eq!(ctrl.path.as_deref(), Some(ass_dest.as_path()));
     }
 }

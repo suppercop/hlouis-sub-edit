@@ -40,6 +40,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use template_doctor::lint_script;
 use theme::{BaseTheme, Palette, ThemeSpec};
 use timing_controller::{
@@ -66,7 +67,7 @@ use ui_grid::{GridAction, SubtitleGridState, show_subtitle_grid_with_second_sub}
 use ui_mkv_import::{MkvImportAction, MkvImportDialogState, show_mkv_import_dialog};
 use ui_preferences::{
     HotkeysDialogAction, PreferencesDialogState, PrefsDialogAction, PrefsPage,
-    StandaloneHotkeysState, import_aegisub_hotkeys_from_path, show_hotkeys_dialog,
+    StandaloneHotkeysState, import_aegisub_hotkeys_from_path_with_catalog, show_hotkeys_dialog,
     show_preferences_dialog,
 };
 use ui_style_manager::{
@@ -217,6 +218,9 @@ pub struct AppShell {
     pub last_autosave_ns: u64,
     pub autosave_interval_ns: u64,
     pub system_is_dark: bool,
+    /// Current local minutes since midnight (`0..=1439`) pushed by host (`None` falls back to
+    /// UTC system clock minutes).
+    pub local_now_minutes: Option<u16>,
     pub last_pane_rects: LastPaneRects,
     /// Command IDs the shell does not handle itself (open video/audio, save, ...), drained by the
     /// application layer every frame.
@@ -431,6 +435,7 @@ impl AppShell {
             last_autosave_ns: 0,
             autosave_interval_ns: 0,
             system_is_dark: true,
+            local_now_minutes: None,
             last_pane_rects: LastPaneRects::default(),
             pending_commands: Vec::new(),
             pending_paste_text: None,
@@ -511,30 +516,20 @@ impl AppShell {
         }
     }
 
-    fn sync_runtime_from_prefs(&mut self) {
-        if self
-            .settings
-            .general
-            .language
-            .to_ascii_lowercase()
-            .starts_with("vi")
-        {
-            self.set_locale(Locale::Vi);
-        } else {
-            self.set_locale(Locale::En);
-        }
-        self.theme
-            .sync_from_prefs(&self.settings.appearance, self.system_is_dark, 12 * 60);
-        self.sync_grid_theme_overrides();
-        let iface = &self.settings.interface;
-        self.grid.model.columns.actor = iface.show_col_actor;
-        self.grid.model.columns.effect = iface.show_col_effect;
-        self.grid.model.columns.cps = iface.show_col_cps;
-        self.grid.model.columns.margin_l = iface.show_col_margins;
-        self.grid.model.columns.margin_r = iface.show_col_margins;
-        self.grid.model.columns.margin_v = iface.show_col_margins;
-        self.grid.apply_interface_prefs(iface, self.doc.script());
-        self.show_main_toolbar = iface.show_toolbar;
+    /// Returns local minutes since midnight (`local_now_minutes` if set, else UTC fallback).
+    #[must_use]
+    pub fn effective_now_minutes(&self) -> u16 {
+        self.local_now_minutes.unwrap_or_else(|| {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            ((secs / 60) % 1_440) as u16
+        })
+    }
+
+    /// Synchronizes Edit Box & Grid spellcheck enabled state directly from `settings.spellcheck.enabled`.
+    pub fn sync_spellcheck_enabled(&mut self) {
         let sc_enabled = self.settings.spellcheck.enabled;
         if self.editbox.spellcheck_enabled != sc_enabled {
             self.editbox.spellcheck_enabled = sc_enabled;
@@ -547,13 +542,91 @@ impl AppShell {
         if !sc_enabled {
             self.grid.spell.clear();
         }
-        let max_bytes = usize::try_from(self.settings.general.undo_memory_mb.max(1))
+    }
+
+    /// Applies `settings.video.default_zoom_idx` (`8` = Fit, `0..=7` = `12.5%..=100%`) onto `self.video`.
+    pub fn apply_default_video_zoom_from_prefs(&mut self) {
+        let idx = self.settings.video.default_zoom_idx;
+        if idx == 8 {
+            self.video.zoom_mode = ui_video::ZoomMode::Fit;
+            self.video.zoom_tenths = 1000;
+        } else {
+            self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+            self.video.zoom_tenths = if idx <= 7 {
+                (u16::from(idx) + 1) * 125
+            } else {
+                1000
+            };
+        }
+        self.video_split = VideoSplit::Auto;
+    }
+
+    /// Persists current custom workspace layout presets into `self.settings.ui_state.layout_presets`.
+    pub fn sync_layout_presets_to_settings(&mut self) {
+        self.settings.ui_state.layout_presets = self.layout_presets.to_saved_presets();
+    }
+
+    /// Loads custom workspace layout presets from `self.settings.ui_state.layout_presets`.
+    pub fn apply_layout_presets_from_settings(&mut self) {
+        self.layout_presets
+            .load_custom_presets(&self.settings.ui_state.layout_presets);
+    }
+
+    /// Synchronizes all live UI, typography, theme, audio, and layout runtime state from `self.settings`.
+    pub fn sync_runtime_from_prefs(&mut self) {
+        if self
+            .settings
+            .general
+            .language
+            .to_ascii_lowercase()
+            .starts_with("vi")
+        {
+            self.set_locale(Locale::Vi);
+        } else {
+            self.set_locale(Locale::En);
+        }
+        let now_min = self.effective_now_minutes();
+        self.theme
+            .sync_from_prefs(&self.settings.appearance, self.system_is_dark, now_min);
+
+        let grid_px = if self.settings.appearance.grid_font_size == 9 {
+            12.0
+        } else {
+            (self.settings.appearance.grid_font_size as f32 * (4.0 / 3.0)).clamp(8.0, 96.0)
+        };
+        let edit_px = if self.settings.appearance.edit_box_font_size == 11 {
+            13.0
+        } else {
+            (self.settings.appearance.edit_box_font_size as f32 + 2.0).clamp(8.0, 96.0)
+        };
+        let mut fc = self.theme.fonts().clone();
+        if (fc.grid_size - grid_px).abs() > 0.01 || (fc.edit_box_size - edit_px).abs() > 0.01 {
+            fc.grid_size = grid_px;
+            fc.edit_box_size = edit_px;
+            let _ = self.theme.set_fonts(fc);
+        }
+
+        self.sync_grid_theme_overrides();
+        let iface = &self.settings.interface;
+        self.grid.model.columns.layer = iface.show_col_layer;
+        self.grid.model.columns.actor = iface.show_col_actor;
+        self.grid.model.columns.effect = iface.show_col_effect;
+        self.grid.model.columns.cps = iface.show_col_cps;
+        self.grid.model.columns.margin_l = iface.show_col_margins;
+        self.grid.model.columns.margin_r = iface.show_col_margins;
+        self.grid.model.columns.margin_v = iface.show_col_margins;
+        self.grid.apply_interface_prefs(iface, self.doc.script());
+        self.show_main_toolbar = iface.show_toolbar;
+        self.editbox.auto_save = self.settings.general.save_on_close;
+        self.sync_spellcheck_enabled();
+        let max_bytes = usize::try_from(self.settings.general.undo_memory_mb)
             .unwrap_or(256)
             .saturating_mul(1024 * 1024);
         let min_steps = usize::try_from(self.settings.general.undo_levels.max(1)).unwrap_or(200);
         self.doc.set_undo_budget(max_bytes, min_steps);
         self.sync_audio_from_prefs();
         self.sync_autosave_interval_from_settings();
+        self.apply_layout_presets_from_settings();
     }
 
     fn rollback_preferences_session(&mut self) {
@@ -575,6 +648,7 @@ impl AppShell {
         self.audio.spectrum_freq_scale =
             ui_audio::SpectrumFreqScale::from_u8(aud.spectrum_freq_scale);
         self.audio.auto_commit = aud.auto_commit;
+        self.audio.auto_scroll = aud.auto_focus;
         self.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
         self.audio.snap_to_lines = aud.snap_to_lines;
         self.audio.snap_distance_px = aud.snap_distance_px as f32;
@@ -805,6 +879,8 @@ impl AppShell {
         let prev_spectrum = self.audio.spectrum_mode;
         let prev_gpu_spectrum = self.audio.use_gpu_spectrum;
         let prev_gpu_target_format = self.audio.gpu_target_format;
+        let prev_freq_scale = self.audio.spectrum_freq_scale;
+        let prev_cutoff_hz = self.audio.spectrum_cutoff_hz;
         let prev_auto_commit = self.audio.auto_commit;
         let prev_auto_next = self.audio.auto_next;
         let prev_auto_scroll = self.audio.auto_scroll;
@@ -823,6 +899,8 @@ impl AppShell {
         self.audio.spectrum_mode = prev_spectrum;
         self.audio.use_gpu_spectrum = prev_gpu_spectrum;
         self.audio.gpu_target_format = prev_gpu_target_format;
+        self.audio.spectrum_freq_scale = prev_freq_scale;
+        self.audio.spectrum_cutoff_hz = prev_cutoff_hz;
         self.audio.auto_commit = prev_auto_commit;
         self.audio.auto_next = prev_auto_next;
         self.audio.auto_scroll = prev_auto_scroll;
@@ -923,14 +1001,30 @@ impl AppShell {
     /// # Errors
     /// Returns an error string if reading or parsing `path` fails.
     pub fn open_timecodes_from_path(&mut self, path: &Path) -> Result<(), String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("read timecodes failed: {e}"))?;
-        let tc =
-            keyframes::parse_timecodes(&raw).map_err(|e| format!("parse timecodes failed: {e}"))?;
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("read timecodes failed: {e}");
+                self.status_message.clone_from(&msg);
+                self.pending_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        let tc = match keyframes::parse_timecodes(&raw) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let msg = format!("parse timecodes failed: {e}");
+                self.status_message.clone_from(&msg);
+                self.pending_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
         self.loaded_timecodes = Some(tc);
         self.timecodes_path = Some(path.to_path_buf());
         self.record_recent_timecodes(path.to_path_buf());
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.last_video_marker_key = None;
+        self.pending_error = None;
         self.status_message = format!("Loaded timecodes from {}", path.display());
         Ok(())
     }
@@ -970,9 +1064,13 @@ impl AppShell {
         self.loaded_audio_duration_ms = 0;
         let prev_gpu_spectrum = self.audio.use_gpu_spectrum;
         let prev_gpu_target_format = self.audio.gpu_target_format;
+        let prev_freq_scale = self.audio.spectrum_freq_scale;
+        let prev_cutoff_hz = self.audio.spectrum_cutoff_hz;
         self.audio = AudioPanelState::new(0);
         self.audio.use_gpu_spectrum = prev_gpu_spectrum;
         self.audio.gpu_target_format = prev_gpu_target_format;
+        self.audio.spectrum_freq_scale = prev_freq_scale;
+        self.audio.spectrum_cutoff_hz = prev_cutoff_hz;
         self.audio_markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
         self.audio_tracks.clear();
         self.active_audio_track = None;
@@ -1085,9 +1183,10 @@ impl AppShell {
     #[must_use]
     pub fn should_autosave(&self, now_ns: u64) -> bool {
         self.settings.autosave.enabled
-            && self.autosave_interval_ns > 0
             && self.doc.is_autosave_dirty()
-            && now_ns.saturating_sub(self.last_autosave_ns) >= self.autosave_interval_ns
+            && (self.settings.autosave.on_every_change
+                || (self.autosave_interval_ns > 0
+                    && now_ns.saturating_sub(self.last_autosave_ns) >= self.autosave_interval_ns))
     }
 
     /// Dispatches a canonical command ID (from menus, toolbar, context menu, palette, or hotkey).
@@ -1419,7 +1518,9 @@ impl AppShell {
                 self.pending_commands.push(cmd_id.to_owned());
             }
             "video/ycbcr_check" => {
-                if let Some(info) = detect_ycbcr_mismatch(
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else if let Some(info) = detect_ycbcr_mismatch(
                     self.doc.script(),
                     self.video_details.ycbcr_matrix,
                     self.video_details.width,
@@ -1602,11 +1703,13 @@ impl AppShell {
             }
             "app/options" => {
                 self.prefs_dialog.active_page = PrefsPage::General;
+                self.prefs_dialog.system_is_dark = Some(self.system_is_dark);
+                self.prefs_dialog.now_minutes = Some(self.effective_now_minutes());
                 self.prefs_dialog
                     .begin_session(&self.settings, &self.commands);
                 self.dialogs.open = Some(ActiveDialog::Preferences);
             }
-            "app/hotkeys" => {
+            "app/hotkeys" | "help/shortcuts" => {
                 self.hotkeys_dialog.begin_session(&self.commands);
                 self.dialogs.open = Some(ActiveDialog::Hotkeys);
             }
@@ -1642,6 +1745,11 @@ impl AppShell {
                 let _ = self
                     .layout_presets
                     .apply_preset("Classic", &mut self.layout_state);
+                self.video_split = VideoSplit::Auto;
+                self.video.zoom_mode = ui_video::ZoomMode::Fit;
+                self.layout_state.video_aspect = None;
+                self.layout_state.preferred_video_size = None;
+                self.cached_layout = None;
                 "Restored Classic layout.".clone_into(&mut self.status_message);
             }
             "video/keyframes/open" => {
@@ -2435,7 +2543,6 @@ impl AppShell {
                             != (prev_zoom_mode, prev_zoom_tenths)
                         {
                             self.video_split = VideoSplit::Auto;
-                            self.video.display.pan = ui_video::visual_tools::Vec2::default();
                             child.ctx().request_repaint();
                         }
                         self.on_video_panel_action(act, clock);
@@ -2800,6 +2907,15 @@ impl AppShell {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                 }
                 if mh_resp.dragged() {
+                    if self.video_split == VideoSplit::Auto {
+                        self.layout_state.top_height_ratio =
+                            (comp.main_h_splitter.y / avail.height().max(1.0)).clamp(0.25, 0.80);
+                        if let Some(tv) = comp.top_v_splitter {
+                            self.layout_state.video_width_ratio =
+                                (tv.x / avail.width().max(1.0)).clamp(0.25, 0.75);
+                        }
+                        self.video_split = VideoSplit::Manual;
+                    }
                     let dy = mh_resp.drag_delta().y / avail.height().max(1.0);
                     self.layout_state.top_height_ratio =
                         (self.layout_state.top_height_ratio + dy).clamp(0.25, 0.80);
@@ -2818,7 +2934,11 @@ impl AppShell {
                     }
                     if tv_resp.dragged() {
                         if self.video_split == VideoSplit::Auto {
-                            self.layout_state.video_width_ratio = tv.x / avail.width().max(1.0);
+                            self.layout_state.top_height_ratio = (comp.main_h_splitter.y
+                                / avail.height().max(1.0))
+                            .clamp(0.25, 0.80);
+                            self.layout_state.video_width_ratio =
+                                (tv.x / avail.width().max(1.0)).clamp(0.25, 0.75);
                             self.video_split = VideoSplit::Manual;
                         }
                         let dx = tv_resp.drag_delta().x / avail.width().max(1.0);
@@ -2854,9 +2974,9 @@ impl AppShell {
             let dv = self.layout_state.detached_video;
             let modal_blocking = self.dialogs.open.is_some() || self.external_modal_open;
             let win_size = Vec2::new(dv.w.max(240.0), dv.h.max(180.0));
-            let clamped_pos =
-                clamp_window_pos(ui.ctx().content_rect(), Pos2::new(dv.x, dv.y), win_size);
             if ui.ctx().embed_viewports() {
+                let clamped_pos =
+                    clamp_window_pos(ui.ctx().content_rect(), Pos2::new(dv.x, dv.y), win_size);
                 let mut detached_open = true;
                 let frame = egui::Frame::window(ui.style())
                     .fill(rgba(pal.dialog_bg))
@@ -2893,8 +3013,6 @@ impl AppShell {
                                         != (prev_zoom_mode, prev_zoom_tenths)
                                     {
                                         self.video_split = VideoSplit::Auto;
-                                        self.video.display.pan =
-                                            ui_video::visual_tools::Vec2::default();
                                         ui.ctx().request_repaint();
                                     }
                                     self.on_video_panel_action(act, clock);
@@ -2921,10 +3039,24 @@ impl AppShell {
                     self.settings.video.detached_video = false;
                 }
             } else {
+                // Multi-monitor OS viewports legitimately live at negative or beyond-main-window
+                // desktop coordinates; only guard against NaN / Windows -32000 minimized sentinels.
+                let os_pos = Pos2::new(
+                    if dv.x.is_finite() && dv.x > -30_000.0 && dv.x < 32_768.0 {
+                        dv.x
+                    } else {
+                        60.0
+                    },
+                    if dv.y.is_finite() && dv.y > -30_000.0 && dv.y < 32_768.0 {
+                        dv.y
+                    } else {
+                        60.0
+                    },
+                );
                 let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
                 let builder = egui::ViewportBuilder::default()
                     .with_title("Video")
-                    .with_position(clamped_pos)
+                    .with_position(os_pos)
                     .with_inner_size([win_size.x, win_size.y])
                     .with_min_inner_size([240.0, 180.0]);
                 let mut reattach = false;
@@ -2983,8 +3115,6 @@ impl AppShell {
                                             != (prev_zoom_mode, prev_zoom_tenths)
                                         {
                                             self.video_split = VideoSplit::Auto;
-                                            self.video.display.pan =
-                                                ui_video::visual_tools::Vec2::default();
                                             ui.ctx().request_repaint();
                                         }
                                         self.on_video_panel_action(act, clock);
@@ -3083,6 +3213,9 @@ impl AppShell {
                 |ui| {
                     ui.add_enabled_ui(!self.external_modal_open, |ui| match active_dlg {
                         ActiveDialog::Preferences => {
+                            let now_min = self.effective_now_minutes();
+                            self.prefs_dialog.system_is_dark = Some(self.system_is_dark);
+                            self.prefs_dialog.now_minutes = Some(now_min);
                             prefs_action = show_preferences_dialog(
                                 ui,
                                 &mut self.prefs_dialog,
@@ -3279,6 +3412,10 @@ impl AppShell {
                 self.dialogs.open = None;
             }
             match prefs_action {
+                PrefsDialogAction::Apply => {
+                    self.sync_runtime_from_prefs();
+                    self.pending_commands.push("app/prefs/applied".to_owned());
+                }
                 PrefsDialogAction::ApplyAndClose => {
                     self.sync_runtime_from_prefs();
                     self.pending_commands.push("app/prefs/applied".to_owned());
@@ -3310,7 +3447,11 @@ impl AppShell {
                             .pick_file()
                     };
                     if let Some(path) = chosen {
-                        match import_aegisub_hotkeys_from_path(&path, &mut self.commands) {
+                        match import_aegisub_hotkeys_from_path_with_catalog(
+                            &path,
+                            &mut self.commands,
+                            &self.catalog,
+                        ) {
                             Ok(msg) => {
                                 self.hotkeys_dialog.invalidate_cache();
                                 self.hotkeys_dialog.status_is_error = false;
@@ -3535,10 +3676,12 @@ impl AppShell {
             }
         }
 
-        self.show_file_modal_in_shell(ui, &pal);
+        if !self.external_modal_open {
+            self.show_file_modal_in_shell(ui, &pal);
+        }
 
         // 5. Command Palette (Ctrl+Shift+P) incl. HLouis & Template Doctor commands.
-        if self.command_palette_open {
+        if self.command_palette_open && !self.external_modal_open {
             let popup_was_open = egui::Popup::is_any_open(ui.ctx());
             let mut palette_open = true;
             let mut chosen: Option<&'static str> = None;

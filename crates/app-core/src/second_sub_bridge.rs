@@ -536,6 +536,7 @@ pub(crate) fn discover_second_sub_recoveries(app: &EditorApp) -> Vec<autosave::R
 impl EditorApp {
     /// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file (Mode A default).
     fn attach_second_sub_ctrl(&mut self, mut ctrl: SecondSubController) {
+        let was_video_second = video_target_is_second(self);
         if self.shell.second_sub_ui.editable {
             ctrl.set_mode(SecondSubMode::Editable);
         }
@@ -545,6 +546,9 @@ impl EditorApp {
         self.second_sub_close_prompt_open = false;
         self.second_sub_range_sync_key = None;
         self.shell.second_sub_ui.panel_state.cache.clear();
+        if was_video_second || video_target_is_second(self) {
+            self.transport.invalidate();
+        }
         save_per_file_prefs(self);
     }
 
