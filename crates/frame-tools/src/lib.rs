@@ -339,11 +339,12 @@ fn build_transform_commands<F>(
     input: &Timecodes,
     output: &Timecodes,
     mut map_times: F,
-) -> Vec<EditCommand>
+) -> EditCommand
 where
     F: FnMut(AssTime, AssTime) -> (AssTime, AssTime),
 {
-    let mut cmds = Vec::with_capacity(sec.event_count());
+    let mut time_changes = Vec::with_capacity(sec.event_count());
+    let mut text_cmds = Vec::new();
     sec.events().enumerate().for_each(|(idx, ev)| {
         let old_start = ev.start();
         let old_end = ev.end();
@@ -364,25 +365,39 @@ where
             None
         };
 
-        if new_start != old_start || new_end != old_end || new_text.is_some() {
-            let before = ev.clone();
-            let mut after = before.clone();
-            after.set_start(new_start);
-            after.set_end(new_end);
-            if let Some(txt) = new_text {
-                after.set_text(txt);
-            }
-            cmds.push(EditCommand::ModifyEvent {
+        if new_start != old_start || new_end != old_end {
+            time_changes.push(EventTimeChange {
                 index: idx,
-                before: Box::new(before),
-                after: Box::new(after),
+                before_start: old_start,
+                before_end: old_end,
+                after_start: new_start,
+                after_end: new_end,
+            });
+        }
+        if let Some(txt) = new_text {
+            text_cmds.push(EditCommand::ModifyEventText {
+                index: idx,
+                before: text.to_owned(),
+                after: txt,
             });
         }
     });
-    cmds
+
+    if time_changes.is_empty() && text_cmds.is_empty() {
+        EditCommand::Batch(Vec::new())
+    } else if text_cmds.is_empty() {
+        EditCommand::ModifyEventTimes(time_changes)
+    } else if time_changes.is_empty() {
+        EditCommand::Batch(text_cmds)
+    } else {
+        let mut cmds = Vec::with_capacity(1 + text_cmds.len());
+        cmds.push(EditCommand::ModifyEventTimes(time_changes));
+        cmds.extend(text_cmds);
+        EditCommand::Batch(cmds)
+    }
 }
 
-/// Atomic undoable version of Framerate Transform returning an [`EditCommand::Batch`].
+/// Atomic undoable version of Framerate Transform returning an [`EditCommand`].
 ///
 /// # Errors
 /// Returns [`FrameToolsError::MissingEventsSection`] if `[Events]` is absent.
@@ -394,7 +409,7 @@ pub fn transform_framerate(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
-    let cmds = match FastCfrScale::try_new(input, output) {
+    let cmd = match FastCfrScale::try_new(input, output) {
         Some(fs) => {
             if let Some(fd) = fs.fast_div {
                 build_transform_commands(sec, input, output, |s, e| {
@@ -413,7 +428,7 @@ pub fn transform_framerate(
         }),
     };
 
-    Ok(EditCommand::Batch(cmds))
+    Ok(cmd)
 }
 
 /// Snaps selected events (or all events when `selection` is `None`) to exact video frame
@@ -1425,6 +1440,44 @@ mod tests {
         assert!(ev.text().contains(r"\fad(100,150)"));
         assert!(ev.text().contains(r"\t(0,250,\fs60)"));
         assert!(ev.text().contains(r"\k25"));
+    }
+
+    #[test]
+    fn transform_framerate_undo_redo_roundtrip_plain_and_tagged() {
+        let orig = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,Origin untouched\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Plain line\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\fad(200,300)\\k50}Tagged\n",
+        )
+        .value;
+        let in_tc = Timecodes::from_cfr(24, 1).expect("24");
+        let out_tc = Timecodes::from_cfr(48, 1).expect("48");
+
+        let mut expected = orig.clone();
+        transform_framerate_in_place(&mut expected, &in_tc, &out_tc).expect("in_place");
+
+        let mut script = orig.clone();
+        let cmd = transform_framerate(&script, &in_tc, &out_tc).expect("tf");
+        cmd.apply(&mut script).expect("apply");
+        assert_eq!(script, expected);
+
+        cmd.revert(&mut script).expect("revert");
+        assert_eq!(script, orig);
+
+        cmd.apply(&mut script).expect("redo");
+        assert_eq!(script, expected);
+
+        // Plain-only script returns single ModifyEventTimes; no-op returns empty Batch.
+        let plain_only = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Plain line\n",
+        )
+        .value;
+        let plain_cmd = transform_framerate(&plain_only, &in_tc, &out_tc).expect("plain tf");
+        assert!(matches!(plain_cmd, EditCommand::ModifyEventTimes(_)));
+        let noop_cmd = transform_framerate(&plain_only, &in_tc, &in_tc).expect("noop tf");
+        assert!(matches!(noop_cmd, EditCommand::Batch(ref v) if v.is_empty()));
     }
 
     #[test]
