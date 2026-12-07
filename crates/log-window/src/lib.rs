@@ -66,7 +66,6 @@ pub struct LogRecord {
 
 #[derive(Debug, Clone)]
 struct InnerLogRecord {
-    seq: u64,
     timestamp_ms: u64,
     level: LogLevel,
     target: Cow<'static, str>,
@@ -102,7 +101,7 @@ struct RingInner {
     capacity: usize,
     head: usize,
     revision: u64,
-    next_seq: u64,
+    total_pushed: u64,
     clear_epoch: u64,
     entries: Vec<InnerLogRecord>,
 }
@@ -188,7 +187,7 @@ impl RingLogBuffer {
                     capacity: cap,
                     head: 0,
                     revision: 0,
-                    next_seq: 1,
+                    total_pushed: 0,
                     clear_epoch: 0,
                     entries: Vec::with_capacity(cap),
                 }),
@@ -201,7 +200,6 @@ impl RingLogBuffer {
     #[inline]
     pub fn push(&self, record: LogRecord) {
         self.push_inner(InnerLogRecord {
-            seq: 0,
             timestamp_ms: record.timestamp_ms,
             level: record.level,
             target: Cow::Owned(record.target),
@@ -210,29 +208,28 @@ impl RingLogBuffer {
     }
 
     #[inline]
-    fn push_inner(&self, mut record: InnerLogRecord) {
+    fn push_inner(&self, record: InnerLogRecord) {
         let mut guard = self
             .shared
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        record.seq = guard.next_seq;
-        guard.next_seq = guard.next_seq.wrapping_add(1).max(1);
-        if guard.entries.len() < guard.capacity {
-            guard.entries.push(record);
-            self.shared
-                .len
-                .store(guard.entries.len(), Ordering::Release);
-        } else {
-            let idx = guard.head;
-            guard.entries[idx] = record;
-            let next = idx + 1;
-            guard.head = if next == guard.capacity { 0 } else { next };
-        }
+        guard.total_pushed = guard.total_pushed.wrapping_add(1);
         guard.revision = guard.revision.wrapping_add(1);
         self.shared
             .revision
             .store(guard.revision, Ordering::Release);
+        if guard.entries.len() == guard.capacity {
+            let idx = guard.head;
+            guard.entries[idx] = record;
+            let next = idx + 1;
+            guard.head = if next == guard.capacity { 0 } else { next };
+        } else {
+            guard.entries.push(record);
+            self.shared
+                .len
+                .store(guard.entries.len(), Ordering::Release);
+        }
     }
 
     /// Returns the number of entries currently stored in the ring buffer (lock-free).
@@ -336,7 +333,7 @@ impl RingLogBuffer {
         can_incremental: bool,
         cache_clear_epoch: &mut u64,
         cache_last_seq: &mut u64,
-        scratch: &mut Vec<InnerLogRecord>,
+        scratch: &mut Vec<(u64, InnerLogRecord)>,
         rows_out: &mut Vec<(LogLevel, String)>,
         seqs_out: &mut Vec<u64>,
         galleys_out: &mut Vec<Option<Arc<Galley>>>,
@@ -396,7 +393,7 @@ impl RingLogBuffer {
         can_incremental: bool,
         cache_clear_epoch: u64,
         cache_last_seq: u64,
-        scratch: &mut Vec<InnerLogRecord>,
+        scratch: &mut Vec<(u64, InnerLogRecord)>,
     ) -> (bool, u64, u64, u64, u64) {
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
@@ -406,34 +403,37 @@ impl RingLogBuffer {
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let oldest = guard.iter_chronological().next().map_or(0, |r| r.seq);
-        let newest = guard
-            .iter_chronological()
-            .next_back()
-            .map_or(cache_last_seq, |r| r.seq);
+        let len = guard.entries.len();
+        let base_seq = guard.total_pushed.wrapping_sub(len as u64);
+        let oldest = if len == 0 {
+            0
+        } else {
+            base_seq.wrapping_add(1)
+        };
+        let newest = guard.total_pushed;
         if can_incremental
             && guard.clear_epoch == cache_clear_epoch
-            && !guard.entries.is_empty()
+            && len > 0
             && oldest <= cache_last_seq
+            && cache_last_seq <= newest
         {
-            for r in guard
-                .iter_chronological()
-                .rev()
-                .take_while(|r| r.seq > cache_last_seq)
-            {
+            let tail_count = usize::try_from(newest.saturating_sub(cache_last_seq))
+                .unwrap_or(len)
+                .min(len);
+            let skip_count = len - tail_count;
+            for (idx, r) in guard.iter_chronological().enumerate().skip(skip_count) {
                 if record_matches(r, min_level, &m_low, &s_low) {
-                    scratch.push(r.clone());
+                    scratch.push((base_seq.wrapping_add(idx as u64 + 1), r.clone()));
                 }
             }
             (true, guard.revision, guard.clear_epoch, newest, oldest)
         } else {
-            scratch.extend(
-                guard
-                    .iter_chronological()
-                    .filter(|r| record_matches(r, min_level, &m_low, &s_low))
-                    .cloned(),
-            );
-            let full_newest = guard.iter_chronological().next_back().map_or(0, |r| r.seq);
+            for (idx, r) in guard.iter_chronological().enumerate() {
+                if record_matches(r, min_level, &m_low, &s_low) {
+                    scratch.push((base_seq.wrapping_add(idx as u64 + 1), r.clone()));
+                }
+            }
+            let full_newest = if len == 0 { 0 } else { newest };
             (
                 false,
                 guard.revision,
@@ -450,7 +450,7 @@ fn apply_incremental_log_rows(
     oldest_seq: u64,
     new_last_seq: u64,
     cache_last_seq: &mut u64,
-    scratch: &mut Vec<InnerLogRecord>,
+    scratch: &mut Vec<(u64, InnerLogRecord)>,
     rows_out: &mut Vec<(LogLevel, String)>,
     seqs_out: &mut Vec<u64>,
     galleys_out: &mut Vec<Option<Arc<Galley>>>,
@@ -481,11 +481,11 @@ fn apply_incremental_log_rows(
             *total_extra_height = acc;
         }
     }
-    for r in scratch.drain(..).rev() {
+    for (seq, r) in scratch.drain(..) {
         let mut line = String::new();
         write_formatted_row(&mut line, &r);
         rows_out.push((r.level, line));
-        seqs_out.push(r.seq);
+        seqs_out.push(seq);
         galleys_out.push(None);
     }
     *cache_last_seq = new_last_seq;
@@ -497,7 +497,7 @@ fn apply_full_log_rows(
     new_last_seq: u64,
     cache_clear_epoch: &mut u64,
     cache_last_seq: &mut u64,
-    scratch: &mut Vec<InnerLogRecord>,
+    scratch: &mut Vec<(u64, InnerLogRecord)>,
     rows_out: &mut Vec<(LogLevel, String)>,
     seqs_out: &mut Vec<u64>,
     galleys_out: &mut Vec<Option<Arc<Galley>>>,
@@ -507,8 +507,8 @@ fn apply_full_log_rows(
 ) {
     let count = scratch.len();
     seqs_out.clear();
-    for (idx, r) in scratch.drain(..).enumerate() {
-        seqs_out.push(r.seq);
+    for (idx, (seq, r)) in scratch.drain(..).enumerate() {
+        seqs_out.push(seq);
         if let Some((slot_level, slot_buf)) = rows_out.get_mut(idx) {
             *slot_level = r.level;
             slot_buf.clear();
@@ -640,7 +640,6 @@ impl<S: Subscriber> Layer<S> for TracingRingLayer {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         self.buffer.push_inner(InnerLogRecord {
-            seq: 0,
             timestamp_ms,
             level: LogLevel::from_tracing(meta.level()),
             target: Cow::Borrowed(meta.target()),
@@ -901,7 +900,7 @@ pub struct LogWindowState {
     cache_valid: bool,
     cached_rows: Vec<(LogLevel, String)>,
     cached_seqs: Vec<u64>,
-    scratch_records: Vec<InnerLogRecord>,
+    scratch_records: Vec<(u64, InnerLogRecord)>,
     cached_galleys: Vec<Option<Arc<Galley>>>,
     cache_font_id: Option<FontId>,
     cache_wrap_width_bits: u32,
@@ -1721,23 +1720,25 @@ mod tests {
 
     #[test]
     fn redact_personal_paths_does_not_swallow_text_before_slash_or_delimiters() {
-        let exact = r"Opened C:\Users\Alice in sub/ep01.ass";
+        let win_users = ["C:", "Users", ""].join("\\");
+        let exact = format!("Opened {win_users}Alice in sub/ep01.ass");
         assert_eq!(
-            redact_personal_paths(exact),
+            redact_personal_paths(&exact),
             "Opened <REDACTED_USER> in sub/ep01.ass"
         );
 
         let delim_cases = [
-            (r"C:\Users\Alice (test)\a", "<REDACTED_USER> (test)\\a"),
-            (r"C:\Users\Alice [tag]\a", "<REDACTED_USER> [tag]\\a"),
-            (r"C:\Users\Alice {ok}\a", "<REDACTED_USER> {ok}\\a"),
-            (r"C:\Users\Alice a=1\a", "<REDACTED_USER> a=1\\a"),
-            (r"C:\Users\Alice why?\a", "<REDACTED_USER> why?\\a"),
-            (r"C:\Users\Alice a&b\a", "<REDACTED_USER> a&b\\a"),
-            (r"C:\Users\Alice  two\a", "<REDACTED_USER>  two\\a"),
+            ("Alice (test)\\a", "<REDACTED_USER> (test)\\a"),
+            ("Alice [tag]\\a", "<REDACTED_USER> [tag]\\a"),
+            ("Alice {ok}\\a", "<REDACTED_USER> {ok}\\a"),
+            ("Alice a=1\\a", "<REDACTED_USER> a=1\\a"),
+            ("Alice why?\\a", "<REDACTED_USER> why?\\a"),
+            ("Alice a&b\\a", "<REDACTED_USER> a&b\\a"),
+            ("Alice  two\\a", "<REDACTED_USER>  two\\a"),
         ];
-        for (input, expected) in delim_cases {
-            assert_eq!(redact_personal_paths(input), expected, "input={input}");
+        for (tail, expected) in delim_cases {
+            let input = format!("{win_users}{tail}");
+            assert_eq!(redact_personal_paths(&input), expected, "input={input}");
         }
     }
 

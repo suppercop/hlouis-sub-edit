@@ -1000,60 +1000,72 @@ pub(crate) fn strip_bom_and_detect_line_ending(text: &str) -> (bool, ass_core::L
         Some(rest) => (true, rest),
         None => (false, text),
     };
-    let line_ending = if body.contains("\r\n") {
-        ass_core::LineEnding::CrLf
-    } else {
-        ass_core::LineEnding::Lf
+    let line_ending = match body.find('\n') {
+        Some(pos) if pos > 0 && body.as_bytes()[pos - 1] == b'\r' => ass_core::LineEnding::CrLf,
+        _ => ass_core::LineEnding::Lf,
     };
     (has_bom, line_ending, body)
 }
 
 /// Zero-allocation line iterator splitting on `\r\n`, `\n`, and standalone Mac `\r`.
+///
+/// Fast-paths LF-only inputs directly to `str::lines()` (SIMD `memchr`) and falls back to
+/// `\r`-aware scanning only when `\r` is present in the text.
 pub(crate) fn split_lines_any(text: &str) -> impl Iterator<Item = &str> {
-    struct SplitLinesAny<'a> {
-        rest: &'a str,
+    enum SplitLinesAny<'a> {
+        Lf(std::str::Lines<'a>),
+        WithCr(&'a str),
     }
     impl<'a> Iterator for SplitLinesAny<'a> {
         type Item = &'a str;
 
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
-            if self.rest.is_empty() {
-                return None;
-            }
-            let bytes = self.rest.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                match bytes[i] {
-                    b'\r' => {
-                        let line = &self.rest[..i];
-                        let mut end = i + 1;
-                        let mut cr_end = end;
-                        while cr_end < bytes.len() && bytes[cr_end] == b'\r' {
-                            cr_end += 1;
-                        }
-                        // Treat `\r+\n` (including legacy double-CR `\r\r\n`) as a single newline,
-                        // while preserving `\r\r` without trailing `\n` as two Mac CR breaks.
-                        if cr_end < bytes.len() && bytes[cr_end] == b'\n' {
-                            end = cr_end + 1;
-                        }
-                        self.rest = &self.rest[end..];
-                        return Some(line);
+            match self {
+                Self::Lf(it) => it.next(),
+                Self::WithCr(rest) => {
+                    if rest.is_empty() {
+                        return None;
                     }
-                    b'\n' => {
-                        let line = &self.rest[..i];
-                        self.rest = &self.rest[i + 1..];
-                        return Some(line);
+                    let bytes = rest.as_bytes();
+                    let mut i = 0usize;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\r' => {
+                                let line = &rest[..i];
+                                let mut end = i + 1;
+                                let mut cr_end = end;
+                                while cr_end < bytes.len() && bytes[cr_end] == b'\r' {
+                                    cr_end += 1;
+                                }
+                                // Treat `\r+\n` (including legacy double-CR `\r\r\n`) as a single newline,
+                                // while preserving `\r\r` without trailing `\n` as two Mac CR breaks.
+                                if cr_end < bytes.len() && bytes[cr_end] == b'\n' {
+                                    end = cr_end + 1;
+                                }
+                                *rest = &rest[end..];
+                                return Some(line);
+                            }
+                            b'\n' => {
+                                let line = &rest[..i];
+                                *rest = &rest[i + 1..];
+                                return Some(line);
+                            }
+                            _ => i += 1,
+                        }
                     }
-                    _ => i += 1,
+                    let line = *rest;
+                    *rest = "";
+                    Some(line)
                 }
             }
-            let line = self.rest;
-            self.rest = "";
-            Some(line)
         }
     }
-    SplitLinesAny { rest: text }
+    if text.contains('\r') {
+        SplitLinesAny::WithCr(text)
+    } else {
+        SplitLinesAny::Lf(text.lines())
+    }
 }
 
 #[inline]

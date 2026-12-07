@@ -3,10 +3,7 @@
 //! Converts `WebVTT` cues to ASS [`ScriptFile`] with default `[V4+ Styles]` and `PlayResX/Y`,
 //! reusing `mkv_import::srt_text_to_ass_into` for inline HTML tag conversion.
 
-use ass_core::{
-    AssEvent, AssTime, EscapeKind, OverrideItem, ScriptFile, TextBlock, decode_bytes,
-    parse_text_blocks,
-};
+use ass_core::{AssEvent, AssTime, RawOverrideItem, ScriptFile, decode_bytes, scan_override_block};
 use mkv_import::srt_text_to_ass_into;
 use std::fmt::Write as _;
 
@@ -391,56 +388,129 @@ fn push_vtt_escaped(s: &str, out: &mut String) {
     out.push_str(rest);
 }
 
+#[inline]
+const fn has_zero_byte_u64(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn has_vtt_special_bytes(bytes: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let hit = has_zero_byte_u64(w ^ (u64::from(b'{') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'\\') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'-') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'\n') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'\r') * LO));
+        if hit != 0 {
+            return true;
+        }
+    }
+    rem.iter()
+        .any(|&b| matches!(b, b'{' | b'\\' | b'-' | b'\n' | b'\r'))
+}
+
 /// Streams ASS cue text into `out` as valid `WebVTT` cue payload lines:
 /// converts `\b`/`\i`/`\u` into `<b>`/`<i>`/`<u>`, `\h` into `' '`, `\N`/`\n` into `\n`,
 /// drops `{=id}` extradata prefixes, unsupported ASS tags, and `\p>0` drawings, escapes `-->`
 /// as `--&gt;`, and collapses consecutive or leading/trailing empty lines.
 fn write_vtt_cue_text(text: &str, out: &mut String) {
-    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    let prefix_len = if text.starts_with("{=") {
+        ass_core::extradata::event_extradata_prefix_len(text)
+    } else {
+        0
+    };
     let body = &text[prefix_len..];
-    let mut w = VttCueWriter::default();
+    if body.is_empty() {
+        return;
+    }
+    let bytes = body.as_bytes();
+    if !has_vtt_special_bytes(bytes) && (!bytes[0].is_ascii_whitespace() || !body.trim().is_empty())
+    {
+        out.push_str(body);
+        return;
+    }
 
-    for block in parse_text_blocks(body) {
-        match block {
-            TextBlock::Plain(s) => w.push_plain_segment(&s, out),
-            TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
-                w.push_break();
-            }
-            TextBlock::Escape(EscapeKind::HardSpace) => w.push_single_line_text(" ", out),
-            TextBlock::Drawing { .. } => {}
-            TextBlock::Override { items, .. } => {
-                for item in items {
-                    let OverrideItem::Tag(tag) = item else {
-                        continue;
-                    };
-                    let raw_arg = tag.raw_args.trim();
-                    match tag.name.as_str() {
-                        "b" => {
-                            let on = raw_arg == "1"
-                                || raw_arg.parse::<i32>().is_ok_and(|v| !(0..600).contains(&v));
-                            w.set_want(VttTag::Bold, on);
-                        }
-                        "i" => {
-                            w.set_want(
-                                VttTag::Italic,
-                                raw_arg.parse::<i32>().is_ok_and(|v| v != 0),
-                            );
-                        }
-                        "u" => {
-                            w.set_want(
-                                VttTag::Underline,
-                                raw_arg.parse::<i32>().is_ok_and(|v| v != 0),
-                            );
-                        }
-                        "r" => {
-                            w.close_all(out);
-                        }
-                        _ => {}
+    let mut w = VttCueWriter::default();
+    let mut drawing_level = 0u32;
+    let mut i = 0usize;
+    let len = bytes.len();
+
+    while i < len {
+        if bytes[i] == b'{' {
+            let (next_i, _) = scan_override_block(body, i + 1, |item| {
+                let RawOverrideItem::Tag { name, raw_args } = item else {
+                    return;
+                };
+                let raw_arg = raw_args.trim();
+                match name {
+                    "b" => {
+                        let on = raw_arg == "1"
+                            || raw_arg.parse::<i32>().is_ok_and(|v| !(0..600).contains(&v));
+                        w.set_want(VttTag::Bold, on);
                     }
+                    "i" => {
+                        w.set_want(VttTag::Italic, raw_arg.parse::<i32>().is_ok_and(|v| v != 0));
+                    }
+                    "u" => {
+                        w.set_want(
+                            VttTag::Underline,
+                            raw_arg.parse::<i32>().is_ok_and(|v| v != 0),
+                        );
+                    }
+                    "p" => {
+                        if raw_arg.is_empty() {
+                            drawing_level = 0;
+                        } else if let Ok(v) = raw_arg.parse::<i32>() {
+                            drawing_level = v.max(0).cast_unsigned();
+                        }
+                    }
+                    "r" => {
+                        drawing_level = 0;
+                        w.close_all(out);
+                    }
+                    _ => {}
                 }
-                w.close_unwanted(out);
+            });
+            w.close_unwanted(out);
+            i = next_i;
+            continue;
+        }
+        if drawing_level > 0 {
+            let next_brace = bytes[i..].iter().position(|&b| b == b'{');
+            i = next_brace.map_or(len, |rel| i + rel);
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < len {
+            match bytes[i + 1] {
+                b'N' | b'n' => {
+                    w.push_break();
+                    i += 2;
+                    continue;
+                }
+                b'h' => {
+                    w.push_single_line_text(" ", out);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
             }
         }
+        let start = i;
+        i += 1;
+        while i < len {
+            let b = bytes[i];
+            if b == b'{' {
+                break;
+            }
+            if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+                break;
+            }
+            i += 1;
+        }
+        w.push_plain_segment(&body[start..i], out);
     }
 
     w.close_all(out);
@@ -449,7 +519,11 @@ fn write_vtt_cue_text(text: &str, out: &mut String) {
 /// Serializes `script` as a `WebVTT` (`.vtt`) string.
 #[must_use]
 pub fn write_vtt(script: &ScriptFile) -> String {
-    let mut out = String::from("WEBVTT\n\n");
+    let est_events = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    let mut out = String::with_capacity(est_events * 64 + 16);
+    out.push_str("WEBVTT\n\n");
     for ev in script.events() {
         if ev.kind() != ass_core::EventKind::Dialogue {
             continue;
