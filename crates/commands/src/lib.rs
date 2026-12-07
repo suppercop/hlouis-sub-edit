@@ -968,6 +968,28 @@ pub struct CommandRegistry {
     custom_effective: Option<Box<BindingTables>>,
     /// Tracks multi-bound chords for conflict reporting.
     conflicts: Vec<HotkeyConflict>,
+    /// Incrementally maintained O(1) order-independent hash of `custom_bindings` (`0` when None).
+    custom_bindings_hash: u64,
+}
+
+const CUSTOM_BINDINGS_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+fn custom_binding_entry_mix(ctx_idx: usize, code: u32, cmd: &str) -> u64 {
+    let mut h = CUSTOM_BINDINGS_HASH_SEED;
+    h ^= ctx_idx as u64;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    h ^= u64::from(code);
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in cmd.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
 }
 
 impl CommandRegistry {
@@ -982,6 +1004,7 @@ impl CommandRegistry {
             custom_bindings: None,
             custom_effective: None,
             conflicts: Vec::new(),
+            custom_bindings_hash: 0,
         }
     }
 
@@ -993,18 +1016,58 @@ impl CommandRegistry {
     }
 
     fn ensure_custom_bindings(&mut self) -> &mut BindingTables {
-        self.custom_bindings.get_or_insert_with(|| {
+        if self.custom_bindings.is_none() {
             let defaults = default_bindings();
-            Box::new(std::array::from_fn(|ctx_idx| {
+            let mut sum = CUSTOM_BINDINGS_HASH_SEED;
+            let tables = Box::new(std::array::from_fn(|ctx_idx| {
                 let src = &defaults[ctx_idx];
                 let mut map =
                     HashMap::with_capacity_and_hasher(src.len(), BuildHasherDefault::default());
                 for (&k, &v) in src {
+                    sum = sum.wrapping_add(custom_binding_entry_mix(ctx_idx, k.raw_code(), v));
                     map.insert(k, Cow::Borrowed(v));
                 }
                 map
+            }));
+            self.custom_bindings = Some(tables);
+            self.custom_bindings_hash = if sum == 0 {
+                CUSTOM_BINDINGS_HASH_SEED
+            } else {
+                sum
+            };
+        }
+        // Unreachable fallback satisfies `deny(clippy::unwrap_used)` safely.
+        self.custom_bindings.get_or_insert_with(|| {
+            Box::new(std::array::from_fn(|_| {
+                HashMap::with_hasher(BuildHasherDefault::default())
             }))
         })
+    }
+
+    #[inline]
+    fn insert_custom_binding(&mut self, context: HotkeyContext, chord: KeyChord, command_id: &str) {
+        let ctx_idx = context as usize;
+        let _ = self.ensure_custom_bindings();
+        let mut sum = self.custom_bindings_hash;
+        if let Some(ref mut bindings) = self.custom_bindings {
+            if let Some(old) = bindings[ctx_idx].insert(chord, Cow::Owned(command_id.to_owned())) {
+                sum = sum.wrapping_sub(custom_binding_entry_mix(
+                    ctx_idx,
+                    chord.raw_code(),
+                    old.as_ref(),
+                ));
+            }
+            sum = sum.wrapping_add(custom_binding_entry_mix(
+                ctx_idx,
+                chord.raw_code(),
+                command_id,
+            ));
+        }
+        self.custom_bindings_hash = if sum == 0 {
+            CUSTOM_BINDINGS_HASH_SEED
+        } else {
+            sum
+        };
     }
 
     /// Registers a hotkey binding in `context`, recording a conflict if the chord was already
@@ -1034,8 +1097,7 @@ impl CommandRegistry {
                 });
             }
         }
-        let bindings = self.ensure_custom_bindings();
-        bindings[context as usize].insert(chord, Cow::Owned(command_id.to_owned()));
+        self.insert_custom_binding(context, chord, command_id);
         self.sync_custom_effective_chord(chord);
     }
 
@@ -1044,8 +1106,7 @@ impl CommandRegistry {
     pub fn rebind(&mut self, context: HotkeyContext, chord: KeyChord, command_id: &str) {
         self.conflicts
             .retain(|c| !(c.context == context && c.chord == chord));
-        let bindings = self.ensure_custom_bindings();
-        bindings[context as usize].insert(chord, Cow::Owned(command_id.to_owned()));
+        self.insert_custom_binding(context, chord, command_id);
         self.sync_custom_effective_chord(chord);
     }
 
@@ -1118,9 +1179,26 @@ impl CommandRegistry {
     pub fn unbind(&mut self, context: HotkeyContext, chord: KeyChord) -> bool {
         self.conflicts
             .retain(|c| !(c.context == context && c.chord == chord));
-        let bindings = self.ensure_custom_bindings();
-        let removed = bindings[context as usize].remove(&chord).is_some();
+        let ctx_idx = context as usize;
+        let _ = self.ensure_custom_bindings();
+        let mut removed = false;
+        let mut sum = self.custom_bindings_hash;
+        if let Some(ref mut bindings) = self.custom_bindings
+            && let Some(old) = bindings[ctx_idx].remove(&chord)
+        {
+            sum = sum.wrapping_sub(custom_binding_entry_mix(
+                ctx_idx,
+                chord.raw_code(),
+                old.as_ref(),
+            ));
+            removed = true;
+        }
         if removed {
+            self.custom_bindings_hash = if sum == 0 {
+                CUSTOM_BINDINGS_HASH_SEED
+            } else {
+                sum
+            };
             self.sync_custom_effective_chord(chord);
         }
         removed
@@ -1130,6 +1208,7 @@ impl CommandRegistry {
     pub fn reset_to_defaults(&mut self) {
         self.custom_bindings = None;
         self.custom_effective = None;
+        self.custom_bindings_hash = 0;
         self.conflicts.clear();
     }
 
@@ -1334,33 +1413,11 @@ impl CommandRegistry {
         self.custom_bindings.is_some()
     }
 
-    /// Deterministic hash over custom bindings (0 when using unaltered defaults).
+    /// O(1) zero-allocation hash over custom bindings (`0` when using unaltered defaults).
+    #[inline]
     #[must_use]
-    pub fn custom_bindings_hash(&self) -> u64 {
-        let Some(ref custom) = self.custom_bindings else {
-            return 0;
-        };
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut items: Vec<(usize, u32, &str)> = Vec::new();
-        for (ctx_idx, map) in custom.iter().enumerate() {
-            for (&chord, cmd) in map {
-                items.push((ctx_idx, chord.raw_code(), cmd.as_ref()));
-            }
-        }
-        items.sort_unstable();
-        for (ctx_idx, code, cmd) in items {
-            h ^= ctx_idx as u64;
-            h = h.wrapping_mul(0x0100_0000_01b3);
-            h ^= u64::from(code);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-            for &b in cmd.as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-            h ^= 0xff;
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        h
+    pub const fn custom_bindings_hash(&self) -> u64 {
+        self.custom_bindings_hash
     }
 
     /// Replaces the complete hotkey table from an Aegisub `hotkey.json` snapshot (preserving
@@ -1380,6 +1437,7 @@ impl CommandRegistry {
                 m.clear();
             }
         }
+        self.custom_bindings_hash = CUSTOM_BINDINGS_HASH_SEED;
         let empty_eff = Box::new(std::array::from_fn(|_| {
             HashMap::with_hasher(BuildHasherDefault::default())
         }));
@@ -2155,5 +2213,42 @@ mod tests {
             reg.get("audio/commit/prev").is_some(),
             "audio/commit/prev must be registered in COMMANDS"
         );
+    }
+
+    #[test]
+    fn w14_6b_ui_126_and_158_live_commands_registered_and_bindings_hash_order_invariant() {
+        let mut a = CommandRegistry::new_default();
+        assert_eq!(a.custom_bindings_hash(), 0);
+        let k1 = KeyChord::from_parts(KeyChord::ALT, "F6").expect("Alt+F6");
+        let k2 = KeyChord::from_parts(KeyChord::ALT, "F7").expect("Alt+F7");
+        a.rebind(HotkeyContext::SubtitleGrid, k1, "subtitle/save");
+        a.rebind(HotkeyContext::Video, k2, "video/play");
+        assert_ne!(a.custom_bindings_hash(), 0);
+
+        let mut b = CommandRegistry::new_default();
+        b.rebind(HotkeyContext::Video, k2, "video/play");
+        b.rebind(HotkeyContext::SubtitleGrid, k1, "subtitle/save");
+        assert_eq!(a.custom_bindings_hash(), b.custom_bindings_hash());
+
+        assert!(b.unbind(HotkeyContext::Video, k2));
+        assert_ne!(a.custom_bindings_hash(), b.custom_bindings_hash());
+        b.reset_to_defaults();
+        assert_eq!(b.custom_bindings_hash(), 0);
+
+        for id in [
+            "app/hotkeys",
+            "tool/style_editor",
+            "video/details",
+            "video/ycbcr_check",
+            "subtitle/sort/dialog",
+            "video/keyframes/open",
+            "video/keyframes/save",
+            "video/keyframes/close",
+            "video/timecodes/open",
+            "video/timecodes/save",
+            "video/timecodes/close",
+        ] {
+            assert!(a.get(id).is_some(), "missing command `{id}`");
+        }
     }
 }

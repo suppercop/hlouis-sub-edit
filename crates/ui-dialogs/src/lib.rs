@@ -36,8 +36,9 @@ pub use audio_eq::{
 };
 pub use automation::{AutomationManagerUiState, LuaDialogUiState};
 pub use automation_tools::{
-    MotionApplyUiOptions, MotionTrackerUiState, SvgImportUiState, TrackedPoseRow,
-    TrackerConfidenceTier, TrackerMaskUiConfig, TrackerMotionMode, TrackerProfileKind, TrackerTab,
+    AutoMacroProgress, MotionApplyUiOptions, MotionTrackerUiState, SvgImportUiState,
+    TrackedPoseRow, TrackerConfidenceTier, TrackerMaskUiConfig, TrackerMotionMode,
+    TrackerProfileKind, TrackerTab, show_auto_macro_progress_modal,
 };
 pub use kanji_timer::{
     KanjiTimerInputLine, KanjiTimerLineEdit, KanjiTimerState, KanjiTimerUiResult, KaraokeSyllable,
@@ -68,7 +69,7 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use template_doctor::{Diagnostic, Severity};
 use theme::Palette;
-use ui_theme::{GalleyEpoch, exact_color_edit_button_srgb, rgba};
+use ui_theme::{GalleyEpoch, exact_color_edit_button_srgb_localized, rgba};
 
 #[inline]
 pub(crate) fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
@@ -1199,11 +1200,17 @@ impl DialogHostState {
     }
 }
 
-fn color_swatch_row(ui: &mut Ui, label: &str, rgba_arr: &mut [u8; 4], border: Color32) {
+fn color_swatch_row(
+    ui: &mut Ui,
+    label: &str,
+    rgba_arr: &mut [u8; 4],
+    border: Color32,
+    catalog: &Catalog,
+) {
     ui.horizontal(|ui| {
         let lbl = ui.label(label);
         let mut rgb = [rgba_arr[0], rgba_arr[1], rgba_arr[2]];
-        if exact_color_edit_button_srgb(ui, label.trim(), &mut rgb)
+        if exact_color_edit_button_srgb_localized(ui, label.trim(), &mut rgb, catalog)
             .labelled_by(lbl.id)
             .changed()
         {
@@ -3306,6 +3313,7 @@ pub fn show_active_dialog(
                             .unwrap_or("Primary:  "),
                         &mut st.primary_color,
                         border,
+                        catalog,
                     );
                     color_swatch_row(
                         ui,
@@ -3314,6 +3322,7 @@ pub fn show_active_dialog(
                             .unwrap_or("Secondary:"),
                         &mut st.secondary_color,
                         border,
+                        catalog,
                     );
                     color_swatch_row(
                         ui,
@@ -3322,6 +3331,7 @@ pub fn show_active_dialog(
                             .unwrap_or("Outline:  "),
                         &mut st.outline_color,
                         border,
+                        catalog,
                     );
                     color_swatch_row(
                         ui,
@@ -3330,6 +3340,7 @@ pub fn show_active_dialog(
                             .unwrap_or("Shadow:   "),
                         &mut st.shadow_color,
                         border,
+                        catalog,
                     );
                 });
 

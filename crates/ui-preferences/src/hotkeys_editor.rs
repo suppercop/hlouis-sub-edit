@@ -362,6 +362,31 @@ impl HotkeyEditorState {
         KeyChord::from_parts(mods, &self.key_name)
     }
 
+    /// Records an already-resolved [`KeyChord`] (such as `KP_0`..`KP_Decimal` forwarded from
+    /// platform `KeyLocation::Numpad` events before egui collapses them) while capturing is active.
+    pub fn capture_chord(&mut self, chord: KeyChord, locale: Locale) -> bool {
+        if !self.capturing {
+            return false;
+        }
+        apply_chord_to_fields(
+            chord,
+            &mut self.mod_ctrl,
+            &mut self.mod_alt,
+            &mut self.mod_shift,
+            &mut self.key_name,
+        );
+        self.capturing = false;
+        let cat = Catalog::for_locale(locale);
+        let chord_str = format_chord(chord, locale);
+        self.status_message = Some(fmt_catalog(
+            &cat,
+            "prefs-hotkeys-captured",
+            &[("chord", &chord_str)],
+            format!("Captured {chord_str} (not yet saved)."),
+        ));
+        true
+    }
+
     /// Processes a live key press while `self.capturing` is active.
     /// `Escape` cancels capture; any other supported key records modifiers + key name and exits capture.
     pub fn capture_key_event(&mut self, key: Key, modifiers: Modifiers) -> bool {
@@ -1372,6 +1397,34 @@ pub struct StandaloneHotkeysState {
     cache_search: String,
     cached_rows: Vec<StandaloneHotkeyRow>,
     cached_conflict_count: usize,
+}
+
+impl StandaloneHotkeysState {
+    /// Records a pre-resolved [`KeyChord`] (e.g. `KP_0`..`KP_Decimal`) when standalone key
+    /// capture is armed.
+    pub fn capture_chord(&mut self, chord: KeyChord, locale: Locale) -> bool {
+        if !self.capturing {
+            return false;
+        }
+        apply_chord_to_fields(
+            chord,
+            &mut self.mod_ctrl,
+            &mut self.mod_alt,
+            &mut self.mod_shift,
+            &mut self.key_name,
+        );
+        self.capturing = false;
+        self.status_is_error = false;
+        let cat = Catalog::for_locale(locale);
+        let chord_str = format_chord(chord, locale);
+        self.status_message = Some(fmt_catalog(
+            &cat,
+            "prefs-hotkeys-captured",
+            &[("chord", &chord_str)],
+            format!("Captured {chord_str} (not yet saved)."),
+        ));
+        true
+    }
 }
 
 impl Default for StandaloneHotkeysState {
@@ -2854,5 +2907,22 @@ mod tests {
         st.commit_session();
         st.begin_session(&reg);
         assert_eq!(st.search, "");
+
+        let mut cap = HotkeyEditorState {
+            capturing: true,
+            ..Default::default()
+        };
+        assert!(cap.capture_chord(KeyChord::from_parts(0, "KP_5").expect("KP_5"), Locale::En,));
+        assert!(!cap.capturing);
+        assert_eq!(cap.key_name, "KP_5");
+        assert_eq!(cap.build_chord(), KeyChord::from_parts(0, "KP_5"));
+
+        st.capturing = true;
+        assert!(st.capture_chord(
+            KeyChord::from_parts(0, "KP_Enter").expect("KP_Enter"),
+            Locale::En,
+        ));
+        assert!(!st.capturing);
+        assert_eq!(st.key_name, "KP_Enter");
     }
 }

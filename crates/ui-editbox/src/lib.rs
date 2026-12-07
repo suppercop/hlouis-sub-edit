@@ -473,6 +473,12 @@ impl EditBoxState {
         self.pending_external_cursor_sync = true;
     }
 
+    /// Returns `true` when both `cached_doc_rev` and `cached_event_key` are currently populated.
+    #[must_use]
+    pub const fn is_cache_valid(&self) -> bool {
+        self.cached_doc_rev.is_some() && self.cached_event_key.is_some()
+    }
+
     /// Returns the last known cursor character index in `text_buf` for the active line
     /// (preserved across focus loss so menu actions like "Split at cursor" work, and reset when
     /// the active line changes).

@@ -683,6 +683,25 @@ pub struct UiStatePrefs {
     /// User-saved custom layout presets (`View -> Layout Presets`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layout_presets: Vec<SavedLayoutPreset>,
+    /// Remembered secondary subtitle state keyed by normalized primary subtitle path (`#157`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub second_sub_per_file: std::collections::BTreeMap<String, SecondSubFilePrefs>,
+}
+
+/// Remembered secondary-subtitle configuration associated with a primary subtitle file (`#157`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecondSubFilePrefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mkv_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mkv_track: Option<u64>,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub show_column: bool,
 }
 
 #[inline]
@@ -698,7 +717,7 @@ const fn is_true(v: &bool) -> bool {
 
 impl UiStatePrefs {
     /// Clamps the persisted audio zoom, grid column widths and layout view mode to valid values.
-    fn clamp_view_prefs_inner(&mut self, cap_recent_maps: bool) {
+    fn clamp_view_prefs_with_limit(&mut self, cap_recent_maps: bool, max_recent_files: usize) {
         if let Some(hz) = self.audio_h_zoom {
             self.audio_h_zoom = if hz.is_finite() {
                 Some(hz.clamp(0.25, 8.0))
@@ -728,7 +747,7 @@ impl UiStatePrefs {
             &mut self.recent_keyframes,
             &mut self.recent_audios,
         ] {
-            sanitize_recent_mru(recent);
+            sanitize_recent_mru(recent, max_recent_files);
         }
         if cap_recent_maps {
             while self.recent_video_for_sub.len() > 64 {
@@ -736,6 +755,9 @@ impl UiStatePrefs {
             }
             while self.recent_line_filter_for_sub.len() > 64 {
                 self.recent_line_filter_for_sub.pop_first();
+            }
+            while self.second_sub_per_file.len() > 64 {
+                self.second_sub_per_file.pop_first();
             }
         }
         if !self.layout_presets.is_empty() {
@@ -780,17 +802,18 @@ impl UiStatePrefs {
     }
 }
 
-fn sanitize_recent_mru(list: &mut Vec<String>) {
+fn sanitize_recent_mru(list: &mut Vec<String>, max_recent_files: usize) {
     if list.is_empty() {
         return;
     }
-    let mut out = Vec::with_capacity(list.len().min(10));
+    let cap = max_recent_files.clamp(1, 64);
+    let mut out = Vec::with_capacity(list.len().min(cap));
     for item in list.drain(..) {
         if item.is_empty() || out.contains(&item) {
             continue;
         }
         out.push(item);
-        if out.len() >= 10 {
+        if out.len() >= cap {
             break;
         }
     }
@@ -840,6 +863,7 @@ impl Default for UiStatePrefs {
             recent_keyframes: Vec::new(),
             recent_audios: Vec::new(),
             layout_presets: Vec::new(),
+            second_sub_per_file: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1354,6 +1378,16 @@ impl AppSettings {
             self.interface.show_col_cps = true;
             self.schema_version = CURRENT_SCHEMA_VERSION;
         }
+        // Migrate legacy `unknown["second_sub_per_file"]` into typed `ui_state.second_sub_per_file`.
+        if let Some(serde_json::Value::Object(legacy_map)) =
+            self.unknown.remove("second_sub_per_file")
+        {
+            for (k, v) in legacy_map {
+                if let Ok(parsed) = serde_json::from_value::<SecondSubFilePrefs>(v) {
+                    self.ui_state.second_sub_per_file.entry(k).or_insert(parsed);
+                }
+            }
+        }
     }
 
     /// Clamps all numeric settings into safe bounds.
@@ -1443,7 +1477,8 @@ impl AppSettings {
             }
         }
         self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(125, 1000);
-        self.ui_state.clamp_view_prefs_inner(cap_recent_maps);
+        self.ui_state
+            .clamp_view_prefs_with_limit(cap_recent_maps, self.general.max_recent_files as usize);
 
         // Wave 2 — Playback speed & Audio Equalizer validation/clamping.
         self.playback_speed = snap_playback_speed(self.playback_speed);
@@ -1655,6 +1690,17 @@ mod tests {
         capped.validate_and_clamp();
         assert_eq!(capped.ui_state.recent_video_for_sub.len(), 64);
         assert_eq!(capped.ui_state.recent_line_filter_for_sub.len(), 64);
+        for i in 0..70 {
+            capped.ui_state.second_sub_per_file.insert(
+                format!("s_{i}.ass"),
+                SecondSubFilePrefs {
+                    path: Some(format!("sec_{i}.srt")),
+                    ..SecondSubFilePrefs::default()
+                },
+            );
+        }
+        capped.validate_and_clamp();
+        assert_eq!(capped.ui_state.second_sub_per_file.len(), 64);
 
         capped.ui_state.layout_presets.push(SavedLayoutPreset {
             name: "  Stream Setup  ".to_owned(),
@@ -1795,6 +1841,16 @@ mod tests {
             recent_keyframes: vec!["sample_keyframes.txt".to_owned()],
             recent_audios: vec!["sample_audio.flac".to_owned()],
             layout_presets: Vec::new(),
+            second_sub_per_file: std::collections::BTreeMap::from([(
+                "C:/subs/main.ass".to_owned(),
+                SecondSubFilePrefs {
+                    path: Some("C:/subs/ref.srt".to_owned()),
+                    mkv_path: None,
+                    mkv_track: None,
+                    editable: true,
+                    show_column: true,
+                },
+            )]),
         };
         let nondef_json = s.save_json().expect("save non-default");
         assert_eq!(
@@ -2314,6 +2370,14 @@ mod tests {
         dup.validate_and_clamp();
         assert_eq!(dup.ui_state.recent_videos.len(), 10);
         assert_eq!(dup.ui_state.recent_videos[0], "v0.mkv");
+
+        // #136-ui: recent_videos / timecodes / keyframes / audios honor `general.max_recent_files`.
+        let mut custom_max = AppSettings::default();
+        custom_max.general.max_recent_files = 25;
+        custom_max.ui_state.recent_videos = (0..40).map(|i| format!("rv_{i}.mkv")).collect();
+        custom_max.validate_and_clamp();
+        assert_eq!(custom_max.ui_state.recent_videos.len(), 25);
+        assert_eq!(custom_max.ui_state.recent_videos[24], "rv_24.mkv");
     }
 
     #[test]
@@ -2390,5 +2454,45 @@ mod tests {
             let loaded = AppSettings::load_json(&saved).expect("load_json");
             assert_eq!(loaded.appearance.theme_mode, mode);
         }
+    }
+
+    #[test]
+    fn w14_6b_ui_157_legacy_unknown_second_sub_per_file_migrates_to_typed_ui_state() {
+        let raw = r#"{
+  "schema_version": 3,
+  "second_sub_per_file": {
+    "d:/show/ep01.ass": {
+      "path": "d:/show/ep01.en.srt",
+      "editable": true,
+      "show_column": true
+    },
+    "d:/show/ep02.ass": {
+      "mkv_path": "d:/show/ep02.mkv",
+      "mkv_track": 3,
+      "editable": false,
+      "show_column": true
+    }
+  }
+}"#;
+        let loaded = AppSettings::load_json(raw).expect("load legacy second_sub_per_file");
+        assert!(!loaded.unknown.contains_key("second_sub_per_file"));
+        assert_eq!(loaded.ui_state.second_sub_per_file.len(), 2);
+        let ep1 = loaded
+            .ui_state
+            .second_sub_per_file
+            .get("d:/show/ep01.ass")
+            .expect("ep1");
+        assert_eq!(ep1.path.as_deref(), Some("d:/show/ep01.en.srt"));
+        assert!(ep1.editable);
+        assert!(ep1.show_column);
+        let ep2 = loaded
+            .ui_state
+            .second_sub_per_file
+            .get("d:/show/ep02.ass")
+            .expect("ep2");
+        assert_eq!(ep2.mkv_path.as_deref(), Some("d:/show/ep02.mkv"));
+        assert_eq!(ep2.mkv_track, Some(3));
+        let round = AppSettings::load_json(&loaded.save_json().expect("save")).expect("reload");
+        assert_eq!(round, loaded);
     }
 }

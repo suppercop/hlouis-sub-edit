@@ -18,6 +18,7 @@ libfuzzer-sys = { version = "0.4", optional = true }
 aegisub-config = { path = "../crates/aegisub-config" }
 ass-core = { path = "../crates/ass-core" }
 ass-tools = { path = "../crates/ass-tools" }
+automation4 = { path = "../crates/automation4" }
 dialogs-model = { path = "../crates/dialogs-model" }
 edit-box-ops = { path = "../crates/edit-box-ops" }
 edit-ops = { path = "../crates/edit-ops" }
@@ -200,6 +201,14 @@ required-features = ["libfuzzer"]
 [[bin]]
 name = "fuzz_kara_templater"
 path = "fuzz_targets/fuzz_kara_templater.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_automation4"
+path = "fuzz_targets/fuzz_automation4.rs"
 test = false
 doc = false
 bench = false

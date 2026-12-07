@@ -143,6 +143,15 @@ fn populate_seeds(root: &Path) {
         "dialogs.json",
         br#"{"shift_times":{"time_cs":250},"find_replace":{"query":"foo"}}"#,
     );
+
+    write_seed(
+        root,
+        "fuzz_automation4",
+        "macro.lua",
+        br#"script_name="Seed"
+local function p(subs, sel) aegisub.dialog.display({{class="edit", name="x", value="1"}}) end
+aegisub.register_macro("Seed/Run", "", p)"#,
+    );
 }
 
 fn main() {
@@ -150,9 +159,9 @@ fn main() {
     if let Ok(out_dir) = env::var("OUT_DIR") {
         populate_seeds(&PathBuf::from(out_dir).join("seeds"));
     }
-    if env::var("HLOUIS_WRITE_CORPUS").ok().as_deref() == Some("1") {
-        if let Ok(manifest) = env::var("CARGO_MANIFEST_DIR") {
-            populate_seeds(&PathBuf::from(manifest).join("corpus"));
-        }
+    if env::var("HLOUIS_WRITE_CORPUS").ok().as_deref() == Some("1")
+        && let Ok(manifest) = env::var("CARGO_MANIFEST_DIR")
+    {
+        populate_seeds(&PathBuf::from(manifest).join("corpus"));
     }
 }

@@ -24,7 +24,6 @@ karaskel = { path = "../karaskel" }
 keyframes = { path = "../keyframes" }
 layout = { path = "../layout" }
 log-window = { path = "../log-window" }
-perf-metrics = { path = "../perf-metrics" }
 playback = { path = "../playback" }
 recovery = { path = "../recovery" }
 rfd = { workspace = true }

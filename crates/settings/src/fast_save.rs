@@ -57,6 +57,7 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && u.recent_keyframes.is_empty()
         && u.recent_audios.is_empty()
         && u.layout_presets.is_empty()
+        && u.second_sub_per_file.is_empty()
         && u.sort_key.as_bytes() == b"Start"
         && u.export_format.as_bytes() == b"Ass"
         && u.export_fps_mode.as_bytes() == b"CfrToCfr"
@@ -760,6 +761,48 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
                 out.push_str("\n      }");
             }
             out.push_str("\n    ]");
+        }
+        if !s.ui_state.second_sub_per_file.is_empty() {
+            out.push_str(",\n    \"second_sub_per_file\": {\n");
+            for (idx, (k, v)) in s.ui_state.second_sub_per_file.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str("      ");
+                push_str_json(&mut out, k);
+                out.push_str(": {\n");
+                let mut need_comma = false;
+                if let Some(ref p) = v.path {
+                    out.push_str("        \"path\": ");
+                    push_str_json(&mut out, p);
+                    need_comma = true;
+                }
+                if let Some(ref mp) = v.mkv_path {
+                    if need_comma {
+                        out.push_str(",\n");
+                    }
+                    out.push_str("        \"mkv_path\": ");
+                    push_str_json(&mut out, mp);
+                    need_comma = true;
+                }
+                if let Some(mt) = v.mkv_track {
+                    if need_comma {
+                        out.push_str(",\n");
+                    }
+                    out.push_str("        \"mkv_track\": ");
+                    push_u64(&mut out, mt);
+                    need_comma = true;
+                }
+                if need_comma {
+                    out.push_str(",\n");
+                }
+                out.push_str("        \"editable\": ");
+                push_bool(&mut out, v.editable);
+                out.push_str(",\n        \"show_column\": ");
+                push_bool(&mut out, v.show_column);
+                out.push_str("\n      }");
+            }
+            out.push_str("\n    }");
         }
         out.push_str("\n  }");
     }

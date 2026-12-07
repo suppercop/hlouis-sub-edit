@@ -96,6 +96,17 @@ impl MkvImportDialogState {
         }
     }
 
+    /// Returns the track numbers of every currently selected, selectable subtitle track.
+    #[must_use]
+    pub fn selected_track_numbers(&self) -> Vec<u64> {
+        self.picker
+            .rows()
+            .iter()
+            .filter(|r| r.selected && r.selectable)
+            .map(|r| r.track_number)
+            .collect()
+    }
+
     /// Validates an [`ImportOutput`] and records any non-fatal extraction `warnings` so neither
     /// empty tracks nor track warnings are lost silently.
     pub fn record_import_result_with_warnings(
@@ -676,6 +687,14 @@ pub fn show_mkv_import_dialog(
             }
         }
         ui.weak(selected_desc);
+        if state.multi_mode == MultiTrackMode::SeparateScripts {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                catalog.get("mkv-import-separate-multi-hint").unwrap_or(
+                    "Separate mode loads the first selected track cleanly into this document.",
+                ),
+            );
+        }
     }
 
     if let Some(ref warn) = state.status_warning {
@@ -1231,5 +1250,6 @@ mod tests {
             "must emit all selected tracks [1, 2] losslessly, got {:?}",
             st.borrow().1
         );
+        assert_eq!(st.borrow().0.selected_track_numbers(), vec![1, 2]);
     }
 }

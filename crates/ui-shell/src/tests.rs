@@ -752,8 +752,25 @@ fn standalone_shell_undo_redo_syncs_audio_markers_and_dialogue_timing() {
         is_keyframe: true,
     });
     shell.editbox.active_line = Some(0);
+    shell.editbox.set_cursor_char_index(Some(2));
+    {
+        let ctx = egui::Context::default();
+        shell.theme.install_fonts(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| {
+                shell.show(ui, None, None, &ZeroClock);
+            },
+        );
+        out.textures_delta.clear();
+    }
+    assert!(shell.editbox.is_cache_valid());
 
-    // Undo in standalone AppShell must revert doc, audio markers, dialogue_timing, and snap hints.
+    // Undo in standalone AppShell must revert doc, audio markers, dialogue_timing, and snap hints,
+    // while invalidating the EditBox cache without wiping active_line/cursor (`#72-ui`).
     shell.execute_command("edit/undo");
     let ev = shell
         .doc
@@ -780,7 +797,9 @@ fn standalone_shell_undo_redo_syncs_audio_markers_and_dialogue_timing() {
     assert!(shell.audio.start_snapped_keyframe_ms.is_none());
     assert!(shell.audio.end_snapped_keyframe_ms.is_none());
     assert!(shell.audio.active_snap_hint.is_none());
-    assert!(shell.editbox.active_line.is_none());
+    assert_eq!(shell.editbox.active_line, Some(0));
+    assert_eq!(shell.editbox.cursor_char_index(), Some(2));
+    assert!(!shell.editbox.is_cache_valid());
 
     // Add another sub-cs offset before Redo -> Redo must force-sync back to 45.20..46.20 cleanly.
     shell.audio.active_selection.start_ms = 45_504;
@@ -1932,7 +1951,9 @@ fn p0_regressions_split_video_open_video_and_modals() {
             events: esc_event.clone(),
             ..Default::default()
         },
-        |ui| shell.show(ui, None, None, &ZeroClock),
+        |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        },
     );
     out.textures_delta.clear();
     assert_eq!(shell.dialogs.open, None);
@@ -1945,7 +1966,9 @@ fn p0_regressions_split_video_open_video_and_modals() {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 640.0))),
             ..Default::default()
         },
-        |ui| shell.show(ui, None, None, &ZeroClock),
+        |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        },
     );
     out.textures_delta.clear();
     shell.settings.general.undo_levels = base_undo + 55;
@@ -1955,7 +1978,9 @@ fn p0_regressions_split_video_open_video_and_modals() {
             events: esc_event,
             ..Default::default()
         },
-        |ui| shell.show(ui, None, None, &ZeroClock),
+        |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        },
     );
     out.textures_delta.clear();
     assert_eq!(shell.dialogs.open, None);
@@ -1984,7 +2009,9 @@ fn p0_7_external_modal_open_blocks_global_hotkeys() {
             events: ctrl_n,
             ..Default::default()
         },
-        |ui| shell.show(ui, None, None, &ZeroClock),
+        |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        },
     );
     out.textures_delta.clear();
     assert!(!shell.pending_commands.iter().any(|c| c == "subtitle/new"));
@@ -2252,7 +2279,9 @@ fn run_shell_events(shell: &mut AppShell, ctx: &egui::Context, events: Vec<egui:
             events,
             ..Default::default()
         },
-        |ui| shell.show(ui, None, None, &ZeroClock),
+        |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        },
     );
     out.textures_delta.clear();
 }
@@ -3589,4 +3618,924 @@ fn w14_local_minutes_eye_comfort_layout_reset_and_recent_errors() {
     shell.execute_command("app/layout/reset");
     assert_eq!(shell.video_split, VideoSplit::Auto);
     assert_eq!(shell.video.zoom_mode, ui_video::ZoomMode::Fit);
+}
+
+#[derive(Debug)]
+struct TestDroppedFile(std::path::PathBuf);
+impl egui::DroppedFile for TestDroppedFile {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+}
+
+fn make_w14_test_shell(rows: u32) -> AppShell {
+    let mut script = ScriptFile::new_default();
+    let sec_mut = script.ensure_events_section_mut();
+    for i in 0..rows {
+        sec_mut.push_event(AssEvent::dialogue(
+            AssTime::from_cs(i * 100),
+            AssTime::from_cs(i * 100 + 80),
+            format!("Row {i}"),
+        ));
+    }
+    AppShell::new(script)
+}
+
+#[test]
+fn w14_ui_shell_modal_drop_and_editbox_slot() {
+    use second_sub::{
+        EditTarget, LoadedSecondSub, SecondSubController, SecondSubFormat, SecondSubMode,
+    };
+
+    // #26-ui: dropped files are ignored while any modal dialog is open.
+    let mut shell = make_w14_test_shell(80);
+    let ctx = egui::Context::default();
+    shell.theme.install_fonts(&ctx);
+    shell.dialogs.open = Some(ActiveDialog::About);
+    let dropped: egui::DroppedFileHandle = std::sync::Arc::new(TestDroppedFile(
+        std::path::PathBuf::from("ignored_while_modal.ass"),
+    ));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            dropped_files: vec![dropped.clone()],
+            ..Default::default()
+        },
+        |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        },
+    );
+    out.textures_delta.clear();
+    assert_eq!(shell.dropped_files, Vec::<std::path::PathBuf>::new());
+
+    shell.dialogs.open = None;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            dropped_files: vec![dropped],
+            ..Default::default()
+        },
+        |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+        },
+    );
+    out.textures_delta.clear();
+    assert_eq!(shell.dropped_files.len(), 1);
+    shell.dropped_files.clear();
+
+    // #27-ui: editbox.target_doc_slot tracks EditTarget::Second vs EditTarget::Main.
+    let mut sec_script = ScriptFile::new_default();
+    sec_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            "Second target".to_owned(),
+        ));
+    let mut sec = SecondSubController::from_loaded(LoadedSecondSub {
+        path: None,
+        script: sec_script,
+        format: SecondSubFormat::Ass,
+        warnings: Vec::new(),
+    });
+    sec.set_mode(SecondSubMode::Editable);
+    sec.set_edit_target(EditTarget::Second);
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        ..Default::default()
+    };
+    ctx.run_ui(raw.clone(), |ui| {
+        shell.show_with_providers_and_second_sub(
+            ui,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut sec),
+            &ZeroClock,
+        );
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(shell.editbox.target_doc_slot, 1);
+    sec.set_edit_target(EditTarget::Main);
+    ctx.run_ui(raw, |ui| {
+        shell.show_with_providers_and_second_sub(
+            ui,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut sec),
+            &ZeroClock,
+        );
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(shell.editbox.target_doc_slot, 0);
+}
+
+#[test]
+fn w14_ui_shell_bulk_selection_auto_macro_and_mkv_status() {
+    // #131-ui & #28: select_all + EditBox >64 row bulk sync fallback.
+    let mut shell = make_w14_test_shell(80);
+    shell.execute_command("subtitle/select/all");
+    assert_eq!(shell.doc.selection().len(), 80);
+    {
+        let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+        let shell_ui = std::rc::Rc::clone(&shell_rc);
+        let mut h = Harness::builder()
+            .with_size(Vec2::new(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+            });
+        h.run();
+        h.get_by_label("Comment").click();
+        h.run();
+        drop(h);
+        shell = std::rc::Rc::try_unwrap(shell_rc)
+            .unwrap_or_else(|_| panic!("unwrap"))
+            .into_inner();
+    }
+    assert!(
+        shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(79))
+            .is_some_and(|ev| ev.kind() == EventKind::Comment)
+    );
+    assert_eq!(shell.grid.model.row_count(), 80);
+    assert_eq!(shell.grid.row_meta_for_spell(0), Some((true, "")));
+
+    // #31-ui: auto_running_macro renders progress modal & emits automation/cancel_running on Cancel.
+    shell.auto_running_macro = Some(ui_dialogs::AutoMacroProgress {
+        title: "Karaoke FX".to_owned(),
+        task: "Processing line 5 / 10".to_owned(),
+        progress: Some(0.5),
+        cancel_requested: false,
+    });
+    shell.pending_commands.clear();
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+    assert!(h.query_by_label("Processing line 5 / 10").is_some());
+    h.get_by_label("Cancel").click();
+    h.run();
+    drop(h);
+    let mut shell = std::rc::Rc::try_unwrap(shell_rc)
+        .unwrap_or_else(|_| panic!("unwrap"))
+        .into_inner();
+    assert!(
+        shell
+            .auto_running_macro
+            .as_ref()
+            .is_some_and(|p| p.cancel_requested)
+    );
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"automation/cancel_running".to_owned())
+    );
+    shell.auto_running_macro = None;
+
+    // #50-ui: MKV ImportSelected queues pending_mkv_import without premature "Imported N" status.
+    shell.status_message = "Ready".to_owned();
+    shell.pending_commands.clear();
+    shell.handle_mkv_import_action(MkvImportAction::ImportSelected {
+        track_numbers: vec![1, 2],
+        mode: ui_mkv_import::MultiTrackMode::SeparateScripts,
+    });
+    assert!(shell.pending_mkv_import.is_some());
+    assert!(shell.pending_commands.contains(&"mkv/import".to_owned()));
+    assert!(!shell.status_message.contains("Imported"));
+}
+
+#[test]
+fn w14_ui_shell_vfr_save_mru_cancels_karaoke_and_svg_status() {
+    // #51: VFR timecodes save ALL VFR timestamps even when playback is None (frame_count == 0).
+    let mut shell = make_w14_test_shell(4);
+    let ctx = egui::Context::default();
+    shell.theme.install_fonts(&ctx);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tc_path = dir.path().join("vfr_no_video.txt");
+    shell.playback = None;
+    shell.loaded_timecodes = Some(Timecodes::from_vfr_ms(vec![0, 42, 83, 125]).expect("vfr"));
+    shell
+        .save_timecodes_to_path(&tc_path)
+        .expect("save VFR without video");
+    let tc_text = std::fs::read_to_string(&tc_path).expect("read saved tc");
+    let tc_lines: Vec<&str> = tc_text.lines().collect();
+    assert_eq!(tc_lines.len(), 5, "got {tc_text:?}");
+    assert_eq!(tc_lines[0], "# timecode format v2");
+    assert!(tc_lines[4].starts_with("125"));
+
+    // #136-ui: max_recent_files up to 64 (e.g. 25) is honored by settings & MRU retention.
+    let mut settings = settings::AppSettings::default();
+    settings.general.max_recent_files = 25;
+    shell.settings = settings;
+    shell.sync_runtime_from_prefs();
+    assert_eq!(shell.file_menu.max_recent_files, 25);
+    for i in 0..30 {
+        shell.record_recent_file(dir.path().join(format!("ep_{i:02}.ass")));
+    }
+    assert_eq!(shell.file_menu.recent_files.len(), 25);
+
+    // #137: Escape cancels running FontsCheck and active MotionTracker cleanly.
+    shell.hosted_by_app_core = true;
+    shell.pending_commands.clear();
+    shell.dialogs.open = Some(ActiveDialog::FontsCheck);
+    shell.fonts_check.running = true;
+    shell.fonts_check.cancel_requested = false;
+    let esc = vec![egui::Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    run_shell_events(&mut shell, &ctx, esc.clone());
+    assert!(shell.fonts_check.cancel_requested);
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"file/fonts_collector/cancel".to_owned())
+    );
+    assert_eq!(shell.dialogs.open, None);
+
+    shell.pending_commands.clear();
+    shell.dialogs.open = Some(ActiveDialog::MotionTracker);
+    shell.dialogs.motion_tracker.tracking_active = true;
+    run_shell_events(&mut shell, &ctx, esc);
+    assert!(!shell.dialogs.motion_tracker.tracking_active);
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"dialog/automation/cancel_sign_tracker".to_owned())
+    );
+    assert_eq!(shell.dialogs.open, None);
+
+    // #181-ui: hiding Audio panel clears active KaraokeTimingController.
+    shell.hosted_by_app_core = false;
+    shell.audio.karaoke_mode = true;
+    shell.doc.set_selection(Some(0), &[0]);
+    let audio = DummyAudio(10_000);
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        ..Default::default()
+    };
+    ctx.run_ui(raw.clone(), |ui| {
+        shell.show(ui, None, Some(&audio), &ZeroClock);
+    })
+    .textures_delta
+    .clear();
+    assert!(shell.karaoke.is_some());
+    shell.execute_command("app/display/subs");
+    ctx.run_ui(raw, |ui| {
+        shell.show(ui, None, Some(&audio), &ZeroClock);
+    })
+    .textures_delta
+    .clear();
+    assert!(shell.karaoke.is_none());
+}
+
+#[test]
+fn w14_ui_shell_svg_import_hosted_keeps_open_and_renders_status() {
+    let mut shell = make_w14_test_shell(2);
+    shell.hosted_by_app_core = true;
+    shell.dialogs.open = Some(ActiveDialog::SvgImport);
+    shell.dialogs.svg_import.svg_xml = "<svg><path d=\"M0 0 L10 10\"/></svg>".to_owned();
+    shell.dialogs.svg_import.status_msg = Some("SVG path invalid".to_owned());
+    shell.pending_commands.clear();
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+    assert!(h.query_by_label("SVG path invalid").is_some());
+    h.get_by_label("Apply").click();
+    h.run();
+    drop(h);
+    let shell = std::rc::Rc::try_unwrap(shell_rc)
+        .unwrap_or_else(|_| panic!("unwrap"))
+        .into_inner();
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::SvgImport));
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"dialog/automation/svg_import".to_owned())
+    );
+}
+
+#[test]
+fn w14_ui_shell_hotkeys_medusa_editbox_and_command_palette() {
+    let mut shell = make_w14_test_shell(1);
+    shell.hosted_by_app_core = true;
+    shell.doc.set_selection(Some(0), &[0]);
+    let ctx = egui::Context::default();
+    shell.theme.install_fonts(&ctx);
+    let audio = DummyAudio(10_000);
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        ..Default::default()
+    };
+
+    // #61-ui: pending_numpad_chords gated strictly on settings.audio.medusa_hotkeys.
+    let kp5 = KeyChord::from_parts(0, "KP_5").expect("KP_5");
+    shell.settings.audio.medusa_hotkeys = false;
+    shell.pending_numpad_chords.push(kp5);
+    shell.pending_commands.clear();
+    ctx.run_ui(raw.clone(), |ui| {
+        shell.show(ui, None, Some(&audio), &ZeroClock);
+    })
+    .textures_delta
+    .clear();
+    assert!(
+        !shell
+            .pending_commands
+            .contains(&"audio/play/selection".to_owned())
+    );
+
+    shell.settings.audio.medusa_hotkeys = true;
+    shell.pending_numpad_chords.push(kp5);
+    shell.pending_commands.clear();
+    ctx.run_ui(raw.clone(), |ui| {
+        shell.show(ui, None, Some(&audio), &ZeroClock);
+    })
+    .textures_delta
+    .clear();
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"audio/play/selection".to_owned())
+    );
+
+    // #61-ui: F2 passes through focused EditBox and invokes Always binding ("subtitle/save").
+    shell.editbox.request_focus = true;
+    for _ in 0..2 {
+        ctx.run_ui(raw.clone(), |ui| {
+            shell.show(ui, None, Some(&audio), &ZeroClock);
+        })
+        .textures_delta
+        .clear();
+    }
+    assert!(shell.editbox.text_has_focus);
+    shell.pending_commands.clear();
+    run_shell_events(
+        &mut shell,
+        &ctx,
+        vec![egui::Event::Key {
+            key: Key::F2,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(shell.pending_commands.contains(&"subtitle/save".to_owned()));
+
+    ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id);
+        }
+    });
+    ctx.run_ui(raw, |ui| {
+        shell.show(ui, None, Some(&audio), &ZeroClock);
+    })
+    .textures_delta
+    .clear();
+    assert!(!shell.editbox.text_has_focus);
+
+    // #125: Command palette rebinds via CommandRegistry (Ctrl+Shift+P -> F12).
+    let ctrl_shift_p = KeyChord::from_parts(KeyChord::CTRL | KeyChord::SHIFT, "P").expect("C-S-P");
+    let f12 = KeyChord::from_parts(0, "F12").expect("F12");
+    shell.commands.unbind(HotkeyContext::Default, ctrl_shift_p);
+    shell
+        .commands
+        .bind(HotkeyContext::Default, f12, "app/command_palette");
+    run_shell_events(
+        &mut shell,
+        &ctx,
+        vec![egui::Event::Key {
+            key: Key::P,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        }],
+    );
+    assert!(!shell.command_palette_open);
+    run_shell_events(
+        &mut shell,
+        &ctx,
+        vec![egui::Event::Key {
+            key: Key::F12,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(shell.command_palette_open);
+}
+
+#[test]
+fn w14_ui_shell_hotkeys_grid_priority_popup_and_filter_isolation() {
+    let mut shell = make_w14_test_shell(1);
+    shell.hosted_by_app_core = true;
+    let ctx = egui::Context::default();
+    shell.theme.install_fonts(&ctx);
+    let audio = DummyAudio(10_000);
+
+    // #125: Grid focus beats Audio for shared key `S`, while plain `Space` falls back to Audio.
+    let key_s = KeyChord::from_parts(0, "S").expect("S");
+    shell
+        .commands
+        .bind(HotkeyContext::SubtitleGrid, key_s, "subtitle/select/all");
+    shell.focused_pane = HotkeyContext::SubtitleGrid;
+    shell.doc.set_selection(None, &[]);
+    shell.pending_commands.clear();
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            shell.show(ui, None, Some(&audio), &ZeroClock);
+        },
+    )
+    .textures_delta
+    .clear();
+    assert_eq!(shell.doc.selection(), &[0]);
+    assert!(
+        !shell
+            .pending_commands
+            .contains(&"audio/play/selection".to_owned())
+    );
+
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            shell.show(ui, None, Some(&audio), &ZeroClock);
+        },
+    )
+    .textures_delta
+    .clear();
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"audio/play/selection".to_owned())
+    );
+
+    // #125: Open popup blocks Delete hotkey, and non-EditBox TextEdit blocks Ctrl+F & F3.
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui
+                .borrow_mut()
+                .show(ui, None, Some(&audio), &ZeroClock);
+        });
+    h.run_steps(2);
+    h.get_by_label("File").click();
+    h.run();
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(shell_rc.borrow().doc.script().events().count(), 1);
+    h.key_press(Key::Escape);
+    h.run();
+
+    shell_rc.borrow_mut().grid.filter.open = true;
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Filter:")
+        .click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::CTRL, Key::F);
+    h.run();
+    assert_eq!(shell_rc.borrow().dialogs.open, None);
+    shell_rc.borrow_mut().dialogs.models.find_replace.query = "Row".to_owned();
+    shell_rc.borrow_mut().pending_commands.clear();
+    h.key_press(Key::F3);
+    h.run();
+    assert!(
+        !shell_rc
+            .borrow()
+            .pending_commands
+            .contains(&"dialog/find/next".to_owned())
+    );
+}
+
+#[test]
+fn w14_ui_shell_commands_catalog_audit_and_sort_targets() {
+    // #126: every menu/toolbar command ID (except dynamic recent/run_macro triggers) is in COMMANDS.
+    let menus_src = include_str!("menus.rs");
+    let toolbar_src = include_str!("toolbar.rs");
+    let reg = CommandRegistry::new_default();
+    let skip = [
+        "subtitle/open/recent",
+        "video/open/recent",
+        "audio/open/recent",
+        "automation/run_macro",
+    ];
+    for line in menus_src.lines().chain(toolbar_src.lines()) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"'
+                && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'"')
+            {
+                let lit = &line[i + 1..i + 1 + rel_end];
+                if lit.contains('/')
+                    && !lit.contains(' ')
+                    && !lit.contains('\\')
+                    && !skip.contains(&lit)
+                    && lit
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b == b'/' || b == b'_')
+                {
+                    assert!(
+                        reg.get(lit).is_some(),
+                        "menu/toolbar command {lit:?} missing from CommandRegistry::COMMANDS (#126)"
+                    );
+                }
+                i += rel_end + 2;
+                continue;
+            }
+            i += 1;
+        }
+    }
+
+    // #116-ui & #126 & #127: SortLines splits Main vs Second cleanly in Vi and queues pending_sort_request.
+    let mut shell = make_w14_test_shell(2);
+    shell.hosted_by_app_core = true;
+    shell.set_locale(Locale::Vi);
+    assert_eq!(
+        shell.catalog.get("video-detached-title"),
+        Some("Cửa sổ video")
+    );
+    assert_eq!(
+        shell.catalog.get("dlg-sort-title-main"),
+        Some("Sắp xếp dòng")
+    );
+
+    shell.execute_command("subtitle/sort/dialog");
+    assert!(!shell.sort_targets_second);
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+    assert!(h.query_by_label("Sắp xếp dòng").is_some());
+    h.get_by_label("Đồng ý").click();
+    h.run();
+    drop(h);
+    let mut shell = std::rc::Rc::try_unwrap(shell_rc)
+        .unwrap_or_else(|_| panic!("unwrap"))
+        .into_inner();
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"dialog/sort/apply".to_owned())
+    );
+    assert!(matches!(shell.pending_sort_request, Some((_, _, _, false))));
+
+    shell.sort_from_second_menu = true;
+    shell.execute_command("subtitle/sort/dialog");
+    assert!(shell.sort_targets_second);
+}
+
+#[test]
+fn w14_ui_shell_filter_and_style_duplicate() {
+    // #70-ui: set_line_filter rebuilds LineClassIndex synchronously.
+    let mut shell = make_w14_test_shell(2);
+    shell.set_locale(Locale::Vi);
+    shell
+        .doc
+        .commit(
+            "add karaoke",
+            ass_core::EditCommand::InsertEvent {
+                index: 2,
+                event: AssEvent::dialogue(
+                    AssTime::from_cs(300),
+                    AssTime::from_cs(400),
+                    "{\\k50}Ka{\\k50}ra".to_owned(),
+                ),
+            },
+            document::CommitType::TEXT,
+        )
+        .expect("insert karaoke");
+    shell.sync_grid_after_structural_edit();
+    shell.set_line_filter(ui_grid::LineFilter::Karaoke);
+    assert_eq!(shell.grid.model.visible_row_count(), 1);
+
+    // #134 & #132: StyleManager script_revision advances, duplicate storage rename stays open.
+    shell.dialogs.open = Some(ActiveDialog::StyleManager);
+    egui::Context::default()
+        .run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| {
+                shell.show(ui, None, None, &ZeroClock);
+            },
+        )
+        .textures_delta
+        .clear();
+    assert_eq!(
+        shell.style_manager.script_revision,
+        Some(shell.doc.revision())
+    );
+    shell.dialogs.open = None;
+
+    let mut dup_style = ass_core::AssStyle::default();
+    dup_style.set_name("ExistingCatalogStyle");
+    let cat_name = shell.style_manager.active_catalog.clone();
+    if let Some(cat) = shell
+        .style_manager
+        .catalogs
+        .iter_mut()
+        .find(|c| c.name == cat_name)
+    {
+        let mut second_style = ass_core::AssStyle::default();
+        second_style.set_name("EditableStyle");
+        cat.styles.push(dup_style);
+        cat.styles.push(second_style);
+    }
+    let idx = shell
+        .style_manager
+        .catalogs
+        .iter()
+        .find(|c| c.name == cat_name)
+        .and_then(|c| c.styles.iter().position(|s| s.name() == "EditableStyle"))
+        .expect("EditableStyle idx");
+    let mut rename_clash = ass_core::AssStyle::default();
+    rename_clash.set_name("ExistingCatalogStyle");
+    shell.style_editor =
+        ui_style_manager::StyleEditorState::for_storage_style(cat_name, idx, &rename_clash);
+    shell.dialogs.open = Some(ActiveDialog::StyleEditor);
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+    h.get_by_label("Đồng ý").click();
+    h.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ActiveDialog::StyleEditor)
+    );
+    assert!(shell_rc.borrow().style_editor.error_message.is_some());
+}
+
+#[test]
+fn w14_ui_shell_second_panel_vi_and_deep_automation_menu() {
+    use second_sub::{LoadedSecondSub, SecondSubController, SecondSubFormat, SecondSubMode};
+
+    // #192 & #197: second_sub_panel localized in Vi + deep 10_000-segment Automation path never overflows.
+    let mut shell = make_w14_test_shell(2);
+    shell.set_locale(Locale::Vi);
+    let mut sec_script = ScriptFile::new_default();
+    sec_script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "Phụ đề 2".to_owned(),
+        ));
+    let mut sec = SecondSubController::from_loaded(LoadedSecondSub {
+        path: None,
+        script: sec_script,
+        format: SecondSubFormat::Ass,
+        warnings: Vec::new(),
+    });
+    sec.set_mode(SecondSubMode::Editable);
+    shell.automation_macros.push(AutomationMenuEntry {
+        macro_id: "deep".to_owned(),
+        menu_path: format!("{}Leaf", "a/".repeat(5_000)),
+        description: String::new(),
+        enabled: true,
+        is_bundled: false,
+    });
+    let copy_vi = shell
+        .catalog
+        .get("menu-sub-second-copy-text")
+        .expect("menu-sub-second-copy-text in Vi")
+        .to_owned();
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let sec_rc = std::rc::Rc::new(std::cell::RefCell::new(sec));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let sec_ui = std::rc::Rc::clone(&sec_rc);
+    let mut inited = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show_with_providers_and_second_sub(
+                ui,
+                None,
+                None,
+                None,
+                None,
+                Some(&mut *sec_ui.borrow_mut()),
+                &ZeroClock,
+            );
+        });
+    h.run();
+    assert!(h.query_by_label(&copy_vi).is_some());
+    h.get_by_label("Tự động hóa").click();
+    h.run();
+}
+
+#[test]
+fn w14_ui_shell_unsaved_second_sub_and_modal_guards() {
+    use crate::file_menu_state::{FileModal, UnsavedPendingAction};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // #123-ui: dirty second_sub triggers UnsavedChangesPrompt on app/exit and displays second filename.
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.hosted_by_app_core = true;
+    shell.file_menu.second_sub_dirty = true;
+    shell.file_menu.second_sub_dirty_label = Some("episode01_en.ass".to_owned());
+    shell.execute_command("app/exit");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::UnsavedChangesPrompt));
+    assert_eq!(
+        shell.file_menu.pending_unsaved_action,
+        Some(UnsavedPendingAction::Exit)
+    );
+
+    // #119-ui: focused Cancel + Enter inside UnsavedChangesPrompt must NOT confirm Save.
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+    assert!(h.query_by_label_contains("episode01_en.ass").is_some());
+    h.get_by_label("Cancel").focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(
+        !shell_rc
+            .borrow()
+            .pending_commands
+            .contains(&"subtitle/save".to_owned())
+    );
+    shell_rc.borrow_mut().dialogs.open = None;
+
+    // #120-ui: Enter/Escape inside FileModal is ignored while ui.disable() is active.
+    shell_rc.borrow_mut().file_menu.modal = Some(FileModal::ErrorLoading {
+        title: "Open Error".to_owned(),
+        message: "Disk busy".to_owned(),
+    });
+    h.run();
+    assert!(h.query_by_label("Disk busy").is_some());
+    drop(h);
+    let mut shell = Rc::try_unwrap(shell_rc)
+        .unwrap_or_else(|_| panic!("unwrap"))
+        .into_inner();
+    let mut out = egui::Context::default().run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            ui.disable();
+            let pal = shell.theme.palette().clone();
+            shell.show_file_modal_in_shell(ui, &pal);
+        },
+    );
+    out.textures_delta.clear();
+    assert!(
+        shell.file_menu.modal.is_some(),
+        "disabled FileModal must ignore Enter (#120-ui)"
+    );
+}
+
+#[test]
+fn w14_ui_shell_log_report_export_and_menu_cache_zero_misses() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.hosted_by_app_core = true;
+    shell.dialogs.open = Some(ActiveDialog::LogWindow);
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            s.show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+    h.get_by_label("Export Problem Report...").click();
+    h.run();
+    assert!(shell_rc.borrow().pending_problem_report_export.is_some());
+    assert!(
+        shell_rc
+            .borrow()
+            .pending_commands
+            .contains(&"app/export_problem_report".to_owned())
+    );
+
+    // #185: Open File + Recent menu incurs 0 MenuLayoutCache misses on steady subsequent frames.
+    shell_rc.borrow_mut().dialogs.open = None;
+    shell_rc
+        .borrow_mut()
+        .record_recent_file(std::path::PathBuf::from("C:\\subs\\ep_cache_test.ass"));
+    h.run();
+    h.get_by_label("File").click();
+    h.run();
+    h.get_by_label("Recent").hover();
+    h.run();
+    assert!(h.query_by_label_contains("ep_cache_test.ass").is_some());
+    h.run_steps(2);
+    let misses_before = menus::menu_cache_misses(&h.ctx);
+    h.run_steps(10);
+    assert!(h.query_by_label_contains("ep_cache_test.ass").is_some());
+    let misses_after = menus::menu_cache_misses(&h.ctx);
+    assert_eq!(misses_after, misses_before);
 }

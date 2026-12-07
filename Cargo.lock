@@ -5296,7 +5296,6 @@ dependencies = [
  "keyframes",
  "layout",
  "log-window",
- "perf-metrics",
  "playback",
  "recovery",
  "rfd",
@@ -5345,6 +5344,7 @@ dependencies = [
  "criterion",
  "egui",
  "egui_kittest",
+ "i18n-catalog",
  "settings",
  "theme",
 ]

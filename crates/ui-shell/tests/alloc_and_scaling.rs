@@ -87,8 +87,82 @@ fn scaling_n_vs_2n() {
     assert!(d2 <= d1 * 5, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }
 
+struct ZeroClock;
+impl playback::Clock for ZeroClock {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
+
+fn steady_menu_dropdown_and_recent_reuse() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = AppShell::new(make_script(20));
+    shell.record_recent_file(std::path::PathBuf::from("C:\\subtitles\\ep_01.ass"));
+    shell.record_recent_file(std::path::PathBuf::from("C:\\subtitles\\ep_02.ass"));
+
+    let per_frame_allocs = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let allocs_ui = Rc::clone(&per_frame_allocs);
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut inited = false;
+    let mut harness = Harness::builder()
+        .with_size(egui::Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut s = shell_ui.borrow_mut();
+            if !inited {
+                s.theme.install_fonts(ui.ctx());
+                inited = true;
+            }
+            let before = allocs();
+            s.show(ui, None, None, &ZeroClock);
+            let after = allocs();
+            allocs_ui.borrow_mut().push(after - before);
+        });
+    harness.run_steps(4);
+
+    // 1. Measure closed-menu steady frames.
+    per_frame_allocs.borrow_mut().clear();
+    harness.run_steps(20);
+    let closed_samples = per_frame_allocs.borrow();
+    assert_eq!(closed_samples.len(), 20);
+    let closed_avg = closed_samples.iter().sum::<usize>() / 20;
+    drop(closed_samples);
+
+    // 2. Open File -> Recent submenu and verify it stays open across 20 steady frames.
+    harness.get_by_label("File").click();
+    harness.run();
+    harness.get_by_label("Recent").hover();
+    harness.run();
+    assert!(
+        harness.query_by_label_contains("ep_01.ass").is_some(),
+        "expected File -> Recent submenu visible before steady frames"
+    );
+    harness.run_steps(4);
+
+    per_frame_allocs.borrow_mut().clear();
+    harness.run_steps(20);
+    assert!(
+        harness.query_by_label_contains("ep_01.ass").is_some(),
+        "expected File -> Recent submenu still open after steady frames"
+    );
+    let open_samples = per_frame_allocs.borrow();
+    assert_eq!(open_samples.len(), 20);
+    let open_avg = open_samples.iter().sum::<usize>() / 20;
+    let menu_delta = open_avg.saturating_sub(closed_avg);
+    assert!(
+        menu_delta <= 180,
+        "open File + Recent delta averaged {menu_delta} extra allocs/frame (open={open_avg}, closed={closed_avg}; expected <= 180) (#185)"
+    );
+}
+
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_zero_alloc();
     scaling_n_vs_2n();
+    steady_menu_dropdown_and_recent_reuse();
 }

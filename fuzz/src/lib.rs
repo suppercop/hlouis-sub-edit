@@ -22,7 +22,9 @@ use project::{read_project_links, write_project_links};
 use settings::AppSettings;
 use spellcheck::{HunspellDict, convert_word, extract_words, has_vietnamese_diacritics};
 use styles_catalog::StyleCatalog;
-use subtitle_formats::{OpenOptions, SubtitleFormat, WriteOptions, open_subtitle_bytes, write_subtitle_bytes};
+use subtitle_formats::{
+    OpenOptions, SubtitleFormat, WriteOptions, open_subtitle_bytes, write_subtitle_bytes,
+};
 use syntax_highlight::{GridDisplayConfig, IncrementalTokenizer, format_grid_text_into, tokenize};
 use template_doctor::{fix_all_safe, lint_script};
 use visual_tools::{parse_move_tag, upsert_leading_tag, vector_clip::VectorClipPath};

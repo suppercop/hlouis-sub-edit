@@ -27,8 +27,9 @@ pub use dialog::{
 pub use error::AutomationError;
 pub use host::{
     AutomationFilterSpec, AutomationHost, AutomationMacroSpec, AutomationPathContext,
-    AutomationSandboxPolicy, AutomationScriptInfo, AutomationVideoContext, FilterOutcome,
-    MacroRunContext, MacroSession, default_exe_automation_dir, default_user_automation_dir,
+    AutomationSandboxPolicy, AutomationScriptInfo, AutomationVideoContext, BackgroundMacroEvent,
+    BackgroundMacroRunner, FilterOutcome, MacroProgressSnapshot, MacroRunContext, MacroSession,
+    TextExtentsFactory, default_exe_automation_dir, default_user_automation_dir,
 };
 pub use stdlib::clean_ass_tags;
 pub use subs::SubsState;

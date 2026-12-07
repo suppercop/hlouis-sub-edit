@@ -4,6 +4,7 @@ use crate::MkvError;
 use crate::ebml::{EbmlReader, id, is_segment_top_level_id};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// High-level Matroska track type (`TrackType` element `0x83`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,8 +174,22 @@ impl MkvMetadata {
 /// # Errors
 /// Returns [`MkvError`] if the Matroska container header or Tracks element is malformed.
 pub fn list_tracks<R: Read + Seek>(reader: R) -> Result<Vec<TrackInfo>, MkvError> {
+    list_tracks_cancellable(reader, None)
+}
+
+/// Lists all tracks in a Matroska stream while polling cooperative `cancel` during EBML scans.
+///
+/// # Errors
+/// Returns [`MkvError::Cancelled`] if cancelled, or [`MkvError`] if EBML metadata is malformed.
+pub fn list_tracks_cancellable<R: Read + Seek>(
+    reader: R,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<TrackInfo>, MkvError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(MkvError::Cancelled);
+    }
     let mut ebml = EbmlReader::new(reader)?;
-    let meta = read_metadata(&mut ebml, false, true)?;
+    let meta = read_metadata(&mut ebml, false, true, cancel)?;
     Ok(meta.tracks)
 }
 
@@ -185,7 +200,11 @@ pub(crate) fn read_metadata<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
     load_cues: bool,
     stop_at_cluster_when_ready: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<MkvMetadata, MkvError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(MkvError::Cancelled);
+    }
     reader.seek_to(reader.start_pos())?;
     let file_len = reader.len();
 
@@ -206,6 +225,9 @@ pub(crate) fn read_metadata<R: Read + Seek>(
     // 2. Locate first Segment element.
     let mut segment_hdr = None;
     while let Some(hdr) = reader.read_header(file_len)? {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(MkvError::Cancelled);
+        }
         if hdr.id == id::SEGMENT {
             segment_hdr = Some(hdr);
             break;
@@ -231,6 +253,7 @@ pub(crate) fn read_metadata<R: Read + Seek>(
         seg.size.is_none(),
         load_cues,
         stop_at_cluster_when_ready,
+        cancel,
         &mut tracks,
         &mut cue_clusters_by_track,
         &mut encrypted_tracks,
@@ -243,6 +266,9 @@ pub(crate) fn read_metadata<R: Read + Seek>(
     let mut extra_segments = Vec::new();
     let mut next_pos = primary.actual_end;
     while next_pos < file_len {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(MkvError::Cancelled);
+        }
         reader.seek_to(next_pos)?;
         let Some(hdr) = reader.read_header(file_len)? else {
             break;
@@ -270,6 +296,7 @@ pub(crate) fn read_metadata<R: Read + Seek>(
                 hdr.size.is_none(),
                 load_cues,
                 stop_at_cluster_when_ready,
+                cancel,
                 &mut seg_tracks,
                 &mut seg_cues,
                 &mut seg_encrypted,
@@ -344,6 +371,7 @@ fn parse_single_segment_metadata<R: Read + Seek>(
     segment_unknown_size: bool,
     load_cues: bool,
     stop_at_cluster_when_ready: bool,
+    cancel: Option<&AtomicBool>,
     tracks: &mut Vec<TrackInfo>,
     cue_clusters_by_track: &mut HashMap<u64, Vec<u64>>,
     encrypted_tracks: &mut HashSet<u64>,
@@ -364,6 +392,9 @@ fn parse_single_segment_metadata<R: Read + Seek>(
 
     // 3. Scan top-level Segment children until first Cluster (collecting SeekHead, Info, Tracks).
     while let Some(hdr) = reader.read_header(segment_end)? {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(MkvError::Cancelled);
+        }
         if segment_unknown_size && matches!(hdr.id, id::EBML | id::SEGMENT) {
             actual_end = hdr.header_pos;
             reader.seek_to(hdr.header_pos)?;

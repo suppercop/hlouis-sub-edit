@@ -266,7 +266,7 @@ fn extract_tracks_inner<R: Read + Seek, F: FnMut(&str, &SubtitleCodec, &mut Stri
     text_transform: Option<F>,
 ) -> Result<HashMap<u64, ExtractedTrack>, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let mut meta = read_metadata(&mut ebml, false, false)?;
+    let mut meta = read_metadata(&mut ebml, false, false, cancel)?;
     let selected = validate_selected_tracks(&mut meta, track_numbers)?;
     if selected.is_empty() {
         return Ok(HashMap::new());
@@ -388,7 +388,7 @@ pub fn preview_track<R: Read + Seek>(
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractedTrack, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let mut meta = read_metadata(&mut ebml, true, true)?;
+    let mut meta = read_metadata(&mut ebml, true, true, cancel)?;
     let selected = validate_selected_tracks(&mut meta, &[track_number])?;
     let mut table = TrackPacketTable::new(selected, &meta.default_durations_ns);
     let limit = max_events.max(1);

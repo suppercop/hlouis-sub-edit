@@ -6,6 +6,7 @@ use egui::{
     Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, Widget as _,
     WidgetInfo, pos2, vec2,
 };
+use i18n_catalog::Catalog;
 use std::fmt::Write as _;
 
 /// Fixed logical dimensions for the exact sRGB colour picker SV square and Hue bar.
@@ -194,6 +195,53 @@ fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
 /// DPI-independent pointer mapping across 100% / 125% / 150% / 200% and DPI transitions.
 #[allow(clippy::too_many_lines)]
 pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 3]) -> Response {
+    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, None)
+}
+
+/// Localized variant of [`exact_color_edit_button_srgb`] pulling labels and AccessKit metadata
+/// from `catalog`.
+#[allow(clippy::too_many_lines)]
+pub fn exact_color_edit_button_srgb_localized(
+    ui: &mut Ui,
+    id_salt: &str,
+    srgb: &mut [u8; 3],
+    catalog: &Catalog,
+) -> Response {
+    exact_color_edit_button_srgb_inner(ui, id_salt, srgb, Some(catalog))
+}
+
+#[allow(clippy::too_many_lines)]
+fn exact_color_edit_button_srgb_inner(
+    ui: &mut Ui,
+    id_salt: &str,
+    srgb: &mut [u8; 3],
+    catalog: Option<&Catalog>,
+) -> Response {
+    let color_lbl = catalog
+        .and_then(|c| c.get("color-picker-color"))
+        .unwrap_or("Color");
+    let hover_lbl = catalog
+        .and_then(|c| c.get("color-picker-hover-edit"))
+        .unwrap_or("Click to edit color");
+    let red_lbl = catalog
+        .and_then(|c| c.get("color-picker-red"))
+        .unwrap_or("Red");
+    let green_lbl = catalog
+        .and_then(|c| c.get("color-picker-green"))
+        .unwrap_or("Green");
+    let blue_lbl = catalog
+        .and_then(|c| c.get("color-picker-blue"))
+        .unwrap_or("Blue");
+    let hex_lbl = catalog
+        .and_then(|c| c.get("color-picker-hex"))
+        .unwrap_or("Hex:");
+    let sv_lbl = catalog
+        .and_then(|c| c.get("color-picker-sv"))
+        .unwrap_or("Saturation and Value");
+    let hue_lbl = catalog
+        .and_then(|c| c.get("color-picker-hue"))
+        .unwrap_or("Hue");
+
     let popup_id = ui.make_persistent_id(("hlouis_exact_color_picker", id_salt));
     let open = Popup::is_id_open(ui.ctx(), popup_id);
 
@@ -203,7 +251,11 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
         let mut info = WidgetInfo::labeled(
             Role::ColorWell,
             ui.is_enabled(),
-            if id_salt.is_empty() { "Color" } else { id_salt },
+            if id_salt.is_empty() {
+                color_lbl
+            } else {
+                id_salt
+            },
         );
         let [r, g, b] = *srgb;
         info.current_text_value = Some(format!("#{r:02x}{g:02x}{b:02x}ff"));
@@ -233,7 +285,7 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
     }
 
     if ui.style().explanation_tooltips {
-        button_response = button_response.on_hover_text("Click to edit color");
+        button_response = button_response.on_hover_text(hover_lbl);
     }
 
     Popup::menu(&button_response)
@@ -271,8 +323,9 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                     .speed(0.5)
                     .prefix("R ")
                     .ui(ui);
-                r_resp
-                    .widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(srgb[0]), "Red"));
+                r_resp.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(srgb[0]), red_lbl)
+                });
                 changed |= r_resp.changed();
 
                 let g_resp = egui::DragValue::new(&mut srgb[1])
@@ -280,7 +333,7 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                     .prefix("G ")
                     .ui(ui);
                 g_resp.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(srgb[1]), "Green")
+                    labeled_drag_info(ui.is_enabled(), f64::from(srgb[1]), green_lbl)
                 });
                 changed |= g_resp.changed();
 
@@ -288,8 +341,9 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                     .speed(0.5)
                     .prefix("B ")
                     .ui(ui);
-                b_resp
-                    .widget_info(|| labeled_drag_info(ui.is_enabled(), f64::from(srgb[2]), "Blue"));
+                b_resp.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(srgb[2]), blue_lbl)
+                });
                 changed |= b_resp.changed();
             });
             if changed {
@@ -321,7 +375,7 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                 hex_cache.initialized = true;
             }
             ui.horizontal(|ui| {
-                let lbl = ui.label("Hex:");
+                let lbl = ui.label(hex_lbl);
                 let resp = ui
                     .add(
                         egui::TextEdit::singleline(&mut hex_cache.hex)
@@ -356,9 +410,7 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
             // 4. 2D Saturation/Value square (exact logical size -> DPI-invariant mapping, texture cached per hue).
             let (sv_rect, sv_resp) =
                 ui.allocate_exact_size(Vec2::splat(PICKER_SV_SIZE), Sense::click_and_drag());
-            sv_resp.widget_info(|| {
-                WidgetInfo::labeled(Role::Slider, ui.is_enabled(), "Saturation and Value")
-            });
+            sv_resp.widget_info(|| WidgetInfo::labeled(Role::Slider, ui.is_enabled(), sv_lbl));
             if let Some(mpos) = sv_resp.interact_pointer_pos() {
                 let (new_rgb, new_s, new_v) = sv_pointer_to_srgb(mem.h, mpos, sv_rect);
                 mem.s = new_s;
@@ -426,7 +478,7 @@ pub fn exact_color_edit_button_srgb(ui: &mut Ui, id_salt: &str, srgb: &mut [u8; 
                 vec2(PICKER_SV_SIZE, PICKER_HUE_HEIGHT),
                 Sense::click_and_drag(),
             );
-            hue_resp.widget_info(|| WidgetInfo::labeled(Role::Slider, ui.is_enabled(), "Hue"));
+            hue_resp.widget_info(|| WidgetInfo::labeled(Role::Slider, ui.is_enabled(), hue_lbl));
             if let Some(mpos) = hue_resp.interact_pointer_pos() {
                 let new_h = hue_pointer_to_h(mpos, hue_rect);
                 mem.h = new_h;

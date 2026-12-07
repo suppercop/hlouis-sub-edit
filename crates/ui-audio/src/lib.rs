@@ -161,14 +161,7 @@ struct FrameLayoutCacheKey {
     inactive_hash: u64,
     kara_hash: u64,
     active_kara_syl: Option<usize>,
-    kf_ptr: usize,
-    kf_len: usize,
-    kf_first: Option<i64>,
-    kf_last: Option<i64>,
-    lb_ptr: usize,
-    lb_len: usize,
-    lb_first: Option<i64>,
-    lb_last: Option<i64>,
+    markers_gen: u64,
 }
 
 /// Persistent UI state + cached waveform texture + reusable scratch buffers for the audio panel.
@@ -1629,7 +1622,7 @@ pub fn show_audio_panel_with_snap(
             if let Some(plan) = plan_gpu_tile_draws(state, vis, sr, background_pcm) {
                 if plan.any_missing_exact {
                     provider.request_spectrum_audio(vis.start_ms + (vis.end_ms - vis.start_ms) / 2);
-                    if state.gpu_tile_worker.pending_count() > 0 {
+                    if state.gpu_tile_worker.hi_pending_count() > 0 {
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(16));
                     }
@@ -2231,14 +2224,7 @@ pub fn show_audio_panel_with_snap(
                 inactive_hash: hash_spans(&state.inactive_spans),
                 kara_hash: hash_i64_slice(kara_bounds),
                 active_kara_syl,
-                kf_ptr: markers.keyframes_ms.as_ptr() as usize,
-                kf_len: markers.keyframes_ms.len(),
-                kf_first: markers.keyframes_ms.first().copied(),
-                kf_last: markers.keyframes_ms.last().copied(),
-                lb_ptr: markers.line_boundaries_ms.as_ptr() as usize,
-                lb_len: markers.line_boundaries_ms.len(),
-                lb_first: markers.line_boundaries_ms.first().copied(),
-                lb_last: markers.line_boundaries_ms.last().copied(),
+                markers_gen: markers.generation(),
             };
             if state.frame_layout_key != Some(fl_key) {
                 let input = AudioFrameInput {

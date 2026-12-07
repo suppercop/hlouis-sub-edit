@@ -2561,3 +2561,43 @@ fn auto_fit_column_width_uses_total_rows_and_display_text_with_single_font_lock(
     );
     let _ = (pal, screen);
 }
+
+#[test]
+fn w14_6b_ui_70_sync_times_from_script_refreshes_line_class_under_active_filter() {
+    let mut script = ScriptFile::new_default();
+    let ev0 = ass_core::AssEvent::dialogue(
+        ass_core::AssTime::from_cs(0),
+        ass_core::AssTime::from_cs(100),
+        "First",
+    );
+    let ev1 = ass_core::AssEvent::dialogue(
+        ass_core::AssTime::from_cs(200),
+        ass_core::AssTime::from_cs(300),
+        "{\\k20}Ka{\\k20}ra",
+    );
+    {
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(ev0);
+        sec.push_event(ev1);
+    }
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    state.set_line_filter(LineFilter::Dialogue, &script);
+    assert_eq!(state.model.line_class_of(0), Some(LineClass::Dialogue));
+
+    // Mark line class dirty (e.g. deferred class rebuild) and call sync_times_from_script while filtered.
+    state.model.mark_line_class_dirty();
+    {
+        let ev = script
+            .ensure_events_section_mut()
+            .get_event_mut(0)
+            .expect("ev0");
+        ev.set_end(ass_core::AssTime::from_cs(150));
+    }
+    state.sync_times_from_script(&script);
+    assert!(
+        !state.model.is_line_class_dirty(),
+        "sync_times_from_script must clear dirty LineClassIndex immediately when LineFilter != All"
+    );
+}

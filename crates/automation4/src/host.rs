@@ -377,6 +377,9 @@ fn make_registration_runtime(
         progress_pct: 0.0,
         progress_task: None,
         progress_title: None,
+        progress_sink: None,
+        progress_wakeup: None,
+        last_wakeup_pct_q4: -1,
         active_execution_ns: 0,
         active_slice_start: None,
         max_wall_time: policy.max_wall_time,
@@ -780,6 +783,137 @@ pub struct FilterOutcome {
     pub logs: Vec<MacroLogEntry>,
 }
 
+/// Live snapshot of progress reported by a running Automation 4 macro.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MacroProgressSnapshot {
+    pub title: Option<String>,
+    pub task: Option<String>,
+    pub progress: Option<f32>,
+}
+
+/// Event emitted from a background Automation 4 macro worker thread.
+#[derive(Debug)]
+pub enum BackgroundMacroEvent {
+    /// Macro yielded on `aegisub.dialog.display(...)` and awaits UI input.
+    ShowDialog(LuaDialogSpec),
+    /// Macro completed cleanly and produced `MacroOutcome`.
+    Finished(Box<MacroOutcome>),
+    /// Macro was cancelled by `aegisub.cancel()`, Cancel/`[X]`, or external cancel flag.
+    Cancelled { logs: Vec<MacroLogEntry> },
+    /// Macro execution failed with a formatted error message.
+    Error(String),
+}
+
+enum BackgroundMacroCmd {
+    ResumeDialog(Option<LuaDialogResult>),
+    Cancel,
+}
+
+/// Thread-safe handle driving an Automation 4 macro coroutine on a dedicated background
+/// thread owning the `!Send` Lua VM and platform `TextExtents` implementation.
+pub struct BackgroundMacroRunner {
+    cancel_flag: Arc<AtomicBool>,
+    progress: Arc<Mutex<MacroProgressSnapshot>>,
+    event_rx: std::sync::mpsc::Receiver<BackgroundMacroEvent>,
+    cmd_tx: std::sync::mpsc::Sender<BackgroundMacroCmd>,
+    join_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for BackgroundMacroRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundMacroRunner")
+            .field(
+                "cancel_requested",
+                &self.cancel_flag.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl BackgroundMacroRunner {
+    /// Shared atomic cancellation flag wired into the background Lua VM hook.
+    #[must_use]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel_flag)
+    }
+
+    /// Requests cooperative cancellation of the running macro without blocking.
+    pub fn request_cancel(&self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(BackgroundMacroCmd::Cancel);
+    }
+
+    /// Reads the latest progress snapshot (`title`, `task`, normalized `0.0..=1.0` `progress`).
+    #[must_use]
+    pub fn progress_snapshot(&self) -> MacroProgressSnapshot {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Polls for the next [`BackgroundMacroEvent`] without blocking the UI thread.
+    ///
+    /// # Errors
+    /// Returns [`std::sync::mpsc::TryRecvError`] when no event is currently queued.
+    pub fn try_recv(&self) -> Result<BackgroundMacroEvent, std::sync::mpsc::TryRecvError> {
+        self.event_rx.try_recv()
+    }
+
+    /// Sends a user dialog response (`None` = Esc/`[X]`/Cancel button) to resume the coroutine.
+    ///
+    /// # Errors
+    /// Returns [`AutomationError::InvalidDialogSpec`] if the worker thread has already exited.
+    pub fn send_dialog_result(
+        &self,
+        result: Option<LuaDialogResult>,
+    ) -> Result<(), AutomationError> {
+        self.cmd_tx
+            .send(BackgroundMacroCmd::ResumeDialog(result))
+            .map_err(|_| {
+                AutomationError::InvalidDialogSpec(
+                    "background macro worker is no longer running".to_owned(),
+                )
+            })
+    }
+
+    /// Waits for the worker thread to exit (intended for cleanup/tests outside the UI thread).
+    pub fn join(mut self) {
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BackgroundMacroRunner {
+    fn drop(&mut self) {
+        self.request_cancel();
+    }
+}
+
+/// Factory closure creating a thread-local [`TextExtents`] implementation on the macro worker thread.
+pub type TextExtentsFactory = Box<dyn FnOnce() -> Option<Rc<dyn TextExtents>> + Send>;
+
+struct PreparedMacroLaunch {
+    macro_spec: AutomationMacroSpec,
+    macro_local_idx: usize,
+    same_name_ordinal: usize,
+    source: String,
+    filename: String,
+    include_dirs: Vec<PathBuf>,
+    policy: AutomationSandboxPolicy,
+    clipboard: Arc<Mutex<String>>,
+    script: ScriptFile,
+    selected_events: Vec<usize>,
+    active_event: Option<usize>,
+    video: Option<AutomationVideoContext>,
+    paths: Option<AutomationPathContext>,
+    cancel_flag: Arc<AtomicBool>,
+    progress_sink: Arc<Mutex<MacroProgressSnapshot>>,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+    extents_factory: Option<TextExtentsFactory>,
+}
+
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
 struct CachedValidationVm {
@@ -1113,6 +1247,33 @@ impl AutomationHost {
         self.load_script_internal(path, false)
     }
 
+    /// Loads and registers an in-memory Lua Automation 4 script (useful for fuzzing and tests).
+    ///
+    /// # Errors
+    /// Returns [`AutomationError::InvalidScript`] if registering the script fails.
+    pub fn load_script_source(
+        &mut self,
+        virtual_name: &str,
+        source: &str,
+    ) -> Result<AutomationScriptInfo, AutomationError> {
+        let script_id = format!("mem://{virtual_name}");
+        self.remove_script_by_id(&script_id);
+        self.register_record(ScriptRegInput {
+            script_id: script_id.clone(),
+            path: None,
+            filename: virtual_name.to_owned(),
+            source: source.to_owned(),
+            is_bundled: false,
+            is_autoload: false,
+            include_dirs: self.include_dirs.clone(),
+        });
+        self.scripts
+            .iter()
+            .find(|s| s.info.script_id == script_id)
+            .map(|s| s.info.clone())
+            .ok_or_else(|| AutomationError::InvalidScript("script failed to register".to_owned()))
+    }
+
     fn load_script_internal(
         &mut self,
         path: &Path,
@@ -1386,6 +1547,9 @@ impl AutomationHost {
             progress_pct: 0.0,
             progress_task: None,
             progress_title: None,
+            progress_sink: None,
+            progress_wakeup: None,
+            last_wakeup_pct_q4: -1,
             active_execution_ns: 0,
             active_slice_start: None,
             max_wall_time: self.policy.max_wall_time,
@@ -1411,20 +1575,14 @@ impl AutomationHost {
         }))
     }
 
-    /// Starts running a registered macro coroutine, returning either suspended dialog or final state.
-    pub fn start_macro(
+    fn prepare_macro_launch(
         &self,
         macro_id: &str,
-        script: &ScriptFile,
-        selected_events: &[usize],
-        active_event: Option<usize>,
-        ctx: MacroRunContext<'_>,
-    ) -> Result<MacroSession, AutomationError> {
+    ) -> Result<(&AutomationMacroSpec, &ScriptSourceRecord, usize, usize), AutomationError> {
         let macro_spec = self
             .macros
             .iter()
             .find(|m| m.macro_id == macro_id)
-            .cloned()
             .ok_or_else(|| AutomationError::MacroNotFound(macro_id.to_owned()))?;
         let script_rec = self
             .scripts
@@ -1434,7 +1592,6 @@ impl AutomationHost {
         if let Some(ref err) = script_rec.info.load_error {
             return Err(AutomationError::InvalidScript(err.clone()));
         }
-
         let macro_local_idx = self
             .macros
             .iter()
@@ -1448,83 +1605,99 @@ impl AutomationHost {
             .take(macro_local_idx)
             .filter(|m| m.name == macro_spec.name)
             .count();
+        Ok((macro_spec, script_rec, macro_local_idx, same_name_ordinal))
+    }
 
-        let subs_state = Rc::new(RefCell::new(SubsState::from_script(script)));
-        let (lua_sel, lua_act) = subs_state
-            .borrow()
-            .events_to_lua_selection(selected_events, active_event);
-        let runtime = self.create_macro_runtime(&script_rec.include_dirs, ctx);
-
-        let (lua, aegisub_tbl) = configure_sandbox_vm(&self.policy, &runtime)?;
-        let proc_fns: Rc<RefCell<Vec<(String, mlua::Function)>>> =
-            Rc::new(RefCell::new(Vec::new()));
-        let pf_c = Rc::clone(&proc_fns);
-        aegisub_tbl.raw_set(
-            "register_macro",
-            lua.create_function(
-                move |_,
-                      (name, _desc, proc_fn, _val, _act): (
-                    String,
-                    Option<String>,
-                    mlua::Function,
-                    Option<Value>,
-                    Option<Value>,
-                )| {
-                    pf_c.borrow_mut().push((name, proc_fn));
-                    Ok(())
-                },
-            )?,
-        )?;
-        aegisub_tbl.raw_set(
-            "register_filter",
-            lua.create_function(|_, _: mlua::Variadic<Value>| Ok(()))?,
-        )?;
-
-        if self.policy.safe_sandbox && script_rec.source.as_bytes().starts_with(b"\x1b") {
-            return Err(AutomationError::SandboxViolation(
-                "binary bytecode chunk blocked in sandbox".to_owned(),
-            ));
-        }
-        runtime.borrow_mut().begin_exec_slice();
-        let load_res = lua
-            .load(&script_rec.source)
-            .set_name(&script_rec.info.filename)
-            .set_mode(ChunkMode::Text)
-            .exec();
-        runtime.borrow_mut().pause_exec_slice();
-        if let Err(err) = load_res {
-            return Err(map_lua_exec_error(err, &runtime.borrow()));
-        }
-
-        let target_fn = resolve_named_callback(
-            &proc_fns.borrow(),
-            &macro_spec.name,
+    /// Starts running a registered macro coroutine, returning either suspended dialog or final state.
+    pub fn start_macro(
+        &self,
+        macro_id: &str,
+        script: &ScriptFile,
+        selected_events: &[usize],
+        active_event: Option<usize>,
+        ctx: MacroRunContext<'_>,
+    ) -> Result<MacroSession, AutomationError> {
+        let (macro_spec, script_rec, macro_local_idx, same_name_ordinal) =
+            self.prepare_macro_launch(macro_id)?;
+        let spec_owned = macro_spec.clone();
+        let src_owned = script_rec.source.clone();
+        let filename_owned = script_rec.info.filename.clone();
+        let inc_owned = script_rec.include_dirs.clone();
+        let runtime = self.create_macro_runtime(&inc_owned, ctx);
+        build_macro_session_from_parts(
+            spec_owned,
             macro_local_idx,
             same_name_ordinal,
-        )
-        .ok_or_else(|| AutomationError::MacroNotFound(macro_id.to_owned()))?;
-
-        let subs_ud = lua.create_userdata(SubsHandle::new(Rc::clone(&subs_state), false))?;
-        let sel_tbl = lua.create_table_with_capacity(lua_sel.len(), 0)?;
-        for (pos, idx1) in lua_sel.into_iter().enumerate() {
-            #[allow(clippy::cast_possible_wrap)]
-            sel_tbl.raw_set(pos + 1, idx1 as i64)?;
-        }
-        #[allow(clippy::cast_possible_wrap)]
-        let act_val = lua_act.map_or(Value::Nil, |a| Value::Integer(a as i64));
-
-        let thread = lua.create_thread(target_fn)?;
-
-        Ok(MacroSession {
-            macro_info: macro_spec,
-            thread,
-            subs_state,
+            &src_owned,
+            &filename_owned,
+            &self.policy,
             runtime,
-            pending_dialog: None,
-            initial_subs_ud: Some(subs_ud),
-            initial_sel_tbl: Some(sel_tbl),
-            initial_act_val: Some(act_val),
-            lua,
+            script,
+            selected_events,
+            active_event,
+        )
+    }
+
+    /// Starts a registered macro on a dedicated background worker thread that owns the `!Send`
+    /// Lua VM and platform `TextExtents` implementation, never blocking the caller/UI thread.
+    ///
+    /// # Errors
+    /// Returns [`AutomationError`] if `macro_id` is unknown, has load errors, or spawning fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_macro_background(
+        &self,
+        macro_id: &str,
+        script: &ScriptFile,
+        selected_events: &[usize],
+        active_event: Option<usize>,
+        video: Option<AutomationVideoContext>,
+        paths: Option<AutomationPathContext>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        on_wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+        extents_factory: Option<TextExtentsFactory>,
+    ) -> Result<BackgroundMacroRunner, AutomationError> {
+        let (macro_spec, script_rec, macro_local_idx, same_name_ordinal) =
+            self.prepare_macro_launch(macro_id)?;
+        let cancel = cancel_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let progress = Arc::new(Mutex::new(MacroProgressSnapshot {
+            title: Some(macro_spec.name.clone()),
+            task: None,
+            progress: None,
+        }));
+        let launch = PreparedMacroLaunch {
+            macro_spec: macro_spec.clone(),
+            macro_local_idx,
+            same_name_ordinal,
+            source: script_rec.source.clone(),
+            filename: script_rec.info.filename.clone(),
+            include_dirs: script_rec.include_dirs.clone(),
+            policy: self.policy.clone(),
+            clipboard: Arc::clone(&self.clipboard),
+            script: script.clone(),
+            selected_events: selected_events.to_vec(),
+            active_event,
+            video,
+            paths,
+            cancel_flag: Arc::clone(&cancel),
+            progress_sink: Arc::clone(&progress),
+            wakeup: on_wakeup,
+            extents_factory,
+        };
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name(format!("auto4-{}", macro_spec.name))
+            .spawn(move || run_macro_worker(launch, &event_tx, &cmd_rx))
+            .map_err(|source| AutomationError::Io {
+                path: PathBuf::from("auto4-worker"),
+                source,
+            })?;
+        Ok(BackgroundMacroRunner {
+            cancel_flag: cancel,
+            progress,
+            event_rx,
+            cmd_tx,
+            join_handle: Some(handle),
         })
     }
 
@@ -1576,6 +1749,9 @@ impl AutomationHost {
             progress_pct: 0.0,
             progress_task: None,
             progress_title: None,
+            progress_sink: None,
+            progress_wakeup: None,
+            last_wakeup_pct_q4: -1,
             active_execution_ns: 0,
             active_slice_start: None,
             max_wall_time: self.policy.max_wall_time,
@@ -1708,6 +1884,9 @@ fn build_validation_vm(
         progress_pct: 0.0,
         progress_task: None,
         progress_title: None,
+        progress_sink: None,
+        progress_wakeup: None,
+        last_wakeup_pct_q4: -1,
         active_execution_ns: 0,
         active_slice_start: None,
         max_wall_time: policy.max_wall_time,
@@ -1878,4 +2057,222 @@ fn eval_script_validations_cached(
         });
     }
     out
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn build_macro_session_from_parts(
+    macro_spec: AutomationMacroSpec,
+    macro_local_idx: usize,
+    same_name_ordinal: usize,
+    source: &str,
+    filename: &str,
+    policy: &AutomationSandboxPolicy,
+    runtime: Rc<RefCell<RuntimeState>>,
+    script: &ScriptFile,
+    selected_events: &[usize],
+    active_event: Option<usize>,
+) -> Result<MacroSession, AutomationError> {
+    let subs_state = Rc::new(RefCell::new(SubsState::from_script(script)));
+    let (lua_sel, lua_act) = subs_state
+        .borrow()
+        .events_to_lua_selection(selected_events, active_event);
+
+    let (lua, aegisub_tbl) = configure_sandbox_vm(policy, &runtime)?;
+    let proc_fns: Rc<RefCell<Vec<(String, mlua::Function)>>> = Rc::new(RefCell::new(Vec::new()));
+    let pf_c = Rc::clone(&proc_fns);
+    aegisub_tbl.raw_set(
+        "register_macro",
+        lua.create_function(
+            move |_,
+                  (name, _desc, proc_fn, _val, _act): (
+                String,
+                Option<String>,
+                mlua::Function,
+                Option<Value>,
+                Option<Value>,
+            )| {
+                pf_c.borrow_mut().push((name, proc_fn));
+                Ok(())
+            },
+        )?,
+    )?;
+    aegisub_tbl.raw_set(
+        "register_filter",
+        lua.create_function(|_, _: mlua::Variadic<Value>| Ok(()))?,
+    )?;
+
+    if policy.safe_sandbox && source.as_bytes().starts_with(b"\x1b") {
+        return Err(AutomationError::SandboxViolation(
+            "binary bytecode chunk blocked in sandbox".to_owned(),
+        ));
+    }
+    runtime.borrow_mut().begin_exec_slice();
+    let load_res = lua
+        .load(source)
+        .set_name(filename)
+        .set_mode(ChunkMode::Text)
+        .exec();
+    runtime.borrow_mut().pause_exec_slice();
+    if let Err(err) = load_res {
+        return Err(map_lua_exec_error(err, &runtime.borrow()));
+    }
+
+    let macro_id = macro_spec.macro_id.clone();
+    let target_fn = resolve_named_callback(
+        &proc_fns.borrow(),
+        &macro_spec.name,
+        macro_local_idx,
+        same_name_ordinal,
+    )
+    .ok_or(AutomationError::MacroNotFound(macro_id))?;
+
+    let subs_ud = lua.create_userdata(SubsHandle::new(Rc::clone(&subs_state), false))?;
+    let sel_tbl = lua.create_table_with_capacity(lua_sel.len(), 0)?;
+    for (pos, idx1) in lua_sel.into_iter().enumerate() {
+        #[allow(clippy::cast_possible_wrap)]
+        sel_tbl.raw_set(pos + 1, idx1 as i64)?;
+    }
+    #[allow(clippy::cast_possible_wrap)]
+    let act_val = lua_act.map_or(Value::Nil, |a| Value::Integer(a as i64));
+    let thread = lua.create_thread(target_fn)?;
+
+    Ok(MacroSession {
+        macro_info: macro_spec,
+        thread,
+        subs_state,
+        runtime,
+        pending_dialog: None,
+        initial_subs_ud: Some(subs_ud),
+        initial_sel_tbl: Some(sel_tbl),
+        initial_act_val: Some(act_val),
+        lua,
+    })
+}
+
+fn send_bg_event(
+    event_tx: &std::sync::mpsc::Sender<BackgroundMacroEvent>,
+    wakeup: Option<&Arc<dyn Fn() + Send + Sync>>,
+    ev: BackgroundMacroEvent,
+) {
+    let _ = event_tx.send(ev);
+    if let Some(wake) = wakeup {
+        wake();
+    }
+}
+
+fn drive_macro_worker_loop(
+    session: MacroSession,
+    event_tx: &std::sync::mpsc::Sender<BackgroundMacroEvent>,
+    cmd_rx: &std::sync::mpsc::Receiver<BackgroundMacroCmd>,
+    wakeup: Option<&Arc<dyn Fn() + Send + Sync>>,
+) {
+    let mut step_res = session.step_initial();
+    loop {
+        match step_res {
+            Ok((next_opt, MacroStep::ShowDialog(spec))) => {
+                let Some(next) = next_opt else {
+                    send_bg_event(
+                        event_tx,
+                        wakeup,
+                        BackgroundMacroEvent::Cancelled { logs: Vec::new() },
+                    );
+                    break;
+                };
+                send_bg_event(event_tx, wakeup, BackgroundMacroEvent::ShowDialog(spec));
+                match cmd_rx.recv() {
+                    Ok(BackgroundMacroCmd::ResumeDialog(resp)) => {
+                        step_res = next.resume_dialog(resp.as_ref());
+                    }
+                    Ok(BackgroundMacroCmd::Cancel) | Err(_) => {
+                        let logs = next.runtime.borrow().logs.clone();
+                        send_bg_event(event_tx, wakeup, BackgroundMacroEvent::Cancelled { logs });
+                        break;
+                    }
+                }
+            }
+            Ok((_, MacroStep::Finished(outcome))) => {
+                send_bg_event(event_tx, wakeup, BackgroundMacroEvent::Finished(outcome));
+                break;
+            }
+            Ok((_, MacroStep::Cancelled { logs })) => {
+                send_bg_event(event_tx, wakeup, BackgroundMacroEvent::Cancelled { logs });
+                break;
+            }
+            Err(err) => {
+                send_bg_event(
+                    event_tx,
+                    wakeup,
+                    BackgroundMacroEvent::Error(err.to_string()),
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn run_macro_worker(
+    launch: PreparedMacroLaunch,
+    event_tx: &std::sync::mpsc::Sender<BackgroundMacroEvent>,
+    cmd_rx: &std::sync::mpsc::Receiver<BackgroundMacroCmd>,
+) {
+    let text_extents = launch
+        .extents_factory
+        .and_then(|f| f())
+        .unwrap_or_else(|| Rc::new(FontTextExtents::new()));
+    let paths = launch.paths.unwrap_or_else(|| AutomationPathContext {
+        data_dir: default_exe_automation_dir(),
+        user_dir: default_user_automation_dir(),
+        temp_dir: Some(std::env::temp_dir()),
+        local_dir: default_user_automation_dir(),
+        script_path: None,
+        video_path: None,
+        audio_path: None,
+    });
+    let wakeup = launch.wakeup;
+    let runtime = Rc::new(RefCell::new(RuntimeState {
+        logs: Vec::new(),
+        log_bytes: 0,
+        trace_level: launch.policy.trace_level,
+        cancelled: false,
+        aborted: false,
+        abort_reason: None,
+        cancel_flag: Arc::clone(&launch.cancel_flag),
+        progress_pct: 0.0,
+        progress_task: None,
+        progress_title: None,
+        progress_sink: Some(Arc::clone(&launch.progress_sink)),
+        progress_wakeup: wakeup.clone(),
+        last_wakeup_pct_q4: -1,
+        active_execution_ns: 0,
+        active_slice_start: None,
+        max_wall_time: launch.policy.max_wall_time,
+        instructions_executed: 0,
+        max_instructions: launch.policy.max_instructions,
+        video: launch.video,
+        paths,
+        allowed_include_dirs: launch.include_dirs,
+        loaded_includes: HashSet::new(),
+        text_extents,
+        clipboard: launch.clipboard,
+        safe_sandbox: launch.policy.safe_sandbox,
+    }));
+    match build_macro_session_from_parts(
+        launch.macro_spec,
+        launch.macro_local_idx,
+        launch.same_name_ordinal,
+        &launch.source,
+        &launch.filename,
+        &launch.policy,
+        runtime,
+        &launch.script,
+        &launch.selected_events,
+        launch.active_event,
+    ) {
+        Ok(session) => drive_macro_worker_loop(session, event_tx, cmd_rx, wakeup.as_ref()),
+        Err(err) => send_bg_event(
+            event_tx,
+            wakeup.as_ref(),
+            BackgroundMacroEvent::Error(err.to_string()),
+        ),
+    }
 }

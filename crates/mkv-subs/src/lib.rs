@@ -17,6 +17,7 @@ pub use extract::{
 };
 pub use tracks::{
     CompressionAlgo, ContentEncodingInfo, SubtitleCodec, TrackInfo, TrackType, list_tracks,
+    list_tracks_cancellable,
 };
 
 /// Errors returned by `mkv-subs`.

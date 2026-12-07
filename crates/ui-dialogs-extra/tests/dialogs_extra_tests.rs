@@ -119,7 +119,7 @@ fn export_dialog_move_up_down_select_all_none_descriptions_help_and_cancel() {
     assert_eq!(state.borrow().0.selected_filter, 2);
     assert!(
         harness
-            .query_by_label_contains("Removes empty {} override blocks")
+            .query_by_label_contains("Removes empty override blocks")
             .is_some()
     );
 

@@ -90,8 +90,8 @@ impl PropertiesExtraState {
         sp.synch_point.clone_from(&self.synch_point);
         sp.updated_by.clone_from(&self.updated_by);
         sp.update_details.clone_from(&self.update_details);
-        sp.layout_res_x = (self.layout_res_x > 0).then_some(self.layout_res_x);
-        sp.layout_res_y = (self.layout_res_y > 0).then_some(self.layout_res_y);
+        sp.layout_res_x = Some(self.layout_res_x);
+        sp.layout_res_y = Some(self.layout_res_y);
         Ok(sp)
     }
 
