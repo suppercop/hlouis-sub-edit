@@ -68,7 +68,7 @@ impl PagedLevel {
         self.len == 0
     }
 
-    #[inline]
+    #[cfg(test)]
     fn get(&self, idx: usize) -> PeakBucket {
         if idx >= self.len {
             return PeakBucket::default();
@@ -168,57 +168,47 @@ impl PagedLevel {
             let page_idx = cur >> PAGE_SHIFT;
             let in_page = cur & PAGE_MASK;
             let take = (count - written).min(PAGE_BUCKETS - in_page);
-            let page = self.ensure_page_mut(page_idx);
-            fill(written, &mut page[in_page..in_page + take]);
+            let slot = &mut self.pages[page_idx];
+            if let Some(arc) = slot.as_mut() {
+                let page = Arc::make_mut(arc);
+                fill(written, &mut page[in_page..in_page + take]);
+            } else {
+                let mut buf = [PeakBucket::default(); PAGE_BUCKETS];
+                fill(written, &mut buf[in_page..in_page + take]);
+                *slot = Some(Arc::new(buf));
+            }
             written += take;
         }
     }
 
-    fn merge_range(&self, start: usize, end: usize) -> PeakBucket {
-        if end <= start {
-            return PeakBucket::default();
+    fn fold_aligned_4_range(&mut self, src: &Self, parent_start: usize, parent_count: usize) {
+        const PARENTS_PER_CHILD_PAGE: usize = PAGE_BUCKETS / 4; // 64
+        if parent_count == 0 {
+            return;
         }
-        let count = end - start;
-        if count == 1 {
-            return self.get(start);
-        }
-        let first_page = start >> PAGE_SHIFT;
-        let last_page = (end - 1) >> PAGE_SHIFT;
-        if first_page == last_page {
-            let lo = start & PAGE_MASK;
-            let hi = ((end - 1) & PAGE_MASK) + 1;
-            return match self.pages.get(first_page) {
-                Some(Some(page)) => PeakBucket::merge_slice(&page[lo..hi]),
-                _ => PeakBucket::default(),
-            };
-        }
-
-        let mut min_v = i16::MAX;
-        let mut max_v = i16::MIN;
-        let mut sum_sq = 0u64;
-        let mut pos = start;
-        while pos < end {
-            let p = pos >> PAGE_SHIFT;
-            let lo = pos & PAGE_MASK;
-            let hi = (end - (p << PAGE_SHIFT)).min(PAGE_BUCKETS);
-            if let Some(Some(page)) = self.pages.get(p) {
-                for c in &page[lo..hi] {
-                    min_v = min_v.min(c.min);
-                    max_v = max_v.max(c.max);
-                    let r = u64::from(c.rms);
-                    sum_sq += r * r;
+        self.write_with_pages(parent_start, parent_count, |p_off, dst| {
+            let base_parent = parent_start + p_off;
+            let mut done = 0usize;
+            while done < dst.len() {
+                let cur_parent = base_parent + done;
+                let child_idx = cur_parent * 4;
+                let child_page_idx = child_idx >> PAGE_SHIFT;
+                let child_in_page = child_idx & PAGE_MASK;
+                let max_parents_in_child_page = PARENTS_PER_CHILD_PAGE - (child_in_page >> 2);
+                let take_parents = (dst.len() - done).min(max_parents_in_child_page);
+                let take_children = take_parents * 4;
+                if let Some(Some(child_page)) = src.pages.get(child_page_idx) {
+                    let src_slice = &child_page[child_in_page..child_in_page + take_children];
+                    let (chunks, _) = src_slice.as_chunks::<4>();
+                    for (slot, &c) in dst[done..done + take_parents].iter_mut().zip(chunks) {
+                        *slot = PeakBucket::merge_4(c);
+                    }
+                } else {
+                    dst[done..done + take_parents].fill(PeakBucket::default());
                 }
-            } else {
-                min_v = min_v.min(0);
-                max_v = max_v.max(0);
+                done += take_parents;
             }
-            pos = (p + 1) << PAGE_SHIFT;
-        }
-        PeakBucket {
-            min: min_v,
-            max: max_v,
-            rms: integer_sqrt_u64(sum_sq / (count as u64)),
-        }
+        });
     }
 
     fn merge_range_weighted(
@@ -291,6 +281,374 @@ impl PagedLevel {
             min: min_v,
             max: max_v,
             rms: integer_sqrt_u64(mean_sq),
+        }
+    }
+}
+
+struct PageCursor<'a> {
+    level: &'a PagedLevel,
+    cur_idx: usize,
+    cur_page: Option<&'a PeakPage>,
+}
+
+impl<'a> PageCursor<'a> {
+    #[inline]
+    fn new(level: &'a PagedLevel, first_idx: usize) -> Self {
+        let first_page = first_idx >> PAGE_SHIFT;
+        Self {
+            level,
+            cur_idx: first_page,
+            cur_page: level.pages.get(first_page).and_then(Option::as_deref),
+        }
+    }
+
+    #[inline]
+    fn page_for(&mut self, page_idx: usize) -> Option<&'a PeakPage> {
+        if page_idx != self.cur_idx {
+            self.cur_idx = page_idx;
+            self.cur_page = self.level.pages.get(page_idx).and_then(Option::as_deref);
+        }
+        self.cur_page
+    }
+
+    #[inline]
+    fn get_bucket(&mut self, idx: usize) -> PeakBucket {
+        match self.page_for(idx >> PAGE_SHIFT) {
+            Some(p) => p[idx & PAGE_MASK],
+            None => PeakBucket::default(),
+        }
+    }
+
+    #[inline]
+    fn merge_bucket_range(&mut self, start: usize, end: usize) -> PeakBucket {
+        if end <= start {
+            return PeakBucket::default();
+        }
+        let count = end - start;
+        if count == 1 {
+            return self.get_bucket(start);
+        }
+        let first_page = start >> PAGE_SHIFT;
+        let last_page = (end - 1) >> PAGE_SHIFT;
+        if first_page == last_page {
+            let lo = start & PAGE_MASK;
+            let hi = ((end - 1) & PAGE_MASK) + 1;
+            return match self.page_for(first_page) {
+                Some(p) => PeakBucket::merge_slice(&p[lo..hi]),
+                None => PeakBucket::default(),
+            };
+        }
+        let mut min_v = i16::MAX;
+        let mut max_v = i16::MIN;
+        let mut sum_sq = 0u64;
+        let mut pos = start;
+        while pos < end {
+            let p = pos >> PAGE_SHIFT;
+            let lo = pos & PAGE_MASK;
+            let hi = (end - (p << PAGE_SHIFT)).min(PAGE_BUCKETS);
+            if let Some(page) = self.page_for(p) {
+                for c in &page[lo..hi] {
+                    min_v = min_v.min(c.min);
+                    max_v = max_v.max(c.max);
+                    let r = u64::from(c.rms);
+                    sum_sq += r * r;
+                }
+            } else {
+                min_v = min_v.min(0);
+                max_v = max_v.max(0);
+            }
+            pos = (p + 1) << PAGE_SHIFT;
+        }
+        PeakBucket {
+            min: min_v,
+            max: max_v,
+            rms: integer_sqrt_u64(sum_sq / (count as u64)),
+        }
+    }
+
+    #[inline]
+    fn merge_bucket_range_weighted(
+        &mut self,
+        start: usize,
+        end: usize,
+        full_weight: u64,
+        last_weight: u64,
+    ) -> PeakBucket {
+        self.level
+            .merge_range_weighted(start, end, full_weight, last_weight)
+    }
+}
+
+#[inline]
+fn merge_page_buckets(page: &PeakPage, b0_local: usize, b1_local: usize) -> PeakBucket {
+    if b1_local <= b0_local + 1 {
+        page[b0_local]
+    } else if b1_local == b0_local + 2 {
+        PeakBucket::merge_2(page[b0_local], page[b0_local + 1])
+    } else if b1_local == b0_local + 3 {
+        PeakBucket::merge_3(page[b0_local], page[b0_local + 1], page[b0_local + 2])
+    } else {
+        PeakBucket::merge_slice(&page[b0_local..b1_local])
+    }
+}
+
+const PAGE_SHIFT_U32: u32 = 8;
+
+fn fill_query_columns_rem_zero(
+    cursor: &mut PageCursor<'_>,
+    dst_slice: &mut [PeakBucket],
+    mut c0: u64,
+    step: u64,
+    bucket_shift: u32,
+) {
+    let num_columns = dst_slice.len();
+    let page_frame_shift = bucket_shift + PAGE_SHIFT_U32;
+    let mut i = 0usize;
+    while i < num_columns {
+        let p_idx = usize::try_from(c0 >> page_frame_shift).unwrap_or(usize::MAX);
+        let page_end_frame = ((p_idx as u64) + 1) << page_frame_shift;
+        let safe_cols = usize::try_from((page_end_frame - c0) / step).unwrap_or(usize::MAX);
+        let chunk_end = i.saturating_add(safe_cols).min(num_columns);
+        if let Some(page) = cursor.page_for(p_idx) {
+            if step < (1u64 << bucket_shift) {
+                let chunk = &mut dst_slice[i..chunk_end];
+                let n = chunk.len();
+                let mut k = 0usize;
+                while k < n {
+                    let cur_b_end = ((c0 >> bucket_shift) + 1) << bucket_shift;
+                    let same = usize::try_from((cur_b_end - c0) / step)
+                        .unwrap_or(n)
+                        .min(n - k);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let b0_local = ((c0 >> bucket_shift) as usize) & PAGE_MASK;
+                    if same > 0 {
+                        chunk[k..k + same].fill(page[b0_local]);
+                        c0 += (same as u64) * step;
+                        k += same;
+                    }
+                    if k < n {
+                        let c1 = c0 + step;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let b0 = ((c0 >> bucket_shift) as usize) & PAGE_MASK;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let b1 = ((((c1 - 1) >> bucket_shift) as usize) & PAGE_MASK) + 1;
+                        chunk[k] = merge_page_buckets(page, b0, b1);
+                        c0 = c1;
+                        k += 1;
+                    }
+                }
+            } else {
+                for dst in &mut dst_slice[i..chunk_end] {
+                    let c1 = c0 + step;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let b0_local = ((c0 >> bucket_shift) as usize) & PAGE_MASK;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let b1_local = ((((c1 - 1) >> bucket_shift) as usize) & PAGE_MASK) + 1;
+                    *dst = merge_page_buckets(page, b0_local, b1_local);
+                    c0 = c1;
+                }
+            }
+        } else {
+            dst_slice[i..chunk_end].fill(PeakBucket::default());
+            c0 += ((chunk_end - i) as u64) * step;
+        }
+        i = chunk_end;
+        if i < num_columns {
+            let c1 = c0 + step;
+            #[allow(clippy::cast_possible_truncation)]
+            let b0 = (c0 >> bucket_shift) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
+            dst_slice[i] = cursor.merge_bucket_range(b0, b1);
+            c0 = c1;
+            i += 1;
+        }
+    }
+}
+
+fn fill_query_columns_rem_nonzero(
+    cursor: &mut PageCursor<'_>,
+    dst_slice: &mut [PeakBucket],
+    mut c0: u64,
+    step: u64,
+    rem: u64,
+    cols_u64: u64,
+    bucket_shift: u32,
+) {
+    let num_columns = dst_slice.len();
+    let page_frame_shift = bucket_shift + PAGE_SHIFT_U32;
+    let mut acc = 0u64;
+    let mut i = 0usize;
+    while i < num_columns {
+        let p_idx = usize::try_from(c0 >> page_frame_shift).unwrap_or(usize::MAX);
+        let page_end_frame = ((p_idx as u64) + 1) << page_frame_shift;
+        if let Some(page) = cursor.page_for(p_idx) {
+            while i < num_columns {
+                let (c1, next_acc) = if acc + rem >= cols_u64 {
+                    (c0 + step + 1, acc + rem - cols_u64)
+                } else {
+                    (c0 + step, acc + rem)
+                };
+                if c1 > page_end_frame {
+                    break;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let b0_local = ((c0 >> bucket_shift) as usize) & PAGE_MASK;
+                #[allow(clippy::cast_possible_truncation)]
+                let b1_local = ((((c1 - 1) >> bucket_shift) as usize) & PAGE_MASK) + 1;
+                dst_slice[i] = merge_page_buckets(page, b0_local, b1_local);
+                c0 = c1;
+                acc = next_acc;
+                i += 1;
+            }
+        } else {
+            while i < num_columns {
+                let (c1, next_acc) = if acc + rem >= cols_u64 {
+                    (c0 + step + 1, acc + rem - cols_u64)
+                } else {
+                    (c0 + step, acc + rem)
+                };
+                if c1 > page_end_frame {
+                    break;
+                }
+                dst_slice[i] = PeakBucket::default();
+                c0 = c1;
+                acc = next_acc;
+                i += 1;
+            }
+        }
+        if i < num_columns {
+            let mut c1 = c0 + step;
+            acc += rem;
+            if acc >= cols_u64 {
+                c1 += 1;
+                acc -= cols_u64;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let b0 = (c0 >> bucket_shift) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
+            dst_slice[i] = cursor.merge_bucket_range(b0, b1);
+            c0 = c1;
+            i += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_query_columns_fast(
+    buckets: &PagedLevel,
+    dst_slice: &mut [PeakBucket],
+    mut c0: u64,
+    step: u64,
+    rem: u64,
+    cols_u64: u64,
+    bucket_shift: u32,
+    stored_len: usize,
+    full_bucket_frames: u64,
+    last_stored_frames: u64,
+    has_partial_tail: bool,
+) {
+    let mut cursor = PageCursor::new(
+        buckets,
+        usize::try_from(c0 >> bucket_shift).unwrap_or(stored_len),
+    );
+    if step >= 1 && rem == 0 {
+        if !has_partial_tail {
+            fill_query_columns_rem_zero(&mut cursor, dst_slice, c0, step, bucket_shift);
+            return;
+        }
+        let full_frame_limit = ((stored_len.saturating_sub(1)) as u64) << bucket_shift;
+        let full_cols = if c0 >= full_frame_limit {
+            0
+        } else {
+            usize::try_from((full_frame_limit - c0) / step)
+                .unwrap_or(dst_slice.len())
+                .min(dst_slice.len())
+        };
+        if full_cols > 0 {
+            fill_query_columns_rem_zero(
+                &mut cursor,
+                &mut dst_slice[..full_cols],
+                c0,
+                step,
+                bucket_shift,
+            );
+            c0 += (full_cols as u64) * step;
+        }
+        for dst in &mut dst_slice[full_cols..] {
+            let c1 = c0 + step;
+            #[allow(clippy::cast_possible_truncation)]
+            let b0 = (c0 >> bucket_shift) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
+            *dst = if b1 <= b0 + 1 {
+                cursor.get_bucket(b0)
+            } else if b1 == stored_len {
+                cursor.merge_bucket_range_weighted(b0, b1, full_bucket_frames, last_stored_frames)
+            } else {
+                cursor.merge_bucket_range(b0, b1)
+            };
+            c0 = c1;
+        }
+        return;
+    }
+
+    if step >= 1 && !has_partial_tail {
+        fill_query_columns_rem_nonzero(
+            &mut cursor,
+            dst_slice,
+            c0,
+            step,
+            rem,
+            cols_u64,
+            bucket_shift,
+        );
+        return;
+    }
+
+    let mut acc = 0u64;
+    if step >= 1 {
+        for dst in dst_slice {
+            let mut c1 = c0 + step;
+            acc += rem;
+            if acc >= cols_u64 {
+                c1 += 1;
+                acc -= cols_u64;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let b0 = (c0 >> bucket_shift) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
+            *dst = if b1 <= b0 + 1 {
+                cursor.get_bucket(b0)
+            } else if b1 == stored_len {
+                cursor.merge_bucket_range_weighted(b0, b1, full_bucket_frames, last_stored_frames)
+            } else {
+                cursor.merge_bucket_range(b0, b1)
+            };
+            c0 = c1;
+        }
+    } else {
+        for dst in dst_slice {
+            let mut c1 = c0;
+            acc += rem;
+            if acc >= cols_u64 {
+                c1 += 1;
+                acc -= cols_u64;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let b0 = (c0 >> bucket_shift) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let b1 = ((c1.max(c0 + 1) - 1) >> bucket_shift) as usize + 1;
+            *dst = if b1 <= b0 + 1 {
+                cursor.get_bucket(b0)
+            } else if b1 == stored_len && has_partial_tail {
+                cursor.merge_bucket_range_weighted(b0, b1, full_bucket_frames, last_stored_frames)
+            } else {
+                cursor.merge_bucket_range(b0, b1)
+            };
+            c0 = c1;
         }
     }
 }
@@ -733,7 +1091,6 @@ impl WaveformPyramid {
                     let first_page = aligned_start >> PAGE_SHIFT;
                     let end_idx = start_len + full_buckets;
                     let last_page = (end_idx - 1) >> PAGE_SHIFT;
-                    self.levels[0].preallocate_pages_for(end_idx);
                     let par_src = &base_slice[written * BASE_BUCKET_FRAMES * ch..];
                     let samples_per_page = PAGE_BUCKETS * BASE_BUCKET_FRAMES * ch;
                     self.levels[0].pages[first_page..=last_page]
@@ -741,11 +1098,14 @@ impl WaveformPyramid {
                         .zip(par_src.par_chunks(samples_per_page))
                         .for_each(|(slot, src_chunk)| {
                             let n_buckets = src_chunk.len() / (BASE_BUCKET_FRAMES * ch);
-                            let arc = slot.get_or_insert_with(|| {
-                                Arc::new([PeakBucket::default(); PAGE_BUCKETS])
-                            });
-                            let page = Arc::make_mut(arc);
-                            fill_l0_buckets(&mut page[..n_buckets], src_chunk, ch, downmix);
+                            if let Some(arc) = slot.as_mut() {
+                                let page = Arc::make_mut(arc);
+                                fill_l0_buckets(&mut page[..n_buckets], src_chunk, ch, downmix);
+                            } else {
+                                let mut buf = [PeakBucket::default(); PAGE_BUCKETS];
+                                fill_l0_buckets(&mut buf[..n_buckets], src_chunk, ch, downmix);
+                                *slot = Some(Arc::new(buf));
+                            }
                         });
                 }
                 frame_idx += full_buckets * BASE_BUCKET_FRAMES;
@@ -862,18 +1222,14 @@ impl WaveformPyramid {
                 && child_count.is_multiple_of(MIP_RATIO)
                 && child_end <= valid_children
                 && (child_end < valid_children || last_child_frames == child_stride);
-            cur.write_with_pages(parent_start, parent_count, |p_off, dst| {
-                for (i, slot) in dst.iter_mut().enumerate() {
-                    let parent_idx = parent_start + p_off + i;
-                    let c0 = parent_idx * MIP_RATIO;
-                    if all_full_aligned {
-                        *slot = PeakBucket::merge_4([
-                            prev.get(c0),
-                            prev.get(c0 + 1),
-                            prev.get(c0 + 2),
-                            prev.get(c0 + 3),
-                        ]);
-                    } else {
+            if all_full_aligned {
+                cur.fold_aligned_4_range(prev, parent_start, parent_count);
+            } else {
+                let mut cursor = PageCursor::new(prev, parent_start * MIP_RATIO);
+                cur.write_with_pages(parent_start, parent_count, |p_off, dst| {
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        let parent_idx = parent_start + p_off + i;
+                        let c0 = parent_idx * MIP_RATIO;
                         let c1 = (c0 + MIP_RATIO).min(valid_children);
                         if c1 <= c0 {
                             continue;
@@ -882,19 +1238,12 @@ impl WaveformPyramid {
                             c1 == valid_children && last_child_frames != child_stride;
                         *slot = if is_tail_group {
                             prev.merge_range_weighted(c0, c1, child_stride, last_child_frames)
-                        } else if c1 - c0 == MIP_RATIO {
-                            PeakBucket::merge_4([
-                                prev.get(c0),
-                                prev.get(c0 + 1),
-                                prev.get(c0 + 2),
-                                prev.get(c0 + 3),
-                            ])
                         } else {
-                            prev.merge_range(c0, c1)
+                            cursor.merge_bucket_range(c0, c1)
                         };
                     }
-                }
-            });
+                });
+            }
             // Keep folded_counts synchronized up to `valid_children` so a subsequent finish() does
             // not append duplicates or fold pre-sized phantom tail buckets.
             self.folded_counts[lvl - 1] = valid_children;
@@ -1078,116 +1427,29 @@ impl WaveformPyramid {
             out.resize(num_columns, PeakBucket::default());
             let dst_slice = &mut out[..num_columns];
             let has_partial_tail = last_stored_frames != full_bucket_frames;
-            if step >= 1 && !has_partial_tail {
-                if rem == 0 {
-                    for dst in dst_slice {
-                        let c1 = c0 + step;
-                        #[allow(clippy::cast_possible_truncation)]
-                        let b0 = (c0 >> bucket_shift) as usize;
-                        #[allow(clippy::cast_possible_truncation)]
-                        let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
-                        *dst = if b1 <= b0 + 1 {
-                            buckets.get(b0)
-                        } else if b1 == b0 + 2 {
-                            PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1))
-                        } else if b1 == b0 + 3 {
-                            PeakBucket::merge_3(
-                                buckets.get(b0),
-                                buckets.get(b0 + 1),
-                                buckets.get(b0 + 2),
-                            )
-                        } else {
-                            buckets.merge_range(b0, b1)
-                        };
-                        c0 = c1;
-                    }
-                } else {
-                    for dst in dst_slice {
-                        let mut c1 = c0 + step;
-                        acc += rem;
-                        if acc >= cols_u64 {
-                            c1 += 1;
-                            acc -= cols_u64;
-                        }
-                        #[allow(clippy::cast_possible_truncation)]
-                        let b0 = (c0 >> bucket_shift) as usize;
-                        #[allow(clippy::cast_possible_truncation)]
-                        let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
-                        *dst = if b1 <= b0 + 1 {
-                            buckets.get(b0)
-                        } else if b1 == b0 + 2 {
-                            PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1))
-                        } else if b1 == b0 + 3 {
-                            PeakBucket::merge_3(
-                                buckets.get(b0),
-                                buckets.get(b0 + 1),
-                                buckets.get(b0 + 2),
-                            )
-                        } else {
-                            buckets.merge_range(b0, b1)
-                        };
-                        c0 = c1;
-                    }
-                }
-            } else if step >= 1 {
-                for dst in dst_slice {
-                    let mut c1 = c0 + step;
-                    acc += rem;
-                    if acc >= cols_u64 {
-                        c1 += 1;
-                        acc -= cols_u64;
-                    }
-                    #[allow(clippy::cast_possible_truncation)]
-                    let b0 = (c0 >> bucket_shift) as usize;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
-                    *dst = if b1 <= b0 + 1 {
-                        buckets.get(b0)
-                    } else if b1 == stored_len {
-                        buckets.merge_range_weighted(b0, b1, full_bucket_frames, last_stored_frames)
-                    } else if b1 == b0 + 2 {
-                        PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1))
-                    } else if b1 == b0 + 3 {
-                        PeakBucket::merge_3(
-                            buckets.get(b0),
-                            buckets.get(b0 + 1),
-                            buckets.get(b0 + 2),
-                        )
-                    } else {
-                        buckets.merge_range(b0, b1)
-                    };
-                    c0 = c1;
-                }
-            } else {
-                for dst in dst_slice {
-                    let mut c1 = c0;
-                    acc += rem;
-                    if acc >= cols_u64 {
-                        c1 += 1;
-                        acc -= cols_u64;
-                    }
-                    #[allow(clippy::cast_possible_truncation)]
-                    let b0 = (c0 >> bucket_shift) as usize;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let b1 = ((c1.max(c0 + 1) - 1) >> bucket_shift) as usize + 1;
-                    *dst = if b1 <= b0 + 1 {
-                        buckets.get(b0)
-                    } else if b1 == stored_len && has_partial_tail {
-                        buckets.merge_range_weighted(b0, b1, full_bucket_frames, last_stored_frames)
-                    } else if b1 == b0 + 2 {
-                        PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1))
-                    } else {
-                        buckets.merge_range(b0, b1)
-                    };
-                    c0 = c1;
-                }
-            }
+            fill_query_columns_fast(
+                buckets,
+                dst_slice,
+                c0,
+                step,
+                rem,
+                cols_u64,
+                bucket_shift,
+                stored_len,
+                full_bucket_frames,
+                last_stored_frames,
+                has_partial_tail,
+            );
             return;
         }
 
         out.clear();
         out.reserve(num_columns);
         let mask = (1u64 << bucket_shift) - 1;
+        let mut cursor = PageCursor::new(
+            buckets,
+            usize::try_from(c0 >> bucket_shift).unwrap_or(max_b),
+        );
         for _ in 0..num_columns {
             let mut c1 = c0.saturating_add(step);
             acc += rem;
@@ -1206,22 +1468,20 @@ impl WaveformPyramid {
                 out.push(PeakBucket::default());
             } else if b1 == b0 + 1 {
                 if b0 < stored_len {
-                    out.push(buckets.get(b0));
+                    out.push(cursor.get_bucket(b0));
                 } else {
                     out.push(partial_bucket);
                 }
             } else if b1 <= stored_len {
                 if b1 == stored_len && last_stored_frames != full_bucket_frames {
-                    out.push(buckets.merge_range_weighted(
+                    out.push(cursor.merge_bucket_range_weighted(
                         b0,
                         b1,
                         full_bucket_frames,
                         last_stored_frames,
                     ));
-                } else if b1 == b0 + 2 {
-                    out.push(PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1)));
                 } else {
-                    out.push(buckets.merge_range(b0, b1));
+                    out.push(cursor.merge_bucket_range(b0, b1));
                 }
             } else {
                 let full_w = full_bucket_frames;
@@ -1233,7 +1493,7 @@ impl WaveformPyramid {
                     * u128::from(partial_w);
                 let mut w_tot = u128::from(partial_w);
                 for b in b0..stored_len {
-                    let c = buckets.get(b);
+                    let c = cursor.get_bucket(b);
                     min_v = min_v.min(c.min);
                     max_v = max_v.max(c.max);
                     let r = u128::from(c.rms);
@@ -1286,17 +1546,22 @@ impl WaveformPyramid {
             let pending = src.len().saturating_sub(done) / MIP_RATIO;
             if pending > 0 {
                 let start_dst = cur_levels[0].len();
-                cur_levels[0].write_with_pages(start_dst, pending, |off, dst| {
-                    for (i, slot) in dst.iter_mut().enumerate() {
-                        let s0 = done + (off + i) * MIP_RATIO;
-                        *slot = PeakBucket::merge_4([
-                            src.get(s0),
-                            src.get(s0 + 1),
-                            src.get(s0 + 2),
-                            src.get(s0 + 3),
-                        ]);
-                    }
-                });
+                if done.is_multiple_of(MIP_RATIO) && start_dst == done / MIP_RATIO {
+                    cur_levels[0].fold_aligned_4_range(src, start_dst, pending);
+                } else {
+                    let mut cursor = PageCursor::new(src, done);
+                    cur_levels[0].write_with_pages(start_dst, pending, |off, dst| {
+                        for (i, slot) in dst.iter_mut().enumerate() {
+                            let s0 = done + (off + i) * MIP_RATIO;
+                            *slot = PeakBucket::merge_4([
+                                cursor.get_bucket(s0),
+                                cursor.get_bucket(s0 + 1),
+                                cursor.get_bucket(s0 + 2),
+                                cursor.get_bucket(s0 + 3),
+                            ]);
+                        }
+                    });
+                }
                 self.folded_counts[lvl - 1] = done + pending * MIP_RATIO;
             }
         }

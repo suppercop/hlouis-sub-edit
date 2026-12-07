@@ -47,6 +47,25 @@ impl Hasher for FastStemHasher {
 
 type FastStemMap = HashMap<String, String, BuildHasherDefault<FastStemHasher>>;
 type SuggestBucketMap = HashMap<(char, u8), Vec<Box<str>>, BuildHasherDefault<FastStemHasher>>;
+type CapBucketMap =
+    HashMap<(char, u8), Vec<(Box<str>, Box<str>)>, BuildHasherDefault<FastStemHasher>>;
+type CapByLowerMap = HashMap<Box<str>, Box<str>, BuildHasherDefault<FastStemHasher>>;
+
+const CAP_BLOOM_WORDS: usize = 1024; // 8 KiB = 65,536-bit L1 Bloom filter for proper nouns
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn cap_bloom_bits(s: &str) -> (usize, u64, usize, u64) {
+    let mut h = FastStemHasher(0);
+    h.write(s.as_bytes());
+    let x = h.finish();
+    let y = x.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    let i0 = ((x >> 6) & (CAP_BLOOM_WORDS as u64 - 1)) as usize;
+    let b0 = 1u64 << (x & 63);
+    let i1 = ((y >> 6) & (CAP_BLOOM_WORDS as u64 - 1)) as usize;
+    let b1 = 1u64 << (y & 63);
+    (i0, b0, i1, b1)
+}
 
 /// Maximum stem character length indexed for edit-distance-2 suggestions (`24 + 2`).
 const MAX_SUGGEST_STEM_LEN: usize = 26;
@@ -83,10 +102,8 @@ struct CompoundTerm {
 /// Pure-Rust Hunspell dictionary loaded from `.aff` and `.dic` files or embedded strings.
 #[derive(Debug, Clone)]
 pub struct HunspellDict {
+    // Hot `check()` fields first for cache locality.
     stems: FastStemMap,
-    /// Stems (length <= 26 chars) grouped by `(first_char, char_len)` for O(bucket) edit-distance-2
-    /// suggestion lookup instead of scanning all dictionary stems.
-    stems_by_first_len: SuggestBucketMap,
     prefixes: Vec<AffixRule>,
     suffixes: Vec<AffixRule>,
     /// Indices into `suffixes` grouped by the last byte of `rule.add` for O(1) dispatch.
@@ -99,12 +116,21 @@ pub struct HunspellDict {
     empty_add_prefixes: Vec<usize>,
     iconv: Vec<(String, String)>,
     iconv_all_non_ascii: bool,
+    compound_rules: Vec<Vec<CompoundTerm>>,
+    onlyincompound_flag: Option<char>,
+    nosuggest_flag: Option<char>,
+    // Cold/suggest-only fields follow.
+    /// All-lowercase suggestable stems (length <= 26 chars) grouped by `(first_char, char_len)`.
+    stems_by_first_len: SuggestBucketMap,
+    /// Capitalized/mixed-case suggestable stems pre-lowercased at load time: `(lower, original)`.
+    cap_stems_by_first_len: CapBucketMap,
+    /// Map from lowercase form -> original capitalized stem for O(1) proper-noun suggestions.
+    cap_by_lower: CapByLowerMap,
+    /// 8 KiB L1 Bloom filter rejecting >99% of non-proper-noun 1-edit probes without hashing.
+    cap_bloom: Box<[u64; CAP_BLOOM_WORDS]>,
     rep: Vec<(String, String)>,
     maps: Vec<Vec<String>>,
-    compound_rules: Vec<Vec<CompoundTerm>>,
     try_chars: Vec<char>,
-    nosuggest_flag: Option<char>,
-    onlyincompound_flag: Option<char>,
 }
 
 impl HunspellDict {
@@ -309,23 +335,77 @@ impl HunspellDict {
             512,
             BuildHasherDefault::<FastStemHasher>::default(),
         );
-        for stem in stems.keys() {
+        let mut cap_stems_by_first_len = CapBucketMap::with_capacity_and_hasher(
+            256,
+            BuildHasherDefault::<FastStemHasher>::default(),
+        );
+        let mut cap_by_lower = CapByLowerMap::with_capacity_and_hasher(
+            (stems.len() / 8).max(64),
+            BuildHasherDefault::<FastStemHasher>::default(),
+        );
+        let mut cap_bloom = Box::new([0u64; CAP_BLOOM_WORDS]);
+
+        for (stem, flags) in &stems {
+            if let Some(oic) = onlyincompound_flag
+                && flags.contains(oic)
+            {
+                continue;
+            }
+            if let Some(ns) = nosuggest_flag
+                && flags.contains(ns)
+            {
+                continue;
+            }
             let Some(first) = stem.chars().next() else {
                 continue;
             };
-            let first_lower = first.to_lowercase().next().unwrap_or(first);
+            let is_all_lower = if stem.is_ascii() {
+                !stem.as_bytes().iter().any(u8::is_ascii_uppercase)
+            } else {
+                !stem.chars().any(char::is_uppercase)
+            };
             let char_len = if stem.is_ascii() {
                 stem.len()
             } else {
                 stem.chars().count()
             };
-            if char_len <= MAX_SUGGEST_STEM_LEN {
-                #[allow(clippy::cast_possible_truncation)]
-                let key = (first_lower, char_len as u8);
-                stems_by_first_len
-                    .entry(key)
-                    .or_default()
-                    .push(stem.as_str().into());
+            if is_all_lower {
+                if char_len <= MAX_SUGGEST_STEM_LEN {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let key = (first, char_len as u8);
+                    stems_by_first_len
+                        .entry(key)
+                        .or_default()
+                        .push(stem.as_str().into());
+                }
+            } else {
+                let lower = stem.to_lowercase();
+                let (i0, b0, i1, b1) = cap_bloom_bits(&lower);
+                cap_bloom[i0] |= b0;
+                cap_bloom[i1] |= b1;
+
+                let lower_box: Box<str> = lower.into_boxed_str();
+                let orig_box: Box<str> = stem.as_str().into();
+                cap_by_lower
+                    .entry(lower_box.clone())
+                    .and_modify(|existing| {
+                        // Prefer TitleCase stems over ALLCAPS acronyms when sharing lowercase form.
+                        if is_all_upper(existing) && !is_all_upper(&orig_box) {
+                            *existing = orig_box.clone();
+                        }
+                    })
+                    .or_insert_with(|| orig_box.clone());
+
+                if char_len <= MAX_SUGGEST_STEM_LEN
+                    && let Some(first_lower) = lower_box.chars().next()
+                {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let key = (first_lower, char_len as u8);
+                    cap_stems_by_first_len
+                        .entry(key)
+                        .or_default()
+                        .push((lower_box, orig_box));
+                }
             }
         }
 
@@ -333,7 +413,6 @@ impl HunspellDict {
 
         Self {
             stems,
-            stems_by_first_len,
             prefixes,
             suffixes,
             suffixes_by_last_byte,
@@ -342,12 +421,16 @@ impl HunspellDict {
             empty_add_prefixes,
             iconv,
             iconv_all_non_ascii,
+            compound_rules,
+            onlyincompound_flag,
+            nosuggest_flag,
+            stems_by_first_len,
+            cap_stems_by_first_len,
+            cap_by_lower,
+            cap_bloom,
             rep,
             maps,
-            compound_rules,
             try_chars,
-            nosuggest_flag,
-            onlyincompound_flag,
         }
     }
 
@@ -450,21 +533,9 @@ impl HunspellDict {
     }
 
     #[inline]
-    fn is_suggestable_stem(&self, word: &str) -> bool {
-        let Some(flags) = self.stems.get(word) else {
-            return false;
-        };
-        if let Some(oic) = self.onlyincompound_flag
-            && flags.contains(oic)
-        {
-            return false;
-        }
-        if let Some(ns) = self.nosuggest_flag
-            && flags.contains(ns)
-        {
-            return false;
-        }
-        true
+    fn cap_bloom_may_contain(&self, s: &str) -> bool {
+        let (i0, b0, i1, b1) = cap_bloom_bits(s);
+        ((self.cap_bloom[i0] & b0) != 0) && ((self.cap_bloom[i1] & b1) != 0)
     }
 
     #[inline]
@@ -889,8 +960,7 @@ impl HunspellDict {
             if cand.is_empty() {
                 return false;
             }
-            let valid_as_is = self.is_suggestable_lower(cand);
-            let formatted = if valid_as_is {
+            let formatted = if self.is_suggestable_lower(cand) {
                 if preserve_upper {
                     cand.to_uppercase()
                 } else if preserve_title {
@@ -898,19 +968,20 @@ impl HunspellDict {
                 } else {
                     cand.to_owned()
                 }
-            } else {
-                // Proper nouns and title-cased stems (e.g. "Wednesday", "London") are stored
-                // capitalized in Hunspell `.dic` files, so lowercase edit candidates must also
-                // probe the title-cased form while keeping the dictionary stem's capitalization.
-                if !fill_title_case_if_lower(cand, &mut title_buf) {
-                    return false;
-                }
-                let ok_titled = if preserve_title || preserve_upper {
-                    self.is_suggestable_lower(&title_buf)
+            } else if self.cap_bloom_may_contain(cand)
+                && let Some(orig) = self.cap_by_lower.get(cand)
+            {
+                if preserve_upper {
+                    orig.to_uppercase()
                 } else {
-                    self.is_suggestable_stem(&title_buf)
-                };
-                if !ok_titled {
+                    orig.as_ref().to_owned()
+                }
+            } else if preserve_title || preserve_upper {
+                // Allow affixed proper nouns (e.g. "Wednesdays", "Londoner") when the user
+                // typed a capitalized input, without slowing down lowercase queries.
+                if !fill_title_case_if_lower(cand, &mut title_buf)
+                    || !self.is_suggestable_lower(&title_buf)
+                {
                     return false;
                 }
                 if preserve_upper {
@@ -918,6 +989,8 @@ impl HunspellDict {
                 } else {
                     title_buf.clone()
                 }
+            } else {
+                return false;
             };
             if seen.insert(formatted.clone()) {
                 out.push(formatted);
@@ -1012,36 +1085,65 @@ impl HunspellDict {
             }
         }
 
-        // 5. Edit-distance <= 2 fallback over stems indexed by `(first_char, char_len)`.
+        // 5. Edit-distance <= 2 fallback over pre-partitioned lowercase and capitalized buckets.
         if out.len() < max_suggestions
+            && !chars.is_empty()
             && chars.len() <= 24
             && let Some(&first) = chars.first()
         {
             let target_len = chars.len();
             let lower_is_ascii = lower.is_ascii();
             let lower_bytes = lower.as_bytes();
+            let mut peq_ascii64 = [0u64; 256];
+            if lower_is_ascii {
+                for (i, &b) in lower_bytes.iter().enumerate() {
+                    peq_ascii64[usize::from(b)] |= 1u64 << i;
+                }
+            }
+            let mask64 = 1u64 << (lower_bytes.len().saturating_sub(1));
+
+            let mut q_chars = ['\0'; 24];
+            let mut peq_ascii32 = [0u32; 128];
+            let q_len = chars.len();
+            for (i, &c) in chars.iter().enumerate() {
+                q_chars[i] = c;
+                if c.is_ascii() {
+                    peq_ascii32[c as usize] |= 1u32 << i;
+                }
+            }
+            let q_slice = &q_chars[..q_len];
+            let mask32 = 1u32 << (q_len - 1);
+
             let mut scored: Vec<(usize, &str)> = Vec::new();
-            let mut sc: Vec<char> = Vec::with_capacity(32);
-            let mut prev: Vec<usize> = Vec::with_capacity(32);
-            let mut curr: Vec<usize> = Vec::with_capacity(32);
             let min_len = target_len.saturating_sub(2).max(1);
             let max_len = (target_len + 2).min(MAX_SUGGEST_STEM_LEN);
             for cand_len in min_len..=max_len {
                 #[allow(clippy::cast_possible_truncation)]
-                let Some(bucket) = self.stems_by_first_len.get(&(first, cand_len as u8)) else {
-                    continue;
-                };
-                for stem in bucket {
-                    let s: &str = stem;
-                    let dist = if lower_is_ascii && s.is_ascii() {
-                        levenshtein_ascii_ci_max2(lower_bytes, s.as_bytes())
-                    } else {
-                        sc.clear();
-                        sc.extend(s.chars().flat_map(char::to_lowercase));
-                        levenshtein_reuse_max2(&chars, &sc, &mut prev, &mut curr)
-                    };
-                    if let Some(d) = dist {
-                        scored.push((d, s));
+                let bucket_key = (first, cand_len as u8);
+                if let Some(bucket) = self.stems_by_first_len.get(&bucket_key) {
+                    for stem in bucket {
+                        let s: &str = stem;
+                        let dist = if lower_is_ascii && s.is_ascii() {
+                            myers_ascii_max2(&peq_ascii64, lower_bytes.len(), mask64, s.as_bytes())
+                        } else {
+                            myers_str_max2(q_slice, &peq_ascii32, mask32, s)
+                        };
+                        if let Some(d) = dist {
+                            scored.push((d, s));
+                        }
+                    }
+                }
+                if let Some(cap_bucket) = self.cap_stems_by_first_len.get(&bucket_key) {
+                    for (lower_stem, orig_stem) in cap_bucket {
+                        let ls: &str = lower_stem;
+                        let dist = if lower_is_ascii && ls.is_ascii() {
+                            myers_ascii_max2(&peq_ascii64, lower_bytes.len(), mask64, ls.as_bytes())
+                        } else {
+                            myers_str_max2(q_slice, &peq_ascii32, mask32, ls)
+                        };
+                        if let Some(d) = dist {
+                            scored.push((d, orig_stem));
+                        }
                     }
                 }
             }
@@ -1284,71 +1386,65 @@ fn to_title_case(s: &str) -> String {
     out
 }
 
-/// Stack-allocated ASCII Levenshtein edit distance (case-insensitive on `b` against
-/// already-lowercase `a`) with early exit when distance > 2.
-/// Caller guarantees `b.len() <= MAX_SUGGEST_STEM_LEN` (26).
+/// Myers' 64-bit bit-parallel unit-cost Levenshtein edit distance with threshold `<= 2`.
+///
+/// Precomputing `peq` and `mask = 1 << (m - 1)` once per query eliminates inner matrix loops,
+/// DP row buffers, and branches across all candidate dictionary stems.
 #[inline]
-fn levenshtein_ascii_ci_max2(a_lower: &[u8], b: &[u8]) -> Option<usize> {
-    let blen = b.len();
-    let mut prev = [0u8; MAX_SUGGEST_STEM_LEN + 1];
-    let mut curr = [0u8; MAX_SUGGEST_STEM_LEN + 1];
-    for (j, slot) in prev[..=blen].iter_mut().enumerate() {
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *slot = j as u8;
+fn myers_ascii_max2(peq: &[u64; 256], m: usize, mask: u64, b: &[u8]) -> Option<usize> {
+    let mut pv = !0u64;
+    let mut mv = 0u64;
+    let mut score = m;
+    for &ch in b {
+        let eq = peq[usize::from(ch)];
+        let xv = eq | mv;
+        let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
+        let ph = mv | !(xh | pv);
+        let mh = pv & xh;
+        if (ph & mask) != 0 {
+            score += 1;
+        } else if (mh & mask) != 0 {
+            score -= 1;
         }
+        let ph_sh = (ph << 1) | 1;
+        pv = (mh << 1) | !(xv | ph_sh);
+        mv = ph_sh & xv;
     }
-    for (i, &ca) in a_lower.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation)]
-        let row_init = (i + 1) as u8;
-        curr[0] = row_init;
-        let mut row_min = row_init;
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = u8::from(ca != cb.to_ascii_lowercase());
-            let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-            curr[j + 1] = v;
-            if v < row_min {
-                row_min = v;
-            }
-        }
-        if row_min > 2 {
-            return None;
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    let d = usize::from(prev[blen]);
-    (d <= 2).then_some(d)
+    (score <= 2).then_some(score)
 }
 
-/// Levenshtein edit distance with early exit when the distance strictly exceeds 2.
-fn levenshtein_reuse_max2(
-    a: &[char],
-    b: &[char],
-    prev: &mut Vec<usize>,
-    curr: &mut Vec<usize>,
-) -> Option<usize> {
-    let blen = b.len();
-    prev.clear();
-    prev.extend(0..=blen);
-    curr.resize(blen + 1, 0);
-    for (i, &ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-            curr[j + 1] = v;
-            if v < row_min {
-                row_min = v;
+/// Myers' 32-bit bit-parallel Levenshtein edit distance `<= 2` for UTF-8 strings (`m <= 24`).
+#[inline]
+fn myers_str_max2(q_chars: &[char], peq_ascii: &[u32; 128], mask: u32, b: &str) -> Option<usize> {
+    let mut pv = !0u32;
+    let mut mv = 0u32;
+    let mut score = q_chars.len();
+    for ch in b.chars() {
+        let eq = if ch.is_ascii() {
+            peq_ascii[ch as usize]
+        } else {
+            let mut e = 0u32;
+            for (i, &qc) in q_chars.iter().enumerate() {
+                if qc == ch {
+                    e |= 1u32 << i;
+                }
             }
+            e
+        };
+        let xv = eq | mv;
+        let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
+        let ph = mv | !(xh | pv);
+        let mh = pv & xh;
+        if (ph & mask) != 0 {
+            score += 1;
+        } else if (mh & mask) != 0 {
+            score -= 1;
         }
-        if row_min > 2 {
-            return None;
-        }
-        std::mem::swap(prev, curr);
+        let ph_sh = (ph << 1) | 1;
+        pv = (mh << 1) | !(xv | ph_sh);
+        mv = ph_sh & xv;
     }
-    let d = prev[blen];
-    (d <= 2).then_some(d)
+    (score <= 2).then_some(score)
 }
 
 #[cfg(test)]
@@ -1376,5 +1472,69 @@ mod tests {
             lon.iter().any(|s| s == "London"),
             "expected 'London' for 'londn', got {lon:?}"
         );
+    }
+
+    #[test]
+    fn myers_bit_parallel_matches_dp_reference() {
+        fn dp_max2(a: &str, b: &str) -> Option<usize> {
+            let ac: Vec<char> = a.chars().collect();
+            let bc: Vec<char> = b.chars().collect();
+            let mut prev: Vec<usize> = (0..=bc.len()).collect();
+            let mut curr = vec![0usize; bc.len() + 1];
+            for &ca in &ac {
+                curr[0] = prev[0] + 1;
+                for (j, &cb) in bc.iter().enumerate() {
+                    let cost = usize::from(ca != cb);
+                    curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+                }
+                std::mem::swap(&mut prev, &mut curr);
+            }
+            let d = prev[bc.len()];
+            (d <= 2).then_some(d)
+        }
+
+        let pairs = [
+            ("a", "a"),
+            ("a", "b"),
+            ("a", "ab"),
+            ("ab", "ba"),
+            ("speling", "spelling"),
+            ("speling", "speeling"),
+            ("speling", "peeling"),
+            ("wednsay", "wednesday"),
+            ("abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwy"),
+            ("đầux", "đầu"),
+            ("đầux", "đâu"),
+            ("đầux", "đấuy"),
+            ("đầux", "hoà"),
+        ];
+        for (a, b) in pairs {
+            let expected = dp_max2(a, b);
+            let q: Vec<char> = a.chars().collect();
+            let mut peq32 = [0u32; 128];
+            for (i, &c) in q.iter().enumerate() {
+                if c.is_ascii() {
+                    peq32[c as usize] |= 1u32 << i;
+                }
+            }
+            let mask32 = 1u32 << (q.len() - 1);
+            assert_eq!(
+                super::myers_str_max2(&q, &peq32, mask32, b),
+                expected,
+                "myers_str_max2 mismatch for ({a}, {b})"
+            );
+            if a.is_ascii() && b.is_ascii() {
+                let mut peq64 = [0u64; 256];
+                for (i, &ch) in a.as_bytes().iter().enumerate() {
+                    peq64[usize::from(ch)] |= 1u64 << i;
+                }
+                let mask64 = 1u64 << (a.len() - 1);
+                assert_eq!(
+                    super::myers_ascii_max2(&peq64, a.len(), mask64, b.as_bytes()),
+                    expected,
+                    "myers_ascii_max2 mismatch for ({a}, {b})"
+                );
+            }
+        }
     }
 }
