@@ -684,3 +684,296 @@ fn g14_preview_track_does_not_skip_uncued_cluster_zero() {
         .collect();
     assert_eq!(texts, vec!["Earliest Cluster 0", "Late line 1"]);
 }
+
+#[test]
+fn preview_track_uses_cues_to_jump_over_uncued_intermediate_clusters() {
+    let mut te1 = elem_uint(id::TRACK_NUMBER, 1);
+    te1.extend(elem_uint(id::TRACK_TYPE, 17));
+    te1.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+    let mut te2 = elem_uint(id::TRACK_NUMBER, 2);
+    te2.extend(elem_uint(id::TRACK_TYPE, 1));
+    te2.extend(elem_str(id::CODEC_ID, "V_UNCOMPRESSED"));
+
+    let mut tracks_body = elem(id::TRACK_ENTRY, &te1);
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te2));
+    let info_el = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    let tracks_el = elem(id::TRACKS, &tracks_body);
+
+    // Cluster 0: only video (track 2) -> 0 lines for track 1.
+    let mut c0_body = elem_uint(id::CLUSTER_TIMESTAMP, 0);
+    c0_body.extend(elem(
+        id::BLOCK_GROUP,
+        &elem(id::BLOCK, &build_block_payload(2, 0, 0, b"video")),
+    ));
+    let cluster0 = elem(id::CLUSTER, &c0_body);
+
+    // Cluster 1 (uncued for track 1): skipped when Cues jump directly to Cluster 2.
+    let mut c1_body = elem_uint(id::CLUSTER_TIMESTAMP, 10_000);
+    let mut bg1 = elem(
+        id::BLOCK,
+        &build_block_payload(1, 0, 0, b"Uncued intermediate line"),
+    );
+    bg1.extend(elem_uint(id::BLOCK_DURATION, 500));
+    c1_body.extend(elem(id::BLOCK_GROUP, &bg1));
+    let cluster1 = elem(id::CLUSTER, &c1_body);
+
+    // Cluster 2 (cued for track 1): Cues acceleration jumps directly here.
+    let mut c2_body = elem_uint(id::CLUSTER_TIMESTAMP, 30_000);
+    for (idx, txt) in [b"Cued line 1", b"Cued line 2"].iter().enumerate() {
+        let mut bg = elem(
+            id::BLOCK,
+            &build_block_payload(1, i16::try_from(idx * 500).expect("i16"), 0, *txt),
+        );
+        bg.extend(elem_uint(id::BLOCK_DURATION, 400));
+        c2_body.extend(elem(id::BLOCK_GROUP, &bg));
+    }
+    let cluster2 = elem(id::CLUSTER, &c2_body);
+
+    let make_seek_head = |cues_rel: u32| {
+        let mut entry = elem_uint(id::SEEK_ID, u64::from(id::CUES));
+        encode_id(id::SEEK_POSITION, &mut entry);
+        encode_vint(4, &mut entry);
+        entry.extend_from_slice(&cues_rel.to_be_bytes());
+        elem(id::SEEK_HEAD, &elem(id::SEEK, &entry))
+    };
+    let sh_len = make_seek_head(0).len();
+
+    let c2_rel =
+        (sh_len + info_el.len() + tracks_el.len() + cluster0.len() + cluster1.len()) as u64;
+    let mut ctp = elem_uint(id::CUE_TRACK, 1);
+    ctp.extend(elem_uint(id::CUE_CLUSTER_POSITION, c2_rel));
+    let cues_el = elem(
+        id::CUES,
+        &elem(id::CUE_POINT, &elem(id::CUE_TRACK_POSITIONS, &ctp)),
+    );
+    let cues_offset_rel = u32::try_from(
+        sh_len + info_el.len() + tracks_el.len() + cluster0.len() + cluster1.len() + cluster2.len(),
+    )
+    .expect("u32");
+    let seek_head = make_seek_head(cues_offset_rel);
+    assert_eq!(seek_head.len(), sh_len);
+
+    let mut seg_body = Vec::new();
+    seg_body.extend(&seek_head);
+    seg_body.extend(&info_el);
+    seg_body.extend(&tracks_el);
+    seg_body.extend(&cluster0);
+    seg_body.extend(&cluster1);
+    seg_body.extend(&cluster2);
+    seg_body.extend(&cues_el);
+
+    let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv.extend(elem(id::SEGMENT, &seg_body));
+
+    let preview = preview_track(Cursor::new(&mkv), 1, 2, None).expect("preview");
+    let texts: Vec<&str> = preview
+        .script
+        .events()
+        .map(ass_core::AssEvent::text)
+        .collect();
+    assert_eq!(texts, vec!["Cued line 1", "Cued line 2"]);
+}
+
+#[test]
+fn preview_track_falls_back_cleanly_on_corrupted_cue_cluster_positions() {
+    let mut te = elem_uint(id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(id::TRACK_TYPE, 17));
+    te.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+    let info_el = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    let tracks_el = elem(id::TRACKS, &elem(id::TRACK_ENTRY, &te));
+
+    let mut c0_body = elem_uint(id::CLUSTER_TIMESTAMP, 1000);
+    let mut bg0 = elem(id::BLOCK, &build_block_payload(1, 0, 0, b"Fallback line 1"));
+    bg0.extend(elem_uint(id::BLOCK_DURATION, 500));
+    c0_body.extend(elem(id::BLOCK_GROUP, &bg0));
+    let mut bg1 = elem(
+        id::BLOCK,
+        &build_block_payload(1, 500, 0, b"Fallback line 2"),
+    );
+    bg1.extend(elem_uint(id::BLOCK_DURATION, 500));
+    c0_body.extend(elem(id::BLOCK_GROUP, &bg1));
+    let cluster0 = elem(id::CLUSTER, &c0_body);
+
+    // Case 1: CueClusterPosition points to non-Cluster element (`Info` at rel offset 0).
+    let mut ctp_non_cluster = elem_uint(id::CUE_TRACK, 1);
+    ctp_non_cluster.extend(elem_uint(id::CUE_CLUSTER_POSITION, 0));
+    let cues_non_cluster = elem(
+        id::CUES,
+        &elem(
+            id::CUE_POINT,
+            &elem(id::CUE_TRACK_POSITIONS, &ctp_non_cluster),
+        ),
+    );
+    let mut seg1 = Vec::new();
+    seg1.extend(&info_el);
+    seg1.extend(&tracks_el);
+    seg1.extend(&cues_non_cluster);
+    seg1.extend(&cluster0);
+    let mut mkv1 = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv1.extend(elem(id::SEGMENT, &seg1));
+
+    let prev1 = preview_track(Cursor::new(&mkv1), 1, 2, None).expect("non-cluster cue fallback");
+    let texts1: Vec<&str> = prev1
+        .script
+        .events()
+        .map(ass_core::AssEvent::text)
+        .collect();
+    assert_eq!(texts1, vec!["Fallback line 1", "Fallback line 2"]);
+    assert!(
+        prev1
+            .warnings
+            .iter()
+            .any(|w| w.contains("falling back to sequential cluster scan")),
+        "{:?}",
+        prev1.warnings
+    );
+
+    // Case 2: CueClusterPosition points into malformed EBML (0x00 invalid VINT byte inside garbage Void).
+    let void_garbage = elem(0xEC, &[0x00, 0x00, 0x00, 0x00]);
+    // Point right at the 0x00 payload inside `void_garbage` (which is at offset 0 of segment).
+    let bad_vint_pos = (void_garbage.len() - 4) as u64;
+    let mut ctp_malformed = elem_uint(id::CUE_TRACK, 1);
+    ctp_malformed.extend(elem_uint(id::CUE_CLUSTER_POSITION, bad_vint_pos));
+    let cues_malformed = elem(
+        id::CUES,
+        &elem(
+            id::CUE_POINT,
+            &elem(id::CUE_TRACK_POSITIONS, &ctp_malformed),
+        ),
+    );
+    let mut seg2 = Vec::new();
+    seg2.extend(&void_garbage);
+    seg2.extend(&info_el);
+    seg2.extend(&tracks_el);
+    seg2.extend(&cues_malformed);
+    seg2.extend(&cluster0);
+    let mut mkv2 = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv2.extend(elem(id::SEGMENT, &seg2));
+
+    let prev2 = preview_track(Cursor::new(&mkv2), 1, 2, None).expect("malformed cue fallback");
+    let texts2: Vec<&str> = prev2
+        .script
+        .events()
+        .map(ass_core::AssEvent::text)
+        .collect();
+    assert_eq!(texts2, vec!["Fallback line 1", "Fallback line 2"]);
+    assert!(
+        prev2.warnings.iter().any(|w| w.contains("malformed EBML")),
+        "{:?}",
+        prev2.warnings
+    );
+}
+
+#[test]
+fn unknown_size_segment_stops_at_first_cluster_and_rejects_unknown_size_metadata_children() {
+    // 1. Unknown-size live OBS/FFmpeg-style MKV: list_tracks and preview_track must stop at Cluster 0
+    //    without touching garbage/unreadable data inside subsequent Clusters.
+    struct GuardReader {
+        data: Vec<u8>,
+        pos: usize,
+        trap_offset: usize,
+    }
+    impl std::io::Read for GuardReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.trap_offset {
+                return Err(std::io::Error::other(
+                    "attempted to scan past Cluster 0 in unknown-size Segment",
+                ));
+            }
+            let avail = (self.data.len().min(self.trap_offset)).saturating_sub(self.pos);
+            let n = avail.min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    impl std::io::Seek for GuardReader {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            let new_pos = match pos {
+                std::io::SeekFrom::Start(p) => usize::try_from(p).ok(),
+                std::io::SeekFrom::End(d) => self
+                    .data
+                    .len()
+                    .checked_add_signed(isize::try_from(d).unwrap_or(isize::MIN)),
+                std::io::SeekFrom::Current(d) => self
+                    .pos
+                    .checked_add_signed(isize::try_from(d).unwrap_or(isize::MIN)),
+            };
+            let Some(p) = new_pos else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid seek position",
+                ));
+            };
+            self.pos = p;
+            Ok(p as u64)
+        }
+    }
+
+    let mut te = elem_uint(id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(id::TRACK_TYPE, 17));
+    te.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+    let info_el = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    let tracks_el = elem(id::TRACKS, &elem(id::TRACK_ENTRY, &te));
+
+    let mut c0_body = elem_uint(id::CLUSTER_TIMESTAMP, 100);
+    let mut bg0 = elem(id::BLOCK, &build_block_payload(1, 0, 0, b"Cluster 0 Line"));
+    bg0.extend(elem_uint(id::BLOCK_DURATION, 500));
+    c0_body.extend(elem(id::BLOCK_GROUP, &bg0));
+    let cluster0 = elem(id::CLUSTER, &c0_body);
+    let cluster1 = elem(id::CLUSTER, &elem_uint(id::CLUSTER_TIMESTAMP, 2000));
+
+    let mut seg_body = Vec::new();
+    seg_body.extend(&info_el);
+    seg_body.extend(&tracks_el);
+    let cluster0_rel = seg_body.len();
+    seg_body.extend(&cluster0);
+    let trap_rel = seg_body.len();
+    seg_body.extend(&cluster1);
+
+    let mut live_mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    live_mkv.extend(&id::SEGMENT.to_be_bytes());
+    live_mkv.push(0xFF); // unknown size Segment!
+    let header_len = live_mkv.len();
+    live_mkv.extend(&seg_body);
+
+    // For list_tracks: must NOT even enter Cluster 0 body (breaks right on Cluster 0 header).
+    let tracks = list_tracks(GuardReader {
+        data: live_mkv.clone(),
+        pos: 0,
+        trap_offset: header_len + cluster0_rel + 12,
+    })
+    .expect("list_tracks stops at Cluster 0");
+    assert_eq!(tracks.len(), 1);
+
+    // For preview_track with max_events=1: reads Cluster 0 and stops without touching Cluster 1!
+    let prev = preview_track(
+        GuardReader {
+            data: live_mkv,
+            pos: 0,
+            trap_offset: header_len + trap_rel + 12,
+        },
+        1,
+        1,
+        None,
+    )
+    .expect("preview_track stops at Cluster 0");
+    assert_eq!(prev.script.events().count(), 1);
+    assert_eq!(
+        prev.script.events().next().unwrap().text(),
+        "Cluster 0 Line"
+    );
+
+    // 2. Unknown-size child elements in SeekHead / Info / Tracks / Cues must return MalformedEbml.
+    let bad_track_entry = elem_unknown_size(id::TRACK_ENTRY, &te);
+    let bad_tracks = elem(id::TRACKS, &bad_track_entry);
+    let mut bad_seg = info_el;
+    bad_seg.extend(&bad_tracks);
+    let mut bad_mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    bad_mkv.extend(elem(id::SEGMENT, &bad_seg));
+    let err = list_tracks(Cursor::new(&bad_mkv)).unwrap_err();
+    assert!(
+        matches!(err, MkvError::MalformedEbml(_)),
+        "expected MalformedEbml, got {err:?}"
+    );
+}

@@ -425,6 +425,7 @@ impl<'a> JsonScanner<'a> {
         if p >= b.len() {
             return None;
         }
+        let int_start = p;
         match b[p] {
             b'0' => {
                 p += 1;
@@ -440,6 +441,7 @@ impl<'a> JsonScanner<'a> {
             }
             _ => return None,
         }
+        let int_digits = p - int_start;
         if p < b.len() && b[p] == b'.' {
             p += 1;
             if p >= b.len() || !b[p].is_ascii_digit() {
@@ -449,7 +451,9 @@ impl<'a> JsonScanner<'a> {
                 p += 1;
             }
         }
+        let mut has_exp = false;
         if p < b.len() && matches!(b[p], b'e' | b'E') {
+            has_exp = true;
             p += 1;
             if p < b.len() && matches!(b[p], b'+' | b'-') {
                 p += 1;
@@ -461,8 +465,12 @@ impl<'a> JsonScanner<'a> {
                 p += 1;
             }
         }
+        let slice = &self.src[start..p];
+        if (has_exp || int_digits > 308) && !slice.parse::<f64>().is_ok_and(f64::is_finite) {
+            return None;
+        }
         self.pos = p;
-        Some(&self.src[start..p])
+        Some(slice)
     }
 
     #[inline]
@@ -547,9 +555,15 @@ impl<'a> JsonScanner<'a> {
         }
         self.pos = p;
         if overflow {
+            if !self.src[saved..p].parse::<f64>().is_ok_and(f64::is_finite) {
+                return None;
+            }
             return Some(Parsed::Mismatch);
         }
         if neg {
+            if val == 0 {
+                return Some(Parsed::Mismatch);
+            }
             if let Ok(pos_i64) = i64::try_from(val) {
                 Some(Parsed::Value(-pos_i64))
             } else if val == i64::MIN.unsigned_abs() {
@@ -610,11 +624,13 @@ impl<'a> JsonScanner<'a> {
             return Some(Parsed::Mismatch);
         }
         self.pos = p;
-        Some(if overflow {
-            Parsed::Mismatch
-        } else {
-            Parsed::Value(val)
-        })
+        if overflow {
+            if !self.src[saved..p].parse::<f64>().is_ok_and(f64::is_finite) {
+                return None;
+            }
+            return Some(Parsed::Mismatch);
+        }
+        Some(Parsed::Value(val))
     }
 
     #[inline]

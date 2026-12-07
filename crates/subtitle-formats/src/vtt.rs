@@ -3,7 +3,7 @@
 //! Converts `WebVTT` cues to ASS [`ScriptFile`] with default `[V4+ Styles]` and `PlayResX/Y`,
 //! reusing `mkv_import::srt_text_to_ass_into` for inline HTML tag conversion.
 
-use ass_core::{AssEvent, AssTime, ScriptFile, decode_bytes};
+use ass_core::{AssEvent, AssTime, RawOverrideItem, ScriptFile, decode_bytes, scan_override_block};
 use mkv_import::srt_text_to_ass_into;
 use std::fmt::Write as _;
 
@@ -78,8 +78,10 @@ fn is_vtt_non_cue_block(trimmed: &str, next_line: Option<&str>) -> bool {
 pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
     let mut script = ScriptFile::new_default();
     let mut warnings = Vec::new();
-    let text = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let lines: Vec<&str> = text.lines().collect();
+    let (has_bom, line_ending, text) = crate::strip_bom_and_detect_line_ending(input);
+    script.has_bom = has_bom;
+    script.line_ending = line_ending;
+    let lines: Vec<&str> = crate::split_lines_any(text).collect();
     let mut i = 0usize;
 
     while i < lines.len() && lines[i].trim().is_empty() {
@@ -153,7 +155,14 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
 
         ass_buf.clear();
         srt_text_to_ass_into(&raw_cue, &mut ass_buf);
+        if end < start {
+            warnings.push("WebVTT cue ends earlier than start, clamped".to_owned());
+        }
         sec.push_event(AssEvent::dialogue(start, end.max(start), ass_buf.clone()));
+    }
+
+    if script.events_section().is_none_or(|e| e.event_count() == 0) {
+        warnings.push("WebVTT file contains 0 subtitle cues".to_owned());
     }
 
     (script, warnings)
@@ -162,8 +171,10 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
 /// Decodes bytes with charset detection and parses `WebVTT`.
 #[must_use]
 pub fn parse_vtt_bytes(bytes: &[u8]) -> (ScriptFile, Vec<String>) {
-    let (decoded, _enc) = decode_bytes(bytes);
-    parse_vtt(&decoded)
+    let (decoded, enc) = decode_bytes(bytes);
+    let (mut script, warnings) = parse_vtt(&decoded);
+    script.has_bom = enc.has_bom;
+    (script, warnings)
 }
 
 fn format_vtt_time(t: AssTime, out: &mut String) {
@@ -175,80 +186,344 @@ fn format_vtt_time(t: AssTime, out: &mut String) {
     let _ = write!(out, "{h:02}:{m:02}:{s:02}.{ms:03}");
 }
 
-/// Streams ASS cue text into `out` as valid `WebVTT` cue payload lines:
-/// converts `\N` / `\n` to single `\n` breaks and collapses consecutive or leading/trailing
-/// empty lines so an empty line never splits a cue in two.
-fn write_vtt_cue_text(text: &str, out: &mut String) {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let mut emitted_any_line = false;
-    let mut pending_newline = false;
-    let mut cur_line_has_non_ws = false;
-    let mut cur_line_start = out.len();
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VttTag {
+    Bold,
+    Italic,
+    Underline,
+}
 
-    while i < bytes.len() {
-        let is_ass_break =
-            bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n');
-        let is_raw_break = bytes[i] == b'\n' || bytes[i] == b'\r';
+impl VttTag {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Bold => 1 << 0,
+            Self::Italic => 1 << 1,
+            Self::Underline => 1 << 2,
+        }
+    }
 
-        if is_ass_break || is_raw_break {
-            if cur_line_has_non_ws {
-                emitted_any_line = true;
-                pending_newline = true;
-            } else {
-                // Drop empty/whitespace-only line so we never emit `\n\n` inside a cue,
-                // and restore `pending_newline` if we already emitted an earlier line.
-                out.truncate(cur_line_start);
-                if emitted_any_line {
-                    pending_newline = true;
+    const fn open(self) -> &'static str {
+        match self {
+            Self::Bold => "<b>",
+            Self::Italic => "<i>",
+            Self::Underline => "<u>",
+        }
+    }
+
+    const fn close(self) -> &'static str {
+        match self {
+            Self::Bold => "</b>",
+            Self::Italic => "</i>",
+            Self::Underline => "</u>",
+        }
+    }
+}
+
+#[derive(Default)]
+struct VttCueWriter {
+    emitted_any_line: bool,
+    cur_line_has_content: bool,
+    pending_newline: bool,
+    pending_ws: String,
+    open_stack: [Option<VttTag>; 3],
+    open_len: usize,
+    want_mask: u8,
+}
+
+impl VttCueWriter {
+    fn is_open(&self, tag: VttTag) -> bool {
+        self.open_stack[..self.open_len].contains(&Some(tag))
+    }
+
+    const fn want(&self, tag: VttTag) -> bool {
+        (self.want_mask & tag.bit()) != 0
+    }
+
+    const fn set_want(&mut self, tag: VttTag, on: bool) {
+        if on {
+            self.want_mask |= tag.bit();
+        } else {
+            self.want_mask &= !tag.bit();
+        }
+    }
+
+    fn close_unwanted(&mut self, out: &mut String) {
+        let mut idx = self.open_len;
+        while idx > 0 {
+            idx -= 1;
+            let Some(tag) = self.open_stack[idx] else {
+                continue;
+            };
+            if !self.want(tag) {
+                for j in (idx..self.open_len).rev() {
+                    if let Some(t) = self.open_stack[j] {
+                        out.push_str(t.close());
+                    }
+                }
+                let prev_len = self.open_len;
+                self.open_len = idx;
+                for j in (idx + 1)..prev_len {
+                    if let Some(t) = self.open_stack[j]
+                        && self.want(t)
+                        && self.open_len < self.open_stack.len()
+                    {
+                        out.push_str(t.open());
+                        self.open_stack[self.open_len] = Some(t);
+                        self.open_len += 1;
+                    }
                 }
             }
-            cur_line_has_non_ws = false;
-            let is_crlf = bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n';
-            i += if is_ass_break || is_crlf { 2 } else { 1 };
-            cur_line_start = out.len();
+        }
+    }
+
+    fn open_wanted(&mut self, out: &mut String) {
+        for tag in [VttTag::Bold, VttTag::Italic, VttTag::Underline] {
+            if self.want(tag) && !self.is_open(tag) && self.open_len < self.open_stack.len() {
+                out.push_str(tag.open());
+                self.open_stack[self.open_len] = Some(tag);
+                self.open_len += 1;
+            }
+        }
+    }
+
+    fn push_break(&mut self) {
+        if self.cur_line_has_content {
+            self.emitted_any_line = true;
+            self.pending_newline = true;
+        }
+        self.pending_ws.clear();
+        self.cur_line_has_content = false;
+    }
+
+    fn flush_line_prefix_and_open(&mut self, out: &mut String) {
+        if self.pending_newline && !self.cur_line_has_content {
+            if self.emitted_any_line {
+                out.push('\n');
+            }
+            self.pending_newline = false;
+        }
+        if !self.pending_ws.is_empty() {
+            out.push_str(&self.pending_ws);
+            self.pending_ws.clear();
+        }
+        self.close_unwanted(out);
+        self.open_wanted(out);
+        self.cur_line_has_content = true;
+    }
+
+    fn push_plain_segment(&mut self, seg: &str, out: &mut String) {
+        let mut cursor = 0usize;
+        while cursor < seg.len() {
+            let chunk = &seg[cursor..];
+            let next_break = chunk
+                .as_bytes()
+                .iter()
+                .position(|&b| b == b'\r' || b == b'\n');
+            let line = match next_break {
+                Some(rel) => &chunk[..rel],
+                None => chunk,
+            };
+            self.push_single_line_text(line, out);
+            let Some(rel) = next_break else {
+                break;
+            };
+            let br_idx = cursor + rel;
+            let bytes = seg.as_bytes();
+            let step = if bytes[br_idx] == b'\r' && bytes.get(br_idx + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+            self.push_break();
+            cursor = br_idx + step;
+        }
+    }
+
+    fn push_single_line_text(&mut self, s: &str, out: &mut String) {
+        if s.is_empty() {
+            return;
+        }
+        if self.cur_line_has_content {
+            self.close_unwanted(out);
+            self.open_wanted(out);
+            push_vtt_escaped(s, out);
+        } else {
+            let trimmed_start = s.trim_start();
+            let ws_len = s.len() - trimmed_start.len();
+            if trimmed_start.is_empty() {
+                self.pending_ws.push_str(s);
+                return;
+            }
+            if ws_len > 0 {
+                self.pending_ws.push_str(&s[..ws_len]);
+            }
+            self.flush_line_prefix_and_open(out);
+            push_vtt_escaped(trimmed_start, out);
+        }
+    }
+
+    fn close_all(&mut self, out: &mut String) {
+        self.want_mask = 0;
+        while self.open_len > 0 {
+            self.open_len -= 1;
+            if let Some(t) = self.open_stack[self.open_len] {
+                out.push_str(t.close());
+            }
+        }
+    }
+}
+
+#[inline]
+fn push_vtt_escaped(s: &str, out: &mut String) {
+    if !s.contains("-->") {
+        out.push_str(s);
+        return;
+    }
+    let mut rest = s;
+    while let Some(pos) = rest.find("-->") {
+        out.push_str(&rest[..pos]);
+        out.push_str("--&gt;");
+        rest = &rest[pos + 3..];
+    }
+    out.push_str(rest);
+}
+
+#[inline]
+const fn has_zero_byte_u64(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn has_vtt_special_bytes(bytes: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let hit = has_zero_byte_u64(w ^ (u64::from(b'{') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'\\') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'-') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'\n') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'\r') * LO));
+        if hit != 0 {
+            return true;
+        }
+    }
+    rem.iter()
+        .any(|&b| matches!(b, b'{' | b'\\' | b'-' | b'\n' | b'\r'))
+}
+
+/// Streams ASS cue text into `out` as valid `WebVTT` cue payload lines:
+/// converts `\b`/`\i`/`\u` into `<b>`/`<i>`/`<u>`, `\h` into `' '`, `\N`/`\n` into `\n`,
+/// drops `{=id}` extradata prefixes, unsupported ASS tags, and `\p>0` drawings, escapes `-->`
+/// as `--&gt;`, and collapses consecutive or leading/trailing empty lines.
+fn write_vtt_cue_text(text: &str, out: &mut String) {
+    let prefix_len = if text.starts_with("{=") {
+        ass_core::extradata::event_extradata_prefix_len(text)
+    } else {
+        0
+    };
+    let body = &text[prefix_len..];
+    if body.is_empty() {
+        return;
+    }
+    let bytes = body.as_bytes();
+    if !has_vtt_special_bytes(bytes) && (!bytes[0].is_ascii_whitespace() || !body.trim().is_empty())
+    {
+        out.push_str(body);
+        return;
+    }
+
+    let mut w = VttCueWriter::default();
+    let mut drawing_level = 0u32;
+    let mut i = 0usize;
+    let len = bytes.len();
+
+    while i < len {
+        if bytes[i] == b'{' {
+            let (next_i, _) = scan_override_block(body, i + 1, |item| {
+                let RawOverrideItem::Tag { name, raw_args } = item else {
+                    return;
+                };
+                let raw_arg = raw_args.trim();
+                match name {
+                    "b" => {
+                        let on = raw_arg == "1"
+                            || raw_arg.parse::<i32>().is_ok_and(|v| !(0..600).contains(&v));
+                        w.set_want(VttTag::Bold, on);
+                    }
+                    "i" => {
+                        w.set_want(VttTag::Italic, raw_arg.parse::<i32>().is_ok_and(|v| v != 0));
+                    }
+                    "u" => {
+                        w.set_want(
+                            VttTag::Underline,
+                            raw_arg.parse::<i32>().is_ok_and(|v| v != 0),
+                        );
+                    }
+                    "p" => {
+                        if raw_arg.is_empty() {
+                            drawing_level = 0;
+                        } else if let Ok(v) = raw_arg.parse::<i32>() {
+                            drawing_level = v.max(0).cast_unsigned();
+                        }
+                    }
+                    "r" => {
+                        drawing_level = 0;
+                        w.close_all(out);
+                    }
+                    _ => {}
+                }
+            });
+            w.close_unwanted(out);
+            i = next_i;
             continue;
         }
-
-        // Advance one full UTF-8 char.
-        let ch = text[i..].chars().next().unwrap_or(' ');
-        if pending_newline && !cur_line_has_non_ws && out.len() == cur_line_start {
-            // Defer inserting '\n' until we know this line has non-whitespace content.
-            if ch.is_whitespace() {
-                // Preserve leading spaces on a line only if non-whitespace follows.
-                if emitted_any_line {
-                    out.push('\n');
-                    pending_newline = false;
-                    cur_line_start = out.len() - 1;
-                }
-                out.push(ch);
-            } else {
-                if emitted_any_line {
-                    out.push('\n');
-                }
-                pending_newline = false;
-                cur_line_start = out.len();
-                cur_line_has_non_ws = true;
-                out.push(ch);
-            }
-        } else {
-            if !ch.is_whitespace() {
-                cur_line_has_non_ws = true;
-            }
-            out.push(ch);
+        if drawing_level > 0 {
+            let next_brace = bytes[i..].iter().position(|&b| b == b'{');
+            i = next_brace.map_or(len, |rel| i + rel);
+            continue;
         }
-        i += ch.len_utf8();
+        if bytes[i] == b'\\' && i + 1 < len {
+            match bytes[i + 1] {
+                b'N' | b'n' => {
+                    w.push_break();
+                    i += 2;
+                    continue;
+                }
+                b'h' => {
+                    w.push_single_line_text(" ", out);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let start = i;
+        i += 1;
+        while i < len {
+            let b = bytes[i];
+            if b == b'{' {
+                break;
+            }
+            if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+                break;
+            }
+            i += 1;
+        }
+        w.push_plain_segment(&body[start..i], out);
     }
 
-    if !cur_line_has_non_ws {
-        out.truncate(cur_line_start);
-    }
+    w.close_all(out);
 }
 
 /// Serializes `script` as a `WebVTT` (`.vtt`) string.
 #[must_use]
 pub fn write_vtt(script: &ScriptFile) -> String {
-    let mut out = String::from("WEBVTT\n\n");
+    let est_events = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    let mut out = String::with_capacity(est_events * 64 + 16);
+    out.push_str("WEBVTT\n\n");
     for ev in script.events() {
         if ev.kind() != ass_core::EventKind::Dialogue {
             continue;
@@ -297,6 +572,8 @@ mod tests {
             REGION_2\n00:00:05.000 --> 00:00:06.000\nThird cue\n";
         let (script, warnings) = parse_vtt(vtt);
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(!script.has_bom);
+        assert_eq!(script.line_ending, ass_core::LineEnding::Lf);
         let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts, vec!["First cue", "Second cue", "Third cue"]);
     }
@@ -333,7 +610,17 @@ mod tests {
             00:00:02.500 --> 00:00:04.500\r\n\
             Overlapping cue\r\n";
         let (script, warnings) = parse_vtt(vtt);
-        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected inverted cue warning: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("earlier than start"),
+            "unexpected warning: {warnings:?}"
+        );
+        assert!(script.has_bom);
+        assert_eq!(script.line_ending, ass_core::LineEnding::CrLf);
         let evs: Vec<&AssEvent> = script.events().collect();
         assert_eq!(evs.len(), 4);
         assert_eq!(evs[0].start().as_cs(), 125);
@@ -357,5 +644,33 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts, vec!["Valid cue"]);
+    }
+
+    #[test]
+    fn write_vtt_converts_ass_tags_strips_drawings_extradata_and_escapes_arrow() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{=1}{\an8\pos(100,200)\b1\i1\u1}Hi\hA-->B{\r}{\p1}m 0 0 l 10 10{\p0}".to_owned(),
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(300),
+            AssTime::from_cs(400),
+            r"{\i1}\N\NClean\N\N{\i0}".to_owned(),
+        ));
+        let vtt = write_vtt(&script);
+        assert!(
+            vtt.contains("00:00:01.000 --> 00:00:02.000\n<b><i><u>Hi A--&gt;B</u></i></b>\n\n"),
+            "{vtt:?}"
+        );
+        assert!(
+            vtt.contains("00:00:03.000 --> 00:00:04.000\n<i>Clean</i>\n\n"),
+            "{vtt:?}"
+        );
+        assert!(!vtt.contains("{=1}"));
+        assert!(!vtt.contains("\\an8"));
+        assert!(!vtt.contains("m 0 0"));
     }
 }

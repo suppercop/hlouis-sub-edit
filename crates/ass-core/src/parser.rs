@@ -3,8 +3,8 @@
 use crate::charset::{DetectedEncoding, decode_bytes_cow};
 use crate::model::{
     AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, EventsSection,
-    KeyValueEntry, KeyValueSection, LineEnding, RawSection, ScriptFile, Section, SmallStr,
-    StyleEntry, StylesSection,
+    HAS_EXTRADATA_PREFIX, KeyValueEntry, KeyValueSection, LineEnding, RawSection, ScriptFile,
+    Section, SmallStr, StyleEntry, StylesSection, extradata_prefix_flag,
 };
 use crate::time::AssTime;
 use crate::{ParseOutcome, ParseWarning};
@@ -87,6 +87,25 @@ fn has_cr(bytes: &[u8]) -> bool {
     rem_hit
 }
 
+fn maybe_section_header(raw_line: &str, current: Option<&Section>) -> Option<Section> {
+    let first_byte = raw_line.as_bytes().first().copied()?;
+    if first_byte != b'[' && !first_byte.is_ascii_whitespace() {
+        return None;
+    }
+    let trimmed = raw_line.trim();
+    // Inside `[Fonts]` / `[Graphics]`, ASS uuencoded payload uses ASCII 33..=96
+    // (`!`..`` ` ``) which includes `[` and `]` but never lowercase ASCII or spaces.
+    // Still recognize known section headers case-insensitively (e.g. `[EVENTS]`).
+    let in_uuencoded = matches!(current, Some(Section::Fonts(_) | Section::Graphics(_)));
+    let valid_header = trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && trimmed.len() >= 2
+        && (!in_uuencoded
+            || is_known_section_header(trimmed)
+            || trimmed.bytes().any(|b| b.is_ascii_lowercase() || b == b' '));
+    valid_header.then(|| start_section(raw_line, trimmed))
+}
+
 fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let (has_bom, body) = if strip_bom {
         match input.strip_prefix('\u{FEFF}') {
@@ -106,6 +125,8 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let mut current: Option<Section> = None;
     let mut mixed_endings: Option<Vec<LineEnding>> = None;
     let mut ev_default_fmt = true;
+    let mut ev_cols: Vec<EventCol> = Vec::new();
+    let mut style_cols: Vec<StyleCol> = Vec::new();
     let mut events_reserve_budget = (body.len() / 100).saturating_add(8);
     let mut id_batch = EventIdBatch::new();
 
@@ -120,33 +141,18 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
             }
         }
         let line_no = zero_idx + 1;
-        let maybe_header = raw_line
-            .as_bytes()
-            .first()
-            .is_some_and(|&b| b == b'[' || b.is_ascii_whitespace());
-        if maybe_header {
-            let trimmed = raw_line.trim();
-            // Inside `[Fonts]` / `[Graphics]`, ASS uuencoded payload uses ASCII 33..=96
-            // (`!`..`` ` ``) which includes `[` and `]` but never lowercase ASCII or spaces.
-            // Still recognize known section headers case-insensitively (e.g. `[EVENTS]`).
-            let in_uuencoded = matches!(current, Some(Section::Fonts(_) | Section::Graphics(_)));
-            let valid_header = trimmed.starts_with('[')
-                && trimmed.ends_with(']')
-                && trimmed.len() >= 2
-                && (!in_uuencoded
-                    || is_known_section_header(trimmed)
-                    || trimmed.bytes().any(|b| b.is_ascii_lowercase() || b == b' '));
-            if valid_header {
-                if let Some(sec) = current.take() {
-                    sections.push(sec);
-                }
-                let next_sec = start_section(raw_line, trimmed);
-                if matches!(next_sec, Section::Events(_)) {
-                    ev_default_fmt = true;
-                }
-                current = Some(next_sec);
-                continue;
+        if let Some(next_sec) = maybe_section_header(raw_line, current.as_ref()) {
+            if let Some(sec) = current.take() {
+                sections.push(sec);
             }
+            if matches!(next_sec, Section::Events(_)) {
+                ev_default_fmt = true;
+                ev_cols.clear();
+            } else if matches!(next_sec, Section::Styles(_)) {
+                style_cols.clear();
+            }
+            current = Some(next_sec);
+            continue;
         }
 
         if current.is_none() {
@@ -161,12 +167,16 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
                     line_no,
                     &mut warnings,
                     &mut ev_default_fmt,
+                    &mut ev_cols,
                     &mut events_reserve_budget,
                     &mut id_batch,
                     no_cr_in_file,
                 );
             }
-            Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings),
+            Some(Section::Styles(sec)) => {
+                parse_style_line(sec, raw_line, line_no, &mut warnings, &mut style_cols);
+            }
+            Some(sec) => push_section_line(sec, raw_line),
             None => {}
         }
     }
@@ -274,23 +284,17 @@ fn start_section(raw_header: &str, trimmed: &str) -> Section {
     }
 }
 
-fn push_section_line(
-    section: &mut Section,
-    raw_line: &str,
-    line_no: usize,
-    warnings: &mut Vec<ParseWarning>,
-) {
+fn push_section_line(section: &mut Section, raw_line: &str) {
     match section {
         Section::Preamble(lines) => lines.push(raw_line.to_owned()),
         Section::ScriptInfo(kv) | Section::AegisubGarbage(kv) => {
             kv.entries.push(parse_kv_entry(raw_line));
         }
-        Section::Styles(sec) => parse_style_line(sec, raw_line, line_no, warnings),
-        Section::Events(_) => {
-            unreachable!("Section::Events is dispatched directly in parse_ass_inner")
-        }
         Section::Fonts(raw) | Section::Graphics(raw) | Section::Unknown(raw) => {
             raw.lines.push(raw_line.to_owned());
+        }
+        Section::Styles(_) | Section::Events(_) => {
+            unreachable!("Section::Styles/Events are dispatched directly in parse_ass_inner")
         }
     }
 }
@@ -341,11 +345,160 @@ fn parse_format_columns(raw_line: &str) -> Option<Vec<String>> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StyleCol {
+    Name,
+    Fontname,
+    Fontsize,
+    PrimaryColour,
+    SecondaryColour,
+    OutlineColour,
+    BackColour,
+    Bold,
+    Italic,
+    Underline,
+    StrikeOut,
+    ScaleX,
+    ScaleY,
+    Spacing,
+    Angle,
+    BorderStyle,
+    Outline,
+    Shadow,
+    Alignment,
+    MarginL,
+    MarginR,
+    MarginV,
+    Encoding,
+    Unknown,
+}
+
+const DEFAULT_STYLE_COLS: [StyleCol; 23] = [
+    StyleCol::Name,
+    StyleCol::Fontname,
+    StyleCol::Fontsize,
+    StyleCol::PrimaryColour,
+    StyleCol::SecondaryColour,
+    StyleCol::OutlineColour,
+    StyleCol::BackColour,
+    StyleCol::Bold,
+    StyleCol::Italic,
+    StyleCol::Underline,
+    StyleCol::StrikeOut,
+    StyleCol::ScaleX,
+    StyleCol::ScaleY,
+    StyleCol::Spacing,
+    StyleCol::Angle,
+    StyleCol::BorderStyle,
+    StyleCol::Outline,
+    StyleCol::Shadow,
+    StyleCol::Alignment,
+    StyleCol::MarginL,
+    StyleCol::MarginR,
+    StyleCol::MarginV,
+    StyleCol::Encoding,
+];
+
+fn map_style_col(col_name: &str) -> StyleCol {
+    if col_name.eq_ignore_ascii_case("name") {
+        StyleCol::Name
+    } else if col_name.eq_ignore_ascii_case("fontname") {
+        StyleCol::Fontname
+    } else if col_name.eq_ignore_ascii_case("fontsize") {
+        StyleCol::Fontsize
+    } else if col_name.eq_ignore_ascii_case("primarycolour") {
+        StyleCol::PrimaryColour
+    } else if col_name.eq_ignore_ascii_case("secondarycolour") {
+        StyleCol::SecondaryColour
+    } else if col_name.eq_ignore_ascii_case("outlinecolour") {
+        StyleCol::OutlineColour
+    } else if col_name.eq_ignore_ascii_case("backcolour") {
+        StyleCol::BackColour
+    } else if col_name.eq_ignore_ascii_case("bold") {
+        StyleCol::Bold
+    } else if col_name.eq_ignore_ascii_case("italic") {
+        StyleCol::Italic
+    } else if col_name.eq_ignore_ascii_case("underline") {
+        StyleCol::Underline
+    } else if col_name.eq_ignore_ascii_case("strikeout") {
+        StyleCol::StrikeOut
+    } else if col_name.eq_ignore_ascii_case("scalex") {
+        StyleCol::ScaleX
+    } else if col_name.eq_ignore_ascii_case("scaley") {
+        StyleCol::ScaleY
+    } else if col_name.eq_ignore_ascii_case("spacing") {
+        StyleCol::Spacing
+    } else if col_name.eq_ignore_ascii_case("angle") {
+        StyleCol::Angle
+    } else if col_name.eq_ignore_ascii_case("borderstyle") {
+        StyleCol::BorderStyle
+    } else if col_name.eq_ignore_ascii_case("outline") {
+        StyleCol::Outline
+    } else if col_name.eq_ignore_ascii_case("shadow") {
+        StyleCol::Shadow
+    } else if col_name.eq_ignore_ascii_case("alignment") {
+        StyleCol::Alignment
+    } else if col_name.eq_ignore_ascii_case("marginl") {
+        StyleCol::MarginL
+    } else if col_name.eq_ignore_ascii_case("marginr") {
+        StyleCol::MarginR
+    } else if col_name.eq_ignore_ascii_case("marginv") {
+        StyleCol::MarginV
+    } else if col_name.eq_ignore_ascii_case("encoding") {
+        StyleCol::Encoding
+    } else {
+        StyleCol::Unknown
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EventCol {
+    Layer,
+    Start,
+    End,
+    Style,
+    Name,
+    MarginL,
+    MarginR,
+    MarginV,
+    Effect,
+    Text,
+    Unknown,
+}
+
+#[inline]
+fn map_event_col(col_name: &str) -> EventCol {
+    if col_name.eq_ignore_ascii_case("layer") {
+        EventCol::Layer
+    } else if col_name.eq_ignore_ascii_case("start") {
+        EventCol::Start
+    } else if col_name.eq_ignore_ascii_case("end") {
+        EventCol::End
+    } else if col_name.eq_ignore_ascii_case("style") {
+        EventCol::Style
+    } else if col_name.eq_ignore_ascii_case("name") || col_name.eq_ignore_ascii_case("actor") {
+        EventCol::Name
+    } else if col_name.eq_ignore_ascii_case("marginl") {
+        EventCol::MarginL
+    } else if col_name.eq_ignore_ascii_case("marginr") {
+        EventCol::MarginR
+    } else if col_name.eq_ignore_ascii_case("marginv") {
+        EventCol::MarginV
+    } else if col_name.eq_ignore_ascii_case("effect") {
+        EventCol::Effect
+    } else if col_name.eq_ignore_ascii_case("text") {
+        EventCol::Text
+    } else {
+        EventCol::Unknown
+    }
+}
+
 fn parse_style_line(
     sec: &mut StylesSection,
     raw_line: &str,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
+    style_cols: &mut Vec<StyleCol>,
 ) {
     if raw_line.is_empty() {
         sec.entries.push(StyleEntry::Blank);
@@ -361,6 +514,7 @@ fn parse_style_line(
         if !sec.entries.is_empty() {
             sec.pre_format_entries = std::mem::take(&mut sec.entries);
         }
+        *style_cols = cols.iter().map(|c| map_style_col(c)).collect();
         sec.format = cols;
         sec.raw_format_line = Some(raw_line.to_owned());
         return;
@@ -379,57 +533,69 @@ fn parse_style_line(
     }
 
     let payload = rest.strip_prefix(' ').unwrap_or(rest);
-    let col_count = sec.format.len().max(1);
-    let fields: Vec<&str> = payload.split(',').take(col_count).collect();
-    if fields.len() < sec.format.len() {
-        warnings.push(ParseWarning {
-            line: line_no,
-            message: format!(
-                "Style line has {} fields, expected {}",
-                fields.len(),
-                sec.format.len()
-            ),
-        });
-    }
-
+    let cols: &[StyleCol] = if style_cols.is_empty() {
+        &DEFAULT_STYLE_COLS
+    } else {
+        style_cols
+    };
     let mut style = AssStyle {
         raw_line: Some(raw_line.to_owned()),
         ..AssStyle::default()
     };
 
-    for (col_name, &raw_val) in sec.format.iter().zip(fields.iter()) {
+    let mut field_count = 0usize;
+    for (&col, raw_val) in cols.iter().zip(payload.split(',')) {
+        field_count += 1;
         let val = raw_val.trim();
-        apply_style_field(&mut style, col_name, raw_val, val, line_no, warnings);
+        apply_style_field_col(&mut style, col, raw_val, val, line_no, warnings);
+    }
+    if field_count < sec.format.len() {
+        warnings.push(ParseWarning {
+            line: line_no,
+            message: format!(
+                "Style line has {} fields, expected {}",
+                field_count,
+                sec.format.len()
+            ),
+        });
     }
 
     sec.entries.push(StyleEntry::Style(Box::new(style)));
 }
 
-fn apply_style_field(
+fn apply_style_field_col(
     style: &mut AssStyle,
-    col_name: &str,
+    col: StyleCol,
     raw_val: &str,
     val: &str,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
 ) {
-    match col_name.to_ascii_lowercase().as_str() {
-        "name" => raw_val.clone_into(&mut style.name),
-        "fontname" => raw_val.clone_into(&mut style.fontname),
-        "fontsize" => parse_f64_field(val, &mut style.fontsize, "Fontsize", line_no, warnings),
-        "primarycolour" => val.clone_into(&mut style.primary_colour),
-        "secondarycolour" => val.clone_into(&mut style.secondary_colour),
-        "outlinecolour" => val.clone_into(&mut style.outline_colour),
-        "backcolour" => val.clone_into(&mut style.back_colour),
-        "bold" => parse_i32_field(val, &mut style.bold, "Bold", line_no, warnings),
-        "italic" => parse_i32_field(val, &mut style.italic, "Italic", line_no, warnings),
-        "underline" => parse_i32_field(val, &mut style.underline, "Underline", line_no, warnings),
-        "strikeout" => parse_i32_field(val, &mut style.strike_out, "StrikeOut", line_no, warnings),
-        "scalex" => parse_f64_field(val, &mut style.scale_x, "ScaleX", line_no, warnings),
-        "scaley" => parse_f64_field(val, &mut style.scale_y, "ScaleY", line_no, warnings),
-        "spacing" => parse_f64_field(val, &mut style.spacing, "Spacing", line_no, warnings),
-        "angle" => parse_f64_field(val, &mut style.angle, "Angle", line_no, warnings),
-        "borderstyle" => {
+    match col {
+        StyleCol::Name => raw_val.clone_into(&mut style.name),
+        StyleCol::Fontname => raw_val.clone_into(&mut style.fontname),
+        StyleCol::Fontsize => {
+            parse_f64_field(val, &mut style.fontsize, "Fontsize", line_no, warnings);
+        }
+        StyleCol::PrimaryColour => val.clone_into(&mut style.primary_colour),
+        StyleCol::SecondaryColour => val.clone_into(&mut style.secondary_colour),
+        StyleCol::OutlineColour => val.clone_into(&mut style.outline_colour),
+        StyleCol::BackColour => val.clone_into(&mut style.back_colour),
+        StyleCol::Bold => parse_i32_field(val, &mut style.bold, "Bold", line_no, warnings),
+        StyleCol::Italic => parse_i32_field(val, &mut style.italic, "Italic", line_no, warnings),
+        StyleCol::Underline => {
+            parse_i32_field(val, &mut style.underline, "Underline", line_no, warnings);
+        }
+        StyleCol::StrikeOut => {
+            parse_i32_field(val, &mut style.strike_out, "StrikeOut", line_no, warnings);
+        }
+        StyleCol::ScaleX => parse_f64_field(val, &mut style.scale_x, "ScaleX", line_no, warnings),
+        StyleCol::ScaleY => parse_f64_field(val, &mut style.scale_y, "ScaleY", line_no, warnings),
+        StyleCol::Spacing => {
+            parse_f64_field(val, &mut style.spacing, "Spacing", line_no, warnings);
+        }
+        StyleCol::Angle => parse_f64_field(val, &mut style.angle, "Angle", line_no, warnings),
+        StyleCol::BorderStyle => {
             parse_i32_field(
                 val,
                 &mut style.border_style,
@@ -438,14 +604,26 @@ fn apply_style_field(
                 warnings,
             );
         }
-        "outline" => parse_f64_field(val, &mut style.outline, "Outline", line_no, warnings),
-        "shadow" => parse_f64_field(val, &mut style.shadow, "Shadow", line_no, warnings),
-        "alignment" => parse_i32_field(val, &mut style.alignment, "Alignment", line_no, warnings),
-        "marginl" => parse_i32_field(val, &mut style.margin_l, "MarginL", line_no, warnings),
-        "marginr" => parse_i32_field(val, &mut style.margin_r, "MarginR", line_no, warnings),
-        "marginv" => parse_i32_field(val, &mut style.margin_v, "MarginV", line_no, warnings),
-        "encoding" => parse_i32_field(val, &mut style.encoding, "Encoding", line_no, warnings),
-        _ => {}
+        StyleCol::Outline => {
+            parse_f64_field(val, &mut style.outline, "Outline", line_no, warnings);
+        }
+        StyleCol::Shadow => parse_f64_field(val, &mut style.shadow, "Shadow", line_no, warnings),
+        StyleCol::Alignment => {
+            parse_i32_field(val, &mut style.alignment, "Alignment", line_no, warnings);
+        }
+        StyleCol::MarginL => {
+            parse_i32_field(val, &mut style.margin_l, "MarginL", line_no, warnings);
+        }
+        StyleCol::MarginR => {
+            parse_i32_field(val, &mut style.margin_r, "MarginR", line_no, warnings);
+        }
+        StyleCol::MarginV => {
+            parse_i32_field(val, &mut style.margin_v, "MarginV", line_no, warnings);
+        }
+        StyleCol::Encoding => {
+            parse_i32_field(val, &mut style.encoding, "Encoding", line_no, warnings);
+        }
+        StyleCol::Unknown => {}
     }
 }
 
@@ -456,6 +634,7 @@ fn parse_event_line(
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
     default_fmt: &mut bool,
+    ev_cols: &mut Vec<EventCol>,
     events_reserve_budget: &mut usize,
     id_batch: &mut EventIdBatch,
     no_cr_in_file: bool,
@@ -480,6 +659,10 @@ fn parse_event_line(
             sec.move_entries_to_pre_format();
         }
         *default_fmt = is_default_event_format(&cols);
+        ev_cols.clear();
+        if !*default_fmt {
+            ev_cols.extend(cols.iter().map(|c| map_event_col(c)));
+        }
         sec.format = cols;
         sec.raw_format_line = Some(raw_line.to_owned());
         return;
@@ -529,6 +712,7 @@ fn parse_event_line(
         line_no,
         warnings,
         *default_fmt,
+        ev_cols,
         is_canonical,
         id_batch,
     );
@@ -544,6 +728,7 @@ fn parse_event_slow(
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
     default_fmt: bool,
+    ev_cols: &[EventCol],
     mut is_canonical: bool,
     id_batch: &mut EventIdBatch,
 ) -> AssEvent {
@@ -576,11 +761,11 @@ fn parse_event_slow(
         parse_default_event_fields(&mut event, payload, line_no, warnings, &mut is_canonical)
     } else {
         let mut count = 0usize;
-        for (col_name, raw_val) in sec.format.iter().zip(payload.splitn(col_count, ',')) {
+        for (&col, raw_val) in ev_cols.iter().zip(payload.splitn(col_count, ',')) {
             count += 1;
-            apply_event_field(
+            apply_event_field_col(
                 &mut event,
-                col_name,
+                col,
                 raw_val,
                 line_no,
                 warnings,
@@ -631,7 +816,7 @@ fn parse_canonical_event_fast(
         return None;
     }
     let rest = &payload[24..];
-    let clean_flags = if no_cr_in_file || !has_cr(rest.as_bytes()) {
+    let base_flags = if no_cr_in_file || !has_cr(rest.as_bytes()) {
         CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
     } else {
         0
@@ -639,6 +824,7 @@ fn parse_canonical_event_fast(
     let (f_style, rest) = rest.split_once(',')?;
     let (f_name, rest) = rest.split_once(',')?;
     let f_text = rest.strip_prefix("0,0,0,,")?;
+    let clean_flags = base_flags | extradata_prefix_flag(f_text);
 
     Some(AssEvent {
         stable_id: id_batch.alloc(),
@@ -731,6 +917,7 @@ fn parse_default_event_fields(
     );
     event.effect = SmallStr::from_str_slice(f[8]);
     f[9].clone_into(&mut event.text);
+    event.clean_flags |= extradata_prefix_flag(f[9]);
     10
 }
 
@@ -824,20 +1011,21 @@ fn parse_default_event_fields_partial(
     if let Some(raw_val) = it.next() {
         parsed_fields += 1;
         raw_val.clone_into(&mut event.text);
+        event.clean_flags |= extradata_prefix_flag(raw_val);
     }
     parsed_fields
 }
 
-fn apply_event_field(
+fn apply_event_field_col(
     event: &mut AssEvent,
-    col_name: &str,
+    col: EventCol,
     raw_val: &str,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
     is_canonical: &mut bool,
 ) {
-    match col_name.to_ascii_lowercase().as_str() {
-        "layer" => {
+    match col {
+        EventCol::Layer => {
             if let Ok(v) = raw_val.parse::<i32>() {
                 event.layer = v;
                 if !is_canonical_int(raw_val, v) {
@@ -854,7 +1042,7 @@ fn apply_event_field(
                 });
             }
         }
-        "start" => {
+        EventCol::Start => {
             parse_event_time(
                 raw_val,
                 &mut event.start,
@@ -864,7 +1052,7 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "end" => {
+        EventCol::End => {
             parse_event_time(
                 raw_val,
                 &mut event.end,
@@ -874,9 +1062,9 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "style" => event.style = SmallStr::from_str_slice(raw_val),
-        "name" | "actor" => event.name = SmallStr::from_str_slice(raw_val),
-        "marginl" => {
+        EventCol::Style => event.style = SmallStr::from_str_slice(raw_val),
+        EventCol::Name => event.name = SmallStr::from_str_slice(raw_val),
+        EventCol::MarginL => {
             parse_event_int(
                 raw_val,
                 &mut event.margin_l,
@@ -886,7 +1074,7 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "marginr" => {
+        EventCol::MarginR => {
             parse_event_int(
                 raw_val,
                 &mut event.margin_r,
@@ -896,7 +1084,7 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "marginv" => {
+        EventCol::MarginV => {
             parse_event_int(
                 raw_val,
                 &mut event.margin_v,
@@ -906,9 +1094,13 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "effect" => event.effect = SmallStr::from_str_slice(raw_val),
-        "text" => raw_val.clone_into(&mut event.text),
-        _ => {
+        EventCol::Effect => event.effect = SmallStr::from_str_slice(raw_val),
+        EventCol::Text => {
+            raw_val.clone_into(&mut event.text);
+            event.clean_flags =
+                (event.clean_flags & !HAS_EXTRADATA_PREFIX) | extradata_prefix_flag(raw_val);
+        }
+        EventCol::Unknown => {
             *is_canonical = false;
         }
     }
@@ -1030,5 +1222,41 @@ fn parse_f64_field(
             line: line_no,
             message: format!("invalid number for style `{name}`: `{val}`"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn custom_actor_and_reordered_format_columns_parse_correctly_at_scale() {
+        let mut raw = String::with_capacity(2_200_000);
+        raw.push_str(
+            "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Fontsize, Name, Fontname, Encoding\nStyle: 42,AltStyle,Consolas,128\n\n[Events]\nFormat: Layer, Start, End, Style, Actor, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        for i in 0..20_000u32 {
+            let start = AssTime::from_cs(i * 10);
+            let end = start.saturating_add_cs(8);
+            let _ = writeln!(
+                raw,
+                "Dialogue: 2,{start},{end},AltStyle,Alice,1,2,3,fx,Line #{i}"
+            );
+        }
+        let outcome = parse_ass(&raw);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let style = outcome.value.styles().next().expect("style parsed");
+        assert_eq!(style.name(), "AltStyle");
+        assert_eq!(style.fontname(), "Consolas");
+        assert!((style.fontsize - 42.0).abs() < f64::EPSILON);
+        assert_eq!(style.encoding, 128);
+        assert_eq!(outcome.value.events().count(), 20_000);
+        let ev0 = outcome.value.events().next().expect("ev0");
+        assert_eq!(ev0.layer, 2);
+        assert_eq!(ev0.style(), "AltStyle");
+        assert_eq!(ev0.name(), "Alice");
+        assert_eq!(ev0.effect(), "fx");
+        assert_eq!(ev0.text(), "Line #0");
     }
 }

@@ -609,13 +609,27 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         let ev_sec = merged.ensure_events_section_mut();
         for ev in ext.script.events() {
             let mut cloned = ev.clone();
+            let raw_style = ev.style();
             style_key_buf.clear();
-            style_key_buf.push_str(ev.style());
+            style_key_buf.push_str(raw_style);
             style_key_buf.make_ascii_lowercase();
-            let mapped_style = style_rename_map
-                .get(&style_key_buf)
-                .unwrap_or(&fallback_style);
-            cloned.set_style(mapped_style.clone());
+            if let Some(mapped) = style_rename_map.get(&style_key_buf) {
+                cloned.set_style(mapped.clone());
+            } else if let Some(stripped) = raw_style.strip_prefix('*') {
+                style_key_buf.clear();
+                style_key_buf.push_str(stripped);
+                style_key_buf.make_ascii_lowercase();
+                if let Some(mapped) = style_rename_map.get(&style_key_buf) {
+                    r_tag_buf.clear();
+                    r_tag_buf.push('*');
+                    r_tag_buf.push_str(mapped);
+                    cloned.set_style(r_tag_buf.as_str());
+                } else {
+                    cloned.set_style(fallback_style.clone());
+                }
+            } else {
+                cloned.set_style(fallback_style.clone());
+            }
             if rewrite_r_tags_in_text(
                 cloned.text(),
                 &style_rename_map,
@@ -658,9 +672,20 @@ fn rewrite_r_tags_in_text(
         let mut j = i + 1;
         while j < block_end {
             if bytes[j] == b'\\' && j + 1 < block_end && bytes[j + 1] == b'r' {
+                if bytes[j + 1..block_end].starts_with(b"rnd") {
+                    j += 4;
+                    continue;
+                }
                 let arg_start = j + 2;
                 let mut arg_end = arg_start;
+                let mut paren_depth: u32 = 0;
                 while arg_end < block_end && bytes[arg_end] != b'\\' {
+                    match bytes[arg_end] {
+                        b'(' => paren_depth = paren_depth.saturating_add(1),
+                        b')' if paren_depth == 0 => break,
+                        b')' => paren_depth -= 1,
+                        _ => {}
+                    }
                     arg_end += 1;
                 }
                 let raw_arg = &text[arg_start..arg_end];
@@ -674,6 +699,19 @@ fn rewrite_r_tags_in_text(
                         out.push_str(new_style);
                         copied_up_to = arg_end;
                         changed = true;
+                    } else if let Some(after_star) = trimmed.strip_prefix('*')
+                        && !after_star.is_empty()
+                    {
+                        key_buf.clear();
+                        key_buf.push_str(after_star);
+                        key_buf.make_ascii_lowercase();
+                        if let Some(new_style) = rename_map.get(key_buf) {
+                            let star_offset = raw_arg.len() - raw_arg.trim_start().len();
+                            out.push_str(&text[copied_up_to..=(arg_start + star_offset)]);
+                            out.push_str(new_style);
+                            copied_up_to = arg_end;
+                            changed = true;
+                        }
                     }
                 }
                 j = arg_end;
@@ -963,6 +1001,46 @@ fn srt_text_to_ass_into_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
     srt_text_to_ass_append_opts::<STRIP_WEBVTT, BARE_CLOSE>(input, out);
 }
 
+#[cold]
+#[inline(never)]
+fn push_lt_run_or_single(input: &str, bytes: &[u8], start: usize, out: &mut String) -> usize {
+    let len = bytes.len();
+    if start + 1 < len && bytes[start + 1] == b'<' {
+        let mut run_end = start + 2;
+        while run_end < len && bytes[run_end] == b'<' {
+            run_end += 1;
+        }
+        if run_end == len {
+            out.push_str(&input[start..len]);
+            return len;
+        }
+        out.push_str(&input[start..run_end - 1]);
+        return run_end - 1;
+    }
+    out.push('<');
+    start + 1
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn find_next_gt(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let fast_end = start.saturating_add(4).min(len);
+    let mut j = start;
+    while j < fast_end {
+        if bytes[j] == b'>' {
+            return j;
+        }
+        j += 1;
+    }
+    if j < len
+        && let Some(rel) = bytes[j..].iter().position(|&b| b == b'>')
+    {
+        return j + rel;
+    }
+    usize::MAX
+}
+
 #[inline]
 fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
     input: &str,
@@ -982,7 +1060,8 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
 
     let mut styles = StyleStack::default();
     let mut font_stack: Option<FontStack<'_>> = None;
-    let mut no_more_gt = false;
+    // Monotonic next-`>` cache (`usize::MAX` = no more `>` in `input`) keeps `<` handling O(N).
+    let mut cached_gt: usize = 0;
     let mut i = first;
 
     while i < len {
@@ -1003,30 +1082,25 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
                 i += 1;
             }
             b'<' => {
-                if !no_more_gt {
-                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
-                        let tag = &input[i + 1..i + 1 + rel_end];
-                        let trimmed = tag.trim_ascii();
-                        if emit_html_tag_as_ass::<BARE_CLOSE>(
-                            trimmed,
-                            &mut styles,
-                            &mut font_stack,
-                            out,
-                        ) {
-                            i += rel_end + 2;
-                            continue;
-                        }
-                        // Strip known `WebVTT` cue tags (`<c...>`, `</c>`, `<v ...>`, `</v>`, `<ruby>`, `<00:..>`).
-                        if STRIP_WEBVTT && is_webvtt_tag(trimmed) {
-                            i += rel_end + 2;
-                            continue;
-                        }
-                    } else {
-                        no_more_gt = true;
+                if cached_gt <= i {
+                    cached_gt = find_next_gt(bytes, i + 1);
+                }
+                if cached_gt != usize::MAX
+                    && let Some(sub) = input.get(i + 1..cached_gt)
+                {
+                    let trimmed = sub.trim_ascii();
+                    if emit_html_tag_as_ass::<BARE_CLOSE>(
+                        trimmed,
+                        &mut styles,
+                        &mut font_stack,
+                        out,
+                    ) || (STRIP_WEBVTT && is_webvtt_tag(trimmed))
+                    {
+                        i = cached_gt + 1;
+                        continue;
                     }
                 }
-                out.push('<');
-                i += 1;
+                i = push_lt_run_or_single(input, bytes, i, out);
             }
             b'{' => {
                 if let Some(rel_end) = bytes[i + 1..].iter().take(8).position(|&b| b == b'}') {
@@ -1736,5 +1810,114 @@ mod tests {
         let evs: Vec<&AssEvent> = merged.events().collect();
         assert_eq!(evs[0].style(), "Track1_Sign");
         assert_eq!(evs[0].text(), r"{\rTrack1_Sign\rnd10}Hi");
+    }
+
+    #[test]
+    fn merge_extracted_preserves_star_style_transform_r_and_never_matches_rnd_tags() {
+        let mut s1 = ScriptFile::new_default();
+        s1.styles_section_mut()
+            .expect("styles")
+            .get_style_mut(0)
+            .expect("default")
+            .set_name("Main");
+        let mut sign_st = ass_core::AssStyle::default();
+        sign_st.set_name("Sign");
+        s1.ensure_styles_section_mut().insert_style(1, sign_st);
+        // Include a decoy style named "nd5" / "ndx10" to prove `\rnd*` never matches `\r`.
+        let mut rnd_decoy_st = ass_core::AssStyle::default();
+        rnd_decoy_st.set_name("nd5");
+        s1.ensure_styles_section_mut().insert_style(2, rnd_decoy_st);
+        let mut axis_decoy_st = ass_core::AssStyle::default();
+        axis_decoy_st.set_name("ndx10");
+        s1.ensure_styles_section_mut()
+            .insert_style(3, axis_decoy_st);
+
+        let mut ev = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\t(\rSign)\t(0,100,\r*Sign)\rnd5\rndx10\rndy20\rndz30}Hi",
+        );
+        ev.set_style("*Sign");
+        s1.ensure_events_section_mut().push_event(ev);
+
+        let track = TrackInfo {
+            number: 1,
+            track_type: TrackType::Subtitle,
+            codec_id: "S_TEXT/ASS".to_owned(),
+            subtitle_codec: SubtitleCodec::Ass,
+            language: Some("eng".to_owned()),
+            language_bcp47: None,
+            name: None,
+            is_default: true,
+            is_forced: false,
+            codec_private: None,
+            encodings: Vec::new(),
+        };
+        let track2 = TrackInfo {
+            number: 2,
+            is_default: false,
+            ..track.clone()
+        };
+        let merged = merge_extracted(vec![
+            ExtractedTrack {
+                track,
+                script: s1,
+                event_count: 1,
+                warnings: Vec::new(),
+            },
+            ExtractedTrack {
+                track: track2,
+                script: ScriptFile::new_default(),
+                event_count: 0,
+                warnings: Vec::new(),
+            },
+        ]);
+        let out_ev = merged.events().next().expect("ev");
+        assert_eq!(out_ev.style(), "*Track1_Sign");
+        assert_eq!(
+            out_ev.text(),
+            r"{\t(\rTrack1_Sign)\t(0,100,\r*Track1_Sign)\rnd5\rndx10\rndy20\rndz30}Hi"
+        );
+    }
+
+    #[test]
+    fn srt_text_to_ass_repeated_unrecognized_lt_before_distant_gt_is_linear_time() {
+        let mut s = "<".repeat(200_000);
+        s.push('>');
+        let mut out = String::new();
+        srt_text_to_ass_into(&s, &mut out);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                srt_text_to_ass_into(&s, &mut out);
+                t0.elapsed().as_millis()
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 250 } else { 30 };
+        assert!(
+            min_ms < budget_ms,
+            "srt_text_to_ass_into min-of-3 took {min_ms}ms (expected < {budget_ms}ms)"
+        );
+        assert_eq!(out, s);
+
+        let mut spaced = "<x ".repeat(60_000);
+        spaced.push('>');
+        let min_spaced_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                srt_text_to_ass_into(&spaced, &mut out);
+                t0.elapsed().as_millis()
+            })
+            .min()
+            .unwrap_or_default();
+        assert!(
+            min_spaced_ms < budget_ms,
+            "srt_text_to_ass_into spaced `<x ` min-of-3 took {min_spaced_ms}ms (expected < {budget_ms}ms)"
+        );
+        assert_eq!(out, spaced);
+
+        srt_text_to_ass_into("<<<<b>bold</b><<<", &mut out);
+        assert_eq!(out, r"<<<{\b1}bold{\b0}<<<");
     }
 }

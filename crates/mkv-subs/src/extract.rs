@@ -266,7 +266,7 @@ fn extract_tracks_inner<R: Read + Seek, F: FnMut(&str, &SubtitleCodec, &mut Stri
     text_transform: Option<F>,
 ) -> Result<HashMap<u64, ExtractedTrack>, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let mut meta = read_metadata(&mut ebml, false)?;
+    let mut meta = read_metadata(&mut ebml, false, false)?;
     let selected = validate_selected_tracks(&mut meta, track_numbers)?;
     if selected.is_empty() {
         return Ok(HashMap::new());
@@ -380,6 +380,7 @@ fn scan_segment_clusters<R: Read + Seek>(
 ///
 /// # Errors
 /// Returns [`MkvError`] if the Matroska stream is malformed, cancelled, or fails I/O.
+#[allow(clippy::too_many_lines)]
 pub fn preview_track<R: Read + Seek>(
     reader: R,
     track_number: u64,
@@ -387,7 +388,7 @@ pub fn preview_track<R: Read + Seek>(
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractedTrack, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let mut meta = read_metadata(&mut ebml, false)?;
+    let mut meta = read_metadata(&mut ebml, true, true)?;
     let selected = validate_selected_tracks(&mut meta, &[track_number])?;
     let mut table = TrackPacketTable::new(selected, &meta.default_durations_ns);
     let limit = max_events.max(1);
@@ -400,19 +401,149 @@ pub fn preview_track<R: Read + Seek>(
             &meta.default_durations_ns,
         )?;
     }
-    let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
-    scan_segment_clusters(
-        &mut ebml,
-        scan_start,
-        meta.segment_end,
-        meta.timestamp_scale_ns,
-        total_len,
-        &mut table,
-        Some(limit),
-        None,
-        cancel,
-        &mut |_, _| {},
-    )?;
+
+    let mut visited_clusters = HashSet::new();
+    let mut used_cues = false;
+    let mut used_fallback = false;
+    let mut cue_warnings = Vec::new();
+
+    if let Some(cued_clusters) = meta.cue_clusters_by_track.get(&track_number) {
+        let first_cued_in_primary = cued_clusters
+            .iter()
+            .copied()
+            .find(|&pos| pos < meta.segment_end);
+
+        // If Cluster 0 precedes the first cued cluster, inspect it first so uncued earliest events
+        // in Cluster 0 are not skipped when Cues point only to later clusters.
+        if let (Some(first_pos), Some(first_cued)) = (meta.first_cluster_pos, first_cued_in_primary)
+            && first_pos < first_cued
+            && first_pos < meta.segment_end
+        {
+            ebml.seek_to(first_pos)?;
+            if let Some(hdr) = ebml.read_header(meta.segment_end)?
+                && hdr.id == id::CLUSTER
+            {
+                visited_clusters.insert(hdr.header_pos);
+                scan_cluster(
+                    &mut ebml,
+                    hdr.end_pos().map(|e| e.min(meta.segment_end)),
+                    meta.segment_end,
+                    meta.timestamp_scale_ns,
+                    &mut table,
+                    Some(limit),
+                    cancel,
+                )?;
+            }
+        }
+
+        for &cluster_pos in cued_clusters {
+            if is_cancelled(cancel) {
+                return Err(MkvError::Cancelled);
+            }
+            if table.all_reached(limit) {
+                break;
+            }
+            if visited_clusters.contains(&cluster_pos) {
+                continue;
+            }
+            if cluster_pos >= meta.segment_end {
+                cue_warnings.push(format!(
+                    "Cues offset {cluster_pos} exceeds segment end {}; falling back to sequential cluster scan",
+                    meta.segment_end
+                ));
+                break;
+            }
+            ebml.seek_to(cluster_pos)?;
+            match ebml.read_header(meta.segment_end) {
+                Ok(Some(hdr)) if hdr.id == id::CLUSTER => {
+                    let pkt_len_before = table.packets.first().map_or(0, Vec::len);
+                    let bytes_before = table.total_payload_bytes.first().copied().unwrap_or(0);
+                    let trunc_before = table.truncated_blocks.first().copied().unwrap_or(0);
+                    let neg_before = table.negative_ts_blocks.first().copied().unwrap_or(0);
+                    let ovf_before = table.overflow_ts_blocks.first().copied().unwrap_or(0);
+                    let global_trunc_before = table.global_truncated_blocks;
+
+                    match scan_cluster(
+                        &mut ebml,
+                        hdr.end_pos().map(|e| e.min(meta.segment_end)),
+                        meta.segment_end,
+                        meta.timestamp_scale_ns,
+                        &mut table,
+                        Some(limit),
+                        cancel,
+                    ) {
+                        Ok(()) => {
+                            used_cues = true;
+                            visited_clusters.insert(hdr.header_pos);
+                        }
+                        Err(MkvError::MalformedEbml(msg)) => {
+                            if let Some(pkts) = table.packets.first_mut() {
+                                pkts.truncate(pkt_len_before);
+                            }
+                            if let Some(b) = table.total_payload_bytes.first_mut() {
+                                *b = bytes_before;
+                            }
+                            if let Some(t) = table.truncated_blocks.first_mut() {
+                                *t = trunc_before;
+                            }
+                            if let Some(n) = table.negative_ts_blocks.first_mut() {
+                                *n = neg_before;
+                            }
+                            if let Some(o) = table.overflow_ts_blocks.first_mut() {
+                                *o = ovf_before;
+                            }
+                            table.global_truncated_blocks = global_trunc_before;
+                            cue_warnings.push(format!(
+                                "Cues cluster scan failed at offset {cluster_pos} ({msg}); falling back to sequential cluster scan"
+                            ));
+                            break;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(Some(hdr)) => {
+                    cue_warnings.push(format!(
+                        "Cues offset {cluster_pos} pointed to element 0x{:X} instead of Cluster; falling back to sequential cluster scan",
+                        hdr.id
+                    ));
+                    break;
+                }
+                Ok(None) => {
+                    cue_warnings.push(format!(
+                        "Cues offset {cluster_pos} reached end of segment; falling back to sequential cluster scan"
+                    ));
+                    break;
+                }
+                Err(MkvError::MalformedEbml(msg)) => {
+                    cue_warnings.push(format!(
+                        "Cues offset {cluster_pos} had malformed EBML ({msg}); falling back to sequential cluster scan"
+                    ));
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    if !table.all_reached(limit) {
+        if used_cues {
+            used_fallback = true;
+        }
+        let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
+        let skip_ref = (!visited_clusters.is_empty()).then_some(&visited_clusters);
+        scan_segment_clusters(
+            &mut ebml,
+            scan_start,
+            meta.segment_end,
+            meta.timestamp_scale_ns,
+            total_len,
+            &mut table,
+            Some(limit),
+            skip_ref,
+            cancel,
+            &mut |_, _| {},
+        )?;
+    }
 
     for seg in &meta.extra_segments {
         if table.all_reached(limit) {
@@ -439,12 +570,20 @@ pub fn preview_track<R: Read + Seek>(
     }
 
     if let Some(list) = table.packets.first_mut() {
+        if used_cues || used_fallback {
+            list.sort_by_key(|p| p.start_ns);
+        }
         list.truncate(limit);
     }
 
     let mut map = build_extracted_scripts(table, None::<fn(&str, &SubtitleCodec, &mut String)>)?;
-    map.remove(&track_number)
-        .ok_or(MkvError::TrackNotFound(track_number))
+    let mut extracted = map
+        .remove(&track_number)
+        .ok_or(MkvError::TrackNotFound(track_number))?;
+    if !cue_warnings.is_empty() {
+        extracted.warnings.extend(cue_warnings);
+    }
+    Ok(extracted)
 }
 
 fn validate_selected_tracks(
@@ -1228,6 +1367,18 @@ fn parse_codec_private_script(
     outcome.value
 }
 
+#[inline]
+fn strip_ascii_prefix_icase<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    if s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
+        s.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_ssa_codec_private(decoded_priv: &[u8], warnings: &mut Vec<String>) -> ScriptFile {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1344,15 +1495,15 @@ fn parse_ssa_codec_private(decoded_priv: &[u8], warnings: &mut Vec<String>) -> S
                 if trimmed.is_empty() || trimmed.starts_with(';') {
                     continue;
                 }
-                if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("Format:") {
-                    style_format = trimmed[7..]
+                if let Some(rest) = strip_ascii_prefix_icase(trimmed, b"Format:") {
+                    style_format = rest
                         .split(',')
                         .map(|s| s.trim().to_ascii_lowercase())
                         .collect();
                     continue;
                 }
-                if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("Style:") {
-                    let fields: Vec<&str> = trimmed[6..].split(',').map(str::trim).collect();
+                if let Some(rest) = strip_ascii_prefix_icase(trimmed, b"Style:") {
+                    let fields: Vec<&str> = rest.split(',').map(str::trim).collect();
                     let st = parse_ssa_style_fields(
                         &style_format,
                         &fields,
@@ -1367,18 +1518,18 @@ fn parse_ssa_codec_private(decoded_priv: &[u8], warnings: &mut Vec<String>) -> S
                 if trimmed.is_empty() || trimmed.starts_with(';') {
                     continue;
                 }
-                if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("Format:") {
-                    event_format = trimmed[7..]
+                if let Some(rest) = strip_ascii_prefix_icase(trimmed, b"Format:") {
+                    event_format = rest
                         .split(',')
                         .map(|s| s.trim().to_ascii_lowercase())
                         .collect();
                     continue;
                 }
                 let (is_comment, after_prefix) =
-                    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("Dialogue:") {
-                        (false, trimmed[9..].trim_start())
-                    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("Comment:") {
-                        (true, trimmed[8..].trim_start())
+                    if let Some(rest) = strip_ascii_prefix_icase(trimmed, b"Dialogue:") {
+                        (false, rest.trim_start())
+                    } else if let Some(rest) = strip_ascii_prefix_icase(trimmed, b"Comment:") {
+                        (true, rest.trim_start())
                     } else {
                         continue;
                     };
@@ -1436,11 +1587,7 @@ fn parse_ssa_event_fields(format: &[String], is_comment: bool, after_prefix: &st
         let t = val.trim();
         match col {
             "marked" => {
-                let layer_str = if t.len() >= 7 && t[..7].eq_ignore_ascii_case("marked=") {
-                    t[7..].trim()
-                } else {
-                    t
-                };
+                let layer_str = strip_ascii_prefix_icase(t, b"marked=").map_or(t, str::trim);
                 if let Ok(v) = layer_str.parse::<i32>() {
                     ev.set_layer(v);
                 }
@@ -2063,5 +2210,33 @@ mod tests {
         let script = build_ass_script(&info, &[], &packets, &mut warnings);
         let texts: Vec<_> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts, vec![r"hello\Nworld", r"malformed\Nlinehere"]);
+    }
+
+    #[test]
+    fn ssa_codec_private_handles_multibyte_utf8_at_prefix_slice_boundaries() {
+        // `Style:Đề,...` previously panicked at byte index 7 in `trimmed[..7].eq_ignore_ascii_case("Format:")`
+        // because `'Đ'` occupies bytes 6..8.
+        let ssa_priv = concat!(
+            "[Script Info]\nScriptType: v4.00\n\n",
+            "[V4 Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\n",
+            "Style:Đề,Arial,20,16777215,0,0,0,0,0,1,2,2,2,10,10,10,0,1\n",
+            "Style:音楽,Arial,20,16777215,0,0,0,0,0,1,2,2,2,10,10,10,0,1\n",
+            "Đề:ignored\n",
+            "[Events]\n",
+            "Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue:Marked=0,0:00:01.00,0:00:02.00,Đề,,0,0,0,,Line 1\n",
+            "Dialogue:Đề,0:00:02.00,0:00:03.00,Đề,,0,0,0,,Line 2\n",
+            "Comment:Đề,0:00:03.00,0:00:04.00,Đề,,0,0,0,,Commented\n",
+            "音楽:ignored\n",
+        );
+        let mut info = track(SubtitleCodec::Ssa);
+        info.codec_private = Some(ssa_priv.as_bytes().to_vec());
+        let packets = [pkt(0, b"1,Marked=\xC4\x90\xE1\xBB\x81,Default,,0,0,0,,Pkt")];
+        let mut warnings = Vec::new();
+        let script = build_ass_script(&info, &[], &packets, &mut warnings);
+        assert!(script.styles().any(|s| s.name() == "Đề"));
+        assert!(script.styles().any(|s| s.name() == "音楽"));
+        assert_eq!(script.events().count(), 4);
     }
 }

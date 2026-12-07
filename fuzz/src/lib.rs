@@ -20,7 +20,7 @@ use mkv_subs::{extract_tracks, list_tracks};
 use perf_metrics::parse_flat_ceilings_json;
 use project::{read_project_links, write_project_links};
 use settings::AppSettings;
-use spellcheck::{HunspellDict, convert_word, detect_language, extract_words, has_vietnamese_diacritics};
+use spellcheck::{HunspellDict, convert_word, extract_words, has_vietnamese_diacritics};
 use styles_catalog::StyleCatalog;
 use subtitle_formats::{OpenOptions, SubtitleFormat, WriteOptions, open_subtitle_bytes, write_subtitle_bytes};
 use syntax_highlight::{GridDisplayConfig, IncrementalTokenizer, format_grid_text_into, tokenize};
@@ -197,7 +197,6 @@ pub fn fuzz_spellcheck(data: &[u8]) {
         let _ = convert_word(w.text, spellcheck::ToneStyle::Traditional);
     }
     let _ = has_vietnamese_diacritics(&s);
-    let _ = detect_language(&s);
 }
 
 /// Fuzzes `perf-metrics` flat JSON ceiling parser.

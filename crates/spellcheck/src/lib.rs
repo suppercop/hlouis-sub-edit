@@ -151,22 +151,6 @@ const fn is_vietnamese_specific_char(ch: char) -> bool {
     )
 }
 
-/// Detects the primary language of a subtitle line (`"vi"` if Vietnamese diacritics are present,
-/// otherwise `"en"`).
-#[must_use]
-pub fn detect_language(ass_text: &str) -> &'static str {
-    if ass_text.is_ascii() {
-        return "en";
-    }
-    let mut is_vi = false;
-    tokenize::for_each_word(ass_text, |tok| {
-        if !is_vi && has_vietnamese_diacritics(tok.text) {
-            is_vi = true;
-        }
-    });
-    if is_vi { "vi" } else { "en" }
-}
-
 const fn is_vn_vowel(ch: char) -> bool {
     matches!(
         ch,
@@ -618,12 +602,6 @@ impl SpellChecker {
             .insert(lang.into().to_ascii_lowercase(), Arc::new(dict));
     }
 
-    /// Returns `true` if a dictionary for `lang` is loaded.
-    #[must_use]
-    pub fn has_dict(&self, lang: &str) -> bool {
-        self.dicts.contains_key(&lang.to_ascii_lowercase())
-    }
-
     /// Directory path most recently loaded via [`Self::load_user_dir`], if any.
     #[must_use]
     pub fn loaded_user_dir(&self) -> Option<&Path> {
@@ -634,7 +612,6 @@ impl SpellChecker {
     pub fn invalidate_user_dir_cache(&mut self) {
         self.loaded_user_dir = None;
     }
-
     /// Loads any `<name>.aff` + `<name>.dic` pairs found in `dir`, overriding or adding languages.
     ///
     /// Returns without re-reading disk when `dir` matches the already-loaded directory.
@@ -725,11 +702,6 @@ impl SpellChecker {
         for n in names {
             self.add_script_name(n.as_ref());
         }
-    }
-
-    /// Clears the per-file names list (call when opening a new script).
-    pub fn clear_script_names(&mut self) {
-        self.script_names.clear();
     }
 
     #[inline]

@@ -27,6 +27,8 @@ pub struct EventTimeChange {
 pub enum EditCommand {
     /// Insert an event at logical event index `index`.
     InsertEvent { index: usize, event: AssEvent },
+    /// Insert multiple events at sorted strictly-ascending resulting logical indices `(index, event)`.
+    InsertEvents(Vec<(usize, AssEvent)>),
     /// Delete an event at logical event index `index`.
     DeleteEvent { index: usize, event: AssEvent },
     /// Delete multiple events at sorted strictly-ascending logical indices `(index, event)`.
@@ -72,8 +74,91 @@ pub enum EditCommand {
         before_graphics: Option<RawSection>,
         after_graphics: Option<RawSection>,
     },
+    /// Atomically synchronize `_aegi_folddata` folds in `[Aegisub Extradata]` and event `{=<id>}` prefixes.
+    SyncFolds {
+        before: Vec<crate::extradata::FoldRange>,
+        after: Vec<crate::extradata::FoldRange>,
+    },
     /// Group multiple commands into a single undo/redo step.
     Batch(Vec<EditCommand>),
+}
+
+#[cold]
+#[inline(never)]
+fn set_text_preserving_extradata_slow(ev: &mut AssEvent, prefix_len: usize, text: &str) {
+    let text_prefix_len = if text.as_bytes().starts_with(b"{=") {
+        crate::extradata::event_extradata_prefix_len(text)
+    } else {
+        0
+    };
+    let cur = ev.text();
+    let cur_prefix = &cur[..prefix_len];
+    if cur_prefix.as_bytes() == &text.as_bytes()[..text_prefix_len] {
+        ev.set_text_str(text);
+        return;
+    }
+    let body = &text[text_prefix_len..];
+    let mut combined = String::with_capacity(prefix_len + body.len());
+    combined.push_str(cur_prefix);
+    combined.push_str(body);
+    ev.set_text(combined);
+}
+
+#[cold]
+#[inline(never)]
+fn set_text_preserving_extradata_slow_check(ev: &mut AssEvent, text: &str) {
+    let cur = ev.text();
+    let prefix_len = crate::extradata::event_extradata_prefix_len(cur);
+    if prefix_len > 0 {
+        set_text_preserving_extradata_slow(ev, prefix_len, text);
+    } else {
+        ev.set_text_str(text);
+    }
+}
+
+/// Sets `ev`'s text while preserving any live leading `{=<id>}` extradata prefix on `ev`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub fn set_event_text_preserving_extradata(ev: &mut AssEvent, text: &str) {
+    if (ev.clean_flags & crate::model::HAS_EXTRADATA_PREFIX) != 0 {
+        set_text_preserving_extradata_slow_check(ev, text);
+        return;
+    }
+    ev.set_text_str(text);
+}
+
+fn apply_modify_event(
+    script: &mut ScriptFile,
+    index: usize,
+    target: &AssEvent,
+) -> Result<(), AssError> {
+    let ev = script
+        .events_section_mut()
+        .and_then(|sec| sec.get_event_mut(index))
+        .ok_or(AssError::EventIndexOutOfRange(index))?;
+    if (ev.clean_flags & crate::model::HAS_EXTRADATA_PREFIX) != 0 {
+        let cur_text = ev.text();
+        let prefix_len = crate::extradata::event_extradata_prefix_len(cur_text);
+        if prefix_len > 0 {
+            let target_text = target.text();
+            let target_prefix_len = if target_text.as_bytes().starts_with(b"{=") {
+                crate::extradata::event_extradata_prefix_len(target_text)
+            } else {
+                0
+            };
+            if cur_text.as_bytes()[..prefix_len] != target_text.as_bytes()[..target_prefix_len] {
+                let body = &target_text[target_prefix_len..];
+                let mut combined = String::with_capacity(prefix_len + body.len());
+                combined.push_str(&cur_text[..prefix_len]);
+                combined.push_str(body);
+                ev.clone_from(target);
+                ev.set_text(combined);
+                return Ok(());
+            }
+        }
+    }
+    ev.clone_from(target);
+    Ok(())
 }
 
 #[inline(always)]
@@ -87,7 +172,41 @@ fn apply_modify_event_text(
         .events_section_mut()
         .and_then(|sec| sec.get_event_mut(index))
         .ok_or(AssError::EventIndexOutOfRange(index))?;
-    ev.set_text_str(text);
+    set_event_text_preserving_extradata(ev, text);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn set_event_text_with_known_extradata_slow(
+    ev: &mut AssEvent,
+    text: &str,
+    target_has_extradata: u8,
+) {
+    if (ev.clean_flags & crate::model::HAS_EXTRADATA_PREFIX) != 0 {
+        set_text_preserving_extradata_slow_check(ev, text);
+    } else if target_has_extradata != 0 {
+        ev.set_text_str_with_prefix_flag(text, crate::model::HAS_EXTRADATA_PREFIX);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn apply_modify_event_text_fast(
+    script: &mut ScriptFile,
+    index: usize,
+    text: &str,
+    target_has_extradata: u8,
+) -> Result<(), AssError> {
+    let ev = script
+        .events_section_mut()
+        .and_then(|sec| sec.get_event_mut(index))
+        .ok_or(AssError::EventIndexOutOfRange(index))?;
+    if ((ev.clean_flags & crate::model::HAS_EXTRADATA_PREFIX) | target_has_extradata) != 0 {
+        set_event_text_with_known_extradata_slow(ev, text, target_has_extradata);
+    } else {
+        ev.set_text_str_no_extradata(text);
+    }
     Ok(())
 }
 
@@ -132,6 +251,16 @@ impl EditCommand {
                 }
                 let sec = script.ensure_events_section_mut();
                 sec.insert_event(*index, event.clone());
+                script.line_endings = None;
+                Ok(())
+            }
+            Self::InsertEvents(items) => {
+                if items.is_empty() {
+                    return Ok(());
+                }
+                script
+                    .ensure_events_section_mut()
+                    .insert_events_sorted(items)?;
                 script.line_endings = None;
                 Ok(())
             }
@@ -181,14 +310,7 @@ impl EditCommand {
                     .ok_or(AssError::EventIndexOutOfRange(changes[0].index))?;
                 apply_time_changes(sec, changes, true)
             }
-            Self::ModifyEvent { index, after, .. } => {
-                let ev = script
-                    .events_section_mut()
-                    .and_then(|sec| sec.get_event_mut(*index))
-                    .ok_or(AssError::EventIndexOutOfRange(*index))?;
-                ev.clone_from(after);
-                Ok(())
-            }
+            Self::ModifyEvent { index, after, .. } => apply_modify_event(script, *index, after),
             Self::ModifyEventText { index, after, .. } => {
                 apply_modify_event_text(script, *index, after)
             }
@@ -236,6 +358,10 @@ impl EditCommand {
                 script.line_endings = None;
                 Ok(())
             }
+            Self::SyncFolds { after, .. } => {
+                crate::extradata::write_folds(script, after);
+                Ok(())
+            }
             Self::Batch(cmds) => {
                 let start = if matches!(cmds.first(), Some(Self::ModifyEventText { .. })) {
                     let done = apply_modify_text_batch(script, cmds, true)?;
@@ -266,6 +392,18 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::EventIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
+                Ok(())
+            }
+            Self::InsertEvents(items) => {
+                if items.is_empty() {
+                    return Ok(());
+                }
+                let indices: Vec<usize> = items.iter().map(|(i, _)| *i).collect();
+                let sec = script
+                    .events_section_mut()
+                    .ok_or(AssError::EventIndexOutOfRange(indices[0]))?;
+                sec.remove_events_by_sorted_indices(&indices)?;
                 script.line_endings = None;
                 Ok(())
             }
@@ -313,14 +451,7 @@ impl EditCommand {
                     .ok_or(AssError::EventIndexOutOfRange(changes[0].index))?;
                 apply_time_changes(sec, changes, false)
             }
-            Self::ModifyEvent { index, before, .. } => {
-                let ev = script
-                    .events_section_mut()
-                    .and_then(|sec| sec.get_event_mut(*index))
-                    .ok_or(AssError::EventIndexOutOfRange(*index))?;
-                ev.clone_from(before);
-                Ok(())
-            }
+            Self::ModifyEvent { index, before, .. } => apply_modify_event(script, *index, before),
             Self::ModifyEventText { index, before, .. } => {
                 apply_modify_event_text(script, *index, before)
             }
@@ -365,6 +496,10 @@ impl EditCommand {
                 script.line_endings = None;
                 Ok(())
             }
+            Self::SyncFolds { before, .. } => {
+                crate::extradata::write_folds(script, before);
+                Ok(())
+            }
             Self::Batch(cmds) => {
                 let rev_done = if matches!(cmds.last(), Some(Self::ModifyEventText { .. })) {
                     let done = apply_modify_text_batch(script, cmds, false)?;
@@ -388,7 +523,7 @@ impl EditCommand {
             Self::InsertEvent { event, .. } | Self::DeleteEvent { event, .. } => {
                 event_heap_bytes(event)
             }
-            Self::DeleteEvents(items) => {
+            Self::InsertEvents(items) | Self::DeleteEvents(items) => {
                 items.capacity() * std::mem::size_of::<(usize, AssEvent)>()
                     + items
                         .iter()
@@ -430,6 +565,10 @@ impl EditCommand {
                     + raw_section_heap_bytes(before_graphics.as_ref())
                     + raw_section_heap_bytes(after_graphics.as_ref())
             }
+            Self::SyncFolds { before, after } => {
+                (before.capacity() + after.capacity())
+                    * std::mem::size_of::<crate::extradata::FoldRange>()
+            }
             Self::Batch(cmds) => cmds.iter().map(Self::approx_bytes).sum(),
         };
         base.saturating_add(extra)
@@ -443,6 +582,137 @@ fn apply_attachment_sections(
 ) {
     replace_or_remove_raw_section(script, true, fonts);
     replace_or_remove_raw_section(script, false, graphics);
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn ass_uuencode_bytes(data: &[u8], out: &mut Vec<String>) {
+    if data.is_empty() {
+        return;
+    }
+    let total_chars = (data.len() * 4).div_ceil(3);
+    out.reserve(total_chars.div_ceil(80));
+    let mut line = String::with_capacity(80);
+    let push_byte = |b: u8, out: &mut Vec<String>, line: &mut String| {
+        if line.len() == 80 {
+            out.push(std::mem::replace(line, String::with_capacity(80)));
+        }
+        line.push(char::from(b + 33));
+    };
+
+    let (chunks, rem) = data.as_chunks::<3>();
+    for c in chunks {
+        let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        push_byte(((v >> 18) & 0x3F) as u8, out, &mut line);
+        push_byte(((v >> 12) & 0x3F) as u8, out, &mut line);
+        push_byte(((v >> 6) & 0x3F) as u8, out, &mut line);
+        push_byte((v & 0x3F) as u8, out, &mut line);
+    }
+    match rem.len() {
+        1 => {
+            let v = u32::from(rem[0]) << 16;
+            push_byte(((v >> 18) & 0x3F) as u8, out, &mut line);
+            push_byte(((v >> 12) & 0x3F) as u8, out, &mut line);
+        }
+        2 => {
+            let v = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            push_byte(((v >> 18) & 0x3F) as u8, out, &mut line);
+            push_byte(((v >> 12) & 0x3F) as u8, out, &mut line);
+            push_byte(((v >> 6) & 0x3F) as u8, out, &mut line);
+        }
+        _ => {}
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+}
+
+fn sanitize_font_attachment_name(filename: &str) -> String {
+    filename
+        .trim()
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
+fn strip_ascii_prefix_icase_local<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        .then(|| &s[prefix.len()..])
+}
+
+/// Coalesces multiple font attachments `(filename, raw_bytes)` into one atomic
+/// [`EditCommand::ReplaceAttachments`] against `script`'s current `[Fonts]` and `[Graphics]`
+/// sections, so attaching `K` fonts in a batch never drops the first `K - 1` fonts or clones
+/// `[Fonts]` `O(K^2)` times in undo history.
+#[must_use]
+pub fn build_attach_many_command<N, B>(script: &ScriptFile, fonts: &[(N, B)]) -> EditCommand
+where
+    N: AsRef<str>,
+    B: AsRef<[u8]>,
+{
+    let mut before_fonts: Option<RawSection> = None;
+    let mut before_graphics: Option<RawSection> = None;
+    for sec in &script.sections {
+        match sec {
+            Section::Fonts(r) => before_fonts = Some(r.clone()),
+            Section::Graphics(r) => before_graphics = Some(r.clone()),
+            _ => {}
+        }
+    }
+
+    let mut clean_fonts: Vec<(String, &[u8])> = Vec::with_capacity(fonts.len());
+    for (name, bytes) in fonts {
+        let clean = sanitize_font_attachment_name(name.as_ref());
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(pos) = clean_fonts.iter().position(|(n, _)| *n == clean) {
+            clean_fonts.remove(pos);
+        }
+        clean_fonts.push((clean, bytes.as_ref()));
+    }
+
+    if clean_fonts.is_empty() {
+        return EditCommand::ReplaceAttachments {
+            before_fonts: before_fonts.clone(),
+            after_fonts: before_fonts,
+            before_graphics: before_graphics.clone(),
+            after_graphics: before_graphics,
+        };
+    }
+
+    let mut raw = before_fonts.clone().unwrap_or_else(|| RawSection {
+        header: "[Fonts]".to_owned(),
+        lines: Vec::new(),
+    });
+    if !raw.lines.is_empty() {
+        let mut kept: Vec<String> = Vec::with_capacity(raw.lines.len());
+        let mut drop_block = false;
+        for line in raw.lines {
+            let trimmed = line.trim();
+            if let Some(rest) = strip_ascii_prefix_icase_local(trimmed, "fontname:") {
+                let existing_name = rest.trim();
+                drop_block = clean_fonts.iter().any(|(n, _)| n == existing_name);
+            }
+            if !drop_block {
+                kept.push(line);
+            }
+        }
+        raw.lines = kept;
+    }
+
+    for (name, bytes) in clean_fonts {
+        raw.lines.push(format!("fontname: {name}"));
+        ass_uuencode_bytes(bytes, &mut raw.lines);
+    }
+
+    EditCommand::ReplaceAttachments {
+        before_fonts,
+        after_fonts: Some(raw),
+        before_graphics: before_graphics.clone(),
+        after_graphics: before_graphics,
+    }
 }
 
 fn replace_or_remove_raw_section(
@@ -526,6 +796,13 @@ fn revert_batch_range(
     Ok(())
 }
 
+#[inline]
+fn script_has_extradata(script: &ScriptFile) -> bool {
+    script.sections.iter().any(|sec| {
+        matches!(sec, Section::Unknown(r) if r.header.eq_ignore_ascii_case(crate::extradata::EXTRADATA_HEADER))
+    })
+}
+
 /// Applies/reverts a contiguous prefix (or reverse suffix) of `ModifyEventText` commands in a
 /// single pass with zero `line_endings` churn, returning how many leading/trailing elements were
 /// processed before hitting a non-`ModifyEventText` command (or `cmds.len()` if uniform).
@@ -534,6 +811,7 @@ fn apply_modify_text_batch(
     cmds: &[EditCommand],
     forward: bool,
 ) -> Result<usize, AssError> {
+    let has_extradata = script_has_extradata(script);
     let Some(sec) = script.events_section_mut() else {
         let probe = if forward { cmds.first() } else { cmds.last() };
         let first_idx = match probe {
@@ -543,13 +821,29 @@ fn apply_modify_text_batch(
         return Err(AssError::EventIndexOutOfRange(first_idx));
     };
     if let Some(entries) = sec.entries_mut_dense() {
-        apply_modify_text_batch_dense(entries, cmds, forward)
+        if has_extradata {
+            apply_modify_text_batch_dense::<true>(entries, cmds, forward)
+        } else {
+            apply_modify_text_batch_dense::<false>(entries, cmds, forward)
+        }
+    } else if has_extradata {
+        apply_modify_text_batch_sparse::<true>(sec, cmds, forward)
     } else {
-        apply_modify_text_batch_sparse(sec, cmds, forward)
+        apply_modify_text_batch_sparse::<false>(sec, cmds, forward)
     }
 }
 
-fn apply_modify_text_batch_dense(
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn set_event_text_maybe_preserve<const PRESERVE_EXTRADATA: bool>(ev: &mut AssEvent, text: &str) {
+    if PRESERVE_EXTRADATA {
+        set_event_text_preserving_extradata(ev, text);
+    } else {
+        ev.set_text_str(text);
+    }
+}
+
+fn apply_modify_text_batch_dense<const PRESERVE_EXTRADATA: bool>(
     entries: &mut [EventEntry],
     cmds: &[EditCommand],
     forward: bool,
@@ -560,7 +854,7 @@ fn apply_modify_text_batch_dense(
                 return Ok(applied);
             };
             if let Some(EventEntry::Event(ev)) = entries.get_mut(*index) {
-                ev.set_text_str(after);
+                set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, after);
             } else {
                 for prev in cmds[..applied].iter().rev() {
                     if let EditCommand::ModifyEventText {
@@ -568,7 +862,7 @@ fn apply_modify_text_batch_dense(
                     } = prev
                         && let Some(EventEntry::Event(ev)) = entries.get_mut(*pi)
                     {
-                        ev.set_text_str(before);
+                        set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, before);
                     }
                 }
                 return Err(AssError::EventIndexOutOfRange(*index));
@@ -580,7 +874,7 @@ fn apply_modify_text_batch_dense(
                 return Ok(reverted);
             };
             if let Some(EventEntry::Event(ev)) = entries.get_mut(*index) {
-                ev.set_text_str(before);
+                set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, before);
             } else {
                 let start = cmds.len() - reverted;
                 for prev in &cmds[start..] {
@@ -589,7 +883,7 @@ fn apply_modify_text_batch_dense(
                     } = prev
                         && let Some(EventEntry::Event(ev)) = entries.get_mut(*pi)
                     {
-                        ev.set_text_str(after);
+                        set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, after);
                     }
                 }
                 return Err(AssError::EventIndexOutOfRange(*index));
@@ -601,7 +895,7 @@ fn apply_modify_text_batch_dense(
 
 #[cold]
 #[inline(never)]
-fn apply_modify_text_batch_sparse(
+fn apply_modify_text_batch_sparse<const PRESERVE_EXTRADATA: bool>(
     sec: &mut crate::model::EventsSection,
     cmds: &[EditCommand],
     forward: bool,
@@ -612,7 +906,7 @@ fn apply_modify_text_batch_sparse(
                 return Ok(applied);
             };
             if let Some(ev) = sec.get_event_mut(*index) {
-                ev.set_text_str(after);
+                set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, after);
             } else {
                 for prev in cmds[..applied].iter().rev() {
                     if let EditCommand::ModifyEventText {
@@ -620,7 +914,7 @@ fn apply_modify_text_batch_sparse(
                     } = prev
                         && let Some(ev) = sec.get_event_mut(*pi)
                     {
-                        ev.set_text_str(before);
+                        set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, before);
                     }
                 }
                 return Err(AssError::EventIndexOutOfRange(*index));
@@ -632,7 +926,7 @@ fn apply_modify_text_batch_sparse(
                 return Ok(reverted);
             };
             if let Some(ev) = sec.get_event_mut(*index) {
-                ev.set_text_str(before);
+                set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, before);
             } else {
                 let start = cmds.len() - reverted;
                 for prev in &cmds[start..] {
@@ -641,7 +935,7 @@ fn apply_modify_text_batch_sparse(
                     } = prev
                         && let Some(ev) = sec.get_event_mut(*pi)
                     {
-                        ev.set_text_str(after);
+                        set_event_text_maybe_preserve::<PRESERVE_EXTRADATA>(ev, after);
                     }
                 }
                 return Err(AssError::EventIndexOutOfRange(*index));
@@ -732,10 +1026,14 @@ fn style_heap_bytes(st: &AssStyle) -> usize {
         + st.raw_line.as_ref().map_or(0, String::capacity)
 }
 
+const ENTRY_BEFORE_EXTRADATA: u8 = 1 << 0;
+const ENTRY_AFTER_EXTRADATA: u8 = 1 << 1;
+
 #[derive(Debug, Clone)]
 struct HistoryEntry {
     cmd: EditCommand,
     bytes: usize,
+    text_prefix_flags: u8,
 }
 
 /// Bounded undo/redo stack with automatic text-edit coalescing.
@@ -827,26 +1125,34 @@ impl UndoHistory {
     /// # Errors
     /// Returns an [`AssError`] if [`EditCommand::apply`] fails on `script`.
     pub fn execute(&mut self, script: &mut ScriptFile, cmd: EditCommand) -> Result<(), AssError> {
-        let (is_text, bytes) = match &cmd {
+        let (is_text, bytes, prefix_flags) = match &cmd {
             EditCommand::ModifyEventText {
                 index,
                 before,
                 after,
             } => {
-                apply_modify_event_text(script, *index, after)?;
+                let prefix_flags = u8::from(before.as_bytes().starts_with(b"{="))
+                    | (u8::from(after.as_bytes().starts_with(b"{=")) << 1);
+                apply_modify_event_text_fast(
+                    script,
+                    *index,
+                    after,
+                    prefix_flags & ENTRY_AFTER_EXTRADATA,
+                )?;
                 (
                     true,
                     std::mem::size_of::<EditCommand>()
                         .saturating_add(before.capacity() + after.capacity()),
+                    prefix_flags,
                 )
             }
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, true)?;
-                (false, std::mem::size_of::<EditCommand>())
+                (false, std::mem::size_of::<EditCommand>(), 0)
             }
             _ => {
                 cmd.apply(script)?;
-                (false, cmd.approx_bytes())
+                (false, cmd.approx_bytes(), 0)
             }
         };
         self.clear_redo();
@@ -875,6 +1181,8 @@ impl UndoHistory {
             {
                 let old_bytes = last.bytes;
                 *prev_after = new_after;
+                last.text_prefix_flags = (last.text_prefix_flags & ENTRY_BEFORE_EXTRADATA)
+                    | (prefix_flags & ENTRY_AFTER_EXTRADATA);
                 let new_bytes = last.cmd.approx_bytes();
                 last.bytes = new_bytes;
                 self.used_bytes = self
@@ -889,7 +1197,11 @@ impl UndoHistory {
         }
 
         self.coalescing_open = is_text;
-        self.entries.push_back(HistoryEntry { cmd, bytes });
+        self.entries.push_back(HistoryEntry {
+            cmd,
+            bytes,
+            text_prefix_flags: prefix_flags,
+        });
         self.cursor = self.entries.len();
         self.used_bytes = self.used_bytes.saturating_add(bytes);
         if self.used_bytes > self.max_bytes {
@@ -908,9 +1220,15 @@ impl UndoHistory {
         if self.cursor == 0 {
             return Ok(false);
         }
-        match &self.entries[self.cursor - 1].cmd {
+        let entry = &self.entries[self.cursor - 1];
+        match &entry.cmd {
             EditCommand::ModifyEventText { index, before, .. } => {
-                apply_modify_event_text(script, *index, before)?;
+                apply_modify_event_text_fast(
+                    script,
+                    *index,
+                    before,
+                    entry.text_prefix_flags & ENTRY_BEFORE_EXTRADATA,
+                )?;
             }
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, false)?;
@@ -931,9 +1249,15 @@ impl UndoHistory {
         if self.cursor >= self.entries.len() {
             return Ok(false);
         }
-        match &self.entries[self.cursor].cmd {
+        let entry = &self.entries[self.cursor];
+        match &entry.cmd {
             EditCommand::ModifyEventText { index, after, .. } => {
-                apply_modify_event_text(script, *index, after)?;
+                apply_modify_event_text_fast(
+                    script,
+                    *index,
+                    after,
+                    entry.text_prefix_flags & ENTRY_AFTER_EXTRADATA,
+                )?;
             }
             EditCommand::ModifyEventTime(ch) => {
                 apply_single_time_change(script, *ch, true)?;
@@ -1634,5 +1958,468 @@ Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line C
         assert_eq!(script.events_section().expect("sec").event_count(), 2);
         assert_eq!(event_text(&script, 0), "Line A");
         assert_eq!(event_text(&script, 1), "Line B");
+    }
+
+    #[test]
+    fn undo_redo_preserves_fold_extradata_prefix_added_after_edit() {
+        let mut script = crate::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line A\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line B\n",
+        )
+        .value;
+        let mut history = UndoHistory::default();
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 0,
+                    before: "Line A".to_owned(),
+                    after: "Edited A".to_owned(),
+                },
+            )
+            .expect("edit");
+
+        // Add fold after the edit; event 0 now carries `{=1}` prefix while undo history does not.
+        crate::write_folds(
+            &mut script,
+            &[crate::FoldRange {
+                id: 1,
+                start: 0,
+                end: 1,
+                collapsed: false,
+            }],
+        );
+        assert_eq!(event_text(&script, 0), "{=1}Edited A");
+
+        assert!(history.undo(&mut script).expect("undo"));
+        assert_eq!(event_text(&script, 0), "{=1}Line A");
+        assert_eq!(crate::extract_folds(&script).len(), 1);
+
+        assert!(history.redo(&mut script).expect("redo"));
+        assert_eq!(event_text(&script, 0), "{=1}Edited A");
+        assert_eq!(crate::extract_folds(&script).len(), 1);
+
+        // Batch ModifyEventText undo/redo also preserves `{=1}`.
+        let mut batch_hist = UndoHistory::default();
+        batch_hist
+            .execute(
+                &mut script,
+                EditCommand::Batch(vec![EditCommand::ModifyEventText {
+                    index: 0,
+                    before: "Edited A".to_owned(),
+                    after: "Batched A".to_owned(),
+                }]),
+            )
+            .expect("batch");
+        assert_eq!(event_text(&script, 0), "{=1}Batched A");
+        assert!(batch_hist.undo(&mut script).expect("undo batch"));
+        assert_eq!(event_text(&script, 0), "{=1}Edited A");
+        assert!(batch_hist.redo(&mut script).expect("redo batch"));
+        assert_eq!(event_text(&script, 0), "{=1}Batched A");
+    }
+
+    #[test]
+    fn fold1_edit_fold2_undo_redo_and_modify_event_preserve_combined_extradata_prefix() {
+        let mut script = crate::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line A\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line B\n",
+        )
+        .value;
+
+        // Add fold 1 first so event 0 starts with `{=1}`.
+        let fold1 = crate::FoldRange {
+            id: 1,
+            start: 0,
+            end: 1,
+            collapsed: false,
+        };
+        crate::write_folds(&mut script, &[fold1]);
+        assert_eq!(event_text(&script, 0), "{=1}Line A");
+
+        let mut history = UndoHistory::default();
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 0,
+                    before: "{=1}Line A".to_owned(),
+                    after: "{=1}Edited A".to_owned(),
+                },
+            )
+            .expect("edit text with fold1");
+
+        // Now add fold 2 on event 0, producing `{=1=2}` prefix.
+        let fold2 = crate::FoldRange {
+            id: 2,
+            start: 0,
+            end: 1,
+            collapsed: true,
+        };
+        crate::write_folds(&mut script, &[fold1, fold2]);
+        assert_eq!(event_text(&script, 0), "{=1=3}Edited A");
+
+        // Undo/Redo of the earlier ModifyEventText (which recorded `{=1}`) must preserve `{=1=3}`!
+        assert!(history.undo(&mut script).expect("undo text"));
+        assert_eq!(event_text(&script, 0), "{=1=3}Line A");
+        assert!(history.redo(&mut script).expect("redo text"));
+        assert_eq!(event_text(&script, 0), "{=1=3}Edited A");
+
+        // EditCommand::ModifyEvent must also preserve live `{=id}` prefixes across Undo/Redo.
+        let mut mod_hist = UndoHistory::default();
+        let before_ev = script
+            .events_section()
+            .expect("sec")
+            .get_event(0)
+            .expect("ev")
+            .clone();
+        let mut after_ev = before_ev.clone();
+        after_ev.set_style("Sign");
+        after_ev.set_text("{=1=3}Sign A");
+        mod_hist
+            .execute(
+                &mut script,
+                EditCommand::ModifyEvent {
+                    index: 0,
+                    before: Box::new(before_ev),
+                    after: Box::new(after_ev),
+                },
+            )
+            .expect("modify event");
+        assert_eq!(event_text(&script, 0), "{=1=3}Sign A");
+
+        // Add fold 3 -> `{=1=3=5}Sign A`, then Undo/Redo ModifyEvent.
+        let fold3 = crate::FoldRange {
+            id: 3,
+            start: 0,
+            end: 1,
+            collapsed: false,
+        };
+        crate::write_folds(&mut script, &[fold1, fold2, fold3]);
+        assert_eq!(event_text(&script, 0), "{=1=3=5}Sign A");
+        assert!(mod_hist.undo(&mut script).expect("undo modify event"));
+        assert_eq!(event_text(&script, 0), "{=1=3=5}Edited A");
+        assert_eq!(
+            script
+                .events_section()
+                .expect("sec")
+                .get_event(0)
+                .expect("ev")
+                .style(),
+            "Default"
+        );
+        assert!(mod_hist.redo(&mut script).expect("redo modify event"));
+        assert_eq!(event_text(&script, 0), "{=1=3=5}Sign A");
+        assert_eq!(
+            script
+                .events_section()
+                .expect("sec")
+                .get_event(0)
+                .expect("ev")
+                .style(),
+            "Sign"
+        );
+        assert_eq!(crate::extract_folds(&script).len(), 3);
+    }
+
+    #[test]
+    fn build_attach_many_command_coalesces_multiple_fonts_and_undoes_cleanly() {
+        let mut script = ScriptFile::new_default();
+        let mut history = UndoHistory::default();
+
+        let fonts = vec![
+            ("Alpha.ttf".to_owned(), b"alpha-font-bytes".to_vec()),
+            ("Beta.ttf".to_owned(), b"beta-font-bytes-0123".to_vec()),
+            ("Gamma.ttf".to_owned(), b"gamma-font-bytes-456789".to_vec()),
+        ];
+        let cmd = build_attach_many_command(&script, &fonts);
+        assert!(matches!(cmd, EditCommand::ReplaceAttachments { .. }));
+        history.execute(&mut script, cmd).expect("attach 3 fonts");
+
+        let headers: Vec<&str> = script
+            .sections
+            .iter()
+            .find_map(|s| match s {
+                Section::Fonts(raw) => Some(
+                    raw.lines
+                        .iter()
+                        .filter(|l| l.starts_with("fontname: "))
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .expect("fonts section exists");
+        assert_eq!(
+            headers,
+            vec![
+                "fontname: Alpha.ttf",
+                "fontname: Beta.ttf",
+                "fontname: Gamma.ttf"
+            ]
+        );
+
+        // Attaching another font while updating Beta.ttf preserves Alpha/Gamma and keeps 1 Beta entry.
+        let cmd2 = build_attach_many_command(
+            &script,
+            &[("Beta.ttf", &b"beta-v2"[..]), ("Delta.otf", &b"delta"[..])],
+        );
+        history.execute(&mut script, cmd2).expect("attach batch 2");
+        let headers2: Vec<&str> = script
+            .sections
+            .iter()
+            .find_map(|s| match s {
+                Section::Fonts(raw) => Some(
+                    raw.lines
+                        .iter()
+                        .filter(|l| l.starts_with("fontname: "))
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .expect("fonts section exists");
+        assert_eq!(
+            headers2,
+            vec![
+                "fontname: Alpha.ttf",
+                "fontname: Gamma.ttf",
+                "fontname: Beta.ttf",
+                "fontname: Delta.otf",
+            ]
+        );
+
+        assert!(history.undo(&mut script).expect("undo batch 2"));
+        assert!(history.undo(&mut script).expect("undo batch 1"));
+        assert!(
+            !script
+                .sections
+                .iter()
+                .any(|s| matches!(s, Section::Fonts(_)))
+        );
+        assert!(history.redo(&mut script).expect("redo batch 1"));
+        assert!(
+            script
+                .sections
+                .iter()
+                .any(|s| matches!(s, Section::Fonts(_)))
+        );
+    }
+
+    #[test]
+    fn insert_events_batch_roundtrips_and_validates_indices() {
+        let mut script = crate::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n; top comment\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Orig 0\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Orig 1\n",
+        )
+        .value;
+        let mut history = UndoHistory::default();
+
+        let ins = vec![
+            (
+                1,
+                AssEvent::dialogue(AssTime::from_cs(120), AssTime::from_cs(150), "Inserted A"),
+            ),
+            (
+                3,
+                AssEvent::dialogue(AssTime::from_cs(220), AssTime::from_cs(250), "Inserted B"),
+            ),
+        ];
+        history
+            .execute(&mut script, EditCommand::InsertEvents(ins))
+            .expect("batch insert");
+        let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["Orig 0", "Inserted A", "Orig 1", "Inserted B"]);
+
+        assert!(history.undo(&mut script).expect("undo batch insert"));
+        let undone: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(undone, vec!["Orig 0", "Orig 1"]);
+
+        assert!(history.redo(&mut script).expect("redo batch insert"));
+        let redone: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(redone, vec!["Orig 0", "Inserted A", "Orig 1", "Inserted B"]);
+
+        // Out-of-order indices must error cleanly.
+        let bad = EditCommand::InsertEvents(vec![
+            (
+                2,
+                AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(10), "X"),
+            ),
+            (
+                1,
+                AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(10), "Y"),
+            ),
+        ]);
+        assert!(bad.apply(&mut script).is_err());
+    }
+
+    #[test]
+    fn has_extradata_prefix_flag_and_undo_redo_preservation() {
+        use crate::model::{HAS_EXTRADATA_PREFIX, extradata_prefix_flag};
+
+        let assert_flag_matches = |ev: &AssEvent| {
+            assert_eq!(
+                ev.clean_flags & HAS_EXTRADATA_PREFIX,
+                extradata_prefix_flag(ev.text()),
+                "stale HAS_EXTRADATA_PREFIX for text {:?}",
+                ev.text()
+            );
+        };
+
+        let mut ev = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "{=1}Hi");
+        assert_ne!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        assert_flag_matches(&ev);
+
+        ev.set_text("Plain");
+        assert_eq!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        ev.set_text("{=2}Again");
+        assert_ne!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        ev.set_text_str("Plain2");
+        assert_eq!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        ev.set_text_str("{=3}Fast");
+        assert_ne!(ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+
+        let cloned_style = ev.clone_with_edits(Some("Alt"), None);
+        assert_ne!(cloned_style.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        let cloned_plain = ev.clone_with_edits(None, Some("Cleared".to_string()));
+        assert_eq!(cloned_plain.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        let cloned_extra = ev.clone_with_edits(Some("Alt"), Some("{=4}New".to_string()));
+        assert_ne!(cloned_extra.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+
+        let fx_extra = AssEvent::dialogue_fx(
+            0,
+            AssTime::ZERO,
+            AssTime::from_cs(50),
+            "Default",
+            "",
+            0,
+            0,
+            0,
+            "{=5}Fx".to_string(),
+        );
+        assert_ne!(fx_extra.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        let fx_plain = AssEvent::dialogue_fx(
+            0,
+            AssTime::ZERO,
+            AssTime::from_cs(50),
+            "Default",
+            "",
+            0,
+            0,
+            0,
+            "Fx".to_string(),
+        );
+        assert_eq!(fx_plain.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+
+        // Parse canonical, default-format, and custom-format ASS, plus SRT.
+        let ass_src = "\
+[Script Info]
+Title: Test
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{=10}Canonical
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Plain
+";
+        let canon = crate::parse_ass(ass_src).value;
+        for event in canon.events() {
+            assert_flag_matches(event);
+        }
+        assert_ne!(
+            canon.events().next().expect("ev0").clean_flags & HAS_EXTRADATA_PREFIX,
+            0
+        );
+
+        let no_fmt = "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{=11}NoFmt\n";
+        let def_parsed = crate::parse_ass(no_fmt).value;
+        let def_ev = def_parsed.events().next().expect("no_fmt ev");
+        assert_ne!(def_ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        assert_flag_matches(def_ev);
+
+        let custom_fmt =
+            "[Events]\nFormat: Text, Start, End\nDialogue: {=12}Custom,0:00:00.00,0:00:01.00\n";
+        let cust_parsed = crate::parse_ass(custom_fmt).value;
+        let cust_ev = cust_parsed.events().next().expect("custom ev");
+        assert_ne!(cust_ev.clean_flags & HAS_EXTRADATA_PREFIX, 0);
+        assert_flag_matches(cust_ev);
+
+        let srt_src = "1\n00:00:00,000 --> 00:00:01,000\n{=13}SrtLine\n\n2\n00:00:01,000 --> 00:00:02,000\nPlainSrt\n";
+        let srt_parsed = crate::parse_srt(srt_src).value;
+        for event in srt_parsed.events() {
+            assert_flag_matches(event);
+        }
+    }
+
+    #[test]
+    fn undo_redo_preserves_extradata_via_prefix_flag() {
+        let ass_src = "\
+[Script Info]
+Title: Test
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{=10}Canonical
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Plain
+";
+        let mut script = crate::parse_ass(ass_src).value;
+        let mut history = UndoHistory::default();
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 0,
+                    before: "{=10}Canonical".to_string(),
+                    after: "Edited".to_string(),
+                },
+            )
+            .expect("edit extradata line");
+        assert_eq!(script.events().next().expect("ev0").text(), "{=10}Edited");
+        assert!(history.undo(&mut script).expect("undo"));
+        assert_eq!(
+            script.events().next().expect("ev0").text(),
+            "{=10}Canonical"
+        );
+        assert!(history.redo(&mut script).expect("redo"));
+        assert_eq!(script.events().next().expect("ev0").text(), "{=10}Edited");
+
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 1,
+                    before: "Plain".to_string(),
+                    after: "PlainEdited".to_string(),
+                },
+            )
+            .expect("edit plain line");
+        // Coalesced edit introduces `{=99}` onto an initially plain line, updating cached prefix flags.
+        history
+            .execute(
+                &mut script,
+                EditCommand::ModifyEventText {
+                    index: 1,
+                    before: "PlainEdited".to_string(),
+                    after: "{=99}Coalesced".to_string(),
+                },
+            )
+            .expect("coalesce extradata prefix");
+        let ev1 = script.events().nth(1).expect("ev1");
+        assert_eq!(ev1.text(), "{=99}Coalesced");
+        assert_ne!(ev1.clean_flags & crate::model::HAS_EXTRADATA_PREFIX, 0);
+        assert!(history.undo(&mut script).expect("undo coalesced"));
+        let ev1_undone = script.events().nth(1).expect("ev1 undone");
+        assert_eq!(ev1_undone.text(), "{=99}Plain");
+        assert_ne!(
+            ev1_undone.clean_flags & crate::model::HAS_EXTRADATA_PREFIX,
+            0
+        );
+        assert!(history.redo(&mut script).expect("redo coalesced"));
+        assert_eq!(
+            script.events().nth(1).expect("ev1 redone").text(),
+            "{=99}Coalesced"
+        );
+
+        // Keep EditCommand stack size bounded (`SyncFolds` should not bloat it beyond ~200B).
+        assert!(
+            std::mem::size_of::<EditCommand>() <= 256,
+            "EditCommand grew unexpectedly: {}",
+            std::mem::size_of::<EditCommand>()
+        );
     }
 }

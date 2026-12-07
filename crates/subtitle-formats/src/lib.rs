@@ -6,6 +6,7 @@
 pub mod ass;
 pub mod ebu_stl;
 pub mod encore;
+mod ext_encodings;
 pub mod microdvd;
 pub mod srt;
 pub mod ssa;
@@ -497,6 +498,9 @@ pub fn decode_subtitle_with_label<'a>(
     if let Some(decoded) = try_decode_unicode_family(bytes, trimmed) {
         return Ok(decoded);
     }
+    if let Some(extra) = ext_encodings::ExtraEncoding::from_label(trimmed) {
+        return Ok(ext_encodings::decode_extra(bytes, extra));
+    }
 
     let enc = resolve_encoding(trimmed)?;
     let (rest, has_bom) = if enc == UTF_8 {
@@ -603,13 +607,7 @@ pub fn open_subtitle_text(
             txt::open_txt_with_options(text, &txt_opts)?
         }
         SubtitleFormat::Ttxt => ttxt::open_ttxt(text)?,
-        SubtitleFormat::WebVtt => {
-            let (s, mut w) = vtt::parse_vtt(text);
-            if s.events_section().is_none_or(|e| e.event_count() == 0) {
-                w.push("WebVTT file contains 0 subtitle cues".to_owned());
-            }
-            (s, w)
-        }
+        SubtitleFormat::WebVtt => vtt::parse_vtt(text),
         SubtitleFormat::EbuStl | SubtitleFormat::Encore | SubtitleFormat::TranStation => {
             return Err(SubtitleFormatError::UnsupportedFormat(
                 format.extension().to_owned(),
@@ -654,6 +652,7 @@ enum TargetWriteEncoding {
     Utf32Le,
     Utf32Be,
     Viscii,
+    Extra(ext_encodings::ExtraEncoding),
 }
 
 fn resolve_write_encoding(label: &str) -> Result<TargetWriteEncoding, SubtitleFormatError> {
@@ -670,7 +669,21 @@ fn resolve_write_encoding(label: &str) -> Result<TargetWriteEncoding, SubtitleFo
     if trimmed.eq_ignore_ascii_case("VISCII") {
         return Ok(TargetWriteEncoding::Viscii);
     }
+    if let Some(extra) = ext_encodings::ExtraEncoding::from_label(trimmed) {
+        return Ok(TargetWriteEncoding::Extra(extra));
+    }
     resolve_encoding(trimmed).map(TargetWriteEncoding::Whatwg)
+}
+
+/// Returns `true` when `label` can be resolved by both [`decode_subtitle_with_label`] and
+/// [`write_subtitle_bytes`].
+#[must_use]
+pub fn is_encoding_supported(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.eq_ignore_ascii_case("UTF-16") || trimmed.eq_ignore_ascii_case("UTF-32") {
+        return true;
+    }
+    resolve_write_encoding(trimmed).is_ok()
 }
 
 fn encode_viscii(text: &str, allow_lossy: bool) -> Result<Vec<u8>, SubtitleFormatError> {
@@ -740,6 +753,10 @@ fn write_subtitle_bytes_inner(
         TargetWriteEncoding::Viscii => {
             let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
             encode_viscii(stripped, allow_lossy)
+        }
+        TargetWriteEncoding::Extra(extra) => {
+            let stripped = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+            ext_encodings::encode_extra(stripped, extra, allow_lossy)
         }
         TargetWriteEncoding::Whatwg(enc) => {
             if enc == UTF_8 {
@@ -978,6 +995,80 @@ fn compose_vn_tones(text: &str) -> String {
 }
 
 #[inline]
+pub(crate) fn strip_bom_and_detect_line_ending(text: &str) -> (bool, ass_core::LineEnding, &str) {
+    let (has_bom, body) = match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let line_ending = match body.find('\n') {
+        Some(pos) if pos > 0 && body.as_bytes()[pos - 1] == b'\r' => ass_core::LineEnding::CrLf,
+        _ => ass_core::LineEnding::Lf,
+    };
+    (has_bom, line_ending, body)
+}
+
+/// Zero-allocation line iterator splitting on `\r\n`, `\n`, and standalone Mac `\r`.
+///
+/// Fast-paths LF-only inputs directly to `str::lines()` (SIMD `memchr`) and falls back to
+/// `\r`-aware scanning only when `\r` is present in the text.
+pub(crate) fn split_lines_any(text: &str) -> impl Iterator<Item = &str> {
+    enum SplitLinesAny<'a> {
+        Lf(std::str::Lines<'a>),
+        WithCr(&'a str),
+    }
+    impl<'a> Iterator for SplitLinesAny<'a> {
+        type Item = &'a str;
+
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            match self {
+                Self::Lf(it) => it.next(),
+                Self::WithCr(rest) => {
+                    if rest.is_empty() {
+                        return None;
+                    }
+                    let bytes = rest.as_bytes();
+                    let mut i = 0usize;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\r' => {
+                                let line = &rest[..i];
+                                let mut end = i + 1;
+                                let mut cr_end = end;
+                                while cr_end < bytes.len() && bytes[cr_end] == b'\r' {
+                                    cr_end += 1;
+                                }
+                                // Treat `\r+\n` (including legacy double-CR `\r\r\n`) as a single newline,
+                                // while preserving `\r\r` without trailing `\n` as two Mac CR breaks.
+                                if cr_end < bytes.len() && bytes[cr_end] == b'\n' {
+                                    end = cr_end + 1;
+                                }
+                                *rest = &rest[end..];
+                                return Some(line);
+                            }
+                            b'\n' => {
+                                let line = &rest[..i];
+                                *rest = &rest[i + 1..];
+                                return Some(line);
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                    let line = *rest;
+                    *rest = "";
+                    Some(line)
+                }
+            }
+        }
+    }
+    if text.contains('\r') {
+        SplitLinesAny::WithCr(text)
+    } else {
+        SplitLinesAny::Lf(text.lines())
+    }
+}
+
+#[inline]
 fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
     bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
@@ -985,7 +1076,57 @@ fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::SubtitleFormat;
+    use crate::microdvd::open_microdvd;
+    use crate::ttxt::open_ttxt;
+    use crate::txt::{TxtImportOptions, open_txt_with_options};
+    use crate::vtt::{parse_vtt, parse_vtt_bytes};
+    use ass_core::LineEnding;
     use std::path::Path;
+
+    #[test]
+    fn direct_parsers_detect_bom_and_line_ending_and_vtt_warnings() {
+        let (vtt_lf, vtt_warn) = parse_vtt("WEBVTT\n\n00:05.000 --> 00:02.000\nInverted\n");
+        assert!(!vtt_lf.has_bom);
+        assert_eq!(vtt_lf.line_ending, LineEnding::Lf);
+        assert!(vtt_warn.iter().any(|w| w.contains("earlier than start")));
+
+        let (vtt_empty, empty_warn) = parse_vtt("WEBVTT\n\n");
+        assert!(!vtt_empty.has_bom);
+        assert_eq!(vtt_empty.line_ending, LineEnding::Lf);
+        assert!(empty_warn.iter().any(|w| w.contains("0 subtitle cues")));
+
+        let (vtt_bom, _) =
+            parse_vtt_bytes(b"\xEF\xBB\xBFWEBVTT\r\n\r\n00:01.000 --> 00:02.000\r\nHi\r\n");
+        assert!(vtt_bom.has_bom);
+        assert_eq!(vtt_bom.line_ending, LineEnding::CrLf);
+
+        let (mdvd_lf, _) = open_microdvd("{0}{25}Hello\n", Some(25.0)).expect("microdvd lf");
+        assert!(!mdvd_lf.has_bom);
+        assert_eq!(mdvd_lf.line_ending, LineEnding::Lf);
+        let (mdvd_bom, _) =
+            open_microdvd("\u{FEFF}{0}{25}Hello\r\n", Some(25.0)).expect("microdvd bom");
+        assert!(mdvd_bom.has_bom);
+        assert_eq!(mdvd_bom.line_ending, LineEnding::CrLf);
+
+        let ttxt_xml = "<TextStream version=\"1.1\"><TextSample sampleTime=\"00:00:01.000\">Hi</TextSample></TextStream>\n";
+        let (ttxt_lf, _) = open_ttxt(ttxt_xml).expect("ttxt lf");
+        assert!(!ttxt_lf.has_bom);
+        assert_eq!(ttxt_lf.line_ending, LineEnding::Lf);
+        let (ttxt_bom, _) =
+            open_ttxt(&format!("\u{FEFF}{}", ttxt_xml.replace('\n', "\r\n"))).expect("ttxt bom");
+        assert!(ttxt_bom.has_bom);
+        assert_eq!(ttxt_bom.line_ending, LineEnding::CrLf);
+
+        let (plain_lf, _) =
+            open_txt_with_options("Line one\n", &TxtImportOptions::default()).expect("txt lf");
+        assert!(!plain_lf.has_bom);
+        assert_eq!(plain_lf.line_ending, LineEnding::Lf);
+        let (plain_bom, _) =
+            open_txt_with_options("\u{FEFF}Line one\r\n", &TxtImportOptions::default())
+                .expect("txt bom");
+        assert!(plain_bom.has_bom);
+        assert_eq!(plain_bom.line_ending, LineEnding::CrLf);
+    }
 
     #[test]
     fn from_path_handles_multibyte_utf8_and_compound_suffixes() {
@@ -1013,5 +1154,175 @@ mod tests {
             SubtitleFormat::from_path(Path::new("Tiếng Việt.transtation.txt")),
             Some(SubtitleFormat::TranStation)
         );
+    }
+
+    #[test]
+    fn mac_cr_only_line_endings_parse_across_all_five_text_readers() {
+        let srt = "1\r00:00:01,000 --> 00:00:02,000\rLine A\rLine B\r\r2\r00:00:03,000 --> 00:00:04,000\rSecond\r";
+        let (srt_s, _) = crate::srt::open_srt(srt).expect("srt mac cr");
+        assert_eq!(srt_s.events().count(), 2);
+
+        let vtt =
+            "WEBVTT\r\r00:01.000 --> 00:02.000\rFirst VTT\r\r00:03.000 --> 00:04.000\rSecond VTT\r";
+        let (vtt_s, vtt_w) = parse_vtt(vtt);
+        assert!(vtt_w.is_empty(), "{vtt_w:?}");
+        assert_eq!(vtt_s.events().count(), 2);
+
+        let ssa = "[Script Info]\rScriptType: v4.00\r\r[V4 Styles]\rFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\rStyle: Default,Arial,20,65535,65535,0,0,0,0,1,2,0,2,10,10,10,0,1\r\r[Events]\rFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\rDialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello CR\rDialogue: Marked=0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Second CR\r";
+        let (ssa_s, ssa_w) = crate::ssa::open_ssa(ssa).expect("ssa mac cr");
+        assert!(ssa_w.is_empty(), "{ssa_w:?}");
+        assert_eq!(ssa_s.events().count(), 2);
+
+        let mdvd = "{1}{1}25.000\r{0}{25}One\r{25}{50}Two\r";
+        let (mdvd_s, mdvd_w) = open_microdvd(mdvd, None).expect("microdvd mac cr");
+        assert!(mdvd_w.is_empty(), "{mdvd_w:?}");
+        assert_eq!(mdvd_s.events().count(), 2);
+
+        let txt = "Alice: Hello\rBob: World\r";
+        let (txt_s, _) = open_txt_with_options(txt, &TxtImportOptions::default()).expect("txt cr");
+        assert_eq!(txt_s.events().count(), 2);
+    }
+
+    const ALL_58_ENCODINGS: [&str; 58] = [
+        "Local",
+        "UTF-8",
+        "UTF-16",
+        "UTF-16BE",
+        "UTF-16LE",
+        "UTF-32",
+        "UTF-32BE",
+        "UTF-32LE",
+        "UTF-7",
+        "IBM864",
+        "ISO-8859-6",
+        "windows-1256",
+        "ISO-8859-13",
+        "ISO-8859-4",
+        "windows-1257",
+        "ISO-8859-14",
+        "IBM852",
+        "ISO-8859-2",
+        "windows-1250",
+        "GB18030",
+        "GB2312",
+        "GBK",
+        "ISO-2022-CN",
+        "Big5",
+        "Big5-HKSCS",
+        "IBM866",
+        "IBM855",
+        "ISO-8859-5",
+        "KOI8-R",
+        "KOI8-U",
+        "windows-1251",
+        "ISO-8859-7",
+        "windows-1253",
+        "IBM862",
+        "ISO-8859-8-I",
+        "windows-1255",
+        "EUC-JP",
+        "ISO-2022-JP",
+        "Shift_JIS",
+        "EUC-KR",
+        "ISO-2022-KR",
+        "JOHAB",
+        "UHC",
+        "ISO-8859-10",
+        "ISO-8859-16",
+        "ISO-8859-3",
+        "ISO-8859-11",
+        "TIS-620",
+        "windows-874",
+        "IBM857",
+        "ISO-8859-9",
+        "windows-1254",
+        "VISCII",
+        "windows-1258",
+        "IBM850",
+        "ISO-8859-1",
+        "ISO-8859-15",
+        "windows-1252",
+    ];
+
+    #[test]
+    fn all_aegisub_58_encoding_labels_decode_and_encode_cleanly() {
+        let mut script = crate::ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::ZERO,
+                ass_core::AssTime::from_cs(100),
+                "Hello Subtitle",
+            ));
+
+        for label in ALL_58_ENCODINGS {
+            assert!(
+                super::is_encoding_supported(label),
+                "missing support for {label}"
+            );
+            let hello_bytes: &[u8] = if label.eq_ignore_ascii_case("UTF-16")
+                || label.eq_ignore_ascii_case("UTF-16LE")
+            {
+                b"H\0e\0l\0l\0o\0"
+            } else if label.eq_ignore_ascii_case("UTF-16BE") {
+                b"\0H\0e\0l\0l\0o"
+            } else if label.eq_ignore_ascii_case("UTF-32") || label.eq_ignore_ascii_case("UTF-32LE")
+            {
+                b"H\0\0\0e\0\0\0l\0\0\0l\0\0\0o\0\0\0"
+            } else if label.eq_ignore_ascii_case("UTF-32BE") {
+                b"\0\0\0H\0\0\0e\0\0\0l\0\0\0l\0\0\0o"
+            } else {
+                b"Hello"
+            };
+            let (dec, _, _, warn) =
+                crate::decode_subtitle_with_label(hello_bytes, label).expect(label);
+            assert_eq!(dec, "Hello", "label={label}");
+            assert!(warn.is_none(), "label={label}, warn={warn:?}");
+            let bytes = crate::write_subtitle_bytes(
+                &script,
+                SubtitleFormat::Srt,
+                &crate::WriteOptions {
+                    encoding: label.to_owned(),
+                    ..Default::default()
+                },
+            )
+            .expect(label);
+            let (rt, _, _, _) = crate::decode_subtitle_with_label(&bytes, label).expect(label);
+            assert!(rt.contains("Hello Subtitle"), "label={label}");
+        }
+
+        // Roundtrip representative native scripts for the 10 extended encodings.
+        for (label, text) in [
+            ("UTF-7", "Tiếng Việt + Hello"),
+            ("IBM850", "Café naïve"),
+            ("IBM852", "Žluťoučký kůň"),
+            ("IBM855", "Привет мир"),
+            ("IBM857", "İstanbul Türkçe"),
+            ("IBM862", "שלום עולם"),
+            ("ISO-2022-KR", "안녕하세요"),
+            ("ISO-2022-CN", "你好世界"),
+            ("JOHAB", "한글 테스트"),
+        ] {
+            let mut s = crate::ScriptFile::new_default();
+            s.ensure_events_section_mut()
+                .push_event(ass_core::AssEvent::dialogue(
+                    ass_core::AssTime::ZERO,
+                    ass_core::AssTime::from_cs(100),
+                    text,
+                ));
+            let encoded = crate::write_subtitle_bytes(
+                &s,
+                SubtitleFormat::Srt,
+                &crate::WriteOptions {
+                    encoding: label.to_owned(),
+                    ..Default::default()
+                },
+            )
+            .expect(label);
+            let (decoded, _, _, warn) =
+                crate::decode_subtitle_with_label(&encoded, label).expect(label);
+            assert!(warn.is_none(), "label={label} warn={warn:?}");
+            assert!(decoded.contains(text), "label={label} decoded={decoded}");
+        }
     }
 }

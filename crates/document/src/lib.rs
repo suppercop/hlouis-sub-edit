@@ -20,15 +20,19 @@ use ass_core::{
     AssError, AssTime, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand,
     EventTimeChange, ParseWarning, ScriptFile, UndoHistory, serialize_ass_bytes,
 };
-use autosave::{AutosaveError, write_atomic_fast};
+use autosave::{AutosaveError, write_atomic_fast, write_atomic_with_durability};
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
 use std::io::Read as _;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use thiserror::Error;
+
+static NEXT_DOC_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_COMMIT_SEED: AtomicU64 = AtomicU64::new(1);
 
 /// Commit notification bitmask mirroring Aegisub `AssFile::COMMIT_*` (`src/include/aegisub/ass_file.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -286,11 +290,14 @@ pub struct DocumentController {
     commit_id: u64,
     active_line: Option<usize>,
     non_text_revision: u32,
+    fonts_revision: u32,
     dirty: bool,
     autosave_dirty: bool,
     listeners: Vec<Box<dyn DocumentListener>>,
     amend_desc: String,
     // Cold / secondary fields below.
+    instance_id: u64,
+    commit_seed: u64,
     amend_state: Option<ActiveAmend>,
     amend_orig_text: String,
     script: ScriptFile,
@@ -305,6 +312,7 @@ pub struct DocumentController {
     saved_undo_depth: Option<usize>,
     undo_min_steps: usize,
     last_load_warnings: Vec<ParseWarning>,
+    last_flush_error: Option<String>,
 }
 
 impl Default for DocumentController {
@@ -323,16 +331,21 @@ impl DocumentController {
         let active_line = if count > 0 { Some(0) } else { None };
         let selection = if count > 0 { vec![0] } else { Vec::new() };
         let has_bom = script.has_bom;
+        let instance_id = NEXT_DOC_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        let commit_seed = NEXT_COMMIT_SEED.fetch_add(1 << 20, Ordering::Relaxed);
         Self {
             amend_text_idx: usize::MAX,
             amend_cur_text: String::with_capacity(512),
-            commit_id: 0,
+            commit_id: commit_seed,
             active_line,
             non_text_revision: 0,
+            fonts_revision: 0,
             dirty: false,
             autosave_dirty: false,
             listeners: Vec::new(),
             amend_desc: String::with_capacity(64),
+            instance_id,
+            commit_seed,
             amend_state: None,
             amend_orig_text: String::with_capacity(512),
             script,
@@ -347,6 +360,7 @@ impl DocumentController {
             saved_undo_depth: Some(0),
             undo_min_steps: DEFAULT_MIN_HISTORY_STEPS,
             last_load_warnings: Vec::new(),
+            last_flush_error: None,
         }
     }
 
@@ -452,16 +466,19 @@ impl DocumentController {
         }
     }
 
-    /// Updates active line and selection set, flushing any pending amend on a different line.
-    pub fn set_selection(&mut self, active: Option<usize>, selected: &[usize]) {
+    fn flush_amend_for_selection(&mut self, active: Option<usize>) -> Result<(), DocumentError> {
         if let Some(ref a) = self.amend_state {
             let amend_line = match a.field {
                 AmendField::Text(i) | AmendField::StartTime(i) | AmendField::EndTime(i) => i,
             };
             if active != Some(amend_line) {
-                let _ = self.flush_amend();
+                self.flush_amend()?;
             }
         }
+        Ok(())
+    }
+
+    fn apply_selection_state(&mut self, active: Option<usize>, selected: &[usize]) {
         let count = self
             .script
             .events_section()
@@ -489,6 +506,67 @@ impl DocumentController {
             self.active_line = None;
         }
         self.notify(CommitType::SELECTION, false);
+    }
+
+    /// Updates active line and selection set, flushing any pending amend on a different line and
+    /// returning any flush error instead of ignoring it.
+    ///
+    /// # Errors
+    /// Returns [`DocumentError`] if flushing the active amend buffer fails.
+    pub fn try_set_selection(
+        &mut self,
+        active: Option<usize>,
+        selected: &[usize],
+    ) -> Result<(), DocumentError> {
+        self.flush_amend_for_selection(active)?;
+        self.apply_selection_state(active, selected);
+        Ok(())
+    }
+
+    /// Fast path for pre-sorted, deduplicated, in-bounds selection lists (`select_all()`, etc.)
+    /// avoiding `sort_unstable()`, `dedup()`, and redundant bounds scans.
+    pub fn set_selection_presorted(&mut self, active: Option<usize>, sorted_unique: Vec<usize>) {
+        if let Err(err) = self.flush_amend_for_selection(active) {
+            eprintln!("document: set_selection_presorted failed to flush pending amend: {err}");
+            self.last_flush_error = Some(err.to_string());
+        }
+        let count = self
+            .script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if count == 0 {
+            self.selection.clear();
+            self.active_line = None;
+        } else {
+            self.selection = sorted_unique;
+            self.active_line = active.map(|a| a.min(count - 1));
+            if let Some(act) = self.active_line
+                && self.selection.len() < count
+                && self.selection.binary_search(&act).is_err()
+            {
+                self.selection.push(act);
+                self.selection.sort_unstable();
+            }
+        }
+        self.notify(CommitType::SELECTION, false);
+    }
+
+    /// Updates active line and selection set, flushing any pending amend on a different line.
+    ///
+    /// If flushing an orphaned amend buffer fails, the error is logged and stored for inspection
+    /// via [`Self::take_last_flush_error`] rather than silently discarded.
+    pub fn set_selection(&mut self, active: Option<usize>, selected: &[usize]) {
+        if let Err(err) = self.flush_amend_for_selection(active) {
+            eprintln!("document: set_selection failed to flush pending amend: {err}");
+            self.last_flush_error = Some(err.to_string());
+        }
+        self.apply_selection_state(active, selected);
+    }
+
+    /// Returns and clears the last error captured by [`Self::set_selection`], if any.
+    #[must_use]
+    pub fn take_last_flush_error(&mut self) -> Option<String> {
+        self.last_flush_error.take()
     }
 
     /// Whether the document has unsaved edits relative to the last save/open.
@@ -532,6 +610,13 @@ impl DocumentController {
         self.has_bom
     }
 
+    /// Process-global monotonically increasing unique identifier for this controller instance.
+    #[inline]
+    #[must_use]
+    pub const fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
     /// Monotonically increasing commit sequence number.
     #[inline]
     #[must_use]
@@ -545,7 +630,7 @@ impl DocumentController {
     #[inline]
     #[must_use]
     pub const fn revision(&self) -> u64 {
-        self.commit_id
+        self.commit_id.wrapping_sub(self.commit_seed)
     }
 
     /// Monotonically increasing revision counter incremented on every structural, timing,
@@ -555,6 +640,32 @@ impl DocumentController {
     #[allow(clippy::cast_lossless)]
     pub const fn non_text_revision(&self) -> u64 {
         self.non_text_revision as u64
+    }
+
+    /// Monotonically increasing revision counter incremented ONLY when `[Fonts]` / `[Graphics]`
+    /// attachments change (or on `reload_from_disk`), allowing timing/text-only edits to skip
+    /// cloning font attachment sections.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_lossless)]
+    pub const fn fonts_revision(&self) -> u64 {
+        self.fonts_revision as u64
+    }
+
+    /// Clones the effective [`ScriptFile`] including any pending un-flushed [`Self::amend_text`]
+    /// keystrokes WITHOUT calling [`Self::flush_amend`], so background autosave snapshots never
+    /// fragment typing undo history.
+    #[must_use]
+    pub fn snapshot_script_with_pending_amend(&self) -> ScriptFile {
+        let mut cloned = self.script.clone();
+        if self.amend_text_idx != usize::MAX
+            && let Some(ev) = cloned
+                .events_section_mut()
+                .and_then(|sec| sec.get_event_mut(self.amend_text_idx))
+        {
+            ass_core::history::set_event_text_preserving_extradata(ev, &self.amend_cur_text);
+        }
+        cloned
     }
 
     /// Description of the next undo step (including an active un-flushed amend).
@@ -617,14 +728,26 @@ impl DocumentController {
         &mut self,
         folds: &[ass_core::FoldRange],
     ) -> Result<(), DocumentError> {
-        self.flush_amend()?;
-        ass_core::write_folds(&mut self.script, folds);
-        self.dirty = true;
-        self.autosave_dirty = true;
-        self.saved_undo_depth = None;
-        self.commit_id = self.commit_id.wrapping_add(1);
-        self.non_text_revision = self.non_text_revision.wrapping_add(1);
-        self.notify(CommitType::EXTRADATA, false);
+        let existing = ass_core::extract_folds(&self.script);
+        let unchanged = if existing.as_slice() == folds {
+            true
+        } else if existing.len() == folds.len() && folds.len() > 1 {
+            let mut sorted = folds.to_vec();
+            sorted.sort_by_key(|f| (f.start, std::cmp::Reverse(f.end), f.id));
+            existing == sorted
+        } else {
+            false
+        };
+        if unchanged {
+            return Ok(());
+        }
+        let mut sorted_after = folds.to_vec();
+        sorted_after.sort_by_key(|f| (f.start, std::cmp::Reverse(f.end), f.id));
+        let cmd = EditCommand::SyncFolds {
+            before: existing,
+            after: sorted_after,
+        };
+        let _ = self.commit("folds", cmd, CommitType::EXTRADATA)?;
         Ok(())
     }
 
@@ -673,7 +796,16 @@ impl DocumentController {
         commit_type: CommitType,
     ) -> Result<u64, DocumentError> {
         self.flush_amend()?;
-        if matches!(&cmd, EditCommand::Batch(cmds) if cmds.is_empty()) {
+        if matches!(
+            &cmd,
+            EditCommand::Batch(cmds) if cmds.is_empty()
+        ) || matches!(
+            &cmd,
+            EditCommand::ModifyEventTimes(changes) if changes.is_empty()
+        ) || matches!(
+            &cmd,
+            EditCommand::InsertEvents(items) | EditCommand::DeleteEvents(items) if items.is_empty()
+        ) {
             return Ok(self.commit_id);
         }
         self.undo.break_coalescing();
@@ -702,6 +834,9 @@ impl DocumentController {
         }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        if commit_type.contains(CommitType::ATTACHMENTS) {
+            self.fonts_revision = self.fonts_revision.wrapping_add(1);
+        }
         self.autosave_dirty = true;
         self.notify(commit_type, false);
         Ok(self.commit_id)
@@ -962,6 +1097,9 @@ impl DocumentController {
         }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        if commit_type.contains(CommitType::ATTACHMENTS) {
+            self.fonts_revision = self.fonts_revision.wrapping_add(1);
+        }
         self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
         self.autosave_dirty = self.dirty;
         self.notify(commit_type, false);
@@ -989,6 +1127,9 @@ impl DocumentController {
         }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        if commit_type.contains(CommitType::ATTACHMENTS) {
+            self.fonts_revision = self.fonts_revision.wrapping_add(1);
+        }
         self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
         self.autosave_dirty = self.dirty;
         self.notify(commit_type, false);
@@ -1006,15 +1147,33 @@ impl DocumentController {
         self.save_as(&path)
     }
 
-    /// Saves the document to `dest` via [`autosave::write_atomic`] and updates path, encoding,
-    /// dirty flags, and [`DiskStamp`].
+    /// Saves the document to `dest` via [`autosave::write_atomic_fast`] and updates path, encoding,
+    /// dirty flags, and post-rename [`DiskStamp`].
     ///
     /// # Errors
     /// Returns [`DocumentError::Autosave`] or [`DocumentError::Ass`].
     pub fn save_as(&mut self, dest: &Path) -> Result<(), DocumentError> {
+        self.save_as_with_durability(dest, false)
+    }
+
+    /// Saves the document to `dest` with configurable `durability_sync` (`FlushFileBuffers` /
+    /// `sync_all` when `true`) and updates path, encoding, dirty flags, and post-rename
+    /// [`DiskStamp`].
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::Autosave`] or [`DocumentError::Ass`].
+    pub fn save_as_with_durability(
+        &mut self,
+        dest: &Path,
+        durability_sync: bool,
+    ) -> Result<(), DocumentError> {
         self.flush_amend()?;
         let bytes = serialize_ass_bytes(&self.script);
-        let meta = write_atomic_fast(dest, &bytes)?;
+        let meta = if durability_sync {
+            write_atomic_with_durability(dest, &bytes, true)?
+        } else {
+            write_atomic_fast(dest, &bytes)?
+        };
         self.path = Some(dest.to_path_buf());
         "UTF-8".clone_into(&mut self.encoding);
         self.has_bom = self.script.has_bom;
@@ -1029,6 +1188,54 @@ impl DocumentController {
     pub fn associate_open_file(&mut self, path: &Path, stamp: DiskStamp) {
         self.last_disk_stamp = Some(stamp);
         self.path = Some(path.to_path_buf());
+    }
+
+    /// Associates an already-decoded script with its backing file plus original charset metadata
+    /// (`encoding`, `has_bom`, and parse/decode warnings) so GUI open paths retain full fidelity.
+    pub fn associate_open_file_with_metadata(
+        &mut self,
+        path: &Path,
+        stamp: DiskStamp,
+        encoding: &str,
+        has_bom: bool,
+        warnings: Vec<ParseWarning>,
+    ) {
+        self.last_disk_stamp = Some(stamp);
+        self.path = Some(path.to_path_buf());
+        encoding.clone_into(&mut self.encoding);
+        self.has_bom = has_bom;
+        self.script.has_bom = has_bom;
+        self.last_load_warnings = warnings;
+    }
+
+    /// Saves pre-encoded `bytes` (e.g. preserved `Shift_JIS` / GBK / UTF-16LE bytes) atomically to
+    /// `dest` while updating path, encoding, BOM flag, dirty state, and post-rename [`DiskStamp`].
+    ///
+    /// # Errors
+    /// Returns [`DocumentError::Autosave`] or [`DocumentError::Ass`].
+    pub fn save_encoded_bytes_with_durability(
+        &mut self,
+        dest: &Path,
+        bytes: &[u8],
+        encoding: &str,
+        has_bom: bool,
+        durability_sync: bool,
+    ) -> Result<(), DocumentError> {
+        self.flush_amend()?;
+        let meta = if durability_sync {
+            write_atomic_with_durability(dest, bytes, true)?
+        } else {
+            write_atomic_fast(dest, bytes)?
+        };
+        self.path = Some(dest.to_path_buf());
+        encoding.clone_into(&mut self.encoding);
+        self.has_bom = has_bom;
+        self.script.has_bom = has_bom;
+        self.saved_undo_depth = Some(self.undo.undo_len());
+        self.dirty = false;
+        self.autosave_dirty = false;
+        self.last_disk_stamp = Some(DiskStamp::from_metadata(&meta));
+        Ok(())
     }
 
     /// Marks an open script as saved to `dest` under `encoding`, clearing dirty flags (`I-06`).
@@ -1047,6 +1254,11 @@ impl DocumentController {
     /// Marks a crash-recovered document as dirty with no saved backing file so `Save` prompts
     /// instead of overwriting the temporary autosave snapshot (`D-04`).
     pub fn mark_recovered_dirty(&mut self) {
+        if self.commit_id == 0 || self.commit_id != self.commit_seed {
+            let next = NEXT_COMMIT_SEED.fetch_add(1 << 20, Ordering::Relaxed);
+            self.commit_id = next;
+            self.commit_seed = next;
+        }
         self.path = None;
         self.last_disk_stamp = None;
         self.saved_undo_depth = None;
@@ -1090,6 +1302,7 @@ impl DocumentController {
         self.desc_cursor = 0;
         self.amend_text_idx = usize::MAX;
         self.amend_state = None;
+        self.last_flush_error = None;
         let count = self
             .script
             .events_section()
@@ -1098,6 +1311,7 @@ impl DocumentController {
         self.selection = if count > 0 { vec![0] } else { Vec::new() };
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
+        self.fonts_revision = self.fonts_revision.wrapping_add(1);
         self.saved_undo_depth = Some(0);
         self.dirty = false;
         self.autosave_dirty = false;
@@ -1379,5 +1593,347 @@ mod tests {
         }])
         .expect("valid flush succeeds");
         assert_eq!(doc.script().events().next().expect("ev").text(), "Edited");
+    }
+
+    #[test]
+    fn try_sync_folds_to_script_noop_preserves_clean_state_saved_depth_and_pending_amend() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Line 0",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(200),
+            AssTime::from_cs(400),
+            "Line 1",
+        ));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("folds.ass");
+
+        let mut doc = DocumentController::new(script);
+        doc.save_as(&file).expect("save initial");
+        assert!(!doc.is_dirty());
+        let commit_before = doc.commit_id();
+        let nt_before = doc.non_text_revision();
+
+        // Syncing empty folds on a script with no folds must be a complete no-op.
+        doc.try_sync_folds_to_script(&[]).expect("noop empty");
+        assert!(!doc.is_dirty());
+        assert!(!doc.is_autosave_dirty());
+        assert_eq!(doc.saved_undo_depth, Some(0));
+        assert_eq!(doc.commit_id(), commit_before);
+        assert_eq!(doc.non_text_revision(), nt_before);
+
+        // Syncing an existing fold must mark dirty, and syncing the identical fold again must be a no-op.
+        let fold = ass_core::FoldRange {
+            id: 1,
+            start: 0,
+            end: 1,
+            collapsed: true,
+        };
+        doc.try_sync_folds_to_script(&[fold]).expect("add fold");
+        assert!(doc.is_dirty());
+        doc.save_as(&file).expect("save folded");
+        assert!(!doc.is_dirty());
+        let commit_after_save = doc.commit_id();
+        let nt_after_save = doc.non_text_revision();
+
+        // Active amend is NOT flushed prematurely when folds are unchanged.
+        doc.amend_text(0, "typing", "Line 0 edit").expect("amend");
+        let commit_amid_amend = doc.commit_id();
+        doc.try_sync_folds_to_script(&[fold]).expect("noop fold");
+        assert!(doc.amended_text_line().is_some());
+        assert_eq!(doc.commit_id(), commit_amid_amend);
+        assert_eq!(doc.non_text_revision(), nt_after_save);
+
+        // Once flushed and saved cleanly, another no-op fold sync leaves saved_undo_depth intact.
+        doc.save_as(&file).expect("save after amend");
+        let saved_depth = doc.saved_undo_depth;
+        assert!(saved_depth.is_some());
+        doc.try_sync_folds_to_script(&[fold]).expect("noop again");
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.saved_undo_depth, saved_depth);
+        assert_ne!(commit_after_save, 0);
+    }
+
+    #[test]
+    fn set_selection_and_try_set_selection_handle_flush_amend_errors() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "Line 0",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Line 1",
+        ));
+        let mut doc = DocumentController::new(script);
+        doc.amend_text(1, "typing", "Line 1 edited").expect("amend");
+        // Corrupt backing events count directly to simulate an out-of-range flush failure.
+        doc.script.events_section_mut().unwrap().remove_event(1);
+
+        let err = doc.try_set_selection(Some(0), &[0]).unwrap_err();
+        assert!(matches!(err, DocumentError::Ass(_)));
+
+        doc.set_selection(Some(0), &[0]);
+        let recorded = doc.take_last_flush_error();
+        assert!(recorded.is_some(), "flush error must not be discarded");
+        assert!(doc.take_last_flush_error().is_none());
+    }
+
+    #[test]
+    fn instance_id_and_commit_id_are_unique_and_nonzero_after_mark_recovered_dirty() {
+        let mut d1 = DocumentController::new(ScriptFile::new_default());
+        let mut d2 = DocumentController::new(ScriptFile::new_default());
+        assert_ne!(d1.instance_id(), 0);
+        assert_ne!(d2.instance_id(), 0);
+        assert_ne!(d1.instance_id(), d2.instance_id());
+        assert_ne!(d1.commit_id(), 0);
+        assert_ne!(d2.commit_id(), 0);
+        assert_ne!(d1.commit_id(), d2.commit_id());
+
+        d1.mark_recovered_dirty();
+        d2.mark_recovered_dirty();
+        assert_ne!(d1.commit_id(), 0);
+        assert_ne!(d2.commit_id(), 0);
+        assert_ne!(d1.commit_id(), d2.commit_id());
+        assert!(d1.is_dirty());
+        assert!(d2.is_dirty());
+    }
+
+    #[test]
+    fn fold_sync_and_modify_event_undo_back_to_saved_point_clears_dirty() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "Line 0",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Line 1",
+        ));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("fold_undo.ass");
+
+        let mut doc = DocumentController::new(script);
+        doc.save_as(&file).expect("save initial");
+        assert!(!doc.is_dirty());
+
+        let fold1 = ass_core::FoldRange {
+            id: 1,
+            start: 0,
+            end: 1,
+            collapsed: false,
+        };
+        doc.try_sync_folds_to_script(&[fold1]).expect("add fold 1");
+        assert!(doc.is_dirty());
+        assert!(
+            doc.script()
+                .events()
+                .next()
+                .expect("ev0")
+                .text()
+                .starts_with("{=1}")
+        );
+
+        let before_ev = doc.script().events().next().expect("ev0").clone();
+        let mut after_ev = before_ev.clone();
+        after_ev.set_text("{=1}Modified 0");
+        doc.commit(
+            "modify event",
+            EditCommand::ModifyEvent {
+                index: 0,
+                before: Box::new(before_ev),
+                after: Box::new(after_ev),
+            },
+            CommitType::TEXT,
+        )
+        .expect("modify event");
+        assert!(doc.is_dirty());
+
+        // Undo ModifyEvent -> still dirty because fold 1 was added after save.
+        assert!(doc.undo().expect("undo modify").is_some());
+        assert!(doc.is_dirty());
+        assert_eq!(
+            doc.script().events().next().expect("ev0").text(),
+            "{=1}Line 0"
+        );
+
+        // Undo fold sync -> back to exact save point => is_dirty() == false!
+        assert!(doc.undo().expect("undo fold").is_some());
+        assert!(
+            !doc.is_dirty(),
+            "undoing fold back to save point must clear dirty"
+        );
+        assert_eq!(doc.script().events().next().expect("ev0").text(), "Line 0");
+        assert_eq!(
+            ass_core::extract_folds(doc.script()),
+            [] as [ass_core::FoldRange; 0]
+        );
+
+        // Redo restores fold and edit cleanly.
+        assert!(doc.redo().expect("redo fold").is_some());
+        assert!(doc.is_dirty());
+        assert_eq!(
+            doc.script().events().next().expect("ev0").text(),
+            "{=1}Line 0"
+        );
+        assert!(doc.redo().expect("redo modify").is_some());
+        assert_eq!(
+            doc.script().events().next().expect("ev0").text(),
+            "{=1}Modified 0"
+        );
+    }
+
+    #[test]
+    fn save_as_records_post_rename_disk_stamp_and_retries_transient_lock() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "Saved line",
+            ));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("stamp.ass");
+
+        let mut doc = DocumentController::new(script);
+        doc.save_as(&file).expect("initial save_as");
+        let real_stamp = DiskStamp::from_path(&file).expect("real stamp");
+        assert_eq!(doc.last_disk_stamp, Some(real_stamp));
+        assert!(!doc.needs_reload_from_disk());
+
+        doc.amend_text(0, "typing", "Updated saved line")
+            .expect("amend");
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(3)
+                .open(&file)
+                .expect("lock file");
+            let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let started_bg = std::sync::Arc::clone(&started);
+            let releaser = std::thread::spawn(move || {
+                started_bg.store(true, std::sync::atomic::Ordering::Release);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                drop(held);
+            });
+            while !started.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            doc.save_as(&file).expect("save_as retries transient lock");
+            releaser.join().expect("join releaser");
+        }
+        #[cfg(not(windows))]
+        doc.save_as(&file).expect("save_as");
+
+        let post_stamp = DiskStamp::from_path(&file).expect("post stamp");
+        assert_eq!(doc.last_disk_stamp, Some(post_stamp));
+        assert!(!doc.needs_reload_from_disk());
+    }
+
+    #[test]
+    fn empty_bulk_cmds_fonts_revision_presorted_selection_encoding_meta_and_pending_snapshot() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        for i in 0..5u32 {
+            sec.push_event(AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 50),
+                format!("Line {i}"),
+            ));
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sjis.ass");
+        let mut doc = DocumentController::new(script);
+
+        // 1. #69: empty bulk commands must be ignored without clearing redo or marking dirty.
+        doc.commit(
+            "real",
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line 0".to_owned(),
+                after: "Edited".to_owned(),
+            },
+            CommitType::TEXT,
+        )
+        .expect("commit real");
+        doc.undo().expect("undo real");
+        assert!(!doc.is_dirty());
+        assert!(doc.can_redo());
+
+        for empty in [
+            EditCommand::ModifyEventTimes(Vec::new()),
+            EditCommand::InsertEvents(Vec::new()),
+            EditCommand::DeleteEvents(Vec::new()),
+        ] {
+            doc.commit("noop", empty, CommitType::TIMES).expect("empty");
+            assert!(!doc.is_dirty());
+            assert!(doc.can_redo());
+        }
+
+        // 2. #113: fonts_revision ignores TEXT/TIMES and bumps only on ATTACHMENTS.
+        let fonts_rev0 = doc.fonts_revision();
+        doc.amend_time(0, true, "drag", AssTime::from_cs(80))
+            .expect("amend time");
+        doc.flush_amend().expect("flush time");
+        assert_eq!(doc.fonts_revision(), fonts_rev0);
+
+        let attach_cmd =
+            ass_core::build_attach_many_command(doc.script(), &[("Test.ttf", &b"ttf"[..])]);
+        doc.commit("attach font", attach_cmd, CommitType::ATTACHMENTS)
+            .expect("attach");
+        let fonts_rev1 = doc.fonts_revision();
+        assert_eq!(fonts_rev1, fonts_rev0 + 1);
+        doc.undo().expect("undo attach");
+        assert_eq!(doc.fonts_revision(), fonts_rev1 + 1);
+
+        // 3. #131: set_selection_presorted sets sorted slice cleanly without sorting overhead.
+        doc.set_selection_presorted(Some(4), vec![0, 1, 2, 3, 4]);
+        assert_eq!(doc.active_line(), Some(4));
+        assert_eq!(doc.selection(), &[0, 1, 2, 3, 4]);
+
+        // 4. #56: snapshot_script_with_pending_amend reflects live typing without incrementing undo_len().
+        let undo_before = doc.undo_len();
+        doc.amend_text(0, "typing", "Live unsaved text")
+            .expect("amend live");
+        let snap = doc.snapshot_script_with_pending_amend();
+        assert_eq!(snap.events().next().unwrap().text(), "Live unsaved text");
+        assert_eq!(doc.undo_len(), undo_before);
+        assert_eq!(doc.script().events().next().unwrap().text(), "Line 0");
+
+        // 5. #57: encoding metadata + encoding-preserving save roundtrips cleanly.
+        doc.flush_amend().expect("flush");
+        let enc_bytes = b"[Script Info]\nScriptType: v4.00+\n".to_vec();
+        doc.save_encoded_bytes_with_durability(&path, &enc_bytes, "Shift_JIS", false, false)
+            .expect("save encoded");
+        assert_eq!(doc.encoding(), "Shift_JIS");
+        assert!(!doc.has_bom());
+        assert!(!doc.is_dirty());
+        let stamp = DiskStamp::from_path(&path).expect("stamp");
+        doc.associate_open_file_with_metadata(
+            &path,
+            stamp,
+            "Shift_JIS",
+            false,
+            vec![ass_core::ParseWarning {
+                line: 1,
+                message: "warn".to_owned(),
+            }],
+        );
+        assert_eq!(doc.encoding(), "Shift_JIS");
+        assert_eq!(doc.last_load_warnings().len(), 1);
     }
 }

@@ -1426,4 +1426,58 @@ mod tests {
             Err(ConfigImportError::Json(_))
         ));
     }
+
+    #[test]
+    fn fast_parse_matches_serde_on_negative_zero_and_f64_overflow_numbers() {
+        let neg_zero_cfg = r#"{"App":{"Auto":{"Save Every Seconds":-0}},"Subtitle":{"Grid":{"Font Size":-0.0,"Hide Overrides":-0}}}"#;
+        let fast = fast_parse::try_parse_config(neg_zero_cfg).expect("fast neg zero hit");
+        let serde = import_config_json_serde(neg_zero_cfg).expect("serde neg zero");
+        assert_eq!(fast.autosave.interval_seconds, 60);
+        assert_eq!(fast.grid.hide_overrides_mode, 1);
+        assert_eq!(fast, serde);
+
+        let huge_int_400 = "9".repeat(400);
+        let overflow_err_cases = [
+            r#"{"App":{"Language":1e500}}"#.to_owned(),
+            r#"{"App":{"Show Video":1e500}}"#.to_owned(),
+            r#"{"Subtitle":{"Grid":{"Font Size":1e500}}}"#.to_owned(),
+            r#"{"Subtitle":{"Grid":{"Font Size":-1e500}}}"#.to_owned(),
+            r#"{"Subtitle":{"Grid":{"Hide Overrides":1e500}}}"#.to_owned(),
+            r#"{"Tool":{"Timing Post Processor":{"Adjacent Bias":1e500}}}"#.to_owned(),
+            format!("{{\"Subtitle\":{{\"Grid\":{{\"Font Size\":{huge_int_400}}}}}}}"),
+            format!("{{\"Subtitle\":{{\"Grid\":{{\"Hide Overrides\":{huge_int_400}}}}}}}"),
+        ];
+        for json in &overflow_err_cases {
+            assert!(
+                fast_parse::try_parse_config(json).is_none(),
+                "fast_parse must reject overflowing number like serde: {json}"
+            );
+            assert!(
+                matches!(import_config_json(json), Err(ConfigImportError::Json(_))),
+                "import_config_json must reject overflowing number: {json}"
+            );
+            assert!(
+                matches!(
+                    import_config_json_serde(json),
+                    Err(ConfigImportError::Json(_))
+                ),
+                "serde reference check: {json}"
+            );
+        }
+
+        // Unknown-key `1e500` falls back cleanly to serde (IgnoredAny).
+        let extra_overflow = r#"{"Extra":1e500}"#;
+        assert_eq!(
+            import_config_json(extra_overflow).expect("extra overflow import"),
+            import_config_json_serde(extra_overflow).expect("extra overflow serde")
+        );
+
+        // Valid finite huge/zero exponents still hit fast path cleanly and match serde.
+        let finite_exp_cfg =
+            r#"{"Extra":0e500,"App":{"Auto":{"Save Every Seconds":18446744073709551616}}}"#;
+        assert_eq!(
+            fast_parse::try_parse_config(finite_exp_cfg).expect("fast finite exp"),
+            import_config_json_serde(finite_exp_cfg).expect("serde finite exp")
+        );
+    }
 }

@@ -185,6 +185,8 @@ fn microdvd_text_to_ass_into(input: &str, out: &mut String) {
     out.clear();
     let mut local = LineLocalTags::default();
     let bytes = input.as_bytes();
+    let mut cached_brace: Option<usize> = None;
+    let mut no_more_brace = false;
     let mut i = 0usize;
 
     while i < bytes.len() {
@@ -195,98 +197,130 @@ fn microdvd_text_to_ass_into(input: &str, out: &mut String) {
                 i += 1;
             }
             b'{' => {
-                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}') {
-                    let end = i + 1 + rel_end;
-                    let inner = &input[i + 1..end];
-                    if let Some((key, val)) = inner.split_once(':')
-                        && key.len() == 1
+                // Only `{y:...}`, `{c:...}`, `{f:...}`, `{s:...}` (case-insensitive) are valid
+                // MicroDVD control codes, so `:` must be at `i + 2` after an ASCII letter key.
+                let is_tag_candidate = bytes
+                    .get(i + 1)
+                    .is_some_and(|&k| matches!(k | 0x20, b'y' | b'c' | b'f' | b's'))
+                    && bytes.get(i + 2) == Some(&b':');
+                if !is_tag_candidate {
+                    let mut run_end = i + 1;
+                    while bytes.get(run_end) == Some(&b'{')
+                        && !(bytes
+                            .get(run_end + 1)
+                            .is_some_and(|&k| matches!(k | 0x20, b'y' | b'c' | b'f' | b's'))
+                            && bytes.get(run_end + 2) == Some(&b':'))
                     {
-                        let k = key.as_bytes()[0];
-                        let is_local = k.is_ascii_lowercase();
-                        match k.to_ascii_lowercase() {
-                            b'y' => {
-                                let start_len = out.len();
-                                out.push('{');
-                                for b in val.bytes() {
-                                    match b.to_ascii_lowercase() {
-                                        b'i' => {
-                                            out.push_str(r"\i1");
-                                            if is_local {
-                                                local.italic = true;
-                                            }
+                        run_end += 1;
+                    }
+                    out.push_str(&input[i..run_end]);
+                    i = run_end;
+                    continue;
+                }
+                let end_opt = if no_more_brace {
+                    None
+                } else {
+                    match cached_brace {
+                        Some(end) if end > i => Some(end),
+                        _ => {
+                            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+                                let end = i + 1 + rel_end;
+                                cached_brace = Some(end);
+                                Some(end)
+                            } else {
+                                no_more_brace = true;
+                                None
+                            }
+                        }
+                    }
+                };
+                if let Some(end) = end_opt {
+                    let k = bytes[i + 1];
+                    let val = &input[i + 3..end];
+                    let is_local = k.is_ascii_lowercase();
+                    match k | 0x20 {
+                        b'y' => {
+                            let start_len = out.len();
+                            out.push('{');
+                            for b in val.bytes() {
+                                match b.to_ascii_lowercase() {
+                                    b'i' => {
+                                        out.push_str(r"\i1");
+                                        if is_local {
+                                            local.italic = true;
                                         }
-                                        b'b' => {
-                                            out.push_str(r"\b1");
-                                            if is_local {
-                                                local.bold = true;
-                                            }
-                                        }
-                                        b'u' => {
-                                            out.push_str(r"\u1");
-                                            if is_local {
-                                                local.underline = true;
-                                            }
-                                        }
-                                        b's' => {
-                                            out.push_str(r"\s1");
-                                            if is_local {
-                                                local.strike = true;
-                                            }
-                                        }
-                                        _ => {}
                                     }
+                                    b'b' => {
+                                        out.push_str(r"\b1");
+                                        if is_local {
+                                            local.bold = true;
+                                        }
+                                    }
+                                    b'u' => {
+                                        out.push_str(r"\u1");
+                                        if is_local {
+                                            local.underline = true;
+                                        }
+                                    }
+                                    b's' => {
+                                        out.push_str(r"\s1");
+                                        if is_local {
+                                            local.strike = true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                if out.len() == start_len + 1 {
-                                    out.truncate(start_len);
-                                } else {
-                                    out.push('}');
+                            }
+                            if out.len() == start_len + 1 {
+                                out.truncate(start_len);
+                            } else {
+                                out.push('}');
+                            }
+                            i = end + 1;
+                            continue;
+                        }
+                        b'c' => {
+                            let hex = val.trim().trim_start_matches('$');
+                            if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                out.push_str(r"{\c&H");
+                                for b in hex.bytes() {
+                                    out.push(char::from(b.to_ascii_uppercase()));
+                                }
+                                out.push_str("&}");
+                                if is_local {
+                                    local.color = true;
                                 }
                                 i = end + 1;
                                 continue;
                             }
-                            b'c' => {
-                                let hex = val.trim().trim_start_matches('$');
-                                if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                                    out.push_str(r"{\c&H");
-                                    for b in hex.bytes() {
-                                        out.push(char::from(b.to_ascii_uppercase()));
-                                    }
-                                    out.push_str("&}");
-                                    if is_local {
-                                        local.color = true;
-                                    }
-                                    i = end + 1;
-                                    continue;
-                                }
-                            }
-                            b'f' => {
-                                let font = val.trim();
-                                if !font.is_empty() {
-                                    out.push_str(r"{\fn");
-                                    out.push_str(font);
-                                    out.push('}');
-                                    if is_local {
-                                        local.font = true;
-                                    }
-                                    i = end + 1;
-                                    continue;
-                                }
-                            }
-                            b's' => {
-                                let sz = val.trim();
-                                if !sz.is_empty() && sz.bytes().all(|b| b.is_ascii_digit()) {
-                                    out.push_str(r"{\fs");
-                                    out.push_str(sz);
-                                    out.push('}');
-                                    if is_local {
-                                        local.size = true;
-                                    }
-                                    i = end + 1;
-                                    continue;
-                                }
-                            }
-                            _ => {}
                         }
+                        b'f' => {
+                            let font = val.trim();
+                            if !font.is_empty() {
+                                out.push_str(r"{\fn");
+                                out.push_str(font);
+                                out.push('}');
+                                if is_local {
+                                    local.font = true;
+                                }
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                        b's' => {
+                            let sz = val.trim();
+                            if !sz.is_empty() && sz.bytes().all(|b| b.is_ascii_digit()) {
+                                out.push_str(r"{\fs");
+                                out.push_str(sz);
+                                out.push('}');
+                                if is_local {
+                                    local.size = true;
+                                }
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 out.push('{');
@@ -324,17 +358,19 @@ pub fn open_microdvd(
         )));
     }
 
-    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let (has_bom, line_ending, body) = crate::strip_bom_and_detect_line_ending(text);
     let mut script = ScriptFile::new_default();
+    script.has_bom = has_bom;
+    script.line_ending = line_ending;
     let mut warnings = Vec::new();
     let mut fps = fps_override.unwrap_or(DEFAULT_MICRODVD_FPS);
     let mut is_first_valid = true;
     let mut ass_buf = String::with_capacity(128);
 
     let sec = script.ensure_events_section_mut();
-    for (idx, raw_line) in body.lines().enumerate() {
+    for (idx, raw_line) in crate::split_lines_any(body).enumerate() {
         let line_no = idx + 1;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
@@ -444,4 +480,31 @@ pub fn write_microdvd(script: &ScriptFile, fps: f64) -> Result<String, SubtitleF
         out.push('\n');
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microdvd_repeated_unmatched_open_brace_scans_in_linear_time() {
+        let mut s = "{".repeat(200_000);
+        s.push('}');
+        let mut out = String::new();
+        microdvd_text_to_ass_into(&s, &mut out);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                microdvd_text_to_ass_into(&s, &mut out);
+                t0.elapsed().as_millis()
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 250 } else { 30 };
+        assert!(
+            min_ms < budget_ms,
+            "microdvd brace scan min-of-3 took {min_ms}ms (expected < {budget_ms}ms)"
+        );
+        assert_eq!(out.len(), s.len());
+    }
 }

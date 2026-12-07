@@ -351,6 +351,7 @@ fn is_known_section_header(trimmed: &[u8]) -> bool {
         || trimmed.eq_ignore_ascii_case(b"[Aegisub Extradata]")
 }
 
+#[inline]
 fn step_ass_event_count_line(
     line: &[u8],
     in_events: &mut bool,
@@ -411,56 +412,174 @@ enum StreamCountError {
     Corrupt(&'static str),
 }
 
-fn stream_validate_and_count_ass_events(path: &Path) -> Result<usize, StreamCountError> {
-    use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+/// Single-pass 8-byte SWAR scan over `chunk`:
+/// - Rejects any NUL (`0x00`) byte immediately so BOM-less UTF-16 and corrupt binary files fall
+///   back to full decoding/validation.
+/// - Tracks whether any non-ASCII byte (`>= 0x80`) appeared and validates UTF-8 once if needed.
+/// - Finds every `'\n'` at 8 bytes/step and feeds each line (stripping optional trailing `'\r'`)
+///   to [`step_ass_event_count_line`].
+#[inline]
+fn scan_chunk_and_count_events(
+    chunk: &[u8],
+    in_events: &mut bool,
+    in_uuencoded: &mut bool,
+    count: &mut usize,
+) -> bool {
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    const NL_SPLAT: u64 = 0x0A0A_0A0A_0A0A_0A0A;
 
-    let file = fs::File::open(path).map_err(StreamCountError::Io)?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut line_buf = Vec::with_capacity(512);
+    let mut non_ascii: u64 = 0;
+    let mut line_start = 0usize;
+    let (words, tail) = chunk.as_chunks::<8>();
+    let mut base = 0usize;
+
+    for &w_bytes in words {
+        let w = u64::from_le_bytes(w_bytes);
+        if (w.wrapping_sub(LO_BITS) & !w & HI_BITS) != 0 {
+            return false;
+        }
+        non_ascii |= w & HI_BITS;
+        let x = w ^ NL_SPLAT;
+        let mut nl_mask = x.wrapping_sub(LO_BITS) & !x & HI_BITS;
+        while nl_mask != 0 {
+            let byte_idx = (nl_mask.trailing_zeros() >> 3) as usize;
+            nl_mask &= nl_mask - 1;
+            // Verify exact lane byte to filter out the rare borrow false-positive when 0x0B
+            // immediately follows 0x0A.
+            if ((w >> (byte_idx << 3)) & 0xFF) == u64::from(b'\n') {
+                let nl_pos = base + byte_idx;
+                let raw = &chunk[line_start..nl_pos];
+                let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+                step_ass_event_count_line(line, in_events, in_uuencoded, count);
+                line_start = nl_pos + 1;
+            }
+        }
+        base += 8;
+    }
+
+    for (i, &b) in tail.iter().enumerate() {
+        if b == 0 {
+            return false;
+        }
+        non_ascii |= u64::from(b & 0x80);
+        if b == b'\n' {
+            let nl_pos = base + i;
+            let raw = &chunk[line_start..nl_pos];
+            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            step_ass_event_count_line(line, in_events, in_uuencoded, count);
+            line_start = nl_pos + 1;
+        }
+    }
+
+    if line_start < chunk.len() {
+        let raw = &chunk[line_start..];
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        step_ass_event_count_line(line, in_events, in_uuencoded, count);
+    }
+
+    non_ascii == 0 || std::str::from_utf8(chunk).is_ok()
+}
+
+#[cold]
+#[inline(never)]
+fn fallback_validate_from_start(file: &mut fs::File) -> Result<usize, StreamCountError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(StreamCountError::Io)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(StreamCountError::Io)?;
+    validate_and_count_ass_events(&bytes).map_err(StreamCountError::Corrupt)
+}
+
+fn stream_validate_and_count_ass_events(
+    path: &Path,
+    expected_len: u64,
+    buf: &mut Vec<u8>,
+) -> Result<usize, StreamCountError> {
+    use std::io::Read as _;
+
+    const CHUNK_CAP: usize = 64 * 1024;
+    if buf.len() < CHUNK_CAP {
+        *buf = vec![0u8; CHUNK_CAP];
+    }
+
+    let mut file = fs::File::open(path).map_err(StreamCountError::Io)?;
+    let mut carry = 0usize;
+    let mut total_read = 0u64;
     let mut in_events = false;
     let mut in_uuencoded = false;
     let mut count = 0usize;
-    let mut first_line = true;
+    let mut first_chunk = true;
 
     loop {
-        line_buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut line_buf)
+        let read_cap = CHUNK_CAP - carry;
+        let n = file
+            .read(&mut buf[carry..CHUNK_CAP])
             .map_err(StreamCountError::Io)?;
-        if n == 0 {
+        total_read = total_read.saturating_add(n as u64);
+        let filled = carry + n;
+        // On local files smaller than CHUNK_CAP, a single ReadFile returns the whole file
+        // (`n < read_cap && total_read == expected_len`), avoiding a redundant EOF syscall.
+        let at_eof = n == 0 || (n < read_cap && total_read == expected_len);
+        if at_eof {
+            if filled > 0 {
+                let mut tail = &buf[..filled];
+                if first_chunk {
+                    if tail.starts_with(&[0xFF, 0xFE]) || tail.starts_with(&[0xFE, 0xFF]) {
+                        return fallback_validate_from_start(&mut file);
+                    }
+                    if let Some(stripped) = tail.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                        tail = stripped;
+                    }
+                }
+                if !scan_chunk_and_count_events(tail, &mut in_events, &mut in_uuencoded, &mut count)
+                {
+                    return fallback_validate_from_start(&mut file);
+                }
+            }
             break;
         }
-        let mut slice: &[u8] = &line_buf;
-        if first_line {
-            first_line = false;
-            // Non-UTF-8 BOMs (UTF-16/UTF-32) need full-file transcoding fallback.
-            if slice.starts_with(&[0xFF, 0xFE]) || slice.starts_with(&[0xFE, 0xFF]) {
-                let mut rest = Vec::new();
-                rest.extend_from_slice(&line_buf);
-                reader
-                    .read_to_end(&mut rest)
-                    .map_err(StreamCountError::Io)?;
-                return validate_and_count_ass_events(&rest).map_err(StreamCountError::Corrupt);
+
+        let mut start = 0usize;
+        if first_chunk {
+            if filled < 3 {
+                carry = filled;
+                continue;
             }
-            if let Some(stripped) = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-                slice = stripped;
+            first_chunk = false;
+            if buf[..filled].starts_with(&[0xFF, 0xFE]) || buf[..filled].starts_with(&[0xFE, 0xFF])
+            {
+                return fallback_validate_from_start(&mut file);
+            }
+            if buf[..filled].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                start = 3;
             }
         }
-        let trimmed = slice.strip_suffix(b"\n").unwrap_or(slice);
-        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-        if std::str::from_utf8(trimmed).is_err() {
-            // Fall back to encoding detector (Shift_JIS / CP1252 / BOM-less UTF-16) from offset 0.
-            let mut full_file = reader.into_inner();
-            full_file
-                .seek(SeekFrom::Start(0))
-                .map_err(StreamCountError::Io)?;
-            let mut bytes = Vec::new();
-            full_file
-                .read_to_end(&mut bytes)
-                .map_err(StreamCountError::Io)?;
-            return validate_and_count_ass_events(&bytes).map_err(StreamCountError::Corrupt);
+
+        let Some(rel_last_nl) = buf[start..filled].iter().rposition(|&b| b == b'\n') else {
+            if filled == CHUNK_CAP {
+                return fallback_validate_from_start(&mut file);
+            }
+            if start > 0 {
+                buf.copy_within(start..filled, 0);
+            }
+            carry = filled - start;
+            continue;
+        };
+
+        let end_nl = start + rel_last_nl;
+        let complete = &buf[start..end_nl];
+        if !scan_chunk_and_count_events(complete, &mut in_events, &mut in_uuencoded, &mut count) {
+            return fallback_validate_from_start(&mut file);
         }
-        step_ass_event_count_line(trimmed, &mut in_events, &mut in_uuencoded, &mut count);
+
+        let next_start = end_nl + 1;
+        carry = filled - next_start;
+        if carry > 0 {
+            buf.copy_within(next_start..filled, 0);
+        }
     }
     Ok(count)
 }
@@ -487,13 +606,17 @@ fn is_temp_or_hidden_name(path: &Path, file_name: &str) -> bool {
     {
         return true;
     }
-    file_name.to_ascii_lowercase().contains(".tmp-")
+    file_name
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b".tmp-"))
 }
 
 /// Inspects a single directory entry, appending non-fatal warnings if an `.ass` file is unreadable,
 /// empty, or corrupt.
 fn inspect_recoverable_entry(
     dir_entry: &fs::DirEntry,
+    read_buf: &mut Vec<u8>,
     warnings: &mut Vec<String>,
 ) -> Option<RecoverableEntry> {
     let path = dir_entry.path();
@@ -547,7 +670,7 @@ fn inspect_recoverable_entry(
             0
         }
     };
-    let event_line_count = match stream_validate_and_count_ass_events(&path) {
+    let event_line_count = match stream_validate_and_count_ass_events(&path, meta.len(), read_buf) {
         Ok(c) => c,
         Err(StreamCountError::Io(e)) => {
             warnings.push(format!("could not read autosave {}: {e}", path.display()));
@@ -587,6 +710,7 @@ pub fn scan_recoverable_scripts(
     };
 
     let mut report = RecoverableScanReport::default();
+    let mut read_buf = Vec::new();
     for dir_entry in read_dir {
         let dir_entry = match dir_entry {
             Ok(e) => e,
@@ -598,7 +722,9 @@ pub fn scan_recoverable_scripts(
                 continue;
             }
         };
-        if let Some(entry) = inspect_recoverable_entry(&dir_entry, &mut report.warnings) {
+        if let Some(entry) =
+            inspect_recoverable_entry(&dir_entry, &mut read_buf, &mut report.warnings)
+        {
             report.entries.push(entry);
         }
     }
@@ -1393,6 +1519,36 @@ mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].event_line_count, 2);
+    }
+
+    #[test]
+    fn scan_recoverable_scripts_counts_bomless_pure_ascii_utf16le_and_utf16be() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line1\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line2\n";
+        let little_endian_bytes: Vec<u8> = ass.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let big_endian_bytes: Vec<u8> = ass.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        fs::write(dir.path().join("le.ass"), &little_endian_bytes).expect("write le");
+        fs::write(dir.path().join("be.ass"), &big_endian_bytes).expect("write be");
+
+        let report = scan_recoverable_scripts(dir.path()).expect("scan");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].event_line_count, 2);
+        assert_eq!(report.entries[1].event_line_count, 2);
+    }
+
+    #[test]
+    fn swar_scan_handles_lf_vt_borrow_edge_crlf_multibyte_and_no_trailing_nl() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Include 0x0A followed immediately by 0x0B (SWAR borrow false-positive case),
+        // CRLF endings, UTF-8 Vietnamese text, and a final Dialogue line without trailing '\n'.
+        let ass = "[Script Info]\r\nTitle: Tiếng Việt\r\n\n\x0B\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\n\x0BDialogue: not-counted\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Đẹp quá\r\nComment: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,No trailing nl";
+        fs::write(dir.path().join("edge.ass"), ass.as_bytes()).expect("write edge");
+
+        let report = scan_recoverable_scripts(dir.path()).expect("scan");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].event_line_count, 3);
     }
 }
 

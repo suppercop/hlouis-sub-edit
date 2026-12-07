@@ -172,14 +172,11 @@ impl IncrementalTokenizer {
         }
         if first_tok > 0
             && first_tok < self.tokens.len()
-            && self.tokens[first_tok].kind == TokenKind::OverrideBrace
-            && new_text.as_bytes().get(self.tokens[first_tok].start) != Some(&b'{')
+            && is_closing_override_brace(&self.tokens, first_tok)
         {
             while first_tok > 0 {
-                first_tok = first_tok.saturating_sub(1);
-                if self.tokens[first_tok].kind == TokenKind::OverrideBrace
-                    && new_text.as_bytes().get(self.tokens[first_tok].start) == Some(&b'{')
-                {
+                first_tok -= 1;
+                if self.tokens[first_tok].kind == TokenKind::OverrideBrace {
                     break;
                 }
             }
@@ -299,25 +296,82 @@ fn shift_token_spans(tokens: &mut [TokenSpan], delta: isize) {
 }
 
 #[inline]
-const fn is_inside_override_token(kind: TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::TagName
-            | TokenKind::TagValue
-            | TokenKind::KaraokeTag
-            | TokenKind::Comment
-            | TokenKind::Error
-    )
+const fn is_definite_inside_override(kind: TokenKind) -> Option<bool> {
+    match kind {
+        TokenKind::TagName | TokenKind::TagValue | TokenKind::KaraokeTag | TokenKind::Comment => {
+            Some(true)
+        }
+        TokenKind::PlainText | TokenKind::Escape => Some(false),
+        TokenKind::DrawingCommand | TokenKind::OverrideBrace | TokenKind::Error => None,
+    }
+}
+
+#[inline]
+fn is_closing_override_brace(tokens: &[TokenSpan], idx: usize) -> bool {
+    if tokens[idx].kind != TokenKind::OverrideBrace {
+        return false;
+    }
+    let mut j = idx;
+    while j > 0 && tokens[j - 1].kind == TokenKind::OverrideBrace {
+        j -= 1;
+    }
+    let offset = idx - j;
+    if j == 0 {
+        !offset.is_multiple_of(2)
+    } else {
+        inside_override_at_impl(tokens, j - 1, !offset.is_multiple_of(2))
+    }
 }
 
 #[inline]
 fn is_inside_override_at(tokens: &[TokenSpan], idx: usize) -> bool {
-    let kind = tokens[idx].kind;
-    if is_inside_override_token(kind) {
-        return true;
+    inside_override_at_impl(tokens, idx, false)
+}
+
+fn inside_override_at_impl(tokens: &[TokenSpan], mut idx: usize, mut flip: bool) -> bool {
+    loop {
+        let kind = tokens[idx].kind;
+        if let Some(inside) = is_definite_inside_override(kind) {
+            return inside ^ flip;
+        }
+        if kind == TokenKind::DrawingCommand {
+            // Vector `\clip`/`\iclip` payloads emit `DrawingCommand` immediately after `TagValue` (`(`).
+            let inside = idx > 0 && tokens[idx - 1].kind == TokenKind::TagValue;
+            return inside ^ flip;
+        }
+        if kind == TokenKind::OverrideBrace {
+            return flip;
+        }
+        // `TokenKind::Error`: walk back past contiguous `Error` spans to distinguish an in-block
+        // error (e.g. `\bogus` or nested `{` after an opening `{`) from a stray `}` outside `{}`.
+        while idx > 0 && tokens[idx - 1].kind == TokenKind::Error {
+            idx -= 1;
+        }
+        if idx == 0 {
+            return flip;
+        }
+        let prev_kind = tokens[idx - 1].kind;
+        if prev_kind == TokenKind::OverrideBrace {
+            let mut j = idx - 1;
+            while j > 0 && tokens[j - 1].kind == TokenKind::OverrideBrace {
+                j -= 1;
+            }
+            let offset = (idx - 1) - j;
+            flip ^= offset.is_multiple_of(2);
+            if j == 0 {
+                return flip;
+            }
+            idx = j - 1;
+            continue;
+        }
+        if let Some(inside) = is_definite_inside_override(prev_kind) {
+            return inside ^ flip;
+        }
+        let inside = prev_kind == TokenKind::DrawingCommand
+            && idx >= 2
+            && tokens[idx - 2].kind == TokenKind::TagValue;
+        return inside ^ flip;
     }
-    // Vector `\clip`/`\iclip` payloads emit `DrawingCommand` immediately after `TagValue` (`(`).
-    kind == TokenKind::DrawingCommand && idx > 0 && tokens[idx - 1].kind == TokenKind::TagValue
 }
 
 #[inline]
@@ -497,6 +551,7 @@ fn tokenize_slice_with_state(
                     base_offset + pos + 1,
                     &mut in_drawing,
                     true,
+                    0,
                     out,
                 );
                 out.push(TokenSpan {
@@ -597,14 +652,28 @@ enum TagSpecial {
     Transform,
 }
 
+const MAX_TRANSFORM_DEPTH: usize = 32;
+
 #[allow(clippy::too_many_lines)]
 fn tokenize_override_body(
     body: &[u8],
     base: usize,
     in_drawing: &mut bool,
     allow_drawing_toggle: bool,
+    depth: usize,
     out: &mut Vec<TokenSpan>,
 ) {
+    if depth >= MAX_TRANSFORM_DEPTH {
+        if !body.is_empty() {
+            out.push(TokenSpan {
+                start: base,
+                end: base + body.len(),
+                kind: TokenKind::TagValue,
+                drawing_after: *in_drawing,
+            });
+        }
+        return;
+    }
     let len = body.len();
     let mut pos = 0usize;
 
@@ -719,6 +788,7 @@ fn tokenize_override_body(
                             inner_base + first_bs,
                             &mut local_drawing,
                             false,
+                            depth + 1,
                             out,
                         );
                         // Closing `)` as TagValue.
@@ -1337,6 +1407,23 @@ mod tests {
         inc.set_text(r"Hello\NWorld");
         inc.re_tokenize_edit("HelloNWorld", 5, 6, 5);
         assert_eq!(inc.tokens(), tokenize("HelloNWorld").as_slice());
+
+        // Inserting `{` or replacing `}` at/around closing `}` must step back to opening `{`.
+        inc.set_text("{}");
+        inc.re_tokenize_edit("{{}", 1, 1, 2);
+        assert_eq!(inc.tokens(), tokenize("{{}").as_slice());
+
+        inc.set_text("{}");
+        inc.re_tokenize_edit("{{", 1, 2, 2);
+        assert_eq!(inc.tokens(), tokenize("{{").as_slice());
+
+        inc.set_text("x{}{}y");
+        inc.re_tokenize_edit("x{}{{}y", 4, 4, 5);
+        assert_eq!(inc.tokens(), tokenize("x{}{{}y").as_slice());
+
+        inc.set_text(r"{\b1}");
+        inc.re_tokenize_edit(r"{\b1{", 4, 5, 5);
+        assert_eq!(inc.tokens(), tokenize(r"{\b1{").as_slice());
     }
 
     #[test]
@@ -1390,5 +1477,65 @@ mod tests {
                 |t| t.kind == TokenKind::DrawingCommand && &unclosed[t.start..t.end] == "m 0 0"
             )
         );
+    }
+
+    #[test]
+    fn deeply_nested_transform_caps_recursion_depth_without_overflow_in_linear_time() {
+        let mut line = String::with_capacity(40_005);
+        line.push('{');
+        for _ in 0..10_000 {
+            line.push_str(r"\t(");
+        }
+        line.push_str(r"\fs48");
+        for _ in 0..10_000 {
+            line.push(')');
+        }
+        line.push('}');
+
+        let _ = tokenize(&line);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                let out = tokenize(&line);
+                let dt = t0.elapsed().as_millis();
+                assert_ne!(out.len(), 0);
+                dt
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 250 } else { 5 };
+        assert!(
+            min_ms < budget_ms,
+            "10k nested \\t( min-of-3 took {min_ms}ms (budget < {budget_ms}ms)"
+        );
+        let toks = tokenize(&line);
+        assert_eq!(toks.first().map(|t| t.start), Some(0));
+        assert_eq!(toks.last().map(|t| t.end), Some(line.len()));
+        assert!(toks.windows(2).all(|w| w[0].end == w[1].start));
+    }
+
+    #[test]
+    fn incremental_retokenize_handles_stray_closing_brace_and_in_block_errors() {
+        let cases = [
+            ("}{}", "}{a}", 2usize, 2usize, 3usize),
+            ("{?}{}", "{?}{a}", 4, 4, 5),
+            (r"{\?}{}", r"{\?}{a}", 5, 5, 6),
+            (r"{\?}}{}", r"{\?}}{a}", 6, 6, 7),
+            ("}}{}", "}}{a}", 3, 3, 4),
+            ("{}{}", "{?}{}", 1, 1, 2),
+            ("}{?", "}{?a", 3, 3, 4),
+            ("}{", "}{a", 2, 2, 3),
+            ("{{}", "{{a}", 2, 2, 3),
+        ];
+        for (before, after, edit_start, old_end, new_end) in cases {
+            let mut inc = IncrementalTokenizer::new();
+            inc.set_text(before);
+            inc.re_tokenize_edit(after, edit_start, old_end, new_end);
+            assert_eq!(
+                inc.tokens(),
+                tokenize(after).as_slice(),
+                "mismatch for {before:?} -> {after:?}"
+            );
+        }
     }
 }

@@ -93,22 +93,39 @@ fn preprocess_srt_br(input: &str, out: &mut String) {
         return;
     }
     let bytes = input.as_bytes();
+    let mut cached_gt: Option<usize> = None;
+    let mut no_more_gt = false;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<'
+            && !no_more_gt
             && i + 3 < bytes.len()
             && bytes[i + 1].eq_ignore_ascii_case(&b'b')
             && bytes[i + 2].eq_ignore_ascii_case(&b'r')
-            && let Some(rel_gt) = bytes[i + 3..].iter().position(|&b| b == b'>')
         {
-            let between = input[i + 3..i + 3 + rel_gt].trim();
-            if between.is_empty() || between == "/" {
-                while out.ends_with([' ', '\t']) {
-                    out.pop();
+            let gt = match cached_gt {
+                Some(g) if g >= i + 3 => Some(g),
+                _ => {
+                    if let Some(rel) = bytes[i + 3..].iter().position(|&b| b == b'>') {
+                        let g = i + 3 + rel;
+                        cached_gt = Some(g);
+                        Some(g)
+                    } else {
+                        no_more_gt = true;
+                        None
+                    }
                 }
-                out.push('\n');
-                i += 3 + rel_gt + 1;
-                continue;
+            };
+            if let Some(gt) = gt {
+                let between = input[i + 3..gt].trim();
+                if between.is_empty() || between == "/" {
+                    while out.ends_with([' ', '\t']) {
+                        out.pop();
+                    }
+                    out.push('\n');
+                    i = gt + 1;
+                    continue;
+                }
             }
         }
         let start = i;
@@ -136,7 +153,7 @@ pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         LineEnding::Lf
     };
 
-    let lines: Vec<&str> = body.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let lines: Vec<&str> = crate::split_lines_any(body).collect();
 
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
@@ -256,13 +273,25 @@ fn ass_bgr_to_html_hex(arg: &str) -> Option<String> {
     Some(format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HtmlTagKind {
     Bold,
     Italic,
     Underline,
     Strike,
     Font,
+}
+
+impl HtmlTagKind {
+    const fn open_str(self) -> &'static str {
+        match self {
+            Self::Bold => "<b>",
+            Self::Italic => "<i>",
+            Self::Underline => "<u>",
+            Self::Strike => "<s>",
+            Self::Font => "<font>",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -286,6 +315,8 @@ impl OpenHtmlTag {
 #[derive(Default)]
 struct SrtWriteState {
     stack: Vec<OpenHtmlTag>,
+    pending_simple: [Option<HtmlTagKind>; 4],
+    pending_len: usize,
     font_color: Option<String>,
     font_face: Option<String>,
     font_size: Option<String>,
@@ -293,12 +324,12 @@ struct SrtWriteState {
 }
 
 impl SrtWriteState {
-    fn is_open(&self, kind: &HtmlTagKind) -> bool {
-        self.stack.iter().any(|t| &t.kind == kind)
+    fn is_open(&self, kind: HtmlTagKind) -> bool {
+        self.stack.iter().any(|t| t.kind == kind)
     }
 
     fn open_simple(&mut self, kind: HtmlTagKind, open_tag: &str, out: &mut String) {
-        if self.is_open(&kind) {
+        if self.is_open(kind) {
             return;
         }
         out.push_str(open_tag);
@@ -308,15 +339,49 @@ impl SrtWriteState {
         });
     }
 
-    fn close_kind(&mut self, kind: &HtmlTagKind, out: &mut String) {
-        let Some(pos) = self.stack.iter().rposition(|t| &t.kind == kind) else {
+    fn set_simple(&mut self, kind: HtmlTagKind, on: bool, out: &mut String) {
+        if on {
+            if self.is_open(kind) || self.pending_simple[..self.pending_len].contains(&Some(kind)) {
+                return;
+            }
+            if self.pending_len < self.pending_simple.len() {
+                self.pending_simple[self.pending_len] = Some(kind);
+                self.pending_len += 1;
+            }
+        } else {
+            if let Some(pos) = self.pending_simple[..self.pending_len]
+                .iter()
+                .position(|&k| k == Some(kind))
+            {
+                for idx in pos..self.pending_len - 1 {
+                    self.pending_simple[idx] = self.pending_simple[idx + 1];
+                }
+                self.pending_len -= 1;
+                self.pending_simple[self.pending_len] = None;
+            }
+            self.close_kind(kind, out);
+        }
+    }
+
+    fn sync_tags(&mut self, out: &mut String) {
+        for idx in 0..self.pending_len {
+            if let Some(kind) = self.pending_simple[idx].take() {
+                self.open_simple(kind, kind.open_str(), out);
+            }
+        }
+        self.pending_len = 0;
+        self.sync_font(out);
+    }
+
+    fn close_kind(&mut self, kind: HtmlTagKind, out: &mut String) {
+        let Some(pos) = self.stack.iter().rposition(|t| t.kind == kind) else {
             return;
         };
         let mut reopen = Vec::with_capacity(self.stack.len().saturating_sub(pos + 1));
         while self.stack.len() > pos {
             if let Some(top) = self.stack.pop() {
                 out.push_str(top.close_str());
-                if &top.kind != kind {
+                if top.kind != kind {
                     reopen.push(top);
                 }
             }
@@ -332,7 +397,7 @@ impl SrtWriteState {
             return;
         }
         self.font_dirty = false;
-        self.close_kind(&HtmlTagKind::Font, out);
+        self.close_kind(HtmlTagKind::Font, out);
         if self.font_color.is_none() && self.font_face.is_none() && self.font_size.is_none() {
             return;
         }
@@ -355,6 +420,10 @@ impl SrtWriteState {
     }
 
     fn close_all(&mut self, out: &mut String) {
+        for slot in &mut self.pending_simple[..self.pending_len] {
+            *slot = None;
+        }
+        self.pending_len = 0;
         self.font_color = None;
         self.font_face = None;
         self.font_size = None;
@@ -368,32 +437,287 @@ impl SrtWriteState {
 /// Converts ASS dialogue text into SRT cue text, preserving `{\an1}`..`{\an9}`, converting
 /// `\b`/`\i`/`\u`/`\s`/`\c`/`\1c`/`\fn`/`\fs`/`\r`, converting `\N`/`\n` to `nl`, and emitting
 /// properly nested, closed HTML tags before end of cue.
+fn push_normalized_raw_lines(out: &mut String, src: &str, nl: &str, collapse_blank: bool) {
+    let bytes = src.as_bytes();
+    let mut start = 0usize;
+    let mut wrote_any = false;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        let is_end = i == bytes.len();
+        if is_end || bytes[i] == b'\r' || bytes[i] == b'\n' {
+            let line = &src[start..i];
+            if !collapse_blank || !line.trim().is_empty() {
+                if wrote_any {
+                    out.push_str(nl);
+                }
+                out.push_str(line);
+                wrote_any = true;
+            }
+            if is_end {
+                break;
+            }
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+#[inline]
+fn is_blank_srt_segment(seg: &[u8]) -> bool {
+    for &b in seg {
+        if matches!(b, b'!'..=b'~') {
+            return false;
+        }
+        if b >= 0x80 || !b.is_ascii_whitespace() {
+            return std::str::from_utf8(seg).is_ok_and(|s| s.trim().is_empty());
+        }
+    }
+    true
+}
+
+#[inline]
+fn find_nl_offset(haystack: &[u8], nl: &[u8]) -> Option<usize> {
+    if nl.len() == 1 {
+        let b0 = nl[0];
+        return haystack.iter().position(|&b| b == b0);
+    }
+    if nl.len() == 1 {
+        let b0 = nl[0];
+        return haystack.iter().position(|&b| b == b0);
+    }
+    if nl == b"\r\n" {
+        let mut off = 0usize;
+        while let Some(rel) = haystack[off..].iter().position(|&b| b == b'\n') {
+            let pos = off + rel;
+            if pos > 0 && haystack[pos - 1] == b'\r' {
+                return Some(pos - 1);
+            }
+            off = pos + 1;
+        }
+        return None;
+    }
+    haystack.windows(nl.len()).position(|w| w == nl)
+}
+
+fn compact_srt_lines_in_place(out: &mut String, nl: &str) {
+    if out.is_empty() || nl.is_empty() {
+        return;
+    }
+    if !out.contains(nl) {
+        if out.trim().is_empty() {
+            out.clear();
+        }
+        return;
+    }
+    let nl_bytes = nl.as_bytes();
+    let nl_len = nl_bytes.len();
+    let mut buf = std::mem::take(out).into_bytes();
+    let total_len = buf.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
+    let mut wrote_any = false;
+
+    while read <= total_len {
+        let rel_nl = find_nl_offset(&buf[read..], nl_bytes);
+        let seg_end = rel_nl.map_or(total_len, |r| read + r);
+        if !is_blank_srt_segment(&buf[read..seg_end]) {
+            if wrote_any {
+                if write + nl_len < read {
+                    buf[write..write + nl_len].copy_from_slice(nl_bytes);
+                }
+                write += nl_len;
+            }
+            let seg_len = seg_end - read;
+            if write != read && seg_len > 0 {
+                buf.copy_within(read..seg_end, write);
+            }
+            write += seg_len;
+            wrote_any = true;
+        }
+        if rel_nl.is_none() {
+            break;
+        }
+        read = seg_end + nl_len;
+    }
+
+    buf.truncate(write);
+    *out = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+}
+
+#[inline]
+const fn has_zero_byte_u64(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn has_special_srt_bytes(bytes: &[u8]) -> bool {
+    const LO_BITS: u64 = 0x0101_0101_0101_0101;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let hit = has_zero_byte_u64(w ^ (u64::from(b'{') * LO_BITS))
+            | has_zero_byte_u64(w ^ (u64::from(b'\\') * LO_BITS))
+            | has_zero_byte_u64(w ^ (u64::from(b'\n') * LO_BITS))
+            | has_zero_byte_u64(w ^ (u64::from(b'\r') * LO_BITS));
+        if hit != 0 {
+            return true;
+        }
+    }
+    rem.iter()
+        .any(|&b| matches!(b, b'{' | b'\\' | b'\n' | b'\r'))
+}
+
+#[cold]
+#[inline(never)]
+fn is_whitespace_only_slow(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+#[inline]
+fn fast_plain_srt_text(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if has_special_srt_bytes(bytes) {
+        return None;
+    }
+    if !matches!(bytes.first(), Some(b'!'..=b'~')) && is_whitespace_only_slow(text) {
+        return Some("");
+    }
+    Some(text)
+}
+
+#[inline]
+fn ass_to_srt_append(text: &str, nl: &str, cue_buf: &mut String, out: &mut String) {
+    if let Some(clean) = fast_plain_srt_text(text) {
+        out.push_str(clean);
+        return;
+    }
+    cue_buf.clear();
+    ass_to_srt_slow_into(text, nl, cue_buf);
+    out.push_str(cue_buf);
+}
+
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_lines)]
-fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
-    out.clear();
+fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
     if !text.as_bytes().iter().any(|&b| b == b'{' || b == b'\\') {
-        out.push_str(text);
+        push_normalized_raw_lines(out, text, nl, true);
         return;
     }
 
     let mut state = SrtWriteState::default();
     let mut alignment_prefix: Option<u8> = None;
+    let mut any_non_ws_emitted = false;
+    let mut pending_ws = String::new();
+    let mut saw_nl = false;
+    let mut line_has_non_ws = false;
+    let mut needs_compact = false;
 
     for block in parse_text_blocks(text) {
         match block {
             TextBlock::Plain(s) => {
                 if !s.is_empty() {
-                    state.sync_font(out);
-                    out.push_str(&s);
+                    if s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+                        let bytes = s.as_bytes();
+                        let mut start = 0usize;
+                        let mut i = 0usize;
+                        while i <= bytes.len() {
+                            let is_end = i == bytes.len();
+                            if is_end || bytes[i] == b'\r' || bytes[i] == b'\n' {
+                                let seg = &s[start..i];
+                                let seg_blank = is_blank_srt_segment(seg.as_bytes());
+                                if any_non_ws_emitted {
+                                    state.sync_tags(out);
+                                    out.push_str(seg);
+                                    if seg_blank {
+                                        needs_compact = true;
+                                    } else {
+                                        line_has_non_ws = true;
+                                    }
+                                } else if seg_blank {
+                                    pending_ws.clear();
+                                } else {
+                                    state.sync_tags(out);
+                                    if !pending_ws.is_empty() {
+                                        out.push_str(&pending_ws);
+                                        pending_ws.clear();
+                                    }
+                                    out.push_str(seg);
+                                    any_non_ws_emitted = true;
+                                    line_has_non_ws = true;
+                                }
+                                if is_end {
+                                    break;
+                                }
+                                if any_non_ws_emitted {
+                                    out.push_str(nl);
+                                    saw_nl = true;
+                                    if !line_has_non_ws {
+                                        needs_compact = true;
+                                    }
+                                    line_has_non_ws = false;
+                                }
+                                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                                start = i;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else if !any_non_ws_emitted {
+                        if is_blank_srt_segment(s.as_bytes()) {
+                            pending_ws.push_str(&s);
+                        } else {
+                            state.sync_tags(out);
+                            if !pending_ws.is_empty() {
+                                out.push_str(&pending_ws);
+                                pending_ws.clear();
+                            }
+                            out.push_str(&s);
+                            any_non_ws_emitted = true;
+                            line_has_non_ws = true;
+                        }
+                    } else {
+                        state.sync_tags(out);
+                        if !line_has_non_ws && !is_blank_srt_segment(s.as_bytes()) {
+                            line_has_non_ws = true;
+                        }
+                        out.push_str(&s);
+                    }
                 }
             }
             TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
-                state.sync_font(out);
-                out.push_str(nl);
+                if any_non_ws_emitted {
+                    state.sync_tags(out);
+                    if !line_has_non_ws {
+                        needs_compact = true;
+                    }
+                    saw_nl = true;
+                    line_has_non_ws = false;
+                    out.push_str(nl);
+                } else {
+                    pending_ws.clear();
+                }
             }
             TextBlock::Escape(EscapeKind::HardSpace) => {
-                state.sync_font(out);
-                out.push(' ');
+                if any_non_ws_emitted {
+                    state.sync_tags(out);
+                    out.push(' ');
+                } else {
+                    pending_ws.push(' ');
+                }
             }
             TextBlock::Drawing { .. } => {}
             TextBlock::Override { items, closed: _ } => {
@@ -414,32 +738,19 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
                         "b" => {
                             let is_bold = raw_arg == "1"
                                 || raw_arg.parse::<i32>().is_ok_and(|w| !(0..600).contains(&w));
-                            if is_bold {
-                                state.open_simple(HtmlTagKind::Bold, "<b>", out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Bold, out);
-                            }
+                            state.set_simple(HtmlTagKind::Bold, is_bold, out);
                         }
                         "i" => {
-                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
-                                state.open_simple(HtmlTagKind::Italic, "<i>", out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Italic, out);
-                            }
+                            let is_italic = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
+                            state.set_simple(HtmlTagKind::Italic, is_italic, out);
                         }
                         "u" => {
-                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
-                                state.open_simple(HtmlTagKind::Underline, "<u>", out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Underline, out);
-                            }
+                            let is_underline = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
+                            state.set_simple(HtmlTagKind::Underline, is_underline, out);
                         }
                         "s" => {
-                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
-                                state.open_simple(HtmlTagKind::Strike, "<s>", out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Strike, out);
-                            }
+                            let is_strike = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
+                            state.set_simple(HtmlTagKind::Strike, is_strike, out);
                         }
                         "c" | "1c" => {
                             let next_color = ass_bgr_to_html_hex(raw_arg);
@@ -472,6 +783,9 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
         }
     }
 
+    if needs_compact || (saw_nl && !line_has_non_ws) || (!line_has_non_ws && !out.is_empty()) {
+        compact_srt_lines_in_place(out, nl);
+    }
     state.close_all(out);
 
     if let Some(an) = alignment_prefix {
@@ -487,8 +801,8 @@ pub fn write_srt(script: &ScriptFile) -> String {
     let event_count = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
-    let mut out = String::with_capacity(event_count * 64);
-    let mut cue_buf = String::with_capacity(128);
+    let mut out = String::with_capacity(event_count * 80);
+    let mut cue_buf = String::new();
     let mut cue_num = 0usize;
 
     for ev in script.events() {
@@ -504,10 +818,143 @@ pub fn write_srt(script: &ScriptFile) -> String {
         out.push_str(" --> ");
         format_srt_time(ev.end(), &mut out);
         out.push_str(nl);
-        ass_to_srt_into(ev.text(), nl, &mut cue_buf);
-        out.push_str(&cue_buf);
+        ass_to_srt_append(ev.text(), nl, &mut cue_buf, &mut out);
         out.push_str(nl);
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime, ScriptFile};
+
+    #[test]
+    fn write_srt_collapses_blank_lines_on_fast_path_plain_and_ass_newlines_for_clean_roundtrip() {
+        let mut script = ScriptFile::new_default();
+        let events = script.events_section_mut().expect("events section");
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "\n\nFast\r\n   \r\nPath\n\n".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(300),
+            AssTime::from_cs(400),
+            "{\\an8}\\N\\N{\\i1}First\\N  \\h  \\NSecond{\\i0}\\N\\N".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(500),
+            AssTime::from_cs(600),
+            "{}Raw\n\n\r   \nLine".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(700),
+            AssTime::from_cs(800),
+            "{\\i1}Top\\N\\NBottom\\N\\N{\\i0}\\N".to_owned(),
+        ));
+
+        let srt = write_srt(&script);
+        assert!(!srt.contains("\r\n\r\n\r\n") && !srt.contains("\n\n\n"));
+        let (roundtrip, warnings) = open_srt(&srt).expect("open_srt");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let texts: Vec<&str> = roundtrip.events().map(AssEvent::text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Fast\\NPath",
+                "{\\an8}{\\i1}First\\NSecond{\\i0}",
+                "Raw\\NLine",
+                "{\\i1}Top\\NBottom\\N{\\i0}",
+            ]
+        );
+    }
+
+    #[test]
+    fn srt_export_defers_leading_blank_lines_inside_tags_and_compacts_in_linear_time() {
+        let mut script = ScriptFile::new_default();
+        script.line_ending = LineEnding::Lf;
+        let events = script.events_section_mut().expect("events");
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{\i1}\N\NHi{\i0}".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(300),
+            AssTime::from_cs(400),
+            "{\\i1}  \\h\n\nHi{\\i0}".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(500),
+            AssTime::from_cs(600),
+            r"{\i1}\N\N{\i0}".to_owned(),
+        ));
+        let srt = write_srt(&script);
+        assert!(
+            srt.contains("1\n00:00:01,000 --> 00:00:02,000\n<i>Hi</i>\n"),
+            "{srt:?}"
+        );
+        assert!(
+            srt.contains("2\n00:00:03,000 --> 00:00:04,000\n<i>Hi</i>\n"),
+            "{srt:?}"
+        );
+        assert!(
+            srt.contains("3\n00:00:05,000 --> 00:00:06,000\n\n"),
+            "{srt:?}"
+        );
+
+        // 100k `a\N\N` must compact in single-pass O(n) (< 20 ms).
+        let mut big = ScriptFile::new_default();
+        big.line_ending = LineEnding::Lf;
+        big.events_section_mut()
+            .expect("events")
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                r"a\N\N".repeat(100_000),
+            ));
+        let _ = write_srt(&big);
+        let min_ms = (0..3)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                let out = write_srt(&big);
+                let dt = t0.elapsed().as_millis();
+                assert!(!out.contains("\n\na\n"));
+                dt
+            })
+            .min()
+            .unwrap_or_default();
+        let budget_ms = if cfg!(debug_assertions) { 500 } else { 20 };
+        assert!(
+            min_ms < budget_ms,
+            "100k `a\\N\\N` SRT export min-of-3 took {min_ms}ms (expected < {budget_ms}ms)"
+        );
+        let big_srt = write_srt(&big);
+        assert!(!big_srt.contains("\n\na\n"));
+        assert!(big_srt.contains("a\na\n"));
+
+        // 200k repeated `<br ` before `>` must stay linear time.
+        let mut pathological = format!(
+            "1\n00:00:01,000 --> 00:00:02,000\n{}>\n",
+            "<br ".repeat(50_000)
+        );
+        pathological.push_str(&"<br ".repeat(50_000));
+        let _ = open_srt(&pathological).expect("pathological br");
+        let min_br_ms = (0..3)
+            .map(|_| {
+                let t_br = std::time::Instant::now();
+                let (parsed_br, _) = open_srt(&pathological).expect("pathological br");
+                assert_eq!(parsed_br.events().count(), 1);
+                t_br.elapsed().as_millis()
+            })
+            .min()
+            .unwrap_or_default();
+        let br_budget_ms = if cfg!(debug_assertions) { 400 } else { 40 };
+        assert!(
+            min_br_ms < br_budget_ms,
+            "preprocess_srt_br min-of-3 took {min_br_ms}ms (expected < {br_budget_ms}ms)"
+        );
+    }
 }

@@ -7,6 +7,7 @@
 use egui::{Color32, FontId, Galley, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use settings::AppSettings;
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
@@ -63,6 +64,25 @@ pub struct LogRecord {
     pub message: String,
 }
 
+#[derive(Debug, Clone)]
+struct InnerLogRecord {
+    timestamp_ms: u64,
+    level: LogLevel,
+    target: Cow<'static, str>,
+    message: String,
+}
+
+impl From<&InnerLogRecord> for LogRecord {
+    fn from(r: &InnerLogRecord) -> Self {
+        Self {
+            timestamp_ms: r.timestamp_ms,
+            level: r.level,
+            target: r.target.as_ref().to_owned(),
+            message: r.message.clone(),
+        }
+    }
+}
+
 /// Thread-safe bounded ring buffer backing both [`TracingRingLayer`] and [`show_log_window`].
 #[derive(Debug, Clone)]
 pub struct RingLogBuffer {
@@ -81,11 +101,13 @@ struct RingInner {
     capacity: usize,
     head: usize,
     revision: u64,
-    entries: Vec<LogRecord>,
+    total_pushed: u64,
+    clear_epoch: u64,
+    entries: Vec<InnerLogRecord>,
 }
 
 impl RingInner {
-    fn iter_chronological(&self) -> impl Iterator<Item = &LogRecord> {
+    fn iter_chronological(&self) -> impl DoubleEndedIterator<Item = &InnerLogRecord> {
         let (first, second) = if self.entries.len() < self.capacity {
             (self.entries.as_slice(), &[][..])
         } else {
@@ -144,7 +166,7 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
 }
 
 #[inline]
-fn record_matches(r: &LogRecord, min_level: LogLevel, m_low: &str, s_low: &str) -> bool {
+fn record_matches(r: &InnerLogRecord, min_level: LogLevel, m_low: &str, s_low: &str) -> bool {
     r.level >= min_level
         && (m_low.is_empty() || contains_ascii_ci(&r.target, m_low))
         && (s_low.is_empty()
@@ -165,6 +187,8 @@ impl RingLogBuffer {
                     capacity: cap,
                     head: 0,
                     revision: 0,
+                    total_pushed: 0,
+                    clear_epoch: 0,
                     entries: Vec::with_capacity(cap),
                 }),
             }),
@@ -175,26 +199,37 @@ impl RingLogBuffer {
     /// capacity).
     #[inline]
     pub fn push(&self, record: LogRecord) {
+        self.push_inner(InnerLogRecord {
+            timestamp_ms: record.timestamp_ms,
+            level: record.level,
+            target: Cow::Owned(record.target),
+            message: record.message,
+        });
+    }
+
+    #[inline]
+    fn push_inner(&self, record: InnerLogRecord) {
         let mut guard = self
             .shared
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if guard.entries.len() < guard.capacity {
-            guard.entries.push(record);
-            self.shared
-                .len
-                .store(guard.entries.len(), Ordering::Release);
-        } else {
-            let idx = guard.head;
-            guard.entries[idx] = record;
-            let next = idx + 1;
-            guard.head = if next == guard.capacity { 0 } else { next };
-        }
+        guard.total_pushed = guard.total_pushed.wrapping_add(1);
         guard.revision = guard.revision.wrapping_add(1);
         self.shared
             .revision
             .store(guard.revision, Ordering::Release);
+        if guard.entries.len() == guard.capacity {
+            let idx = guard.head;
+            guard.entries[idx] = record;
+            let next = idx + 1;
+            guard.head = if next == guard.capacity { 0 } else { next };
+        } else {
+            guard.entries.push(record);
+            self.shared
+                .len
+                .store(guard.entries.len(), Ordering::Release);
+        }
     }
 
     /// Returns the number of entries currently stored in the ring buffer (lock-free).
@@ -236,7 +271,7 @@ impl RingLogBuffer {
         guard
             .iter_chronological()
             .filter(|r| record_matches(r, min_level, &m_low, &s_low))
-            .cloned()
+            .map(LogRecord::from)
             .collect()
     }
 
@@ -276,6 +311,7 @@ impl RingLogBuffer {
             .unwrap_or_else(PoisonError::into_inner);
         guard.entries.clear();
         guard.head = 0;
+        guard.clear_epoch = guard.clear_epoch.wrapping_add(1);
         guard.revision = guard.revision.wrapping_add(1);
         self.shared.len.store(0, Ordering::Release);
         self.shared
@@ -288,42 +324,269 @@ impl RingLogBuffer {
         Arc::as_ptr(&self.shared) as usize
     }
 
-    fn fill_formatted_rows(
+    #[allow(clippy::too_many_arguments)]
+    fn sync_rows_into(
         &self,
         min_level: LogLevel,
         module_filter: &str,
         search: &str,
-        out: &mut Vec<(LogLevel, String)>,
+        can_incremental: bool,
+        cache_clear_epoch: &mut u64,
+        cache_last_seq: &mut u64,
+        scratch: &mut Vec<(u64, InnerLogRecord)>,
+        rows_out: &mut Vec<(LogLevel, String)>,
+        seqs_out: &mut Vec<u64>,
+        galleys_out: &mut Vec<Option<Arc<Galley>>>,
+        extra_heights: &mut Vec<(usize, f32)>,
+        extra_prefix: &mut Vec<f32>,
+        total_extra_height: &mut f32,
     ) -> u64 {
-        out.clear();
+        let (did_incremental, synced_rev, synced_epoch, new_last_seq, oldest_seq) = self
+            .collect_log_rows_locked(
+                min_level,
+                module_filter,
+                search,
+                can_incremental,
+                *cache_clear_epoch,
+                *cache_last_seq,
+                scratch,
+            );
+
+        if did_incremental {
+            apply_incremental_log_rows(
+                oldest_seq,
+                new_last_seq,
+                cache_last_seq,
+                scratch,
+                rows_out,
+                seqs_out,
+                galleys_out,
+                extra_heights,
+                extra_prefix,
+                total_extra_height,
+            );
+            return synced_rev;
+        }
+
+        apply_full_log_rows(
+            synced_epoch,
+            new_last_seq,
+            cache_clear_epoch,
+            cache_last_seq,
+            scratch,
+            rows_out,
+            seqs_out,
+            galleys_out,
+            extra_heights,
+            extra_prefix,
+            total_extra_height,
+        );
+        synced_rev
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_log_rows_locked(
+        &self,
+        min_level: LogLevel,
+        module_filter: &str,
+        search: &str,
+        can_incremental: bool,
+        cache_clear_epoch: u64,
+        cache_last_seq: u64,
+        scratch: &mut Vec<(u64, InnerLogRecord)>,
+    ) -> (bool, u64, u64, u64, u64) {
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
+        scratch.clear();
         let guard = self
             .shared
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        for r in guard
-            .iter_chronological()
-            .filter(|r| record_matches(r, min_level, &m_low, &s_low))
+        let len = guard.entries.len();
+        let base_seq = guard.total_pushed.wrapping_sub(len as u64);
+        let oldest = if len == 0 {
+            0
+        } else {
+            base_seq.wrapping_add(1)
+        };
+        let newest = guard.total_pushed;
+        if can_incremental
+            && guard.clear_epoch == cache_clear_epoch
+            && len > 0
+            && oldest <= cache_last_seq
+            && cache_last_seq <= newest
         {
-            let secs = (r.timestamp_ms / 1_000) % 86_400;
-            let h = secs / 3_600;
-            let m = (secs % 3_600) / 60;
-            let s = secs % 60;
-            let ms = r.timestamp_ms % 1_000;
-            let mut line = String::with_capacity(32 + r.target.len() + r.message.len());
-            let _ = write!(
-                line,
-                "[{h:02}:{m:02}:{s:02}.{ms:03}] [{:5}] [{}] {}",
-                r.level.tag(),
-                r.target,
-                r.message
-            );
-            out.push((r.level, line));
+            let tail_count = usize::try_from(newest.saturating_sub(cache_last_seq))
+                .unwrap_or(len)
+                .min(len);
+            let skip_count = len - tail_count;
+            for (idx, r) in guard.iter_chronological().enumerate().skip(skip_count) {
+                if record_matches(r, min_level, &m_low, &s_low) {
+                    scratch.push((base_seq.wrapping_add(idx as u64 + 1), r.clone()));
+                }
+            }
+            (true, guard.revision, guard.clear_epoch, newest, oldest)
+        } else {
+            for (idx, r) in guard.iter_chronological().enumerate() {
+                if record_matches(r, min_level, &m_low, &s_low) {
+                    scratch.push((base_seq.wrapping_add(idx as u64 + 1), r.clone()));
+                }
+            }
+            let full_newest = if len == 0 { 0 } else { newest };
+            (
+                false,
+                guard.revision,
+                guard.clear_epoch,
+                full_newest,
+                oldest,
+            )
         }
-        guard.revision
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_incremental_log_rows(
+    oldest_seq: u64,
+    new_last_seq: u64,
+    cache_last_seq: &mut u64,
+    scratch: &mut Vec<(u64, InnerLogRecord)>,
+    rows_out: &mut Vec<(LogLevel, String)>,
+    seqs_out: &mut Vec<u64>,
+    galleys_out: &mut Vec<Option<Arc<Galley>>>,
+    extra_heights: &mut Vec<(usize, f32)>,
+    extra_prefix: &mut Vec<f32>,
+    total_extra_height: &mut f32,
+) {
+    let evicted = seqs_out.partition_point(|&s| s < oldest_seq);
+    if evicted > 0 {
+        rows_out.drain(..evicted);
+        seqs_out.drain(..evicted);
+        galleys_out.drain(..evicted);
+        if !extra_heights.is_empty() {
+            let mut w = 0usize;
+            let mut acc = 0.0f32;
+            for i in 0..extra_heights.len() {
+                let (r_idx, h) = extra_heights[i];
+                if r_idx >= evicted {
+                    let new_r = r_idx - evicted;
+                    acc += h;
+                    extra_heights[w] = (new_r, h);
+                    extra_prefix[w] = acc;
+                    w += 1;
+                }
+            }
+            extra_heights.truncate(w);
+            extra_prefix.truncate(w);
+            *total_extra_height = acc;
+        }
+    }
+    for (seq, r) in scratch.drain(..) {
+        let mut line = String::new();
+        write_formatted_row(&mut line, &r);
+        rows_out.push((r.level, line));
+        seqs_out.push(seq);
+        galleys_out.push(None);
+    }
+    *cache_last_seq = new_last_seq;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_full_log_rows(
+    synced_epoch: u64,
+    new_last_seq: u64,
+    cache_clear_epoch: &mut u64,
+    cache_last_seq: &mut u64,
+    scratch: &mut Vec<(u64, InnerLogRecord)>,
+    rows_out: &mut Vec<(LogLevel, String)>,
+    seqs_out: &mut Vec<u64>,
+    galleys_out: &mut Vec<Option<Arc<Galley>>>,
+    extra_heights: &mut Vec<(usize, f32)>,
+    extra_prefix: &mut Vec<f32>,
+    total_extra_height: &mut f32,
+) {
+    let count = scratch.len();
+    seqs_out.clear();
+    for (idx, (seq, r)) in scratch.drain(..).enumerate() {
+        seqs_out.push(seq);
+        if let Some((slot_level, slot_buf)) = rows_out.get_mut(idx) {
+            *slot_level = r.level;
+            slot_buf.clear();
+            write_formatted_row(slot_buf, &r);
+        } else {
+            let mut line = String::new();
+            write_formatted_row(&mut line, &r);
+            rows_out.push((r.level, line));
+        }
+    }
+    rows_out.truncate(count);
+    galleys_out.clear();
+    galleys_out.resize(count, None);
+    extra_heights.clear();
+    extra_prefix.clear();
+    *total_extra_height = 0.0;
+    *cache_clear_epoch = synced_epoch;
+    *cache_last_seq = new_last_seq;
+}
+
+impl RingLogBuffer {
+    #[cfg(test)]
+    fn fill_formatted_rows_with_scratch(
+        &self,
+        min_level: LogLevel,
+        module_filter: &str,
+        search: &str,
+        scratch: &mut Vec<InnerLogRecord>,
+        out: &mut Vec<(LogLevel, String)>,
+    ) -> u64 {
+        let m_low = module_filter.to_ascii_lowercase();
+        let s_low = search.to_ascii_lowercase();
+        scratch.clear();
+        let rev = {
+            let guard = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            scratch.extend(
+                guard
+                    .iter_chronological()
+                    .filter(|r| record_matches(r, min_level, &m_low, &s_low))
+                    .cloned(),
+            );
+            guard.revision
+        };
+        let count = scratch.len();
+        for (idx, r) in scratch.drain(..).enumerate() {
+            if let Some((slot_level, slot_buf)) = out.get_mut(idx) {
+                *slot_level = r.level;
+                slot_buf.clear();
+                write_formatted_row(slot_buf, &r);
+            } else {
+                let mut line = String::new();
+                write_formatted_row(&mut line, &r);
+                out.push((r.level, line));
+            }
+        }
+        out.truncate(count);
+        rev
+    }
+}
+
+fn write_formatted_row(dst: &mut String, r: &InnerLogRecord) {
+    let secs = (r.timestamp_ms / 1_000) % 86_400;
+    let h = secs / 3_600;
+    let m = (secs % 3_600) / 60;
+    let s = secs % 60;
+    let ms = r.timestamp_ms % 1_000;
+    dst.reserve(32 + r.target.len() + r.message.len());
+    let _ = write!(
+        dst,
+        "[{h:02}:{m:02}:{s:02}.{ms:03}] [{:5}] [{}] {}",
+        r.level.tag(),
+        r.target,
+        r.message
+    );
 }
 
 /// `tracing-subscriber` layer capturing structured events directly into [`RingLogBuffer`].
@@ -376,10 +639,10 @@ impl<S: Subscriber> Layer<S> for TracingRingLayer {
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        self.buffer.push(LogRecord {
+        self.buffer.push_inner(InnerLogRecord {
             timestamp_ms,
             level: LogLevel::from_tracing(meta.level()),
-            target: meta.target().to_owned(),
+            target: Cow::Borrowed(meta.target()),
             message: visitor.out,
         });
     }
@@ -428,6 +691,7 @@ fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
             bytes[basic_end],
             b'\\'
                 | b'/'
+                | b':'
                 | b' '
                 | b'\t'
                 | b'"'
@@ -450,13 +714,15 @@ fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
     let mut k = basic_end + 1;
     while k < len {
         match bytes[k] {
-            b'\\' | b'/' => {
+            b'\\' => {
                 if bytes[k - 1] != b' ' {
                     return k;
                 }
                 return basic_end;
             }
-            b'\t' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'\n' | b'\r' | b':' => {
+            b' ' if bytes[k - 1] == b' ' => return basic_end,
+            b'/' | b'\t' | b'"' | b'\'' | b',' | b';' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
+            | b'=' | b'?' | b'&' | b'\n' | b'\r' | b':' => {
                 return basic_end;
             }
             _ => k += 1,
@@ -626,11 +892,15 @@ pub struct LogWindowState {
     pub last_bundle: Option<String>,
     cache_buffer_ptr: usize,
     cache_revision: u64,
+    cache_clear_epoch: u64,
+    cache_last_seq: u64,
     cache_level: LogLevel,
     cache_module: String,
     cache_search: String,
     cache_valid: bool,
     cached_rows: Vec<(LogLevel, String)>,
+    cached_seqs: Vec<u64>,
+    scratch_records: Vec<(u64, InnerLogRecord)>,
     cached_galleys: Vec<Option<Arc<Galley>>>,
     cache_font_id: Option<FontId>,
     cache_wrap_width_bits: u32,
@@ -653,11 +923,15 @@ impl Default for LogWindowState {
             last_bundle: None,
             cache_buffer_ptr: 0,
             cache_revision: 0,
+            cache_clear_epoch: 0,
+            cache_last_seq: 0,
             cache_level: LogLevel::Info,
             cache_module: String::new(),
             cache_search: String::new(),
             cache_valid: false,
             cached_rows: Vec::new(),
+            cached_seqs: Vec::new(),
+            scratch_records: Vec::new(),
             cached_galleys: Vec::new(),
             cache_font_id: None,
             cache_wrap_width_bits: 0,
@@ -674,26 +948,29 @@ impl LogWindowState {
     fn sync_cache(&mut self, buffer: &RingLogBuffer) {
         let buf_ptr = buffer.identity_ptr();
         let rev = buffer.revision();
-        if self.cache_valid
+        let can_incremental = self.cache_valid
             && self.cache_buffer_ptr == buf_ptr
-            && self.cache_revision == rev
             && self.cache_level == self.min_level
             && self.cache_module == self.module_filter
-            && self.cache_search == self.search
-        {
+            && self.cache_search == self.search;
+        if can_incremental && self.cache_revision == rev {
             return;
         }
-        let synced_rev = buffer.fill_formatted_rows(
+        let synced_rev = buffer.sync_rows_into(
             self.min_level,
             &self.module_filter,
             &self.search,
+            can_incremental,
+            &mut self.cache_clear_epoch,
+            &mut self.cache_last_seq,
+            &mut self.scratch_records,
             &mut self.cached_rows,
+            &mut self.cached_seqs,
+            &mut self.cached_galleys,
+            &mut self.cached_extra_heights,
+            &mut self.cached_extra_prefix,
+            &mut self.total_extra_height,
         );
-        self.cached_galleys.clear();
-        self.cached_galleys.resize(self.cached_rows.len(), None);
-        self.cached_extra_heights.clear();
-        self.cached_extra_prefix.clear();
-        self.total_extra_height = 0.0;
         self.cache_buffer_ptr = buf_ptr;
         self.cache_revision = synced_rev;
         self.cache_level = self.min_level;
@@ -840,6 +1117,13 @@ impl LogWindowState {
     }
 }
 
+/// Action emitted by [`show_log_window`] when the user triggers an external operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogWindowAction {
+    /// User clicked "Export Problem Report..."; payload holds the generated report bundle text.
+    ExportProblemReport(String),
+}
+
 /// Renders the egui Event Log window with search, level/module filters, Clear, Auto-scroll, Copy,
 /// and Problem Report export.
 fn paint_log_controls(
@@ -849,7 +1133,8 @@ fn paint_log_controls(
     settings: &AppSettings,
     app_version: &str,
     catalog: &Catalog,
-) {
+) -> Option<LogWindowAction> {
+    let mut action = None;
     ui.horizontal(|ui| {
         ui.label(catalog.get("log-level").unwrap_or("Level:"));
         for lvl in [
@@ -898,12 +1183,14 @@ fn paint_log_controls(
             )
             .clicked()
         {
-            state.last_bundle = Some(build_problem_report_bundle(
+            let bundle = build_problem_report_bundle(
                 app_version,
                 settings,
                 buffer,
                 state.include_personal_paths,
-            ));
+            );
+            state.last_bundle = Some(bundle.clone());
+            action = Some(LogWindowAction::ExportProblemReport(bundle));
         }
         ui.checkbox(
             &mut state.auto_scroll,
@@ -916,8 +1203,10 @@ fn paint_log_controls(
                 .unwrap_or("Include personal file paths in report"),
         );
     });
+    action
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_log_window(
     ui: &mut Ui,
     state: &mut LogWindowState,
@@ -925,8 +1214,8 @@ pub fn show_log_window(
     settings: &AppSettings,
     app_version: &str,
     catalog: &Catalog,
-) {
-    paint_log_controls(ui, state, buffer, settings, app_version, catalog);
+) -> Option<LogWindowAction> {
+    let action = paint_log_controls(ui, state, buffer, settings, app_version, catalog);
 
     state.sync_cache(buffer);
 
@@ -985,12 +1274,14 @@ pub fn show_log_window(
                 ui.ctx().request_repaint();
             }
         });
+    action
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
     use i18n_catalog::Locale;
     use tracing_subscriber::layer::SubscriberExt;
 
@@ -1283,5 +1574,207 @@ mod tests {
         );
         assert!(harness.query_by_label("Mức:").is_some());
         assert!(harness.query_by_label("Tự cuộn").is_some());
+    }
+
+    #[test]
+    fn redact_personal_paths_stops_at_colon_and_redacts_both_users() {
+        let raw = format!("{}:{}", r"C:\Users\Alice", r"E:\Users\Bob\sub.ass");
+        let redacted = redact_personal_paths(&raw);
+        assert!(!redacted.contains("Alice"), "leaked Alice: {redacted}");
+        assert!(!redacted.contains("Bob"), "leaked Bob: {redacted}");
+        assert_eq!(redacted, r"<REDACTED_USER>:<REDACTED_USER>\sub.ass");
+    }
+
+    #[test]
+    fn tracing_layer_borrows_static_target_and_fill_rows_reuses_string_buffers() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let buf = RingLogBuffer::new(4);
+        let subscriber = tracing_subscriber::registry().with(TracingRingLayer::new(buf.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "static_mod", "first message");
+        });
+        {
+            let guard = buf.shared.inner.lock().expect("lock");
+            assert_eq!(guard.entries.len(), 1);
+            assert!(matches!(
+                guard.entries[0].target,
+                Cow::Borrowed("static_mod")
+            ));
+        }
+
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        let rev1 =
+            buf.fill_formatted_rows_with_scratch(LogLevel::Trace, "", "", &mut scratch, &mut out);
+        assert_eq!(rev1, 1);
+        assert_eq!(out.len(), 1);
+        out[0].1.reserve(256);
+        let cap_before = out[0].1.capacity();
+        let ptr_before = out[0].1.as_ptr();
+
+        buf.push(LogRecord {
+            timestamp_ms: 2_000,
+            level: LogLevel::Warn,
+            target: "other".to_owned(),
+            message: "second".to_owned(),
+        });
+        let rev2 =
+            buf.fill_formatted_rows_with_scratch(LogLevel::Trace, "", "", &mut scratch, &mut out);
+        assert_eq!(rev2, 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].1.capacity(), cap_before);
+        assert_eq!(out[0].1.as_ptr(), ptr_before);
+    }
+
+    #[test]
+    fn incremental_sync_cache_retains_existing_galleys_on_append_and_eviction() {
+        let buf = RingLogBuffer::new(3);
+        for i in 1..=2u64 {
+            buf.push(LogRecord {
+                timestamp_ms: i * 100,
+                level: LogLevel::Info,
+                target: "app".to_owned(),
+                message: format!("row-{i}"),
+            });
+        }
+
+        let state = std::rc::Rc::new(std::cell::RefCell::new(LogWindowState::default()));
+        let settings = AppSettings::default();
+        let cat = Catalog::for_locale(Locale::En);
+        let run_frame = |st: &std::rc::Rc<std::cell::RefCell<LogWindowState>>| {
+            let st_ui = std::rc::Rc::clone(st);
+            let buf_ui = buf.clone();
+            let settings_ui = settings.clone();
+            let cat_ui = cat.clone();
+            let mut harness =
+                Harness::builder()
+                    .with_accessibility_check(false)
+                    .build_ui(move |ui| {
+                        let mut s = st_ui.borrow_mut();
+                        show_log_window(ui, &mut s, &buf_ui, &settings_ui, "0.1.0", &cat_ui);
+                    });
+            harness.run();
+        };
+
+        run_frame(&state);
+        let g0_before = Arc::clone(state.borrow().cached_galleys[0].as_ref().expect("g0"));
+        let g1_before = Arc::clone(state.borrow().cached_galleys[1].as_ref().expect("g1"));
+
+        // Push 1 new log line without eviction -> existing galleys MUST remain identical Arcs.
+        buf.push(LogRecord {
+            timestamp_ms: 300,
+            level: LogLevel::Info,
+            target: "app".to_owned(),
+            message: "row-3".to_owned(),
+        });
+        run_frame(&state);
+        {
+            let st = state.borrow();
+            assert_eq!(st.cached_rows.len(), 3);
+            assert!(Arc::ptr_eq(
+                st.cached_galleys[0].as_ref().expect("g0 after"),
+                &g0_before
+            ));
+            assert!(Arc::ptr_eq(
+                st.cached_galleys[1].as_ref().expect("g1 after"),
+                &g1_before
+            ));
+            assert!(st.cached_galleys[2].is_some());
+        }
+
+        // Push 4th line (ring capacity=3 evicts row-1) -> row-2's galley moves to slot 0 cleanly.
+        buf.push(LogRecord {
+            timestamp_ms: 400,
+            level: LogLevel::Info,
+            target: "app".to_owned(),
+            message: "row-4".to_owned(),
+        });
+        run_frame(&state);
+        {
+            let st = state.borrow();
+            assert_eq!(st.cached_rows.len(), 3);
+            assert!(st.cached_rows[0].1.contains("row-2"));
+            assert!(st.cached_rows[2].1.contains("row-4"));
+            assert!(Arc::ptr_eq(
+                st.cached_galleys[0].as_ref().expect("g_row2 shifted"),
+                &g1_before
+            ));
+        }
+
+        // Clear buffer -> invalidates cleanly via clear_epoch.
+        buf.clear();
+        buf.push(LogRecord {
+            timestamp_ms: 500,
+            level: LogLevel::Info,
+            target: "app".to_owned(),
+            message: "after-clear".to_owned(),
+        });
+        run_frame(&state);
+        {
+            let st = state.borrow();
+            assert_eq!(st.cached_rows.len(), 1);
+            assert!(st.cached_rows[0].1.contains("after-clear"));
+        }
+    }
+
+    #[test]
+    fn redact_personal_paths_does_not_swallow_text_before_slash_or_delimiters() {
+        let win_users = ["C:", "Users", ""].join("\\");
+        let exact = format!("Opened {win_users}Alice in sub/ep01.ass");
+        assert_eq!(
+            redact_personal_paths(&exact),
+            "Opened <REDACTED_USER> in sub/ep01.ass"
+        );
+
+        let delim_cases = [
+            ("Alice (test)\\a", "<REDACTED_USER> (test)\\a"),
+            ("Alice [tag]\\a", "<REDACTED_USER> [tag]\\a"),
+            ("Alice {ok}\\a", "<REDACTED_USER> {ok}\\a"),
+            ("Alice a=1\\a", "<REDACTED_USER> a=1\\a"),
+            ("Alice why?\\a", "<REDACTED_USER> why?\\a"),
+            ("Alice a&b\\a", "<REDACTED_USER> a&b\\a"),
+            ("Alice  two\\a", "<REDACTED_USER>  two\\a"),
+        ];
+        for (tail, expected) in delim_cases {
+            let input = format!("{win_users}{tail}");
+            assert_eq!(redact_personal_paths(&input), expected, "input={input}");
+        }
+    }
+
+    #[test]
+    fn export_problem_report_button_emits_log_window_action() {
+        let buf = RingLogBuffer::new(8);
+        buf.push(LogRecord {
+            timestamp_ms: 42,
+            level: LogLevel::Warn,
+            target: "autosave".to_owned(),
+            message: "Transient sharing lock".to_owned(),
+        });
+        let settings = AppSettings::default();
+        let cat = Catalog::for_locale(Locale::En);
+        let state = std::rc::Rc::new(std::cell::RefCell::new(LogWindowState::default()));
+        let emitted = std::rc::Rc::new(std::cell::RefCell::new(None));
+
+        let st_ui = std::rc::Rc::clone(&state);
+        let em_ui = std::rc::Rc::clone(&emitted);
+        let mut harness = Harness::builder()
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut s = st_ui.borrow_mut();
+                if let Some(act) = show_log_window(ui, &mut s, &buf, &settings, "0.9.9", &cat) {
+                    *em_ui.borrow_mut() = Some(act);
+                }
+            });
+        harness.run();
+        harness.get_by_label("Export Problem Report...").click();
+        harness.run();
+
+        let action = emitted.borrow_mut().take();
+        assert!(matches!(
+            action,
+            Some(LogWindowAction::ExportProblemReport(ref body))
+                if body.contains("0.9.9") && body.contains("Transient sharing lock")
+        ));
     }
 }

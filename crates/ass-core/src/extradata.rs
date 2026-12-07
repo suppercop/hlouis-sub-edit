@@ -347,6 +347,118 @@ pub fn write_folds(script: &mut ScriptFile, folds: &[FoldRange]) {
     update_extradata_section(script, &kept_entries);
 }
 
+#[inline]
+fn script_has_extradata_section(script: &ScriptFile) -> bool {
+    script.sections.iter().any(
+        |sec| matches!(sec, Section::Unknown(r) if r.header.eq_ignore_ascii_case(EXTRADATA_HEADER)),
+    )
+}
+
+/// Remaps `folds` across an event permutation `order` (`after[dst] = before[order[dst]]`) in
+/// `O(N + K log N)` time.
+///
+/// A fold `start..=end` is preserved at `min_new..=max_new` only when all of its member rows
+/// stay in one contiguous block (`max_new - min_new == end - start`); any fold split apart by the
+/// permutation is dropped cleanly so fold boundaries never wrap unrelated rows.
+#[must_use]
+pub fn remapped_folds_for_permutation(folds: &[FoldRange], order: &[usize]) -> Vec<FoldRange> {
+    if folds.is_empty() || order.is_empty() {
+        return Vec::new();
+    }
+    let n = order.len();
+    let mut new_pos = vec![usize::MAX; n];
+    for (dst, &src) in order.iter().enumerate() {
+        if src >= n || new_pos[src] != usize::MAX {
+            return Vec::new();
+        }
+        new_pos[src] = dst;
+    }
+
+    // Bottom-up iterative min/max segment tree over `new_pos` for O(log N) span queries.
+    let mut seg_min = vec![usize::MAX; n * 2];
+    let mut seg_max = vec![0usize; n * 2];
+    for (i, &p) in new_pos.iter().enumerate() {
+        seg_min[n + i] = p;
+        seg_max[n + i] = p;
+    }
+    for i in (1..n).rev() {
+        seg_min[i] = seg_min[i * 2].min(seg_min[i * 2 + 1]);
+        seg_max[i] = seg_max[i * 2].max(seg_max[i * 2 + 1]);
+    }
+
+    let mut out = Vec::with_capacity(folds.len());
+    for &f in folds {
+        if f.start >= f.end || f.end >= n {
+            continue;
+        }
+        let mut l = f.start + n;
+        let mut r = f.end + 1 + n;
+        let mut min_new = usize::MAX;
+        let mut max_new = 0usize;
+        while l < r {
+            if l & 1 == 1 {
+                min_new = min_new.min(seg_min[l]);
+                max_new = max_new.max(seg_max[l]);
+                l += 1;
+            }
+            if r & 1 == 1 {
+                r -= 1;
+                min_new = min_new.min(seg_min[r]);
+                max_new = max_new.max(seg_max[r]);
+            }
+            l >>= 1;
+            r >>= 1;
+        }
+        if min_new < max_new && (max_new - min_new) == (f.end - f.start) {
+            out.push(FoldRange {
+                id: f.id,
+                start: min_new,
+                end: max_new,
+                collapsed: f.collapsed,
+            });
+        }
+    }
+    out.sort_by_key(|f| (f.start, std::cmp::Reverse(f.end), f.id));
+    out
+}
+
+/// Wraps an event-permutation command (`EditCommand::PermuteEvents` or `Batch` containing one)
+/// with [`EditCommand::SyncFolds`] steps before and after the permutation so `{=<id>}` fold markers
+/// never invert or linger as orphans after sorting lines, while keeping Undo/Redo 100% lossless.
+///
+/// Zero-allocation fast path when `script` has no `[Aegisub Extradata]` section or no folds.
+#[must_use]
+pub fn wrap_permute_command_preserving_folds(
+    script: &ScriptFile,
+    permute_cmd: crate::history::EditCommand,
+) -> crate::history::EditCommand {
+    use crate::history::EditCommand;
+    if !script_has_extradata_section(script) {
+        return permute_cmd;
+    }
+    let before = extract_folds(script);
+    if before.is_empty() {
+        return permute_cmd;
+    }
+    let after = match &permute_cmd {
+        EditCommand::PermuteEvents(order) => remapped_folds_for_permutation(&before, order),
+        _ => Vec::new(),
+    };
+    let mut cmds = Vec::with_capacity(if after.is_empty() { 2 } else { 3 });
+    cmds.push(EditCommand::SyncFolds {
+        before,
+        after: Vec::new(),
+    });
+    cmds.push(permute_cmd);
+    if !after.is_empty() {
+        cmds.push(EditCommand::SyncFolds {
+            before: Vec::new(),
+            after,
+        });
+    }
+    EditCommand::Batch(cmds)
+}
+
 fn update_extradata_section(script: &mut ScriptFile, kept_entries: &[ExtradataEntry]) {
     let existing_sec_idx = script.sections.iter().position(|sec| {
         matches!(
@@ -550,5 +662,84 @@ Data: 10,custom_plugin,ehello#2Cworld
         let extracted = extract_folds(&script);
         assert_eq!(extracted.len(), 2);
         assert_ne!(extracted[0].id, extracted[1].id);
+    }
+
+    #[test]
+    fn remapped_folds_for_permutation_preserves_contiguous_and_drops_split_folds() {
+        use crate::history::UndoHistory;
+
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,Keep B
+Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Keep A
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Split Start
+Dialogue: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,Unrelated Middle
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Split End
+";
+        let mut script = parse_ass(raw).value;
+        // Fold 1 spans rows 0..=1 (contiguous after sort to 2..=3); Fold 2 spans rows 2..=4 (split after sort).
+        write_folds(
+            &mut script,
+            &[
+                FoldRange {
+                    id: 1,
+                    start: 0,
+                    end: 1,
+                    collapsed: true,
+                },
+                FoldRange {
+                    id: 2,
+                    start: 2,
+                    end: 4,
+                    collapsed: false,
+                },
+            ],
+        );
+
+        // Sort order by Start: [row 2 (1s), row 4 (2s), row 1 (4s), row 0 (5s), row 3 (9s)]
+        let order = vec![2, 4, 1, 0, 3];
+        let cmd = wrap_permute_command_preserving_folds(
+            &script,
+            crate::history::EditCommand::PermuteEvents(order),
+        );
+        let mut hist = UndoHistory::default();
+        hist.execute(&mut script, cmd)
+            .expect("apply sort with folds");
+
+        let sorted_folds = extract_folds(&script);
+        assert_eq!(
+            sorted_folds,
+            vec![FoldRange {
+                id: 1,
+                start: 2,
+                end: 3,
+                collapsed: true,
+            }]
+        );
+        let texts: Vec<&str> = script.events().map(crate::AssEvent::text).collect();
+        assert_eq!(texts[0], "Split Start");
+        assert_eq!(texts[1], "Split End");
+        assert_eq!(texts[2], "{=1}Keep A");
+        assert_eq!(texts[3], "{=2}Keep B");
+        assert_eq!(texts[4], "Unrelated Middle");
+
+        // Undo restores exact original folds and row prefixes.
+        assert!(hist.undo(&mut script).expect("undo sort with folds"));
+        let undone_folds = extract_folds(&script);
+        assert_eq!(undone_folds.len(), 2);
+        assert_eq!(undone_folds[0].start, 0);
+        assert_eq!(undone_folds[0].end, 1);
+        assert_eq!(undone_folds[1].start, 2);
+        assert_eq!(undone_folds[1].end, 4);
+        let orig_texts: Vec<&str> = script.events().map(crate::AssEvent::text).collect();
+        assert!(orig_texts[0].ends_with("Keep B"));
+        assert!(orig_texts[1].ends_with("Keep A"));
+        assert!(orig_texts[2].ends_with("Split Start"));
+        assert_eq!(orig_texts[3], "Unrelated Middle");
+        assert!(orig_texts[4].ends_with("Split End"));
     }
 }

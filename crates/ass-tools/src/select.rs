@@ -296,6 +296,8 @@ fn event_matches(
 
 #[inline]
 fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
     if needle_lower.is_empty() {
         return true;
     }
@@ -305,42 +307,42 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
     }
     let first = needle_lower[0];
     let is_alpha = first.is_ascii_lowercase();
-    let end = haystack.len() - nlen;
-    let scan = &haystack[..=end];
-    let (chunks, _) = scan.as_chunks::<8>();
+    let fold_mask = if is_alpha { 0x2020_2020_2020_2020 } else { 0 };
+    let first_mask = u64::from_ne_bytes([first; 8]);
+    let last_off = nlen - 1;
+    let last = needle_lower[last_off];
+    let last_fold = if last.is_ascii_lowercase() { 0x20 } else { 0 };
+    let scan = &haystack[..=haystack.len() - nlen];
+    let (chunks, rem) = scan.as_chunks::<8>();
     let mut i = 0usize;
     for &chunk in chunks {
         let w = u64::from_ne_bytes(chunk);
-        let folded = if is_alpha {
-            w | 0x2020_2020_2020_2020
-        } else {
-            w
-        };
-        if crate::swar_has_byte(folded, first) {
-            for j in 0..8 {
-                let pos = i + j;
-                let b = haystack[pos];
-                let b_match = if is_alpha {
-                    (b | 0x20) == first
-                } else {
-                    b == first
-                };
-                if b_match && haystack[pos + 1..pos + nlen].eq_ignore_ascii_case(&needle_lower[1..])
-                {
-                    return true;
-                }
+        let x = (w | fold_mask) ^ first_mask;
+        let mut hit = (x.wrapping_sub(LO) & !x & HI).to_le();
+        while hit != 0 {
+            let j = (hit.trailing_zeros() >> 3) as usize;
+            let pos = i + j;
+            if nlen == 1
+                || ((haystack[pos + last_off] | last_fold) == last
+                    && (nlen == 2
+                        || haystack[pos + 1..pos + last_off]
+                            .eq_ignore_ascii_case(&needle_lower[1..last_off])))
+            {
+                return true;
             }
+            hit &= hit - 1;
         }
         i += 8;
     }
-    while i <= end {
-        let b = haystack[i];
-        let b_match = if is_alpha {
-            (b | 0x20) == first
-        } else {
-            b == first
-        };
-        if b_match && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..]) {
+    let first_fold = if is_alpha { 0x20 } else { 0 };
+    for &b in rem {
+        if (b | first_fold) == first
+            && (nlen == 1
+                || ((haystack[i + last_off] | last_fold) == last
+                    && (nlen == 2
+                        || haystack[i + 1..i + last_off]
+                            .eq_ignore_ascii_case(&needle_lower[1..last_off]))))
+        {
             return true;
         }
         i += 1;
@@ -489,5 +491,23 @@ mod tests {
         )
         .expect("vi");
         assert_eq!(sel_vi, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn contains_ascii_ignore_case_lengths_and_tail_bytes() {
+        let hay = b"01234567AbCdEfGhXy";
+        for needle in [
+            "", "x", "y", "0", "xy", "ab", "gh", "abcde", "fghxy", "z", "xz",
+        ] {
+            let expected = std::str::from_utf8(hay)
+                .expect("ascii")
+                .to_ascii_lowercase()
+                .contains(needle);
+            assert_eq!(
+                contains_ascii_ignore_case(hay, needle.as_bytes()),
+                expected,
+                "needle={needle:?}"
+            );
+        }
     }
 }

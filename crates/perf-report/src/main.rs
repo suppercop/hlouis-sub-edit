@@ -11,23 +11,68 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+struct CliArgs {
+    criterion_dir: PathBuf,
+    bench_ui_file: Option<PathBuf>,
+    output_path: PathBuf,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliArgs, String> {
+    const USAGE: &str =
+        "Usage: perf-report [--criterion <dir>] [--bench-ui-log <file>] [--output <file>]";
+    let mut criterion_dir = PathBuf::from("target/criterion");
+    let mut bench_ui_file = None;
+    let mut output_path = PathBuf::from("docs/perf-report.md");
+
+    let mut it = args.iter().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--criterion" => {
+                let Some(val) = it.next() else {
+                    return Err(format!(
+                        "perf-report: missing value for --criterion\n{USAGE}"
+                    ));
+                };
+                criterion_dir = PathBuf::from(val);
+            }
+            "--bench-ui-log" => {
+                let Some(val) = it.next() else {
+                    return Err(format!(
+                        "perf-report: missing value for --bench-ui-log\n{USAGE}"
+                    ));
+                };
+                bench_ui_file = Some(PathBuf::from(val));
+            }
+            "--output" => {
+                let Some(val) = it.next() else {
+                    return Err(format!("perf-report: missing value for --output\n{USAGE}"));
+                };
+                output_path = PathBuf::from(val);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(CliArgs {
+        criterion_dir,
+        bench_ui_file,
+        output_path,
+    })
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    let criterion_dir = args
-        .iter()
-        .position(|a| a == "--criterion")
-        .and_then(|i| args.get(i + 1))
-        .map_or_else(|| PathBuf::from("target/criterion"), PathBuf::from);
-    let bench_ui_file = args
-        .iter()
-        .position(|a| a == "--bench-ui-log")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from);
-    let output_path = args
-        .iter()
-        .position(|a| a == "--output")
-        .and_then(|i| args.get(i + 1))
-        .map_or_else(|| PathBuf::from("docs/perf-report.md"), PathBuf::from);
+    let CliArgs {
+        criterion_dir,
+        bench_ui_file,
+        output_path,
+    } = match parse_cli_args(&args) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let estimates = match collect_criterion_estimates(&criterion_dir) {
         Ok(m) => m,
@@ -93,4 +138,37 @@ fn main() -> ExitCode {
     }
     println!("Wrote performance report to {}", output_path.display());
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_cli_args;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parse_cli_args_rejects_trailing_flag_without_value_and_accepts_valid_flags() {
+        let to_vec = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+
+        let ok = parse_cli_args(&to_vec(&[
+            "perf-report",
+            "--criterion",
+            "custom/crit",
+            "--bench-ui-log",
+            "ui.log",
+            "--output",
+            "out.md",
+        ]))
+        .expect("valid cli args");
+        assert_eq!(ok.criterion_dir, PathBuf::from("custom/crit"));
+        assert_eq!(ok.bench_ui_file, Some(PathBuf::from("ui.log")));
+        assert_eq!(ok.output_path, PathBuf::from("out.md"));
+
+        for flag in ["--criterion", "--output", "--bench-ui-log"] {
+            let err = parse_cli_args(&to_vec(&["perf-report", flag]))
+                .err()
+                .expect("missing value must return error");
+            assert!(err.contains(flag), "expected {flag} in {err}");
+            assert!(err.contains("Usage:"), "expected usage in {err}");
+        }
+    }
 }
