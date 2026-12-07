@@ -201,6 +201,9 @@ pub struct SceneDetector {
     pending_candidate: Option<u32>,
     pending_age: u8,
     keyframes: Vec<u32>,
+    has_prev: bool,
+    last_frame_idx: Option<u32>,
+    gap_seen: bool,
 }
 
 impl SceneDetector {
@@ -227,6 +230,9 @@ impl SceneDetector {
             pending_candidate: None,
             pending_age: 0,
             keyframes: Vec::with_capacity(INITIAL_KEYFRAME_CAP),
+            has_prev: false,
+            last_frame_idx: None,
+            gap_seen: false,
         }
     }
 
@@ -240,6 +246,13 @@ impl SceneDetector {
     #[must_use]
     pub const fn frame_count(&self) -> u32 {
         self.frame_count
+    }
+
+    /// Returns `true` if any discontinuity / dropped frame was observed between explicit
+    /// `frame_index` pushes.
+    #[must_use]
+    pub const fn gap_seen(&self) -> bool {
+        self.gap_seen
     }
 
     /// Resets detector state while retaining allocated plane and keyframe buffers.
@@ -259,6 +272,9 @@ impl SceneDetector {
         self.pending_candidate = None;
         self.pending_age = 0;
         self.keyframes.clear();
+        self.has_prev = false;
+        self.last_frame_idx = None;
+        self.gap_seen = false;
     }
 
     /// Pushes one Y8 luma frame (`width` × `height`, row stride `stride` bytes).
@@ -273,15 +289,39 @@ impl SceneDetector {
         height: usize,
         stride: usize,
     ) -> Result<FrameMetrics, SceneDetectError> {
+        self.push_frame_at(self.frame_count, y_plane, width, height, stride)
+    }
+
+    /// Pushes one Y8 luma frame tagged with its explicit stream `frame_index`.
+    ///
+    /// # Errors
+    /// Returns [`SceneDetectError`] if dimensions/stride/buffer length are invalid or if
+    /// dimensions change mid-stream.
+    pub fn push_frame_at(
+        &mut self,
+        frame_index: u32,
+        y_plane: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Result<FrameMetrics, SceneDetectError> {
         validate_frame(y_plane.len(), width, height, stride)?;
         self.check_or_init_dimensions(width, height, self.config.quarter_res)?;
 
-        let frame_idx = self.frame_count;
+        let is_first = !self.has_prev;
+        if self
+            .last_frame_idx
+            .is_some_and(|prev| frame_index != prev.saturating_add(1))
+        {
+            self.gap_seen = true;
+        }
         self.frame_count = self.frame_count.saturating_add(1);
+        self.has_prev = true;
+        self.last_frame_idx = Some(frame_index);
 
         let (sad_norm, back_sad) =
-            self.rotate_and_fill_u8(y_plane, width, height, stride, frame_idx, true);
-        Ok(self.finalize_frame(frame_idx, sad_norm, back_sad))
+            self.rotate_and_fill_u8(y_plane, width, height, stride, !is_first, true);
+        Ok(self.finalize_frame(frame_index, is_first, sad_norm, back_sad))
     }
 
     /// Pushes one pre-downscaled Y8 luma frame directly at working resolution (`width` × `height`,
@@ -298,8 +338,24 @@ impl SceneDetector {
         height: usize,
         stride: usize,
     ) -> Result<FrameMetrics, SceneDetectError> {
+        self.push_downscaled_frame_at(self.frame_count, y_plane, width, height, stride)
+    }
+
+    /// Pushes one pre-downscaled Y8 luma frame tagged with its explicit stream `frame_index`.
+    ///
+    /// # Errors
+    /// Returns [`SceneDetectError`] if dimensions/stride/buffer length are invalid or if
+    /// working dimensions change mid-stream.
+    pub fn push_downscaled_frame_at(
+        &mut self,
+        frame_index: u32,
+        y_plane: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> Result<FrameMetrics, SceneDetectError> {
         validate_frame(y_plane.len(), width, height, stride)?;
-        if self.frame_count == 0 {
+        if !self.has_prev {
             self.init_dimensions(width, height, false);
         } else if width != self.work_w || height != self.work_h {
             return Err(SceneDetectError::DimensionMismatch {
@@ -310,12 +366,20 @@ impl SceneDetector {
             });
         }
 
-        let frame_idx = self.frame_count;
+        let is_first = !self.has_prev;
+        if self
+            .last_frame_idx
+            .is_some_and(|prev| frame_index != prev.saturating_add(1))
+        {
+            self.gap_seen = true;
+        }
         self.frame_count = self.frame_count.saturating_add(1);
+        self.has_prev = true;
+        self.last_frame_idx = Some(frame_index);
 
         let (sad_norm, back_sad) =
-            self.rotate_and_fill_u8(y_plane, width, height, stride, frame_idx, false);
-        Ok(self.finalize_frame(frame_idx, sad_norm, back_sad))
+            self.rotate_and_fill_u8(y_plane, width, height, stride, !is_first, false);
+        Ok(self.finalize_frame(frame_index, is_first, sad_norm, back_sad))
     }
 
     /// Pushes one 8-bit to 16-bit (`u16`) luma frame (`width` × `height`, row stride `stride`
@@ -335,19 +399,44 @@ impl SceneDetector {
         stride: usize,
         bit_depth: u8,
     ) -> Result<FrameMetrics, SceneDetectError> {
+        self.push_frame_u16_at(self.frame_count, y_plane, width, height, stride, bit_depth)
+    }
+
+    /// Pushes one `u16` luma frame tagged with its explicit stream `frame_index`.
+    ///
+    /// # Errors
+    /// Returns [`SceneDetectError`] if `bit_depth` is outside `8..=16`, dimensions/stride/buffer
+    /// length are invalid, or dimensions change mid-stream.
+    pub fn push_frame_u16_at(
+        &mut self,
+        frame_index: u32,
+        y_plane: &[u16],
+        width: usize,
+        height: usize,
+        stride: usize,
+        bit_depth: u8,
+    ) -> Result<FrameMetrics, SceneDetectError> {
         if !(8..=16).contains(&bit_depth) {
             return Err(SceneDetectError::InvalidBitDepth { bit_depth });
         }
         validate_frame(y_plane.len(), width, height, stride)?;
         self.check_or_init_dimensions(width, height, self.config.quarter_res)?;
 
-        let frame_idx = self.frame_count;
+        let is_first = !self.has_prev;
+        if self
+            .last_frame_idx
+            .is_some_and(|prev| frame_index != prev.saturating_add(1))
+        {
+            self.gap_seen = true;
+        }
         self.frame_count = self.frame_count.saturating_add(1);
+        self.has_prev = true;
+        self.last_frame_idx = Some(frame_index);
 
         let shift = bit_depth - 8;
         let (sad_norm, back_sad) =
-            self.rotate_and_fill_u16(y_plane, width, height, stride, shift, frame_idx);
-        Ok(self.finalize_frame(frame_idx, sad_norm, back_sad))
+            self.rotate_and_fill_u16(y_plane, width, height, stride, shift, !is_first);
+        Ok(self.finalize_frame(frame_index, is_first, sad_norm, back_sad))
     }
 
     /// Finalizes the stream, flushing any unconfirmed trailing candidate, and returns all
@@ -497,13 +586,12 @@ impl SceneDetector {
         width: usize,
         height: usize,
         stride: usize,
-        frame_idx: u32,
+        compute_sad: bool,
         allow_quarter_res: bool,
     ) -> (f32, f32) {
         self.rotate_planes();
 
-        let compute_sad = frame_idx > 0;
-        let compute_anchor = self.pending_candidate.is_some();
+        let compute_anchor = compute_sad && self.pending_candidate.is_some();
         let need_hist = self.need_hist();
         let targets = PlaneTargets {
             dst: &mut self.cur_plane,
@@ -532,12 +620,11 @@ impl SceneDetector {
         height: usize,
         stride: usize,
         shift: u8,
-        frame_idx: u32,
+        compute_sad: bool,
     ) -> (f32, f32) {
         self.rotate_planes();
 
-        let compute_sad = frame_idx > 0;
-        let compute_anchor = self.pending_candidate.is_some();
+        let compute_anchor = compute_sad && self.pending_candidate.is_some();
         let need_hist = self.need_hist();
         let targets = PlaneTargets {
             dst: &mut self.cur_plane,
@@ -553,17 +640,29 @@ impl SceneDetector {
         }
     }
 
-    fn finalize_frame(&mut self, frame_idx: u32, sad_norm: f32, back_sad: f32) -> FrameMetrics {
-        // Frame 0 is always a keyframe (matches Aegisub / WWXD / `SCXvid` convention).
-        if frame_idx == 0 {
-            self.keyframes.push(0);
-            self.last_keyframe = 0;
+    fn finalize_frame(
+        &mut self,
+        frame_idx: u32,
+        is_first: bool,
+        sad_norm: f32,
+        back_sad: f32,
+    ) -> FrameMetrics {
+        // Frame 0 (or the first pushed frame after a dropped prefix) has no prior frame to diff.
+        if is_first {
+            let confirmed = (frame_idx == 0).then(|| {
+                self.keyframes.push(0);
+                self.last_keyframe = 0;
+                0
+            });
+            if confirmed.is_none() {
+                self.last_keyframe = frame_idx;
+            }
             return FrameMetrics {
-                frame_index: 0,
+                frame_index: frame_idx,
                 sad_norm: 0.0,
                 hist_diff: 0.0,
                 intra_ratio: 0.0,
-                confirmed_keyframe: Some(0),
+                confirmed_keyframe: confirmed,
             };
         }
 
@@ -1177,5 +1276,31 @@ mod tests {
             feed.feed_downscaled_y8(&b, w, h, w).expect("b");
         }
         assert_eq!(feed.finish_stream(), &[0, 8]);
+    }
+
+    #[test]
+    fn w14_p1_explicit_frame_index_tracks_gaps_and_preserves_cut_alignment() {
+        let w = 64;
+        let h = 36;
+        let a = solid_frame(w, h, w, 30);
+        let b = solid_frame(w, h, w, 210);
+
+        let mut det = SceneDetector::new(SceneDetectConfig {
+            suppress_flashes: false,
+            min_scene_len: 1,
+            ..SceneDetectConfig::wwxd()
+        });
+        for idx in 0..4u32 {
+            det.push_downscaled_frame_at(idx, &a, w, h, w).unwrap();
+        }
+        assert!(!det.gap_seen());
+        // Simulate frame 4 dropped mid-queue: push frame 5 and cut at frame 7.
+        det.push_downscaled_frame_at(5, &a, w, h, w).unwrap();
+        assert!(det.gap_seen());
+        det.push_downscaled_frame_at(6, &a, w, h, w).unwrap();
+        let cut = det.push_downscaled_frame_at(7, &b, w, h, w).unwrap();
+        assert_eq!(cut.frame_index, 7);
+        assert_eq!(cut.confirmed_keyframe, Some(7));
+        assert_eq!(det.finish(), &[0, 7]);
     }
 }

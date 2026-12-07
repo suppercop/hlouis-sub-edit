@@ -268,3 +268,31 @@ fn generated_cfr_mkv_through_ffms2() {
 fn generated_vfr_mkv_through_ffms2() {
     real_clip_check("vfr.mkv", &vfr_pts());
 }
+
+#[test]
+fn w14_p1_custom_events_format_is_normalized_for_standard_dialogue_lines() {
+    let custom_ass = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Start, End, Style, Text
+Dialogue: 0:00:00.10,0:00:00.50,Default,Visible Line
+";
+    let (outcome, _) = ass_core::parse_ass_bytes(custom_ass.as_bytes());
+    let pts_ms: Vec<i64> = (0..30).map(|i| i * 40).collect();
+    let tc = Timecodes::from_vfr_ms(pts_ms.clone()).unwrap();
+    let report = check_script(&outcome.value, &pts_ms, &tc, 320, 180).unwrap();
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(
+        report.results[0].verdict,
+        Verdict::Ok,
+        "custom [Events] Format order must not cause false ZeroFrames/NoBitmap/Mismatch"
+    );
+}

@@ -9,6 +9,7 @@ use app_core::transport::timecodes_for;
 use keyframes::Timecodes;
 use media::{IndexPhase, VideoInfo};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Progress of the shared exact audio index so the audio decoder knows when it may open it.
@@ -64,6 +65,14 @@ pub struct NativeVideo {
     video_path: std::path::PathBuf,
     track: i32,
     index_cache_max_mb: u64,
+    scene_cancel: Arc<AtomicBool>,
+    deferred_events: Vec<MediaEvent>,
+}
+
+impl Drop for NativeVideo {
+    fn drop(&mut self) {
+        self.scene_cancel.store(true, Ordering::Release);
+    }
 }
 
 fn meta_from(info: &VideoInfo) -> Option<VideoMeta> {
@@ -144,6 +153,7 @@ impl NativeVideo {
             PlaybackDrive::Transport,
         )
         .map_err(|e| e.to_string())?;
+        let _ = handle.set_frame_cache_max_mb(256);
         handle.open_video_track(path.to_path_buf(), track)?;
         let hdr_surface = gpu.clone().map(HdrSurface::new);
         let gpu = gpu
@@ -177,7 +187,14 @@ impl NativeVideo {
             video_path: path.to_path_buf(),
             track,
             index_cache_max_mb: index_preferences.1,
+            scene_cancel: Arc::new(AtomicBool::new(false)),
+            deferred_events: Vec::new(),
         })
+    }
+
+    /// Dynamically updates the worker paused frame cache and `BestSource` memory cap (`#91`).
+    pub fn set_frame_cache_max_mb(&mut self, max_mb: u64) {
+        let _ = self.handle.set_frame_cache_max_mb(max_mb);
     }
 
     fn adopt_frame(&mut self, frame: ReadyFrame) {
@@ -495,18 +512,9 @@ fn read_chroma_raw(
 }
 
 fn sample_overlay_rgba(overlay: &render::SubtitleOverlay, px: usize, py: usize) -> Option<[u8; 4]> {
-    let rect = overlay.rect();
     let coord_x = u32::try_from(px).ok()?;
     let coord_y = u32::try_from(py).ok()?;
-    if coord_x < rect.x || coord_x >= rect.right || coord_y < rect.y || coord_y >= rect.bottom {
-        return None;
-    }
-    let lx = usize::try_from(coord_x - rect.x).ok()?;
-    let ly = usize::try_from(coord_y - rect.y).ok()?;
-    let rw = usize::try_from(rect.width()).ok()?;
-    let off = ly.checked_mul(rw)?.checked_add(lx)?.checked_mul(4)?;
-    let sub = overlay.rgba().get(off..off + 4)?;
-    Some([sub[0], sub[1], sub[2], sub[3]])
+    overlay.sample_at(coord_x, coord_y)
 }
 
 #[inline]
@@ -955,8 +963,8 @@ fn sample_ready_yuv_rgba(
 ) -> Option<[u8; 4]> {
     let stride_y = usize::try_from(yuv.strides[0]).ok()?;
     let stride_uv = usize::try_from(yuv.strides[1]).ok()?;
-    let len_y = stride_y.checked_mul(h)?;
-    let (luma, chroma) = frame.hw_plane_bytes().split_at_checked(len_y)?;
+    let mut scratch = [Vec::new(), Vec::new()];
+    let [luma, chroma] = frame.yuv_plane_slices(&mut scratch)?;
     let ch_w = w.div_ceil(2);
     let ch_h = h.div_ceil(2);
     if ch_w == 0 || ch_h == 0 {
@@ -1034,6 +1042,27 @@ impl VideoProvider for NativeVideo {
     }
     fn request_frame(&mut self, frame: u32) {
         self.send_frame_request(frame, false, false);
+    }
+    fn prefetch_frame(&mut self, frame: u32) {
+        let _ = self.handle.prefetch_frame(frame as usize);
+    }
+    fn seek_and_present_frame(&mut self, frame: u32) {
+        if self.presented_frame() == Some(frame) && self.presented_frame_exact(frame) {
+            return;
+        }
+        self.send_frame_request(frame, false, false);
+        let _ = self.handle.wait_frame_arrival(
+            frame as usize,
+            self.frame_request,
+            std::time::Duration::from_millis(30),
+        );
+        let mut deferred = std::mem::take(&mut self.deferred_events);
+        let mut events = self.handle.drain_events().into_iter().peekable();
+        while let Some(evt) = events.next() {
+            self.handle_player_event(evt, &mut events, &mut deferred);
+        }
+        self.adopt_uploaded_frame();
+        self.deferred_events = deferred;
     }
     fn request_playback_frame(&mut self, frame: u32) {
         self.send_frame_request(frame, true, self.gpu.is_some());
@@ -1171,6 +1200,9 @@ impl VideoProvider for NativeVideo {
         self.subtitle_epoch.unwrap_or(0)
     }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
+        if !self.deferred_events.is_empty() {
+            out.append(&mut self.deferred_events);
+        }
         let mut events = self.handle.drain_events().into_iter().peekable();
         while let Some(evt) = events.next() {
             self.handle_player_event(evt, &mut events, out);
@@ -1199,7 +1231,8 @@ impl VideoProvider for NativeVideo {
             self.width,
             self.height,
             self.frame_count,
-        );
+        )
+        .with_cancel(Arc::clone(&self.scene_cancel));
         Some(Box::new(NativeSceneSourceAdapter(source)))
     }
     fn raw_frame_source(&self) -> Option<Box<dyn app_core::media::RawFrameSource>> {
@@ -1453,6 +1486,9 @@ mod tests {
                 },
                 hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
                 deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
                 curr_planes: Some(Arc::new(nv12_planes)),
                 prev_planes: None,
                 next_planes: None,
@@ -1526,6 +1562,9 @@ mod tests {
                 },
                 hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
                 deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
                 curr_planes: Some(Arc::new(p010_planes)),
                 prev_planes: None,
                 next_planes: None,
@@ -1543,5 +1582,26 @@ mod tests {
                 && p010_gray[3] == 255,
             "P010 neutral mid-gray should sample near 128, got {p010_gray:?}"
         );
+    }
+
+    #[test]
+    fn w14_p2_native_video_prefetch_frame_and_drop_cancels_scene_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        // Calling VideoProvider::prefetch_frame and seek_and_present_frame on empty/missing clip
+        // exercises real trait overrides cleanly without panic or hang.
+        provider.prefetch_frame(3);
+        provider.seek_and_present_frame(0);
+        provider.set_frame_cache_max_mb(512);
+        let cancel_flag = Arc::clone(&provider.scene_cancel);
+        assert!(!cancel_flag.load(Ordering::Acquire));
+        drop(provider);
+        assert!(cancel_flag.load(Ordering::Acquire));
     }
 }

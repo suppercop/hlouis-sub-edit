@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -22,8 +23,14 @@
 #include <system_error>
 #include <thread>
 #include <vector>
-#if defined(_M_X64) || defined(__SSE2__)
+#if defined(_M_X64) || defined(__x86_64__) || defined(__SSE2__)
 #include <emmintrin.h>
+#include <immintrin.h>
+#endif
+#ifdef _MSC_VER
+#include <intrin.h>
+#elif defined(__clang__) || defined(__GNUC__)
+#include <cpuid.h>
 #endif
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -106,6 +113,158 @@ int NormalizeRotationDeg(int raw_deg) noexcept {
     const int rem = ((raw_deg % 360) + 360) % 360;
     return ((rem + 45) / 90 * 90) % 360;
 }
+
+bool IsFullRange(const AVFrame *F) noexcept {
+    if (!F)
+        return false;
+    return F->color_range == AVCOL_RANGE_JPEG ||
+           F->format == AV_PIX_FMT_YUVJ420P ||
+           F->format == AV_PIX_FMT_YUVJ422P ||
+           F->format == AV_PIX_FMT_YUVJ444P ||
+           F->format == AV_PIX_FMT_YUVJ440P ||
+           F->format == AV_PIX_FMT_YUVJ411P;
+}
+
+bool DetectCpuAvx2() noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    int regs1[4]{};
+    int regs7[4]{};
+#ifdef _MSC_VER
+    __cpuid(regs1, 0);
+    if (regs1[0] < 7)
+        return false;
+    __cpuid(regs1, 1);
+    __cpuidex(regs7, 7, 0);
+    const unsigned osxsave = static_cast<unsigned>(regs1[2]) & (1u << 27);
+    const unsigned avx = static_cast<unsigned>(regs1[2]) & (1u << 28);
+    const unsigned avx2 = static_cast<unsigned>(regs7[1]) & (1u << 5);
+    if (!osxsave || !avx || !avx2)
+        return false;
+    return (_xgetbv(0) & 0x6u) == 0x6u;
+#else
+    unsigned max_leaf = __get_cpuid_max(0, nullptr);
+    if (max_leaf < 7)
+        return false;
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    __cpuid(1, eax, ebx, ecx, edx);
+    if (!(ecx & (1u << 27)) || !(ecx & (1u << 28)))
+        return false;
+    __cpuid_count(7, 0, eax, ebx, ecx, edx);
+    if (!(ebx & (1u << 5)))
+        return false;
+    unsigned xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    return (xcr0_lo & 0x6u) == 0x6u;
+#endif
+#else
+    return false;
+#endif
+}
+
+bool CpuHasAvx2() noexcept {
+    static const bool kAvx2 = DetectCpuAvx2();
+    return kAvx2;
+}
+
+class HdrLutWorkerPool {
+    using JobFn = void (*)(const void *, int, int) noexcept;
+    std::mutex DispatchMu;
+    std::mutex Mu;
+    std::condition_variable CvWork;
+    std::condition_variable CvDone;
+    std::vector<std::thread> Threads;
+    JobFn Fn = nullptr;
+    const void *Ctx = nullptr;
+    int Height = 0;
+    int TotalWorkers = 1;
+    uint64_t Generation = 0;
+    int Remaining = 0;
+
+    void WorkerLoop(int worker_id) noexcept {
+        uint64_t seen_gen = 0;
+        for (;;) {
+            JobFn job = nullptr;
+            const void *ctx = nullptr;
+            int y0 = 0;
+            int y1 = 0;
+            {
+                std::unique_lock<std::mutex> Lock(Mu);
+                CvWork.wait(Lock, [&]() noexcept { return Generation != seen_gen; });
+                seen_gen = Generation;
+                job = Fn;
+                ctx = Ctx;
+                const int64_t h64 = static_cast<int64_t>(Height);
+                const int64_t w64 = static_cast<int64_t>(TotalWorkers);
+                y0 = static_cast<int>((h64 * worker_id) / w64);
+                y1 = static_cast<int>((h64 * (worker_id + 1)) / w64);
+            }
+            if (job && y0 < y1)
+                job(ctx, y0, y1);
+            {
+                std::lock_guard<std::mutex> Lock(Mu);
+                if (--Remaining == 0)
+                    CvDone.notify_one();
+            }
+        }
+    }
+
+public:
+    HdrLutWorkerPool() noexcept {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int target_workers = (hw > 1) ? static_cast<int>(std::min<unsigned>(hw, 4)) : 1;
+        for (int id = 1; id < target_workers; ++id) {
+            try {
+                Threads.emplace_back([this, id]() { WorkerLoop(id); });
+            } catch (...) {
+                break;
+            }
+        }
+        TotalWorkers = 1 + static_cast<int>(Threads.size());
+    }
+
+    static HdrLutWorkerPool &Instance() noexcept {
+        // Intentionally leaked singleton so worker threads never join under the Windows
+        // loader lock during process exit.
+        static auto *Pool = new HdrLutWorkerPool();
+        return *Pool;
+    }
+
+    int WorkerCount() const noexcept {
+        return TotalWorkers;
+    }
+
+    void Run(int height, JobFn fn, const void *ctx) noexcept {
+        if (height <= 0 || !fn)
+            return;
+        if (TotalWorkers <= 1 || height <= 1) {
+            fn(ctx, 0, height);
+            return;
+        }
+        std::unique_lock<std::mutex> DispatchLock(DispatchMu, std::try_to_lock);
+        if (!DispatchLock.owns_lock()) {
+            fn(ctx, 0, height);
+            return;
+        }
+        const int64_t h64 = static_cast<int64_t>(height);
+        const int64_t w64 = static_cast<int64_t>(TotalWorkers);
+        const int inline_end = static_cast<int>(h64 / w64);
+        {
+            std::lock_guard<std::mutex> Lock(Mu);
+            Fn = fn;
+            Ctx = ctx;
+            Height = height;
+            Remaining = TotalWorkers - 1;
+            ++Generation;
+        }
+        CvWork.notify_all();
+        if (inline_end > 0)
+            fn(ctx, 0, inline_end);
+        std::unique_lock<std::mutex> Lock(Mu);
+        CvDone.wait(Lock, [&]() noexcept { return Remaining == 0; });
+        Fn = nullptr;
+        Ctx = nullptr;
+    }
+};
 
 int ExtractRotationFromMatrixBytes(const uint8_t *data, size_t size) noexcept {
     if (!data || size < sizeof(int32_t) * 9)
@@ -492,75 +651,112 @@ class RgbaConverter {
         float inv_peak;
     };
 
+    static void LookupLinear8(const std::array<float, kLutSize> &lut, __m256 x, __m256 zero, __m256 one,
+                              __m256 max_pos, __m256i max_idx, __m256 &out) noexcept {
+        const __m256 clamped = _mm256_min_ps(_mm256_max_ps(x, zero), one);
+        const __m256 pos = _mm256_mul_ps(clamped, max_pos);
+        const __m256i idx = _mm256_min_epi32(_mm256_cvttps_epi32(pos), max_idx);
+        const __m256 frac = _mm256_sub_ps(pos, _mm256_cvtepi32_ps(idx));
+        const __m256 v0 = _mm256_i32gather_ps(lut.data(), idx, 4);
+        const __m256 v1 = _mm256_i32gather_ps(lut.data() + 1, idx, 4);
+        out = _mm256_add_ps(v0, _mm256_mul_ps(_mm256_sub_ps(v1, v0), frac));
+    }
+
     template <HdrSrcFormat FmtKind>
-    void ConvertHdrLutRows(const HdrLutParams &P, int y_begin, int y_end) const noexcept {
-        const AVFrame *Src = P.Src;
-        constexpr bool is_444 = (FmtKind == HdrSrcFormat::Yuv444P16);
-        for (int y = y_begin; y < y_end; ++y) {
-            const int cy = is_444 ? y : (y >> 1);
-            const uint8_t *py = Src->data[0] + static_cast<ptrdiff_t>(y) * Src->linesize[0];
-            const uint8_t *p1 = Src->data[1] + static_cast<ptrdiff_t>(cy) * Src->linesize[1];
-            const uint8_t *p2 =
-                (FmtKind == HdrSrcFormat::Yuv420P8 || FmtKind == HdrSrcFormat::Yuv420P10 || is_444)
-                    ? (Src->data[2] + static_cast<ptrdiff_t>(cy) * Src->linesize[2])
-                    : nullptr;
-            uint8_t *row_out = P.Dst + static_cast<ptrdiff_t>(y) * P.Stride;
+    void ToneMapSinglePixel(const HdrLutParams &P, float ny, float cb_l, float cr_l, uint8_t *out_rgba) const noexcept {
+        const float y_l = (ny - P.y_off) * P.y_scale;
+        float r_nits = 0.0f, g_nits = 0.0f, b_nits = 0.0f;
+        if (P.is_dovi5) {
+            const float i_v = std::clamp(y_l, 0.0f, 1.0f);
+            const float lp = std::clamp(i_v + 0.097569f * cb_l + 0.205226f * cr_l, 0.0f, 1.0f);
+            const float mp = std::clamp(i_v - 0.113876f * cb_l + 0.133217f * cr_l, 0.0f, 1.0f);
+            const float sp = std::clamp(i_v + 0.032615f * cb_l - 0.676887f * cr_l, 0.0f, 1.0f);
+            const float l = LookupLinear(EotfLut, lp);
+            const float m = LookupLinear(EotfLut, mp);
+            const float s = LookupLinear(EotfLut, sp);
+            r_nits = std::max(0.0f, 3.4366067f * l - 2.5064521f * m + 0.0698454f * s);
+            g_nits = std::max(0.0f, -0.7913296f * l + 1.9836005f * m - 0.1922709f * s);
+            b_nits = std::max(0.0f, -0.0259499f * l - 0.0989137f * m + 1.1248636f * s);
+        } else {
+            const float rp = std::clamp(y_l + P.cr_to_r * cr_l, 0.0f, 1.0f);
+            const float gp = std::clamp(y_l + P.cb_to_g * cb_l + P.cr_to_g * cr_l, 0.0f, 1.0f);
+            const float bp = std::clamp(y_l + P.cb_to_b * cb_l, 0.0f, 1.0f);
+            r_nits = LookupLinear(EotfLut, rp);
+            g_nits = LookupLinear(EotfLut, gp);
+            b_nits = LookupLinear(EotfLut, bp);
+            if (P.is_hlg) {
+                const float ys = std::clamp(P.kr * r_nits + P.kg * g_nits + P.kb * b_nits, 0.0f, 1.0f);
+                const float gain = LookupLinear(HlgGainLut, FastSqrt1(ys));
+                r_nits *= gain;
+                g_nits *= gain;
+                b_nits *= gain;
+            }
+        }
 
-            for (int x = 0; x < P.Width; ++x) {
-                const int cx = is_444 ? x : (x >> 1);
-                float ny = 0.0f, ncb = 0.0f, ncr = 0.0f;
-                if constexpr (FmtKind == HdrSrcFormat::Yuv420P8) {
-                    ny = static_cast<float>(py[x]) * P.inv_max_code;
-                    ncb = static_cast<float>(p1[cx]) * P.inv_max_code;
-                    ncr = static_cast<float>(p2[cx]) * P.inv_max_code;
-                } else if constexpr (FmtKind == HdrSrcFormat::Nv12) {
-                    ny = static_cast<float>(py[x]) * P.inv_max_code;
-                    const size_t uv_off_b = static_cast<size_t>(cx) * 2;
-                    ncb = static_cast<float>(p1[uv_off_b]) * P.inv_max_code;
-                    ncr = static_cast<float>(p1[uv_off_b + 1]) * P.inv_max_code;
-                } else if constexpr (FmtKind == HdrSrcFormat::Yuv420P10 || FmtKind == HdrSrcFormat::Yuv444P16) {
-                    ny = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2)) * P.inv_max_code;
-                    ncb = static_cast<float>(ReadU16Le(p1 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
-                    ncr = static_cast<float>(ReadU16Le(p2 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
-                } else {
-                    ny = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2) >> P.lsb_shift) * P.inv_max_code;
-                    const size_t uv_off_b = static_cast<size_t>(cx) * 4;
-                    ncb = static_cast<float>(ReadU16Le(p1 + uv_off_b) >> P.lsb_shift) * P.inv_max_code;
-                    ncr = static_cast<float>(ReadU16Le(p1 + uv_off_b + 2) >> P.lsb_shift) * P.inv_max_code;
-                }
+        const float lum = std::max(0.2627f * r_nits + 0.6780f * g_nits + 0.0593f * b_nits, 1e-6f);
+        const float tm_key = FastSqrt1(FastSqrt1(std::min(lum * P.inv_peak, 1.0f)));
+        const float sdr_lum = LookupLinear(ToneNitsLut, tm_key);
+        const float scale = sdr_lum / lum;
+        float rl = r_nits * scale;
+        float gl = g_nits * scale;
+        float bl = b_nits * scale;
 
+        if (P.use_2020_pri) {
+            const float r7 = 1.6604910f * rl - 0.5876411f * gl - 0.0728499f * bl;
+            const float g7 = -0.1245505f * rl + 1.1328999f * gl - 0.0083494f * bl;
+            const float b7 = -0.0181508f * rl - 0.1005789f * gl + 1.1187297f * bl;
+            rl = r7;
+            gl = g7;
+            bl = b7;
+        }
+
+        const float l7 = std::clamp(0.2126f * rl + 0.7152f * gl + 0.0722f * bl, 0.0f, 1.0f);
+        const float min_c = std::min({rl, gl, bl});
+        if (min_c < 0.0f) {
+            const float desat = std::clamp(l7 / std::max(l7 - min_c, 1e-6f), 0.0f, 1.0f);
+            rl = l7 + (rl - l7) * desat;
+            gl = l7 + (gl - l7) * desat;
+            bl = l7 + (bl - l7) * desat;
+        }
+        const float max_c = std::max({rl, gl, bl});
+        if (max_c > 1.0f) {
+            const float comp = std::clamp((1.0f - l7) / std::max(max_c - l7, 1e-6f), 0.0f, 1.0f);
+            rl = l7 + (rl - l7) * comp;
+            gl = l7 + (gl - l7) * comp;
+            bl = l7 + (bl - l7) * comp;
+        }
+
+        float s_idx[3];
+        FastSqrt3(std::min(rl, 1.0f), std::min(gl, 1.0f), std::min(bl, 1.0f), s_idx);
+        constexpr float kLutScale = static_cast<float>(kLutSize - 1);
+        out_rgba[0] = SrgbLut[std::min(static_cast<size_t>(s_idx[0] * kLutScale + 0.5f), kLutSize - 1)];
+        out_rgba[1] = SrgbLut[std::min(static_cast<size_t>(s_idx[1] * kLutScale + 0.5f), kLutSize - 1)];
+        out_rgba[2] = SrgbLut[std::min(static_cast<size_t>(s_idx[2] * kLutScale + 0.5f), kLutSize - 1)];
+        out_rgba[3] = 255;
+    }
+
+    template <HdrSrcFormat FmtKind>
+    void ToneMapHorizontalPair(const HdrLutParams &P, float ny0, float ny1, float ncb, float ncr,
+                               uint8_t *out_rgba0, uint8_t *out_rgba1) const noexcept {
+        const float cb_l = (ncb - P.uv_off) * P.uv_scale;
+        const float cr_l = (ncr - P.uv_off) * P.uv_scale;
+        if (!P.is_dovi5) {
+            // Compute chroma contribution once for both horizontal 4:2:0 pixels.
+            const float d_r = P.cr_to_r * cr_l;
+            const float d_g = P.cb_to_g * cb_l + P.cr_to_g * cr_l;
+            const float d_b = P.cb_to_b * cb_l;
+            const auto finish_y = [&](float ny, uint8_t *dst) noexcept {
                 const float y_l = (ny - P.y_off) * P.y_scale;
-                const float cb_l = (ncb - P.uv_off) * P.uv_scale;
-                const float cr_l = (ncr - P.uv_off) * P.uv_scale;
-
-                float r_nits = 0.0f, g_nits = 0.0f, b_nits = 0.0f;
-                if (P.is_dovi5) {
-                    const float i_v = std::clamp(y_l, 0.0f, 1.0f);
-                    const float lp = std::clamp(i_v + 0.097569f * cb_l + 0.205226f * cr_l, 0.0f, 1.0f);
-                    const float mp = std::clamp(i_v - 0.113876f * cb_l + 0.133217f * cr_l, 0.0f, 1.0f);
-                    const float sp = std::clamp(i_v + 0.032615f * cb_l - 0.676887f * cr_l, 0.0f, 1.0f);
-                    const float l = LookupLinear(EotfLut, lp);
-                    const float m = LookupLinear(EotfLut, mp);
-                    const float s = LookupLinear(EotfLut, sp);
-                    r_nits = std::max(0.0f, 3.4366067f * l - 2.5064521f * m + 0.0698454f * s);
-                    g_nits = std::max(0.0f, -0.7913296f * l + 1.9836005f * m - 0.1922709f * s);
-                    b_nits = std::max(0.0f, -0.0259499f * l - 0.0989137f * m + 1.1248636f * s);
-                } else {
-                    const float rp = std::clamp(y_l + P.cr_to_r * cr_l, 0.0f, 1.0f);
-                    const float gp = std::clamp(y_l + P.cb_to_g * cb_l + P.cr_to_g * cr_l, 0.0f, 1.0f);
-                    const float bp = std::clamp(y_l + P.cb_to_b * cb_l, 0.0f, 1.0f);
-                    r_nits = LookupLinear(EotfLut, rp);
-                    g_nits = LookupLinear(EotfLut, gp);
-                    b_nits = LookupLinear(EotfLut, bp);
-                    if (P.is_hlg) {
-                        const float ys = std::clamp(P.kr * r_nits + P.kg * g_nits + P.kb * b_nits, 0.0f, 1.0f);
-                        const float gain = LookupLinear(HlgGainLut, FastSqrt1(ys));
-                        r_nits *= gain;
-                        g_nits *= gain;
-                        b_nits *= gain;
-                    }
+                float r_nits = LookupLinear(EotfLut, std::clamp(y_l + d_r, 0.0f, 1.0f));
+                float g_nits = LookupLinear(EotfLut, std::clamp(y_l + d_g, 0.0f, 1.0f));
+                float b_nits = LookupLinear(EotfLut, std::clamp(y_l + d_b, 0.0f, 1.0f));
+                if (P.is_hlg) {
+                    const float ys = std::clamp(P.kr * r_nits + P.kg * g_nits + P.kb * b_nits, 0.0f, 1.0f);
+                    const float gain = LookupLinear(HlgGainLut, FastSqrt1(ys));
+                    r_nits *= gain;
+                    g_nits *= gain;
+                    b_nits *= gain;
                 }
-
                 const float lum = std::max(0.2627f * r_nits + 0.6780f * g_nits + 0.0593f * b_nits, 1e-6f);
                 const float tm_key = FastSqrt1(FastSqrt1(std::min(lum * P.inv_peak, 1.0f)));
                 const float sdr_lum = LookupLinear(ToneNitsLut, tm_key);
@@ -568,7 +764,6 @@ class RgbaConverter {
                 float rl = r_nits * scale;
                 float gl = g_nits * scale;
                 float bl = b_nits * scale;
-
                 if (P.use_2020_pri) {
                     const float r7 = 1.6604910f * rl - 0.5876411f * gl - 0.0728499f * bl;
                     const float g7 = -0.1245505f * rl + 1.1328999f * gl - 0.0083494f * bl;
@@ -577,7 +772,6 @@ class RgbaConverter {
                     gl = g7;
                     bl = b7;
                 }
-
                 const float l7 = std::clamp(0.2126f * rl + 0.7152f * gl + 0.0722f * bl, 0.0f, 1.0f);
                 const float min_c = std::min({rl, gl, bl});
                 if (min_c < 0.0f) {
@@ -593,16 +787,474 @@ class RgbaConverter {
                     gl = l7 + (gl - l7) * comp;
                     bl = l7 + (bl - l7) * comp;
                 }
-
                 float s_idx[3];
                 FastSqrt3(std::min(rl, 1.0f), std::min(gl, 1.0f), std::min(bl, 1.0f), s_idx);
                 constexpr float kLutScale = static_cast<float>(kLutSize - 1);
-                row_out[4 * x] = SrgbLut[std::min(static_cast<size_t>(s_idx[0] * kLutScale + 0.5f), kLutSize - 1)];
-                row_out[4 * x + 1] = SrgbLut[std::min(static_cast<size_t>(s_idx[1] * kLutScale + 0.5f), kLutSize - 1)];
-                row_out[4 * x + 2] = SrgbLut[std::min(static_cast<size_t>(s_idx[2] * kLutScale + 0.5f), kLutSize - 1)];
-                row_out[4 * x + 3] = 255;
+                dst[0] = SrgbLut[std::min(static_cast<size_t>(s_idx[0] * kLutScale + 0.5f), kLutSize - 1)];
+                dst[1] = SrgbLut[std::min(static_cast<size_t>(s_idx[1] * kLutScale + 0.5f), kLutSize - 1)];
+                dst[2] = SrgbLut[std::min(static_cast<size_t>(s_idx[2] * kLutScale + 0.5f), kLutSize - 1)];
+                dst[3] = 255;
+            };
+            finish_y(ny0, out_rgba0);
+            finish_y(ny1, out_rgba1);
+        } else {
+            ToneMapSinglePixel<FmtKind>(P, ny0, cb_l, cr_l, out_rgba0);
+            ToneMapSinglePixel<FmtKind>(P, ny1, cb_l, cr_l, out_rgba1);
+        }
+    }
+
+    template <HdrSrcFormat FmtKind>
+    void ConvertHdrLutRowsScalar(const HdrLutParams &P, int y_begin, int y_end) const noexcept {
+        const AVFrame *Src = P.Src;
+        constexpr bool is_444 = (FmtKind == HdrSrcFormat::Yuv444P16);
+        for (int y = y_begin; y < y_end; ++y) {
+            const int cy = is_444 ? y : (y >> 1);
+            const uint8_t *py = Src->data[0] + static_cast<ptrdiff_t>(y) * Src->linesize[0];
+            const uint8_t *p1 = Src->data[1] + static_cast<ptrdiff_t>(cy) * Src->linesize[1];
+            const uint8_t *p2 =
+                (FmtKind == HdrSrcFormat::Yuv420P8 || FmtKind == HdrSrcFormat::Yuv420P10 || is_444)
+                    ? (Src->data[2] + static_cast<ptrdiff_t>(cy) * Src->linesize[2])
+                    : nullptr;
+            uint8_t *row_out = P.Dst + static_cast<ptrdiff_t>(y) * P.Stride;
+
+            int x = 0;
+            if constexpr (!is_444) {
+                for (; x + 1 < P.Width; x += 2) {
+                    const int cx = x >> 1;
+                    float ny0 = 0.0f, ny1 = 0.0f, ncb = 0.0f, ncr = 0.0f;
+                    if constexpr (FmtKind == HdrSrcFormat::Yuv420P8) {
+                        ny0 = static_cast<float>(py[x]) * P.inv_max_code;
+                        ny1 = static_cast<float>(py[x + 1]) * P.inv_max_code;
+                        ncb = static_cast<float>(p1[cx]) * P.inv_max_code;
+                        ncr = static_cast<float>(p2[cx]) * P.inv_max_code;
+                    } else if constexpr (FmtKind == HdrSrcFormat::Nv12) {
+                        ny0 = static_cast<float>(py[x]) * P.inv_max_code;
+                        ny1 = static_cast<float>(py[x + 1]) * P.inv_max_code;
+                        const size_t uv_off_b = static_cast<size_t>(cx) * 2;
+                        ncb = static_cast<float>(p1[uv_off_b]) * P.inv_max_code;
+                        ncr = static_cast<float>(p1[uv_off_b + 1]) * P.inv_max_code;
+                    } else if constexpr (FmtKind == HdrSrcFormat::Yuv420P10) {
+                        ny0 = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2)) * P.inv_max_code;
+                        ny1 = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x + 1) * 2)) * P.inv_max_code;
+                        ncb = static_cast<float>(ReadU16Le(p1 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                        ncr = static_cast<float>(ReadU16Le(p2 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                    } else {
+                        ny0 = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2) >> P.lsb_shift) *
+                              P.inv_max_code;
+                        ny1 = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x + 1) * 2) >> P.lsb_shift) *
+                              P.inv_max_code;
+                        const size_t uv_off_b = static_cast<size_t>(cx) * 4;
+                        ncb = static_cast<float>(ReadU16Le(p1 + uv_off_b) >> P.lsb_shift) * P.inv_max_code;
+                        ncr = static_cast<float>(ReadU16Le(p1 + uv_off_b + 2) >> P.lsb_shift) * P.inv_max_code;
+                    }
+                    ToneMapHorizontalPair<FmtKind>(P, ny0, ny1, ncb, ncr, row_out + 4 * x,
+                                                   row_out + 4 * (x + 1));
+                }
+            }
+            for (; x < P.Width; ++x) {
+                const int cx = is_444 ? x : (x >> 1);
+                float ny = 0.0f, ncb = 0.0f, ncr = 0.0f;
+                if constexpr (FmtKind == HdrSrcFormat::Yuv420P8) {
+                    ny = static_cast<float>(py[x]) * P.inv_max_code;
+                    ncb = static_cast<float>(p1[cx]) * P.inv_max_code;
+                    ncr = static_cast<float>(p2[cx]) * P.inv_max_code;
+                } else if constexpr (FmtKind == HdrSrcFormat::Nv12) {
+                    ny = static_cast<float>(py[x]) * P.inv_max_code;
+                    const size_t uv_off_b = static_cast<size_t>(cx) * 2;
+                    ncb = static_cast<float>(p1[uv_off_b]) * P.inv_max_code;
+                    ncr = static_cast<float>(p1[uv_off_b + 1]) * P.inv_max_code;
+                } else if constexpr (FmtKind == HdrSrcFormat::Yuv420P10 || is_444) {
+                    ny = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2)) * P.inv_max_code;
+                    ncb = static_cast<float>(ReadU16Le(p1 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                    ncr = static_cast<float>(ReadU16Le(p2 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                } else {
+                    ny = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2) >> P.lsb_shift) * P.inv_max_code;
+                    const size_t uv_off_b = static_cast<size_t>(cx) * 4;
+                    ncb = static_cast<float>(ReadU16Le(p1 + uv_off_b) >> P.lsb_shift) * P.inv_max_code;
+                    ncr = static_cast<float>(ReadU16Le(p1 + uv_off_b + 2) >> P.lsb_shift) * P.inv_max_code;
+                }
+                const float cb_l = (ncb - P.uv_off) * P.uv_scale;
+                const float cr_l = (ncr - P.uv_off) * P.uv_scale;
+                ToneMapSinglePixel<FmtKind>(P, ny, cb_l, cr_l, row_out + 4 * x);
             }
         }
+    }
+
+#if defined(_M_X64) || defined(__x86_64__)
+#ifdef _MSC_VER
+    __declspec(noinline)
+#elif defined(__clang__) || defined(__GNUC__)
+    __attribute__((noinline, target("avx2")))
+#endif
+    void ConvertHdrLutRowsAvx2(HdrSrcFormat fmt_kind, const HdrLutParams &P, int y_begin, int y_end) const noexcept {
+        switch (fmt_kind) {
+            case HdrSrcFormat::Yuv420P8:
+                ConvertHdrLutRowsAvx2Impl<HdrSrcFormat::Yuv420P8>(P, y_begin, y_end);
+                break;
+            case HdrSrcFormat::Nv12:
+                ConvertHdrLutRowsAvx2Impl<HdrSrcFormat::Nv12>(P, y_begin, y_end);
+                break;
+            case HdrSrcFormat::Yuv420P10:
+                ConvertHdrLutRowsAvx2Impl<HdrSrcFormat::Yuv420P10>(P, y_begin, y_end);
+                break;
+            case HdrSrcFormat::Yuv444P16:
+                ConvertHdrLutRowsAvx2Impl<HdrSrcFormat::Yuv444P16>(P, y_begin, y_end);
+                break;
+            case HdrSrcFormat::P010:
+                ConvertHdrLutRowsAvx2Impl<HdrSrcFormat::P010>(P, y_begin, y_end);
+                break;
+        }
+    }
+
+    template <HdrSrcFormat FmtKind>
+#if defined(__clang__) || defined(__GNUC__)
+    __attribute__((target("avx2")))
+#endif
+    void ConvertHdrLutRowsAvx2Impl(const HdrLutParams &P, int y_begin, int y_end) const noexcept {
+        const AVFrame *Src = P.Src;
+        constexpr bool is_444 = (FmtKind == HdrSrcFormat::Yuv444P16);
+
+        const __m256 v_zero = _mm256_setzero_ps();
+        const __m256 v_one = _mm256_set1_ps(1.0f);
+        const __m256 v_half = _mm256_set1_ps(0.5f);
+        const __m256 v_eps = _mm256_set1_ps(1e-6f);
+        const __m256 v_inv_max = _mm256_set1_ps(P.inv_max_code);
+        const __m256 v_y_off = _mm256_set1_ps(P.y_off);
+        const __m256 v_y_scale = _mm256_set1_ps(P.y_scale);
+        const __m256 v_uv_off = _mm256_set1_ps(P.uv_off);
+        const __m256 v_uv_scale = _mm256_set1_ps(P.uv_scale);
+        const __m256 v_kr = _mm256_set1_ps(P.kr);
+        const __m256 v_kg = _mm256_set1_ps(P.kg);
+        const __m256 v_kb = _mm256_set1_ps(P.kb);
+        const __m256 v_cr_r = _mm256_set1_ps(P.cr_to_r);
+        const __m256 v_cb_b = _mm256_set1_ps(P.cb_to_b);
+        const __m256 v_cr_g = _mm256_set1_ps(P.cr_to_g);
+        const __m256 v_cb_g = _mm256_set1_ps(P.cb_to_g);
+        const __m256 v_inv_peak = _mm256_set1_ps(P.inv_peak);
+        const __m256 v_lut_scale = _mm256_set1_ps(static_cast<float>(kLutSize - 1));
+        const __m256i v_max_lut_idx = _mm256_set1_epi32(static_cast<int>(kLutSize - 2));
+        const __m256i v_max_srgb_idx = _mm256_set1_epi32(static_cast<int>(kLutSize - 1));
+        const __m256i v_dup_idx = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+        const __m128i v_lsb_shift128 = _mm_cvtsi32_si128(P.lsb_shift);
+        const __m128 v_inv_max_128 = _mm_set1_ps(P.inv_max_code);
+
+        for (int y = y_begin; y < y_end; ++y) {
+            const int cy = is_444 ? y : (y >> 1);
+            const uint8_t *py = Src->data[0] + static_cast<ptrdiff_t>(y) * Src->linesize[0];
+            const uint8_t *p1 = Src->data[1] + static_cast<ptrdiff_t>(cy) * Src->linesize[1];
+            const uint8_t *p2 =
+                (FmtKind == HdrSrcFormat::Yuv420P8 || FmtKind == HdrSrcFormat::Yuv420P10 || is_444)
+                    ? (Src->data[2] + static_cast<ptrdiff_t>(cy) * Src->linesize[2])
+                    : nullptr;
+            uint8_t *row_out = P.Dst + static_cast<ptrdiff_t>(y) * P.Stride;
+
+            int x = 0;
+            for (; x + 8 <= P.Width; x += 8) {
+                __m256 ny = v_zero;
+                __m256 ncb = v_zero;
+                __m256 ncr = v_zero;
+
+                if constexpr (FmtKind == HdrSrcFormat::Yuv420P8) {
+                    uint64_t y8_raw = 0;
+                    std::memcpy(&y8_raw, py + x, 8);
+                    const __m256i yi = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(y8_raw)));
+                    ny = _mm256_mul_ps(_mm256_cvtepi32_ps(yi), v_inv_max);
+                    const int cx = x >> 1;
+                    uint32_t cb4 = 0, cr4 = 0;
+                    std::memcpy(&cb4, p1 + cx, 4);
+                    std::memcpy(&cr4, p2 + cx, 4);
+                    const __m128 cb_f4 = _mm_mul_ps(
+                        _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(cb4)))),
+                        v_inv_max_128);
+                    const __m128 cr_f4 = _mm_mul_ps(
+                        _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(cr4)))),
+                        v_inv_max_128);
+                    ncb = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(cb_f4), v_dup_idx);
+                    ncr = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(cr_f4), v_dup_idx);
+                } else if constexpr (FmtKind == HdrSrcFormat::Nv12) {
+                    uint64_t y8_raw = 0, uv8_raw = 0;
+                    std::memcpy(&y8_raw, py + x, 8);
+                    const __m256i yi = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(static_cast<long long>(y8_raw)));
+                    ny = _mm256_mul_ps(_mm256_cvtepi32_ps(yi), v_inv_max);
+                    const int cx = x >> 1;
+                    std::memcpy(&uv8_raw, p1 + static_cast<size_t>(cx) * 2, 8);
+                    const __m128i uv16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(static_cast<long long>(uv8_raw)));
+                    const __m128i cb32 = _mm_srli_epi32(_mm_slli_epi32(uv16, 16), 16);
+                    const __m128i cr32 = _mm_srli_epi32(uv16, 16);
+                    const __m128 cb_f4 = _mm_mul_ps(_mm_cvtepi32_ps(cb32), v_inv_max_128);
+                    const __m128 cr_f4 = _mm_mul_ps(_mm_cvtepi32_ps(cr32), v_inv_max_128);
+                    ncb = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(cb_f4), v_dup_idx);
+                    ncr = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(cr_f4), v_dup_idx);
+                } else if constexpr (FmtKind == HdrSrcFormat::Yuv420P10) {
+                    const __m256i yi =
+                        _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(py + x * 2)));
+                    ny = _mm256_mul_ps(_mm256_cvtepi32_ps(yi), v_inv_max);
+                    const int cx = x >> 1;
+                    uint64_t cb4 = 0, cr4 = 0;
+                    std::memcpy(&cb4, p1 + cx * 2, 8);
+                    std::memcpy(&cr4, p2 + cx * 2, 8);
+                    const __m128 cb_f4 = _mm_mul_ps(
+                        _mm_cvtepi32_ps(_mm_cvtepu16_epi32(_mm_cvtsi64_si128(static_cast<long long>(cb4)))),
+                        v_inv_max_128);
+                    const __m128 cr_f4 = _mm_mul_ps(
+                        _mm_cvtepi32_ps(_mm_cvtepu16_epi32(_mm_cvtsi64_si128(static_cast<long long>(cr4)))),
+                        v_inv_max_128);
+                    ncb = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(cb_f4), v_dup_idx);
+                    ncr = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(cr_f4), v_dup_idx);
+                } else if constexpr (FmtKind == HdrSrcFormat::Yuv444P16) {
+                    const __m256i yi =
+                        _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(py + x * 2)));
+                    const __m256i cbi =
+                        _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + x * 2)));
+                    const __m256i cri =
+                        _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(p2 + x * 2)));
+                    ny = _mm256_mul_ps(_mm256_cvtepi32_ps(yi), v_inv_max);
+                    ncb = _mm256_mul_ps(_mm256_cvtepi32_ps(cbi), v_inv_max);
+                    ncr = _mm256_mul_ps(_mm256_cvtepi32_ps(cri), v_inv_max);
+                } else {
+                    const __m256i yi_raw =
+                        _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i *>(py + x * 2)));
+                    const __m256i yi = _mm256_srl_epi32(yi_raw, v_lsb_shift128);
+                    ny = _mm256_mul_ps(_mm256_cvtepi32_ps(yi), v_inv_max);
+                    const int cx = x >> 1;
+                    const __m128i uv16 =
+                        _mm_loadu_si128(reinterpret_cast<const __m128i *>(p1 + static_cast<size_t>(cx) * 4));
+                    const __m128i cb32 = _mm_srl_epi32(_mm_srli_epi32(_mm_slli_epi32(uv16, 16), 16), v_lsb_shift128);
+                    const __m128i cr32 = _mm_srl_epi32(_mm_srli_epi32(uv16, 16), v_lsb_shift128);
+                    const __m128 cb_f4 = _mm_mul_ps(_mm_cvtepi32_ps(cb32), v_inv_max_128);
+                    const __m128 cr_f4 = _mm_mul_ps(_mm_cvtepi32_ps(cr32), v_inv_max_128);
+                    ncb = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(cb_f4), v_dup_idx);
+                    ncr = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(cr_f4), v_dup_idx);
+                }
+
+                const __m256 y_l = _mm256_mul_ps(_mm256_sub_ps(ny, v_y_off), v_y_scale);
+                const __m256 cb_l = _mm256_mul_ps(_mm256_sub_ps(ncb, v_uv_off), v_uv_scale);
+                const __m256 cr_l = _mm256_mul_ps(_mm256_sub_ps(ncr, v_uv_off), v_uv_scale);
+
+                __m256 r_nits = v_zero, g_nits = v_zero, b_nits = v_zero;
+                if (P.is_dovi5) {
+                    const __m256 i_v = _mm256_min_ps(_mm256_max_ps(y_l, v_zero), v_one);
+                    const __m256 lp = _mm256_add_ps(
+                        i_v, _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.097569f), cb_l),
+                                           _mm256_mul_ps(_mm256_set1_ps(0.205226f), cr_l)));
+                    const __m256 mp = _mm256_add_ps(
+                        i_v, _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(-0.113876f), cb_l),
+                                           _mm256_mul_ps(_mm256_set1_ps(0.133217f), cr_l)));
+                    const __m256 sp = _mm256_add_ps(
+                        i_v, _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.032615f), cb_l),
+                                           _mm256_mul_ps(_mm256_set1_ps(-0.676887f), cr_l)));
+                    __m256 l{}, m{}, s{};
+                    LookupLinear8(EotfLut, lp, v_zero, v_one, v_lut_scale, v_max_lut_idx, l);
+                    LookupLinear8(EotfLut, mp, v_zero, v_one, v_lut_scale, v_max_lut_idx, m);
+                    LookupLinear8(EotfLut, sp, v_zero, v_one, v_lut_scale, v_max_lut_idx, s);
+                    r_nits = _mm256_max_ps(
+                        v_zero,
+                        _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(3.4366067f), l),
+                                      _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(-2.5064521f), m),
+                                                    _mm256_mul_ps(_mm256_set1_ps(0.0698454f), s))));
+                    g_nits = _mm256_max_ps(
+                        v_zero,
+                        _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(-0.7913296f), l),
+                                      _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(1.9836005f), m),
+                                                    _mm256_mul_ps(_mm256_set1_ps(-0.1922709f), s))));
+                    b_nits = _mm256_max_ps(
+                        v_zero,
+                        _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(-0.0259499f), l),
+                                      _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(-0.0989137f), m),
+                                                    _mm256_mul_ps(_mm256_set1_ps(1.1248636f), s))));
+                } else {
+                    const __m256 rp = _mm256_add_ps(y_l, _mm256_mul_ps(v_cr_r, cr_l));
+                    const __m256 gp = _mm256_add_ps(
+                        y_l, _mm256_add_ps(_mm256_mul_ps(v_cb_g, cb_l), _mm256_mul_ps(v_cr_g, cr_l)));
+                    const __m256 bp = _mm256_add_ps(y_l, _mm256_mul_ps(v_cb_b, cb_l));
+                    LookupLinear8(EotfLut, rp, v_zero, v_one, v_lut_scale, v_max_lut_idx, r_nits);
+                    LookupLinear8(EotfLut, gp, v_zero, v_one, v_lut_scale, v_max_lut_idx, g_nits);
+                    LookupLinear8(EotfLut, bp, v_zero, v_one, v_lut_scale, v_max_lut_idx, b_nits);
+                    if (P.is_hlg) {
+                        const __m256 ys = _mm256_min_ps(
+                            _mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(v_kr, r_nits),
+                                                        _mm256_add_ps(_mm256_mul_ps(v_kg, g_nits),
+                                                                      _mm256_mul_ps(v_kb, b_nits))),
+                                          v_zero),
+                            v_one);
+                        __m256 gain{};
+                        LookupLinear8(HlgGainLut, _mm256_sqrt_ps(ys), v_zero, v_one, v_lut_scale,
+                                      v_max_lut_idx, gain);
+                        r_nits = _mm256_mul_ps(r_nits, gain);
+                        g_nits = _mm256_mul_ps(g_nits, gain);
+                        b_nits = _mm256_mul_ps(b_nits, gain);
+                    }
+                }
+
+                const __m256 lum = _mm256_max_ps(
+                    _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.2627f), r_nits),
+                                  _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.6780f), g_nits),
+                                                _mm256_mul_ps(_mm256_set1_ps(0.0593f), b_nits))),
+                    v_eps);
+                const __m256 tm_in = _mm256_min_ps(_mm256_mul_ps(lum, v_inv_peak), v_one);
+                const __m256 tm_key = _mm256_sqrt_ps(_mm256_sqrt_ps(_mm256_max_ps(tm_in, v_zero)));
+                __m256 sdr_lum{};
+                LookupLinear8(ToneNitsLut, tm_key, v_zero, v_one, v_lut_scale, v_max_lut_idx, sdr_lum);
+                const __m256 scale = _mm256_div_ps(sdr_lum, lum);
+                __m256 rl = _mm256_mul_ps(r_nits, scale);
+                __m256 gl = _mm256_mul_ps(g_nits, scale);
+                __m256 bl = _mm256_mul_ps(b_nits, scale);
+
+                if (P.use_2020_pri) {
+                    const __m256 r7 = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_set1_ps(1.6604910f), rl),
+                        _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(-0.5876411f), gl),
+                                      _mm256_mul_ps(_mm256_set1_ps(-0.0728499f), bl)));
+                    const __m256 g7 = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_set1_ps(-0.1245505f), rl),
+                        _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(1.1328999f), gl),
+                                      _mm256_mul_ps(_mm256_set1_ps(-0.0083494f), bl)));
+                    const __m256 b7 = _mm256_add_ps(
+                        _mm256_mul_ps(_mm256_set1_ps(-0.0181508f), rl),
+                        _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(-0.1005789f), gl),
+                                      _mm256_mul_ps(_mm256_set1_ps(1.1187297f), bl)));
+                    rl = r7;
+                    gl = g7;
+                    bl = b7;
+                }
+
+                const __m256 l7 = _mm256_min_ps(
+                    _mm256_max_ps(_mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.2126f), rl),
+                                                _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(0.7152f), gl),
+                                                              _mm256_mul_ps(_mm256_set1_ps(0.0722f), bl))),
+                                  v_zero),
+                    v_one);
+                const __m256 min_c = _mm256_min_ps(rl, _mm256_min_ps(gl, bl));
+                const __m256 desat_mask = _mm256_cmp_ps(min_c, v_zero, _CMP_LT_OQ);
+                if (_mm256_movemask_ps(desat_mask) != 0) {
+                    const __m256 desat = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_div_ps(l7, _mm256_max_ps(_mm256_sub_ps(l7, min_c), v_eps)),
+                                      v_zero),
+                        v_one);
+                    rl = _mm256_blendv_ps(rl, _mm256_add_ps(l7, _mm256_mul_ps(_mm256_sub_ps(rl, l7), desat)),
+                                          desat_mask);
+                    gl = _mm256_blendv_ps(gl, _mm256_add_ps(l7, _mm256_mul_ps(_mm256_sub_ps(gl, l7), desat)),
+                                          desat_mask);
+                    bl = _mm256_blendv_ps(bl, _mm256_add_ps(l7, _mm256_mul_ps(_mm256_sub_ps(bl, l7), desat)),
+                                          desat_mask);
+                }
+                const __m256 max_c = _mm256_max_ps(rl, _mm256_max_ps(gl, bl));
+                const __m256 comp_mask = _mm256_cmp_ps(max_c, v_one, _CMP_GT_OQ);
+                if (_mm256_movemask_ps(comp_mask) != 0) {
+                    const __m256 comp = _mm256_min_ps(
+                        _mm256_max_ps(_mm256_div_ps(_mm256_sub_ps(v_one, l7),
+                                                    _mm256_max_ps(_mm256_sub_ps(max_c, l7), v_eps)),
+                                      v_zero),
+                        v_one);
+                    rl = _mm256_blendv_ps(rl, _mm256_add_ps(l7, _mm256_mul_ps(_mm256_sub_ps(rl, l7), comp)),
+                                          comp_mask);
+                    gl = _mm256_blendv_ps(gl, _mm256_add_ps(l7, _mm256_mul_ps(_mm256_sub_ps(gl, l7), comp)),
+                                          comp_mask);
+                    bl = _mm256_blendv_ps(bl, _mm256_add_ps(l7, _mm256_mul_ps(_mm256_sub_ps(bl, l7), comp)),
+                                          comp_mask);
+                }
+
+                const __m256 sr = _mm256_sqrt_ps(_mm256_max_ps(_mm256_min_ps(rl, v_one), v_zero));
+                const __m256 sg = _mm256_sqrt_ps(_mm256_max_ps(_mm256_min_ps(gl, v_one), v_zero));
+                const __m256 sb = _mm256_sqrt_ps(_mm256_max_ps(_mm256_min_ps(bl, v_one), v_zero));
+
+                const __m256i ir = _mm256_min_epi32(
+                    _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(sr, v_lut_scale), v_half)),
+                    v_max_srgb_idx);
+                const __m256i ig = _mm256_min_epi32(
+                    _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(sg, v_lut_scale), v_half)),
+                    v_max_srgb_idx);
+                const __m256i ib = _mm256_min_epi32(
+                    _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(sb, v_lut_scale), v_half)),
+                    v_max_srgb_idx);
+
+                alignas(32) int32_t r_idx[8], g_idx[8], b_idx[8];
+                _mm256_store_si256(reinterpret_cast<__m256i *>(r_idx), ir);
+                _mm256_store_si256(reinterpret_cast<__m256i *>(g_idx), ig);
+                _mm256_store_si256(reinterpret_cast<__m256i *>(b_idx), ib);
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t px =
+                        static_cast<uint32_t>(SrgbLut[static_cast<size_t>(r_idx[k])]) |
+                        (static_cast<uint32_t>(SrgbLut[static_cast<size_t>(g_idx[k])]) << 8) |
+                        (static_cast<uint32_t>(SrgbLut[static_cast<size_t>(b_idx[k])]) << 16) |
+                        0xFF000000u;
+                    std::memcpy(row_out + static_cast<size_t>(x + k) * 4, &px, sizeof(px));
+                }
+            }
+
+            // Scalar tail for remaining < 8 pixels, reusing horizontal chroma pairs.
+            if constexpr (!is_444) {
+                for (; x + 1 < P.Width; x += 2) {
+                    const int cx = x >> 1;
+                    float ny0 = 0.0f, ny1 = 0.0f, ncb = 0.0f, ncr = 0.0f;
+                    if constexpr (FmtKind == HdrSrcFormat::Yuv420P8) {
+                        ny0 = static_cast<float>(py[x]) * P.inv_max_code;
+                        ny1 = static_cast<float>(py[x + 1]) * P.inv_max_code;
+                        ncb = static_cast<float>(p1[cx]) * P.inv_max_code;
+                        ncr = static_cast<float>(p2[cx]) * P.inv_max_code;
+                    } else if constexpr (FmtKind == HdrSrcFormat::Nv12) {
+                        ny0 = static_cast<float>(py[x]) * P.inv_max_code;
+                        ny1 = static_cast<float>(py[x + 1]) * P.inv_max_code;
+                        const size_t uv_off_b = static_cast<size_t>(cx) * 2;
+                        ncb = static_cast<float>(p1[uv_off_b]) * P.inv_max_code;
+                        ncr = static_cast<float>(p1[uv_off_b + 1]) * P.inv_max_code;
+                    } else if constexpr (FmtKind == HdrSrcFormat::Yuv420P10) {
+                        ny0 = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2)) * P.inv_max_code;
+                        ny1 = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x + 1) * 2)) * P.inv_max_code;
+                        ncb = static_cast<float>(ReadU16Le(p1 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                        ncr = static_cast<float>(ReadU16Le(p2 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                    } else {
+                        ny0 = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2) >> P.lsb_shift) *
+                              P.inv_max_code;
+                        ny1 = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x + 1) * 2) >> P.lsb_shift) *
+                              P.inv_max_code;
+                        const size_t uv_off_b = static_cast<size_t>(cx) * 4;
+                        ncb = static_cast<float>(ReadU16Le(p1 + uv_off_b) >> P.lsb_shift) * P.inv_max_code;
+                        ncr = static_cast<float>(ReadU16Le(p1 + uv_off_b + 2) >> P.lsb_shift) * P.inv_max_code;
+                    }
+                    ToneMapHorizontalPair<FmtKind>(P, ny0, ny1, ncb, ncr, row_out + 4 * x,
+                                                   row_out + 4 * (x + 1));
+                }
+            }
+            for (; x < P.Width; ++x) {
+                const int cx = is_444 ? x : (x >> 1);
+                float ny = 0.0f, ncb = 0.0f, ncr = 0.0f;
+                if constexpr (FmtKind == HdrSrcFormat::Yuv420P8) {
+                    ny = static_cast<float>(py[x]) * P.inv_max_code;
+                    ncb = static_cast<float>(p1[cx]) * P.inv_max_code;
+                    ncr = static_cast<float>(p2[cx]) * P.inv_max_code;
+                } else if constexpr (FmtKind == HdrSrcFormat::Nv12) {
+                    ny = static_cast<float>(py[x]) * P.inv_max_code;
+                    const size_t uv_off_b = static_cast<size_t>(cx) * 2;
+                    ncb = static_cast<float>(p1[uv_off_b]) * P.inv_max_code;
+                    ncr = static_cast<float>(p1[uv_off_b + 1]) * P.inv_max_code;
+                } else if constexpr (FmtKind == HdrSrcFormat::Yuv420P10 || is_444) {
+                    ny = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2)) * P.inv_max_code;
+                    ncb = static_cast<float>(ReadU16Le(p1 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                    ncr = static_cast<float>(ReadU16Le(p2 + static_cast<size_t>(cx) * 2)) * P.inv_max_code;
+                } else {
+                    ny = static_cast<float>(ReadU16Le(py + static_cast<size_t>(x) * 2) >> P.lsb_shift) * P.inv_max_code;
+                    const size_t uv_off_b = static_cast<size_t>(cx) * 4;
+                    ncb = static_cast<float>(ReadU16Le(p1 + uv_off_b) >> P.lsb_shift) * P.inv_max_code;
+                    ncr = static_cast<float>(ReadU16Le(p1 + uv_off_b + 2) >> P.lsb_shift) * P.inv_max_code;
+                }
+                const float cb_l = (ncb - P.uv_off) * P.uv_scale;
+                const float cr_l = (ncr - P.uv_off) * P.uv_scale;
+                ToneMapSinglePixel<FmtKind>(P, ny, cb_l, cr_l, row_out + 4 * x);
+            }
+        }
+    }
+#endif
+
+    template <HdrSrcFormat FmtKind>
+    void ConvertHdrLutRows(const HdrLutParams &P, int y_begin, int y_end) const noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+        if (CpuHasAvx2()) {
+            ConvertHdrLutRowsAvx2(FmtKind, P, y_begin, y_end);
+            return;
+        }
+#endif
+        ConvertHdrLutRowsScalar<FmtKind>(P, y_begin, y_end);
     }
 
 public:
@@ -623,45 +1275,52 @@ public:
         };
         std::vector<std::thread> Threads;
         ThreadJoinGuard Guard{Threads};
-        const int InlineEnd = Height / Workers;
+        const int64_t InlineEnd = static_cast<int64_t>(Height) / Workers;
         try {
             Threads.reserve(static_cast<size_t>(Workers - 1));
             for (int t = 1; t < Workers; ++t) {
-                const int y0 = (Height * t) / Workers;
-                const int y1 = (Height * (t + 1)) / Workers;
+                const int y0 = static_cast<int>((static_cast<int64_t>(Height) * t) / Workers);
+                const int y1 = static_cast<int>((static_cast<int64_t>(Height) * (t + 1)) / Workers);
                 Threads.push_back(Spawn([&RunRows, y0, y1]() { RunRows(y0, y1); }));
             }
         } catch (const std::system_error &) {
             const int failed_t = static_cast<int>(Threads.size()) + 1;
             if (InlineEnd > 0)
-                RunRows(0, InlineEnd);
-            const int tail_y0 = (Height * failed_t) / Workers;
+                RunRows(0, static_cast<int>(InlineEnd));
+            const int tail_y0 = static_cast<int>((static_cast<int64_t>(Height) * failed_t) / Workers);
             if (tail_y0 < Height)
                 RunRows(tail_y0, Height);
             return;
         } catch (const std::bad_alloc &) {
             const int failed_t = static_cast<int>(Threads.size()) + 1;
             if (InlineEnd > 0)
-                RunRows(0, InlineEnd);
-            const int tail_y0 = (Height * failed_t) / Workers;
+                RunRows(0, static_cast<int>(InlineEnd));
+            const int tail_y0 = static_cast<int>((static_cast<int64_t>(Height) * failed_t) / Workers);
             if (tail_y0 < Height)
                 RunRows(tail_y0, Height);
             return;
         }
-        RunRows(0, InlineEnd);
+        RunRows(0, static_cast<int>(InlineEnd));
     }
 
     template <HdrSrcFormat FmtKind>
     void RunConvertHdrLutRows(const HdrLutParams &P, int Height) const {
-        const unsigned hw = std::thread::hardware_concurrency();
-        const int workers =
-            (Height >= 128 && static_cast<int64_t>(P.Width) * Height >= 65536 && hw > 1)
-                ? static_cast<int>(std::min<unsigned>(hw, 4))
-                : 1;
-        RunRowWorkersWithFallback(
-            workers, Height,
-            [](auto &&fn) { return std::thread(std::forward<decltype(fn)>(fn)); },
-            [this, &P](int y0, int y1) { ConvertHdrLutRows<FmtKind>(P, y0, y1); });
+        struct JobCtx {
+            const RgbaConverter *Self;
+            const HdrLutParams *Params;
+        };
+        if (Height < 128 || static_cast<int64_t>(P.Width) * Height < 65536) {
+            ConvertHdrLutRows<FmtKind>(P, 0, Height);
+            return;
+        }
+        const JobCtx Ctx{this, &P};
+        HdrLutWorkerPool::Instance().Run(
+            Height,
+            [](const void *raw, int y0, int y1) noexcept {
+                const auto *C = static_cast<const JobCtx *>(raw);
+                C->Self->ConvertHdrLutRows<FmtKind>(*C->Params, y0, y1);
+            },
+            &Ctx);
     }
 
     void ConvertHdrLut(const AVFrame *F, const bs_frame_props *Meta, int Width, int Height,
@@ -673,7 +1332,7 @@ public:
             std::max(Props.mastering_max_nits, static_cast<double>(Props.max_cll)));
         EnsureToneMapLuts(eff_trc, peak_nits);
 
-        const bool full_range = is_dovi5 || F->color_range == AVCOL_RANGE_JPEG || F->format == AV_PIX_FMT_YUVJ420P;
+        const bool full_range = is_dovi5 || IsFullRange(F);
         const int unpack_cs = bs_rust_sws_colorspace(Props.colorspace, Height);
         const int unpack_range = full_range ? 1 : 0;
 
@@ -707,7 +1366,7 @@ public:
                 if (!UnpackSws)
                     throw BestSourceException("HDR unpack sws_getContext failed");
                 const int *coeffs = sws_getCoefficients(unpack_cs);
-                const int src_range = F->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+                const int src_range = IsFullRange(F) ? 1 : 0;
                 sws_setColorspaceDetails(UnpackSws, coeffs, src_range, coeffs, unpack_range,
                                          0, 1 << 16, 1 << 16);
                 UnpackFrame = av_frame_alloc();
@@ -781,6 +1440,89 @@ public:
     }
 
 public:
+    static bool VerifyScalarParityForTest(const AVFrame *F, int Width, int Height) {
+        std::vector<uint8_t> out_pool(static_cast<size_t>(Width) * Height * 4, 0);
+        std::vector<uint8_t> out_scalar(static_cast<size_t>(Width) * Height * 4, 0);
+        RgbaConverter conv;
+        conv.ConvertWithOptions(F, nullptr, Width, Height, out_pool.data(), Width * 4, true);
+
+        const bs_frame_props Props = PopulateFrameProps(F, nullptr, nullptr);
+        const bool is_dovi5 = (Props.colorspace == AVCOL_SPC_IPT_C2);
+        const int eff_trc = is_dovi5 ? AVCOL_TRC_SMPTE2084 : Props.transfer;
+        const float peak_nits =
+            static_cast<float>(std::max(Props.mastering_max_nits, static_cast<double>(Props.max_cll)));
+        conv.EnsureToneMapLuts(eff_trc, peak_nits);
+        const bool full_range = is_dovi5 || IsFullRange(F);
+        int bit_depth = 8;
+        int lsb_shift = 0;
+        const bool direct_420p8 = (F->format == AV_PIX_FMT_YUV420P || F->format == AV_PIX_FMT_YUVJ420P);
+        const bool direct_420p10 = (F->format == AV_PIX_FMT_YUV420P10LE);
+        const bool direct_nv12 = (F->format == AV_PIX_FMT_NV12);
+        const bool direct_p010 = (F->format == AV_PIX_FMT_P010LE);
+        const bool direct_444p16 = (F->format == AV_PIX_FMT_YUV444P16LE);
+        if (direct_420p10 || direct_p010)
+            bit_depth = 10;
+        if (direct_p010)
+            lsb_shift = 6;
+        if (direct_444p16)
+            bit_depth = 16;
+        const float max_code = static_cast<float>((1u << bit_depth) - 1u);
+        const float y_off = full_range ? 0.0f : (static_cast<float>(16u << (bit_depth - 8)) / max_code);
+        const float y_scale = full_range ? 1.0f : (max_code / static_cast<float>(219u << (bit_depth - 8)));
+        const float uv_off = static_cast<float>(128u << (bit_depth - 8)) / max_code;
+        const float uv_scale = full_range ? 1.0f : (max_code / static_cast<float>(224u << (bit_depth - 8)));
+        const bool is_hlg = (!is_dovi5 && eff_trc == AVCOL_TRC_ARIB_STD_B67);
+        const bool use_2020_cs = is_dovi5 || Props.colorspace == AVCOL_SPC_BT2020_NCL ||
+                                 Props.colorspace == AVCOL_SPC_BT2020_CL || Props.primaries == AVCOL_PRI_BT2020;
+        float kr = 0.2126f, kb = 0.0722f;
+        if (Props.colorspace == AVCOL_SPC_BT470BG || Props.colorspace == AVCOL_SPC_SMPTE170M) {
+            kr = 0.299f;
+            kb = 0.114f;
+        } else if (use_2020_cs) {
+            kr = 0.2627f;
+            kb = 0.0593f;
+        }
+        const float kg = 1.0f - kr - kb;
+        const HdrLutParams Params{
+            F,
+            out_scalar.data(),
+            Width * 4,
+            Width,
+            lsb_shift,
+            is_dovi5,
+            is_hlg,
+            use_2020_cs,
+            1.0f / max_code,
+            y_off,
+            y_scale,
+            uv_off,
+            uv_scale,
+            kr,
+            kg,
+            kb,
+            2.0f * (1.0f - kr),
+            2.0f * (1.0f - kb),
+            -2.0f * kr * (1.0f - kr) / kg,
+            -2.0f * kb * (1.0f - kb) / kg,
+            1.0f / conv.LutPeakNits,
+        };
+        if (direct_420p8)
+            conv.ConvertHdrLutRowsScalar<HdrSrcFormat::Yuv420P8>(Params, 0, Height);
+        else if (direct_nv12)
+            conv.ConvertHdrLutRowsScalar<HdrSrcFormat::Nv12>(Params, 0, Height);
+        else if (direct_420p10)
+            conv.ConvertHdrLutRowsScalar<HdrSrcFormat::Yuv420P10>(Params, 0, Height);
+        else if (direct_444p16)
+            conv.ConvertHdrLutRowsScalar<HdrSrcFormat::Yuv444P16>(Params, 0, Height);
+        else
+            conv.ConvertHdrLutRowsScalar<HdrSrcFormat::P010>(Params, 0, Height);
+        for (size_t i = 0; i < out_pool.size(); ++i) {
+            if (std::abs(static_cast<int>(out_pool[i]) - static_cast<int>(out_scalar[i])) > 1)
+                return false;
+        }
+        return true;
+    }
+
     RgbaConverter() = default;
     RgbaConverter(const RgbaConverter &) = delete;
     RgbaConverter &operator=(const RgbaConverter &) = delete;
@@ -814,7 +1556,7 @@ public:
             throw BestSourceException("invalid RGBA output dimensions or stride");
         const int effective_cs = PopulateFrameProps(F, Meta, nullptr).colorspace;
         int NewCs = bs_rust_sws_colorspace(effective_cs, F->height);
-        int NewRange = F->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+        int NewRange = IsFullRange(F) ? 1 : 0;
         if (!Sws || W != Width || H != Height || Fmt != F->format || Cs != NewCs || Range != NewRange) {
             sws_freeContext(Sws);
             Sws = sws_getContext(Width, Height, static_cast<AVPixelFormat>(F->format), Width, Height, AV_PIX_FMT_RGBA,
@@ -853,10 +1595,133 @@ static bool IsPtsStrictlyIncreasing(const std::vector<int64_t> &pts) noexcept {
     return true;
 }
 
-// Double-buffered persistent D3D11 staging textures for low-stall NV12/P010 readbacks.
+struct CpuReadbackBlock {
+    uint8_t *Ptr = nullptr;
+    size_t Capacity = 0;
+};
+
+struct CpuReadbackPool {
+    static constexpr size_t kMaxBlocks = 16;
+    static constexpr size_t kMaxTotalBytes = 512u * 1024u * 1024u;
+    std::mutex Mu;
+    std::vector<CpuReadbackBlock> Free;
+    size_t TotalBytes = 0;
+
+    static CpuReadbackPool &Instance() noexcept {
+        // Intentionally heap-allocated so cached readback buffers never run atexit
+        // destructors under the Windows loader lock.
+        static auto *Pool = new CpuReadbackPool();
+        return *Pool;
+    }
+
+    uint8_t *Acquire(size_t Need, size_t *OutCap) noexcept {
+        if (Need == 0 || !OutCap)
+            return nullptr;
+        {
+            std::lock_guard<std::mutex> Lock(Mu);
+            for (size_t i = Free.size(); i > 0; --i) {
+                const size_t idx = i - 1;
+                const CpuReadbackBlock B = Free[idx];
+                if (B.Capacity >= Need && B.Capacity <= Need * 2) {
+                    Free.erase(Free.begin() + static_cast<ptrdiff_t>(idx));
+                    TotalBytes -= B.Capacity;
+                    *OutCap = B.Capacity;
+                    return B.Ptr;
+                }
+            }
+        }
+        auto *Ptr = static_cast<uint8_t *>(av_malloc(Need));
+        if (!Ptr)
+            return nullptr;
+        *OutCap = Need;
+        return Ptr;
+    }
+
+    void Release(uint8_t *Ptr, size_t Cap) noexcept {
+        if (!Ptr)
+            return;
+        try {
+            std::lock_guard<std::mutex> Lock(Mu);
+            if (Free.size() < kMaxBlocks && TotalBytes + Cap <= kMaxTotalBytes) {
+                Free.push_back(CpuReadbackBlock{Ptr, Cap});
+                TotalBytes += Cap;
+                return;
+            }
+        } catch (...) {
+        }
+        av_free(Ptr);
+    }
+
+    size_t CachedCount() noexcept {
+        std::lock_guard<std::mutex> Lock(Mu);
+        return Free.size();
+    }
+};
+
+struct PooledCpuLease {
+    size_t Capacity = 0;
+};
+
+void FreePooledCpuLease(void *Opaque, uint8_t *Data) noexcept {
+    auto *Lease = static_cast<PooledCpuLease *>(Opaque);
+    const size_t Cap = Lease ? Lease->Capacity : 0;
+    delete Lease;
+    if (Cap > 0)
+        CpuReadbackPool::Instance().Release(Data, Cap);
+    else
+        av_free(Data);
+}
+
+bool AllocPooledReadbackFrame(AVFrame *Dst, AVPixelFormat SwFmt, int W, int H, size_t Bpp) noexcept {
+    if (!Dst || W <= 0 || H <= 0 || Bpp == 0 || (W & 1) || (H & 1))
+        return false;
+    const size_t RowBytes = static_cast<size_t>(W) * Bpp;
+    if (RowBytes > static_cast<size_t>(INT_MAX))
+        return false;
+    const size_t UvRows = static_cast<size_t>((H + 1) / 2);
+    if (static_cast<size_t>(H) > SIZE_MAX / RowBytes || UvRows > SIZE_MAX / RowBytes)
+        return false;
+    const size_t YBytes = static_cast<size_t>(H) * RowBytes;
+    const size_t UvBytes = UvRows * RowBytes;
+    if (YBytes > SIZE_MAX - UvBytes)
+        return false;
+    const size_t TotalBytes = YBytes + UvBytes;
+    const size_t AllocNeed = TotalBytes + AV_INPUT_BUFFER_PADDING_SIZE;
+    if (AllocNeed < TotalBytes)
+        return false;
+
+    size_t Cap = 0;
+    uint8_t *Buf = CpuReadbackPool::Instance().Acquire(AllocNeed, &Cap);
+    if (!Buf)
+        return false;
+    auto *Lease = new (std::nothrow) PooledCpuLease{Cap};
+    if (!Lease) {
+        CpuReadbackPool::Instance().Release(Buf, Cap);
+        return false;
+    }
+    AVBufferRef *Ref = av_buffer_create(Buf, TotalBytes, &FreePooledCpuLease, Lease, 0);
+    if (!Ref) {
+        delete Lease;
+        CpuReadbackPool::Instance().Release(Buf, Cap);
+        return false;
+    }
+    av_frame_unref(Dst);
+    Dst->format = SwFmt;
+    Dst->width = W;
+    Dst->height = H;
+    Dst->data[0] = Buf;
+    Dst->data[1] = Buf + YBytes;
+    Dst->linesize[0] = static_cast<int>(RowBytes);
+    Dst->linesize[1] = static_cast<int>(RowBytes);
+    Dst->buf[0] = Ref;
+    Dst->extended_data = Dst->data;
+    return true;
+}
+
+// Persistent D3D11 staging texture for low-stall NV12/P010 readbacks.
 class D3D11StagingReadback {
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
-    static constexpr size_t kSlots = 2;
+    static constexpr size_t kSlots = 1;
     ComPtr<ID3D11Texture2D> Staging[kSlots];
     ID3D11Device *OwnerDevice = nullptr;
     UINT Width[kSlots]{};
@@ -873,6 +1738,18 @@ class D3D11StagingReadback {
         ~LockGuard() {
             if (Ctx && Ctx->unlock)
                 Ctx->unlock(Ctx->lock_ctx);
+        }
+    };
+
+    struct ScopedStagingUnmap {
+        const AVD3D11VADeviceContext *D3D11;
+        ID3D11Resource *Res;
+        bool Active = false;
+        ~ScopedStagingUnmap() {
+            if (Active && D3D11 && D3D11->device_context && Res) {
+                LockGuard Lock(D3D11);
+                D3D11->device_context->Unmap(Res, 0);
+            }
         }
     };
 
@@ -896,10 +1773,6 @@ public:
         const auto *D3D11 = static_cast<const AVD3D11VADeviceContext *>(DevCtx->hwctx);
         if (!D3D11 || !D3D11->device || !D3D11->device_context)
             return av_hwframe_transfer_data(Dst, HWFrame, 0);
-        if (OwnerDevice != D3D11->device) {
-            Reset();
-            OwnerDevice = D3D11->device;
-        }
         auto *SrcTex = reinterpret_cast<ID3D11Texture2D *>(HWFrame->data[0]);
         const UINT Subresource = static_cast<UINT>(reinterpret_cast<uintptr_t>(HWFrame->data[1]));
         D3D11_TEXTURE2D_DESC SrcDesc{};
@@ -919,59 +1792,82 @@ public:
             static_cast<UINT>(HWFrame->height) > SrcDesc.Height)
             return av_hwframe_transfer_data(Dst, HWFrame, 0);
 
+        // Allocate/recycle destination CPU frame buffers outside D3D11->lock.
+        if (!AllocPooledReadbackFrame(Dst, SwFmt, HWFrame->width, HWFrame->height, Bpp)) {
+            av_frame_unref(Dst);
+            Dst->format = SwFmt;
+            Dst->width = HWFrame->width;
+            Dst->height = HWFrame->height;
+            if (av_frame_get_buffer(Dst, 0) < 0)
+                return AVERROR(ENOMEM);
+        }
+
         const size_t Slot = NextSlot;
         NextSlot = (NextSlot + 1) % kSlots;
-        LockGuard Lock(D3D11);
-        if (!Staging[Slot] || Width[Slot] != SrcDesc.Width || Height[Slot] != SrcDesc.Height ||
-            Format[Slot] != SrcDesc.Format) {
-            Staging[Slot].Reset();
-            D3D11_TEXTURE2D_DESC StageDesc{};
-            StageDesc.Width = SrcDesc.Width;
-            StageDesc.Height = SrcDesc.Height;
-            StageDesc.MipLevels = 1;
-            StageDesc.ArraySize = 1;
-            StageDesc.Format = SrcDesc.Format;
-            StageDesc.SampleDesc.Count = 1;
-            StageDesc.Usage = D3D11_USAGE_STAGING;
-            StageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(D3D11->device->CreateTexture2D(&StageDesc, nullptr, &Staging[Slot]))) {
-                Reset();
-                if (D3D11->device->GetDeviceRemovedReason() != S_OK)
-                    return AVERROR(ENODEV);
-                return av_hwframe_transfer_data(Dst, HWFrame, 0);
-            }
-            Width[Slot] = SrcDesc.Width;
-            Height[Slot] = SrcDesc.Height;
-            Format[Slot] = SrcDesc.Format;
-        }
-
-        // Copy the full subresource (passing nullptr lets the GPU copy engine use a direct
-        // DMA transfer instead of a sub-rect 2D blit on padded NV12 decoder surfaces) and let
-        // D3D11 wait directly in-kernel without CPU scheduler yields.
-        D3D11->device_context->CopySubresourceRegion(Staging[Slot].Get(), 0, 0, 0, 0, SrcTex, Subresource,
-                                                     nullptr);
-
-        av_frame_unref(Dst);
-        Dst->format = SwFmt;
-        Dst->width = HWFrame->width;
-        Dst->height = HWFrame->height;
-        if (av_frame_get_buffer(Dst, 0) < 0)
-            return AVERROR(ENOMEM);
-
         D3D11_MAPPED_SUBRESOURCE Mapped{};
-        const HRESULT Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, 0, &Mapped);
-        if (FAILED(Hr)) {
-            av_frame_unref(Dst);
-            Reset();
-            return (D3D11->device->GetDeviceRemovedReason() != S_OK) ? AVERROR(ENODEV) : AVERROR(EIO);
+        bool NeedFallback = false;
+        int ErrCode = 0;
+        {
+            LockGuard Lock(D3D11);
+            if (OwnerDevice != D3D11->device) {
+                Reset();
+                OwnerDevice = D3D11->device;
+            }
+            if (!Staging[Slot] || Width[Slot] != SrcDesc.Width || Height[Slot] != SrcDesc.Height ||
+                Format[Slot] != SrcDesc.Format) {
+                Staging[Slot].Reset();
+                D3D11_TEXTURE2D_DESC StageDesc{};
+                StageDesc.Width = SrcDesc.Width;
+                StageDesc.Height = SrcDesc.Height;
+                StageDesc.MipLevels = 1;
+                StageDesc.ArraySize = 1;
+                StageDesc.Format = SrcDesc.Format;
+                StageDesc.SampleDesc.Count = 1;
+                StageDesc.Usage = D3D11_USAGE_STAGING;
+                StageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (FAILED(D3D11->device->CreateTexture2D(&StageDesc, nullptr, &Staging[Slot]))) {
+                    Reset();
+                    if (D3D11->device->GetDeviceRemovedReason() != S_OK)
+                        ErrCode = AVERROR(ENODEV);
+                    else
+                        NeedFallback = true;
+                } else {
+                    Width[Slot] = SrcDesc.Width;
+                    Height[Slot] = SrcDesc.Height;
+                    Format[Slot] = SrcDesc.Format;
+                }
+            }
+            if (ErrCode == 0 && !NeedFallback) {
+                // Copy the full subresource (passing nullptr lets the GPU copy engine use a
+                // direct DMA transfer instead of a sub-rect 2D blit on padded decoder surfaces).
+                D3D11->device_context->CopySubresourceRegion(Staging[Slot].Get(), 0, 0, 0, 0, SrcTex,
+                                                             Subresource, nullptr);
+                const HRESULT Hr =
+                    D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, 0, &Mapped);
+                if (FAILED(Hr)) {
+                    const bool Removed = (D3D11->device->GetDeviceRemovedReason() != S_OK);
+                    Reset();
+                    ErrCode = Removed ? AVERROR(ENODEV) : AVERROR(EIO);
+                }
+            }
         }
+
+        if (NeedFallback) {
+            av_frame_unref(Dst);
+            return av_hwframe_transfer_data(Dst, HWFrame, 0);
+        }
+        if (ErrCode != 0) {
+            av_frame_unref(Dst);
+            return ErrCode;
+        }
+
+        ScopedStagingUnmap UnmapGuard{D3D11, Staging[Slot].Get(), true};
         const auto *SrcBase = static_cast<const uint8_t *>(Mapped.pData);
         const size_t RowBytes = static_cast<size_t>(HWFrame->width) * Bpp;
         const size_t SrcPitch = static_cast<size_t>(Mapped.RowPitch);
         if (!SrcBase || Mapped.RowPitch == 0 || SrcPitch < RowBytes || Dst->linesize[0] < 0 ||
             static_cast<size_t>(Dst->linesize[0]) < RowBytes || Dst->linesize[1] < 0 ||
             static_cast<size_t>(Dst->linesize[1]) < RowBytes) {
-            D3D11->device_context->Unmap(Staging[Slot].Get(), 0);
             av_frame_unref(Dst);
             return AVERROR(EIO);
         }
@@ -991,7 +1887,6 @@ public:
                 std::memcpy(Dst->data[1] + static_cast<size_t>(y) * Dst->linesize[1],
                             SrcUv + static_cast<size_t>(y) * SrcPitch, RowBytes);
         }
-        D3D11->device_context->Unmap(Staging[Slot].Get(), 0);
         return 0;
     }
 };
@@ -1063,6 +1958,14 @@ void ResetSharedD3D11Locked() noexcept {
     g_shared_luid_valid = false;
     g_shared_luid_high = 0;
     g_shared_luid_low = 0;
+    std::vector<D3D11StagingReadback *> ToDelete;
+    {
+        auto &Pool = GetStagingPool();
+        std::lock_guard<std::mutex> Lock(Pool.Mu);
+        ToDelete.swap(Pool.Free);
+    }
+    for (D3D11StagingReadback *P : ToDelete)
+        delete P;
 }
 
 void InvalidateSharedD3D11IfRemoved(const AVBufferRef *Device) noexcept {
@@ -1537,11 +2440,34 @@ uint64_t HashD3D11Readback(const AVFrame *F) {
                                        F->format == AV_PIX_FMT_P010LE ? 1 : 0);
 }
 
+struct ScopedStreamProbe {
+    const AVFormatContext *Previous = g_stream_probe;
+    explicit ScopedStreamProbe(const AVFormatContext *Format) noexcept {
+        g_stream_probe = Format;
+    }
+    ~ScopedStreamProbe() noexcept {
+        g_stream_probe = Previous;
+    }
+};
+
+struct ScopedRestoreDiscard {
+    AVFormatContext *Format = nullptr;
+    std::vector<AVDiscard> PrevDiscard;
+    explicit ScopedRestoreDiscard(AVFormatContext *Fmt) noexcept : Format(Fmt) {}
+    ~ScopedRestoreDiscard() noexcept {
+        if (!Format || PrevDiscard.empty())
+            return;
+        for (unsigned i = 0; i < Format->nb_streams && i < PrevDiscard.size(); ++i) {
+            if (Format->streams[i])
+                Format->streams[i]->discard = PrevDiscard[i];
+        }
+    }
+};
+
 int ProbeStreamInfo(AVFormatContext *Format) {
     static std::once_flag LogInstalled;
     std::call_once(LogInstalled, [] { av_log_set_callback(BestSourceLog); });
-    const AVFormatContext *Previous = g_stream_probe;
-    g_stream_probe = Format;
+    const ScopedStreamProbe ProbeGuard(Format);
     // Matroska and ISO BMFF headers already carry the video codec parameters needed when reopening a cached index.
     if (g_video_cache_probe && Format && Format->iformat && Format->iformat->name &&
         Format->duration > 0 &&
@@ -1564,18 +2490,17 @@ int ProbeStreamInfo(AVFormatContext *Format) {
         }
         if (saw_video && all_video_ready) {
             CaptureQuickProbeMeta(Format);
-            g_stream_probe = Previous;
             return 0;
         }
     }
     // When opening a cached video index, avoid probing audio/subtitle/attachment streams
     // (font attachments with AV_CODEC_ID_NONE otherwise force FFmpeg to read up to probesize).
-    std::vector<AVDiscard> PrevDiscard;
+    ScopedRestoreDiscard DiscardGuard(Format);
     if (g_video_cache_probe && Format && Format->nb_streams > 0) {
-        PrevDiscard.resize(Format->nb_streams);
+        DiscardGuard.PrevDiscard.resize(Format->nb_streams);
         for (unsigned i = 0; i < Format->nb_streams; ++i) {
             AVStream *St = Format->streams[i];
-            PrevDiscard[i] = St->discard;
+            DiscardGuard.PrevDiscard[i] = St->discard;
             const AVCodecParameters *Par = St->codecpar;
             if (!Par || Par->codec_type != AVMEDIA_TYPE_VIDEO ||
                 (St->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
@@ -1589,11 +2514,6 @@ int ProbeStreamInfo(AVFormatContext *Format) {
     const int Result = avformat_find_stream_info(Format, nullptr);
     if (Result >= 0)
         CaptureQuickProbeMeta(Format);
-    if (!PrevDiscard.empty() && Format) {
-        for (unsigned i = 0; i < Format->nb_streams && i < PrevDiscard.size(); ++i)
-            Format->streams[i]->discard = PrevDiscard[i];
-    }
-    g_stream_probe = Previous;
     return Result;
 }
 
@@ -1647,12 +2567,12 @@ int ProbeAudioStreamInfo(AVFormatContext *Format, int Track) {
             return 0;
     }
     // Avoid probing unrelated streams during audio open / audio track listing.
-    std::vector<AVDiscard> PrevDiscard;
+    ScopedRestoreDiscard DiscardGuard(Format);
     if (Format && Format->nb_streams > 0 && ((g_stream_audio && Selected >= 0) || !g_stream_audio)) {
-        PrevDiscard.resize(Format->nb_streams);
+        DiscardGuard.PrevDiscard.resize(Format->nb_streams);
         for (unsigned i = 0; i < Format->nb_streams; ++i) {
             AVStream *St = Format->streams[i];
-            PrevDiscard[i] = St->discard;
+            DiscardGuard.PrevDiscard[i] = St->discard;
             if (g_stream_audio) {
                 if (static_cast<int>(i) != Selected)
                     St->discard = AVDISCARD_ALL;
@@ -1662,12 +2582,7 @@ int ProbeAudioStreamInfo(AVFormatContext *Format, int Track) {
         }
     }
     const ScopedMpegtsProbeBump ProbeBump(Format, AudioStreamNeedsCodecParams(Format, Selected));
-    const int Result = ProbeStreamInfo(Format);
-    if (!PrevDiscard.empty() && Format) {
-        for (unsigned i = 0; i < Format->nb_streams && i < PrevDiscard.size(); ++i)
-            Format->streams[i]->discard = PrevDiscard[i];
-    }
-    return Result;
+    return ProbeStreamInfo(Format);
 }
 
 void OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept {
@@ -2532,18 +3447,43 @@ static void ThrowIfD3D11ProfileUnsupported(const BSVideoFormat &VF, int CodecId,
     }
 }
 
+struct bs_retained_display_frame {
+    AVFrame *Frame = nullptr;
+    ~bs_retained_display_frame() {
+        av_frame_free(&Frame);
+    }
+};
+
+extern "C" void bs_retained_display_frame_free(bs_retained_display_frame *f) {
+    delete f;
+}
+
 static void WriteDisplayFrame(const AVFrame *F, const bs_frame_props &Props, uint64_t Budget, bs_display_frame *out) {
     *out = {{F->data[0], F->data[1]}, {F->linesize[0], F->linesize[1]},
             F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8,
             bs_rust_sws_colorspace(Props.colorspace, F->height),
-            F->color_range == AVCOL_RANGE_JPEG, Props.primaries, Props.transfer, {}, Budget,
+            IsFullRange(F) ? 1 : 0, Props.primaries, Props.transfer, {}, Budget,
             Props.interlaced_frame, Props.top_field_first, Props.colorspace,
             Props.max_cll, Props.max_fall, Props.mastering_max_nits, Props.rotation_deg};
     std::copy_n(sws_getCoefficients(out->matrix), 4, out->coefficients);
 }
 
-extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_frame *out,
-                                         char *err, size_t err_len) {
+static std::unique_ptr<bs_retained_display_frame> CloneRetainedDisplayFrame(const AVFrame *F) {
+    if (!F)
+        throw BestSourceException("cannot retain null frame");
+    AVFrame *Cloned = av_frame_clone(F);
+    if (!Cloned)
+        throw BestSourceException("failed to clone display frame");
+    auto Retained = std::make_unique<bs_retained_display_frame>();
+    Retained->Frame = Cloned;
+    return Retained;
+}
+
+extern "C" int bs_video_get_frame_d3d11_retained(bs_video *v, int64_t n, int playback, bs_display_frame *out,
+                                                   bs_retained_display_frame **retained_out,
+                                                   char *err, size_t err_len) {
+    if (retained_out)
+        *retained_out = nullptr;
     if (!v || !out) {
         SetErr(err, err_len, "null D3D11VA argument");
         return BS_ERR;
@@ -2602,7 +3542,14 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
             throw BestSourceHWDecoderException("D3D11VA frame timing or format differs from the software index");
         const BSVideoProperties &P = v->Src->GetVideoProperties();
         v->LastFrameProps = PopulateFrameProps(F, &v->StreamMeta, &P);
-        WriteDisplayFrame(F, v->LastFrameProps, v->DisplayBudget.Query(F), out);
+        const uint64_t Budget = v->DisplayBudget.Query(F);
+        if (retained_out) {
+            auto Retained = CloneRetainedDisplayFrame(F);
+            WriteDisplayFrame(Retained->Frame, v->LastFrameProps, Budget, out);
+            *retained_out = Retained.release();
+        } else {
+            WriteDisplayFrame(F, v->LastFrameProps, Budget, out);
+        }
         v->LastDisplayFrame = n;
         return BS_OK;
     });
@@ -2616,6 +3563,19 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         }
     }
     return rc;
+}
+
+extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_frame *out,
+                                         char *err, size_t err_len) {
+    return bs_video_get_frame_d3d11_retained(v, n, playback, out, nullptr, err, err_len);
+}
+
+static bool PlanarPropsMatch(int p_width, int p_height, int p_ss_w, int p_ss_h, const BSVideoFormat &p_vf,
+                             int f_width, int f_height, int f_ss_w, int f_ss_h, const BSVideoFormat &f_vf) noexcept {
+    return f_width == p_width && f_height == p_height && f_ss_w == p_ss_w && f_ss_h == p_ss_h &&
+           f_vf.ColorFamily == p_vf.ColorFamily && f_vf.Bits == p_vf.Bits &&
+           f_vf.Alpha == p_vf.Alpha && f_vf.Float == p_vf.Float &&
+           f_vf.SubSamplingW == p_vf.SubSamplingW && f_vf.SubSamplingH == p_vf.SubSamplingH;
 }
 
 extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const dst[3], const ptrdiff_t stride[3],
@@ -2643,6 +3603,10 @@ extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const 
         std::unique_ptr<BestVideoFrame> Frame(v->Src->GetFrame(n));
         if (!Frame)
             throw BestSourceException("failed to decode frame " + std::to_string(n));
+        if (!PlanarPropsMatch(P.Width, P.Height, P.SSModWidth, P.SSModHeight, P.VF,
+                              Frame->Width, Frame->Height, Frame->SSModWidth, Frame->SSModHeight, Frame->VF)) {
+            throw BestSourceException("frame " + std::to_string(n) + " dimensions or format differ from stream properties");
+        }
         v->LastFrameProps = PopulateFrameProps(Frame->GetAVFrame(), &v->StreamMeta, &P);
         uint8_t *D[3] = {dst[0], dst[1] ? dst[1] : dst[0], dst[2] ? dst[2] : dst[0]};
         ptrdiff_t S[3] = {stride[0], stride[1], stride[2]};
@@ -2776,7 +3740,8 @@ extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, voi
         const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
         const std::unique_ptr<AVFormatContext, decltype(close)> context(input, close);
         if (input->nb_streams == 0 || track >= static_cast<int>(input->nb_streams) ||
-            (track >= 0 && (!input->streams[track]->codecpar || input->streams[track]->codecpar->width <= 0))) {
+            (track >= 0 && (!input->streams[track] || !input->streams[track]->codecpar ||
+                            input->streams[track]->codecpar->width <= 0))) {
             ScopedVideoCacheProbe VideoProbe;
             bs_shim_hooks::ProbeStreamInfo(input);
         }
@@ -2860,6 +3825,21 @@ extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, voi
     });
 }
 
+static const AVCodecParameters *FindVideoStreamCodecPar(const AVFormatContext *input, int track) noexcept {
+    if (!input || !input->streams)
+        return nullptr;
+    for (unsigned i = 0; i < input->nb_streams; ++i) {
+        const AVStream *s = input->streams[i];
+        const AVCodecParameters *p = s ? s->codecpar : nullptr;
+        if (!p || p->codec_type != AVMEDIA_TYPE_VIDEO || (s->disposition & AV_DISPOSITION_ATTACHED_PIC))
+            continue;
+        if (track < 0 ? ++track != 0 : i != static_cast<unsigned>(track))
+            continue;
+        return p;
+    }
+    return nullptr;
+}
+
 extern "C" int bs_verify_video_meta(const char *path, int track, int *width, int *height,
                                     const char **codec, char *err, size_t err_len) {
     if (!path || !width || !height || !codec) {
@@ -2874,12 +3854,7 @@ extern "C" int bs_verify_video_meta(const char *path, int track, int *width, int
         const std::unique_ptr<AVFormatContext, decltype(close)> context(input, close);
         if (bs_shim_hooks::ProbeStreamInfo(input) < 0)
             throw BestSourceException("cannot inspect streams for video verification");
-        for (unsigned i = 0; i < input->nb_streams; ++i) {
-            const AVCodecParameters *p = input->streams[i]->codecpar;
-            if (!p || p->codec_type != AVMEDIA_TYPE_VIDEO)
-                continue;
-            if (track < 0 ? ++track != 0 : i != static_cast<unsigned>(track))
-                continue;
+        if (const AVCodecParameters *p = FindVideoStreamCodecPar(input, track)) {
             *width = p->width;
             *height = p->height;
             *codec = avcodec_get_name(p->codec_id);
@@ -3474,7 +4449,7 @@ struct bs_quick {
         if (!Src || Src->width <= 0 || Src->height <= 0 || !Src->data[0] || !Src->data[1] || !Src->data[2])
             return false;
         AVPixelFormat DstFmt = AV_PIX_FMT_NONE;
-        if (Src->format == AV_PIX_FMT_YUV420P)
+        if (Src->format == AV_PIX_FMT_YUV420P || Src->format == AV_PIX_FMT_YUVJ420P)
             DstFmt = AV_PIX_FMT_NV12;
         else if (Src->format == AV_PIX_FMT_YUV420P10LE)
             DstFmt = AV_PIX_FMT_P010LE;
@@ -3558,6 +4533,8 @@ struct bs_quick {
         }
         if (av_frame_copy_props(FallbackDisplayFrame, Src) < 0)
             return false;
+        if (IsFullRange(Src))
+            FallbackDisplayFrame->color_range = AVCOL_RANGE_JPEG;
         FallbackDisplayFrame->pts = Src->pts;
         FallbackDisplayFrame->best_effort_timestamp = Src->best_effort_timestamp;
         return true;
@@ -4063,8 +5040,11 @@ extern "C" int bs_quick_get_frame_rgba_opt(bs_quick *q, int64_t n, uint8_t *dst,
     });
 }
 
-extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame *out,
-                                       char *err, size_t err_len) {
+extern "C" int bs_quick_get_frame_d3d11_retained(bs_quick *q, int64_t n, bs_display_frame *out,
+                                                 bs_retained_display_frame **retained_out,
+                                                 char *err, size_t err_len) {
+    if (retained_out)
+        *retained_out = nullptr;
     const int rc = Guard(err, err_len, [&]() -> int {
         if (!q || !out)
             throw BestSourceException("null D3D11VA argument");
@@ -4082,7 +5062,13 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
             if ((!Timing.IsExact || bs_quick::PtsOf(q->Last) == Timing.TargetPts) &&
                 q->PrepareFallbackDisplayFrame(q->Last)) {
                 q->LastFrameProps = PopulateFrameProps(q->FallbackDisplayFrame, &q->StreamMeta, &q->VP);
-                WriteDisplayFrame(q->FallbackDisplayFrame, q->LastFrameProps, 0, out);
+                if (retained_out) {
+                    auto Retained = CloneRetainedDisplayFrame(q->FallbackDisplayFrame);
+                    WriteDisplayFrame(Retained->Frame, q->LastFrameProps, 0, out);
+                    *retained_out = Retained.release();
+                } else {
+                    WriteDisplayFrame(q->FallbackDisplayFrame, q->LastFrameProps, 0, out);
+                }
                 return BS_OK;
             }
         }
@@ -4134,7 +5120,14 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         if (Frame->width != q->Width || Frame->height != q->Height)
             throw BestSourceHWDecoderException("unexpected D3D11VA preview frame format");
         q->LastFrameProps = PopulateFrameProps(Frame, &q->StreamMeta, &q->VP);
-        WriteDisplayFrame(Frame, q->LastFrameProps, q->DisplayBudget.Query(Frame), out);
+        const uint64_t Budget = q->DisplayBudget.Query(Frame);
+        if (retained_out) {
+            auto Retained = CloneRetainedDisplayFrame(Frame);
+            WriteDisplayFrame(Retained->Frame, q->LastFrameProps, Budget, out);
+            *retained_out = Retained.release();
+        } else {
+            WriteDisplayFrame(Frame, q->LastFrameProps, Budget, out);
+        }
         return BS_OK;
     });
     if (rc != BS_OK && q) {
@@ -4145,6 +5138,11 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         q->DisplayBudget.Reset();
     }
     return rc;
+}
+
+extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame *out,
+                                        char *err, size_t err_len) {
+    return bs_quick_get_frame_d3d11_retained(q, n, out, nullptr, err, err_len);
 }
 
 extern "C" int bs_test_hdr_worker_fallback_check(void) {
@@ -4252,6 +5250,344 @@ extern "C" int bs_test_w14_abi_and_converter_check(size_t frame_props_sz, size_t
         conv.ConvertWithOptions(fg422.f, nullptr, kW, kH, out_hdr.data(), kW * 4, true);
         if (out_hdr[3] != 255)
             return BS_ERR;
+
+        // #168: Verify YUVJ420P with AVCOL_RANGE_UNSPECIFIED converts as full-range JPEG and sets
+        // FallbackDisplayFrame->color_range = AVCOL_RANGE_JPEG in PrepareFallbackDisplayFrame.
+        fg.f->format = AV_PIX_FMT_YUVJ420P;
+        fg.f->color_range = AVCOL_RANGE_UNSPECIFIED;
+        std::array<uint8_t, kW * kH * 4> out_yuvj{};
+        conv.ConvertWithOptions(fg.f, &meta709, kW, kH, out_yuvj.data(), kW * 4, false);
+
+        fg.f->format = AV_PIX_FMT_YUV420P;
+        fg.f->color_range = AVCOL_RANGE_JPEG;
+        std::array<uint8_t, kW * kH * 4> out_jpeg{};
+        conv.ConvertWithOptions(fg.f, &meta709, kW, kH, out_jpeg.data(), kW * 4, false);
+
+        fg.f->color_range = AVCOL_RANGE_MPEG;
+        std::array<uint8_t, kW * kH * 4> out_mpeg{};
+        conv.ConvertWithOptions(fg.f, &meta709, kW, kH, out_mpeg.data(), kW * 4, false);
+        if (out_yuvj != out_jpeg || out_yuvj == out_mpeg)
+            return BS_ERR;
+
+        fg.f->format = AV_PIX_FMT_YUVJ420P;
+        fg.f->color_range = AVCOL_RANGE_UNSPECIFIED;
+        bs_quick quick_probe{};
+        if (!quick_probe.PrepareFallbackDisplayFrame(fg.f) || !quick_probe.FallbackDisplayFrame ||
+            quick_probe.FallbackDisplayFrame->color_range != AVCOL_RANGE_JPEG)
+            return BS_ERR;
+
+        return BS_OK;
+    } catch (...) {
+        return BS_ERR;
+    }
+}
+
+extern "C" int bs_test_w14_shard3_checks(const char *attached_mkv_path) {
+    try {
+        // #86: Verify ResetSharedD3D11Locked clears pooled staging objects.
+        {
+            std::lock_guard<std::mutex> SharedLock(g_shared_d3d11_mu);
+            {
+                auto &Pool = GetStagingPool();
+                std::lock_guard<std::mutex> PoolLock(Pool.Mu);
+                Pool.Free.push_back(new D3D11StagingReadback());
+            }
+            ResetSharedD3D11Locked();
+            auto &Pool = GetStagingPool();
+            std::lock_guard<std::mutex> PoolLock(Pool.Mu);
+            if (!Pool.Free.empty())
+                return BS_ERR;
+        }
+
+        // #175: Verify CpuReadbackPool allocates tight pooled buffers, supports av_frame_clone
+        // retention, and recycles back into the pool once both refs drop.
+        {
+            const size_t before = CpuReadbackPool::Instance().CachedCount();
+            AVFrame *f = av_frame_alloc();
+            if (!f)
+                return BS_ERR;
+            if (!AllocPooledReadbackFrame(f, AV_PIX_FMT_P010LE, 64, 32, 2)) {
+                av_frame_free(&f);
+                return BS_ERR;
+            }
+            if (f->linesize[0] != 128 || f->linesize[1] != 128) {
+                av_frame_free(&f);
+                return BS_ERR;
+            }
+            std::memset(f->data[0], 0x5A, 64 * 2 * 32);
+            auto retained = CloneRetainedDisplayFrame(f);
+            av_frame_free(&f);
+            if (retained->Frame->data[0][0] != 0x5A)
+                return BS_ERR;
+            retained.reset();
+            if (CpuReadbackPool::Instance().CachedCount() < before + 1)
+                return BS_ERR;
+        }
+
+        // #167: Verify RAII probe & discard guards restore TLS/stream state across exceptions.
+        {
+            AVStream st{};
+            st.discard = AVDISCARD_DEFAULT;
+            AVStream *streams[1] = {&st};
+            AVFormatContext fake_fmt{};
+            fake_fmt.nb_streams = 1;
+            fake_fmt.streams = streams;
+            const AVFormatContext *saved_probe = g_stream_probe;
+            try {
+                bs_shim_hooks::ScopedStreamProbe probe_guard(&fake_fmt);
+                bs_shim_hooks::ScopedRestoreDiscard discard_guard(&fake_fmt);
+                discard_guard.PrevDiscard.push_back(st.discard);
+                st.discard = AVDISCARD_ALL;
+                if (g_stream_probe != &fake_fmt)
+                    return BS_ERR;
+                throw std::runtime_error("simulated probe failure");
+            } catch (const std::runtime_error &) {
+            }
+            if (g_stream_probe != saved_probe || st.discard != AVDISCARD_DEFAULT)
+                return BS_ERR;
+        }
+
+        // #170: Verify scalar vs AVX2/pool ConvertHdrLut across supported pixel formats (<= 1 LSB).
+        {
+            constexpr int kW = 518;
+            constexpr int kH = 132;
+            const AVPixelFormat fmts[] = {AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P10LE,
+                                          AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV444P16LE};
+            for (AVPixelFormat fmt : fmts) {
+                AVFrame *src = av_frame_alloc();
+                if (!src)
+                    return BS_ERR;
+                src->format = fmt;
+                src->width = kW;
+                src->height = kH;
+                src->colorspace = AVCOL_SPC_BT2020_NCL;
+                src->color_primaries = AVCOL_PRI_BT2020;
+                src->color_trc = AVCOL_TRC_SMPTE2084;
+                if (av_frame_get_buffer(src, 32) < 0) {
+                    av_frame_free(&src);
+                    return BS_ERR;
+                }
+                for (int y = 0; y < kH; ++y) {
+                    if (fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_NV12) {
+                        for (int x = 0; x < kW; ++x)
+                            src->data[0][y * src->linesize[0] + x] =
+                                static_cast<uint8_t>((x * 3 + y * 5) % 220 + 16);
+                    } else {
+                        auto *row = reinterpret_cast<uint16_t *>(src->data[0] + y * src->linesize[0]);
+                        const int shift = (fmt == AV_PIX_FMT_P010LE) ? 6 : 0;
+                        for (int x = 0; x < kW; ++x)
+                            row[x] = static_cast<uint16_t>(((x * 7 + y * 11) % 900 + 64) << shift);
+                    }
+                }
+                const int ch = (fmt == AV_PIX_FMT_YUV444P16LE) ? kH : (kH / 2);
+                const int cw = (fmt == AV_PIX_FMT_YUV444P16LE) ? kW : (kW / 2);
+                for (int y = 0; y < ch; ++y) {
+                    if (fmt == AV_PIX_FMT_YUV420P) {
+                        std::memset(src->data[1] + y * src->linesize[1], 112, cw);
+                        std::memset(src->data[2] + y * src->linesize[2], 144, cw);
+                    } else if (fmt == AV_PIX_FMT_NV12) {
+                        for (int x = 0; x < cw; ++x) {
+                            src->data[1][y * src->linesize[1] + x * 2] = 112;
+                            src->data[1][y * src->linesize[1] + x * 2 + 1] = 144;
+                        }
+                    } else if (fmt == AV_PIX_FMT_P010LE) {
+                        auto *uv = reinterpret_cast<uint16_t *>(src->data[1] + y * src->linesize[1]);
+                        for (int x = 0; x < cw; ++x) {
+                            uv[x * 2] = static_cast<uint16_t>(480u << 6);
+                            uv[x * 2 + 1] = static_cast<uint16_t>(544u << 6);
+                        }
+                    } else {
+                        auto *u = reinterpret_cast<uint16_t *>(src->data[1] + y * src->linesize[1]);
+                        auto *v = reinterpret_cast<uint16_t *>(src->data[2] + y * src->linesize[2]);
+                        std::fill_n(u, cw, uint16_t(fmt == AV_PIX_FMT_YUV444P16LE ? 30000 : 480));
+                        std::fill_n(v, cw, uint16_t(fmt == AV_PIX_FMT_YUV444P16LE ? 35000 : 544));
+                    }
+                }
+                const bool ok = RgbaConverter::VerifyScalarParityForTest(src, kW, kH);
+                av_frame_free(&src);
+                if (!ok)
+                    return BS_ERR;
+            }
+        }
+
+        // #85: Verify stream 0 = AV_DISPOSITION_ATTACHED_PIC (64x64) + stream 1 = real video (32x16)
+        // skips attached picture in FindVideoStreamCodecPar AND on a real Matroska file in
+        // bs_verify_video_meta, bs_video_open, bs_video_get_frame_planar (#166), and bs_scan_packets.
+        {
+            AVCodecParameters cp0{};
+            cp0.codec_type = AVMEDIA_TYPE_VIDEO;
+            cp0.width = 64;
+            cp0.height = 64;
+            AVStream st0{};
+            st0.disposition = AV_DISPOSITION_ATTACHED_PIC;
+            st0.codecpar = &cp0;
+
+            AVCodecParameters cp1{};
+            cp1.codec_type = AVMEDIA_TYPE_VIDEO;
+            cp1.width = 32;
+            cp1.height = 16;
+            AVStream st1{};
+            st1.codecpar = &cp1;
+
+            AVStream *arr[2] = {&st0, &st1};
+            AVFormatContext mock_fmt{};
+            mock_fmt.nb_streams = 2;
+            mock_fmt.streams = arr;
+            const AVCodecParameters *picked = FindVideoStreamCodecPar(&mock_fmt, -1);
+            if (!picked || picked->width != 32 || picked->height != 16)
+                return -9;
+            if (FindVideoStreamCodecPar(&mock_fmt, 0) != nullptr)
+                return -9;
+        }
+        if (attached_mkv_path && *attached_mkv_path) {
+            AVFormatContext *oc = nullptr;
+            if (avformat_alloc_output_context2(&oc, nullptr, "matroska", attached_mkv_path) < 0 || !oc)
+                return BS_ERR;
+            const auto close_oc = [](AVFormatContext *c) {
+                if (c) {
+                    if (c->pb && !(c->oformat->flags & AVFMT_NOFILE))
+                        avio_closep(&c->pb);
+                    avformat_free_context(c);
+                }
+            };
+            std::unique_ptr<AVFormatContext, decltype(close_oc)> oc_guard(oc, close_oc);
+
+            AVStream *pic_st = avformat_new_stream(oc, nullptr);
+            AVStream *vid_st = avformat_new_stream(oc, nullptr);
+            if (!pic_st || !vid_st)
+                return BS_ERR;
+            // Matroska writes cover art via an attachment stream; on demux FFmpeg exposes it
+            // as AVMEDIA_TYPE_VIDEO with AV_DISPOSITION_ATTACHED_PIC before real video tracks.
+            static constexpr uint8_t kTinyJpeg[] = {
+                0xFF, 0xD8,                         // SOI
+                0xFF, 0xC0, 0x00, 0x0B, 0x08,       // SOF0, len=11, 8-bit
+                0x00, 0x40, 0x00, 0x40,             // height=64, width=64
+                0x01, 0x01, 0x11, 0x00,             // 1 component
+                0xFF, 0xD9                          // EOI
+            };
+            pic_st->disposition |= AV_DISPOSITION_ATTACHED_PIC;
+            pic_st->codecpar->codec_type = AVMEDIA_TYPE_ATTACHMENT;
+            pic_st->codecpar->codec_id = AV_CODEC_ID_MJPEG;
+            pic_st->codecpar->extradata = static_cast<uint8_t *>(
+                av_mallocz(sizeof(kTinyJpeg) + AV_INPUT_BUFFER_PADDING_SIZE));
+            if (!pic_st->codecpar->extradata)
+                return BS_ERR;
+            std::memcpy(pic_st->codecpar->extradata, kTinyJpeg, sizeof(kTinyJpeg));
+            pic_st->codecpar->extradata_size = static_cast<int>(sizeof(kTinyJpeg));
+            av_dict_set(&pic_st->metadata, "filename", "cover.jpg", 0);
+            av_dict_set(&pic_st->metadata, "mimetype", "image/jpeg", 0);
+
+            const AVCodec *enc_codec = avcodec_find_encoder(AV_CODEC_ID_RAWVIDEO);
+            if (!enc_codec)
+                return BS_ERR;
+            AVCodecContext *enc = avcodec_alloc_context3(enc_codec);
+            if (!enc)
+                return BS_ERR;
+            const auto free_enc = [](AVCodecContext *e) { avcodec_free_context(&e); };
+            std::unique_ptr<AVCodecContext, decltype(free_enc)> enc_guard(enc, free_enc);
+            enc->width = 32;
+            enc->height = 16;
+            enc->pix_fmt = AV_PIX_FMT_GRAY8;
+            enc->time_base = AVRational{1, 24};
+            if (avcodec_open2(enc, enc_codec, nullptr) < 0)
+                return BS_ERR;
+            vid_st->time_base = enc->time_base;
+            if (avcodec_parameters_from_context(vid_st->codecpar, enc) < 0)
+                return BS_ERR;
+            if (!(oc->oformat->flags & AVFMT_NOFILE)) {
+                if (avio_open(&oc->pb, attached_mkv_path, AVIO_FLAG_WRITE) < 0)
+                    return BS_ERR;
+            }
+            if (avformat_write_header(oc, nullptr) < 0)
+                return BS_ERR;
+            AVFrame *vf = av_frame_alloc();
+            AVPacket *vp = av_packet_alloc();
+            if (!vf || !vp) {
+                av_frame_free(&vf);
+                av_packet_free(&vp);
+                return BS_ERR;
+            }
+            vf->format = AV_PIX_FMT_GRAY8;
+            vf->width = 32;
+            vf->height = 16;
+            vf->pts = 0;
+            if (av_frame_get_buffer(vf, 32) < 0) {
+                av_frame_free(&vf);
+                av_packet_free(&vp);
+                return BS_ERR;
+            }
+            std::memset(vf->data[0], 96, 32 * 16);
+            int send_rc = avcodec_send_frame(enc, vf);
+            if (send_rc >= 0 && avcodec_receive_packet(enc, vp) >= 0) {
+                vp->stream_index = vid_st->index;
+                av_packet_rescale_ts(vp, enc->time_base, vid_st->time_base);
+                av_interleaved_write_frame(oc, vp);
+                av_packet_unref(vp);
+            }
+            avcodec_send_frame(enc, nullptr);
+            while (avcodec_receive_packet(enc, vp) >= 0) {
+                vp->stream_index = vid_st->index;
+                av_packet_rescale_ts(vp, enc->time_base, vid_st->time_base);
+                av_interleaved_write_frame(oc, vp);
+                av_packet_unref(vp);
+            }
+            av_frame_free(&vf);
+            av_packet_free(&vp);
+            av_write_trailer(oc);
+            oc_guard.reset();
+
+            int mw = 0, mh = 0;
+            const char *mc = nullptr;
+            char err[256]{};
+            if (bs_verify_video_meta(attached_mkv_path, -1, &mw, &mh, &mc, err, sizeof(err)) != BS_OK) {
+                std::fprintf(stderr, "verify_video_meta failed: %s\n", err);
+                return -10;
+            }
+            if (mw != 32 || mh != 16) {
+                std::fprintf(stderr, "verify_video_meta wrong dims: %dx%d\n", mw, mh);
+                return -11;
+            }
+
+            bs_video *bv = nullptr;
+            if (bs_video_open(attached_mkv_path, -1, 1, 0, nullptr, nullptr, nullptr, &bv, err, sizeof(err)) != BS_OK || !bv) {
+                std::fprintf(stderr, "bs_video_open failed: %s\n", err);
+                return -12;
+            }
+            bs_video_props bvp{};
+            bs_video_get_props(bv, &bvp);
+            if (bvp.width != 32 || bvp.height != 16 || bvp.track < 0) {
+                std::fprintf(stderr, "bs_video_get_props wrong: %dx%d track=%d\n", bvp.width, bvp.height, bvp.track);
+                bs_video_close(bv);
+                return -13;
+            }
+            // #166: Test planar export with ColorFamily == 1 (GRAY8) where chroma pointers are nullptr,
+            // plus mismatched frame dimensions/VF rejection.
+            BSVideoFormat yuv_vf{3, false, false, 8, 1, 1};
+            BSVideoFormat gray_vf{1, false, false, 8, 0, 0};
+            if (!PlanarPropsMatch(32, 16, 32, 16, gray_vf, 32, 16, 32, 16, gray_vf) ||
+                PlanarPropsMatch(32, 16, 32, 16, yuv_vf, 64, 16, 64, 16, yuv_vf) ||
+                PlanarPropsMatch(32, 16, 32, 16, yuv_vf, 32, 16, 32, 16, gray_vf)) {
+                bs_video_close(bv);
+                return -14;
+            }
+            std::array<uint8_t, 32 * 16> gray_out{};
+            uint8_t *dsts[3] = {gray_out.data(), nullptr, nullptr};
+            ptrdiff_t strides[3] = {32, 0, 0};
+            if (bs_video_get_frame_planar(bv, 0, dsts, strides, err, sizeof(err)) != BS_OK) {
+                std::fprintf(stderr, "bs_video_get_frame_planar failed: %s\n", err);
+                bs_video_close(bv);
+                return -15;
+            }
+            bs_video_close(bv);
+
+            int tn = 0, td = 0, tr = 0;
+            int64_t dns = 0;
+            auto on_pkt = [](void *, int64_t, int64_t, int64_t, int) -> int { return 0; };
+            if (bs_scan_packets(attached_mkv_path, bvp.track, on_pkt, nullptr, &tn, &td, &dns, &tr, err, sizeof(err)) != BS_OK) {
+                std::fprintf(stderr, "bs_scan_packets failed: %s\n", err);
+                return -16;
+            }
+        }
 
         return BS_OK;
     } catch (...) {

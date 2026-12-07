@@ -6,6 +6,13 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use thiserror::Error;
 
+/// Hard upper bound on a single RGBA/overlay frame buffer (`256 MiB`, well above 8K RGBA
+/// `132.7 MiB`, blocking malformed `65535×65535` `16 GiB` allocations).
+pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum disjoint horizontal overlay bands packed separately when merged bbox exceeds 50% area.
+pub const MAX_OVERLAY_BANDS: usize = 4;
+
 /// Errors returned by the subtitle renderer.
 #[derive(Debug, Error)]
 pub enum RenderError {
@@ -21,6 +28,8 @@ pub enum RenderError {
     Io(#[from] std::io::Error),
     #[error("RGBA frame buffer length mismatch: expected {expected} bytes, got {actual}")]
     FrameSizeMismatch { expected: usize, actual: usize },
+    #[error("video dimensions {width}x{height} exceed GPU texture limit {limit}")]
+    DimensionsExceedGpuLimit { width: u32, height: u32, limit: u32 },
 }
 
 /// Statistics for a single subtitle render/blend pass.
@@ -84,8 +93,10 @@ mod ffi {
         frame_size: (c_int, c_int),
         storage_size: (c_int, c_int),
         par: f64,
-        loaded_script: Option<String>,
+        loaded_initial_script: Option<String>,
         loaded_header: Option<String>,
+        loaded_events: String,
+        events_replaced: bool,
     }
 
     // SAFETY: `RawAssContext` owns its `ASS_Library`, `ASS_Renderer`, and `ASS_Track`
@@ -149,8 +160,10 @@ mod ffi {
                 frame_size: (w, h),
                 storage_size: (w, h),
                 par: 1.0,
-                loaded_script: None,
+                loaded_initial_script: None,
                 loaded_header: None,
+                loaded_events: String::new(),
+                events_replaced: false,
             })
         }
 
@@ -240,7 +253,21 @@ mod ffi {
             {
                 Self::configure_renderer(renderer, self.frame_size, self.storage_size, self.par);
                 self.renderer = Some(renderer);
-                if let Some(script) = self.loaded_script.clone() {
+                let reload = if self.events_replaced {
+                    self.loaded_header.as_ref().map(|hdr| {
+                        let mut full =
+                            String::with_capacity(hdr.len() + self.loaded_events.len() + 1);
+                        full.push_str(hdr);
+                        if !full.is_empty() && !full.ends_with('\n') {
+                            full.push('\n');
+                        }
+                        full.push_str(&self.loaded_events);
+                        full
+                    })
+                } else {
+                    self.loaded_initial_script.clone()
+                };
+                if let Some(script) = reload {
                     let _ = self.load_ass_memory(&script);
                 }
             }
@@ -276,8 +303,10 @@ mod ffi {
                 // SAFETY: `old_track` was owned by `self` and is no longer referenced.
                 unsafe { ass_free_track(old_track.as_ptr()) };
             }
-            self.loaded_script = Some(content.to_owned());
+            self.loaded_initial_script = Some(content.to_owned());
             self.loaded_header = Some(extract_loaded_header(content));
+            self.loaded_events.clear();
+            self.events_replaced = false;
             Ok(())
         }
 
@@ -295,50 +324,44 @@ mod ffi {
                 ass_process_data(track.as_ptr(), events.as_ptr().cast::<c_char>(), len);
             }
             if let Some(header) = &mut self.loaded_header {
+                self.events_replaced = true;
                 let events_hdr = find_events_section_header(events);
-                let events_fmt = find_format_line(events);
-                let mut combined = String::with_capacity(header.len() + events.len() + 2);
                 if let Some((ev_line_start, ev_line_end)) = events_hdr {
-                    if events_fmt.is_some() {
+                    if let Some((_, rel_fmt_end)) = find_format_line(&events[ev_line_end..]) {
+                        let fmt_end = ev_line_end + rel_fmt_end;
                         let prefix_end =
                             find_events_section_header(header).map_or(header.len(), |(s, _)| s);
-                        combined.push_str(&header[..prefix_end]);
-                        combined.push_str(events);
-                        *header = extract_loaded_header(&combined);
-                    } else {
-                        combined.push_str(header);
-                        if !combined.is_empty() && !combined.ends_with('\n') {
-                            combined.push('\n');
+                        header.truncate(prefix_end);
+                        if !header.is_empty() && !header.ends_with('\n') {
+                            header.push('\n');
                         }
-                        combined.push_str(&events[..ev_line_start]);
-                        combined.push_str(&events[ev_line_end..]);
+                        header.push_str("[Events]\n");
+                        header
+                            .push_str(events[ev_line_end..fmt_end].trim_end_matches(['\r', '\n']));
+                        header.push('\n');
+                        self.loaded_events.clear();
+                        self.loaded_events.push_str(&events[fmt_end..]);
+                    } else {
+                        self.loaded_events.clear();
+                        self.loaded_events.push_str(&events[..ev_line_start]);
+                        self.loaded_events.push_str(&events[ev_line_end..]);
                     }
-                } else if let Some((_, fmt_end)) = events_fmt {
+                } else if let Some((_, fmt_end)) = find_format_line(events) {
                     let prefix_end =
                         find_events_section_header(header).map_or(header.len(), |(s, _)| s);
-                    combined.push_str(&header[..prefix_end]);
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
+                    header.truncate(prefix_end);
+                    if !header.is_empty() && !header.ends_with('\n') {
+                        header.push('\n');
                     }
-                    combined.push_str("[Events]\n");
-                    combined.push_str(events);
-                    let mut updated_hdr = String::with_capacity(prefix_end + 10 + fmt_end + 1);
-                    updated_hdr.push_str(&header[..prefix_end]);
-                    if !updated_hdr.is_empty() && !updated_hdr.ends_with('\n') {
-                        updated_hdr.push('\n');
-                    }
-                    updated_hdr.push_str("[Events]\n");
-                    updated_hdr.push_str(events[..fmt_end].trim_end_matches(['\r', '\n']));
-                    updated_hdr.push('\n');
-                    *header = updated_hdr;
+                    header.push_str("[Events]\n");
+                    header.push_str(events[..fmt_end].trim_end_matches(['\r', '\n']));
+                    header.push('\n');
+                    self.loaded_events.clear();
+                    self.loaded_events.push_str(&events[fmt_end..]);
                 } else {
-                    combined.push_str(header);
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
-                    }
-                    combined.push_str(events);
+                    self.loaded_events.clear();
+                    self.loaded_events.push_str(events);
                 }
-                self.loaded_script = Some(combined);
             }
             Ok(())
         }
@@ -722,15 +745,37 @@ impl OverlayRect {
     pub fn height(self) -> u32 {
         self.bottom.saturating_sub(self.y)
     }
+
+    #[must_use]
+    fn area(self) -> u64 {
+        u64::from(self.width()) * u64::from(self.height())
+    }
+}
+
+/// One packed sub-rect inside a multi-band [`SubtitleOverlay`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayRegion {
+    pub rect: OverlayRect,
+    pub rgba_offset: usize,
+}
+
+#[cfg(feature = "gpu-video")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OverlayUploadSlice {
+    pub(crate) rect: OverlayRect,
+    pub(crate) rgba_offset: usize,
+    pub(crate) dirty: OverlayRect,
 }
 
 /// One immutable overlay snapshot, shared by all video frames with the same subtitles.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SubtitleOverlay {
     rect: OverlayRect,
     rgba: Vec<u8>,
+    regions: Vec<OverlayRegion>,
     previous: Weak<Self>,
     dirty: Option<OverlayRect>,
+    region_dirty: Vec<Option<OverlayRect>>,
 }
 
 impl SubtitleOverlay {
@@ -743,18 +788,93 @@ impl SubtitleOverlay {
     pub fn rgba(&self) -> &[u8] {
         &self.rgba
     }
+
+    #[must_use]
+    pub fn regions(&self) -> &[OverlayRegion] {
+        &self.regions
+    }
+
+    /// Samples premultiplied RGBA `[r, g, b, a]` at video coordinates `(x, y)` regardless of
+    /// whether the overlay is stored as a single box or split into disjoint bands.
+    #[must_use]
+    pub fn sample_at(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if self.regions.is_empty() {
+            return sample_rect_slice(&self.rgba, self.rect, x, y);
+        }
+        for reg in &self.regions {
+            if x >= reg.rect.x && x < reg.rect.right && y >= reg.rect.y && y < reg.rect.bottom {
+                let len = checked_rgba_bytes(reg.rect.width(), reg.rect.height())?;
+                let slice = self.rgba.get(reg.rgba_offset..reg.rgba_offset + len)?;
+                return sample_rect_slice(slice, reg.rect, x, y);
+            }
+        }
+        None
+    }
+}
+
+fn sample_rect_slice(rgba: &[u8], rect: OverlayRect, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x < rect.x || x >= rect.right || y < rect.y || y >= rect.bottom {
+        return None;
+    }
+    let lx = usize::try_from(x - rect.x).ok()?;
+    let ly = usize::try_from(y - rect.y).ok()?;
+    let rw = usize::try_from(rect.width()).ok()?;
+    let off = ly.checked_mul(rw)?.checked_add(lx)?.checked_mul(4)?;
+    let sub = rgba.get(off..off + 4)?;
+    Some([sub[0], sub[1], sub[2], sub[3]])
 }
 
 #[cfg(feature = "gpu-video")]
 impl SubtitleOverlay {
-    fn dirty_since(&self, previous: Option<&Arc<Self>>) -> Option<OverlayRect> {
-        if previous
-            .is_some_and(|previous| std::ptr::eq(Arc::as_ptr(previous), self.previous.as_ptr()))
-        {
-            self.dirty
+    pub(crate) fn active_rects(&self) -> [OverlayRect; MAX_OVERLAY_BANDS] {
+        let mut out = [OverlayRect::default(); MAX_OVERLAY_BANDS];
+        if self.regions.is_empty() {
+            out[0] = self.rect;
         } else {
-            Some(self.rect)
+            for (dst, reg) in out.iter_mut().zip(self.regions.iter()) {
+                *dst = reg.rect;
+            }
         }
+        out
+    }
+
+    pub(crate) fn dirty_upload_slices(
+        &self,
+        previous: Option<&Arc<Self>>,
+    ) -> [Option<OverlayUploadSlice>; MAX_OVERLAY_BANDS] {
+        let mut out = [None; MAX_OVERLAY_BANDS];
+        let is_linked =
+            previous.is_some_and(|prev| std::ptr::eq(Arc::as_ptr(prev), self.previous.as_ptr()));
+        if self.regions.is_empty() {
+            let dirty = if is_linked {
+                self.dirty
+            } else {
+                Some(self.rect)
+            };
+            if let Some(dirty) = dirty {
+                out[0] = Some(OverlayUploadSlice {
+                    rect: self.rect,
+                    rgba_offset: 0,
+                    dirty,
+                });
+            }
+            return out;
+        }
+        for (i, reg) in self.regions.iter().take(MAX_OVERLAY_BANDS).enumerate() {
+            let dirty = if is_linked {
+                self.region_dirty.get(i).copied().flatten()
+            } else {
+                Some(reg.rect)
+            };
+            if let Some(dirty) = dirty {
+                out[i] = Some(OverlayUploadSlice {
+                    rect: reg.rect,
+                    rgba_offset: reg.rgba_offset,
+                    dirty,
+                });
+            }
+        }
+        out
     }
 }
 
@@ -762,19 +882,22 @@ fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
     (width as usize)
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
+        .filter(|&bytes| bytes <= MAX_FRAME_BYTES)
 }
 
-fn changed_pixels(previous: &SubtitleOverlay, current: &SubtitleOverlay) -> Option<OverlayRect> {
-    let rect = current.rect();
+fn changed_pixels_slice(
+    prev_rgba: &[u8],
+    curr_rgba: &[u8],
+    rect: OverlayRect,
+) -> Option<OverlayRect> {
     let stride = (rect.width() as usize).checked_mul(4)?;
-    if stride == 0 || previous.rgba().len() != current.rgba().len() {
+    if stride == 0 || prev_rgba.len() != curr_rgba.len() {
         return (rect.x < rect.right && rect.y < rect.bottom).then_some(rect);
     }
     let mut dirty = None;
-    for (row, (before, after)) in previous
-        .rgba()
+    for (row, (before, after)) in prev_rgba
         .chunks_exact(stride)
-        .zip(current.rgba().chunks_exact(stride))
+        .zip(curr_rgba.chunks_exact(stride))
         .enumerate()
     {
         if before == after {
@@ -802,6 +925,373 @@ fn changed_pixels(previous: &SubtitleOverlay, current: &SubtitleOverlay) -> Opti
     dirty
 }
 
+#[cfg(test)]
+fn changed_pixels(previous: &SubtitleOverlay, current: &SubtitleOverlay) -> Option<OverlayRect> {
+    changed_pixels_slice(previous.rgba(), current.rgba(), current.rect())
+}
+
+fn coalesce_band_rects(rects: &mut Vec<OverlayRect>) {
+    if rects.len() <= 1 {
+        return;
+    }
+    rects.sort_unstable_by_key(|r| (r.y, r.x));
+    let mut write = 0usize;
+    for i in 1..rects.len() {
+        let next = rects[i];
+        if next.y <= rects[write].bottom.saturating_add(16) {
+            rects[write] = rects[write].union(next);
+        } else {
+            write += 1;
+            rects[write] = next;
+        }
+    }
+    rects.truncate(write + 1);
+    while rects.len() > MAX_OVERLAY_BANDS {
+        let mut best_idx = 0usize;
+        let mut best_waste = u64::MAX;
+        for i in 0..rects.len() - 1 {
+            let merged = rects[i].union(rects[i + 1]);
+            let waste = merged
+                .area()
+                .saturating_sub(rects[i].area() + rects[i + 1].area());
+            if waste < best_waste {
+                best_waste = waste;
+                best_idx = i;
+            }
+        }
+        let merged = rects[best_idx].union(rects[best_idx + 1]);
+        rects[best_idx] = merged;
+        rects.remove(best_idx + 1);
+    }
+}
+
+/// Computes upright display dimensions `(disp_w, disp_h)` after applying a clockwise Display
+/// Matrix rotation (`rotation_deg` normalized mod 360).
+#[must_use]
+pub const fn display_dimensions_for_rotation(
+    coded_w: u32,
+    coded_h: u32,
+    rotation_deg: i32,
+) -> (u32, u32) {
+    let norm = rotation_deg.rem_euclid(360);
+    if norm == 90 || norm == 270 {
+        (coded_h, coded_w)
+    } else {
+        (coded_w, coded_h)
+    }
+}
+
+fn map_display_pixel_to_coded(
+    dx: u32,
+    dy: u32,
+    coded_w: u32,
+    coded_h: u32,
+    norm_deg: i32,
+) -> Option<(u32, u32)> {
+    match norm_deg {
+        90 => {
+            let vy = coded_h.checked_sub(1)?.checked_sub(dx)?;
+            (dy < coded_w).then_some((dy, vy))
+        }
+        180 => {
+            let vx = coded_w.checked_sub(1)?.checked_sub(dx)?;
+            let vy = coded_h.checked_sub(1)?.checked_sub(dy)?;
+            Some((vx, vy))
+        }
+        270 => {
+            let vx = coded_w.checked_sub(1)?.checked_sub(dy)?;
+            (dx < coded_h).then_some((vx, dx))
+        }
+        _ => (dx < coded_w && dy < coded_h).then_some((dx, dy)),
+    }
+}
+
+fn rotate_rect_to_coded(
+    rect: OverlayRect,
+    coded_w: u32,
+    coded_h: u32,
+    norm_deg: i32,
+) -> Option<OverlayRect> {
+    if rect.width() == 0 || rect.height() == 0 {
+        return None;
+    }
+    let coded = match norm_deg {
+        90 => {
+            if rect.bottom > coded_w || rect.right > coded_h {
+                return None;
+            }
+            OverlayRect {
+                x: rect.y,
+                right: rect.bottom,
+                y: coded_h - rect.right,
+                bottom: coded_h - rect.x,
+            }
+        }
+        180 => {
+            if rect.right > coded_w || rect.bottom > coded_h {
+                return None;
+            }
+            OverlayRect {
+                x: coded_w - rect.right,
+                right: coded_w - rect.x,
+                y: coded_h - rect.bottom,
+                bottom: coded_h - rect.y,
+            }
+        }
+        270 => {
+            if rect.right > coded_h || rect.bottom > coded_w {
+                return None;
+            }
+            OverlayRect {
+                x: coded_w - rect.bottom,
+                right: coded_w - rect.y,
+                y: rect.x,
+                bottom: rect.right,
+            }
+        }
+        _ => {
+            if rect.right > coded_w || rect.bottom > coded_h {
+                return None;
+            }
+            rect
+        }
+    };
+    (coded.width() > 0 && coded.height() > 0).then_some(coded)
+}
+
+fn rotate_region_pixels_to_coded(
+    src: &[u8],
+    disp_rect: OverlayRect,
+    coded_rect: OverlayRect,
+    coded_w: u32,
+    coded_h: u32,
+    norm_deg: i32,
+    dst: &mut [u8],
+) {
+    let dw = disp_rect.width() as usize;
+    let cw = coded_rect.width() as usize;
+    for ly in 0..disp_rect.height() {
+        let dy = disp_rect.y + ly;
+        let src_row = (ly as usize) * dw * 4;
+        for lx in 0..disp_rect.width() {
+            let dx = disp_rect.x + lx;
+            let Some((vx, vy)) = map_display_pixel_to_coded(dx, dy, coded_w, coded_h, norm_deg)
+            else {
+                continue;
+            };
+            if vx < coded_rect.x
+                || vx >= coded_rect.right
+                || vy < coded_rect.y
+                || vy >= coded_rect.bottom
+            {
+                continue;
+            }
+            let soff = src_row + (lx as usize) * 4;
+            let doff = (((vy - coded_rect.y) as usize) * cw + (vx - coded_rect.x) as usize) * 4;
+            if let (Some(sp), Some(dp)) = (src.get(soff..soff + 4), dst.get_mut(doff..doff + 4)) {
+                dp.copy_from_slice(sp);
+            }
+        }
+    }
+}
+
+fn blend_premultiplied_region_over_rgba(
+    src: &[u8],
+    rect: OverlayRect,
+    frame_rgba: &mut [u8],
+    frame_w: u32,
+) {
+    let rw = rect.width() as usize;
+    let fw = frame_w as usize;
+    for ry in 0..rect.height() {
+        let dst_y = (rect.y + ry) as usize;
+        let src_row = (ry as usize) * rw * 4;
+        let dst_row = (dst_y * fw + rect.x as usize) * 4;
+        for rx in 0..rw {
+            let soff = src_row + rx * 4;
+            let doff = dst_row + rx * 4;
+            let Some(sp) = src.get(soff..soff + 4) else {
+                continue;
+            };
+            let a = u16::from(sp[3]);
+            if a == 0 {
+                continue;
+            }
+            let Some(dp) = frame_rgba.get_mut(doff..doff + 4) else {
+                continue;
+            };
+            let inv = 255 - a;
+            for ch in 0..3 {
+                let blended = u16::from(sp[ch]) + (u16::from(dp[ch]) * inv + 127) / 255;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    dp[ch] = blended.min(255) as u8;
+                }
+            }
+            let out_a = a + (u16::from(dp[3]) * inv + 127) / 255;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                dp[3] = out_a.min(255) as u8;
+            }
+        }
+    }
+}
+
+impl SubtitleOverlay {
+    /// Transforms an overlay rendered in post-rotation display coordinates back into coded frame
+    /// coordinates (`coded_w x coded_h`) so `ui-video` / `HdrSurface` display rotation renders
+    /// subtitles upright instead of sideways (`#171`).
+    #[must_use]
+    pub fn rotated_for_coded_frame(
+        &self,
+        coded_w: u32,
+        coded_h: u32,
+        rotation_deg: i32,
+    ) -> Option<Self> {
+        let norm = rotation_deg.rem_euclid(360);
+        if norm == 0 {
+            return Some(self.clone());
+        }
+        let mut out = Self::default();
+        if self.regions.is_empty() {
+            let coded_rect = rotate_rect_to_coded(self.rect, coded_w, coded_h, norm)?;
+            let len = checked_rgba_bytes(coded_rect.width(), coded_rect.height())?;
+            if out.rgba.try_reserve_exact(len).is_err() {
+                return None;
+            }
+            out.rgba.resize(len, 0);
+            rotate_region_pixels_to_coded(
+                &self.rgba,
+                self.rect,
+                coded_rect,
+                coded_w,
+                coded_h,
+                norm,
+                &mut out.rgba,
+            );
+            out.rect = coded_rect;
+            out.dirty = Some(coded_rect);
+            return Some(out);
+        }
+
+        let mut total_bytes = 0usize;
+        let mut bounds: Option<OverlayRect> = None;
+        let mut region_pairs = Vec::with_capacity(self.regions.len());
+        for reg in &self.regions {
+            let Some(coded_rect) = rotate_rect_to_coded(reg.rect, coded_w, coded_h, norm) else {
+                continue;
+            };
+            let len = checked_rgba_bytes(coded_rect.width(), coded_rect.height())?;
+            let new_total = total_bytes.checked_add(len)?;
+            bounds = Some(bounds.map_or(coded_rect, |b| b.union(coded_rect)));
+            out.regions.push(OverlayRegion {
+                rect: coded_rect,
+                rgba_offset: total_bytes,
+            });
+            out.region_dirty.push(Some(coded_rect));
+            region_pairs.push((reg, coded_rect, total_bytes, len));
+            total_bytes = new_total;
+        }
+        if total_bytes > MAX_FRAME_BYTES || out.rgba.try_reserve_exact(total_bytes).is_err() {
+            return None;
+        }
+        out.rgba.resize(total_bytes, 0);
+        out.rect = bounds?;
+        for (reg, coded_rect, dst_off, len) in region_pairs {
+            let src_len = checked_rgba_bytes(reg.rect.width(), reg.rect.height())?;
+            let Some(src_slice) = self.rgba.get(reg.rgba_offset..reg.rgba_offset + src_len) else {
+                continue;
+            };
+            if let Some(dst_slice) = out.rgba.get_mut(dst_off..dst_off + len) {
+                rotate_region_pixels_to_coded(
+                    src_slice, reg.rect, coded_rect, coded_w, coded_h, norm, dst_slice,
+                );
+            }
+        }
+        Some(out)
+    }
+}
+
+fn populate_banded_overlay(
+    overlay: &mut SubtitleOverlay,
+    bands: &[OverlayRect],
+    previous: Option<&Arc<SubtitleOverlay>>,
+    width: u32,
+    height: u32,
+    images: &ffi::Images<'_>,
+) -> bool {
+    let mut total_bytes = 0usize;
+    for &band in bands {
+        let Some(band_bytes) = checked_rgba_bytes(band.width(), band.height()) else {
+            return false;
+        };
+        overlay.regions.push(OverlayRegion {
+            rect: band,
+            rgba_offset: total_bytes,
+        });
+        let Some(next_total) = total_bytes.checked_add(band_bytes) else {
+            return false;
+        };
+        total_bytes = next_total;
+    }
+    if total_bytes > MAX_FRAME_BYTES || overlay.rgba.try_reserve_exact(total_bytes).is_err() {
+        return false;
+    }
+    overlay.rgba.resize(total_bytes, 0);
+    images.for_each(|mut bitmap| {
+        let Some(b_rect) = OverlayRect::bitmap(&bitmap, width, height) else {
+            return;
+        };
+        if let Some(region) = overlay.regions.iter().find(|reg| {
+            b_rect.x >= reg.rect.x
+                && b_rect.right <= reg.rect.right
+                && b_rect.y >= reg.rect.y
+                && b_rect.bottom <= reg.rect.bottom
+        }) {
+            let rw = region.rect.width();
+            let rh = region.rect.height();
+            if let Some(len) = checked_rgba_bytes(rw, rh)
+                && let Some(slice) = overlay
+                    .rgba
+                    .get_mut(region.rgba_offset..region.rgba_offset + len)
+            {
+                let rx = i32::try_from(region.rect.x).unwrap_or(i32::MAX);
+                let ry = i32::try_from(region.rect.y).unwrap_or(i32::MAX);
+                bitmap.dst_x = bitmap.dst_x.saturating_sub(rx);
+                bitmap.dst_y = bitmap.dst_y.saturating_sub(ry);
+                blend_bitmap::<true>(&bitmap, slice, rw, rh);
+            }
+        }
+    });
+    overlay.dirty = None;
+    for (idx, reg) in overlay.regions.iter().enumerate() {
+        let Some(len) = checked_rgba_bytes(reg.rect.width(), reg.rect.height()) else {
+            overlay.region_dirty.push(Some(reg.rect));
+            continue;
+        };
+        let cur_slice = &overlay.rgba[reg.rgba_offset..reg.rgba_offset + len];
+        let d = previous
+            .and_then(|old| old.regions.get(idx).map(|pr| (old, pr)))
+            .filter(|(_, pr)| pr.rect == reg.rect)
+            .and_then(|(old, pr)| {
+                old.rgba
+                    .get(pr.rgba_offset..pr.rgba_offset + len)
+                    .map(|ps| changed_pixels_slice(ps, cur_slice, reg.rect))
+            })
+            .unwrap_or(Some(reg.rect));
+        overlay.region_dirty.push(d);
+    }
+    true
+}
+
+struct RotatedOverlayCache {
+    src: Arc<SubtitleOverlay>,
+    coded_w: u32,
+    coded_h: u32,
+    norm_deg: i32,
+    rotated: Arc<SubtitleOverlay>,
+}
+
 /// High-level safe ASS subtitle renderer backed by `libass`.
 pub struct AssSubRenderer {
     ctx: ffi::RawAssContext,
@@ -809,6 +1299,8 @@ pub struct AssSubRenderer {
     height: u32,
     overlay: Option<Arc<SubtitleOverlay>>,
     overlay_valid: bool,
+    rotated_cache: Option<RotatedOverlayCache>,
+    scratch_rects: Vec<OverlayRect>,
 }
 
 impl AssSubRenderer {
@@ -829,6 +1321,8 @@ impl AssSubRenderer {
             height: h,
             overlay: None,
             overlay_valid: false,
+            rotated_cache: None,
+            scratch_rects: Vec::with_capacity(16),
         })
     }
 
@@ -922,6 +1416,9 @@ impl AssSubRenderer {
         };
         self.ctx.render_images(time_ms, |bitmap| {
             if rgba.is_empty() {
+                if rgba.try_reserve_exact(size).is_err() {
+                    return;
+                }
                 rgba.resize(size, 0);
             }
             blend_bitmap::<true>(&bitmap, rgba, width, height);
@@ -942,39 +1439,110 @@ impl AssSubRenderer {
             return self.overlay.clone();
         }
         self.overlay_valid = true;
+        self.rotated_cache = None;
 
+        self.scratch_rects.clear();
         let mut bounds: Option<OverlayRect> = None;
         images.for_each(|bitmap| {
             if let Some(rect) = OverlayRect::bitmap(&bitmap, width, height) {
                 bounds = Some(bounds.map_or(rect, |prior| prior.union(rect)));
+                self.scratch_rects.push(rect);
             }
         });
         let previous = self.overlay.take();
         let rect = bounds?;
-        let size = checked_rgba_bytes(rect.width(), rect.height())?;
+
+        let frame_area = u64::from(width) * u64::from(height);
+        let bounds_area = rect.area();
+        let split_bands =
+            if self.scratch_rects.len() > 1 && bounds_area.saturating_mul(2) > frame_area {
+                coalesce_band_rects(&mut self.scratch_rects);
+                let bands_area: u64 = self.scratch_rects.iter().map(|r| r.area()).sum();
+                self.scratch_rects.len() > 1
+                    && bands_area.saturating_mul(4) < bounds_area.saturating_mul(3)
+            } else {
+                false
+            };
+
         let (mut overlay, previous) = match previous.map(Arc::try_unwrap) {
             Some(Ok(buffer)) => (buffer, None),
             Some(Err(shared)) => (SubtitleOverlay::default(), Some(shared)),
             None => (SubtitleOverlay::default(), None),
         };
         overlay.rect = rect;
+        overlay.regions.clear();
+        overlay.region_dirty.clear();
         overlay.rgba.clear();
-        overlay.rgba.resize(size, 0);
-        let x = i32::try_from(rect.x).unwrap_or(i32::MAX);
-        let y = i32::try_from(rect.y).unwrap_or(i32::MAX);
-        images.for_each(|mut bitmap| {
-            bitmap.dst_x = bitmap.dst_x.saturating_sub(x);
-            bitmap.dst_y = bitmap.dst_y.saturating_sub(y);
-            blend_bitmap::<true>(&bitmap, &mut overlay.rgba, rect.width(), rect.height());
-        });
+
+        if split_bands {
+            if !populate_banded_overlay(
+                &mut overlay,
+                &self.scratch_rects,
+                previous.as_ref(),
+                width,
+                height,
+                &images,
+            ) {
+                return None;
+            }
+        } else {
+            let size = checked_rgba_bytes(rect.width(), rect.height())?;
+            if overlay.rgba.try_reserve_exact(size).is_err() {
+                return None;
+            }
+            overlay.rgba.resize(size, 0);
+            let x = i32::try_from(rect.x).unwrap_or(i32::MAX);
+            let y = i32::try_from(rect.y).unwrap_or(i32::MAX);
+            images.for_each(|mut bitmap| {
+                bitmap.dst_x = bitmap.dst_x.saturating_sub(x);
+                bitmap.dst_y = bitmap.dst_y.saturating_sub(y);
+                blend_bitmap::<true>(&bitmap, &mut overlay.rgba, rect.width(), rect.height());
+            });
+            overlay.dirty = previous
+                .as_ref()
+                .filter(|old| old.regions.is_empty() && old.rect == rect)
+                .map_or(Some(rect), |old| {
+                    changed_pixels_slice(old.rgba(), overlay.rgba(), rect)
+                });
+        }
         overlay.previous = previous.as_ref().map_or_else(Weak::new, Arc::downgrade);
-        overlay.dirty = previous
-            .as_ref()
-            .filter(|old| old.rect == rect)
-            .map_or(Some(rect), |old| changed_pixels(old, &overlay));
         let overlay = Arc::new(overlay);
         self.overlay = Some(Arc::clone(&overlay));
         Some(overlay)
+    }
+
+    /// Renders subtitles in upright post-rotation display coordinates (`#171`) and transforms
+    /// the resulting [`SubtitleOverlay`] back into coded `(coded_w x coded_h)` frame space.
+    pub fn subtitle_overlay_for_rotation(
+        &mut self,
+        time_ms: i64,
+        coded_w: u32,
+        coded_h: u32,
+        rotation_deg: i32,
+    ) -> Option<Arc<SubtitleOverlay>> {
+        let norm = rotation_deg.rem_euclid(360);
+        if norm == 0 {
+            return self.subtitle_overlay(time_ms, coded_w, coded_h);
+        }
+        let (disp_w, disp_h) = display_dimensions_for_rotation(coded_w, coded_h, norm);
+        let raw = self.subtitle_overlay(time_ms, disp_w, disp_h)?;
+        if let Some(cache) = &self.rotated_cache
+            && Arc::ptr_eq(&raw, &cache.src)
+            && cache.coded_w == coded_w
+            && cache.coded_h == coded_h
+            && cache.norm_deg == norm
+        {
+            return Some(Arc::clone(&cache.rotated));
+        }
+        let rotated = Arc::new(raw.rotated_for_coded_frame(coded_w, coded_h, norm)?);
+        self.rotated_cache = Some(RotatedOverlayCache {
+            src: raw,
+            coded_w,
+            coded_h,
+            norm_deg: norm,
+            rotated: Arc::clone(&rotated),
+        });
+        Some(rotated)
     }
 
     /// Renders subtitles at `time_ms` and alpha-blends them onto `frame_rgba` (`width * height * 4`).
@@ -997,10 +1565,57 @@ impl AssSubRenderer {
         }
         self.resize(width, height);
         self.overlay_valid = false;
+        self.rotated_cache = None;
         let stats = self.ctx.render_images(time_ms, |bitmap| {
             blend_bitmap_into_rgba(&bitmap, frame_rgba, width, height);
         });
         Ok(stats)
+    }
+
+    /// Renders subtitles in upright post-rotation display coordinates (`#171`) and blends them
+    /// onto `frame_rgba` (`coded_w * coded_h * 4`).
+    pub fn render_and_blend_rotated_rgba(
+        &mut self,
+        time_ms: i64,
+        frame_rgba: &mut [u8],
+        coded_w: u32,
+        coded_h: u32,
+        rotation_deg: i32,
+    ) -> Result<RenderStats, RenderError> {
+        if rotation_deg.rem_euclid(360) == 0 {
+            return self.render_and_blend_rgba(time_ms, frame_rgba, coded_w, coded_h);
+        }
+        let expected =
+            checked_rgba_bytes(coded_w, coded_h).ok_or(RenderError::FrameSizeMismatch {
+                expected: usize::MAX,
+                actual: frame_rgba.len(),
+            })?;
+        if frame_rgba.len() != expected {
+            return Err(RenderError::FrameSizeMismatch {
+                expected,
+                actual: frame_rgba.len(),
+            });
+        }
+        let Some(ov) = self.subtitle_overlay_for_rotation(time_ms, coded_w, coded_h, rotation_deg)
+        else {
+            return Ok(RenderStats::default());
+        };
+        if ov.regions.is_empty() {
+            blend_premultiplied_region_over_rgba(&ov.rgba, ov.rect, frame_rgba, coded_w);
+        } else {
+            for reg in &ov.regions {
+                let Some(len) = checked_rgba_bytes(reg.rect.width(), reg.rect.height()) else {
+                    continue;
+                };
+                if let Some(slice) = ov.rgba.get(reg.rgba_offset..reg.rgba_offset + len) {
+                    blend_premultiplied_region_over_rgba(slice, reg.rect, frame_rgba, coded_w);
+                }
+            }
+        }
+        Ok(RenderStats {
+            bitmap_count: ov.regions.len().max(1),
+            changed: true,
+        })
     }
 }
 
@@ -1587,20 +2202,26 @@ mod tests {
             let prev = SubtitleOverlay {
                 rect,
                 rgba: init,
+                regions: Vec::new(),
                 previous: Weak::new(),
                 dirty: None,
+                region_dirty: Vec::new(),
             };
             let cur_ref = SubtitleOverlay {
                 rect,
                 rgba: ref_trans,
+                regions: Vec::new(),
                 previous: Weak::new(),
                 dirty: None,
+                region_dirty: Vec::new(),
             };
             let cur_fast = SubtitleOverlay {
                 rect,
                 rgba: fast_trans,
+                regions: Vec::new(),
                 previous: Weak::new(),
                 dirty: None,
+                region_dirty: Vec::new(),
             };
             assert_eq!(
                 changed_pixels(&prev, &cur_fast),
@@ -1794,6 +2415,136 @@ Style: Default,Segoe UI,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,1
         assert!(
             renderer.has_bitmaps_at(1500),
             "clear_fonts() lost events added after loading a script without [Events]"
+        );
+    }
+
+    #[test]
+    fn w14_p1_replace_events_raw_with_5mb_fonts_does_not_copy_header_per_call() {
+        let mut big_ass = String::with_capacity(5_200_000);
+        big_ass.push_str(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 180\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Segoe UI,36,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\
+             [Fonts]\nfontname: dummy.ttf\n",
+        );
+        for _ in 0..64_000 {
+            big_ass.push_str("MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6MDEyMzQ1Njc4OWFiY2RlZmdoaWprbA==\n");
+        }
+        big_ass.push_str(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Init\n",
+        );
+        let mut renderer = AssSubRenderer::new(320, 180).expect("renderer");
+        renderer.load_ass_memory(&big_ass).expect("load 5MB fonts");
+
+        let start = std::time::Instant::now();
+        for i in 0..1_000 {
+            renderer
+                .replace_events_raw("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line\n")
+                .expect("replace");
+            if i == 0 {
+                assert!(renderer.has_bitmaps_at(1500));
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "1,000 replace_events_raw calls with 5 MB [Fonts] took {elapsed:?}"
+        );
+        renderer.clear_fonts();
+        assert!(renderer.has_bitmaps_at(1500));
+    }
+
+    #[test]
+    fn w14_p2_top_and_bottom_subtitles_split_into_disjoint_bands_without_30mb_canvas() {
+        let ass = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 3840
+PlayResY: 2160
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an7\\pos(200,40)\\bord0\\shad0\\p1}m 0 0 l 3400 0 3400 60 0 60{\\p0}
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an7\\pos(200,2040)\\bord0\\shad0\\p1}m 0 0 l 3400 0 3400 60 0 60{\\p0}
+";
+        let mut renderer = AssSubRenderer::new(3840, 2160).expect("renderer");
+        renderer.load_ass_memory(ass).expect("load");
+        let ov = renderer
+            .subtitle_overlay(1000, 3840, 2160)
+            .expect("overlay");
+        assert_eq!(
+            ov.regions().len(),
+            2,
+            "expected multi-band split for top+bottom 4K lines, got {}",
+            ov.regions().len()
+        );
+        // Packed band RGBA buffer must be drastically smaller than merged ~28 MiB canvas.
+        assert!(
+            ov.rgba().len() < 4 * 1024 * 1024,
+            "rgba len={}",
+            ov.rgba().len()
+        );
+        assert_eq!(ov.sample_at(1920, 1080), None);
+        assert!(ov.sample_at(1920, 70).is_some() && ov.sample_at(1920, 2070).is_some());
+    }
+
+    #[test]
+    fn w14_p0_render_and_blend_rgba_rejects_65535_frame_bytes_without_oom() {
+        let mut renderer = AssSubRenderer::new(64, 64).expect("renderer");
+        let mut buf = Vec::new();
+        let err = renderer.render_and_blend_rgba(0, &mut buf, 65_535, 65_535);
+        assert!(matches!(err, Err(RenderError::FrameSizeMismatch { .. })));
+        assert!(checked_rgba_bytes(65_535, 65_535).is_none());
+    }
+
+    #[test]
+    fn w14_p2_rotated_90deg_video_composites_subtitles_at_upright_display_size() {
+        assert_eq!(
+            display_dimensions_for_rotation(1920, 1080, 90),
+            (1080, 1920)
+        );
+        assert_eq!(
+            display_dimensions_for_rotation(1920, 1080, 270),
+            (1080, 1920)
+        );
+        assert_eq!(
+            display_dimensions_for_rotation(1920, 1080, 180),
+            (1920, 1080)
+        );
+
+        // Coded frame is landscape 1920x1080 with 90 deg CW Display Matrix -> upright 1080x1920.
+        // Subtitle placed at portrait bottom center `\pos(540,1800)` must land near coded
+        // (vx = 1800, vy = 1080 - 1 - 540 = 539) rather than being clipped past coded height 1080.
+        let ass = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an5\\pos(540,1800)\\bord0\\shad0\\p1}m 0 0 l 80 0 80 40 0 40{\\p0}
+";
+        let mut renderer = AssSubRenderer::new(1080, 1920).expect("renderer");
+        renderer.load_ass_memory(ass).expect("load");
+        let ov = renderer
+            .subtitle_overlay_for_rotation(1000, 1920, 1080, 90)
+            .expect("90-deg overlay must not clip out of 1920x1080 coded frame");
+        let r = ov.rect();
+        assert!(r.x >= 1770 && r.right <= 1835, "coded X={r:?}");
+        assert!(r.y >= 480 && r.bottom <= 595, "coded Y={r:?}");
+        assert!(
+            ov.sample_at(1800, 539).is_some_and(|px| px[3] > 200),
+            "rect={r:?}"
         );
     }
 }

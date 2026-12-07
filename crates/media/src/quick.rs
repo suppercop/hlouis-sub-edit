@@ -23,18 +23,17 @@ pub struct QuickVideo {
     keyframe_preview: bool,
 }
 
+/// Caps pre-allocated synthetic timeline entries in [`QuickVideo`] (`~16 MiB` at `8` bytes/entry)
+/// so corrupt container `Duration` / `FPS` headers never allocate >80 GiB.
+pub const MAX_QUICK_FRAMES: usize = 2_000_000;
+
 pub(crate) fn validate_quick_props(
     p: &bestsource_sys::bs_quick_props,
 ) -> Result<(u32, u32, f64, f64, usize), MediaError> {
     let width = u32::try_from(p.width).map_err(|_| MediaError::InvalidMetadata)?;
     let height = u32::try_from(p.height).map_err(|_| MediaError::InvalidMetadata)?;
-    if width == 0
-        || height == 0
-        || p.fps_num <= 0
-        || p.fps_den <= 0
-        || p.time_base_num <= 0
-        || p.time_base_den <= 0
-    {
+    let _ = crate::checked_rgba_frame_bytes(width, height)?;
+    if p.fps_num <= 0 || p.fps_den <= 0 || p.time_base_num <= 0 || p.time_base_den <= 0 {
         return Err(MediaError::InvalidMetadata);
     }
     let fps_num = i64::from(p.fps_num);
@@ -63,7 +62,9 @@ pub(crate) fn validate_quick_props(
     } else {
         0
     };
-    let num_frames = usize::try_from(estimate.max(1)).unwrap_or(1);
+    let num_frames = usize::try_from(estimate.max(1))
+        .unwrap_or(MAX_QUICK_FRAMES)
+        .min(MAX_QUICK_FRAMES);
     let duration_ms = if raw_duration_ms > 0.0 {
         raw_duration_ms
     } else {
@@ -110,12 +111,7 @@ impl QuickVideo {
             p.first_pts.saturating_sub(pts_origin)
         };
         let first_ms = pts_to_ms_rounded(first_norm, tb_num_ms, tb_den);
-        let frame_pts_ms = (0..num_frames)
-            .map(|i| {
-                let i = i64::try_from(i).unwrap_or(i64::MAX);
-                first_ms + pts_to_ms_rounded(i.saturating_mul(fps_den), 1000, fps_num)
-            })
-            .collect();
+        let frame_pts_ms = crate::build_cfr_pts_ms(num_frames, first_ms, fps_num, fps_den)?;
         let stream_meta = VideoStreamMetadata::from_quick_props(&p);
         Ok(Self {
             raw,
@@ -169,11 +165,8 @@ impl QuickVideo {
                 total: self.info.num_frames,
             });
         }
-        let total = (self.info.width as usize)
-            .checked_mul(self.info.height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(MediaError::InvalidMetadata)?;
-        out_rgba.resize(total, 0);
+        let total = crate::checked_rgba_frame_bytes(self.info.width, self.info.height)?;
+        crate::try_reserve_and_zero_rgba(out_rgba, total)?;
         let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
         let pts = self.raw.frame_rgba_opt(
             n,
@@ -265,6 +258,11 @@ impl VideoProvider for QuickVideo {
                 pts_to_ms_rounded(norm, self.tb_num_ms, self.tb_den)
             })
             .collect();
+        crate::sanitize_frame_pts_ms(
+            &mut self.info.frame_pts_ms,
+            self.info.fps_num,
+            self.info.fps_den,
+        );
         if origin != 0 {
             map.pts_ns = raw_pts
                 .iter()
@@ -322,6 +320,30 @@ impl VideoProvider for QuickVideo {
                 })?;
         let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
         let display = self.raw.frame_d3d11(n, pts_ms)?;
+        if display.is_some() {
+            self.last_hardware_frame = Some(frame_index);
+        }
+        Ok(display)
+    }
+
+    fn decode_d3d11_owned(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<crate::bestsource::OwnedDisplayFrame>, MediaError> {
+        if self.packet_map.is_none() {
+            return Ok(None);
+        }
+        let pts_ms =
+            *self
+                .info
+                .frame_pts_ms
+                .get(frame_index)
+                .ok_or(MediaError::FrameOutOfRange {
+                    frame: frame_index,
+                    total: self.info.num_frames,
+                })?;
+        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
+        let display = self.raw.frame_d3d11_owned(n, pts_ms)?;
         if display.is_some() {
             self.last_hardware_frame = Some(frame_index);
         }
@@ -415,5 +437,29 @@ mod tests {
             validate_quick_props(&bad_fps),
             Err(MediaError::InvalidMetadata)
         ));
+    }
+
+    #[test]
+    fn w14_p0_quick_rejects_65535_frame_bytes_and_caps_huge_duration_without_oom() {
+        let mut oom_frame = valid_props();
+        oom_frame.width = 65_535;
+        oom_frame.height = 65_535;
+        assert!(matches!(
+            validate_quick_props(&oom_frame),
+            Err(MediaError::InvalidMetadata)
+        ));
+
+        let mut huge = valid_props();
+        huge.num_frames_estimate = 0;
+        huge.duration = 1_000_000_000_000_000;
+        huge.fps_num = 1_000_000;
+        huge.fps_den = 1;
+        let (_, _, _, _, num_frames) = validate_quick_props(&huge).unwrap();
+        assert_eq!(num_frames, MAX_QUICK_FRAMES);
+
+        // Verify CFR timeline builder does not overflow at `i64::MAX` base PTS.
+        let cfr = crate::build_cfr_pts_ms(16, i64::MAX - 10, 24_000, 1_001).unwrap();
+        assert_eq!(cfr.len(), 16);
+        assert_eq!(cfr[15], i64::MAX);
     }
 }

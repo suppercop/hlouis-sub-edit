@@ -10,7 +10,7 @@ struct Color {
     matrix: u32,
     hdr_mode: u32,
     deinterlace_mode: u32,
-    overlay_rect: vec4<u32>,
+    overlay_rects: array<vec4<u32>, 4>,
     sdr_white_nits: f32,
     max_luminance_nits: f32,
     src_peak_nits: f32,
@@ -388,7 +388,15 @@ fn convert(
         return;
     }
     let pixel = vec2<i32>(position.xy);
-    let has_overlay = all(position.xy >= color.overlay_rect.xy) && all(position.xy < color.overlay_rect.zw);
+    let p_u = position.xy;
+    let r0 = color.overlay_rects[0];
+    let r1 = color.overlay_rects[1];
+    let r2 = color.overlay_rects[2];
+    let r3 = color.overlay_rects[3];
+    let has_overlay = (all(p_u >= r0.xy) && all(p_u < r0.zw))
+        || (all(p_u >= r1.xy) && all(p_u < r1.zw))
+        || (all(p_u >= r2.xy) && all(p_u < r2.zw))
+        || (all(p_u >= r3.xy) && all(p_u < r3.zw));
 
     if color.hdr_mode == 0u {
         var code: vec3<i32>;

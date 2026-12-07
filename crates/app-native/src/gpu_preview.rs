@@ -1,6 +1,7 @@
 use crate::video_player::ReadyFrame;
 use egui_wgpu::RenderState;
 use render::yuv::VideoTexture;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -120,11 +121,18 @@ pub(crate) struct GpuPreview {
     presence: media::PreviewPresence,
     next_presence_poll: Instant,
     generation: u64,
+    device_error: Arc<AtomicBool>,
     pub(crate) visible: Option<egui::TextureId>,
 }
 
 impl GpuPreview {
     pub(crate) fn new(render: RenderState, ctx: egui::Context) -> std::io::Result<Self> {
+        let device_error = Arc::new(AtomicBool::new(false));
+        let err_latch = Arc::clone(&device_error);
+        render.device.on_uncaptured_error(Arc::new(move |err| {
+            eprintln!("wgpu uncaptured preview error (disabling GPU preview): {err}");
+            err_latch.store(true, Ordering::Release);
+        }));
         Ok(Self {
             presence: media::PreviewPresence::register()?,
             next_presence_poll: Instant::now(),
@@ -134,6 +142,7 @@ impl GpuPreview {
             render,
             ctx,
             generation: 0,
+            device_error,
             visible: None,
         })
     }
@@ -176,6 +185,11 @@ impl GpuPreview {
 
     /// Returns a synchronously uploaded frame or a superseded queued frame.
     pub(crate) fn submit(&mut self, frame: ReadyFrame) -> Option<(ReadyFrame, bool)> {
+        if self.device_error.load(Ordering::Acquire) {
+            let _ = self.invalidate(true);
+            self.upload = None;
+            return Some((frame, false));
+        }
         self.refresh_upload_mode();
         match self.upload.as_mut()? {
             Upload::Inline(textures) => {
@@ -237,6 +251,9 @@ struct UploadTextures {
     ids: [Option<egui::TextureId>; 2],
     retired: Vec<egui::TextureId>,
     current: usize,
+    scratch_curr: [Vec<u8>; 2],
+    scratch_prev: [Vec<u8>; 2],
+    scratch_next: [Vec<u8>; 2],
 }
 
 impl UploadTextures {
@@ -247,6 +264,9 @@ impl UploadTextures {
             ids: [None; 2],
             retired: Vec::new(),
             current: 0,
+            scratch_curr: [Vec::new(), Vec::new()],
+            scratch_prev: [Vec::new(), Vec::new()],
+            scratch_next: [Vec::new(), Vec::new()],
         }
     }
 
@@ -257,12 +277,19 @@ impl UploadTextures {
         shared: bool,
     ) -> Option<egui::TextureId> {
         let yuv = frame.yuv.as_ref()?;
+        if media::checked_rgba_frame_bytes(frame.width, frame.height).is_err() {
+            return None;
+        }
         let _trace = perf_metrics::frame_trace::span(if shared {
             "worker.yuv_upload"
         } else {
             "ui.yuv_upload"
         });
         let state = &self.render;
+        let max_dim = state.device.limits().max_texture_dimension_2d;
+        if frame.width > max_dim || frame.height > max_dim {
+            return None;
+        }
         if !self.retired.is_empty() {
             let mut renderer = state.renderer.write();
             self.retired.retain(|id| {
@@ -282,13 +309,15 @@ impl UploadTextures {
                 egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
             )
         }) {
-            self.texture = Some(VideoTexture::new_with_format(
+            let new_tex = VideoTexture::try_new_with_format(
                 &state.device,
                 frame.width,
                 frame.height,
                 yuv.depth,
                 egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
-            ));
+            )
+            .ok()?;
+            self.texture = Some(new_tex);
             let ids = std::mem::take(&mut self.ids).into_iter().flatten();
             if shared {
                 self.retired.extend(ids);
@@ -307,18 +336,9 @@ impl UploadTextures {
             }
         }
         let texture = self.texture.as_mut()?;
-        let len_y = (yuv.strides[0] as usize).checked_mul(frame.height as usize)?;
-        let (luma, chroma) = frame.hw_plane_bytes().split_at_checked(len_y)?;
-        let prev = yuv
-            .prev_planes
-            .as_deref()
-            .and_then(|buf| buf.split_at_checked(len_y))
-            .map(|(y, uv)| [y, uv]);
-        let next = yuv
-            .next_planes
-            .as_deref()
-            .and_then(|buf| buf.split_at_checked(len_y))
-            .map(|(y, uv)| [y, uv]);
+        let [luma, chroma] = frame.yuv_plane_slices(&mut self.scratch_curr)?;
+        let prev = yuv.prev_plane_slices(frame.height, &mut self.scratch_prev);
+        let next = yuv.next_plane_slices(frame.height, &mut self.scratch_next);
         let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
         texture.upload_with_temporal(
             &state.device,

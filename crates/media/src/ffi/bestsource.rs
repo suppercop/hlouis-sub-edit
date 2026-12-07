@@ -130,9 +130,26 @@ pub(crate) struct PacketScan {
     pub trusted: bool,
 }
 
+/// Upper bound on scanned packets buffered during `bs_scan_packets` to prevent unbounded OOM
+/// on malformed/flooded containers (~640 MiB at 32 bytes/Packet).
+pub(crate) const MAX_SCANNED_PACKETS: usize = 20_000_000;
+
 struct ScanState<'a> {
     cancel: &'a AtomicBool,
     packets: Vec<Packet>,
+    packet_limit_hit: bool,
+}
+
+#[inline]
+fn push_scanned_packet(packets: &mut Vec<Packet>, limit: usize, packet: Packet) -> bool {
+    if packets.len() >= limit {
+        return false;
+    }
+    if packets.capacity() == packets.len() && packets.try_reserve(1).is_err() {
+        return false;
+    }
+    packets.push(packet);
+    true
 }
 
 unsafe extern "C" fn on_packet(
@@ -147,17 +164,25 @@ unsafe extern "C" fn on_packet(
     }
     // SAFETY: user points to the live ScanState on the synchronous caller's stack.
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `user` is non-null and uniquely borrowed on the calling thread for this callback.
         let state = unsafe { &mut *user.cast::<ScanState<'_>>() };
         if state.cancel.load(Ordering::Relaxed) {
             return 1;
         }
-        if key >= 0 {
-            state.packets.push(Packet {
-                pts,
-                dts,
-                position,
-                key: key != 0,
-            });
+        if key >= 0
+            && !push_scanned_packet(
+                &mut state.packets,
+                MAX_SCANNED_PACKETS,
+                Packet {
+                    pts,
+                    dts,
+                    position,
+                    key: key != 0,
+                },
+            )
+        {
+            state.packet_limit_hit = true;
+            return 1;
         }
         0
     }));
@@ -173,6 +198,7 @@ pub(crate) fn scan_packets(
     let mut state = ScanState {
         cancel,
         packets: Vec::new(),
+        packet_limit_hit: false,
     };
     let (mut num, mut den, mut duration_ns, mut trusted) = (0, 0, 0, 0);
     let mut err = [0; ERR_LEN];
@@ -191,6 +217,11 @@ pub(crate) fn scan_packets(
             err.len(),
         )
     };
+    if state.packet_limit_hit {
+        return Err(MediaError::BestSource(format!(
+            "packet scan exceeded {MAX_SCANNED_PACKETS} packet limit"
+        )));
+    }
     map_rc(rc, &err)?;
     Ok(PacketScan {
         packets: state.packets,
@@ -729,6 +760,159 @@ impl Drop for RawBsVideo {
     }
 }
 
+pub(crate) struct RetainedFrameGuard(NonNull<sys::bs_retained_display_frame>);
+
+// SAFETY: `bs_retained_display_frame` owns an `AVFrame` whose `AVBufferRef` reference counting is
+// atomic across threads in FFmpeg and whose decoded plane bytes are immutable until drop.
+unsafe impl Send for RetainedFrameGuard {}
+// SAFETY: Shared references never mutate the underlying `AVFrame`; dropping only decrements atomic
+// `AVBufferRef` refcounts and returns pooled CPU staging buffers cleanly.
+unsafe impl Sync for RetainedFrameGuard {}
+
+impl Drop for RetainedFrameGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `bs_*_get_frame_d3d11_retained` and is uniquely owned by this guard.
+        unsafe { sys::bs_retained_display_frame_free(self.0.as_ptr()) };
+    }
+}
+
+#[derive(Clone)]
+enum OwnedPlaneBacking {
+    Retained {
+        _guard: Arc<RetainedFrameGuard>,
+        data: NonNull<u8>,
+        byte_len: usize,
+    },
+    Packed(Arc<Vec<u8>>),
+}
+
+// SAFETY: `Retained` points into immutable decoded `AVFrame` memory kept alive by `Arc<RetainedFrameGuard>`;
+// `Packed` wraps immutable `Arc<Vec<u8>>`.
+unsafe impl Send for OwnedPlaneBacking {}
+// SAFETY: Both variants are shared read-only plane buffers with `Send`/`Sync` atomic ownership.
+unsafe impl Sync for OwnedPlaneBacking {}
+
+/// An owned D3D11VA readback plane holding either a zero-copy reference-counted pooled `AVFrame`
+/// plane or a packed fallback byte buffer.
+#[derive(Clone)]
+pub struct OwnedPlane {
+    backing: OwnedPlaneBacking,
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+}
+
+impl OwnedPlane {
+    /// Creates an [`OwnedPlane`] backed by an already tightly packed `Vec<u8>`.
+    pub fn from_packed_vec(
+        bytes: Vec<u8>,
+        row_bytes: usize,
+        rows: usize,
+    ) -> Result<Self, MediaError> {
+        let required = row_bytes
+            .checked_mul(rows)
+            .filter(|&n| n > 0 && n <= crate::MAX_FRAME_BYTES)
+            .ok_or(MediaError::InvalidMetadata)?;
+        if bytes.len() < required {
+            return Err(MediaError::InvalidMetadata);
+        }
+        Ok(Self {
+            backing: OwnedPlaneBacking::Packed(Arc::new(bytes)),
+            stride: row_bytes,
+            row_bytes,
+            rows,
+        })
+    }
+
+    #[must_use]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[must_use]
+    pub const fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[must_use]
+    pub const fn is_packed(&self) -> bool {
+        self.stride == self.row_bytes
+    }
+
+    /// Total backing memory footprint in bytes (used for frame cache memory accounting).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        match &self.backing {
+            OwnedPlaneBacking::Retained { byte_len, .. } => *byte_len,
+            OwnedPlaneBacking::Packed(v) => v.len(),
+        }
+    }
+
+    /// Returns the raw plane slice (`rows * stride` minus trailing padding, i.e. at least
+    /// `(rows - 1) * stride + row_bytes` bytes) without copying.
+    #[must_use]
+    pub fn raw_slice(&self) -> &[u8] {
+        match &self.backing {
+            OwnedPlaneBacking::Retained { data, byte_len, .. } => {
+                // SAFETY: `RetainedFrameGuard` validated `byte_len <= isize::MAX` and keeps the
+                // underlying immutable `AVBufferRef` allocation alive for `&self`.
+                unsafe { std::slice::from_raw_parts(data.as_ptr(), *byte_len) }
+            }
+            OwnedPlaneBacking::Packed(v) => v.as_slice(),
+        }
+    }
+
+    /// Borrows a tightly packed byte slice directly when `stride == row_bytes`, avoiding any copy.
+    #[must_use]
+    pub fn packed_slice(&self) -> Option<&[u8]> {
+        if self.stride != self.row_bytes {
+            return None;
+        }
+        let needed = self.rows.checked_mul(self.row_bytes)?;
+        self.raw_slice().get(..needed)
+    }
+
+    /// Borrows this plane directly when tightly packed, otherwise packs rows into `scratch`.
+    #[must_use]
+    pub fn packed_cow<'a>(&'a self, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        if let Some(direct) = self.packed_slice() {
+            return direct;
+        }
+        scratch.clear();
+        self.copy_packed_to(scratch);
+        scratch.as_slice()
+    }
+
+    /// Borrows this plane as a non-owning [`DisplayPlane`] for rendering.
+    #[must_use]
+    pub fn as_display_plane(&self) -> DisplayPlane<'_> {
+        let data = match &self.backing {
+            OwnedPlaneBacking::Retained { data, .. } => *data,
+            OwnedPlaneBacking::Packed(v) => {
+                // `from_packed_vec` enforces `required > 0`, so `v.as_ptr()` is non-null.
+                NonNull::new(v.as_ptr().cast_mut()).unwrap_or(NonNull::dangling())
+            }
+        };
+        DisplayPlane {
+            data,
+            stride: self.stride,
+            row_bytes: self.row_bytes,
+            rows: self.rows,
+            borrow: std::marker::PhantomData,
+        }
+    }
+
+    /// Appends visible rows in order without stride padding.
+    pub fn copy_packed_to(&self, out: &mut Vec<u8>) {
+        self.as_display_plane().copy_packed_to(out);
+    }
+}
+
 /// A borrowed readback plane. Row padding may be uninitialized, so only the
 /// visible bytes of each row are exposed or copied.
 pub struct DisplayPlane<'a> {
@@ -975,17 +1159,56 @@ impl RawBsVideo {
         map_rc(rc, &err)?;
         display_frame(self, &raw, pts_ms)
     }
+
+    pub(crate) fn frame_d3d11_owned(
+        &mut self,
+        n: i64,
+        pts_ms: i64,
+        playback: bool,
+    ) -> Result<crate::bestsource::OwnedDisplayFrame, MediaError> {
+        let mut raw = sys::bs_display_frame::default();
+        let mut retained: *mut sys::bs_retained_display_frame = std::ptr::null_mut();
+        let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: the handle is live and stack outputs (`raw`, `retained`, `err`) are writable.
+        let rc = unsafe {
+            sys::bs_video_get_frame_d3d11_retained(
+                self.handle.as_ptr(),
+                n,
+                c_int::from(playback),
+                &raw mut raw,
+                &raw mut retained,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        let guard = NonNull::new(retained).map(RetainedFrameGuard);
+        map_rc(rc, &err)?;
+        let guard = guard.ok_or(MediaError::InvalidMetadata)?;
+        retained_display_frame(guard, &raw, pts_ms)
+    }
 }
 
-// Native plane storage belongs to `owner` until its next mutable decode.
-fn display_frame<'a, T>(
-    _owner: &'a T,
-    raw: &sys::bs_display_frame,
-    pts_ms: i64,
-) -> Result<crate::bestsource::DisplayFrame<'a>, MediaError> {
+struct ParsedPlaneMeta {
+    data: NonNull<u8>,
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    byte_len: usize,
+}
+
+struct ParsedDisplayMeta {
+    planes: [ParsedPlaneMeta; 2],
+    width: u32,
+    height: u32,
+    depth: u32,
+    mastering_max_nits: f32,
+}
+
+fn parse_display_meta(raw: &sys::bs_display_frame) -> Result<ParsedDisplayMeta, MediaError> {
     let positive = |value| u32::try_from(value).map_err(|_| MediaError::InvalidMetadata);
     let width = positive(raw.width)?;
     let height = positive(raw.height)?;
+    let _ = crate::checked_rgba_frame_bytes(width, height)?;
     let depth = positive(raw.depth)?;
     let strides = [positive(raw.strides[0])?, positive(raw.strides[1])?];
     let sample_bytes = if depth == 10 { 2 } else { 1 };
@@ -996,20 +1219,24 @@ fn display_frame<'a, T>(
         .div_ceil(2)
         .checked_mul(2 * sample_bytes)
         .ok_or(MediaError::InvalidMetadata)?;
-    let plane = |i: usize, rows: u32, row_bytes: u32| {
+    let plane = |i: usize, rows: u32, row_bytes: u32| -> Result<ParsedPlaneMeta, MediaError> {
         let data = NonNull::new(raw.planes[i].cast_mut()).ok_or(MediaError::InvalidMetadata)?;
         let stride = strides[i];
         if rows == 0 || row_bytes == 0 || stride < row_bytes {
             return Err(MediaError::InvalidMetadata);
         }
         let len = u64::from(rows - 1) * u64::from(stride) + u64::from(row_bytes);
+        if len > crate::MAX_FRAME_BYTES as u64 {
+            return Err(MediaError::InvalidMetadata);
+        }
+        let byte_len = usize::try_from(len).map_err(|_| MediaError::InvalidMetadata)?;
         isize::try_from(len).map_err(|_| MediaError::InvalidMetadata)?;
-        Ok(DisplayPlane {
+        Ok(ParsedPlaneMeta {
             data,
             stride: stride as usize,
             row_bytes: row_bytes as usize,
             rows: rows as usize,
-            borrow: std::marker::PhantomData,
+            byte_len,
         })
     };
     #[allow(clippy::cast_possible_truncation)]
@@ -1018,7 +1245,7 @@ fn display_frame<'a, T>(
     } else {
         0.0
     };
-    Ok(crate::bestsource::DisplayFrame {
+    Ok(ParsedDisplayMeta {
         planes: [
             plane(0, height, luma_bytes)?,
             plane(1, height.div_ceil(2), chroma_bytes)?,
@@ -1026,6 +1253,38 @@ fn display_frame<'a, T>(
         width,
         height,
         depth,
+        mastering_max_nits,
+    })
+}
+
+// Native plane storage belongs to `owner` until its next mutable decode.
+fn display_frame<'a, T>(
+    _owner: &'a T,
+    raw: &sys::bs_display_frame,
+    pts_ms: i64,
+) -> Result<crate::bestsource::DisplayFrame<'a>, MediaError> {
+    let meta = parse_display_meta(raw)?;
+    let [p0, p1] = meta.planes;
+    Ok(crate::bestsource::DisplayFrame {
+        planes: [
+            DisplayPlane {
+                data: p0.data,
+                stride: p0.stride,
+                row_bytes: p0.row_bytes,
+                rows: p0.rows,
+                borrow: std::marker::PhantomData,
+            },
+            DisplayPlane {
+                data: p1.data,
+                stride: p1.stride,
+                row_bytes: p1.row_bytes,
+                rows: p1.rows,
+                borrow: std::marker::PhantomData,
+            },
+        ],
+        width: meta.width,
+        height: meta.height,
+        depth: meta.depth,
         matrix: raw.matrix,
         coefficients: raw.coefficients,
         full_range: raw.full_range != 0,
@@ -1038,7 +1297,47 @@ fn display_frame<'a, T>(
         colorspace: raw.colorspace,
         max_cll: raw.max_cll,
         max_fall: raw.max_fall,
-        mastering_max_nits,
+        mastering_max_nits: meta.mastering_max_nits,
+        rotation_deg: raw.rotation_deg,
+    })
+}
+
+fn retained_display_frame(
+    guard: RetainedFrameGuard,
+    raw: &sys::bs_display_frame,
+    pts_ms: i64,
+) -> Result<crate::bestsource::OwnedDisplayFrame, MediaError> {
+    let meta = parse_display_meta(raw)?;
+    let guard = Arc::new(guard);
+    let [p0, p1] = meta.planes;
+    let make_plane = |p: ParsedPlaneMeta| OwnedPlane {
+        backing: OwnedPlaneBacking::Retained {
+            _guard: Arc::clone(&guard),
+            data: p.data,
+            byte_len: p.byte_len,
+        },
+        stride: p.stride,
+        row_bytes: p.row_bytes,
+        rows: p.rows,
+    };
+    Ok(crate::bestsource::OwnedDisplayFrame {
+        planes: [make_plane(p0), make_plane(p1)],
+        width: meta.width,
+        height: meta.height,
+        depth: meta.depth,
+        matrix: raw.matrix,
+        coefficients: raw.coefficients,
+        full_range: raw.full_range != 0,
+        primaries: raw.primaries,
+        transfer: raw.transfer,
+        pts_ms,
+        lookahead_budget: raw.lookahead_budget,
+        interlaced_frame: raw.interlaced_frame != 0,
+        top_field_first: raw.top_field_first != 0,
+        colorspace: raw.colorspace,
+        max_cll: raw.max_cll,
+        max_fall: raw.max_fall,
+        mastering_max_nits: meta.mastering_max_nits,
         rotation_deg: raw.rotation_deg,
     })
 }
@@ -1359,6 +1658,34 @@ impl RawBsQuick {
         display_frame(self, &raw, pts_ms).map(Some)
     }
 
+    pub(crate) fn frame_d3d11_owned(
+        &mut self,
+        n: i64,
+        pts_ms: i64,
+    ) -> Result<Option<crate::bestsource::OwnedDisplayFrame>, MediaError> {
+        let mut raw = sys::bs_display_frame::default();
+        let mut retained: *mut sys::bs_retained_display_frame = std::ptr::null_mut();
+        let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: the handle is live and stack outputs (`raw`, `retained`, `err`) are writable.
+        let rc = unsafe {
+            sys::bs_quick_get_frame_d3d11_retained(
+                self.handle.as_ptr(),
+                n,
+                &raw mut raw,
+                &raw mut retained,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        let guard = NonNull::new(retained).map(RetainedFrameGuard);
+        map_rc(rc, &err)?;
+        if raw.planes[0].is_null() {
+            return Ok(None);
+        }
+        let guard = guard.ok_or(MediaError::InvalidMetadata)?;
+        retained_display_frame(guard, &raw, pts_ms).map(Some)
+    }
+
     pub(crate) fn enable_keyframe_preview(&mut self) -> Result<(), MediaError> {
         let mut err = [0 as c_char; ERR_LEN];
         // SAFETY: this handle is exclusively owned by self and `err` is writable.
@@ -1456,5 +1783,38 @@ impl RawBsQuick {
         };
         map_rc(rc, &err)?;
         Ok(pts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w14_p0_packet_scan_limit_caps_packets_without_oom() {
+        let mut packets = Vec::new();
+        for i in 0..4 {
+            assert!(push_scanned_packet(
+                &mut packets,
+                4,
+                Packet {
+                    pts: i,
+                    dts: i,
+                    position: i,
+                    key: i == 0,
+                }
+            ));
+        }
+        assert!(!push_scanned_packet(
+            &mut packets,
+            4,
+            Packet {
+                pts: 4,
+                dts: 4,
+                position: 4,
+                key: false,
+            }
+        ));
+        assert_eq!(packets.len(), 4);
     }
 }

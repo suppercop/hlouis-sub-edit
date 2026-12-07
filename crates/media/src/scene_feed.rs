@@ -157,6 +157,7 @@ pub struct NonBlockingSceneQueue {
     tx: Option<mpsc::SyncSender<QueuedFrame>>,
     recycle_rx: mpsc::Receiver<Vec<u8>>,
     cancelled: Arc<AtomicBool>,
+    gap_seen: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -166,14 +167,23 @@ impl NonBlockingSceneQueue {
         let (tx, rx) = mpsc::sync_channel::<QueuedFrame>(SCENE_QUEUE_CAPACITY);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(SCENE_QUEUE_CAPACITY);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let gap_seen = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancelled);
+        let gap_worker = Arc::clone(&gap_seen);
 
         let worker = thread::Builder::new()
             .name("scene-feed-consumer".to_owned())
             .spawn(move || {
                 let _ = set_current_thread_priority(ThreadPriority::BelowNormal);
                 let _ = set_current_thread_eco_qos(true);
+                let mut expected_idx = 0u32;
                 while let Ok(frame) = rx.recv() {
+                    if frame.frame_index != expected_idx {
+                        gap_worker.store(true, Ordering::Release);
+                        cancel_worker.store(true, Ordering::Release);
+                        return;
+                    }
+                    expected_idx = frame.frame_index.saturating_add(1);
                     let keep_going = consumer.on_downscaled_y8(
                         frame.frame_index,
                         &frame.y8,
@@ -183,11 +193,14 @@ impl NonBlockingSceneQueue {
                     );
                     let _ = recycle_tx.try_send(frame.y8);
                     if !keep_going {
-                        cancel_worker.store(true, Ordering::Relaxed);
+                        cancel_worker.store(true, Ordering::Release);
                         return;
                     }
                 }
-                if !cancel_worker.load(Ordering::Relaxed) {
+                if expected_idx > 0
+                    && !cancel_worker.load(Ordering::Acquire)
+                    && !gap_worker.load(Ordering::Acquire)
+                {
                     consumer.finish();
                 }
             })?;
@@ -196,11 +209,19 @@ impl NonBlockingSceneQueue {
             tx: Some(tx),
             recycle_rx,
             cancelled,
+            gap_seen,
             worker: Some(worker),
         })
     }
 
-    /// Enqueues a downscaled Y8 frame without blocking. Returns `false` if the consumer cancelled.
+    /// Returns a shared flag set if the bounded queue ever overflowed or saw a non-contiguous index.
+    #[must_use]
+    pub fn gap_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.gap_seen)
+    }
+
+    /// Enqueues a downscaled Y8 frame without blocking. Returns `false` if the consumer
+    /// cancelled or the queue overflowed (preventing misaligned `.scenekf` writes).
     pub fn push_downscaled_y8(
         &mut self,
         frame_index: u32,
@@ -208,7 +229,7 @@ impl NonBlockingSceneQueue {
         width: usize,
         height: usize,
     ) -> bool {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.cancelled.load(Ordering::Acquire) || self.gap_seen.load(Ordering::Acquire) {
             return false;
         }
         let Some(tx) = &self.tx else {
@@ -223,9 +244,16 @@ impl NonBlockingSceneQueue {
             height,
             y8: buf,
         }) {
-            Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                // Dropping a frame shifts every downstream sequential scene index; abort this tap
+                // cleanly so a corrupted `.scenekf` file is never written.
+                self.gap_seen.store(true, Ordering::Release);
+                self.cancelled.store(true, Ordering::Release);
+                false
+            }
             Err(mpsc::TrySendError::Disconnected(_)) => {
-                self.cancelled.store(true, Ordering::Relaxed);
+                self.cancelled.store(true, Ordering::Release);
                 false
             }
         }
@@ -234,7 +262,7 @@ impl NonBlockingSceneQueue {
     /// Signals completion (or cancellation if `aborted` is `true`) and joins the consumer thread.
     pub fn finish(mut self, aborted: bool) {
         if aborted {
-            self.cancelled.store(true, Ordering::Relaxed);
+            self.cancelled.store(true, Ordering::Release);
         }
         self.tx = None;
         if let Some(worker) = self.worker.take() {
@@ -322,7 +350,13 @@ enum LazyReader {
 }
 
 impl LazyReader {
-    fn ensure_open(&mut self, path: &std::path::Path, store: Option<&IndexStore>, track: i32) {
+    fn ensure_open(
+        &mut self,
+        path: &std::path::Path,
+        store: Option<&IndexStore>,
+        track: i32,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) {
         if !matches!(self, Self::Unopened) {
             return;
         }
@@ -338,6 +372,9 @@ impl LazyReader {
         }
         if let Ok(mut provider) = BestSourceProvider::open_cached_only(path, &opts) {
             provider.set_limits(32 * 1024 * 1024, 1);
+            if let Some(flag) = cancel {
+                provider.share_cancel(Arc::clone(flag));
+            }
             *self = Self::BestSource {
                 provider,
                 planar: PlanarFrame::default(),
@@ -378,6 +415,7 @@ pub struct CachedLumaSource {
     width: usize,
     height: usize,
     frame_count: u32,
+    cancel: Arc<AtomicBool>,
     reader: LazyReader,
 }
 
@@ -399,13 +437,32 @@ impl CachedLumaSource {
             width: width as usize,
             height: height as usize,
             frame_count,
+            cancel: Arc::new(AtomicBool::new(false)),
             reader: LazyReader::Unopened,
         }
     }
 
+    /// Attaches an external cancellation flag (`#89`) that aborts both cached reader
+    /// frame loops and in-flight `BestSource` seeks when switching videos or cancelling.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Shared cancellation flag for this reader.
+    #[must_use]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
     fn ensure_open(&mut self) {
-        self.reader
-            .ensure_open(&self.path, self.store.as_ref(), self.track);
+        self.reader.ensure_open(
+            &self.path,
+            self.store.as_ref(),
+            self.track,
+            Some(&self.cancel),
+        );
     }
 }
 
@@ -462,14 +519,11 @@ impl CachedRgbaSource {
         if frame >= self.frame_count || self.width == 0 || self.height == 0 {
             return false;
         }
-        let Some(expected) = (self.width as usize)
-            .checked_mul(self.height as usize)
-            .and_then(|px| px.checked_mul(4))
-        else {
+        let Ok(expected) = crate::checked_rgba_frame_bytes(self.width, self.height) else {
             return false;
         };
         self.reader
-            .ensure_open(&self.path, self.store.as_ref(), self.track);
+            .ensure_open(&self.path, self.store.as_ref(), self.track, None);
         self.reader.decode_rgba_into(frame as usize, out_rgba) && out_rgba.len() == expected
     }
 }
@@ -488,6 +542,117 @@ fn extract_luma_from_rgba(rgba: &[u8], out_y8: &mut Vec<u8>) {
     }
 }
 
+/// Input/output geometry and bit depth for [`extract_planar_y8_into`].
+#[derive(Clone, Copy)]
+pub(crate) struct PlanarY8Spec {
+    pub y_stride: usize,
+    pub pw: usize,
+    pub ph: usize,
+    pub dst_w: usize,
+    pub dst_h: usize,
+    pub bytes_per_sample: usize,
+    pub bits: i32,
+}
+
+/// Extracts an 8-bit `dst_w x dst_h` luma plane from a planar Y buffer (`pw x ph` samples),
+/// replicating trailing edge pixels when subsampling cropped `pw < dst_w` or `ph < dst_h` (such as
+/// odd-width `yuv420p` exported at `SSModWidth`) so scene detection avoids slow RGBA conversion.
+#[must_use]
+pub(crate) fn extract_planar_y8_into(
+    y_bytes: &[u8],
+    spec: PlanarY8Spec,
+    out_y8: &mut Vec<u8>,
+) -> bool {
+    let PlanarY8Spec {
+        y_stride,
+        pw,
+        ph,
+        dst_w,
+        dst_h,
+        bytes_per_sample,
+        bits,
+    } = spec;
+    if pw == 0 || ph == 0 || dst_w == 0 || dst_h == 0 || pw > dst_w || ph > dst_h {
+        return false;
+    }
+    if dst_w - pw > 16 || dst_h - ph > 16 {
+        return false;
+    }
+    let Some(expected_px) = dst_w.checked_mul(dst_h) else {
+        return false;
+    };
+    let Some(row_bytes) = pw.checked_mul(bytes_per_sample) else {
+        return false;
+    };
+    if y_stride < row_bytes {
+        return false;
+    }
+    let Some(min_bytes) = (ph - 1)
+        .checked_mul(y_stride)
+        .and_then(|n| n.checked_add(row_bytes))
+    else {
+        return false;
+    };
+    if y_bytes.len() < min_bytes {
+        return false;
+    }
+
+    if bytes_per_sample == 1 {
+        out_y8.clear();
+        if pw == dst_w && ph == dst_h && y_stride == dst_w {
+            out_y8.extend_from_slice(&y_bytes[..expected_px]);
+            return true;
+        }
+        out_y8.reserve(expected_px);
+        let pad_w = dst_w - pw;
+        for r in 0..ph {
+            let row = &y_bytes[r * y_stride..r * y_stride + pw];
+            out_y8.extend_from_slice(row);
+            if pad_w > 0 {
+                let edge = *row.last().unwrap_or(&0);
+                out_y8.resize(out_y8.len() + pad_w, edge);
+            }
+        }
+        if ph < dst_h {
+            let last_start = (ph - 1) * dst_w;
+            for _ in ph..dst_h {
+                out_y8.extend_from_within(last_start..last_start + dst_w);
+            }
+        }
+        return out_y8.len() == expected_px;
+    }
+
+    if bytes_per_sample == 2 {
+        let shift = u32::try_from((bits - 8).clamp(0, 8)).unwrap_or(0);
+        out_y8.clear();
+        out_y8.reserve(expected_px);
+        let pad_w = dst_w - pw;
+        for r in 0..ph {
+            let row = &y_bytes[r * y_stride..r * y_stride + row_bytes];
+            let mut last_y = 0u8;
+            for pair in row.as_chunks::<2>().0 {
+                let sample = u16::from_le_bytes(*pair);
+                #[allow(clippy::cast_possible_truncation)]
+                let y = (u32::from(sample) >> shift).min(255) as u8;
+                last_y = y;
+                out_y8.push(y);
+            }
+            if pad_w > 0 {
+                out_y8.resize(out_y8.len() + pad_w, last_y);
+            }
+        }
+        if ph < dst_h {
+            let last_start = (ph - 1) * dst_w;
+            for _ in ph..dst_h {
+                out_y8.extend_from_within(last_start..last_start + dst_w);
+            }
+        }
+        return out_y8.len() == expected_px;
+    }
+
+    false
+}
+
 impl SceneFrameSource for CachedLumaSource {
     fn frame_count(&self) -> u32 {
         self.frame_count
@@ -502,7 +667,11 @@ impl SceneFrameSource for CachedLumaSource {
     }
 
     fn read_luma_frame(&mut self, frame: u32, out_y8: &mut Vec<u8>) -> bool {
-        if frame >= self.frame_count || self.width == 0 || self.height == 0 {
+        if self.cancel.load(Ordering::Acquire)
+            || frame >= self.frame_count
+            || self.width == 0
+            || self.height == 0
+        {
             return false;
         }
         let Some(expected_px) = self.width.checked_mul(self.height) else {
@@ -517,42 +686,39 @@ impl SceneFrameSource for CachedLumaSource {
                 rgba,
             } => {
                 let fmt = provider.planar_format();
-                // Prefer native planar Y (color_family 1 = Gray, 3 = YUV) to skip RGB conversion.
+                // Prefer native planar Y (color_family 1 = Gray, 3 = YUV), including subsampling
+                // cropped odd dimensions (`pw = width - width % 2`), skipping sws_scale RGBA.
                 let (pw, ph) = fmt.plane_dims[0];
                 if (fmt.color_family == 1 || fmt.color_family == 3)
-                    && pw as usize == self.width
-                    && ph as usize == self.height
                     && provider.decode_planar_into(idx, planar).is_ok()
+                    && extract_planar_y8_into(
+                        &planar.planes[0],
+                        PlanarY8Spec {
+                            y_stride: planar.strides[0],
+                            pw: pw as usize,
+                            ph: ph as usize,
+                            dst_w: self.width,
+                            dst_h: self.height,
+                            bytes_per_sample: fmt.bytes_per_sample,
+                            bits: fmt.bits,
+                        },
+                        out_y8,
+                    )
                 {
-                    let y_bytes = &planar.planes[0];
-                    if fmt.bytes_per_sample == 1 && y_bytes.len() >= expected_px {
-                        out_y8.clear();
-                        out_y8.extend_from_slice(&y_bytes[..expected_px]);
-                        return true;
-                    }
-                    if fmt.bytes_per_sample == 2
-                        && let Some(expected_bytes) = expected_px.checked_mul(2)
-                        && y_bytes.len() >= expected_bytes
-                    {
-                        let shift = u32::try_from((fmt.bits - 8).clamp(0, 8)).unwrap_or(0);
-                        out_y8.clear();
-                        out_y8.reserve(expected_px);
-                        for pair in y_bytes[..expected_bytes].as_chunks::<2>().0 {
-                            let sample = u16::from_le_bytes(*pair);
-                            #[allow(clippy::cast_possible_truncation)]
-                            out_y8.push((u32::from(sample) >> shift).min(255) as u8);
-                        }
-                        return true;
-                    }
+                    return true;
                 }
-                if provider.decode_frame_into(idx, rgba).is_err() {
+                if self.cancel.load(Ordering::Acquire)
+                    || provider.decode_frame_into(idx, rgba).is_err()
+                {
                     return false;
                 }
                 extract_luma_from_rgba(rgba, out_y8);
                 out_y8.len() == expected_px
             }
             LazyReader::Quick { provider, rgba } => {
-                if provider.decode_frame_into(idx, rgba).is_err() {
+                if self.cancel.load(Ordering::Acquire)
+                    || provider.decode_frame_into(idx, rgba).is_err()
+                {
                     return false;
                 }
                 extract_luma_from_rgba(rgba, out_y8);
@@ -667,5 +833,123 @@ mod tests {
 
         assert!(finished.load(Ordering::Relaxed));
         assert_eq!(*frames.lock().unwrap(), vec![(0, 4, 4, 42), (1, 4, 4, 99)]);
+    }
+
+    #[test]
+    fn w14_p1_non_blocking_scene_queue_tracks_gap_seen_and_skips_finish_on_drop_or_gap() {
+        // Blocking queue consumer on frame 0 until producer overfills SCENE_QUEUE_CAPACITY (16)
+        // triggers TrySendError::Full -> queue detaches with gap_seen = true and never calls finish().
+        struct SlowConsumer {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            finished: Arc<AtomicBool>,
+        }
+        impl SceneFrameConsumer for SlowConsumer {
+            fn on_downscaled_y8(&mut self, _: u32, _: &[u8], _: usize, _: usize, _: usize) -> bool {
+                self.entered.store(true, Ordering::Release);
+                while !self.release.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                true
+            }
+            fn on_y8(&mut self, _: u32, _: &[u8], _: usize, _: usize, _: usize) -> bool {
+                true
+            }
+            fn on_y16(&mut self, _: u32, _: &[u16], _: usize, _: usize, _: usize, _: u8) -> bool {
+                true
+            }
+            fn finish(&mut self) {
+                self.finished.store(true, Ordering::Release);
+            }
+        }
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut q = NonBlockingSceneQueue::spawn(Box::new(SlowConsumer {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            finished: Arc::clone(&finished),
+        }))
+        .unwrap();
+        let gap = q.gap_flag();
+        assert!(q.push_downscaled_y8(0, &[1; 16], 4, 4));
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let mut overflowed = false;
+        for i in 1..64 {
+            if !q.push_downscaled_y8(i, &[1; 16], 4, 4) {
+                overflowed = true;
+                break;
+            }
+        }
+        assert!(overflowed, "bounded queue must overflow and return false");
+        assert!(gap.load(Ordering::Acquire));
+        release.store(true, Ordering::Release);
+        q.finish(false);
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "consumer.finish() must never be called after queue frame drop"
+        );
+
+        // Non-contiguous frame index pushed directly must also trip gap_seen and skip finish().
+        let frames2 = Arc::new(Mutex::new(Vec::new()));
+        let finished2 = Arc::new(AtomicBool::new(false));
+        let mut q2 = NonBlockingSceneQueue::spawn(Box::new(CountingConsumer {
+            frames: Arc::clone(&frames2),
+            finished: Arc::clone(&finished2),
+            stop_after: None,
+        }))
+        .unwrap();
+        let gap2 = q2.gap_flag();
+        assert!(q2.push_downscaled_y8(0, &[10; 16], 4, 4));
+        let _ = q2.push_downscaled_y8(2, &[20; 16], 4, 4);
+        q2.finish(false);
+        assert!(gap2.load(Ordering::Acquire));
+        assert!(!finished2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn w14_p1_cached_luma_source_honors_cancel_flag() {
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut src = CachedLumaSource::new(
+            PathBuf::from("nonexistent_w14_cancel.mkv"),
+            None,
+            0,
+            64,
+            64,
+            10,
+        )
+        .with_cancel(cancel);
+        let mut out = Vec::new();
+        assert!(!src.read_luma_frame(0, &mut out));
+    }
+
+    #[test]
+    fn w14_p2_extract_planar_y8_handles_odd_width_yuv420p_without_rgba_fallback() {
+        // Odd 5x3 yuv420p frame exported at SSModWidth = 4x2 (yuv420p crops odd edge for subsampling).
+        let src_y = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        let mut out = Vec::new();
+        assert!(extract_planar_y8_into(
+            &src_y,
+            PlanarY8Spec {
+                y_stride: 4,
+                pw: 4,
+                ph: 2,
+                dst_w: 5,
+                dst_h: 3,
+                bytes_per_sample: 1,
+                bits: 8,
+            },
+            &mut out
+        ));
+        assert_eq!(
+            out,
+            vec![
+                10, 20, 30, 40, 40, // row 0 padded with right edge 40
+                50, 60, 70, 80, 80, // row 1 padded with right edge 80
+                50, 60, 70, 80, 80, // row 2 padded by duplicating row 1
+            ]
+        );
     }
 }

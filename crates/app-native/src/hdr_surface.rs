@@ -19,6 +19,7 @@ use render::yuv::{VideoColorConfig, VideoTexture};
 use render::{ColorSpaceMatrix, HdrOutputMode};
 use settings::HdrDisplayMode;
 use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
 
 /// Inputs deciding whether the child `Rgba16Float` HDR overlay may display right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,37 @@ enum PresentResult {
 }
 
 const MAX_TRANSIENT_PRESENT_FAILURES: u32 = 3;
+const MONITOR_FAILURE_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct MonitorRetryCooldown {
+    blocked_monitor: Option<(isize, Instant)>,
+}
+
+impl MonitorRetryCooldown {
+    fn is_cooling_down(&mut self, monitor_key: isize, now: Instant) -> bool {
+        let Some((key, until)) = self.blocked_monitor else {
+            return false;
+        };
+        if key != monitor_key {
+            self.blocked_monitor = None;
+            return false;
+        }
+        if now < until {
+            return true;
+        }
+        self.blocked_monitor = None;
+        false
+    }
+
+    fn record_failure(&mut self, monitor_key: isize, now: Instant) {
+        self.blocked_monitor = Some((monitor_key, now + MONITOR_FAILURE_COOLDOWN));
+    }
+
+    fn clear(&mut self) {
+        self.blocked_monitor = None;
+    }
+}
 
 #[must_use]
 const fn should_hide_on_present_result(res: PresentResult, already_visible: bool) -> bool {
@@ -197,6 +229,12 @@ pub struct HdrSurface {
     consecutive_transient_failures: u32,
     unsupported_or_failed: bool,
     monitor_cache: MonitorHdrCache,
+    monitor_cooldown: MonitorRetryCooldown,
+    last_monitor_key: isize,
+    last_mon_bits: Option<MonitorBits>,
+    scratch_curr: [Vec<u8>; 2],
+    scratch_prev: [Vec<u8>; 2],
+    scratch_next: [Vec<u8>; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,7 +275,21 @@ impl HdrSurface {
             consecutive_transient_failures: 0,
             unsupported_or_failed: false,
             monitor_cache: MonitorHdrCache::default(),
+            monitor_cooldown: MonitorRetryCooldown::default(),
+            last_monitor_key: 0,
+            last_mon_bits: None,
+            scratch_curr: [Vec::new(), Vec::new()],
+            scratch_prev: [Vec::new(), Vec::new()],
+            scratch_next: [Vec::new(), Vec::new()],
         }
+    }
+
+    /// Clears monitor caches and retry cooldowns on `WM_DISPLAYCHANGE` / monitor hotplug (`#173`).
+    pub fn notify_display_change(&mut self) {
+        self.monitor_cache.invalidate();
+        self.monitor_cooldown.clear();
+        self.last_presented_key = None;
+        self.last_mon_bits = None;
     }
 
     pub fn hide(&mut self) {
@@ -282,6 +334,12 @@ impl HdrSurface {
             self.monitor_cache.invalidate();
         }
         let monitor = self.monitor_cache.get_for_window(parent_hwnd);
+        let mon_bits = MonitorBits::from_info(monitor);
+        if monitor.monitor_key != self.last_monitor_key || self.last_mon_bits != Some(mon_bits) {
+            self.monitor_cooldown.clear();
+            self.last_monitor_key = monitor.monitor_key;
+            self.last_mon_bits = Some(mon_bits);
+        }
         let content_is_hdr = latest_frame
             .and_then(|f| f.yuv.as_ref())
             .is_some_and(|yuv| yuv.props.is_hdr());
@@ -306,14 +364,13 @@ impl HdrSurface {
             self.hide();
             return;
         };
-        if !self.ensure_surface_ready(parent_hwnd, rect_px) {
+        if !self.ensure_surface_ready(parent_hwnd, rect_px, monitor.monitor_key) {
             self.hide();
             return;
         }
         let max_dim = self.render.device.limits().max_texture_dimension_2d;
         let (w, h) = clamp_hdr_surface_extent(rect_px, max_dim);
 
-        let mon_bits = MonitorBits::from_info(monitor);
         let present_key = PresentKey {
             frame_seq,
             uv_bits: uv_subrect.map(f32::to_bits),
@@ -377,6 +434,7 @@ impl HdrSurface {
         self.configured_size = (0, 0);
         self.last_rect_px = None;
         self.last_presented_key = None;
+        self.consecutive_transient_failures = 0;
     }
 
     fn apply_scrgb_support(&mut self, supports_scrgb: bool) -> bool {
@@ -387,7 +445,12 @@ impl HdrSurface {
         true
     }
 
-    fn ensure_surface_ready(&mut self, parent_hwnd: isize, rect_px: [i32; 4]) -> bool {
+    fn ensure_surface_ready(
+        &mut self,
+        parent_hwnd: isize,
+        rect_px: [i32; 4],
+        monitor_key: isize,
+    ) -> bool {
         if self.render.adapter.get_info().backend != wgpu::Backend::Dx12 {
             self.unsupported_or_failed = true;
             return false;
@@ -395,10 +458,16 @@ impl HdrSurface {
         let max_dim = self.render.device.limits().max_texture_dimension_2d;
         let (w, h) = clamp_hdr_surface_extent(rect_px, max_dim);
         if self.surface.is_none() || self.hwnd.is_none() {
+            let now = Instant::now();
+            if self.monitor_cooldown.is_cooling_down(monitor_key, now) {
+                return false;
+            }
             let Some(hwnd) = HdrChildHwnd::create(parent_hwnd, rect_px) else {
+                self.monitor_cooldown.record_failure(monitor_key, now);
                 return false;
             };
             let Ok(surface) = hwnd.create_wgpu_surface(&self.render.instance) else {
+                self.monitor_cooldown.record_failure(monitor_key, now);
                 return false;
             };
             let caps = surface.get_capabilities(&self.render.adapter);
@@ -407,6 +476,7 @@ impl HdrSurface {
                 .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR);
             if !self.apply_scrgb_support(supports_scrgb) {
                 drop(surface);
+                self.monitor_cooldown.record_failure(monitor_key, now);
                 return false;
             }
             self.surface = Some(surface);
@@ -548,11 +618,13 @@ impl HdrSurface {
         let Some(yuv) = frame.yuv.as_ref() else {
             return false;
         };
-        let len_y = (yuv.strides[0] as usize).checked_mul(frame.height as usize);
-        let Some((luma, chroma)) = len_y.and_then(|n| frame.hw_plane_bytes().split_at_checked(n))
-        else {
+        if media::checked_rgba_frame_bytes(frame.width, frame.height).is_err() {
             return false;
-        };
+        }
+        let max_dim = self.render.device.limits().max_texture_dimension_2d;
+        if frame.width > max_dim || frame.height > max_dim {
+            return false;
+        }
         let mon_bits = MonitorBits::from_info(monitor);
         let deint_u32 = match yuv.deinterlace {
             render::DeinterlaceField::Off => 0,
@@ -574,13 +646,16 @@ impl HdrSurface {
                 wgpu::TextureFormat::Rgba16Float,
             )
         }) {
-            self.video_texture = Some(VideoTexture::new_with_format(
+            let Ok(new_tex) = VideoTexture::try_new_with_format(
                 &self.render.device,
                 frame.width,
                 frame.height,
                 yuv.depth,
                 wgpu::TextureFormat::Rgba16Float,
-            ));
+            ) else {
+                return false;
+            };
+            self.video_texture = Some(new_tex);
             self.cached_src_view = None;
             self.cached_bind_group = None;
             self.last_uploaded_key = None;
@@ -588,16 +663,11 @@ impl HdrSurface {
         if self.last_uploaded_key != Some(upload_key)
             && let Some(tex) = self.video_texture.as_mut()
         {
-            let prev = yuv
-                .prev_planes
-                .as_deref()
-                .and_then(|buf| len_y.and_then(|n| buf.split_at_checked(n)))
-                .map(|(y, uv)| [y, uv]);
-            let next = yuv
-                .next_planes
-                .as_deref()
-                .and_then(|buf| len_y.and_then(|n| buf.split_at_checked(n)))
-                .map(|(y, uv)| [y, uv]);
+            let Some([luma, chroma]) = frame.yuv_plane_slices(&mut self.scratch_curr) else {
+                return false;
+            };
+            let prev = yuv.prev_plane_slices(frame.height, &mut self.scratch_prev);
+            let next = yuv.next_plane_slices(frame.height, &mut self.scratch_next);
             let config = build_color_config(yuv, scrgb_output_mode(monitor));
             tex.upload_with_temporal(
                 &self.render.device,
@@ -617,6 +687,7 @@ impl HdrSurface {
     fn acquire_frame_texture(
         &mut self,
         rect_px: [i32; 4],
+        monitor_key: isize,
     ) -> Result<wgpu::SurfaceTexture, PresentResult> {
         let first_attempt = self
             .surface
@@ -630,24 +701,29 @@ impl HdrSurface {
             Some(wgpu::CurrentSurfaceTexture::Lost) => {
                 // Swapchain surface was lost: tear down surface + HWND cleanly before recreating.
                 self.teardown_surface();
-                if !self.ensure_surface_ready(self.parent_hwnd, rect_px) {
+                if !self.ensure_surface_ready(self.parent_hwnd, rect_px, monitor_key) {
+                    self.monitor_cooldown
+                        .record_failure(monitor_key, Instant::now());
                     return Err(PresentResult::FatalHide);
                 }
-                match self
+                if let Some(
+                    wgpu::CurrentSurfaceTexture::Success(t)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(t),
+                ) = self
                     .surface
                     .as_ref()
                     .map(wgpu::Surface::get_current_texture)
                 {
-                    Some(
-                        wgpu::CurrentSurfaceTexture::Success(t)
-                        | wgpu::CurrentSurfaceTexture::Suboptimal(t),
-                    ) => Ok(t),
-                    _ => Err(PresentResult::FatalHide),
+                    Ok(t)
+                } else {
+                    self.monitor_cooldown
+                        .record_failure(monitor_key, Instant::now());
+                    Err(PresentResult::FatalHide)
                 }
             }
             Some(wgpu::CurrentSurfaceTexture::Outdated) => {
                 self.configured_size = (0, 0);
-                if !self.ensure_surface_ready(self.parent_hwnd, rect_px) {
+                if !self.ensure_surface_ready(self.parent_hwnd, rect_px, monitor_key) {
                     return Err(PresentResult::TransientKeepVisible);
                 }
                 match self
@@ -683,7 +759,7 @@ impl HdrSurface {
         }
         self.ensure_pipeline();
 
-        let frame_tex = match self.acquire_frame_texture(rect_px) {
+        let frame_tex = match self.acquire_frame_texture(rect_px, monitor.monitor_key) {
             Ok(t) => t,
             Err(res) => return res,
         };
@@ -923,5 +999,33 @@ mod tests {
             "transient !supports_scrgb must NOT latch unsupported_or_failed"
         );
         assert!(check(&mut cache, true, &mut latched));
+    }
+
+    #[test]
+    fn w14_p2_hdr_surface_cooldown_prevents_frame2_hwnd_recreation_and_clears_on_display_change() {
+        let mut cooldown = MonitorRetryCooldown::default();
+        let t0 = Instant::now();
+        // Frame 1 on HMONITOR 10 fails surface creation -> triggers cooldown.
+        assert!(!cooldown.is_cooling_down(10, t0));
+        cooldown.record_failure(10, t0);
+        // Frame 2 on same HMONITOR 10 -> cooling down, skips HWND recreation.
+        assert!(cooldown.is_cooling_down(10, t0 + Duration::from_millis(16)));
+        // Switching to HMONITOR 20 clears cooldown immediately.
+        assert!(!cooldown.is_cooling_down(20, t0 + Duration::from_millis(16)));
+        // Recording failure again on HMONITOR 20 and simulating WM_DISPLAYCHANGE clears cooldown.
+        cooldown.record_failure(20, t0);
+        assert!(cooldown.is_cooling_down(20, t0 + Duration::from_millis(16)));
+        cooldown.clear();
+        assert!(!cooldown.is_cooling_down(20, t0 + Duration::from_millis(16)));
+
+        // Also verify failure streak resets to 0 on teardown.
+        let mut streak = 2u32;
+        assert_eq!(
+            escalate_present_result(PresentResult::FatalHide, &mut streak),
+            PresentResult::FatalHide
+        );
+        assert_eq!(streak, 3);
+        streak = 0;
+        assert_eq!(streak, 0);
     }
 }

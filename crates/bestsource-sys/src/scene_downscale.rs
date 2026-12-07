@@ -615,6 +615,275 @@ pub(crate) unsafe fn downscale_4x4_u16(
     (dst_w, dst_h)
 }
 
+#[inline]
+fn downscale_4x4_row_u8_step2_scalar(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    full_w: usize,
+    out_row: &mut [u8],
+) {
+    let mut dx = 0usize;
+    while dx + 8 <= full_w {
+        let bx = dx * 8;
+        let mut v = [0u16; 32];
+        for (i, slot) in v.iter_mut().enumerate() {
+            let off = bx + i * 2;
+            *slot =
+                u16::from(r0[off]) + u16::from(r1[off]) + u16::from(r2[off]) + u16::from(r3[off]);
+        }
+        for g in 0..8 {
+            let s = v[g * 4] + v[g * 4 + 1] + v[g * 4 + 2] + v[g * 4 + 3] + 8;
+            out_row[dx + g] = (s >> 4) as u8;
+        }
+        dx += 8;
+    }
+    while dx < full_w {
+        let bx = dx * 8;
+        let mut s = 8u16;
+        for i in 0..4 {
+            let off = bx + i * 2;
+            s += u16::from(r0[off]) + u16::from(r1[off]) + u16::from(r2[off]) + u16::from(r3[off]);
+        }
+        out_row[dx] = (s >> 4) as u8;
+        dx += 1;
+    }
+}
+
+/// AVX2 4x4 box-filter row kernel for packed 2-byte/pixel 8-bit luma (`YUYV422`, `GRAY8A`),
+/// masking low-byte luma (`& 0x00FF`) per pixel without clamping high chroma/alpha bytes.
+///
+/// # Safety
+/// - Caller must verify `is_x86_feature_detected!("avx2")`.
+/// - `r0..r3` must each have at least `full_w * 8` readable bytes; `out_row` at least `full_w`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn downscale_4x4_row_u8_step2_avx2(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    full_w: usize,
+    out_row: &mut [u8],
+) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_packus_epi16, _mm_storel_epi64, _mm_unpacklo_epi32, _mm256_add_epi16,
+        _mm256_and_si256, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_hadd_epi16,
+        _mm256_loadu_si256, _mm256_set1_epi16, _mm256_srli_epi16,
+    };
+
+    let mask_lo = _mm256_set1_epi16(0x00FF);
+    let round8 = _mm256_set1_epi16(8);
+    let mut dx = 0usize;
+
+    while dx + 8 <= full_w {
+        let bx = dx * 8;
+        // SAFETY: `(dx + 8) * 8 <= full_w * 8 <= r*.len()` and `dx + 8 <= out_row.len()`.
+        unsafe {
+            let a0 = _mm256_and_si256(
+                _mm256_loadu_si256(r0.as_ptr().add(bx).cast::<__m256i>()),
+                mask_lo,
+            );
+            let a1 = _mm256_and_si256(
+                _mm256_loadu_si256(r1.as_ptr().add(bx).cast::<__m256i>()),
+                mask_lo,
+            );
+            let a2 = _mm256_and_si256(
+                _mm256_loadu_si256(r2.as_ptr().add(bx).cast::<__m256i>()),
+                mask_lo,
+            );
+            let a3 = _mm256_and_si256(
+                _mm256_loadu_si256(r3.as_ptr().add(bx).cast::<__m256i>()),
+                mask_lo,
+            );
+            let sum_a = _mm256_add_epi16(_mm256_add_epi16(a0, a1), _mm256_add_epi16(a2, a3));
+
+            let b0 = _mm256_and_si256(
+                _mm256_loadu_si256(r0.as_ptr().add(bx + 32).cast::<__m256i>()),
+                mask_lo,
+            );
+            let b1 = _mm256_and_si256(
+                _mm256_loadu_si256(r1.as_ptr().add(bx + 32).cast::<__m256i>()),
+                mask_lo,
+            );
+            let b2 = _mm256_and_si256(
+                _mm256_loadu_si256(r2.as_ptr().add(bx + 32).cast::<__m256i>()),
+                mask_lo,
+            );
+            let b3 = _mm256_and_si256(
+                _mm256_loadu_si256(r3.as_ptr().add(bx + 32).cast::<__m256i>()),
+                mask_lo,
+            );
+            let sum_b = _mm256_add_epi16(_mm256_add_epi16(b0, b1), _mm256_add_epi16(b2, b3));
+
+            let h1 = _mm256_hadd_epi16(sum_a, sum_b);
+            let h2 = _mm256_hadd_epi16(h1, h1);
+            let rounded = _mm256_srli_epi16::<4>(_mm256_add_epi16(h2, round8));
+            let lo128 = _mm256_castsi256_si128(rounded);
+            let hi128 = _mm256_extracti128_si256::<1>(rounded);
+            let ordered = _mm_unpacklo_epi32(lo128, hi128);
+            let packed = _mm_packus_epi16(ordered, ordered);
+            _mm_storel_epi64(out_row.as_mut_ptr().add(dx).cast::<__m128i>(), packed);
+        }
+        dx += 8;
+    }
+
+    if dx < full_w {
+        let bx = dx * 8;
+        downscale_4x4_row_u8_step2_scalar(
+            &r0[bx..],
+            &r1[bx..],
+            &r2[bx..],
+            &r3[bx..],
+            full_w - dx,
+            &mut out_row[dx..],
+        );
+    }
+}
+
+/// Downscales a packed 2-byte/pixel 8-bit luma plane (`GRAY8A`, `YUYV422`, luma at byte 0 of
+/// each pair, masking `& 0x00FF`) to 8-bit by 4x4 box filter.
+///
+/// # Safety
+/// `src` must point to a valid plane of `height` rows with byte `stride >= width * 2`.
+#[allow(clippy::too_many_lines)]
+pub(crate) unsafe fn downscale_4x4_u8_step2(
+    src: *const u8,
+    width: usize,
+    height: usize,
+    stride: usize,
+    dst: &mut Vec<u8>,
+) -> (usize, usize) {
+    let Some(row_bytes) = width.checked_mul(2) else {
+        dst.clear();
+        return (0, 0);
+    };
+    if src.is_null() || width == 0 || height == 0 || stride < row_bytes {
+        dst.clear();
+        return (0, 0);
+    }
+    let max_offset = isize::MAX.cast_unsigned();
+    if (height - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row_bytes))
+        .is_none_or(|n| n > max_offset)
+    {
+        dst.clear();
+        return (0, 0);
+    }
+    if width < 8 || height < 8 {
+        let Some(total) = width.checked_mul(height) else {
+            dst.clear();
+            return (0, 0);
+        };
+        dst.resize(total, 0);
+        for y in 0..height {
+            // SAFETY: Row `y` has `row_bytes` readable bytes within `stride`.
+            let row = unsafe { std::slice::from_raw_parts(src.add(y * stride), row_bytes) };
+            let out_row = &mut dst[y * width..(y + 1) * width];
+            for (x, dst_px) in out_row.iter_mut().enumerate() {
+                *dst_px = row[x * 2];
+            }
+        }
+        return (width, height);
+    }
+
+    let dst_w = width.div_ceil(4);
+    let dst_h = height.div_ceil(4);
+    let Some(dst_len) = dst_w.checked_mul(dst_h) else {
+        dst.clear();
+        return (0, 0);
+    };
+    let full_w = width / 4;
+    let full_h = height / 4;
+    let rem_w = width % 4;
+    let rem_h = height % 4;
+    dst.resize(dst_len, 0);
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    for dy in 0..full_h {
+        let sy = dy * 4;
+        // SAFETY: `sy + 3 < height` and each row has `row_bytes` readable bytes.
+        let (r0, r1, r2, r3) = unsafe {
+            (
+                std::slice::from_raw_parts(src.add(sy * stride), row_bytes),
+                std::slice::from_raw_parts(src.add((sy + 1) * stride), row_bytes),
+                std::slice::from_raw_parts(src.add((sy + 2) * stride), row_bytes),
+                std::slice::from_raw_parts(src.add((sy + 3) * stride), row_bytes),
+            )
+        };
+        let out_row = &mut dst[dy * dst_w..(dy + 1) * dst_w];
+
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: AVX2 support verified above; row lengths are `row_bytes >= full_w * 8`.
+            unsafe {
+                downscale_4x4_row_u8_step2_avx2(r0, r1, r2, r3, full_w, out_row);
+            }
+        } else {
+            downscale_4x4_row_u8_step2_scalar(r0, r1, r2, r3, full_w, out_row);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = use_avx2;
+            downscale_4x4_row_u8_step2_scalar(r0, r1, r2, r3, full_w, out_row);
+        }
+
+        if rem_w > 0 {
+            let x0 = full_w * 4;
+            let mut sum = 0u32;
+            for row in [r0, r1, r2, r3] {
+                for x in x0..width {
+                    sum += u32::from(row[x * 2]);
+                }
+            }
+            let cnt = (rem_w * 4) as u32;
+            out_row[full_w] = ((sum + cnt / 2) / cnt) as u8;
+        }
+    }
+
+    if rem_h > 0 {
+        let sy = full_h * 4;
+        let out_row = &mut dst[full_h * dst_w..(full_h + 1) * dst_w];
+        let full_cnt = (4 * rem_h) as u32;
+        for (dx, dst_px) in out_row.iter_mut().enumerate().take(full_w) {
+            let x0 = dx * 4;
+            let mut sum = 0u32;
+            for oy in 0..rem_h {
+                // SAFETY: `sy + oy < height` and `(x0 + 4) * 2 <= row_bytes`.
+                let row =
+                    unsafe { std::slice::from_raw_parts(src.add((sy + oy) * stride + x0 * 2), 8) };
+                for x in 0..4 {
+                    sum += u32::from(row[x * 2]);
+                }
+            }
+            *dst_px = ((sum + full_cnt / 2) / full_cnt) as u8;
+        }
+        if rem_w > 0 {
+            let x0 = full_w * 4;
+            let mut sum = 0u32;
+            for oy in 0..rem_h {
+                // SAFETY: `sy + oy < height` and `row_bytes <= stride`.
+                let row =
+                    unsafe { std::slice::from_raw_parts(src.add((sy + oy) * stride), row_bytes) };
+                for x in x0..width {
+                    sum += u32::from(row[x * 2]);
+                }
+            }
+            let cnt = (rem_w * rem_h) as u32;
+            out_row[full_w] = ((sum + cnt / 2) / cnt) as u8;
+        }
+    }
+
+    (dst_w, dst_h)
+}
+
 /// Zero-copy scene tap entry point called from C++ `OnFrameIndexed`.
 ///
 /// Downscales `y_plane` directly into a thread-local buffer and invokes `cb`.
@@ -653,7 +922,14 @@ pub unsafe extern "C" fn bs_rust_scene_downscale_and_emit(
         // SAFETY: Validated non-null, positive dims, and `s >= w`.
         unsafe { downscale_4x4_u8(y_plane, w, h, s, &mut scratch.0) }
     } else if step == 2
-        && (8..=16).contains(&depth)
+        && depth == 8
+        && shift == 0
+        && w.checked_mul(2).is_some_and(|min_s| s >= min_s)
+    {
+        // SAFETY: Validated non-null packed 8-bit 2-byte/pixel plane with `s >= w * 2`.
+        unsafe { downscale_4x4_u8_step2(y_plane, w, h, s, &mut scratch.0) }
+    } else if step == 2
+        && (9..=16).contains(&depth)
         && w.checked_mul(2).is_some_and(|min_s| s >= min_s)
         && (s & 1) == 0
         && (y_plane as usize).is_multiple_of(2)
