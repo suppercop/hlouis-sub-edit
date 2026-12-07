@@ -17,6 +17,7 @@ use rustfft::{FftPlanner, num_complex::Complex};
 use std::collections::HashMap;
 use std::f32::consts::{LN_10, PI};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use theme::{Palette, Rgba8};
 
 pub mod tiled_gpu;
@@ -273,13 +274,61 @@ pub struct SpectrumCache {
 impl SpectrumCache {
     /// Builds the full zoom-level-0 tile cache from mono `samples` in parallel using `rayon`.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn build_from_mono(
         samples: &[f32],
         sample_rate: u32,
         quality: SpectrumQuality,
         derivation_scale: f32,
     ) -> Self {
+        Self::build_from_mono_impl(samples, sample_rate, quality, derivation_scale, None)
+            .unwrap_or_else(|| Self::empty_with(quality, sample_rate, derivation_scale))
+    }
+
+    /// Builds the full zoom-level-0 tile cache from mono `samples`, aborting promptly and
+    /// returning `None` if `cancel` becomes `true`.
+    #[must_use]
+    pub fn build_from_mono_cancelable(
+        samples: &[f32],
+        sample_rate: u32,
+        quality: SpectrumQuality,
+        derivation_scale: f32,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
+        Self::build_from_mono_impl(
+            samples,
+            sample_rate,
+            quality,
+            derivation_scale,
+            Some(cancel),
+        )
+    }
+
+    fn empty_with(quality: SpectrumQuality, sample_rate: u32, derivation_scale: f32) -> Self {
+        let scale = if derivation_scale.is_finite() {
+            derivation_scale.max(0.1)
+        } else {
+            DEFAULT_DERIVATION_SCALE
+        };
+        Self {
+            quality,
+            sample_rate,
+            derivation_scale: scale,
+            tiles: HashMap::new(),
+            total_columns_zoom0: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_from_mono_impl(
+        samples: &[f32],
+        sample_rate: u32,
+        quality: SpectrumQuality,
+        derivation_scale: f32,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Self> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         let fft_size = quality.fft_size();
         let bins = quality.freq_bins();
         let hop = quality.base_hop();
@@ -305,11 +354,14 @@ impl SpectrumCache {
         // Pre-scale window by sqrt(gain) so the FFT output already includes `gain`.
         let gain_sqrt = gain.sqrt();
         let scaled_window: Vec<f32> = window.iter().map(|&w| w * gain_sqrt).collect();
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         // Batch multiple FFTs per `process_with_scratch` call to amortize virtual dispatch while
         // keeping the working set inside L1 cache (16 * 256 * 8B = 32 KiB for Regular).
         let batch_pairs = (4096 / fft_size).clamp(1, 16);
 
-        let built_tiles: Vec<(TileKey, SpectrumTile)> = (0..tile_count)
+        let built_tiles: Option<Vec<(TileKey, SpectrumTile)>> = (0..tile_count)
             .into_par_iter()
             .map_init(
                 || {
@@ -318,7 +370,10 @@ impl SpectrumCache {
                         vec![Complex::new(0.0f32, 0.0f32); fft.get_inplace_scratch_len()],
                     )
                 },
-                |(batch_buf, scratch), tile_idx| {
+                |(batch_buf, scratch), tile_idx| -> Option<(TileKey, SpectrumTile)> {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return None;
+                    }
                     let col_start = tile_idx * TILE_WIDTH;
                     let width = (total_cols - col_start).min(TILE_WIDTH);
                     let mut intensities = vec![0u8; width * bins];
@@ -326,6 +381,9 @@ impl SpectrumCache {
                     let pairs = width / 2;
                     let mut p = 0usize;
                     while p < pairs {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return None;
+                        }
                         let count = (pairs - p).min(batch_pairs);
                         let active_buf = &mut batch_buf[..count * fft_size];
 
@@ -348,6 +406,9 @@ impl SpectrumCache {
                         }
 
                         fft.process_with_scratch(active_buf, scratch);
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return None;
+                        }
 
                         for (b_idx, slot) in active_buf.chunks_exact(fft_size).enumerate() {
                             let pair_idx = p + b_idx;
@@ -400,7 +461,7 @@ impl SpectrumCache {
                         }
                     }
 
-                    (
+                    Some((
                         TileKey {
                             zoom_level: 0,
                             tile_index: tile_idx as u32,
@@ -410,23 +471,24 @@ impl SpectrumCache {
                             height: bins,
                             intensities,
                         },
-                    )
+                    ))
                 },
             )
-            .collect();
+            .collect::<Option<Vec<_>>>();
 
+        let built_tiles = built_tiles?;
         let mut tiles = HashMap::with_capacity(built_tiles.len());
         for (k, v) in built_tiles {
             tiles.insert(k, v);
         }
 
-        Self {
+        Some(Self {
             quality,
             sample_rate,
             derivation_scale: scale,
             tiles,
             total_columns_zoom0: total_cols,
-        }
+        })
     }
 
     /// Builds a zoomed-out mipmap level (`zoom_level >= 1`) by 2× max-pooling from `zoom_level - 1`.
@@ -1813,5 +1875,21 @@ mod tests {
                 "NaN/Inf wiped column {col} 1500 Hz peak (peak={peak})"
             );
         }
+    }
+
+    #[test]
+    fn build_from_mono_cancelable_aborts_immediately_when_canceled() {
+        let cancel = AtomicBool::new(true);
+        let samples = vec![0.1f32; 4_800_000];
+        let t0 = std::time::Instant::now();
+        let res = SpectrumCache::build_from_mono_cancelable(
+            &samples,
+            48_000,
+            SpectrumQuality::Better,
+            1.0,
+            &cancel,
+        );
+        assert!(res.is_none());
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
     }
 }

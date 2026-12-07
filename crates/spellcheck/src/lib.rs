@@ -17,9 +17,9 @@ pub use tone::{ToneChange, ToneStyle, convert_word, find_tone_changes, normalize
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread;
 
 const BUNDLED_VI_AFF: &str = include_str!("../dicts/vi_VN.aff");
@@ -570,6 +570,7 @@ pub struct SpellChecker {
     script_ignored: HashSet<String>,
     script_names: HashSet<String>,
     tone_style: ToneStyle,
+    loaded_user_dir: Option<PathBuf>,
 }
 
 impl SpellChecker {
@@ -623,8 +624,29 @@ impl SpellChecker {
         self.dicts.contains_key(&lang.to_ascii_lowercase())
     }
 
+    /// Directory path most recently loaded via [`Self::load_user_dir`], if any.
+    #[must_use]
+    pub fn loaded_user_dir(&self) -> Option<&Path> {
+        self.loaded_user_dir.as_deref()
+    }
+
+    /// Clears the cached directory path so the next [`Self::load_user_dir`] re-parses from disk.
+    pub fn invalidate_user_dir_cache(&mut self) {
+        self.loaded_user_dir = None;
+    }
+
     /// Loads any `<name>.aff` + `<name>.dic` pairs found in `dir`, overriding or adding languages.
+    ///
+    /// Returns without re-reading disk when `dir` matches the already-loaded directory.
     pub fn load_user_dir(&mut self, dir: &Path) {
+        if self.loaded_user_dir.as_deref() == Some(dir) {
+            return;
+        }
+        self.force_reload_user_dir(dir);
+    }
+
+    /// Forces loading any `<name>.aff` + `<name>.dic` pairs found in `dir`, bypassing the cache.
+    pub fn force_reload_user_dir(&mut self, dir: &Path) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -649,6 +671,7 @@ impl SpellChecker {
                 self.dicts.insert(code, Arc::new(dict));
             }
         }
+        self.loaded_user_dir = Some(dir.to_path_buf());
     }
 
     /// Adds a word to the persistent per-user dictionary (normalized to NFC + lowercase).
@@ -1149,6 +1172,11 @@ struct SpellCacheKey {
 
 const MAX_CACHE_ENTRIES: usize = 4096;
 
+enum WorkerCmd {
+    Check(CheckRequest),
+    LoadUserDir(PathBuf),
+}
+
 struct CheckRequest {
     key: SpellCacheKey,
     text: String,
@@ -1164,33 +1192,70 @@ struct CachedLine {
     stamp: u64,
 }
 
+/// Optional UI wakeup callback invoked off-thread whenever background results become ready.
+pub type ResultsReadyCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Non-blocking off-UI-thread spell checker with a per-line cache keyed by
 /// `(line index, text hash, language)` so typing latency is unaffected.
 pub struct AsyncSpellChecker {
     checker: Arc<RwLock<SpellChecker>>,
     bundled_loaded: Arc<AtomicBool>,
-    req_tx: mpsc::Sender<CheckRequest>,
+    on_results_ready: Arc<Mutex<Option<ResultsReadyCallback>>>,
+    req_tx: mpsc::Sender<WorkerCmd>,
     res_rx: mpsc::Receiver<CheckResponse>,
     cache: HashMap<SpellCacheKey, CachedLine>,
     lru_queue: VecDeque<(SpellCacheKey, u64)>,
     cache_stamp: u64,
     in_flight: HashMap<usize, SpellCacheKey>,
     dict_rev: u64,
+    loaded_user_dir: Option<PathBuf>,
 }
 
 impl AsyncSpellChecker {
     /// Spawns a dedicated background worker thread wrapping `checker`.
     #[must_use]
     pub fn new(checker: SpellChecker) -> Self {
-        Self::spawn_worker(checker, false)
+        Self::spawn_worker(checker, false, None)
     }
 
-    fn spawn_worker(checker: SpellChecker, load_bundled_in_bg: bool) -> Self {
+    /// Spawns a dedicated background worker thread with a wakeup callback invoked whenever
+    /// completed results are sent to the response channel.
+    #[must_use]
+    pub fn new_with_wakeup(checker: SpellChecker, on_results_ready: ResultsReadyCallback) -> Self {
+        Self::spawn_worker(checker, false, Some(on_results_ready))
+    }
+
+    fn invoke_wakeup(slot: &Arc<Mutex<Option<ResultsReadyCallback>>>) {
+        let cb = slot.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn push_or_coalesce_check(pending: &mut Vec<CheckRequest>, next: CheckRequest) {
+        if let Some(slot) = pending
+            .iter_mut()
+            .find(|r| r.key.line_idx == next.key.line_idx)
+        {
+            *slot = next;
+        } else {
+            pending.push(next);
+        }
+    }
+
+    fn spawn_worker(
+        checker: SpellChecker,
+        load_bundled_in_bg: bool,
+        wakeup: Option<ResultsReadyCallback>,
+    ) -> Self {
+        let loaded_user_dir = checker.loaded_user_dir().map(Path::to_path_buf);
         let shared = Arc::new(RwLock::new(checker));
         let bundled_loaded = Arc::new(AtomicBool::new(!load_bundled_in_bg));
+        let on_results_ready = Arc::new(Mutex::new(wakeup));
         let worker_checker = Arc::clone(&shared);
         let worker_loaded = Arc::clone(&bundled_loaded);
-        let (req_tx, req_rx) = mpsc::channel::<CheckRequest>();
+        let worker_wakeup = Arc::clone(&on_results_ready);
+        let (req_tx, req_rx) = mpsc::channel::<WorkerCmd>();
         let (res_tx, res_rx) = mpsc::channel::<CheckResponse>();
 
         let _ = thread::Builder::new()
@@ -1206,18 +1271,29 @@ impl AsyncSpellChecker {
                 let mut pending: Vec<CheckRequest> = Vec::with_capacity(32);
                 while let Ok(first) = req_rx.recv() {
                     pending.clear();
-                    pending.push(first);
-                    // Drain queued requests and coalesce duplicates per line_idx so rapid typing
-                    // never wastes CPU on obsolete intermediate keystrokes.
+                    let mut load_dir: Option<PathBuf> = None;
+                    match first {
+                        WorkerCmd::Check(req) => Self::push_or_coalesce_check(&mut pending, req),
+                        WorkerCmd::LoadUserDir(dir) => load_dir = Some(dir),
+                    }
+                    // Drain queued commands: coalesce Check duplicates per line_idx; if a new
+                    // dictionary directory arrives, older checks belong to a stale `dict_rev`.
                     while let Ok(next) = req_rx.try_recv() {
-                        if let Some(slot) = pending
-                            .iter_mut()
-                            .find(|r| r.key.line_idx == next.key.line_idx)
-                        {
-                            *slot = next;
-                        } else {
-                            pending.push(next);
+                        match next {
+                            WorkerCmd::Check(req) => {
+                                Self::push_or_coalesce_check(&mut pending, req);
+                            }
+                            WorkerCmd::LoadUserDir(dir) => {
+                                pending.clear();
+                                load_dir = Some(dir);
+                            }
                         }
+                    }
+                    if let Some(dir) = load_dir {
+                        if let Ok(mut c) = worker_checker.write() {
+                            c.load_user_dir(&dir);
+                        }
+                        Self::invoke_wakeup(&worker_wakeup);
                     }
                     for req in pending.drain(..) {
                         let spans = worker_checker.read().map_or_default(|c| {
@@ -1232,6 +1308,7 @@ impl AsyncSpellChecker {
                         {
                             return;
                         }
+                        Self::invoke_wakeup(&worker_wakeup);
                     }
                 }
             });
@@ -1239,6 +1316,7 @@ impl AsyncSpellChecker {
         Self {
             checker: shared,
             bundled_loaded,
+            on_results_ready,
             req_tx,
             res_rx,
             cache: HashMap::with_capacity(256),
@@ -1246,6 +1324,7 @@ impl AsyncSpellChecker {
             cache_stamp: 0,
             in_flight: HashMap::with_capacity(64),
             dict_rev: 1,
+            loaded_user_dir,
         }
     }
 
@@ -1256,9 +1335,27 @@ impl AsyncSpellChecker {
     #[must_use]
     pub fn with_bundled() -> Self {
         if BUNDLED_DICTS.get().is_some() {
-            Self::spawn_worker(SpellChecker::with_bundled(), false)
+            Self::spawn_worker(SpellChecker::with_bundled(), false, None)
         } else {
-            Self::spawn_worker(SpellChecker::empty(), true)
+            Self::spawn_worker(SpellChecker::empty(), true, None)
+        }
+    }
+
+    /// Creates an async checker using bundled dictionaries and a wakeup callback invoked whenever
+    /// results are sent back from the worker thread.
+    #[must_use]
+    pub fn with_bundled_wakeup(on_results_ready: ResultsReadyCallback) -> Self {
+        if BUNDLED_DICTS.get().is_some() {
+            Self::spawn_worker(SpellChecker::with_bundled(), false, Some(on_results_ready))
+        } else {
+            Self::spawn_worker(SpellChecker::empty(), true, Some(on_results_ready))
+        }
+    }
+
+    /// Installs or clears the callback invoked when the worker thread sends spellcheck results.
+    pub fn set_on_results_ready(&self, cb: Option<ResultsReadyCallback>) {
+        if let Ok(mut guard) = self.on_results_ready.lock() {
+            *guard = cb;
         }
     }
 
@@ -1410,10 +1507,10 @@ impl AsyncSpellChecker {
         }
         if self.in_flight.get(&line_idx) != Some(&key) {
             self.in_flight.insert(line_idx, key.clone());
-            let _ = self.req_tx.send(CheckRequest {
+            let _ = self.req_tx.send(WorkerCmd::Check(CheckRequest {
                 key,
                 text: ass_text.to_owned(),
-            });
+            }));
         }
         None
     }
@@ -1468,12 +1565,52 @@ impl AsyncSpellChecker {
         self.invalidate_all();
     }
 
+    /// Returns the dictionary directory currently loaded or queued, if any.
+    #[must_use]
+    pub fn loaded_user_dir(&self) -> Option<&Path> {
+        self.loaded_user_dir.as_deref()
+    }
+
+    /// Clears the cached directory so a subsequent reload re-parses `.aff`/`.dic` files.
+    pub fn invalidate_user_dir_cache(&mut self) {
+        self.loaded_user_dir = None;
+        if let Ok(mut c) = self.checker.write() {
+            c.invalidate_user_dir_cache();
+        }
+    }
+
     /// Loads external Hunspell dictionaries from `dir` and invalidates the cache.
+    ///
+    /// Skips disk I/O and cache invalidation when `dir` is already loaded.
     pub fn load_user_dir(&mut self, dir: &Path) {
+        if self.loaded_user_dir.as_deref() == Some(dir) {
+            return;
+        }
         if let Ok(mut c) = self.checker.write() {
             c.load_user_dir(dir);
         }
+        self.loaded_user_dir = Some(dir.to_path_buf());
         self.invalidate_all();
+    }
+
+    /// Queues external dictionary loading onto the background worker thread when `enabled` is `true`
+    /// and `dir` differs from the already-loaded directory.
+    ///
+    /// Returns `true` if a background load was dispatched, or `false` if skipped.
+    pub fn sync_user_dir_if_needed(&mut self, dir: Option<&Path>, enabled: bool) -> bool {
+        if !enabled {
+            return false;
+        }
+        let Some(dir) = dir else {
+            return false;
+        };
+        if self.loaded_user_dir.as_deref() == Some(dir) {
+            return false;
+        }
+        self.loaded_user_dir = Some(dir.to_path_buf());
+        self.invalidate_all();
+        let _ = self.req_tx.send(WorkerCmd::LoadUserDir(dir.to_path_buf()));
+        true
     }
 
     /// Ignores `word` for the active script and invalidates the cache.
@@ -1885,5 +2022,92 @@ mod tests {
                 .is_none(),
             "oldest untouched entry 1 should be evicted"
         );
+    }
+
+    #[test]
+    fn bundled_en_suggests_wednesday_for_wednesay() {
+        let checker = SpellChecker::with_bundled();
+        let sugg = checker.suggest("Wednesay", &SpellLanguage::En, 5);
+        assert!(
+            sugg.iter().any(|s| s == "Wednesday"),
+            "expected 'Wednesday' suggestion for 'Wednesay', got {sugg:?}"
+        );
+    }
+
+    #[test]
+    fn async_spell_checker_invokes_wakeup_and_caches_user_dict_dir() {
+        let (tx, rx) = mpsc::channel::<()>();
+        let async_chk = AsyncSpellChecker::with_bundled_wakeup(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let mut async_chk = async_chk;
+        assert!(
+            async_chk
+                .get_or_queue_ready(0, "badwordzzz", &SpellLanguage::En, 3)
+                .is_none()
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker wakeup callback must fire when results arrive");
+        assert!(async_chk.poll_results());
+        assert!(
+            !async_chk
+                .get_or_queue(0, "badwordzzz", &SpellLanguage::En, 3)
+                .is_empty()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "hlouis-spell-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("zzcustom.aff"), "").expect("write aff");
+        std::fs::write(dir.join("zzcustom.dic"), "1\nfoobarcustom\n").expect("write dic");
+
+        // Disabled skips loading without touching cache or directory.
+        assert!(!async_chk.sync_user_dir_if_needed(Some(&dir), false));
+        assert_eq!(async_chk.loaded_user_dir(), None);
+
+        // First enabled sync dispatches background load and caches path.
+        assert!(async_chk.sync_user_dir_if_needed(Some(&dir), true));
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker wakeup after LoadUserDir");
+        assert_eq!(async_chk.loaded_user_dir(), Some(dir.as_path()));
+
+        // Mutate disk directory without changing path: unchanged dir must skip redundant reload.
+        std::fs::write(dir.join("zzextra.aff"), "").expect("write extra aff");
+        std::fs::write(dir.join("zzextra.dic"), "1\nextratokenzzz\n").expect("write extra dic");
+        assert!(!async_chk.sync_user_dir_if_needed(Some(&dir), true));
+        let rev_before = async_chk.dict_rev();
+        async_chk.load_user_dir(&dir);
+        assert_eq!(
+            async_chk.dict_rev(),
+            rev_before,
+            "unchanged directory must not invalidate or reload"
+        );
+
+        let _ = async_chk.get_or_queue_ready(
+            1,
+            "foobarcustom",
+            &SpellLanguage::Custom("zzcustom".to_owned()),
+            0,
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("check after LoadUserDir");
+        assert!(async_chk.poll_results());
+        assert!(
+            async_chk
+                .get_or_queue(
+                    1,
+                    "foobarcustom",
+                    &SpellLanguage::Custom("zzcustom".to_owned()),
+                    0
+                )
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

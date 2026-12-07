@@ -83,6 +83,16 @@ pub struct WsolaTimeStretcher {
     prev_tail: Vec<f32>,
     has_prev: bool,
     ana_pos: f64,
+    out_seg_ring: [(usize, f64); 16],
+    out_seg_head: usize,
+    out_seg_len: usize,
+    last_src_advanced: f64,
+    // Pre-allocated Stage-1 search scratch for `ch >= 3` (zero heap allocations in `process`).
+    planar_prev: Vec<f32>,
+    planar_in: Vec<f32>,
+    prefix_e: Vec<f64>,
+    planar_prev_stride: usize,
+    planar_in_stride: usize,
 }
 
 impl WsolaTimeStretcher {
@@ -112,6 +122,24 @@ impl WsolaTimeStretcher {
         let in_cap_frames = 8 * win_frames + 4 * search_radius;
         let out_cap_frames = 4 * win_frames;
 
+        let max_n_steps = syn_hop.div_ceil(4);
+        let max_n_cand = (2 * search_radius) / 4 + 1;
+        let planar_in_stride = if ch >= 3 {
+            max_n_cand + max_n_steps + 16
+        } else {
+            0
+        };
+        let planar_prev_stride = if ch >= 3 { max_n_steps } else { 0 };
+        let (planar_prev, planar_in, prefix_e) = if ch >= 3 {
+            (
+                vec![0.0; ch * planar_prev_stride],
+                vec![0.0; ch * planar_in_stride],
+                vec![0.0; planar_in_stride + 1],
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+
         Self {
             sample_rate: sr,
             channels: ch,
@@ -130,7 +158,67 @@ impl WsolaTimeStretcher {
             prev_tail: vec![0.0; syn_hop * ch],
             has_prev: false,
             ana_pos: 0.0,
+            out_seg_ring: [(0, DEFAULT_PLAYBACK_SPEED); 16],
+            out_seg_head: 0,
+            out_seg_len: 0,
+            last_src_advanced: 0.0,
+            planar_prev,
+            planar_in,
+            prefix_e,
+            planar_prev_stride,
+            planar_in_stride,
         }
+    }
+
+    /// Exact fractional source frames represented by the output written during the most recent
+    /// [`AudioTimeStretcher::process`] call (accounting for hop-0 `1.0x` latency and buffered
+    /// speed segments).
+    #[inline]
+    #[must_use]
+    pub const fn last_src_advanced(&self) -> f64 {
+        self.last_src_advanced
+    }
+
+    #[inline]
+    fn push_out_segment(&mut self, frames: usize, rate: f64) {
+        if frames == 0 {
+            return;
+        }
+        if self.out_seg_len < self.out_seg_ring.len() {
+            let tail = (self.out_seg_head + self.out_seg_len) & 15;
+            self.out_seg_ring[tail] = (frames, rate);
+            self.out_seg_len += 1;
+        } else {
+            // Merge into last slot if ring somehow fills (cap is 8 hops <= 16 slots).
+            let last = (self.out_seg_head + self.out_seg_len - 1) & 15;
+            let (prev_f, prev_r) = self.out_seg_ring[last];
+            let total_f = prev_f + frames;
+            let weighted = (prev_f as f64 * prev_r + frames as f64 * rate) / (total_f as f64);
+            self.out_seg_ring[last] = (total_f, weighted);
+        }
+    }
+
+    #[inline]
+    fn consume_out_segments(&mut self, mut frames: usize) -> f64 {
+        let mut src_adv = 0.0_f64;
+        while frames > 0 && self.out_seg_len > 0 {
+            let head = self.out_seg_head;
+            let (seg_f, seg_r) = self.out_seg_ring[head];
+            if seg_f <= frames {
+                src_adv += (seg_f as f64) * seg_r;
+                frames -= seg_f;
+                self.out_seg_head = (head + 1) & 15;
+                self.out_seg_len -= 1;
+            } else {
+                src_adv += (frames as f64) * seg_r;
+                self.out_seg_ring[head].0 = seg_f - frames;
+                frames = 0;
+            }
+        }
+        if frames > 0 {
+            src_adv += (frames as f64) * self.speed;
+        }
+        src_adv
     }
 
     /// Upper bound on WSOLA algorithmic latency (`syn_hop`) across all non-1.0x speeds.
@@ -529,9 +617,238 @@ impl WsolaTimeStretcher {
         fine_best
     }
 
-    fn find_best_match(&self, lo: usize, hi: usize) -> usize {
+    fn pack_multichannel_stage1(&mut self, lo: usize, n_steps: usize, n_total: usize) {
+        let ch = self.channels;
+        let p_stride = self.planar_prev_stride;
+        for k in 0..n_steps {
+            let src = &self.prev_tail[k * 4 * ch..k * 4 * ch + ch];
+            for c in 0..ch {
+                self.planar_prev[c * p_stride + k] = src[c];
+            }
+        }
+        let in_stride = self.planar_in_stride;
+        self.prefix_e[0] = 0.0;
+        let mut acc_e = 0.0_f64;
+        let mut f_off = lo * ch;
+        for m in 0..n_total {
+            let src = &self.in_buf[f_off..f_off + ch];
+            let mut fe = 0.0_f64;
+            for c in 0..ch {
+                let v = src[c];
+                self.planar_in[c * in_stride + m] = v;
+                fe += f64::from(v) * f64::from(v);
+            }
+            acc_e += fe;
+            self.prefix_e[m + 1] = acc_e;
+            f_off += 4 * ch;
+        }
+    }
+
+    #[inline]
+    fn score_planar_window(
+        prefix_e: &[f64],
+        dot: f32,
+        cand_idx: usize,
+        n_steps: usize,
+        lo: usize,
+        best_score: &mut f32,
+        best_cand: &mut usize,
+    ) {
+        #[allow(clippy::cast_possible_truncation)]
+        let eng = ((prefix_e[cand_idx + n_steps] - prefix_e[cand_idx]) as f32).max(0.0) + 1e-12;
+        let s = (dot * dot.abs()) / eng;
+        if s > *best_score {
+            *best_score = s;
+            *best_cand = lo + cand_idx * 4;
+        }
+    }
+
+    fn find_best_match_multichannel(&mut self, lo: usize, hi: usize) -> usize {
+        let ch = self.channels;
+        let n_steps = self.syn_hop.div_ceil(4);
+        let num_cand = (hi - lo) / 4 + 1;
+        let n_total = num_cand + n_steps - 1;
+        let max_in_frame = lo + (n_total - 1) * 4;
+        if n_steps == 0
+            || n_steps > self.planar_prev_stride
+            || n_total > self.planar_in_stride
+            || max_in_frame >= self.in_buf.len() / ch
+        {
+            return self.find_best_match_scalar(lo, hi);
+        }
+
+        self.pack_multichannel_stage1(lo, n_steps, n_total);
+        let p_stride = self.planar_prev_stride;
+        let in_stride = self.planar_in_stride;
+        let mut best_cand = lo;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut j = 0usize;
+
+        while j + 16 <= num_cand {
+            let mut dot = [0.0f32; 16];
+            for c in 0..ch {
+                let p_row = &self.planar_prev[c * p_stride..c * p_stride + n_steps];
+                let in_row = &self.planar_in[c * in_stride..];
+                for (k, &a) in p_row.iter().enumerate() {
+                    let w = &in_row[j + k..j + k + 16];
+                    for lane in 0..16 {
+                        dot[lane] += a * w[lane];
+                    }
+                }
+            }
+            for (lane, &d) in dot.iter().enumerate() {
+                Self::score_planar_window(
+                    &self.prefix_e,
+                    d,
+                    j + lane,
+                    n_steps,
+                    lo,
+                    &mut best_score,
+                    &mut best_cand,
+                );
+            }
+            j += 16;
+        }
+
+        while j + 4 <= num_cand {
+            let mut dot = [0.0f32; 4];
+            for c in 0..ch {
+                let p_row = &self.planar_prev[c * p_stride..c * p_stride + n_steps];
+                let in_row = &self.planar_in[c * in_stride..];
+                for (k, &a) in p_row.iter().enumerate() {
+                    let w = &in_row[j + k..j + k + 4];
+                    for lane in 0..4 {
+                        dot[lane] += a * w[lane];
+                    }
+                }
+            }
+            for (lane, &d) in dot.iter().enumerate() {
+                Self::score_planar_window(
+                    &self.prefix_e,
+                    d,
+                    j + lane,
+                    n_steps,
+                    lo,
+                    &mut best_score,
+                    &mut best_cand,
+                );
+            }
+            j += 4;
+        }
+
+        while j < num_cand {
+            let mut dot = 0.0f32;
+            for c in 0..ch {
+                let p_row = &self.planar_prev[c * p_stride..c * p_stride + n_steps];
+                let in_row = &self.planar_in[c * in_stride..];
+                for (k, &a) in p_row.iter().enumerate() {
+                    dot += a * in_row[j + k];
+                }
+            }
+            Self::score_planar_window(
+                &self.prefix_e,
+                dot,
+                j,
+                n_steps,
+                lo,
+                &mut best_score,
+                &mut best_cand,
+            );
+            j += 1;
+        }
+
+        // Stage 2: fine refinement across the <= 8 candidates around `best_cand` (stride 2).
+        let refine_lo = best_cand.saturating_sub(3).max(lo);
+        let refine_hi = (best_cand + 3).min(hi);
+        self.find_best_fine_multichannel(refine_lo, refine_hi)
+    }
+
+    fn find_best_fine_multichannel(&self, refine_lo: usize, refine_hi: usize) -> usize {
+        const STRIDE_SAMPLES: usize = 2;
+        let ch = self.channels;
+        let count = refine_hi.saturating_sub(refine_lo) + 1;
+        if count == 0 || count > 8 {
+            return self.find_best_fine_scalar(refine_lo, refine_hi);
+        }
+        let n_steps = self.syn_hop.div_ceil(STRIDE_SAMPLES);
+        let step = STRIDE_SAMPLES * ch;
+        let in_start = refine_lo * ch;
+        let in_needed = n_steps.saturating_sub(1) * step + count * ch;
+        if in_start + in_needed > self.in_buf.len() {
+            return self.find_best_fine_scalar(refine_lo, refine_hi);
+        }
+
+        let prev = &self.prev_tail[..n_steps.saturating_sub(1) * step + ch];
+        let in_slice = &self.in_buf[in_start..in_start + in_needed];
+        let mut dot = [0.0f32; 8];
+        let mut eng = [1e-12f32; 8];
+        for k in 0..n_steps {
+            let p_base = k * step;
+            let in_base = k * step;
+            let a_frame = &prev[p_base..p_base + ch];
+            let w_block = &in_slice[in_base..in_base + count * ch];
+            for lane in 0..count {
+                let b_frame = &w_block[lane * ch..lane * ch + ch];
+                let mut d_lane = 0.0f32;
+                let mut e_lane = 0.0f32;
+                for c in 0..ch {
+                    let b = b_frame[c];
+                    d_lane += a_frame[c] * b;
+                    e_lane += b * b;
+                }
+                dot[lane] += d_lane;
+                eng[lane] += e_lane;
+            }
+        }
+
+        let mut fine_best = refine_lo;
+        let mut fine_score = f32::NEG_INFINITY;
+        for lane in 0..count {
+            let s = (dot[lane] * dot[lane].abs()) / eng[lane];
+            if s > fine_score {
+                fine_score = s;
+                fine_best = refine_lo + lane;
+            }
+        }
+        fine_best
+    }
+
+    fn find_best_fine_scalar(&self, refine_lo: usize, refine_hi: usize) -> usize {
+        let mut fine_best = refine_lo;
+        let mut fine_score = f32::NEG_INFINITY;
+        for cand in refine_lo..=refine_hi {
+            let s = self.similarity_score_monotonic(cand, 2);
+            if s > fine_score {
+                fine_score = s;
+                fine_best = cand;
+            }
+        }
+        fine_best
+    }
+
+    fn find_best_match_scalar(&self, lo: usize, hi: usize) -> usize {
+        let mut best_cand = lo;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut c = lo;
+        while c <= hi {
+            let s = self.similarity_score_monotonic(c, 4);
+            if s > best_score {
+                best_score = s;
+                best_cand = c;
+            }
+            c += 4;
+        }
+        let refine_lo = best_cand.saturating_sub(3).max(lo);
+        let refine_hi = (best_cand + 3).min(hi);
+        self.find_best_fine_scalar(refine_lo, refine_hi)
+    }
+
+    fn find_best_match(&mut self, lo: usize, hi: usize) -> usize {
         if lo >= hi {
             return lo;
+        }
+        if self.channels >= 3 {
+            return self.find_best_match_multichannel(lo, hi);
         }
         // Stage 1: coarse search (stride 4 frames, sample stride 4).
         let mut best_cand = lo;
@@ -573,16 +890,7 @@ impl WsolaTimeStretcher {
         if self.channels == 2 {
             return self.find_best_fine_stereo(refine_lo, refine_hi);
         }
-        let mut fine_best = best_cand;
-        let mut fine_score = f32::NEG_INFINITY;
-        for cand in refine_lo..=refine_hi {
-            let s = self.similarity_score_monotonic(cand, 2);
-            if s > fine_score {
-                fine_score = s;
-                fine_best = cand;
-            }
-        }
-        fine_best
+        self.find_best_fine_scalar(refine_lo, refine_hi)
     }
 
     /// Synthesizes one `syn_hop` block into `out_buf` if enough input frames are buffered.
@@ -606,6 +914,9 @@ impl WsolaTimeStretcher {
             self.prev_tail[..hop_samples]
                 .copy_from_slice(&self.in_buf[hop_samples..self.win_frames * ch]);
             self.out_write += self.syn_hop;
+            // Hop 0 copies raw 1:1 PCM (`in_buf[..syn_hop]`), so its effective source rate is 1.0x
+            // regardless of the configured target playback speed.
+            self.push_out_segment(self.syn_hop, DEFAULT_PLAYBACK_SPEED);
             self.has_prev = true;
             self.ana_pos = ana_hop;
             return true;
@@ -648,6 +959,7 @@ impl WsolaTimeStretcher {
         let tail_end = (best + self.win_frames) * ch;
         self.prev_tail[..self.syn_hop * ch].copy_from_slice(&self.in_buf[tail_start..tail_end]);
         self.out_write += self.syn_hop;
+        self.push_out_segment(self.syn_hop, self.speed);
         self.ana_pos += ana_hop;
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -688,6 +1000,7 @@ impl WsolaTimeStretcher {
                     .copy_from_slice(&self.out_buf[src_start..src_start + take * ch]);
                 self.out_read += take;
                 out_written += take;
+                self.last_src_advanced += self.consume_out_segments(take);
                 if out_written == total_out_frames {
                     break;
                 }
@@ -763,11 +1076,15 @@ impl AudioTimeStretcher for WsolaTimeStretcher {
         self.out_write = 0;
         self.has_prev = false;
         self.ana_pos = 0.0;
+        self.out_seg_head = 0;
+        self.out_seg_len = 0;
+        self.last_src_advanced = 0.0;
         self.prev_tail.fill(0.0);
     }
 
     #[inline]
     fn process(&mut self, input: &[f32], output: &mut [f32]) -> StretchOutcome {
+        self.last_src_advanced = 0.0;
         // Exact bit-identical 1.0x pass-through when no WSOLA history is buffered.
         if self.speed.to_bits() == DEFAULT_PLAYBACK_SPEED.to_bits()
             && self.out_read == self.out_write
@@ -790,6 +1107,7 @@ impl AudioTimeStretcher for WsolaTimeStretcher {
             if copy_len > 0 {
                 output[..copy_len].copy_from_slice(&input[..copy_len]);
             }
+            self.last_src_advanced = n as f64;
             return StretchOutcome {
                 input_frames_consumed: n,
                 output_frames_written: n,
@@ -1056,5 +1374,58 @@ mod tests {
                 "score must be strongly positive rather than tying at 0.0"
             );
         }
+    }
+
+    #[test]
+    fn multichannel_simd_search_matches_scalar_reference_at_192khz_8ch() {
+        const SR: u32 = 192_000;
+        const CH: usize = 8;
+
+        let mut s = WsolaTimeStretcher::new(SR, CH);
+        s.set_speed(2.0);
+        let lo = s.search_radius;
+        let hi = lo + 2 * s.search_radius;
+        let target_offset = lo + 37;
+        // Construct a unique-peak modulated chirp + harmonic signal so there is no exact
+        // periodic tie across search_radius, then verify Stage 1 + Stage 2 match scalar exactly.
+        let fill_aperiodic = |buf: &mut [f32], frames: usize, shift: usize| {
+            let sr = f64::from(SR);
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            for f in 0..frames {
+                let t = ((f + shift) as f64) / sr;
+                let carrier = (2.0 * std::f64::consts::PI * (310.0 * t + 6500.0 * t * t)).sin();
+                let mod_env = 0.6 + 0.4 * (2.0 * std::f64::consts::PI * 37.0 * t).cos();
+                for c in 0..CH {
+                    let v = (carrier * mod_env * (0.4 + 0.04 * (c as f64))).sin() * 0.5;
+                    buf[f * CH + c] = v as f32;
+                }
+            }
+        };
+        fill_aperiodic(&mut s.prev_tail, s.syn_hop, target_offset);
+        fill_aperiodic(&mut s.in_buf, s.in_cap_frames, 0);
+
+        let scalar_best = s.find_best_match_scalar(lo, hi);
+        let fast_best = s.find_best_match(lo, hi);
+        assert_eq!(scalar_best, target_offset);
+        assert_eq!(
+            fast_best, scalar_best,
+            "192kHz 8ch fast_best={fast_best} diverged from scalar_best={scalar_best}"
+        );
+        // Check hop-0 segment rate tracking emits exact 1.0x for hop 0 then 2.0x for hop 1.
+        s.reset();
+        let mut total_in = vec![0.0f32; SR as usize * CH / 2];
+        for (i, sample) in total_in.iter_mut().enumerate() {
+            let f = i / CH;
+            let c = i % CH;
+            *sample = ((f as f32) * 0.013 + (c as f32) * 0.1).sin() * 0.4;
+        }
+        let mut out = vec![0.0f32; s.syn_hop * CH];
+        let r0 = s.process(&total_in, &mut out);
+        assert_eq!(r0.output_frames_written, s.syn_hop);
+        assert!((s.last_src_advanced() - s.syn_hop as f64).abs() < 1e-6);
+
+        let r1 = s.process(&total_in[r0.input_frames_consumed * CH..], &mut out);
+        assert_eq!(r1.output_frames_written, s.syn_hop);
+        assert!((s.last_src_advanced() - (s.syn_hop as f64) * 2.0).abs() < 1e-6);
     }
 }

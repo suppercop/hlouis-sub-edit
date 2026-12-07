@@ -9,6 +9,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use audio_peaks::{PeakBucket, WaveformPyramid};
+use std::sync::atomic::{AtomicU64, Ordering};
 use timing_controller::{TimeRangeMs, VideoPositionMarker};
 
 /// Semantic colour roles for the audio display renderer (data only; themed by the UI).
@@ -232,12 +233,37 @@ impl AudioViewport {
     }
 
     #[inline]
-    fn safe_scroll_ms(&self) -> f64 {
+    #[must_use]
+    pub fn safe_scroll_ms(&self) -> f64 {
         if self.scroll_ms.is_finite() {
             self.scroll_ms
         } else {
             0.0
         }
+    }
+
+    /// Sub-millisecond fractional offset of `scroll_ms` in `[0.0, 1.0)` milliseconds.
+    #[inline]
+    #[must_use]
+    pub fn sub_ms_scroll_offset_ms(&self) -> f64 {
+        let s = self.safe_scroll_ms();
+        s - s.floor()
+    }
+
+    /// Sub-millisecond horizontal shift in CSS pixels (`(scroll_ms - floor(scroll_ms)) / ms_per_px`),
+    /// preserving sub-millisecond alignment between spectrum textures and markers when zoomed in.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn sub_ms_scroll_offset_px(&self) -> f32 {
+        (self.sub_ms_scroll_offset_ms() / self.safe_ms_per_px()) as f32
+    }
+
+    /// Exact fractional right edge of the visible viewport in milliseconds (`f64`).
+    #[inline]
+    #[must_use]
+    pub fn visible_end_ms_f64(&self) -> f64 {
+        self.safe_scroll_ms() + self.safe_width_px() * self.safe_ms_per_px()
     }
 
     #[inline]
@@ -362,13 +388,31 @@ impl AudioViewport {
     }
 }
 
+static NEXT_MARKER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn alloc_marker_generation() -> u64 {
+    NEXT_MARKER_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Pre-indexed sorted timeline markers (rebuilt only when script/keyframes change).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct TimelineMarkerIndex {
     /// Sorted keyframe timestamps in ms.
     pub keyframes_ms: Vec<i64>,
     /// Sorted unique line-boundary timestamps in ms (start & end of all lines).
     pub line_boundaries_ms: Vec<i64>,
+    generation: u64,
+}
+
+impl Default for TimelineMarkerIndex {
+    fn default() -> Self {
+        Self {
+            keyframes_ms: Vec::new(),
+            line_boundaries_ms: Vec::new(),
+            generation: alloc_marker_generation(),
+        }
+    }
 }
 
 /// Returns `true` if `slice` is already strictly ascending (`slice[i] < slice[i + 1]`).
@@ -426,7 +470,15 @@ impl TimelineMarkerIndex {
         Self {
             keyframes_ms,
             line_boundaries_ms,
+            generation: alloc_marker_generation(),
         }
+    }
+
+    /// Monotonic generation assigned at construction so layout/UI caches never suffer Vec-pointer ABA.
+    #[inline]
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Finds the nearest snap target in `keyframes_ms` and/or `line_boundaries_ms` within
@@ -1332,5 +1384,31 @@ mod tests {
             TimelineMarkerIndex::default().keyframe_index_for_ms(0),
             None
         );
+    }
+
+    #[test]
+    fn marker_index_generation_avoids_vec_pointer_aba() {
+        // Two rebuilt indices with identical length, first/last elements, and potentially reused
+        // Vec heap addresses (dropped `a` before allocating `b`) must have distinct generations.
+        let idx_a = TimelineMarkerIndex::new(vec![0, 5_000], vec![100, 1_000, 9_000]);
+        let gen_a = idx_a.generation();
+        assert!(gen_a > 0);
+        drop(idx_a);
+
+        let idx_b = TimelineMarkerIndex::new(vec![0, 5_000], vec![100, 2_500, 9_000]);
+        assert_ne!(idx_b.generation(), gen_a);
+        assert!(idx_b.generation() > gen_a);
+        assert_eq!(idx_b.clone().generation(), idx_b.generation());
+    }
+
+    #[test]
+    fn sub_ms_scroll_helpers_preserve_fractional_offset_at_high_zoom() {
+        let mut vp = AudioViewport::new(800.0, 200.0, 10_000);
+        vp.ms_per_px = 0.5;
+        vp.scroll_ms = 100.9;
+        assert!((vp.safe_scroll_ms() - 100.9).abs() < 1e-12);
+        assert!((vp.sub_ms_scroll_offset_ms() - 0.9).abs() < 1e-12);
+        assert!((vp.sub_ms_scroll_offset_px() - 1.8).abs() < 1e-5);
+        assert!((vp.visible_end_ms_f64() - 500.9).abs() < 1e-9);
     }
 }

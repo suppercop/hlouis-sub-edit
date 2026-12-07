@@ -614,13 +614,20 @@ impl PlaybackController {
         }
     }
 
-    /// Steps forward or backward by `delta` frames (typically `+1` or `-1`) and pauses.
+    /// Steps forward or backward by `delta` frames (typically `+1` or `-1`) and pauses so the
+    /// video clock stays synchronized with stopped audio.
     pub fn step_frame(&mut self, delta: i32) {
         self.pause();
         let next = i64::from(self.current_frame) + i64::from(delta);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let clamped = next.clamp(0, i64::from(self.total_frames.saturating_sub(1))) as u32;
         self.seek_frame(clamped);
+    }
+
+    /// Steps by `delta` frames while guaranteeing playback is paused, returning the resulting frame.
+    pub fn step_frame_paused(&mut self, delta: i32) -> u32 {
+        self.step_frame(delta);
+        self.current_frame
     }
 
     #[cold]
@@ -763,6 +770,23 @@ impl PlaybackController {
         } else {
             self.scrub_transition_cold(SCRUB_FRAME);
         }
+    }
+
+    /// Pauses active playback and queues a zero-allocation seekbar scrub to `frame`.
+    ///
+    /// Prevents audio restarts during interactive seekbar drags until playback is explicitly
+    /// resumed on drag end.
+    #[inline]
+    pub fn scrub_to_frame_paused(&mut self, frame: u32) {
+        self.pause();
+        self.scrub_to_frame(frame);
+    }
+
+    /// Pauses active playback and queues a coalesced scrub target by timestamp `time_ms`.
+    #[inline]
+    pub fn scrub_to_time_ms_paused(&mut self, time_ms: i64) {
+        self.pause();
+        self.scrub_to_time_ms(time_ms);
     }
 
     /// Queues a scrub-bar seek by timestamp `time_ms`, coalescing rapid events.
@@ -2007,5 +2031,47 @@ mod tests {
         pb.set_range_end_ms(900, &clock);
         assert!(!pb.is_playing());
         assert_eq!(pb.range_end_ms(), 1_000);
+    }
+
+    #[test]
+    fn wheel_step_and_paused_seekbar_scrub_keep_video_paused_and_clocks_in_sync() {
+        let tc = Timecodes::from_cfr(25, 1).unwrap();
+        let clock = FakeClock::new(1_000_000);
+        let mut pb = PlaybackController::new(tc, 250, vec![0], PlaybackConfig::default());
+        let mut q = [0u32; 4];
+
+        // Playing at frame 10 -> wheel step pauses video so it does not keep advancing silently.
+        pb.play(&clock);
+        clock.advance_ms(400);
+        let _ = pb.tick(&clock, &mut q);
+        assert!(pb.is_playing());
+        assert_eq!(pb.current_frame(), 10);
+
+        let stepped = pb.step_frame_paused(1);
+        assert_eq!(stepped, 11);
+        assert!(!pb.is_playing());
+        assert_eq!(pb.current_frame(), 11);
+        clock.advance_ms(2_000);
+        let idle_dec = pb.tick(&clock, &mut q);
+        assert_eq!(idle_dec.current_frame, 11);
+        assert!(!pb.is_playing());
+
+        // Resume playing, then drag seekbar across multiple ticks -> stays paused mid-drag,
+        // and resumes cleanly on drag end from the target frame without clock jump.
+        pb.play(&clock);
+        assert!(pb.is_playing());
+        for target in [40u32, 85, 120] {
+            pb.scrub_to_frame_paused(target);
+            assert!(!pb.is_playing());
+            clock.advance_ms(16);
+            let drag_dec = pb.tick(&clock, &mut q);
+            assert!(!pb.is_playing());
+            assert_eq!(drag_dec.current_frame, target);
+        }
+        pb.play(&clock);
+        assert!(pb.is_playing());
+        clock.advance_ms(80);
+        let resume_dec = pb.tick(&clock, &mut q);
+        assert_eq!(resume_dec.current_frame, 122);
     }
 }

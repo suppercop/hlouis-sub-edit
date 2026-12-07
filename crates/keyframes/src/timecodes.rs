@@ -492,7 +492,7 @@ impl Timecodes {
                 TimeType::Exact if idx < len => return timestamps_ms[idx],
                 TimeType::Start => {
                     if idx == 0 {
-                        return 0;
+                        return timestamps_ms[0].min(0);
                     }
                     if idx < len {
                         return i64::midpoint(timestamps_ms[idx - 1], timestamps_ms[idx]);
@@ -603,6 +603,16 @@ impl Timecodes {
         match *self {
             Self::Cfr { fast, .. } => fast,
             Self::Vfr { .. } => None,
+        }
+    }
+
+    /// Returns the number of listed frames when this is a VFR timecode table, or `None` for CFR.
+    #[inline]
+    #[must_use]
+    pub fn vfr_len(&self) -> Option<usize> {
+        match self {
+            Self::Vfr { timestamps_ms, .. } => Some(timestamps_ms.len()),
+            Self::Cfr { .. } => None,
         }
     }
 
@@ -1009,6 +1019,11 @@ fn validate_vfr_timestamps(timestamps_ms: &[i64]) -> Result<(), KeyframeError> {
     if !timestamps_ms.windows(2).all(|w| w[0] <= w[1]) {
         return Err(KeyframeError::InvalidTimecodes(
             "VFR timecodes must be monotonically non-decreasing".to_owned(),
+        ));
+    }
+    if timestamps_ms.len() > 1 && timestamps_ms[0] == timestamps_ms[timestamps_ms.len() - 1] {
+        return Err(KeyframeError::InvalidTimecodes(
+            "VFR timecodes cannot all be equal".to_owned(),
         ));
     }
     let _ = timestamps_ms[timestamps_ms.len() - 1]
@@ -1698,5 +1713,36 @@ mod tests {
                 assert_eq!(tc.time_ms_to_frame(t, TimeType::End) as usize, ref_end);
             }
         }
+    }
+
+    #[test]
+    fn vfr_len_reports_table_length_and_write_v2_zero_saves_1000_frames() {
+        let cfr = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        assert_eq!(cfr.vfr_len(), None);
+
+        let pts: Vec<i64> = (0..1_000i64).map(|f| (f * 1_001 + 12) / 24).collect();
+        let vfr = Timecodes::from_vfr_ms(pts).expect("vfr");
+        assert_eq!(vfr.vfr_len(), Some(1_000));
+
+        // Caller with no video (`frame_count == 0`) uses `tc.vfr_len().unwrap_or(1)` (or passes 0)
+        // and must preserve all 1,000 VFR entries instead of truncating to 1 line.
+        let saved = vfr.write_v2(vfr.vfr_len().unwrap_or(1));
+        let data_lines = saved.lines().filter(|l| !l.starts_with('#')).count();
+        assert_eq!(data_lines, 1_000);
+        assert_eq!(vfr.write_v2(0), saved);
+    }
+
+    #[test]
+    fn vfr_rejects_constant_arrays_and_handles_negative_frame_zero_pts() {
+        assert!(Timecodes::from_vfr_ms(vec![0, 0, 0]).is_err());
+        assert!(Timecodes::from_vfr_ms(vec![42, 42]).is_err());
+        assert!(parse_timecodes("# timecode format v2\n0\n0\n0\n").is_err());
+
+        let neg_vfr = Timecodes::from_vfr_ms(vec![-100, -50, 0, 42]).expect("neg vfr");
+        let start0 = neg_vfr.frame_to_time_ms(0, TimeType::Start);
+        let exact0 = neg_vfr.frame_to_time_ms(0, TimeType::Exact);
+        let end0 = neg_vfr.frame_to_time_ms(0, TimeType::End);
+        assert_eq!(start0, -100);
+        assert!(start0 <= exact0 && exact0 <= end0);
     }
 }

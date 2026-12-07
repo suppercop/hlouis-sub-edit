@@ -5,8 +5,101 @@
 //! Uses 65,536-frame blocks (256 KiB for 48 kHz stereo `i16`) so metadata overhead is < 0.05% of
 //! cached audio, hot 100 ms reads take ~1–3 µs, and memory fill exceeds 1 GB/s.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod ffi {
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    #[cfg(test)]
+    const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0200;
+
+    #[cfg(test)]
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ByHandleFileInformation {
+        dwFileAttributes: u32,
+        ftCreationTime: [u32; 2],
+        ftLastAccessTime: [u32; 2],
+        ftLastWriteTime: [u32; 2],
+        dwVolumeSerialNumber: u32,
+        nFileSizeHigh: u32,
+        nFileSizeLow: u32,
+        nNumberOfLinks: u32,
+        nFileIndexHigh: u32,
+        nFileIndexLow: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut core::ffi::c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *mut core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+
+        #[cfg(test)]
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+
+    /// Marks the open spill file sparse (`FSCTL_SET_SPARSE`) so random EOF writes do not
+    /// zero-fill multi-gigabyte holes on NTFS.
+    pub fn try_mark_sparse(file: &File) -> bool {
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `file.as_raw_handle()` is an open valid file handle for the duration of this
+        // synchronous `FSCTL_SET_SPARSE` call; input/output buffers are null with zero lengths and
+        // `bytes_returned` is valid initialized stack memory.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                0,
+                &raw mut bytes_returned,
+                core::ptr::null_mut(),
+            )
+        };
+        ok != 0
+    }
+
+    #[cfg(test)]
+    pub fn is_sparse(file: &File) -> Option<bool> {
+        let mut info = ByHandleFileInformation {
+            dwFileAttributes: 0,
+            ftCreationTime: [0; 2],
+            ftLastAccessTime: [0; 2],
+            ftLastWriteTime: [0; 2],
+            dwVolumeSerialNumber: 0,
+            nFileSizeHigh: 0,
+            nFileSizeLow: 0,
+            nNumberOfLinks: 0,
+            nFileIndexHigh: 0,
+            nFileIndexLow: 0,
+        };
+        // SAFETY: `file.as_raw_handle()` is a valid open file handle and `info` is an
+        // initialized `BY_HANDLE_FILE_INFORMATION` struct with matching layout.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
+        if ok != 0 {
+            Some((info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0)
+        } else {
+            None
+        }
+    }
+}
 
 use std::fs::File;
 #[cfg(not(unix))]
@@ -26,6 +119,9 @@ pub use priority::{
 
 /// Default frames per cache block (`65_536` frames ≈ 1.365 s at 48 kHz; 256 KiB stereo `i16`).
 pub const DEFAULT_BLOCK_FRAMES: usize = 65_536;
+
+/// Default upper bound on disk spill bytes (`1 GiB`) to prevent multi-gigabyte `%TEMP%` exhaustion.
+pub const DEFAULT_MAX_SPILL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Errors returned by `audio-cache`.
 #[derive(Debug, Error)]
@@ -194,8 +290,9 @@ impl<S: PcmSample> BlockSlot<S> {
 struct SpillStore {
     file: Option<File>,
     read_scratch: Vec<u8>,
-    #[cfg(test)]
     on_io: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    fail_spill_write: bool,
 }
 
 enum BudgetOutcome<S> {
@@ -210,6 +307,7 @@ struct CacheInner<S: PcmSample> {
     sequential_frontier_block: usize,
     revision_clock: u64,
     ram_bytes: usize,
+    spilled_bytes: u64,
     has_spill_file: bool,
     spilling_count: usize,
     io_scratch: Vec<u8>,
@@ -361,6 +459,9 @@ pub struct AudioCache<S: PcmSample> {
     block_bytes: usize,
     inner: RwLock<CacheInner<S>>,
     spill: Mutex<SpillStore>,
+    max_spill_bytes: AtomicU64,
+    spilled_bytes: AtomicU64,
+    spill_disabled: AtomicBool,
     config: AudioCacheConfig,
 }
 
@@ -429,6 +530,7 @@ impl<S: PcmSample> AudioCache<S> {
                 sequential_frontier_block: 0,
                 revision_clock: 1,
                 ram_bytes: 0,
+                spilled_bytes: 0,
                 has_spill_file: false,
                 spilling_count: 0,
                 io_scratch: Vec::new(),
@@ -439,11 +541,56 @@ impl<S: PcmSample> AudioCache<S> {
             spill: Mutex::new(SpillStore {
                 file: None,
                 read_scratch: Vec::new(),
-                #[cfg(test)]
                 on_io: None,
+                #[cfg(test)]
+                fail_spill_write: false,
             }),
+            max_spill_bytes: AtomicU64::new(DEFAULT_MAX_SPILL_BYTES),
+            spilled_bytes: AtomicU64::new(0),
+            spill_disabled: AtomicBool::new(false),
             config,
         })
+    }
+
+    /// Configures the maximum byte cap for disk spill before evictions fall back to RAM-only.
+    pub fn set_max_spill_bytes(&self, max_bytes: u64) {
+        self.max_spill_bytes.store(max_bytes, Ordering::Release);
+    }
+
+    /// Configured maximum byte cap for disk spill.
+    #[inline]
+    #[must_use]
+    pub fn max_spill_bytes(&self) -> u64 {
+        self.max_spill_bytes.load(Ordering::Acquire)
+    }
+
+    /// Total bytes currently stored in the disk spill file.
+    #[inline]
+    #[must_use]
+    pub fn spilled_bytes(&self) -> u64 {
+        self.spilled_bytes.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if disk spilling was disabled due to an I/O / disk-full error.
+    #[inline]
+    #[must_use]
+    pub fn spill_disabled(&self) -> bool {
+        self.spill_disabled.load(Ordering::Acquire)
+    }
+
+    /// Installs an observer invoked whenever disk spill read/write I/O runs (testing/diagnostics).
+    #[doc(hidden)]
+    pub fn set_spill_io_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut spill) = self.spill.lock() {
+            spill.on_io = hook;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_spill_write_for_test(&self, fail: bool) {
+        if let Ok(mut spill) = self.spill.lock() {
+            spill.fail_spill_write = fail;
+        }
     }
 
     #[inline(always)]
@@ -744,7 +891,16 @@ impl<S: PcmSample> AudioCache<S> {
                 }
                 return BudgetOutcome::Ready(last_evicted);
             };
-            if self.config.spill_dir.is_some() && !inner.slots[v_idx].on_disk {
+            let v_bytes = inner.slots[v_idx]
+                .data
+                .as_ref()
+                .map_or(0, |d| (d.len() * S::BYTES) as u64);
+            let max_spill = self.max_spill_bytes.load(Ordering::Acquire);
+            let can_spill = self.config.spill_dir.is_some()
+                && !self.spill_disabled.load(Ordering::Acquire)
+                && !inner.slots[v_idx].on_disk
+                && inner.spilled_bytes.saturating_add(v_bytes) <= max_spill;
+            if can_spill {
                 let mut scratch = std::mem::take(&mut inner.io_scratch);
                 if let Some(ref data) = inner.slots[v_idx].data {
                     S::write_le_bytes(data, &mut scratch);
@@ -768,10 +924,10 @@ impl<S: PcmSample> AudioCache<S> {
         let bytes_len = data.len() * S::BYTES;
         inner.ram_bytes = inner.ram_bytes.saturating_sub(bytes_len);
 
-        if !inner.has_spill_file {
-            // RAM-only cache: once evicted, the block's PCM is gone and must be marked Empty.
-            // Lower sequential_frontier before clearing state so lock-free `has_range` never
-            // observes a stale frontier for an evicted block.
+        if !inner.slots[idx].on_disk {
+            // Block has no backing spill on disk (RAM-only cache, spill cap reached, or disk-full
+            // fallback): once evicted, PCM is gone and must be marked Empty. Lower sequential_frontier
+            // before clearing state so lock-free `has_range` never sees a stale frontier.
             if idx <= inner.sequential_frontier_block {
                 inner.sequential_frontier_block = idx;
                 let bf = self.config.block_frames as u64;
@@ -795,16 +951,26 @@ impl<S: PcmSample> AudioCache<S> {
             .spill
             .lock()
             .map_err(|_| AudioCacheError::LockPoisoned)?;
-        #[cfg(test)]
         if let Some(ref hook) = spill.on_io {
             hook();
+        }
+        #[cfg(test)]
+        if spill.fail_spill_write {
+            return Err(AudioCacheError::Io(std::io::Error::from(
+                std::io::ErrorKind::StorageFull,
+            )));
         }
         if spill.file.is_none()
             && let Some(ref dir) = self.config.spill_dir
         {
             std::fs::create_dir_all(dir)?;
             // Windows closes this delete-on-close file even after forced termination.
-            spill.file = Some(tempfile::tempfile_in(dir)?);
+            let file = tempfile::tempfile_in(dir)?;
+            #[cfg(windows)]
+            {
+                let _ = ffi::try_mark_sparse(&file);
+            }
+            spill.file = Some(file);
         }
         if let Some(ref mut file) = spill.file {
             #[cfg(unix)]
@@ -835,7 +1001,6 @@ impl<S: PcmSample> AudioCache<S> {
             .spill
             .lock()
             .map_err(|_| AudioCacheError::LockPoisoned)?;
-        #[cfg(test)]
         if let Some(ref hook) = spill.on_io {
             hook();
         }
@@ -892,8 +1057,17 @@ impl<S: PcmSample> AudioCache<S> {
             active: true,
         };
         // Perform all disk spill I/O without holding `self.inner`.
+        // On disk-full or I/O error, degrade cleanly to RAM eviction (`BlockState::Empty`) instead
+        // of aborting background decode.
         let written_bytes = bytes.len();
-        self.write_spill_bytes(v_idx, &bytes)?;
+        let spill_ok = match self.write_spill_bytes(v_idx, &bytes) {
+            Ok(()) => true,
+            Err(AudioCacheError::LockPoisoned) => return Err(AudioCacheError::LockPoisoned),
+            Err(_) => {
+                self.spill_disabled.store(true, Ordering::Release);
+                false
+            }
+        };
 
         let mut evicted: Option<Box<[S]>> = None;
         {
@@ -908,9 +1082,18 @@ impl<S: PcmSample> AudioCache<S> {
             if v_idx < inner.slots.len() {
                 inner.set_spilling(v_idx, false);
                 if inner.slots[v_idx].revision == v_rev {
-                    inner.has_spill_file = true;
-                    inner.slots[v_idx].on_disk = true;
-                    inner.slots[v_idx].spilled_bytes = written_bytes;
+                    if spill_ok {
+                        inner.has_spill_file = true;
+                        inner.slots[v_idx].on_disk = true;
+                        inner.slots[v_idx].spilled_bytes = written_bytes;
+                        inner.spilled_bytes =
+                            inner.spilled_bytes.saturating_add(written_bytes as u64);
+                        self.spilled_bytes
+                            .store(inner.spilled_bytes, Ordering::Release);
+                    } else {
+                        inner.slots[v_idx].on_disk = false;
+                        inner.slots[v_idx].spilled_bytes = 0;
+                    }
                     evicted = self.finish_evict_slot(&mut inner, v_idx);
                 }
             }
@@ -968,6 +1151,13 @@ impl<S: PcmSample> AudioCache<S> {
         let replaced_old = slot.data.replace(samples);
         // Invalidate any previously spilled bytes for this slot so newer Exact data cannot be
         // overwritten by a stale Provisional spill on reload.
+        if slot.on_disk && slot.spilled_bytes > 0 {
+            inner.spilled_bytes = inner
+                .spilled_bytes
+                .saturating_sub(slot.spilled_bytes as u64);
+            self.spilled_bytes
+                .store(inner.spilled_bytes, Ordering::Release);
+        }
         slot.on_disk = false;
         slot.spilled_bytes = 0;
         slot.state = state;
@@ -1516,7 +1706,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let handle = spawn_background_fill(
             Arc::clone(&cache),
-            |b_idx| {
+            move |b_idx| {
                 if b_idx >= 3 {
                     return Ok(None);
                 }
@@ -1883,7 +2073,7 @@ mod tests {
         let saw_progress_cb = Arc::clone(&saw_progress);
         let handle = spawn_background_fill(
             Arc::clone(&cache),
-            |b_idx| {
+            move |b_idx| {
                 if b_idx >= 1 {
                     return Ok(None);
                 }
@@ -2182,7 +2372,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let handle = spawn_background_fill(
             Arc::clone(&cache),
-            |b_idx| {
+            move |b_idx| {
                 if b_idx < 4 {
                     let s = i16::try_from(b_idx + 1).expect("sample");
                     Ok(Some(vec![s; 1_024].into_boxed_slice()))
@@ -2207,7 +2397,7 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let handle = spawn_background_fill(
             Arc::clone(&cache),
-            |b_idx| {
+            move |b_idx| {
                 if b_idx < 3 {
                     let s = i16::try_from((b_idx + 1) * 11).expect("sample");
                     Ok(Some(vec![s; 256].into_boxed_slice()))
@@ -2274,5 +2464,95 @@ mod tests {
         assert_eq!(cache.read_frames(0, &mut out).expect("reload b0"), 8);
         assert_eq!(out, [10i16; 8]);
         assert!(io_calls.load(Ordering::Acquire) >= 2);
+    }
+
+    #[test]
+    fn spill_disk_full_and_cap_degrade_gracefully_without_aborting_decode() {
+        let dir = tempdir().expect("tmp");
+        let bf = 64usize;
+        let mut cfg = AudioCacheConfig::new(48_000, 1, (bf * 8) as u64, bf * 2 * 2);
+        cfg.block_frames = bf;
+        cfg.spill_dir = Some(dir.path().to_path_buf());
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+
+        // 1. Spill cap: allow at most 1 block (128 bytes) on disk.
+        cache.set_max_spill_bytes((bf * 2) as u64);
+        cache
+            .put_block(0, vec![10i16; bf].into_boxed_slice())
+            .expect("b0");
+        cache
+            .put_block(1, vec![20i16; bf].into_boxed_slice())
+            .expect("b1");
+        cache
+            .put_block(2, vec![30i16; bf].into_boxed_slice())
+            .expect("b2");
+        assert!(cache.spilled_bytes() <= (bf * 2) as u64);
+        assert!(cache.ram_bytes().expect("ram") <= bf * 2 * 2);
+
+        // 2. Simulate disk full when inserting blocks 3..6 via background fill:
+        //    must NEVER return Err or abort decoding; remaining blocks decode and read back cleanly.
+        cache.set_fail_spill_write_for_test(true);
+        cache.set_max_spill_bytes(u64::MAX);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = spawn_background_fill(
+            Arc::clone(&cache),
+            move |b_idx| {
+                if b_idx < 6 {
+                    Ok(Some(
+                        vec![i16::try_from((b_idx + 1) * 10).unwrap(); bf].into_boxed_slice(),
+                    ))
+                } else {
+                    Ok(None)
+                }
+            },
+            cancel,
+            |_, _| {},
+        );
+        handle
+            .join()
+            .expect("join")
+            .expect("decode must not abort on disk full");
+        assert!(cache.spill_disabled());
+        assert!(cache.ram_bytes().expect("ram") <= bf * 2 * 2);
+
+        // Most recently decoded tail blocks remain readable in RAM while evicted unspilled blocks
+        // were cleanly downgraded to BlockState::Empty (re-decodable on demand).
+        let mut out = [0i16; 8];
+        assert_eq!(
+            cache
+                .read_frames((bf * 5) as u64, &mut out)
+                .expect("read tail"),
+            8
+        );
+        assert_eq!(out, [60i16; 8]);
+        assert!(!cache.has_range(bf as u64, bf).expect("has_range"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spill_file_marks_sparse_attribute_on_ntfs() {
+        let dir = tempdir().expect("tmp");
+        let bf = 64usize;
+        // Simulate sparse seek/evict far at block 10,000 (without creating giant physical allocation).
+        let mut cfg = AudioCacheConfig::new(48_000, 1, (bf * 10_002) as u64, bf * 2);
+        cfg.block_frames = bf;
+        cfg.spill_dir = Some(dir.path().to_path_buf());
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+
+        cache
+            .put_block(10_000, vec![77i16; bf].into_boxed_slice())
+            .expect("sparse eof block");
+        cache
+            .put_block(10_001, vec![88i16; bf].into_boxed_slice())
+            .expect("trigger spill of block 10_000");
+
+        let spill = cache.spill.lock().expect("spill");
+        let file = spill.file.as_ref().expect("spill file created");
+        if let Some(is_sparse) = crate::ffi::is_sparse(file) {
+            assert!(
+                is_sparse,
+                "spill file should have FILE_ATTRIBUTE_SPARSE_FILE"
+            );
+        }
     }
 }

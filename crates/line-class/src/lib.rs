@@ -12,7 +12,7 @@ pub use ass_core::line_class_meta::{
     write_style_class_overrides,
 };
 use ass_core::{AssEvent, ScriptFile};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Classification assigned to each subtitle event line (1 byte per line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -367,13 +367,116 @@ fn resolve_row_class(intrinsic: IntrinsicClass, stats: &StyleStats) -> LineClass
     LineClass::Dialogue
 }
 
+/// Open-addressed ASCII case-insensitive style name -> `StyleStats` index table.
+///
+/// Lookup performs zero heap allocations so incremental edits stay allocation-free.
+#[derive(Debug, Clone, Default)]
+struct StyleLookup {
+    entries: Vec<(u64, String, u32)>,
+    slots: Vec<u32>,
+}
+
+impl StyleLookup {
+    const EMPTY: u32 = u32::MAX;
+
+    #[inline]
+    fn hash_ascii_ci(key: &str) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for &b in key.as_bytes() {
+            h ^= u64::from(b.to_ascii_lowercase());
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        let slots_len = cap.saturating_mul(2).next_power_of_two().max(16);
+        Self {
+            entries: Vec::with_capacity(cap),
+            slots: vec![Self::EMPTY; slots_len],
+        }
+    }
+
+    #[inline]
+    fn slot_index(hash: u64, mask: usize) -> usize {
+        usize::try_from(hash & (mask as u64)).unwrap_or(0)
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let hash = Self::hash_ascii_ci(key);
+        let mut idx = Self::slot_index(hash, mask);
+        for _ in 0..self.slots.len() {
+            let slot = self.slots[idx];
+            if slot == Self::EMPTY {
+                return None;
+            }
+            let (entry_hash, ref name, id) = self.entries[slot as usize];
+            if entry_hash == hash && name.eq_ignore_ascii_case(key) {
+                return Some(id);
+            }
+            idx = (idx + 1) & mask;
+        }
+        None
+    }
+
+    fn rehash(&mut self, new_len: usize) {
+        let target_len = new_len.next_power_of_two().max(16);
+        self.slots.clear();
+        self.slots.resize(target_len, Self::EMPTY);
+        let mask = target_len - 1;
+        for (entry_idx, (hash, _, _)) in self.entries.iter().enumerate() {
+            let mut idx = Self::slot_index(*hash, mask);
+            while self.slots[idx] != Self::EMPTY {
+                idx = (idx + 1) & mask;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.slots[idx] = entry_idx as u32;
+            }
+        }
+    }
+
+    fn insert(&mut self, key: String, id: u32) {
+        if self.slots.is_empty() {
+            self.rehash(16);
+        } else if (self.entries.len() + 1) * 2 > self.slots.len() {
+            let next_cap = self.slots.len() * 2;
+            self.rehash(next_cap);
+        }
+        let hash = Self::hash_ascii_ci(&key);
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::slot_index(hash, mask);
+        loop {
+            let slot = self.slots[idx];
+            if slot == Self::EMPTY {
+                #[allow(clippy::cast_possible_truncation)]
+                let entry_idx = self.entries.len() as u32;
+                self.entries.push((hash, key, id));
+                self.slots[idx] = entry_idx;
+                return;
+            }
+            let entry = &mut self.entries[slot as usize];
+            if entry.0 == hash && entry.1.eq_ignore_ascii_case(&key) {
+                entry.2 = id;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
 struct ClassifiedCore {
     classes: Vec<LineClass>,
     intrinsics: Vec<IntrinsicClass>,
     row_style_ids: Vec<u32>,
     row_times: Vec<(u32, u32)>,
     styles: Vec<StyleStats>,
-    style_lookup: HashMap<String, u32>,
+    style_lookup: StyleLookup,
     has_translation_candidates: bool,
     karaoke_count: usize,
 }
@@ -389,14 +492,20 @@ fn classify_script_core(script: &ScriptFile) -> ClassifiedCore {
     let mut intrinsics = Vec::with_capacity(n);
     let mut row_style_ids = Vec::with_capacity(n);
     let mut styles: Vec<StyleStats> = Vec::with_capacity(16);
-    let mut style_lookup: HashMap<String, u32> = HashMap::with_capacity(16);
+    let mut style_lookup = StyleLookup::with_capacity(16);
     let mut row_times: Vec<(u32, u32)> = Vec::with_capacity(n);
 
     for (name, &ov) in &overrides {
-        #[allow(clippy::cast_possible_truncation)]
-        let id = styles.len() as u32;
-        style_lookup.insert(name.clone(), id);
-        styles.push(StyleStats::new(name, ov));
+        if let Some(existing_id) = style_lookup.get(name) {
+            let st = &mut styles[existing_id as usize];
+            st.override_mode = ov;
+            st.is_karaoke_style = st.compute_is_karaoke_style();
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let id = styles.len() as u32;
+            style_lookup.insert(name.clone(), id);
+            styles.push(StyleStats::new(name, ov));
+        }
     }
 
     let mut last_style_id: Option<u32> = None;
@@ -405,22 +514,18 @@ fn classify_script_core(script: &ScriptFile) -> ClassifiedCore {
     for ev in script.events() {
         let style_str = ev.style();
         let sid = if let Some(prev_id) = last_style_id
-            && last_style_name == style_str
+            && last_style_name.eq_ignore_ascii_case(style_str)
         {
             prev_id
-        } else if let Some(&existing) = style_lookup.get(style_str) {
+        } else if let Some(existing) = style_lookup.get(style_str) {
             last_style_id = Some(existing);
             last_style_name = style_str;
             existing
         } else {
             #[allow(clippy::cast_possible_truncation)]
             let new_id = styles.len() as u32;
-            let ov = overrides
-                .get(style_str)
-                .copied()
-                .unwrap_or(StyleClassOverride::Auto);
             style_lookup.insert(style_str.to_owned(), new_id);
-            styles.push(StyleStats::new(style_str, ov));
+            styles.push(StyleStats::new(style_str, StyleClassOverride::Auto));
             last_style_id = Some(new_id);
             last_style_name = style_str;
             new_id
@@ -568,7 +673,7 @@ pub struct LineClassIndex {
     row_style_ids: Vec<u32>,
     row_times: Vec<(u32, u32)>,
     styles: Vec<StyleStats>,
-    style_lookup: HashMap<String, u32>,
+    style_lookup: StyleLookup,
     dialogue_rows: Vec<usize>,
     karaoke_rows: Vec<usize>,
     has_translation_candidates: bool,
@@ -672,7 +777,7 @@ impl LineClassIndex {
     pub fn style_override(&self, style: &str) -> StyleClassOverride {
         self.style_lookup
             .get(style)
-            .map_or(StyleClassOverride::Auto, |&id| {
+            .map_or(StyleClassOverride::Auto, |id| {
                 self.styles[id as usize].override_mode
             })
     }
@@ -734,7 +839,7 @@ impl LineClassIndex {
         let new_intrinsic = classify_intrinsic_fields(effect, text);
 
         // Steady-state fast path: same known style, same intrinsic class, unchanged timing.
-        if let Some(&existing_sid) = self.style_lookup.get(style)
+        if let Some(existing_sid) = self.style_lookup.get(style)
             && existing_sid == old_sid
             && new_intrinsic == old_intrinsic
         {
@@ -759,7 +864,7 @@ impl LineClassIndex {
         let old_kara_timed = is_karaoke_timed_row(old_intrinsic, &self.styles[old_sid as usize]);
 
         let mut added_new_family_style = false;
-        let new_sid = if let Some(&id) = self.style_lookup.get(style) {
+        let new_sid = if let Some(id) = self.style_lookup.get(style) {
             id
         } else {
             #[allow(clippy::cast_possible_truncation)]
@@ -876,7 +981,7 @@ impl LineClassIndex {
         let pos = row.min(self.classes.len());
         let style_str = ev.style();
         let mut added_new_family_style = false;
-        let sid = if let Some(&id) = self.style_lookup.get(style_str) {
+        let sid = if let Some(id) = self.style_lookup.get(style_str) {
             id
         } else {
             #[allow(clippy::cast_possible_truncation)]
@@ -976,7 +1081,7 @@ impl LineClassIndex {
 
     /// Applies a manual style override in memory and updates affected rows and filter lists.
     pub fn set_style_override(&mut self, style: &str, mode: StyleClassOverride) {
-        let Some(&sid) = self.style_lookup.get(style) else {
+        let Some(sid) = self.style_lookup.get(style) else {
             #[allow(clippy::cast_possible_truncation)]
             let id = self.styles.len() as u32;
             self.style_lookup.insert(style.to_owned(), id);
@@ -1495,5 +1600,42 @@ mod tests {
         idx.update_line(1, &moved_tl);
         assert_eq!(idx.class_of(1), Some(LineClass::Dialogue));
         assert_equiv(&idx, &script);
+    }
+
+    #[test]
+    fn ascii_case_insensitive_style_lookup_unifies_styles_and_overrides() {
+        let raw = "[Script Info]\nTitle: Test\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,OP-Romaji,,0,0,0,,{\\k20}a\nDialogue: 0,0:00:02.00,0:00:03.00,OP-Romaji,,0,0,0,,{\\k20}b\nDialogue: 0,0:00:04.00,0:00:06.00,op-romaji,,0,0,0,,plain line in same style\nDialogue: 0,0:00:01.00,0:00:06.00,op-tl,,0,0,0,,trans line\n";
+        let script = parse_ass(raw).value;
+        let mut idx = LineClassIndex::from_script(&script);
+
+        // Both casing variants share majority rule -> op-romaji plain line classifies as Karaoke,
+        // and op-tl pairs with them as KaraokeTranslation.
+        assert_eq!(idx.class_of(0), Some(LineClass::Karaoke));
+        assert_eq!(idx.class_of(1), Some(LineClass::Karaoke));
+        assert_eq!(idx.class_of(2), Some(LineClass::Karaoke));
+        assert_eq!(idx.class_of(3), Some(LineClass::KaraokeTranslation));
+
+        // Toggling override using lowercase matches the existing OP-Romaji bucket.
+        idx.set_style_override("op-romaji", StyleClassOverride::Dialogue);
+        assert_eq!(
+            idx.style_override("OP-ROMAJI"),
+            StyleClassOverride::Dialogue
+        );
+        assert_eq!(idx.class_of(2), Some(LineClass::Dialogue));
+        assert_eq!(idx.class_of(3), Some(LineClass::Dialogue));
+
+        // Updating a row with differently cased style keeps classifying cleanly without splitting styles.
+        let edited = make_ev(
+            EventKind::Dialogue,
+            400,
+            600,
+            "OP-ROMAJI",
+            "",
+            r"{\k30}edited",
+        );
+        idx.update_line(2, &edited);
+        idx.set_style_override("OP-Romaji", StyleClassOverride::Auto);
+        assert_eq!(idx.class_of(2), Some(LineClass::Karaoke));
+        assert_eq!(idx.class_of(3), Some(LineClass::KaraokeTranslation));
     }
 }

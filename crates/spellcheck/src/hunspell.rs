@@ -313,6 +313,7 @@ impl HunspellDict {
             let Some(first) = stem.chars().next() else {
                 continue;
             };
+            let first_lower = first.to_lowercase().next().unwrap_or(first);
             let char_len = if stem.is_ascii() {
                 stem.len()
             } else {
@@ -320,7 +321,7 @@ impl HunspellDict {
             };
             if char_len <= MAX_SUGGEST_STEM_LEN {
                 #[allow(clippy::cast_possible_truncation)]
-                let key = (first, char_len as u8);
+                let key = (first_lower, char_len as u8);
                 stems_by_first_len
                     .entry(key)
                     .or_default()
@@ -446,6 +447,24 @@ impl HunspellDict {
             }
         }
         false
+    }
+
+    #[inline]
+    fn is_suggestable_stem(&self, word: &str) -> bool {
+        let Some(flags) = self.stems.get(word) else {
+            return false;
+        };
+        if let Some(oic) = self.onlyincompound_flag
+            && flags.contains(oic)
+        {
+            return false;
+        }
+        if let Some(ns) = self.nosuggest_flag
+            && flags.contains(ns)
+        {
+            return false;
+        }
+        true
     }
 
     #[inline]
@@ -861,20 +880,44 @@ impl HunspellDict {
 
         let mut seen: HashSet<String> = HashSet::with_capacity(max_suggestions * 2);
         let mut out: Vec<String> = Vec::with_capacity(max_suggestions);
+        let mut title_buf = String::with_capacity(64);
 
         let mut push_if_valid = |cand: &str, out: &mut Vec<String>| -> bool {
             if out.len() >= max_suggestions {
                 return true;
             }
-            if cand.is_empty() || !self.is_suggestable_lower(cand) {
+            if cand.is_empty() {
                 return false;
             }
-            let formatted = if preserve_upper {
-                cand.to_uppercase()
-            } else if preserve_title {
-                to_title_case(cand)
+            let valid_as_is = self.is_suggestable_lower(cand);
+            let formatted = if valid_as_is {
+                if preserve_upper {
+                    cand.to_uppercase()
+                } else if preserve_title {
+                    to_title_case(cand)
+                } else {
+                    cand.to_owned()
+                }
             } else {
-                cand.to_owned()
+                // Proper nouns and title-cased stems (e.g. "Wednesday", "London") are stored
+                // capitalized in Hunspell `.dic` files, so lowercase edit candidates must also
+                // probe the title-cased form while keeping the dictionary stem's capitalization.
+                if !fill_title_case_if_lower(cand, &mut title_buf) {
+                    return false;
+                }
+                let ok_titled = if preserve_title || preserve_upper {
+                    self.is_suggestable_lower(&title_buf)
+                } else {
+                    self.is_suggestable_stem(&title_buf)
+                };
+                if !ok_titled {
+                    return false;
+                }
+                if preserve_upper {
+                    title_buf.to_uppercase()
+                } else {
+                    title_buf.clone()
+                }
             };
             if seen.insert(formatted.clone()) {
                 out.push(formatted);
@@ -991,10 +1034,10 @@ impl HunspellDict {
                 for stem in bucket {
                     let s: &str = stem;
                     let dist = if lower_is_ascii && s.is_ascii() {
-                        levenshtein_bytes_max2(lower_bytes, s.as_bytes())
+                        levenshtein_ascii_ci_max2(lower_bytes, s.as_bytes())
                     } else {
                         sc.clear();
-                        sc.extend(s.chars());
+                        sc.extend(s.chars().flat_map(char::to_lowercase));
                         levenshtein_reuse_max2(&chars, &sc, &mut prev, &mut curr)
                     };
                     if let Some(d) = dist {
@@ -1199,6 +1242,36 @@ fn is_title_case(s: &str) -> bool {
     first.is_uppercase() && it.any(char::is_lowercase)
 }
 
+#[inline]
+fn fill_title_case_if_lower(s: &str, out: &mut String) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if s.is_ascii() {
+        if !bytes[0].is_ascii_lowercase() {
+            return false;
+        }
+        out.clear();
+        out.push(bytes[0].to_ascii_uppercase() as char);
+        out.push_str(&s[1..]);
+        return true;
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_lowercase() {
+        return false;
+    }
+    out.clear();
+    for uc in first.to_uppercase() {
+        out.push(uc);
+    }
+    out.push_str(chars.as_str());
+    *out != s
+}
+
 fn to_title_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars();
@@ -1211,10 +1284,11 @@ fn to_title_case(s: &str) -> String {
     out
 }
 
-/// Stack-allocated ASCII Levenshtein edit distance with early exit when distance > 2.
+/// Stack-allocated ASCII Levenshtein edit distance (case-insensitive on `b` against
+/// already-lowercase `a`) with early exit when distance > 2.
 /// Caller guarantees `b.len() <= MAX_SUGGEST_STEM_LEN` (26).
 #[inline]
-fn levenshtein_bytes_max2(a: &[u8], b: &[u8]) -> Option<usize> {
+fn levenshtein_ascii_ci_max2(a_lower: &[u8], b: &[u8]) -> Option<usize> {
     let blen = b.len();
     let mut prev = [0u8; MAX_SUGGEST_STEM_LEN + 1];
     let mut curr = [0u8; MAX_SUGGEST_STEM_LEN + 1];
@@ -1224,13 +1298,13 @@ fn levenshtein_bytes_max2(a: &[u8], b: &[u8]) -> Option<usize> {
             *slot = j as u8;
         }
     }
-    for (i, &ca) in a.iter().enumerate() {
+    for (i, &ca) in a_lower.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         let row_init = (i + 1) as u8;
         curr[0] = row_init;
         let mut row_min = row_init;
         for (j, &cb) in b.iter().enumerate() {
-            let cost = u8::from(ca != cb);
+            let cost = u8::from(ca != cb.to_ascii_lowercase());
             let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
             curr[j + 1] = v;
             if v < row_min {
@@ -1275,4 +1349,32 @@ fn levenshtein_reuse_max2(
     }
     let d = prev[blen];
     (d <= 2).then_some(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HunspellDict;
+
+    #[test]
+    fn suggest_matches_capitalized_stems_for_wednesday_and_london() {
+        let dict = HunspellDict::from_str("", "3\nWednesday\nLondon\nAmerica\n");
+        let wed = dict.suggest("Wednesay", 5);
+        assert!(
+            wed.iter().any(|s| s == "Wednesday"),
+            "expected 'Wednesday' for 'Wednesay', got {wed:?}"
+        );
+        // Distance-2 capitalized stem must also hit Step 5 without extra case-mismatch penalty,
+        // even when queried in lowercase (`wednsay` -> `Wednesday` via `+e`, `+d`).
+        let wed_d2 = dict.suggest("wednsay", 5);
+        assert!(
+            wed_d2.iter().any(|s| s == "Wednesday"),
+            "expected 'Wednesday' for 'wednsay', got {wed_d2:?}"
+        );
+        // Lowercase typo of proper noun suggests properly capitalized stem.
+        let lon = dict.suggest("londn", 5);
+        assert!(
+            lon.iter().any(|s| s == "London"),
+            "expected 'London' for 'londn', got {lon:?}"
+        );
+    }
 }

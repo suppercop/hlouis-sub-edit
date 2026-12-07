@@ -5,6 +5,295 @@
 use crate::AudioPeaksError;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
+use std::sync::Arc;
+
+const PAGE_SHIFT: usize = 8;
+const PAGE_BUCKETS: usize = 1 << PAGE_SHIFT; // 256 buckets = 1,536 bytes per page
+const PAGE_MASK: usize = PAGE_BUCKETS - 1;
+
+type PeakPage = [PeakBucket; PAGE_BUCKETS];
+
+/// Copy-on-write fixed-page mip storage (`256` [`PeakBucket`]s per `Arc` page).
+///
+/// Cloning a `WaveformPyramid` (e.g. UI snapshots every 48 ms) copies only page pointers and
+/// bumps atomic refcounts in microseconds; sparse EOF writes only allocate `Some(Arc)` for dirty
+/// pages while leaving untouched gaps as `None`.
+#[derive(Debug, Clone, Default)]
+struct PagedLevel {
+    pages: Vec<Option<Arc<PeakPage>>>,
+    len: usize,
+}
+
+impl PartialEq for PagedLevel {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        let num_pages = self.len.div_ceil(PAGE_BUCKETS);
+        for p in 0..num_pages {
+            let valid = (self.len - p * PAGE_BUCKETS).min(PAGE_BUCKETS);
+            let a = self.pages.get(p).and_then(Option::as_ref);
+            let b = other.pages.get(p).and_then(Option::as_ref);
+            match (a, b) {
+                (Some(pa), Some(pb)) => {
+                    if pa[..valid] != pb[..valid] {
+                        return false;
+                    }
+                }
+                (Some(pa), None) => {
+                    if pa[..valid].iter().any(|x| *x != PeakBucket::default()) {
+                        return false;
+                    }
+                }
+                (None, Some(pb)) => {
+                    if pb[..valid].iter().any(|x| *x != PeakBucket::default()) {
+                        return false;
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        true
+    }
+}
+
+impl PagedLevel {
+    #[inline]
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> PeakBucket {
+        if idx >= self.len {
+            return PeakBucket::default();
+        }
+        match self.pages.get(idx >> PAGE_SHIFT) {
+            Some(Some(page)) => page[idx & PAGE_MASK],
+            _ => PeakBucket::default(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let ptr_bytes = self.pages.capacity() * std::mem::size_of::<Option<Arc<PeakPage>>>();
+        let page_bytes =
+            self.pages.iter().filter(|p| p.is_some()).count() * std::mem::size_of::<PeakPage>();
+        ptr_bytes + page_bytes
+    }
+
+    fn preallocate_pages_for(&mut self, cap_buckets: usize) {
+        let needed_pages = cap_buckets.div_ceil(PAGE_BUCKETS);
+        if self.pages.len() < needed_pages {
+            self.pages.reserve(needed_pages - self.pages.len());
+            for slot in &mut self.pages {
+                if slot.is_none() {
+                    *slot = Some(Arc::new([PeakBucket::default(); PAGE_BUCKETS]));
+                }
+            }
+            while self.pages.len() < needed_pages {
+                self.pages
+                    .push(Some(Arc::new([PeakBucket::default(); PAGE_BUCKETS])));
+            }
+        } else {
+            for slot in &mut self.pages[..needed_pages] {
+                if slot.is_none() {
+                    *slot = Some(Arc::new([PeakBucket::default(); PAGE_BUCKETS]));
+                }
+            }
+        }
+    }
+
+    fn resize_dense(&mut self, new_len: usize) {
+        self.preallocate_pages_for(new_len);
+        if new_len > self.len {
+            self.len = new_len;
+        }
+    }
+
+    #[inline]
+    fn ensure_sparse_len(&mut self, min_len: usize) {
+        let needed_pages = min_len.div_ceil(PAGE_BUCKETS);
+        if self.pages.len() < needed_pages {
+            self.pages.resize(needed_pages, None);
+        }
+        if min_len > self.len {
+            self.len = min_len;
+        }
+    }
+
+    #[inline]
+    fn ensure_page_mut(&mut self, page_idx: usize) -> &mut PeakPage {
+        if self.pages.len() <= page_idx {
+            self.pages.resize(page_idx + 1, None);
+        }
+        let slot = &mut self.pages[page_idx];
+        let arc = slot.get_or_insert_with(|| Arc::new([PeakBucket::default(); PAGE_BUCKETS]));
+        Arc::make_mut(arc)
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, val: PeakBucket) {
+        if idx >= self.len {
+            self.len = idx + 1;
+        }
+        let page_idx = idx >> PAGE_SHIFT;
+        let page = self.ensure_page_mut(page_idx);
+        page[idx & PAGE_MASK] = val;
+    }
+
+    #[inline]
+    fn push(&mut self, val: PeakBucket) {
+        let idx = self.len;
+        self.set(idx, val);
+    }
+
+    fn write_with_pages(
+        &mut self,
+        start: usize,
+        count: usize,
+        mut fill: impl FnMut(usize, &mut [PeakBucket]),
+    ) {
+        if count == 0 {
+            return;
+        }
+        self.ensure_sparse_len(start + count);
+        let mut written = 0usize;
+        while written < count {
+            let cur = start + written;
+            let page_idx = cur >> PAGE_SHIFT;
+            let in_page = cur & PAGE_MASK;
+            let take = (count - written).min(PAGE_BUCKETS - in_page);
+            let page = self.ensure_page_mut(page_idx);
+            fill(written, &mut page[in_page..in_page + take]);
+            written += take;
+        }
+    }
+
+    fn merge_range(&self, start: usize, end: usize) -> PeakBucket {
+        if end <= start {
+            return PeakBucket::default();
+        }
+        let count = end - start;
+        if count == 1 {
+            return self.get(start);
+        }
+        let first_page = start >> PAGE_SHIFT;
+        let last_page = (end - 1) >> PAGE_SHIFT;
+        if first_page == last_page {
+            let lo = start & PAGE_MASK;
+            let hi = ((end - 1) & PAGE_MASK) + 1;
+            return match self.pages.get(first_page) {
+                Some(Some(page)) => PeakBucket::merge_slice(&page[lo..hi]),
+                _ => PeakBucket::default(),
+            };
+        }
+
+        let mut min_v = i16::MAX;
+        let mut max_v = i16::MIN;
+        let mut sum_sq = 0u64;
+        let mut pos = start;
+        while pos < end {
+            let p = pos >> PAGE_SHIFT;
+            let lo = pos & PAGE_MASK;
+            let hi = (end - (p << PAGE_SHIFT)).min(PAGE_BUCKETS);
+            if let Some(Some(page)) = self.pages.get(p) {
+                for c in &page[lo..hi] {
+                    min_v = min_v.min(c.min);
+                    max_v = max_v.max(c.max);
+                    let r = u64::from(c.rms);
+                    sum_sq += r * r;
+                }
+            } else {
+                min_v = min_v.min(0);
+                max_v = max_v.max(0);
+            }
+            pos = (p + 1) << PAGE_SHIFT;
+        }
+        PeakBucket {
+            min: min_v,
+            max: max_v,
+            rms: integer_sqrt_u64(sum_sq / (count as u64)),
+        }
+    }
+
+    fn merge_range_weighted(
+        &self,
+        start: usize,
+        end: usize,
+        full_weight: u64,
+        last_weight: u64,
+    ) -> PeakBucket {
+        if end <= start {
+            return PeakBucket::default();
+        }
+        let count = end - start;
+        let first_page = start >> PAGE_SHIFT;
+        let last_page = (end - 1) >> PAGE_SHIFT;
+        if first_page == last_page {
+            let lo = start & PAGE_MASK;
+            let hi = ((end - 1) & PAGE_MASK) + 1;
+            if let Some(Some(page)) = self.pages.get(first_page) {
+                return PeakBucket::merge_slice_weighted(&page[lo..hi], full_weight, last_weight);
+            }
+            return PeakBucket::default();
+        }
+
+        let mut min_v = i16::MAX;
+        let mut max_v = i16::MIN;
+        let mut weighted_sum = 0u128;
+        let mut total_w = 0u128;
+        let last_idx = end - 1;
+        let mut pos = start;
+        while pos < end {
+            let p = pos >> PAGE_SHIFT;
+            let lo = pos & PAGE_MASK;
+            let hi = (end - (p << PAGE_SHIFT)).min(PAGE_BUCKETS);
+            let base = p << PAGE_SHIFT;
+            if let Some(Some(page)) = self.pages.get(p) {
+                for (off, c) in page[lo..hi].iter().enumerate() {
+                    let idx = base + lo + off;
+                    let w = u128::from(if idx == last_idx {
+                        last_weight
+                    } else {
+                        full_weight
+                    });
+                    min_v = min_v.min(c.min);
+                    max_v = max_v.max(c.max);
+                    let r = u128::from(c.rms);
+                    weighted_sum += r * r * w;
+                    total_w += w;
+                }
+            } else {
+                for off in lo..hi {
+                    let idx = base + off;
+                    let w = u128::from(if idx == last_idx {
+                        last_weight
+                    } else {
+                        full_weight
+                    });
+                    min_v = min_v.min(0);
+                    max_v = max_v.max(0);
+                    total_w += w;
+                }
+            }
+            pos = (p + 1) << PAGE_SHIFT;
+        }
+        if count == 0 || total_w == 0 {
+            return PeakBucket::default();
+        }
+        let mean_sq = u64::try_from(weighted_sum / total_w).unwrap_or(u64::MAX);
+        PeakBucket {
+            min: min_v,
+            max: max_v,
+            rms: integer_sqrt_u64(mean_sq),
+        }
+    }
+}
 
 /// Base bucket size in audio frames (256 frames = 5.33 ms at 48 kHz).
 pub const BASE_BUCKET_FRAMES: usize = 256;
@@ -19,10 +308,6 @@ const MIP_RATIO: usize = 4;
 /// Minimum full L0 buckets in a single `push_interleaved_i16` call before using `rayon`.
 #[cfg(feature = "rayon")]
 const PARALLEL_BUCKET_THRESHOLD: usize = 1024;
-
-/// Number of L0 buckets per rayon work item to amortize task scheduling.
-#[cfg(feature = "rayon")]
-const PARALLEL_CHUNK_BUCKETS: usize = 256;
 
 /// Number of audio frames in one random-access pyramid block (`65,536` frames = `256` L0 buckets,
 /// `64` L1, `16` L2, `4` L3, `1` L4), matching `audio_cache::DEFAULT_BLOCK_FRAMES`.
@@ -269,8 +554,8 @@ pub struct WaveformPyramid {
     channels: usize,
     downmix: DownmixMode,
     total_frames: u64,
-    /// Mip levels: level `k` covers `BASE_BUCKET_FRAMES * 4^k` frames per bucket.
-    levels: [Vec<PeakBucket>; NUM_MIP_LEVELS],
+    /// Mip levels: level `k` covers `BASE_BUCKET_FRAMES * 4^k` frames per bucket (COW 256-bucket pages).
+    levels: [PagedLevel; NUM_MIP_LEVELS],
     /// Partial mono-mixed frame accumulator (< 256 frames) carried across incremental chunks.
     partial_min: i16,
     partial_max: i16,
@@ -331,7 +616,7 @@ impl WaveformPyramid {
             channels: usize::from(channels),
             downmix,
             total_frames: 0,
-            levels: std::array::from_fn(|_| Vec::new()),
+            levels: std::array::from_fn(|_| PagedLevel::default()),
             partial_min: i16::MAX,
             partial_max: i16::MIN,
             partial_sum_sq: 0,
@@ -340,27 +625,23 @@ impl WaveformPyramid {
         })
     }
 
-    /// Pre-allocates bucket vectors for an expected total frame count to avoid reallocations.
+    /// Pre-allocates COW bucket pages for an expected total frame count to avoid reallocations.
     pub fn reserve_frames(&mut self, expected_frames: u64) {
         let mut stride = BASE_BUCKET_FRAMES as u64;
         for lvl in &mut self.levels {
             let cap = usize::try_from(expected_frames.div_ceil(stride)).unwrap_or(0);
-            if cap > lvl.capacity() {
-                lvl.reserve(cap - lvl.len());
-            }
+            lvl.preallocate_pages_for(cap);
             stride = stride.saturating_mul(MIP_RATIO as u64);
         }
     }
 
-    /// Pre-sizes all mip levels with zeroed buckets for `expected_frames` so random-access
+    /// Pre-sizes all mip levels with zeroed COW pages for `expected_frames` so random-access
     /// [`Self::write_block_i16`] calls perform zero heap allocations.
     pub fn resize_for_frames(&mut self, expected_frames: u64) {
         let mut stride = BASE_BUCKET_FRAMES as u64;
         for lvl in &mut self.levels {
             let len = usize::try_from(expected_frames.div_ceil(stride)).unwrap_or(0);
-            if len > lvl.len() {
-                lvl.resize(len, PeakBucket::default());
-            }
+            lvl.resize_dense(len);
             stride = stride.saturating_mul(MIP_RATIO as u64);
         }
     }
@@ -397,10 +678,7 @@ impl WaveformPyramid {
     /// Approximate heap memory used by the pyramid in bytes.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        self.levels
-            .iter()
-            .map(|v| v.capacity() * std::mem::size_of::<PeakBucket>())
-            .sum()
+        self.levels.iter().map(PagedLevel::heap_bytes).sum()
     }
 
     /// Pushes interleaved `i16` PCM samples incrementally (zero heap allocation in hot loop).
@@ -429,21 +707,47 @@ impl WaveformPyramid {
         let rem_frames = frame_count - frame_idx;
         let full_buckets = rem_frames / BASE_BUCKET_FRAMES;
         if full_buckets > 0 {
-            self.levels[0].reserve(full_buckets);
             let base_slice =
                 &samples[frame_idx * ch..(frame_idx + full_buckets * BASE_BUCKET_FRAMES) * ch];
+            let start_len = self.levels[0].len();
+            self.levels[0].ensure_sparse_len(start_len + full_buckets);
 
             #[cfg(feature = "rayon")]
             if full_buckets >= PARALLEL_BUCKET_THRESHOLD {
-                let start_len = self.levels[0].len();
-                self.levels[0].resize(start_len + full_buckets, PeakBucket::default());
-                let dst = &mut self.levels[0][start_len..start_len + full_buckets];
-                let samples_per_chunk = PARALLEL_CHUNK_BUCKETS * BASE_BUCKET_FRAMES * ch;
-                dst.par_chunks_mut(PARALLEL_CHUNK_BUCKETS)
-                    .zip(base_slice.par_chunks(samples_per_chunk))
-                    .for_each(|(out_chunk, src_chunk)| {
-                        fill_l0_buckets(out_chunk, src_chunk, ch, downmix);
+                // Align to page boundary so parallel workers mutate completely disjoint `Arc` pages.
+                let mut written = 0usize;
+                let misalign = start_len & PAGE_MASK;
+                if misalign != 0 {
+                    let lead = (PAGE_BUCKETS - misalign).min(full_buckets);
+                    let lead_src = &base_slice[..lead * BASE_BUCKET_FRAMES * ch];
+                    self.levels[0].write_with_pages(start_len, lead, |off, dst| {
+                        let s = &lead_src[off * BASE_BUCKET_FRAMES * ch
+                            ..(off + dst.len()) * BASE_BUCKET_FRAMES * ch];
+                        fill_l0_buckets(dst, s, ch, downmix);
                     });
+                    written = lead;
+                }
+                let aligned_rem = full_buckets - written;
+                if aligned_rem > 0 {
+                    let aligned_start = start_len + written;
+                    let first_page = aligned_start >> PAGE_SHIFT;
+                    let end_idx = start_len + full_buckets;
+                    let last_page = (end_idx - 1) >> PAGE_SHIFT;
+                    self.levels[0].preallocate_pages_for(end_idx);
+                    let par_src = &base_slice[written * BASE_BUCKET_FRAMES * ch..];
+                    let samples_per_page = PAGE_BUCKETS * BASE_BUCKET_FRAMES * ch;
+                    self.levels[0].pages[first_page..=last_page]
+                        .par_iter_mut()
+                        .zip(par_src.par_chunks(samples_per_page))
+                        .for_each(|(slot, src_chunk)| {
+                            let n_buckets = src_chunk.len() / (BASE_BUCKET_FRAMES * ch);
+                            let arc = slot.get_or_insert_with(|| {
+                                Arc::new([PeakBucket::default(); PAGE_BUCKETS])
+                            });
+                            let page = Arc::make_mut(arc);
+                            fill_l0_buckets(&mut page[..n_buckets], src_chunk, ch, downmix);
+                        });
+                }
                 frame_idx += full_buckets * BASE_BUCKET_FRAMES;
                 if frame_idx < frame_count {
                     self.accumulate_partial_i16(&samples[frame_idx * ch..frame_count * ch]);
@@ -452,14 +756,11 @@ impl WaveformPyramid {
                 return;
             }
 
-            let start_len = self.levels[0].len();
-            self.levels[0].resize(start_len + full_buckets, PeakBucket::default());
-            fill_l0_buckets(
-                &mut self.levels[0][start_len..start_len + full_buckets],
-                base_slice,
-                ch,
-                downmix,
-            );
+            self.levels[0].write_with_pages(start_len, full_buckets, |off, dst| {
+                let s = &base_slice
+                    [off * BASE_BUCKET_FRAMES * ch..(off + dst.len()) * BASE_BUCKET_FRAMES * ch];
+                fill_l0_buckets(dst, s, ch, downmix);
+            });
             frame_idx += full_buckets * BASE_BUCKET_FRAMES;
         }
 
@@ -511,28 +812,27 @@ impl WaveformPyramid {
             self.total_frames = block_end_frame;
         }
 
-        if self.levels[0].len() < base_end {
-            self.levels[0].resize(base_end, PeakBucket::default());
-        }
-
         let full_buckets = frame_count / BASE_BUCKET_FRAMES;
         let full_slice = &samples[..full_buckets * BASE_BUCKET_FRAMES * ch];
-        fill_l0_buckets(
-            &mut self.levels[0][base_start..base_start + full_buckets],
-            full_slice,
-            ch,
-            downmix,
-        );
+        self.levels[0].ensure_sparse_len(base_end);
+        self.levels[0].write_with_pages(base_start, full_buckets, |off, dst| {
+            let s = &full_slice
+                [off * BASE_BUCKET_FRAMES * ch..(off + dst.len()) * BASE_BUCKET_FRAMES * ch];
+            fill_l0_buckets(dst, s, ch, downmix);
+        });
 
         let rem_start = full_buckets * BASE_BUCKET_FRAMES;
         if rem_start < frame_count {
             let tail = &samples[rem_start * ch..frame_count * ch];
-            self.levels[0][base_start + full_buckets] = reduce_partial_i16(tail, ch, downmix);
+            self.levels[0].set(
+                base_start + full_buckets,
+                reduce_partial_i16(tail, ch, downmix),
+            );
         }
 
         // Fold L0 -> L1 -> L2 -> L3 -> L4 using `self.total_frames` for valid sibling child
-        // ranges and exact tail frame weights so out-of-order writes and overestimated
-        // `resize_for_frames` capacities never merge phantom zeros or drop sibling groups.
+        // ranges and exact tail frame weights so out-of-order writes and sparse COW pages
+        // only allocate touched dirty pages.
         let mut child_start = base_start;
         let mut child_count = num_l0;
         let mut child_stride = BASE_BUCKET_FRAMES as u64;
@@ -542,12 +842,11 @@ impl WaveformPyramid {
             let parent_start = child_start / MIP_RATIO;
             let parent_end = child_end.div_ceil(MIP_RATIO);
             let parent_count = parent_end - parent_start;
-            if self.levels[lvl].len() < parent_end {
-                self.levels[lvl].resize(parent_end, PeakBucket::default());
-            }
+            self.levels[lvl].ensure_sparse_len(parent_end);
+            let prev_len = self.levels[lvl - 1].len();
             let valid_children = usize::try_from(self.total_frames.div_ceil(child_stride))
-                .unwrap_or(self.levels[lvl - 1].len())
-                .min(self.levels[lvl - 1].len());
+                .unwrap_or(prev_len)
+                .min(prev_len);
             let tail_mod = self.total_frames % child_stride;
             let last_child_frames = if self.total_frames > 0 && tail_mod == 0 {
                 child_stride
@@ -563,34 +862,39 @@ impl WaveformPyramid {
                 && child_count.is_multiple_of(MIP_RATIO)
                 && child_end <= valid_children
                 && (child_end < valid_children || last_child_frames == child_stride);
-            if all_full_aligned {
-                let groups = prev[child_start..child_end].as_chunks::<MIP_RATIO>().0;
-                for (dst, &grp) in cur[parent_start..parent_end].iter_mut().zip(groups) {
-                    *dst = PeakBucket::merge_4(grp);
-                }
-            } else {
-                for p in 0..parent_count {
-                    let parent_idx = parent_start + p;
+            cur.write_with_pages(parent_start, parent_count, |p_off, dst| {
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    let parent_idx = parent_start + p_off + i;
                     let c0 = parent_idx * MIP_RATIO;
-                    let c1 = (c0 + MIP_RATIO).min(valid_children);
-                    if c1 <= c0 {
-                        continue;
-                    }
-                    let is_tail_group = c1 == valid_children && last_child_frames != child_stride;
-                    let merged = if is_tail_group {
-                        PeakBucket::merge_slice_weighted(
-                            &prev[c0..c1],
-                            child_stride,
-                            last_child_frames,
-                        )
-                    } else if c1 - c0 == MIP_RATIO {
-                        PeakBucket::merge_4([prev[c0], prev[c0 + 1], prev[c0 + 2], prev[c0 + 3]])
+                    if all_full_aligned {
+                        *slot = PeakBucket::merge_4([
+                            prev.get(c0),
+                            prev.get(c0 + 1),
+                            prev.get(c0 + 2),
+                            prev.get(c0 + 3),
+                        ]);
                     } else {
-                        PeakBucket::merge_slice(&prev[c0..c1])
-                    };
-                    cur[parent_idx] = merged;
+                        let c1 = (c0 + MIP_RATIO).min(valid_children);
+                        if c1 <= c0 {
+                            continue;
+                        }
+                        let is_tail_group =
+                            c1 == valid_children && last_child_frames != child_stride;
+                        *slot = if is_tail_group {
+                            prev.merge_range_weighted(c0, c1, child_stride, last_child_frames)
+                        } else if c1 - c0 == MIP_RATIO {
+                            PeakBucket::merge_4([
+                                prev.get(c0),
+                                prev.get(c0 + 1),
+                                prev.get(c0 + 2),
+                                prev.get(c0 + 3),
+                            ])
+                        } else {
+                            prev.merge_range(c0, c1)
+                        };
+                    }
                 }
-            }
+            });
             // Keep folded_counts synchronized up to `valid_children` so a subsequent finish() does
             // not append duplicates or fold pre-sized phantom tail buckets.
             self.folded_counts[lvl - 1] = valid_children;
@@ -665,8 +969,9 @@ impl WaveformPyramid {
                 .min(raw_len);
             let done = self.folded_counts[lvl - 1].min(src_len);
             if done < src_len {
-                let merged = PeakBucket::merge_slice_weighted(
-                    &self.levels[lvl - 1][done..src_len],
+                let merged = self.levels[lvl - 1].merge_range_weighted(
+                    done,
+                    src_len,
                     child_full_frames,
                     child_last_frames,
                 );
@@ -782,13 +1087,17 @@ impl WaveformPyramid {
                         #[allow(clippy::cast_possible_truncation)]
                         let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
                         *dst = if b1 <= b0 + 1 {
-                            buckets[b0]
+                            buckets.get(b0)
                         } else if b1 == b0 + 2 {
-                            PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
+                            PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1))
                         } else if b1 == b0 + 3 {
-                            PeakBucket::merge_3(buckets[b0], buckets[b0 + 1], buckets[b0 + 2])
+                            PeakBucket::merge_3(
+                                buckets.get(b0),
+                                buckets.get(b0 + 1),
+                                buckets.get(b0 + 2),
+                            )
                         } else {
-                            PeakBucket::merge_slice(&buckets[b0..b1])
+                            buckets.merge_range(b0, b1)
                         };
                         c0 = c1;
                     }
@@ -805,13 +1114,17 @@ impl WaveformPyramid {
                         #[allow(clippy::cast_possible_truncation)]
                         let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
                         *dst = if b1 <= b0 + 1 {
-                            buckets[b0]
+                            buckets.get(b0)
                         } else if b1 == b0 + 2 {
-                            PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
+                            PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1))
                         } else if b1 == b0 + 3 {
-                            PeakBucket::merge_3(buckets[b0], buckets[b0 + 1], buckets[b0 + 2])
+                            PeakBucket::merge_3(
+                                buckets.get(b0),
+                                buckets.get(b0 + 1),
+                                buckets.get(b0 + 2),
+                            )
                         } else {
-                            PeakBucket::merge_slice(&buckets[b0..b1])
+                            buckets.merge_range(b0, b1)
                         };
                         c0 = c1;
                     }
@@ -829,19 +1142,19 @@ impl WaveformPyramid {
                     #[allow(clippy::cast_possible_truncation)]
                     let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
                     *dst = if b1 <= b0 + 1 {
-                        buckets[b0]
+                        buckets.get(b0)
                     } else if b1 == stored_len {
-                        PeakBucket::merge_slice_weighted(
-                            &buckets[b0..b1],
-                            full_bucket_frames,
-                            last_stored_frames,
-                        )
+                        buckets.merge_range_weighted(b0, b1, full_bucket_frames, last_stored_frames)
                     } else if b1 == b0 + 2 {
-                        PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
+                        PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1))
                     } else if b1 == b0 + 3 {
-                        PeakBucket::merge_3(buckets[b0], buckets[b0 + 1], buckets[b0 + 2])
+                        PeakBucket::merge_3(
+                            buckets.get(b0),
+                            buckets.get(b0 + 1),
+                            buckets.get(b0 + 2),
+                        )
                     } else {
-                        PeakBucket::merge_slice(&buckets[b0..b1])
+                        buckets.merge_range(b0, b1)
                     };
                     c0 = c1;
                 }
@@ -858,17 +1171,13 @@ impl WaveformPyramid {
                     #[allow(clippy::cast_possible_truncation)]
                     let b1 = ((c1.max(c0 + 1) - 1) >> bucket_shift) as usize + 1;
                     *dst = if b1 <= b0 + 1 {
-                        buckets[b0]
+                        buckets.get(b0)
                     } else if b1 == stored_len && has_partial_tail {
-                        PeakBucket::merge_slice_weighted(
-                            &buckets[b0..b1],
-                            full_bucket_frames,
-                            last_stored_frames,
-                        )
+                        buckets.merge_range_weighted(b0, b1, full_bucket_frames, last_stored_frames)
                     } else if b1 == b0 + 2 {
-                        PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
+                        PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1))
                     } else {
-                        PeakBucket::merge_slice(&buckets[b0..b1])
+                        buckets.merge_range(b0, b1)
                     };
                     c0 = c1;
                 }
@@ -897,24 +1206,24 @@ impl WaveformPyramid {
                 out.push(PeakBucket::default());
             } else if b1 == b0 + 1 {
                 if b0 < stored_len {
-                    out.push(buckets[b0]);
+                    out.push(buckets.get(b0));
                 } else {
                     out.push(partial_bucket);
                 }
             } else if b1 <= stored_len {
                 if b1 == stored_len && last_stored_frames != full_bucket_frames {
-                    out.push(PeakBucket::merge_slice_weighted(
-                        &buckets[b0..b1],
+                    out.push(buckets.merge_range_weighted(
+                        b0,
+                        b1,
                         full_bucket_frames,
                         last_stored_frames,
                     ));
                 } else if b1 == b0 + 2 {
-                    out.push(PeakBucket::merge_2(buckets[b0], buckets[b0 + 1]));
+                    out.push(PeakBucket::merge_2(buckets.get(b0), buckets.get(b0 + 1)));
                 } else {
-                    out.push(PeakBucket::merge_slice(&buckets[b0..b1]));
+                    out.push(buckets.merge_range(b0, b1));
                 }
             } else {
-                let base = &buckets[b0..stored_len];
                 let full_w = full_bucket_frames;
                 let partial_w = self.partial_count as u64;
                 let mut min_v = partial_bucket.min;
@@ -923,7 +1232,8 @@ impl WaveformPyramid {
                     * u128::from(partial_bucket.rms)
                     * u128::from(partial_w);
                 let mut w_tot = u128::from(partial_w);
-                for c in base {
+                for b in b0..stored_len {
+                    let c = buckets.get(b);
                     min_v = min_v.min(c.min);
                     max_v = max_v.max(c.max);
                     let r = u128::from(c.rms);
@@ -975,10 +1285,18 @@ impl WaveformPyramid {
             let src = &prev_levels[lvl - 1];
             let pending = src.len().saturating_sub(done) / MIP_RATIO;
             if pending > 0 {
-                let groups = src[done..done + pending * MIP_RATIO]
-                    .as_chunks::<MIP_RATIO>()
-                    .0;
-                cur_levels[0].extend(groups.iter().map(|&g| PeakBucket::merge_4(g)));
+                let start_dst = cur_levels[0].len();
+                cur_levels[0].write_with_pages(start_dst, pending, |off, dst| {
+                    for (i, slot) in dst.iter_mut().enumerate() {
+                        let s0 = done + (off + i) * MIP_RATIO;
+                        *slot = PeakBucket::merge_4([
+                            src.get(s0),
+                            src.get(s0 + 1),
+                            src.get(s0 + 2),
+                            src.get(s0 + 3),
+                        ]);
+                    }
+                });
                 self.folded_counts[lvl - 1] = done + pending * MIP_RATIO;
             }
         }
@@ -1110,7 +1428,7 @@ impl MultiChannelWaveformPyramid {
                 &samples[frame_idx * ch..(frame_idx + full_buckets * BASE_BUCKET_FRAMES) * ch];
             let base_idx_start = self.channels[0].levels[0].len();
             for pyr in &mut self.channels {
-                pyr.levels[0].resize(base_idx_start + full_buckets, PeakBucket::default());
+                pyr.levels[0].resize_dense(base_idx_start + full_buckets);
             }
             fill_multichannel_l0_buckets(&mut self.channels, base_slice, ch, base_idx_start);
             frame_idx += full_buckets * BASE_BUCKET_FRAMES;
@@ -1349,8 +1667,8 @@ fn fill_multichannel_l0_buckets(
                     p0[i] = frame[0];
                     p1[i] = frame[1];
                 }
-                channels[0].levels[0][base_idx_start + b_off] = reduce_mono_i16_256(&p0);
-                channels[1].levels[0][base_idx_start + b_off] = reduce_mono_i16_256(&p1);
+                channels[0].levels[0].set(base_idx_start + b_off, reduce_mono_i16_256(&p0));
+                channels[1].levels[0].set(base_idx_start + b_off, reduce_mono_i16_256(&p1));
             }
         }
         6 => {
@@ -1367,7 +1685,7 @@ fn fill_multichannel_l0_buckets(
                     }
                 }
                 for (c, plane) in planes.iter().enumerate() {
-                    channels[c].levels[0][base_idx_start + b_off] = reduce_mono_i16_256(plane);
+                    channels[c].levels[0].set(base_idx_start + b_off, reduce_mono_i16_256(plane));
                 }
             }
         }
@@ -1385,7 +1703,7 @@ fn fill_multichannel_l0_buckets(
                     }
                 }
                 for (c, plane) in planes.iter().enumerate() {
-                    channels[c].levels[0][base_idx_start + b_off] = reduce_mono_i16_256(plane);
+                    channels[c].levels[0].set(base_idx_start + b_off, reduce_mono_i16_256(plane));
                 }
             }
         }
@@ -1407,11 +1725,14 @@ fn fill_multichannel_l0_buckets(
                     }
                 }
                 for c in 0..ch {
-                    channels[c].levels[0][base_idx_start + b_off] = PeakBucket {
-                        min: mins[c],
-                        max: maxs[c],
-                        rms: integer_sqrt_u64(sums[c] >> 8),
-                    };
+                    channels[c].levels[0].set(
+                        base_idx_start + b_off,
+                        PeakBucket {
+                            min: mins[c],
+                            max: maxs[c],
+                            rms: integer_sqrt_u64(sums[c] >> 8),
+                        },
+                    );
                 }
             }
         }
@@ -1957,7 +2278,7 @@ mod tests {
         ooo.write_quarter_block_i16(0, &pcm[..QUARTER_BLOCK_FRAMES]);
 
         assert_eq!(ooo.total_frames(), total as u64);
-        assert_eq!(ooo.levels[4][0], inc.levels[4][0]);
+        assert_eq!(ooo.levels[4].get(0), inc.levels[4].get(0));
 
         let mut q_inc = Vec::new();
         let mut q_ooo = Vec::new();
@@ -2066,5 +2387,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sparse_eof_write_allocates_only_dirty_pages_and_snapshots_cow() {
+        let mut pyr = WaveformPyramid::new(192_000, 8).expect("pyr");
+        // Write first quarter-block, then jump directly to a sparse EOF block (~2.5h @ 192 kHz).
+        let q_pcm = vec![4_000i16; QUARTER_BLOCK_FRAMES * 8];
+        pyr.write_quarter_block_i16(0, &q_pcm);
+        let eof_quarter = 105_468usize;
+        let eof_pcm = vec![9_000i16; QUARTER_BLOCK_FRAMES * 8];
+        pyr.write_quarter_block_i16(eof_quarter, &eof_pcm);
+
+        // Must NOT allocate ~54 MB of dense zeroed mip buckets for untouched middle frames.
+        assert!(
+            pyr.heap_bytes() < 512 * 1024,
+            "sparse EOF write bloated pyramid to {} bytes",
+            pyr.heap_bytes()
+        );
+
+        let snap = pyr.clone();
+        // Verify clean pages share underlying Arc pointers (`strong_count == 2`).
+        let page0 = pyr.levels[0].pages[0].as_ref().expect("page 0");
+        assert_eq!(Arc::strong_count(page0), 2);
+        let snap_page0 = snap.levels[0].pages[0].as_ref().expect("snap page 0");
+        assert!(Arc::ptr_eq(page0, snap_page0));
+
+        // Modify a dirty page near EOF after snapshot: page 0 remains shared, snapshot stays intact.
+        let mut eof_next = vec![-12_000i16; QUARTER_BLOCK_FRAMES * 8];
+        eof_next[0] = -20_000;
+        pyr.write_quarter_block_i16(eof_quarter - 1, &eof_next);
+        assert!(Arc::ptr_eq(
+            pyr.levels[0].pages[0].as_ref().expect("page 0"),
+            snap.levels[0].pages[0].as_ref().expect("snap page 0")
+        ));
+
+        let q_start = (eof_quarter - 1) as u64 * QUARTER_BLOCK_FRAMES as u64;
+        let mut old_cols = Vec::new();
+        snap.query_columns(
+            q_start,
+            q_start + QUARTER_BLOCK_FRAMES as u64,
+            1,
+            &mut old_cols,
+        );
+        assert_eq!(old_cols[0], PeakBucket::default());
+
+        let mut new_cols = Vec::new();
+        pyr.query_columns(
+            q_start,
+            q_start + QUARTER_BLOCK_FRAMES as u64,
+            1,
+            &mut new_cols,
+        );
+        assert_ne!(new_cols[0], PeakBucket::default());
     }
 }

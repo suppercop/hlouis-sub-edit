@@ -310,13 +310,18 @@ impl NativeAudioControl {
         if s >= total_frames {
             return false;
         }
-        let e = frames_for_ms_u64(end_ms, target.sample_rate)
-            .max(s + 1)
-            .min(total_frames);
+        let raw_e = frames_for_ms_u64(end_ms, target.sample_rate).max(s + 1);
+        let e = if target.fully_decoded {
+            raw_e.min(total_frames)
+        } else {
+            raw_e
+        };
         if s >= e {
             return false;
         }
-        let probe_end = e.min(s.saturating_add(audio_peaks::QUARTER_BLOCK_FRAMES as u64));
+        let probe_end = e
+            .min(total_frames)
+            .min(s.saturating_add(audio_peaks::QUARTER_BLOCK_FRAMES as u64));
         let probe_len = usize::try_from(probe_end.saturating_sub(s))
             .unwrap_or(1)
             .max(1);

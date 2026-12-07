@@ -43,9 +43,13 @@ pub(crate) struct Shared {
     cmd_write_lock: Mutex<()>,
     cmd_version: AtomicU64,
     cmd_seq: AtomicU64,
+    cmd_end_seq: AtomicU64,
     cmd_start: AtomicU64,
     cmd_end: AtomicU64,
     cmd_play: AtomicBool,
+    offline: AtomicBool,
+    live_dev_rate: AtomicU32,
+    live_info: Mutex<Option<crate::OutputInfo>>,
     wake_event: Mutex<usize>,
     volume_bits: AtomicU32,
     // Snapped playback speed (`0.5..=2.0`, default `1.0`).
@@ -59,8 +63,10 @@ pub(crate) struct Shared {
     // Clock seqlock (single writer: the audio callback).
     clk_version: AtomicU64,
     clk_seq: AtomicU64,
+    clk_end_seq: AtomicU64,
     clk_start: AtomicU64,
     clk_end: AtomicU64,
+    clk_total_frames: AtomicU64,
     clk_emitted: AtomicU64,
     clk_buffer: AtomicU64,
     clk_target: AtomicU64,
@@ -85,9 +91,13 @@ pub(crate) struct Shared {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct ClockSnapshot {
     pub seq: u64,
+    /// Sequence counter bumped on every `play` or `set_end` range mutation.
+    pub end_seq: u64,
     pub start: u64,
     /// End of the active source range in source frames.
     pub end: u64,
+    /// Latest known source length observed by the render engine.
+    pub total_frames: u64,
     /// Device frames emitted since the range started (incl. trailing silence) before the
     /// latest buffer.
     pub emitted: u64,
@@ -125,9 +135,13 @@ impl Shared {
             cmd_write_lock: Mutex::new(()),
             cmd_version: AtomicU64::new(0),
             cmd_seq: AtomicU64::new(0),
+            cmd_end_seq: AtomicU64::new(0),
             cmd_start: AtomicU64::new(0),
             cmd_end: AtomicU64::new(0),
             cmd_play: AtomicBool::new(false),
+            offline: AtomicBool::new(false),
+            live_dev_rate: AtomicU32::new(0),
+            live_info: Mutex::new(None),
             wake_event: Mutex::new(0),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             cmd_speed_bits: AtomicU64::new(DEFAULT_PLAYBACK_SPEED.to_bits()),
@@ -138,8 +152,10 @@ impl Shared {
             eq_bands_bits: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
             clk_version: AtomicU64::new(0),
             clk_seq: AtomicU64::new(0),
+            clk_end_seq: AtomicU64::new(0),
             clk_start: AtomicU64::new(0),
             clk_end: AtomicU64::new(0),
+            clk_total_frames: AtomicU64::new(0),
             clk_emitted: AtomicU64::new(0),
             clk_buffer: AtomicU64::new(0),
             clk_target: AtomicU64::new(0),
@@ -195,6 +211,7 @@ impl Shared {
             self.cmd_end.store(end.max(start), Ordering::Relaxed);
             self.cmd_play.store(true, Ordering::Relaxed);
             let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let _ = self.cmd_end_seq.fetch_add(1, Ordering::Relaxed);
             self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
             seq
         };
@@ -233,9 +250,35 @@ impl Shared {
             fence(Ordering::Release);
             let start = self.cmd_start.load(Ordering::Relaxed);
             self.cmd_end.store(end.max(start), Ordering::Relaxed);
+            let _ = self.cmd_end_seq.fetch_add(1, Ordering::Relaxed);
             self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
         }
         self.signal_wake();
+    }
+
+    pub(crate) fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::Release);
+    }
+
+    pub(crate) fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_live_output_info(&self, info: crate::OutputInfo) {
+        self.live_dev_rate
+            .store(info.device_rate, Ordering::Release);
+        if let Ok(mut guard) = self.live_info.lock() {
+            *guard = Some(info);
+        }
+    }
+
+    pub(crate) fn live_dev_rate(&self, fallback: u32) -> u32 {
+        let r = self.live_dev_rate.load(Ordering::Acquire);
+        if r > 0 { r } else { fallback }
+    }
+
+    pub(crate) fn live_output_info(&self) -> Option<crate::OutputInfo> {
+        self.live_info.lock().ok().and_then(|g| g.clone())
     }
 
     pub(crate) fn set_volume(&self, volume: f32) {
@@ -289,26 +332,7 @@ impl Shared {
         self.eq_version.store(v.wrapping_add(2), Ordering::Release);
     }
 
-    /// Wait-free read of the latest command on the audio thread. Returns `None` if nothing
-    /// changed since `last_version` or a write is currently in progress.
-    fn try_read_command(&self, last_version: u64) -> Option<(u64, u64, u64, u64, bool)> {
-        let v1 = self.cmd_version.load(Ordering::Acquire);
-        if v1 == last_version || (v1 & 1) == 1 {
-            return None;
-        }
-        let seq = self.cmd_seq.load(Ordering::Relaxed);
-        let start = self.cmd_start.load(Ordering::Relaxed);
-        let end = self.cmd_end.load(Ordering::Relaxed);
-        let play = self.cmd_play.load(Ordering::Relaxed);
-        fence(Ordering::Acquire);
-        if self.cmd_version.load(Ordering::Relaxed) == v1 {
-            Some((v1, seq, start, end, play))
-        } else {
-            None
-        }
-    }
-
-    /// Wait-free read of EQ parameters on the audio thread.
+    /// Wait-free read of the latest EQ parameters on the audio callback thread.
     fn try_read_eq(&self, last_version: u64) -> Option<(u64, EqParams)> {
         let v1 = self.eq_version.load(Ordering::Acquire);
         if v1 == last_version || (v1 & 1) == 1 {
@@ -317,7 +341,7 @@ impl Shared {
         let enabled = self.eq_enabled.load(Ordering::Relaxed);
         let auto_headroom = self.eq_auto_headroom.load(Ordering::Relaxed);
         let mut bands_db = [0.0f32; BAND_COUNT];
-        for (dst, src) in bands_db.iter_mut().zip(&self.eq_bands_bits) {
+        for (dst, src) in bands_db.iter_mut().zip(self.eq_bands_bits.iter()) {
             *dst = f32::from_bits(src.load(Ordering::Relaxed));
         }
         fence(Ordering::Acquire);
@@ -335,9 +359,27 @@ impl Shared {
         }
     }
 
-    /// Reads `(seq, start, end, play_requested)` atomically with respect to concurrent
-    /// [`Self::play`], [`Self::stop`], and [`Self::set_end`] calls via the `cmd_version` seqlock.
-    pub(crate) fn command_state(&self) -> (u64, u64, u64, bool) {
+    /// Wait-free read of the latest command on the audio thread. Returns `None` if nothing
+    /// changed since `last_version` or a write is currently in progress.
+    fn try_read_command(&self, last_version: u64) -> Option<(u64, u64, u64, u64, u64, bool)> {
+        let v1 = self.cmd_version.load(Ordering::Acquire);
+        if v1 == last_version || (v1 & 1) == 1 {
+            return None;
+        }
+        let seq = self.cmd_seq.load(Ordering::Relaxed);
+        let end_seq = self.cmd_end_seq.load(Ordering::Relaxed);
+        let start = self.cmd_start.load(Ordering::Relaxed);
+        let end = self.cmd_end.load(Ordering::Relaxed);
+        let play = self.cmd_play.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        if self.cmd_version.load(Ordering::Relaxed) == v1 {
+            Some((v1, seq, end_seq, start, end, play))
+        } else {
+            None
+        }
+    }
+
+    fn read_command_steady(&self) -> (u64, u64, u64, u64, u64, bool) {
         loop {
             let v1 = self.cmd_version.load(Ordering::Acquire);
             if v1 & 1 == 1 {
@@ -345,23 +387,38 @@ impl Shared {
                 continue;
             }
             let seq = self.cmd_seq.load(Ordering::Relaxed);
+            let end_seq = self.cmd_end_seq.load(Ordering::Relaxed);
             let start = self.cmd_start.load(Ordering::Relaxed);
             let end = self.cmd_end.load(Ordering::Relaxed);
             let play = self.cmd_play.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
             if self.cmd_version.load(Ordering::Relaxed) == v1 {
-                return (seq, start, end, play);
+                return (v1, seq, end_seq, start, end, play);
             }
             std::hint::spin_loop();
         }
     }
 
-    pub(crate) fn play_requested(&self) -> bool {
-        self.command_state().3
+    /// Reads `(seq, end_seq, start, end, play_requested)` atomically via the `cmd_version` seqlock.
+    pub(crate) fn command_state_with_end_seq(&self) -> (u64, u64, u64, u64, bool) {
+        let (_, seq, end_seq, start, end, play) = self.read_command_steady();
+        (seq, end_seq, start, end, play)
     }
 
-    pub(crate) fn command_seq(&self) -> u64 {
-        self.command_state().0
+    /// Reads `(seq, start, end, play_requested)` atomically with respect to concurrent
+    /// [`Self::play`], [`Self::stop`], and [`Self::set_end`] calls via the `cmd_version` seqlock.
+    pub(crate) fn command_state(&self) -> (u64, u64, u64, bool) {
+        let (seq, _, start, end, play) = self.command_state_with_end_seq();
+        (seq, start, end, play)
+    }
+
+    pub(crate) fn command_seq_and_version(&self) -> (u64, u64) {
+        let (ver, seq, _, _, _, _) = self.read_command_steady();
+        (seq, ver)
+    }
+
+    pub(crate) fn play_requested(&self) -> bool {
+        self.command_state().3
     }
 
     pub(crate) fn publish(&self, s: &ClockSnapshot) {
@@ -369,8 +426,11 @@ impl Shared {
         self.clk_version.store(v.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
         self.clk_seq.store(s.seq, Ordering::Relaxed);
+        self.clk_end_seq.store(s.end_seq, Ordering::Relaxed);
         self.clk_start.store(s.start, Ordering::Relaxed);
         self.clk_end.store(s.end, Ordering::Relaxed);
+        self.clk_total_frames
+            .store(s.total_frames, Ordering::Relaxed);
         self.clk_emitted.store(s.emitted, Ordering::Relaxed);
         self.clk_buffer.store(s.buffer, Ordering::Relaxed);
         self.clk_target.store(s.target, Ordering::Relaxed);
@@ -403,8 +463,10 @@ impl Shared {
             }
             let s = ClockSnapshot {
                 seq: self.clk_seq.load(Ordering::Relaxed),
+                end_seq: self.clk_end_seq.load(Ordering::Relaxed),
                 start: self.clk_start.load(Ordering::Relaxed),
                 end: self.clk_end.load(Ordering::Relaxed),
+                total_frames: self.clk_total_frames.load(Ordering::Relaxed),
                 emitted: self.clk_emitted.load(Ordering::Relaxed),
                 buffer: self.clk_buffer.load(Ordering::Relaxed),
                 target: self.clk_target.load(Ordering::Relaxed),
@@ -488,6 +550,12 @@ enum TailPadState {
     FlushedEndZeros,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedAttachState {
+    Unattached,
+    Attached,
+}
+
 /// Pull-model renderer running on the audio thread. Allocates only in [`Engine::new`].
 pub(crate) struct Engine {
     source: Arc<dyn PcmSource>,
@@ -517,6 +585,7 @@ pub(crate) struct Engine {
     fifo: Vec<f32>,
     fifo_pos: usize,
     fifo_len: usize,
+    fifo_src_per_frame: f64,
     crossfade_tail: Vec<f32>,
     crossfade_pos: usize,
     crossfade_len: usize,
@@ -531,6 +600,8 @@ pub(crate) struct Engine {
     skip: usize,
     playing: bool,
     applied_seq: u64,
+    applied_end_seq: u64,
+    attach_state: SharedAttachState,
     gain: f32,
     end_fade_frames: usize,
 }
@@ -654,6 +725,7 @@ impl Engine {
             fifo: vec![0.0; fifo_frames * src_ch],
             fifo_pos: 0,
             fifo_len: 0,
+            fifo_src_per_frame: f64::from(src_rate) / f64::from(dev_rate),
             crossfade_tail: vec![0.0; CROSSFADE_FRAMES * src_ch],
             crossfade_pos: 0,
             crossfade_len: 0,
@@ -668,6 +740,8 @@ impl Engine {
             skip: 0,
             playing: false,
             applied_seq: 0,
+            applied_end_seq: 0,
+            attach_state: SharedAttachState::Unattached,
             gain: 1.0,
             end_fade_frames: 0,
         })
@@ -723,6 +797,7 @@ impl Engine {
         self.rs_len = 0;
         self.fifo_pos = 0;
         self.fifo_len = 0;
+        self.fifo_src_per_frame = self.src_per_dev;
         self.crossfade_pos = 0;
         self.crossfade_len = 0;
         self.tail_pad = TailPadState::Clean;
@@ -742,6 +817,30 @@ impl Engine {
             self.gain = target_gain;
         }
         self.playing = true;
+    }
+
+    fn resume_at_position(
+        &mut self,
+        range_start: u64,
+        resume_pos: u64,
+        requested_end: u64,
+        speed: f64,
+        target_gain: f32,
+    ) {
+        self.restart(range_start, requested_end, speed, target_gain);
+        let resume = resume_pos.clamp(self.start, self.end);
+        if resume >= self.end {
+            self.cursor = self.end;
+            self.src_emitted = self.end as f64;
+            self.emitted = self.target;
+            self.playing = false;
+            return;
+        }
+        self.cursor = resume;
+        self.src_emitted = resume as f64;
+        self.emitted =
+            device_frames_for_speed(resume - self.start, self.src_rate, self.dev_rate, speed)
+                .min(self.target);
     }
 
     fn apply_eq_params(&mut self, shared: &Shared) {
@@ -799,7 +898,7 @@ impl Engine {
         let now_stretched = new_speed.to_bits() != DEFAULT_PLAYBACK_SPEED.to_bits();
         self.active_speed = new_speed;
 
-        if !self.playing {
+        if !self.is_actively_playing() {
             self.prev_speed = new_speed;
             self.speed_change_audible_ns = 0;
             self.stretch_active = now_stretched;
@@ -827,11 +926,11 @@ impl Engine {
         self.target = self.emitted.saturating_add(rem_dev);
 
         if !was_stretched && now_stretched {
-            // 1.0x -> non-1.0x: WSOLA hop 0 copies input verbatim -> sample-continuous.
+            // 1.0x -> non-1.0x: WSOLA hop 0 emits verbatim 1.0x frames tagged by `last_src_advanced()`.
             self.stretcher.reset();
             self.stretcher.set_speed(new_speed);
             self.stretch_active = true;
-            // Move any buffered FIFO frames into rs_out so stretcher consumes them first.
+            // Move any buffered 1.0x FIFO frames into rs_out so stretcher consumes them first.
             if self.fifo_len > 0 {
                 let ch = self.src_ch;
                 let max_rs = self.rs_out.len() / ch;
@@ -846,16 +945,14 @@ impl Engine {
         } else if was_stretched && !now_stretched {
             self.transition_from_stretch_to_direct();
         } else {
-            // non-1.0x -> non-1.0x: WSOLA raised-cosine COLA handles in-place speed changes.
-            self.stretcher.set_speed(new_speed);
+            // non-1.0x -> non-1.0x: capture a short crossfade tail from the old speed buffers
+            // before resetting and re-anchoring `cursor = src_emitted.round()`, eliminating
+            // multi-millisecond A/V drift from buffered old-speed hops/FIFOs.
+            self.transition_between_stretched_speeds(new_speed);
         }
     }
 
-    fn transition_from_stretch_to_direct(&mut self) {
-        // non-1.0x -> 1.0x: capture a full CROSSFADE_FRAMES tail from the stretcher before
-        // resetting so the transition back to zero-latency 1.0x bypass is always click-free
-        // (even when `fifo_len == 0` at 48 kHz / 480-frame WASAPI callbacks).
-        self.stretcher.set_speed(DEFAULT_PLAYBACK_SPEED);
+    fn capture_stretch_crossfade_tail(&mut self) -> usize {
         let ch = self.src_ch;
         let mut captured = 0usize;
         if self.fifo_len > 0 {
@@ -891,6 +988,27 @@ impl Engine {
         }
         self.crossfade_pos = 0;
         self.crossfade_len = captured;
+        captured
+    }
+
+    fn transition_between_stretched_speeds(&mut self, new_speed: f64) {
+        let _ = self.capture_stretch_crossfade_tail();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let anchor = self
+            .src_emitted
+            .round()
+            .clamp(self.start as f64, self.end as f64) as u64;
+        self.reanchor_buffers(anchor, false);
+        self.stretcher.set_speed(new_speed);
+        self.stretch_active = true;
+    }
+
+    fn transition_from_stretch_to_direct(&mut self) {
+        // non-1.0x -> 1.0x: capture a full CROSSFADE_FRAMES tail from the stretcher before
+        // resetting so the transition back to zero-latency 1.0x bypass is always click-free
+        // (even when `fifo_len == 0` at 48 kHz / 480-frame WASAPI callbacks).
+        self.stretcher.set_speed(DEFAULT_PLAYBACK_SPEED);
+        let _ = self.capture_stretch_crossfade_tail();
 
         // Re-anchor direct 1.0x read cursor at the current audible source frame.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -898,18 +1016,8 @@ impl Engine {
             .src_emitted
             .round()
             .clamp(self.start as f64, self.end as f64) as u64;
-        self.cursor = anchor;
-        self.rs_pos = 0;
-        self.rs_len = 0;
-        self.fifo_pos = 0;
-        self.fifo_len = 0;
-        self.stretcher.reset();
+        self.reanchor_buffers(anchor, false);
         self.stretch_active = false;
-        self.tail_pad = TailPadState::Clean;
-        if let Some(rs) = self.resampler.as_mut() {
-            rs.reset();
-            self.skip = rs.output_delay();
-        }
     }
 
     fn update_playback_end(&mut self, requested_end: u64) {
@@ -918,6 +1026,9 @@ impl Engine {
         if clamped_end != self.end {
             let old_end = self.end;
             self.end = clamped_end;
+            if self.src_emitted > old_end as f64 && clamped_end > old_end {
+                self.src_emitted = old_end as f64;
+            }
             let src_rem = (self.end as f64 - self.src_emitted).max(0.0);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let rem_dev = ((src_rem / self.src_per_dev) / self.active_speed)
@@ -932,6 +1043,7 @@ impl Engine {
             if self.target <= self.emitted {
                 self.reanchor_buffers(anchor, true);
             } else if clamped_end > old_end {
+                self.playing = true;
                 if self.tail_pad == TailPadState::FlushedEndZeros {
                     self.reanchor_buffers(anchor, false);
                 } else {
@@ -941,14 +1053,52 @@ impl Engine {
         }
     }
 
-    fn apply_commands(&mut self, shared: &Shared, cb_ns: u64, latency_ns: u64) {
+    pub(crate) fn apply_commands(&mut self, shared: &Shared, cb_ns: u64, latency_ns: u64) {
         // Apply EQ changes BEFORE Play/Stop so changes made while stopped snap immediately
         // before `restart()` sets `self.playing = true`.
         self.apply_eq_params(shared);
         let target_speed = shared.playback_speed();
         let target_gain = shared.volume();
-        if let Some((ver, seq, start, end, play)) = shared.try_read_command(self.cmd_version) {
+
+        if self.attach_state == SharedAttachState::Unattached {
+            self.attach_state = SharedAttachState::Attached;
+            let (ver, seq, end_seq, start, end, play) = shared.read_command_steady();
             self.cmd_version = ver;
+            self.applied_seq = seq;
+            self.applied_end_seq = end_seq;
+            self.requested_end = end;
+            let snap = shared.snapshot();
+            if seq != 0 && snap.seq == seq {
+                // Replacement Engine attaching to an already-started Shared stream after device
+                // disconnect/reconnect: resume at `snap.src_pos_at_cb` or respect natural EOF.
+                if !play || !snap.playing {
+                    self.total_frames = self.total_frames.max(self.source.total_frames());
+                    self.start = snap.start;
+                    self.end = snap.end;
+                    self.target = snap.target;
+                    self.emitted = snap.emitted.saturating_add(snap.buffer);
+                    self.src_emitted =
+                        (snap.src_pos_at_cb + snap.buffer_src_frames).min(snap.end as f64);
+                    self.active_speed = target_speed;
+                    self.prev_speed = target_speed;
+                    self.speed_change_audible_ns = 0;
+                    self.stretch_active =
+                        target_speed.to_bits() != DEFAULT_PLAYBACK_SPEED.to_bits();
+                    self.stretcher.set_speed(target_speed);
+                    self.playing = false;
+                } else {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let resume_pos = snap.src_pos_at_cb.round().max(0.0) as u64;
+                    self.resume_at_position(start, resume_pos, end, target_speed, target_gain);
+                }
+            } else if seq != 0 && play {
+                self.restart(start, end, target_speed, target_gain);
+            }
+        } else if let Some((ver, seq, end_seq, start, end, play)) =
+            shared.try_read_command(self.cmd_version)
+        {
+            self.cmd_version = ver;
+            self.applied_end_seq = end_seq;
             if seq != self.applied_seq {
                 self.applied_seq = seq;
                 if play {
@@ -962,14 +1112,48 @@ impl Engine {
                     self.crossfade_pos = 0;
                     self.crossfade_len = 0;
                 }
-            } else if self.playing {
+            } else if self.playing || (play && end > self.end) {
                 self.requested_end = end;
             }
         }
-        if self.playing {
+        if self.playing || (shared.play_requested() && self.requested_end > self.end) {
             self.update_playback_end(self.requested_end);
         }
         self.apply_speed_change(target_speed, cb_ns, latency_ns);
+    }
+
+    pub(crate) fn sync_commands_and_publish(
+        &mut self,
+        shared: &Shared,
+        cb_ns: u64,
+        latency_ns: u64,
+    ) {
+        self.apply_commands(shared, cb_ns, latency_ns);
+        let stretcher_latency_frames = if self.stretch_active && self.is_actively_playing() {
+            self.stretcher.latency_frames() as u64
+        } else {
+            0
+        };
+        shared.publish(&ClockSnapshot {
+            seq: self.applied_seq,
+            end_seq: self.applied_end_seq,
+            start: self.start,
+            end: self.end,
+            total_frames: self.total_frames,
+            emitted: self.emitted,
+            buffer: 0,
+            target: self.target,
+            src_pos_at_cb: self.src_emitted,
+            buffer_src_frames: 0.0,
+            speed: self.active_speed,
+            prev_speed: self.prev_speed,
+            speed_change_audible_ns: self.speed_change_audible_ns,
+            speed_change_src_pos: self.speed_change_src_pos,
+            stretcher_latency_frames,
+            cb_ns,
+            latency_ns,
+            playing: self.playing,
+        });
     }
 
     fn reanchor_buffers(&mut self, anchor: u64, clear_crossfade: bool) {
@@ -1086,6 +1270,7 @@ impl Engine {
                 }
                 self.cursor += avail as u64;
                 self.fifo_len = avail;
+                self.fifo_src_per_frame = self.src_per_dev;
                 return true;
             }
             if !self.produce_unscaled_to_rs_out() {
@@ -1097,6 +1282,7 @@ impl Engine {
             self.rs_pos = 0;
             self.rs_len = 0;
             self.fifo_len = n;
+            self.fifo_src_per_frame = self.src_per_dev;
             return true;
         }
 
@@ -1118,6 +1304,9 @@ impl Engine {
             }
             if outcome.output_frames_written > 0 {
                 self.fifo_len = outcome.output_frames_written;
+                let eff_rate =
+                    self.stretcher.last_src_advanced() / (outcome.output_frames_written as f64);
+                self.fifo_src_per_frame = eff_rate * self.src_per_dev;
                 return true;
             }
             if outcome.input_frames_consumed == 0 {
@@ -1209,7 +1398,7 @@ impl Engine {
             }
             written += n;
             self.emitted += n as u64;
-            self.src_emitted += n as f64 * self.src_per_dev * self.active_speed;
+            self.src_emitted += (n as f64) * self.fifo_src_per_frame;
             self.fifo_pos += n;
             self.fifo_len -= n;
         }
@@ -1276,16 +1465,27 @@ impl Engine {
             }
         }
 
-        if self.playing {
-            // Trailing silence still advances the timeline, so the clock keeps moving while
-            // the last range frames drain from the device buffer.
+        let latency_src_frames =
+            (latency_ns as f64 * 1e-9) * f64::from(self.src_rate.max(1)) * self.active_speed;
+        let draining_done =
+            self.emitted >= self.target && src_pos_before >= (self.end as f64) + latency_src_frames;
+
+        if self.playing && !draining_done {
+            // Trailing silence still advances the timeline while previously written audio drains
+            // through the WASAPI hardware buffer (`latency_ns`).
             let silence = (frames - written) as u64;
             self.emitted += silence;
             self.src_emitted += silence as f64 * self.src_per_dev * self.active_speed;
         }
+        let published_buffer = self.emitted - emitted_before;
+        let published_buf_src = self.src_emitted - src_pos_before;
+        if self.playing && draining_done {
+            self.playing = false;
+            self.speed_change_audible_ns = 0;
+        }
         self.gain = target_gain;
 
-        let stretcher_latency_frames = if self.stretch_active {
+        let stretcher_latency_frames = if self.stretch_active && self.is_actively_playing() {
             self.stretcher.latency_frames() as u64
         } else {
             0
@@ -1293,13 +1493,15 @@ impl Engine {
 
         shared.publish(&ClockSnapshot {
             seq: self.applied_seq,
+            end_seq: self.applied_end_seq,
             start: self.start,
             end: self.end,
+            total_frames: self.total_frames,
             emitted: emitted_before,
-            buffer: self.emitted - emitted_before,
+            buffer: published_buffer,
             target: self.target,
             src_pos_at_cb: src_pos_before,
-            buffer_src_frames: self.src_emitted - src_pos_before,
+            buffer_src_frames: published_buf_src,
             speed: self.active_speed,
             prev_speed: self.prev_speed,
             speed_change_audible_ns: self.speed_change_audible_ns,
@@ -1508,8 +1710,10 @@ mod tests {
     fn clock_compensates_latency_and_interpolates() {
         let snap = ClockSnapshot {
             seq: 1,
+            end_seq: 1,
             start: 10_000,
             end: 106_000,
+            total_frames: 200_000,
             emitted: 48_000,
             buffer: 480,
             target: 96_000,
@@ -1573,14 +1777,25 @@ mod tests {
             let mut eng = Engine::new(src, 48_000, 2).unwrap();
             shared.set_playback_speed(speed);
             shared.play(0, 48_000);
-            let out = render_all(&mut eng, &shared, 2, blocks);
+            let mut out = Vec::new();
+            let mut buf = vec![0.0f32; 480 * 2];
+            let mut max_stretcher_latency = 0u64;
+            for b in 0..blocks {
+                eng.render(&shared, &mut buf, 0, 0);
+                out.extend_from_slice(&buf);
+                if b < blocks / 2 {
+                    let mid = shared.snapshot();
+                    max_stretcher_latency = max_stretcher_latency.max(mid.stretcher_latency_frames);
+                }
+            }
             let f = zero_cross_freq(&out, 2, 48_000);
             assert!(
                 (f - 440.0).abs() < 15.0,
                 "speed {speed}: expected ~440 Hz, got {f} Hz"
             );
             let snap = shared.snapshot();
-            assert!(snap.stretcher_latency_frames > 0);
+            assert!(max_stretcher_latency > 0);
+            assert_eq!(snap.stretcher_latency_frames, 0);
             assert!((snap.speed - speed).abs() < f64::EPSILON);
         }
     }
@@ -2329,5 +2544,228 @@ mod tests {
             last_r, 0.0,
             "post-EQ last right sample must fade cleanly to 0.0"
         );
+    }
+
+    #[test]
+    fn engine_natural_eof_clears_playing_stops_idle_drift_and_guards_speed_change() {
+        let sr = 48_000u32;
+        let src = tone_cache(sr, 2, 48_000, 440.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new(src, sr, 2).unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        shared.set_playback_speed(1.5);
+        shared.play(0, 4_800);
+        // 4800 / 1.5 = 3200 dev frames (~7 callbacks of 480); run with 10 ms WASAPI latency.
+        let latency_ns = 10_000_000u64;
+        for cb in 0..8u64 {
+            eng.render(&shared, &mut buf, cb * 10_000_000, latency_ns);
+        }
+        // Still draining 10 ms latency immediately after last active audio callback.
+        let draining_snap = shared.snapshot();
+        assert!(draining_snap.playing);
+
+        // Drain well past EOF + latency: playing becomes false and idle callbacks freeze clocks.
+        for cb in 8..16u64 {
+            eng.render(&shared, &mut buf, cb * 10_000_000, latency_ns);
+        }
+        let eof_snap = shared.snapshot();
+        assert!(!eof_snap.playing);
+        assert_eq!(eof_snap.stretcher_latency_frames, 0);
+
+        let emitted_after_eof = eof_snap.emitted;
+        eng.render(&shared, &mut buf, 200_000_000, latency_ns);
+        let idle_snap = shared.snapshot();
+        assert_eq!(idle_snap.emitted, emitted_after_eof);
+        assert_eq!(idle_snap.buffer, 0);
+
+        // Speed change after natural EOF must not create a spurious live transition or advance src_pos.
+        shared.set_playback_speed(0.5);
+        eng.render(&shared, &mut buf, 210_000_000, latency_ns);
+        let after_speed = shared.snapshot();
+        assert!(!after_speed.playing);
+        assert_eq!(after_speed.speed_change_audible_ns, 0);
+        assert_eq!(after_speed.stretcher_latency_frames, 0);
+        assert_eq!(after_speed.emitted, emitted_after_eof);
+    }
+
+    struct ChirpSource {
+        rate: u32,
+        frames: u64,
+        f0: f64,
+        slope: f64,
+    }
+
+    impl PcmSource for ChirpSource {
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn channels(&self) -> u16 {
+            2
+        }
+        fn total_frames(&self) -> u64 {
+            self.frames
+        }
+        fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+            let n = (out.len() / 2)
+                .min(usize::try_from(self.frames.saturating_sub(start_frame)).unwrap_or(0));
+            let tau = 2.0 * std::f64::consts::PI;
+            for i in 0..n {
+                let t = (start_frame + i as u64) as f64 / f64::from(self.rate);
+                let phase = tau * (self.f0 * t + 0.5 * self.slope * t * t);
+                #[allow(clippy::cast_possible_truncation)]
+                let s = (0.5 * phase.sin()) as f32;
+                out[i * 2] = s;
+                out[i * 2 + 1] = s;
+            }
+            n
+        }
+    }
+
+    #[test]
+    fn mid_stream_speed_transitions_stay_within_2ms_av_clock_error() {
+        let measure_chirp_ms = |buf: &[f32], sr: u32, f0: f64, slope: f64| -> f64 {
+            // Measure frequency on tail half of buffer (past any 128-frame switch crossfade).
+            let mut crossings = Vec::new();
+            let start_f = 160usize;
+            let end_f = buf.len() / 2;
+            for f in start_f..(end_f - 1) {
+                let a = buf[f * 2];
+                let b = buf[(f + 1) * 2];
+                if a <= 0.0 && b > 0.0 {
+                    let frac = f64::from(-a) / f64::from(b - a);
+                    crossings.push(f as f64 + frac);
+                }
+            }
+            let first = *crossings.first().expect("first rising crossing");
+            let last = *crossings.last().expect("last rising crossing");
+            let cycles = (crossings.len() - 1) as f64;
+            let freq = cycles * f64::from(sr) / (last - first);
+            // Midpoint of measured window in source time.
+            let t_sec = (freq - f0) / slope;
+            t_sec * 1_000.0
+        };
+
+        let sr = 48_000u32;
+        let f0 = 400.0_f64;
+        let slope = 1_000.0_f64;
+        let src: Arc<dyn PcmSource> = Arc::new(ChirpSource {
+            rate: sr,
+            frames: u64::from(sr) * 10,
+            f0,
+            slope,
+        });
+        let shared = Shared::new();
+        let mut eng = Engine::new(src, sr, 2).unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        shared.set_playback_speed(4.0);
+        shared.play(0, 480_000);
+        let mut t_ns = 0u64;
+
+        // First callback (hop 0 = 1.0x) + several 4.0x callbacks.
+        eng.render(&shared, &mut buf, t_ns, 0);
+        let hop0 = shared.snapshot();
+        assert!(
+            (hop0.buffer_src_frames - 480.0).abs() <= 2.0,
+            "hop 0 must advance 1.0x source frames (~480), got {}",
+            hop0.buffer_src_frames
+        );
+        for _ in 0..8 {
+            t_ns += 10_000_000;
+            eng.render(&shared, &mut buf, t_ns, 0);
+        }
+
+        // Transition 4.0x -> 0.25x mid-stream, verifying zero clock jump & matching audio phase.
+        let before_switch = shared.snapshot();
+        let pos_before_ms = (before_switch.src_pos_at_cb + before_switch.buffer_src_frames)
+            * 1_000.0
+            / f64::from(sr);
+        shared.set_playback_speed(0.25);
+        t_ns += 10_000_000;
+        eng.render(&shared, &mut buf, t_ns, 0);
+        let at_switch = shared.snapshot();
+        let start_after_ms = at_switch.src_pos_at_cb * 1_000.0 / f64::from(sr);
+        let jump_ms = (start_after_ms - pos_before_ms).abs();
+        assert!(
+            jump_ms < 2.0,
+            "A/V clock jump across 4.0x -> 0.25x = {jump_ms:.3} ms (must be < 2 ms)"
+        );
+        // Compare actual synthesized audio time (center of tail [160..480) = frame 320) vs clock!
+        let audio_t_ms = measure_chirp_ms(&buf, sr, f0, slope);
+        let expected_mid_ms = start_after_ms
+            + (320.0 / 480.0) * (at_switch.buffer_src_frames * 1_000.0 / f64::from(sr));
+        let av_err_ms = (audio_t_ms - expected_mid_ms).abs();
+        assert!(
+            av_err_ms < 2.0,
+            "A/V drift right after 4.0x -> 0.25x: audio={audio_t_ms:.2} ms, clock={expected_mid_ms:.2} ms (err={av_err_ms:.2} ms)"
+        );
+
+        // Continue 0.25x callbacks, then switch 0.25x -> 1.5x and re-verify A/V sync < 2 ms!
+        for _ in 0..5 {
+            t_ns += 10_000_000;
+            eng.render(&shared, &mut buf, t_ns, 0);
+        }
+        let before_15 = shared.snapshot();
+        let end_025_ms =
+            (before_15.src_pos_at_cb + before_15.buffer_src_frames) * 1_000.0 / f64::from(sr);
+        shared.set_playback_speed(1.5);
+        t_ns += 10_000_000;
+        eng.render(&shared, &mut buf, t_ns, 0);
+        let at_15 = shared.snapshot();
+        let start_15_ms = at_15.src_pos_at_cb * 1_000.0 / f64::from(sr);
+        assert!(
+            (start_15_ms - end_025_ms).abs() < 2.0,
+            "A/V clock jump across 0.25x -> 1.5x = {:.3} ms",
+            (start_15_ms - end_025_ms).abs()
+        );
+        let audio_15_ms = measure_chirp_ms(&buf, sr, f0, slope);
+        let expected_15_mid_ms =
+            start_15_ms + (320.0 / 480.0) * (at_15.buffer_src_frames * 1_000.0 / f64::from(sr));
+        let av_15_err_ms = (audio_15_ms - expected_15_mid_ms).abs();
+        assert!(
+            av_15_err_ms < 2.0,
+            "A/V drift right after 0.25x -> 1.5x: audio={audio_15_ms:.2} ms, clock={expected_15_mid_ms:.2} ms (err={av_15_err_ms:.2} ms)"
+        );
+    }
+
+    #[test]
+    fn engine_swap_on_shared_resumes_mid_play_and_respects_post_eof() {
+        let sr = 48_000u32;
+        let src = tone_cache(sr, 2, 96_000, 440.0);
+        let shared = Shared::new();
+        let mut eng1 = Engine::new(src.clone(), sr, 2).unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        // 1) Engine 1 plays partway into [1_000..50_000), then disconnects and swaps to Engine 2.
+        shared.play(1_000, 50_000);
+        for cb in 0..10u64 {
+            eng1.render(&shared, &mut buf, cb * 10_000_000, 0);
+        }
+        let mid_snap = shared.snapshot();
+        assert!(mid_snap.playing);
+        assert!(mid_snap.src_pos_at_cb >= 5_000.0);
+
+        let mut eng2 = Engine::new(src.clone(), sr, 2).unwrap();
+        eng2.render(&shared, &mut buf, 110_000_000, 0);
+        let resumed_snap = shared.snapshot();
+        assert!(resumed_snap.playing);
+        assert!(
+            (resumed_snap.src_pos_at_cb - mid_snap.src_pos_at_cb).abs() <= 2.0,
+            "replacement Engine must resume at snap.src_pos_at_cb ({}), got {}",
+            mid_snap.src_pos_at_cb,
+            resumed_snap.src_pos_at_cb
+        );
+
+        // 2) Engine 2 plays all the way to natural EOF; Engine 3 swapping afterwards must NOT restart.
+        for cb in 12..130u64 {
+            eng2.render(&shared, &mut buf, cb * 10_000_000, 0);
+        }
+        assert!(!shared.snapshot().playing);
+
+        let mut eng3 = Engine::new(src, sr, 2).unwrap();
+        eng3.render(&shared, &mut buf, 2_000_000_000, 0);
+        assert!(buf.iter().all(|&s| s == 0.0));
+        assert!(!shared.snapshot().playing);
     }
 }
