@@ -237,6 +237,18 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "        } else if (Ret == AVERROR(EAGAIN) || Ret == AVERROR_INPUT_CHANGED) {\n            ConsecutiveErrors = 0;\n            if (!SentEof && ReadPacket()) {\n                if (PacketDTSLog)\n                    PacketDTSLog->push_back(Packet->dts);\n                const int SendRet = avcodec_send_packet(CodecContext, Packet);\n                av_packet_unref(Packet);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL))\n                    break;\n            } else if (!SentEof) {\n                SentEof = true;\n                const int SendRet = avcodec_send_packet(CodecContext, nullptr);\n                if (SendRet == AVERROR(ENOMEM) || SendRet == AVERROR(EINVAL))\n                    break;\n            } else {\n                break;\n            }\n        } else if (Ret == AVERROR_EOF || Ret == AVERROR(ENOMEM) || Ret == AVERROR(EINVAL)) {\n            break;\n        } else if (++ConsecutiveErrors > 64) {\n            break;\n        }",
         "videosource DecodeNextFrame tolerate transient decode errors",
     );
+    patch_once(
+        &mut text,
+        "    if (TrackNumber < 0) {\n        for (int i = 0; i < static_cast<int>(FormatContext->nb_streams); i++) {\n            if (FormatContext->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {",
+        "    if (TrackNumber < 0) {\n        for (int i = 0; i < static_cast<int>(FormatContext->nb_streams); i++) {\n            if (FormatContext->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&\n                !(FormatContext->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC)) {",
+        "videosource skip attached pictures when selecting video track",
+    );
+    patch_once(
+        &mut text,
+        "    if (FormatContext->streams[TrackNumber]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)\n        throw BestSourceException(\"Not a video track\");",
+        "    if (FormatContext->streams[TrackNumber]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||\n        (FormatContext->streams[TrackNumber]->disposition & AV_DISPOSITION_ATTACHED_PIC))\n        throw BestSourceException(\"Not a video track\");",
+        "videosource reject attached picture track selection",
+    );
     patch_d3d11(&mut text);
     patch_read_packet(&mut text, "LWVideoDecoder", "videosource ReadPacket retry");
     patch_mpegts_resync(&mut text, "videosource mpegts resync_size");

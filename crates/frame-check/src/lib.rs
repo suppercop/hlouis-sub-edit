@@ -198,6 +198,16 @@ fn serialize_empty_events_header(script: &ScriptFile) -> String {
     let mut base = script.clone();
     if let Some(sec) = base.events_section_mut() {
         sec.clear();
+        // `write_dialogue_line` always emits the standard 10-column V4+ `Dialogue:` order, so
+        // custom SSA / trimmed `[Events]` Format headers must be normalized to match.
+        sec.format = ass_core::model::DEFAULT_EVENT_FORMAT
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        sec.raw_format_line = Some(
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+                .to_owned(),
+        );
     }
     let mut header = serialize_ass(&base);
     if !header.ends_with('\n') {

@@ -3,7 +3,7 @@
 //! `BWDIF + 7-Angle ESTDIF` deinterlacing.
 
 pub use crate::color::{ColorSpaceMatrix, DeinterlaceField, HdrOutputMode, VideoColorConfig};
-use crate::{OverlayRect, SubtitleOverlay};
+use crate::{MAX_FRAME_BYTES, MAX_OVERLAY_BANDS, OverlayRect, RenderError, SubtitleOverlay};
 use std::sync::Arc;
 use wgpu::{
     BindGroup, ComputePipeline, Device, Extent3d, Queue, Texture, TextureFormat, TextureUsages,
@@ -46,13 +46,54 @@ impl From<Color> for VideoColorConfig {
     }
 }
 
+fn clamp_rect_to_extent(rect: OverlayRect, max_w: u32, max_h: u32) -> OverlayRect {
+    let clamped = OverlayRect {
+        x: rect.x.min(max_w),
+        y: rect.y.min(max_h),
+        right: rect.right.min(max_w),
+        bottom: rect.bottom.min(max_h),
+    };
+    if clamped.x < clamped.right && clamped.y < clamped.bottom {
+        clamped
+    } else {
+        OverlayRect::default()
+    }
+}
+
+fn resolve_hdr_and_peak_params(config: VideoColorConfig) -> (u32, f32, f32, f32) {
+    let (hdr_mode, sdr_white_nits, max_luminance_nits) = match config.hdr_output {
+        HdrOutputMode::EncodedPassthrough => (0u32, 203.0f32, 1000.0f32),
+        HdrOutputMode::ToneMapSdr => (1u32, 203.0f32, 1000.0f32),
+        HdrOutputMode::ScRgbHdr {
+            sdr_white_nits,
+            max_luminance_nits,
+        } => (
+            2u32,
+            if sdr_white_nits > 0.0 {
+                sdr_white_nits
+            } else {
+                203.0
+            },
+            max_luminance_nits.max(0.0),
+        ),
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let raw_peak = config.mastering_max_nits.max(config.max_cll as f32);
+    let src_peak_nits = if raw_peak > 0.0 {
+        raw_peak.clamp(203.0, 10_000.0)
+    } else {
+        1000.0
+    };
+    (hdr_mode, sdr_white_nits, max_luminance_nits, src_peak_nits)
+}
+
 fn encode_uniform(
     config: VideoColorConfig,
     depth: u32,
-    overlay: OverlayRect,
+    overlays: [OverlayRect; MAX_OVERLAY_BANDS],
     has_temporal: bool,
-) -> [u8; 80] {
-    let mut bytes = [0u8; 80];
+) -> [u8; 128] {
+    let mut bytes = [0u8; 128];
     let [rv, bu, gu, gv] = config.coefficients;
     let coeff = [rv, bu, -gu, -gv].map(|value| {
         if config.full_range {
@@ -90,33 +131,12 @@ fn encode_uniform(
         ColorSpaceMatrix::Unspecified if config.primaries == 9 => 9u32,
         other => other.to_u32(),
     };
-    let (hdr_mode, sdr_white_nits, max_luminance_nits) = match config.hdr_output {
-        HdrOutputMode::EncodedPassthrough => (0u32, 203.0f32, 1000.0f32),
-        HdrOutputMode::ToneMapSdr => (1u32, 203.0f32, 1000.0f32),
-        HdrOutputMode::ScRgbHdr {
-            sdr_white_nits,
-            max_luminance_nits,
-        } => (
-            2u32,
-            if sdr_white_nits > 0.0 {
-                sdr_white_nits
-            } else {
-                203.0
-            },
-            max_luminance_nits.max(0.0),
-        ),
-    };
+    let (hdr_mode, sdr_white_nits, max_luminance_nits, src_peak_nits) =
+        resolve_hdr_and_peak_params(config);
     let deinterlace_mode = match config.deinterlace {
         DeinterlaceField::Off => 0u32,
         DeinterlaceField::TopFieldFirst => 1u32,
         DeinterlaceField::BottomFieldFirst => 2u32,
-    };
-    #[allow(clippy::cast_precision_loss)]
-    let raw_peak = config.mastering_max_nits.max(config.max_cll as f32);
-    let src_peak_nits = if raw_peak > 0.0 {
-        raw_peak.clamp(203.0, 10_000.0)
-    } else {
-        1000.0
     };
     let flags = u32::from(config.full_range)
         | (u32::from(config.dither) << 1)
@@ -134,10 +154,22 @@ fn encode_uniform(
                 effective_matrix,
                 hdr_mode,
                 deinterlace_mode,
-                overlay.x,
-                overlay.y,
-                overlay.right,
-                overlay.bottom,
+                overlays[0].x,
+                overlays[0].y,
+                overlays[0].right,
+                overlays[0].bottom,
+                overlays[1].x,
+                overlays[1].y,
+                overlays[1].right,
+                overlays[1].bottom,
+                overlays[2].x,
+                overlays[2].y,
+                overlays[2].right,
+                overlays[2].bottom,
+                overlays[3].x,
+                overlays[3].y,
+                overlays[3].right,
+                overlays[3].bottom,
                 sdr_white_nits.to_bits(),
                 max_luminance_nits.to_bits(),
                 src_peak_nits.to_bits(),
@@ -188,7 +220,44 @@ impl VideoTexture {
     }
 
     /// Creates a [`VideoTexture`] targeting either `TextureFormat::Rgba8Unorm` (SDR/tone-mapped)
-    /// or `TextureFormat::Rgba16Float` (linear scRGB HDR).
+    /// or `TextureFormat::Rgba16Float` (linear scRGB HDR), returning [`Err`] if `width`/`height`
+    /// exceed `device.limits().max_texture_dimension_2d` or [`MAX_FRAME_BYTES`].
+    pub fn try_new_with_format(
+        device: &Device,
+        width: u32,
+        height: u32,
+        depth: u32,
+        output_format: TextureFormat,
+    ) -> Result<Self, RenderError> {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        if width == 0 || height == 0 || width > max_dim || height > max_dim {
+            return Err(RenderError::DimensionsExceedGpuLimit {
+                width,
+                height,
+                limit: max_dim,
+            });
+        }
+        let rgba_bytes = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|px| px.checked_mul(4));
+        if rgba_bytes.is_none_or(|b| b > MAX_FRAME_BYTES) {
+            return Err(RenderError::FrameSizeMismatch {
+                expected: MAX_FRAME_BYTES,
+                actual: rgba_bytes.unwrap_or(usize::MAX),
+            });
+        }
+        Ok(Self::new_with_format_clamped(
+            device,
+            width,
+            height,
+            depth,
+            output_format,
+        ))
+    }
+
+    /// Creates a [`VideoTexture`] targeting either `TextureFormat::Rgba8Unorm` (SDR/tone-mapped)
+    /// or `TextureFormat::Rgba16Float` (linear scRGB HDR), clamping dimensions to device limits.
     #[must_use]
     pub fn new_with_format(
         device: &Device,
@@ -197,8 +266,26 @@ impl VideoTexture {
         depth: u32,
         output_format: TextureFormat,
     ) -> Self {
-        let width = width.max(1);
-        let height = height.max(1);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        Self::new_with_format_clamped(
+            device,
+            width.clamp(1, max_dim),
+            height.clamp(1, max_dim),
+            depth,
+            output_format,
+        )
+    }
+
+    fn new_with_format_clamped(
+        device: &Device,
+        width: u32,
+        height: u32,
+        depth: u32,
+        output_format: TextureFormat,
+    ) -> Self {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let width = width.clamp(1, max_dim);
+        let height = height.clamp(1, max_dim);
         let size = extent(width, height);
         let chroma_size = extent(width.div_ceil(2), height.div_ceil(2));
         let (y_format, uv_format) = if depth == 10 {
@@ -220,7 +307,7 @@ impl VideoTexture {
         );
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video color metadata"),
-            size: 80,
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -499,11 +586,8 @@ impl VideoTexture {
         self.upload_with_temporal(device, queue, None, planes, None, strides, overlay, config);
     }
 
-    /// Uploads `curr` plus optional `prev`/`next` neighboring fields for motion-adaptive
-    /// `BWDIF + 7-Angle ESTDIF` deinterlacing. Allocates zero extra GPU buffers when
-    /// `config.deinterlace == DeinterlaceField::Off` or on single-frame cold seeks.
     #[allow(clippy::too_many_arguments)]
-    pub fn upload_with_temporal(
+    fn sync_temporal_planes(
         &mut self,
         device: &Device,
         queue: &Queue,
@@ -511,22 +595,10 @@ impl VideoTexture {
         curr: [&[u8]; 2],
         next: Option<[&[u8]; 2]>,
         strides: [u32; 2],
-        overlay: Option<&Arc<SubtitleOverlay>>,
-        config: VideoColorConfig,
-    ) {
-        let target_format = match config.hdr_output {
-            HdrOutputMode::ScRgbHdr { .. } => TextureFormat::Rgba16Float,
-            HdrOutputMode::EncodedPassthrough | HdrOutputMode::ToneMapSdr => {
-                TextureFormat::Rgba8Unorm
-            }
-        };
-        self.ensure_format(device, target_format);
-
-        upload(queue, &self.planes[0], curr[0], strides[0]);
-        upload(queue, &self.planes[1], curr[1], strides[1]);
-
+        deinterlace: DeinterlaceField,
+    ) -> bool {
         let use_temporal_planes =
-            config.deinterlace != DeinterlaceField::Off && (prev.is_some() || next.is_some());
+            deinterlace != DeinterlaceField::Off && (prev.is_some() || next.is_some());
         if use_temporal_planes {
             let input = TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING;
             let size = self.size;
@@ -565,7 +637,7 @@ impl VideoTexture {
                     self.output.temporal_bound = true;
                 }
             }
-        } else if config.deinterlace == DeinterlaceField::Off
+        } else if deinterlace == DeinterlaceField::Off
             && (self.temporal.is_some() || self.output.temporal_bound)
         {
             self.temporal = None;
@@ -585,6 +657,37 @@ impl VideoTexture {
                 }
             }
         }
+        use_temporal_planes
+    }
+
+    /// Uploads `curr` plus optional `prev`/`next` neighboring fields for motion-adaptive
+    /// `BWDIF + 7-Angle ESTDIF` deinterlacing. Allocates zero extra GPU buffers when
+    /// `config.deinterlace == DeinterlaceField::Off` or on single-frame cold seeks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_with_temporal(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        prev: Option<[&[u8]; 2]>,
+        curr: [&[u8]; 2],
+        next: Option<[&[u8]; 2]>,
+        strides: [u32; 2],
+        overlay: Option<&Arc<SubtitleOverlay>>,
+        config: VideoColorConfig,
+    ) {
+        let target_format = match config.hdr_output {
+            HdrOutputMode::ScRgbHdr { .. } => TextureFormat::Rgba16Float,
+            HdrOutputMode::EncodedPassthrough | HdrOutputMode::ToneMapSdr => {
+                TextureFormat::Rgba8Unorm
+            }
+        };
+        self.ensure_format(device, target_format);
+
+        upload(queue, &self.planes[0], curr[0], strides[0]);
+        upload(queue, &self.planes[1], curr[1], strides[1]);
+
+        let use_temporal_planes =
+            self.sync_temporal_planes(device, queue, prev, curr, next, strides, config.deinterlace);
 
         if let Some(overlay) = overlay {
             if !self
@@ -598,11 +701,18 @@ impl VideoTexture {
         } else {
             self.overlay = None;
         }
-        let rect = overlay.map_or_else(OverlayRect::default, |overlay| overlay.rect());
+        let rects = overlay.map_or_else(
+            || [OverlayRect::default(); MAX_OVERLAY_BANDS],
+            |overlay| {
+                overlay
+                    .active_rects()
+                    .map(|r| clamp_rect_to_extent(r, self.size.width, self.size.height))
+            },
+        );
         queue.write_buffer(
             &self.uniforms,
             0,
-            &encode_uniform(config, self.depth, rect, use_temporal_planes),
+            &encode_uniform(config, self.depth, rects, use_temporal_planes),
         );
         let Some(pipeline) = self.active_pipeline() else {
             return;
@@ -618,47 +728,85 @@ impl VideoTexture {
     }
 
     fn upload_overlay(&self, queue: &Queue, overlay: &SubtitleOverlay) {
-        let rect = overlay.rect();
-        // The shader masks pixels outside the new bounds. Old glyphs there need no clear/upload.
-        let dirty = overlay.dirty_since(self.overlay.as_ref());
-        let Some(dirty) = dirty else { return };
-        if dirty.width() == 0 || dirty.height() == 0 {
-            return;
-        }
-        let Some(dy) = dirty.y.checked_sub(rect.y) else {
-            return;
-        };
-        let Some(dx) = dirty.x.checked_sub(rect.x) else {
-            return;
-        };
-        let Some(stride) = rect.width().checked_mul(4) else {
-            return;
-        };
-        let Some(offset) = u64::from(dy)
-            .checked_mul(u64::from(stride))
-            .and_then(|row_off| row_off.checked_add(u64::from(dx) * 4))
-        else {
-            return;
-        };
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.subtitles,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: dirty.x,
-                    y: dirty.y,
-                    z: 0,
+        // The shader masks pixels outside active band bounds. Old glyphs outside need no clear.
+        let tex_w = self.size.width;
+        let tex_h = self.size.height;
+        for slice_info in overlay
+            .dirty_upload_slices(self.overlay.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            let rect = slice_info.rect;
+            let dirty = clamp_rect_to_extent(slice_info.dirty, tex_w, tex_h);
+            if dirty.width() == 0 || dirty.height() == 0 {
+                continue;
+            }
+            let Some(dy) = dirty.y.checked_sub(rect.y) else {
+                continue;
+            };
+            let Some(dx) = dirty.x.checked_sub(rect.x) else {
+                continue;
+            };
+            if dirty.right > rect.right || dirty.bottom > rect.bottom {
+                continue;
+            }
+            let Some(stride) = rect.width().checked_mul(4) else {
+                continue;
+            };
+            let Some(rel_off) = usize::try_from(dy)
+                .ok()
+                .and_then(|y| y.checked_mul(stride as usize))
+                .and_then(|row_off| {
+                    usize::try_from(dx)
+                        .ok()
+                        .and_then(|x| row_off.checked_add(x * 4))
+                })
+            else {
+                continue;
+            };
+            let Some(offset) = slice_info.rgba_offset.checked_add(rel_off) else {
+                continue;
+            };
+            let Some(copy_row_bytes) = usize::try_from(dirty.width())
+                .ok()
+                .and_then(|w| w.checked_mul(4))
+            else {
+                continue;
+            };
+            let Some(need_end) = (dirty.height() as usize)
+                .checked_sub(1)
+                .and_then(|h| h.checked_mul(stride as usize))
+                .and_then(|tail| tail.checked_add(copy_row_bytes))
+                .and_then(|len| offset.checked_add(len))
+            else {
+                continue;
+            };
+            if need_end > overlay.rgba().len() {
+                continue;
+            }
+            let Ok(offset_u64) = u64::try_from(offset) else {
+                continue;
+            };
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.subtitles,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: dirty.x,
+                        y: dirty.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            overlay.rgba(),
-            wgpu::TexelCopyBufferLayout {
-                offset,
-                bytes_per_row: Some(stride),
-                rows_per_image: None,
-            },
-            extent(dirty.width(), dirty.height()),
-        );
+                overlay.rgba(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: offset_u64,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+                extent(dirty.width(), dirty.height()),
+            );
+        }
     }
 }
 
@@ -720,6 +868,24 @@ fn view_binding(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<
 }
 
 fn upload(queue: &Queue, texture: &Texture, bytes: &[u8], stride: u32) {
+    let size = texture.size();
+    let bpp = match texture.format() {
+        TextureFormat::R8Uint => 1u32,
+        TextureFormat::Rg8Uint | TextureFormat::R16Uint => 2u32,
+        _ => 4u32,
+    };
+    let Some(row_bytes) = size.width.checked_mul(bpp) else {
+        return;
+    };
+    if stride < row_bytes {
+        return;
+    }
+    let need_bytes = (size.height.saturating_sub(1) as usize)
+        .checked_mul(stride as usize)
+        .and_then(|n| n.checked_add(row_bytes as usize));
+    if need_bytes.is_none_or(|n| bytes.len() < n) {
+        return;
+    }
     queue.write_texture(
         texture.as_image_copy(),
         bytes,
@@ -728,7 +894,7 @@ fn upload(queue: &Queue, texture: &Texture, bytes: &[u8], stride: u32) {
             bytes_per_row: Some(stride),
             rows_per_image: None,
         },
-        texture.size(),
+        size,
     );
 }
 
@@ -1335,6 +1501,113 @@ mod tests {
         assert!(
             i32::from(odd_px) - i32::from(even_px) > 150,
             "A-06: 4K rightmost 1px luma alternation blurred/shifted by horizontal_position bug: even={even_px} odd={odd_px}"
+        );
+    }
+
+    #[test]
+    fn w14_p0_oversized_dimensions_and_w14_p1_oversized_overlay_do_not_panic() {
+        let Some((device, queue)) = try_gpu_device() else {
+            return;
+        };
+        let limit = device.limits().max_texture_dimension_2d;
+        assert!(matches!(
+            VideoTexture::try_new_with_format(&device, limit + 2, 64, 8, TextureFormat::Rgba8Unorm),
+            Err(RenderError::DimensionsExceedGpuLimit { .. })
+        ));
+        let clamped = VideoTexture::new(&device, limit + 2, 64, 8);
+        assert!(clamped.matches(limit, 64, 8));
+
+        // #92: OverlayRect larger than VideoTexture bounds must clamp/reject safely without panicking.
+        let mut small_tex = VideoTexture::new(&device, 64, 64, 8);
+        let big_overlay = SubtitleOverlay {
+            rect: OverlayRect {
+                x: 0,
+                y: 0,
+                right: 128,
+                bottom: 128,
+            },
+            rgba: vec![200u8; 128 * 128 * 4],
+            regions: Vec::new(),
+            previous: std::sync::Weak::new(),
+            dirty: Some(OverlayRect {
+                x: 16,
+                y: 16,
+                right: 128,
+                bottom: 128,
+            }),
+            region_dirty: Vec::new(),
+        };
+        let ov_arc = Arc::new(big_overlay);
+        let y = vec![128u8; 64 * 64];
+        let uv = vec![128u8; 32 * 32 * 2];
+        let cfg = Color {
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: true,
+            primaries: 1,
+            transfer: 1,
+        }
+        .into_config();
+        small_tex.upload_configured(&device, &queue, [&y, &uv], [64, 64], Some(&ov_arc), cfg);
+        let _ = read_output_bytes(&device, &queue, small_tex.output(), 4);
+    }
+
+    #[test]
+    fn w14_p2_multiband_overlay_renders_both_bands_and_leaves_middle_transparent() {
+        let Some((device, queue)) = try_gpu_device() else {
+            return;
+        };
+        let (w, h) = (320u32, 240u32);
+        let ass = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 240
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,28,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,4,4,4,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,10)\\bord0\\shad0\\p1}m 0 0 l 280 0 280 20 0 20{\\p0}
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(20,210)\\bord0\\shad0\\p1}m 0 0 l 280 0 280 20 0 20{\\p0}
+";
+        let mut renderer = AssSubRenderer::new(w, h).expect("renderer");
+        renderer.load_ass_memory(ass).expect("load");
+        let ov = renderer.subtitle_overlay(1000, w, h).expect("overlay");
+        assert!(ov.regions().len() >= 2);
+        let mut tex = VideoTexture::new(&device, w, h, 8);
+        let y = vec![16u8; (w * h) as usize];
+        let uv = vec![128u8; ((w / 2) * (h / 2) * 2) as usize];
+        let cfg = Color {
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: false,
+            primaries: 1,
+            transfer: 1,
+        }
+        .into_config();
+        tex.upload_configured(&device, &queue, [&y, &uv], [w, w], Some(&ov), cfg);
+        let out = read_output_bytes(&device, &queue, tex.output(), 4);
+        // Middle pixel (160, 120) must remain dark video background (~0), while top & bottom bands
+        // render bright text pixels.
+        let mid_idx = (120 * w as usize + 160) * 4;
+        assert!(
+            out[mid_idx] < 20,
+            "unexpected text in middle gap: {}",
+            out[mid_idx]
+        );
+        let out_slice = out.as_slice();
+        let top_max = (4..36)
+            .flat_map(|yy| (120..200).map(move |xx| out_slice[(yy * w as usize + xx) * 4]))
+            .max()
+            .unwrap_or(0);
+        let bot_max = (204..238)
+            .flat_map(|yy| (120..200).map(move |xx| out_slice[(yy * w as usize + xx) * 4]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            top_max > 150 && bot_max > 150,
+            "top={top_max} bot={bot_max}"
         );
     }
 }

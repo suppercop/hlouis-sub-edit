@@ -10,7 +10,7 @@ use render::{AssSubRenderer, DeinterlaceField, HdrOutputMode};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,8 @@ pub enum PlayerCmd {
     SetLoop(bool),
     SetHdrMode(settings::HdrDisplayMode),
     SetDeinterlaceMode(settings::DeinterlaceMode),
+    SetFrameCacheBudgetMb(u64),
+    PrefetchFrame(usize),
     UpdateIndexSettings {
         idle_preindex_siblings: bool,
         index_cache_max_mb: u64,
@@ -103,12 +105,30 @@ pub struct ReadyFrame {
 }
 
 impl ReadyFrame {
+    /// Returns the flat packed Y+UV slice if backed by `curr_planes` or `rgba` (empty for
+    /// split zero-copy `hw_frame`; prefer [`Self::yuv_plane_slices`]).
     pub(crate) fn hw_plane_bytes(&self) -> &[u8] {
         if let Some(curr) = self.yuv.as_ref().and_then(|y| y.curr_planes.as_deref()) {
             curr.as_slice()
         } else {
             &self.rgba
         }
+    }
+
+    /// Borrows `(Y, UV)` plane slices with zero copies when tightly packed (supporting both
+    /// zero-copy pooled `OwnedDisplayFrame` planes and legacy flat `curr_planes`).
+    pub(crate) fn yuv_plane_slices<'a>(
+        &'a self,
+        scratch: &'a mut [Vec<u8>; 2],
+    ) -> Option<[&'a [u8]; 2]> {
+        let yuv = self.yuv.as_ref()?;
+        let len_y = (yuv.strides[0] as usize).checked_mul(self.height as usize)?;
+        resolve_hw_plane_slices(
+            yuv.hw_frame.as_deref(),
+            Some(self.hw_plane_bytes()),
+            len_y,
+            scratch,
+        )
     }
 
     pub(crate) fn software_rgba(&self) -> &[u8] {
@@ -135,15 +155,42 @@ impl ReadyFrame {
     }
 }
 
-fn prepare_preview_image(rgba: &mut Vec<u8>, width: u32, height: u32) -> Arc<egui::ColorImage> {
+pub(crate) fn resolve_hw_plane_slices<'a>(
+    hw: Option<&'a media::OwnedDisplayFrame>,
+    flat: Option<&'a [u8]>,
+    len_y: usize,
+    scratch: &'a mut [Vec<u8>; 2],
+) -> Option<[&'a [u8]; 2]> {
+    if let Some(owned) = hw {
+        let [s0, s1] = scratch;
+        return Some([
+            owned.planes[0].packed_cow(s0),
+            owned.planes[1].packed_cow(s1),
+        ]);
+    }
+    let (y, uv) = flat?.split_at_checked(len_y)?;
+    Some([y, uv])
+}
+
+fn prepare_preview_image(
+    rgba: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Option<Arc<egui::ColorImage>> {
+    let expected = media::checked_rgba_frame_bytes(width, height).ok()?;
+    if rgba.len() != expected {
+        return None;
+    }
     let size = [width as usize, height as usize];
     if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == u8::MAX) {
         match bytemuck::allocation::try_cast_vec(std::mem::take(rgba)) {
-            Ok(pixels) => return Arc::new(egui::ColorImage::new(size, pixels)),
+            Ok(pixels) => return Some(Arc::new(egui::ColorImage::new(size, pixels))),
             Err((_, buffer)) => *rgba = buffer,
         }
     }
-    Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, rgba))
+    Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+        size, rgba,
+    )))
 }
 
 /// Layout of the packed Y and UV planes, HDR/deinterlace metadata, and the subtitle overlay.
@@ -155,10 +202,43 @@ pub struct ReadyYuv {
     pub props: media::VideoFrameProps,
     pub hdr_output: HdrOutputMode,
     pub deinterlace: DeinterlaceField,
+    pub hw_frame: Option<Arc<media::OwnedDisplayFrame>>,
+    pub hw_prev: Option<Arc<media::OwnedDisplayFrame>>,
+    pub hw_next: Option<Arc<media::OwnedDisplayFrame>>,
     pub curr_planes: Option<Arc<Vec<u8>>>,
     pub prev_planes: Option<Arc<Vec<u8>>>,
     pub next_planes: Option<Arc<Vec<u8>>>,
     pub overlay: Option<Arc<render::SubtitleOverlay>>,
+}
+
+impl ReadyYuv {
+    pub(crate) fn prev_plane_slices<'a>(
+        &'a self,
+        height: u32,
+        scratch: &'a mut [Vec<u8>; 2],
+    ) -> Option<[&'a [u8]; 2]> {
+        let len_y = (self.strides[0] as usize).checked_mul(height as usize)?;
+        resolve_hw_plane_slices(
+            self.hw_prev.as_deref(),
+            self.prev_planes.as_deref().map(Vec::as_slice),
+            len_y,
+            scratch,
+        )
+    }
+
+    pub(crate) fn next_plane_slices<'a>(
+        &'a self,
+        height: u32,
+        scratch: &'a mut [Vec<u8>; 2],
+    ) -> Option<[&'a [u8]; 2]> {
+        let len_y = (self.strides[0] as usize).checked_mul(height as usize)?;
+        resolve_hw_plane_slices(
+            self.hw_next.as_deref(),
+            self.next_planes.as_deref().map(Vec::as_slice),
+            len_y,
+            scratch,
+        )
+    }
 }
 
 /// Events emitted by the background worker to the UI thread.
@@ -232,6 +312,8 @@ struct PendingAssState {
 
 type PendingAssSlot = Arc<Mutex<PendingAssState>>;
 
+type FrameArrivalSlot = Arc<(Mutex<(Option<usize>, u64)>, Condvar)>;
+
 /// Handle to the background video + subtitle worker thread.
 pub struct VideoPlayerHandle {
     cmd_tx: mpsc::Sender<PlayerCmd>,
@@ -241,6 +323,7 @@ pub struct VideoPlayerHandle {
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     activity: Arc<media::verify_scheduler::VerifyActivity>,
     queued_frames: Arc<AtomicUsize>,
+    frame_arrival: FrameArrivalSlot,
     pending_ass: PendingAssSlot,
     worker_dead_reported: AtomicBool,
     join_handle: Option<JoinHandle<()>>,
@@ -281,10 +364,12 @@ impl VideoPlayerHandle {
         let activity = Arc::new(media::verify_scheduler::VerifyActivity::default());
         let worker_activity = Arc::clone(&activity);
         let queued_frames = Arc::new(AtomicUsize::new(0));
+        let frame_arrival: FrameArrivalSlot = Arc::new((Mutex::new((None, 0)), Condvar::new()));
         let pending_ass = Arc::new(Mutex::new(PendingAssState::default()));
 
         let open_id_clone = Arc::clone(&latest_open_id);
         let queued_clone = Arc::clone(&queued_frames);
+        let arrival_clone = Arc::clone(&frame_arrival);
         let pending_ass_clone = Arc::clone(&pending_ass);
 
         let join_handle = thread::Builder::new()
@@ -296,6 +381,7 @@ impl VideoPlayerHandle {
                     &recycle_rx,
                     &open_id_clone,
                     &queued_clone,
+                    &arrival_clone,
                     &pending_ass_clone,
                     &initial_ass,
                     idle_preindex_siblings,
@@ -316,6 +402,7 @@ impl VideoPlayerHandle {
             latest_open_id,
             active_cancel: Mutex::new(None),
             queued_frames,
+            frame_arrival,
             activity,
             pending_ass,
             worker_dead_reported: AtomicBool::new(false),
@@ -487,6 +574,30 @@ impl VideoPlayerHandle {
         self.activity.note();
     }
 
+    /// Updates the paused frame & `BestSource` decode cache budget in megabytes (`#91`).
+    pub fn set_frame_cache_max_mb(&self, max_mb: u64) -> Result<(), String> {
+        self.send(PlayerCmd::SetFrameCacheBudgetMb(max_mb))
+    }
+
+    /// Hints the worker to lazily warm `target` into `clean_paused_cache` while idle (`#174`).
+    pub fn prefetch_frame(&self, target: usize) -> Result<(), String> {
+        self.send(PlayerCmd::PrefetchFrame(target))
+    }
+
+    /// Waits up to `timeout` on the frame-arrival condvar for `(target, request >= min_request)`
+    /// so `seek_and_present_frame` avoids flashing a stale frame before audio starts (`#174`).
+    #[must_use]
+    pub fn wait_frame_arrival(&self, target: usize, min_request: u64, timeout: Duration) -> bool {
+        let (lock, cvar) = &*self.frame_arrival;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |&mut (idx, req)| {
+                !(idx == Some(target) && req >= min_request)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.0 == Some(target) && guard.1 >= min_request
+    }
+
     /// Signals cancellation for the currently active indexing operation (if any).
     pub fn cancel_indexing(&self) {
         let guard = self
@@ -514,11 +625,21 @@ const EXACT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const PREINDEX_IDLE_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_POOLED_BUFFERS_PLAYING: usize = 4;
 const MAX_POOLED_BUFFERS_PAUSED: usize = 1;
-const MAX_CLEAN_PAUSED_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_CLEAN_PAUSED_BYTES: usize = 64 * 1024 * 1024;
+const MIN_CLEAN_PAUSED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CLEAN_PAUSED_BYTES_LIMIT: usize = 4096 * 1024 * 1024;
 const MAX_HARDWARE_LOOKAHEAD: usize = 4;
 // BestSource keeps 100 MiB of decoded frames by default. With room for the
 // displayed frame too, pausing after prefetch can reuse its readback.
 const HARDWARE_READBACK_WINDOW_BYTES: u64 = 100 * 1024 * 1024;
+
+fn clamp_frame_cache_bytes(max_mb: u64) -> usize {
+    let mb = max_mb.clamp(32, 4096);
+    usize::try_from(mb)
+        .unwrap_or(256)
+        .saturating_mul(1024 * 1024)
+        .clamp(MIN_CLEAN_PAUSED_BYTES, MAX_CLEAN_PAUSED_BYTES_LIMIT)
+}
 
 fn hardware_lookahead_limit(budget: u64, frame_bytes: usize) -> usize {
     let frame_bytes = frame_bytes.max(1) as u64;
@@ -541,14 +662,30 @@ struct CleanPausedFrame {
 
 impl CleanPausedFrame {
     fn byte_len(&self) -> usize {
-        if self.rgba.is_empty() {
-            self.yuv
-                .as_ref()
-                .and_then(|y| y.curr_planes.as_ref())
-                .map_or(0, |a| a.len())
+        let main = if let Some(yuv) = self.yuv.as_ref() {
+            if let Some(hw) = yuv.hw_frame.as_ref() {
+                hw.byte_len()
+            } else {
+                yuv.curr_planes
+                    .as_ref()
+                    .map_or(self.rgba.len(), |a| a.len())
+            }
         } else {
             self.rgba.len()
-        }
+        };
+        let prev = self.yuv.as_ref().map_or(0, |y| {
+            y.hw_prev.as_deref().map_or_else(
+                || y.prev_planes.as_ref().map_or(0, |a| a.len()),
+                media::OwnedDisplayFrame::byte_len,
+            )
+        });
+        let next = self.yuv.as_ref().map_or(0, |y| {
+            y.hw_next.as_deref().map_or_else(
+                || y.next_planes.as_ref().map_or(0, |a| a.len()),
+                media::OwnedDisplayFrame::byte_len,
+            )
+        });
+        main.saturating_add(prev).saturating_add(next)
     }
 }
 
@@ -559,7 +696,26 @@ struct CachedHwPlanes {
     height: u32,
     depth: u32,
     strides: [u32; 2],
+    hw: Option<Arc<media::OwnedDisplayFrame>>,
     data: Arc<Vec<u8>>,
+}
+
+impl CachedHwPlanes {
+    fn from_ready(frame: &ReadyFrame, yuv: &ReadyYuv) -> Self {
+        let data = yuv
+            .curr_planes
+            .as_ref()
+            .map_or_else(|| Arc::new(frame.rgba.clone()), Arc::clone);
+        Self {
+            frame_index: frame.frame_index,
+            width: frame.width,
+            height: frame.height,
+            depth: yuv.depth,
+            strides: yuv.strides,
+            hw: yuv.hw_frame.as_ref().map(Arc::clone),
+            data,
+        }
+    }
 }
 
 struct SwRgbFrame {
@@ -607,12 +763,17 @@ struct WorkerState {
     hardware_failed: bool,
     hdr_mode: settings::HdrDisplayMode,
     deinterlace_mode: settings::DeinterlaceMode,
+    display_rotation_deg: i32,
+    hw_prior_plane: Option<CachedHwPlanes>,
     hw_prev_plane: Option<CachedHwPlanes>,
     sw_temporal_ring: VecDeque<SwRgbFrame>,
     sw_deint_scratch: [Vec<u8>; 3],
     lookahead: VecDeque<ReadyFrame>,
     lookahead_limit: usize,
     clean_paused_cache: VecDeque<CleanPausedFrame>,
+    frame_cache_max_bytes: usize,
+    pending_prefetch: Option<usize>,
+    frame_arrival: Option<FrameArrivalSlot>,
     idle_preindex_siblings: bool,
     index_cache_max_mb: u64,
     preindex: Option<PreindexHandle>,
@@ -729,12 +890,17 @@ impl WorkerState {
             hardware_failed: false,
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Auto,
+            display_rotation_deg: 0,
+            hw_prior_plane: None,
             hw_prev_plane: None,
             sw_temporal_ring: VecDeque::with_capacity(3),
             sw_deint_scratch: [Vec::new(), Vec::new(), Vec::new()],
             lookahead: VecDeque::with_capacity(MAX_HARDWARE_LOOKAHEAD),
             lookahead_limit: 0,
             clean_paused_cache: VecDeque::new(),
+            frame_cache_max_bytes: DEFAULT_CLEAN_PAUSED_BYTES,
+            pending_prefetch: None,
+            frame_arrival: None,
             idle_preindex_siblings,
             index_cache_max_mb,
             preindex: None,
@@ -745,13 +911,14 @@ impl WorkerState {
     }
 
     fn evict_clean_paused_to_fit(&mut self, incoming_bytes: usize) -> Option<Vec<u8>> {
+        let budget = self.frame_cache_max_bytes;
         let mut cached_bytes: usize = self
             .clean_paused_cache
             .iter()
             .map(CleanPausedFrame::byte_len)
             .sum();
         let mut recycled: Option<Vec<u8>> = None;
-        while cached_bytes.saturating_add(incoming_bytes) > MAX_CLEAN_PAUSED_BYTES {
+        while cached_bytes.saturating_add(incoming_bytes) > budget {
             let Some(evicted) = self.clean_paused_cache.pop_front() else {
                 break;
             };
@@ -770,7 +937,7 @@ impl WorkerState {
     /// Evicts the oldest clean paused frames until `rgba` fits the byte budget, reusing the
     /// last evicted buffer for the copy when there is one.
     fn clean_paused_buffer(&mut self, rgba: &[u8]) -> Option<Vec<u8>> {
-        if rgba.len() > MAX_CLEAN_PAUSED_BYTES {
+        if rgba.len() > self.frame_cache_max_bytes {
             return None;
         }
         let recycled = self.evict_clean_paused_to_fit(rgba.len());
@@ -784,17 +951,31 @@ impl WorkerState {
     }
 
     fn cache_clean_hw_frame(&mut self, frame: &ReadyFrame) {
-        let bytes = frame.hw_plane_bytes();
-        if bytes.len() > MAX_CLEAN_PAUSED_BYTES {
+        let Some(yuv) = frame.yuv.as_ref() else {
+            return;
+        };
+        self.clean_paused_cache
+            .retain(|c| c.frame_index != frame.frame_index);
+        let hw_bytes = yuv.hw_frame.as_deref().map_or_else(
+            || frame.hw_plane_bytes().len(),
+            media::OwnedDisplayFrame::byte_len,
+        );
+        let prev_bytes = yuv.hw_prev.as_deref().map_or_else(
+            || yuv.prev_planes.as_ref().map_or(0, |a| a.len()),
+            media::OwnedDisplayFrame::byte_len,
+        );
+        let next_bytes = yuv.hw_next.as_deref().map_or_else(
+            || yuv.next_planes.as_ref().map_or(0, |a| a.len()),
+            media::OwnedDisplayFrame::byte_len,
+        );
+        let total_bytes = hw_bytes
+            .saturating_add(prev_bytes)
+            .saturating_add(next_bytes);
+        if total_bytes > self.frame_cache_max_bytes {
             return;
         }
-        if frame
-            .yuv
-            .as_ref()
-            .and_then(|y| y.curr_planes.as_ref())
-            .is_some()
-        {
-            if let Some(buf) = self.evict_clean_paused_to_fit(bytes.len())
+        if yuv.hw_frame.is_some() || yuv.curr_planes.is_some() {
+            if let Some(buf) = self.evict_clean_paused_to_fit(total_bytes)
                 && self.buffer_pool.len() < self.pool_cap()
             {
                 self.buffer_pool.push(buf);
@@ -808,7 +989,7 @@ impl WorkerState {
                 rgba: Vec::new(),
                 yuv: frame.yuv.clone(),
             });
-        } else if let Some(rgba) = self.clean_paused_buffer(bytes) {
+        } else if let Some(rgba) = self.clean_paused_buffer(frame.hw_plane_bytes()) {
             self.clean_paused_cache.push_back(CleanPausedFrame {
                 frame_index: frame.frame_index,
                 source_pts: frame.source_pts,
@@ -861,12 +1042,20 @@ impl WorkerState {
             .sum();
         // Keep the nearest future frames when the paused cache cannot hold the whole queue.
         while let Some(frame) = self.lookahead.pop_front() {
-            let len = frame.hw_plane_bytes().len();
-            if bytes + len > MAX_CLEAN_PAUSED_BYTES {
+            let len = frame
+                .yuv
+                .as_ref()
+                .and_then(|y| {
+                    y.hw_frame
+                        .as_deref()
+                        .map(media::OwnedDisplayFrame::byte_len)
+                })
+                .unwrap_or_else(|| frame.hw_plane_bytes().len());
+            if bytes.saturating_add(len) > self.frame_cache_max_bytes {
                 self.recycle_ready_frame(frame);
                 break;
             }
-            bytes += len;
+            bytes = bytes.saturating_add(len);
             self.clean_paused_cache.push_back(CleanPausedFrame {
                 frame_index: frame.frame_index,
                 source_pts: frame.source_pts,
@@ -878,6 +1067,18 @@ impl WorkerState {
             });
         }
         self.discard_lookahead();
+    }
+
+    fn set_frame_cache_budget_mb(&mut self, max_mb: u64) {
+        self.frame_cache_max_bytes = clamp_frame_cache_bytes(max_mb);
+        if let Some(buf) = self.evict_clean_paused_to_fit(0)
+            && self.buffer_pool.len() < self.pool_cap()
+        {
+            self.buffer_pool.push(buf);
+        }
+        if let Some(video) = self.video.as_mut() {
+            video.set_limits(self.frame_cache_max_bytes, 0);
+        }
     }
 
     fn pause_preindex_for_activity(&mut self) {
@@ -996,6 +1197,86 @@ impl WorkerState {
         res
     }
 
+    fn handle_hardware_decode_err(
+        &mut self,
+        err: &media::MediaError,
+        evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
+    ) -> Result<Option<ReadyFrame>, String> {
+        if matches!(err, media::MediaError::Cancelled) {
+            return Err(media::MediaError::Cancelled.to_string());
+        }
+        if err.is_permanent_hardware_error() {
+            self.hardware_failed = true;
+        }
+        self.discard_lookahead();
+        if let Some(evt_tx) = evt_tx
+            && !err.is_unsupported_hardware_codec()
+        {
+            let _ = evt_tx.send(PlayerEvent::HardwareFallback(err.to_string()));
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_hardware_ready_frame(
+        &mut self,
+        frame_index: usize,
+        source_pts: Option<i64>,
+        width: u32,
+        height: u32,
+        pts_ms: i64,
+        depth: u32,
+        color: render::yuv::Color,
+        props: media::VideoFrameProps,
+        lookahead_budget: u64,
+        hw_frame: Option<Arc<media::OwnedDisplayFrame>>,
+        curr_planes: Option<Arc<Vec<u8>>>,
+        decode_ms: f32,
+    ) -> ReadyFrame {
+        let sample_bytes = if depth == 10 { 2 } else { 1 };
+        let strides = [width * sample_bytes, width.div_ceil(2) * 2 * sample_bytes];
+        self.display_rotation_deg = props.rotation_deg;
+        let hdr_output =
+            crate::monitor_hdr::resolve_egui_canvas_hdr_mode(self.hdr_mode, props.is_hdr());
+        let deinterlace = resolve_deinterlace_field(self.deinterlace_mode, &props);
+        let frame_bytes = hw_frame
+            .as_deref()
+            .map(media::OwnedDisplayFrame::byte_len)
+            .or_else(|| curr_planes.as_ref().map(|p| p.len()))
+            .unwrap_or(0);
+        self.lookahead_limit = hardware_lookahead_limit(lookahead_budget, frame_bytes);
+        let yuv = ReadyYuv {
+            depth,
+            strides,
+            color,
+            props,
+            hdr_output,
+            deinterlace,
+            hw_frame,
+            hw_prev: None,
+            hw_next: None,
+            curr_planes,
+            prev_planes: None,
+            next_planes: None,
+            overlay: None,
+        };
+        ReadyFrame {
+            generation: self.generation,
+            request: self.frame_request,
+            frame_index,
+            pts_ms,
+            source_pts,
+            exact: true,
+            width,
+            height,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(yuv),
+            decode_ms,
+            render_ms: 0.0,
+        }
+    }
+
     fn decode_hardware_from<V: media::VideoProvider>(
         &mut self,
         video: Option<&mut V>,
@@ -1014,6 +1295,48 @@ impl WorkerState {
         let source_pts = video
             .time_map()
             .and_then(|map| map.pts_ns.get(frame_index).copied());
+
+        // Prefer `#175` zero-copy pooled `OwnedDisplayFrame` readback first.
+        let owned_res = if playback {
+            video.decode_d3d11_playback_owned(frame_index)
+        } else {
+            video.decode_d3d11_owned(frame_index)
+        };
+        match owned_res {
+            Ok(Some(owned)) => {
+                if media::checked_rgba_frame_bytes(owned.width, owned.height).is_err() {
+                    return Err("decoded hardware frame exceeds safety byte limit".to_owned());
+                }
+                let (width, height, pts_ms) = (owned.width, owned.height, owned.pts_ms);
+                let props = owned.frame_props();
+                let color = render::yuv::Color {
+                    coefficients: owned.coefficients,
+                    full_range: owned.full_range,
+                    primaries: owned.primaries,
+                    transfer: owned.transfer,
+                };
+                let depth = owned.depth;
+                let lookahead_budget = owned.lookahead_budget;
+                let decode_ms = t_decode.elapsed().as_secs_f32() * 1000.0;
+                return Ok(Some(self.build_hardware_ready_frame(
+                    frame_index,
+                    source_pts,
+                    width,
+                    height,
+                    pts_ms,
+                    depth,
+                    color,
+                    props,
+                    lookahead_budget,
+                    Some(Arc::new(owned)),
+                    None,
+                    decode_ms,
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => return self.handle_hardware_decode_err(&err, evt_tx),
+        }
+
         let decoded = if playback {
             video.decode_d3d11_playback(frame_index)
         } else {
@@ -1022,79 +1345,43 @@ impl WorkerState {
         let display = match decoded {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(None),
-            Err(media::MediaError::Cancelled) => {
-                return Err(media::MediaError::Cancelled.to_string());
-            }
-            Err(err) => {
-                if err.is_permanent_hardware_error() {
-                    self.hardware_failed = true;
-                }
-                self.discard_lookahead();
-                if let Some(evt_tx) = evt_tx
-                    && !err.is_unsupported_hardware_codec()
-                {
-                    let _ = evt_tx.send(PlayerEvent::HardwareFallback(err.to_string()));
-                }
-                return Ok(None);
-            }
+            Err(err) => return self.handle_hardware_decode_err(&err, evt_tx),
         };
 
         let mut rgba = self.buffer_pool.pop().unwrap_or_default();
         rgba.clear();
         let sample_bytes = if display.depth == 10 { 2 } else { 1 };
-        let strides = [
-            display.width * sample_bytes,
-            display.width.div_ceil(2) * 2 * sample_bytes,
-        ];
+        let y_stride = display.width * sample_bytes;
+        let uv_stride = display.width.div_ceil(2) * 2 * sample_bytes;
         let (width, height, pts_ms) = (display.width, display.height, display.pts_ms);
         let props = display.frame_props();
-        let hdr_output =
-            crate::monitor_hdr::resolve_egui_canvas_hdr_mode(self.hdr_mode, props.is_hdr());
-        let deinterlace = resolve_deinterlace_field(self.deinterlace_mode, &props);
         let color = render::yuv::Color {
             coefficients: display.coefficients,
             full_range: display.full_range,
             primaries: display.primaries,
             transfer: display.transfer,
         };
-        let depth = display.depth;
         rgba.reserve(
-            strides[0] as usize * height as usize
-                + strides[1] as usize * height.div_ceil(2) as usize,
+            y_stride as usize * height as usize + uv_stride as usize * height.div_ceil(2) as usize,
         );
         for plane in &display.planes {
             plane.copy_packed_to(&mut rgba);
         }
-        self.lookahead_limit = hardware_lookahead_limit(display.lookahead_budget, rgba.len());
         let decode_ms = t_decode.elapsed().as_secs_f32() * 1000.0;
-        let curr_planes = Some(Arc::new(rgba));
-        let yuv = ReadyYuv {
-            depth,
-            strides,
-            color,
-            props,
-            hdr_output,
-            deinterlace,
-            curr_planes,
-            prev_planes: None,
-            next_planes: None,
-            overlay: None,
-        };
-        Ok(Some(ReadyFrame {
-            generation: self.generation,
-            request: self.frame_request,
+        Ok(Some(self.build_hardware_ready_frame(
             frame_index,
-            pts_ms,
             source_pts,
-            exact: true,
             width,
             height,
-            rgba: Vec::new(),
-            preview_image: None,
-            yuv: Some(yuv),
+            pts_ms,
+            display.depth,
+            color,
+            props,
+            display.lookahead_budget,
+            None,
+            Some(Arc::new(rgba)),
             decode_ms,
-            render_ms: 0.0,
-        }))
+        )))
     }
 
     fn attach_temporal_hw_planes(&mut self, frame: &mut ReadyFrame) {
@@ -1107,6 +1394,9 @@ impl WorkerState {
         if yuv.deinterlace == DeinterlaceField::Off {
             yuv.prev_planes = None;
             yuv.next_planes = None;
+            yuv.hw_prev = None;
+            yuv.hw_next = None;
+            self.hw_prior_plane = None;
             if let Some(old) = self.hw_prev_plane.take()
                 && let Ok(vec) = Arc::try_unwrap(old.data)
             {
@@ -1114,45 +1404,77 @@ impl WorkerState {
             }
             return;
         }
-        let matches_dims = |w: u32, h: u32, d: u32, s: [u32; 2]| {
-            w == frame.width && h == frame.height && d == yuv.depth && s == yuv.strides
+        let (fw, fh, yd, ys) = (frame.width, frame.height, yuv.depth, yuv.strides);
+        let matches_dims =
+            |w: u32, h: u32, d: u32, s: [u32; 2]| w == fw && h == fh && d == yd && s == ys;
+        let same_frame = self.hw_prev_plane.as_ref().is_some_and(|cur| {
+            cur.frame_index == frame.frame_index
+                && matches_dims(cur.width, cur.height, cur.depth, cur.strides)
+        });
+        let assign_prev = |cand: &CachedHwPlanes, yuv: &mut ReadyYuv| {
+            if let Some(hw) = &cand.hw {
+                yuv.hw_prev = Some(Arc::clone(hw));
+                yuv.prev_planes = None;
+            } else {
+                yuv.hw_prev = None;
+                yuv.prev_planes = Some(Arc::clone(&cand.data));
+            }
         };
-        yuv.prev_planes = self
-            .hw_prev_plane
-            .as_ref()
-            .filter(|prev| {
-                prev.frame_index.checked_add(1) == Some(frame.frame_index)
-                    && matches_dims(prev.width, prev.height, prev.depth, prev.strides)
-            })
-            .map(|prev| Arc::clone(&prev.data));
-        yuv.next_planes = self
+        let prev_candidate = if same_frame {
+            self.hw_prior_plane.as_ref()
+        } else {
+            self.hw_prev_plane.as_ref().or(self.hw_prior_plane.as_ref())
+        };
+        if let Some(prev) = prev_candidate.filter(|prev| {
+            prev.frame_index.checked_add(1) == Some(frame.frame_index)
+                && matches_dims(prev.width, prev.height, prev.depth, prev.strides)
+        }) {
+            assign_prev(prev, yuv);
+        } else {
+            yuv.hw_prev = None;
+            yuv.prev_planes = None;
+        }
+
+        if let Some(next) = self
             .lookahead
             .front()
             .filter(|next| next.frame_index == frame.frame_index + 1)
             .and_then(|next| {
                 let ny = next.yuv.as_ref()?;
-                matches_dims(next.width, next.height, ny.depth, ny.strides).then(|| {
-                    ny.curr_planes
-                        .as_ref()
-                        .map_or_else(|| Arc::new(next.rgba.clone()), Arc::clone)
-                })
-            });
-        let curr_arc = yuv
-            .curr_planes
-            .as_ref()
-            .map_or_else(|| Arc::new(frame.rgba.clone()), Arc::clone);
-        let prev_old = self.hw_prev_plane.replace(CachedHwPlanes {
-            frame_index: frame.frame_index,
-            width: frame.width,
-            height: frame.height,
-            depth: yuv.depth,
-            strides: yuv.strides,
-            data: curr_arc,
-        });
-        if let Some(old) = prev_old
-            && let Ok(vec) = Arc::try_unwrap(old.data)
+                matches_dims(next.width, next.height, ny.depth, ny.strides).then_some(ny)
+            })
         {
-            self.buffer_pool.push(vec);
+            if let Some(hw) = &next.hw_frame {
+                yuv.hw_next = Some(Arc::clone(hw));
+                yuv.next_planes = None;
+            } else if let Some(curr) = &next.curr_planes {
+                yuv.hw_next = None;
+                yuv.next_planes = Some(Arc::clone(curr));
+            }
+        } else if let Some(next_front) = self
+            .lookahead
+            .front()
+            .filter(|next| next.frame_index == frame.frame_index + 1)
+            && let Some(ny) = next_front.yuv.as_ref()
+            && matches_dims(next_front.width, next_front.height, ny.depth, ny.strides)
+        {
+            yuv.hw_next = None;
+            yuv.next_planes = Some(Arc::new(next_front.rgba.clone()));
+        } else {
+            yuv.hw_next = None;
+            yuv.next_planes = None;
+        }
+
+        let _ = yuv;
+        if !same_frame && let Some(yuv_ref) = frame.yuv.as_ref() {
+            let current_cached = CachedHwPlanes::from_ready(frame, yuv_ref);
+            let shifted = self.hw_prev_plane.replace(current_cached);
+            let old_prior = std::mem::replace(&mut self.hw_prior_plane, shifted);
+            if let Some(old) = old_prior
+                && let Ok(vec) = Arc::try_unwrap(old.data)
+            {
+                self.buffer_pool.push(vec);
+            }
         }
     }
 
@@ -1160,10 +1482,13 @@ impl WorkerState {
         let start = Instant::now();
         let _trace = perf_metrics::frame_trace::span("worker.yuv_overlay");
         self.attach_temporal_hw_planes(&mut frame);
+        let rot_deg = self.display_rotation_deg;
         if let Some(yuv) = &mut frame.yuv {
+            let (disp_w, disp_h) =
+                render::display_dimensions_for_rotation(frame.width, frame.height, rot_deg);
             yuv.overlay = if self.should_render_subtitles(frame.pts_ms)? {
-                self.ensure_renderer(frame.width, frame.height)?
-                    .subtitle_overlay(frame.pts_ms, frame.width, frame.height)
+                self.ensure_renderer(disp_w, disp_h)?
+                    .subtitle_overlay_for_rotation(frame.pts_ms, frame.width, frame.height, rot_deg)
             } else {
                 None
             };
@@ -1219,6 +1544,8 @@ impl WorkerState {
         evt_tx: &mpsc::Sender<PlayerEvent>,
     ) -> Result<Option<ReadyFrame>, String> {
         let mut pre_overlay = None;
+        let mut pre_overlay_meta: Option<(u32, u32, i64)> = None;
+        let rot_deg = self.display_rotation_deg;
         let decoded = if !playback
             && self.hardware
             && !self.hardware_failed
@@ -1227,13 +1554,18 @@ impl WorkerState {
             && let Some(&pts_ms) = video.info().frame_pts_ms.get(frame_index)
         {
             let (w, h) = (video.info().width, video.info().height);
+            let (disp_w, disp_h) = render::display_dimensions_for_rotation(w, h, rot_deg);
+            pre_overlay_meta = Some((w, h, pts_ms));
             let mut renderer = self.renderer.take();
+            if let Some(r) = renderer.as_mut() {
+                r.resize(disp_w, disp_h);
+            }
             let (decode_res, overlay_res) = std::thread::scope(|scope| {
                 let sub_job = scope.spawn(|| {
                     let t = Instant::now();
                     let overlay = renderer
                         .as_mut()
-                        .and_then(|r| r.subtitle_overlay(pts_ms, w, h));
+                        .and_then(|r| r.subtitle_overlay_for_rotation(pts_ms, w, h, rot_deg));
                     (overlay, t.elapsed().as_secs_f32() * 1000.0)
                 });
                 let decode_res = self.decode_hardware(frame_index, playback, Some(evt_tx));
@@ -1249,11 +1581,13 @@ impl WorkerState {
         let Some(mut frame) = decoded else {
             return Ok(None);
         };
-        if cache_clean {
-            self.cache_clean_hw_frame(&frame);
-        }
-        if let Some((overlay, render_ms)) = pre_overlay {
+        if let Some((overlay, render_ms)) = pre_overlay
+            && pre_overlay_matches(&frame, pre_overlay_meta)
+        {
             self.attach_temporal_hw_planes(&mut frame);
+            if cache_clean {
+                self.cache_clean_hw_frame(&frame);
+            }
             if let Some(yuv) = &mut frame.yuv {
                 yuv.overlay = overlay;
             }
@@ -1262,7 +1596,14 @@ impl WorkerState {
             frame.render_ms = render_ms;
             return Ok(Some(frame));
         }
-        self.render_hardware(frame).map(Some)
+        let mut rendered = self.render_hardware(frame)?;
+        if cache_clean {
+            self.cache_clean_hw_frame(&rendered);
+        }
+        if let Some(yuv) = &mut rendered.yuv {
+            let _ = yuv.hw_frame.as_ref();
+        }
+        Ok(Some(rendered))
     }
 
     fn render_frame(
@@ -1291,8 +1632,7 @@ impl WorkerState {
             let (rgba, yuv) = if clean
                 .yuv
                 .as_ref()
-                .and_then(|y| y.curr_planes.as_ref())
-                .is_some()
+                .is_some_and(|y| y.hw_frame.is_some() || y.curr_planes.is_some())
             {
                 (Vec::new(), clean.yuv.clone())
             } else {
@@ -1332,23 +1672,45 @@ impl WorkerState {
         frame_index: usize,
         cache_clean: bool,
         rgba: &mut Vec<u8>,
-        evt_tx: &mpsc::Sender<PlayerEvent>,
+        evt_tx: Option<&mpsc::Sender<PlayerEvent>>,
     ) -> Result<DecodedSwMeta, String> {
         let video = self
             .video
             .as_mut()
             .ok_or_else(|| "no video loaded".to_owned())?;
-        let (width, height) = (video.info().width, video.info().height);
+        let prev_dims = (video.info().width, video.info().height);
+        let prev_kind = video.kind();
         if frame_index >= video.info().num_frames {
             return Err("frame out of range".to_owned());
         }
 
         let t_decode = Instant::now();
         let decode_res = video.decode_frame_with_options_into(frame_index, rgba, true);
-        if let Some(notice) = video.take_fallback_notice() {
-            let _ = evt_tx.send(PlayerEvent::ProviderNotice(notice));
+        if let Some(notice) = video.take_fallback_notice()
+            && let Some(tx) = evt_tx
+        {
+            let _ = tx.send(PlayerEvent::ProviderNotice(notice));
         }
         let pts_ms = decode_res.map_err(|err| err.to_string())?;
+        let info = video.info();
+        let (width, height) = (info.width, info.height);
+        if ((width, height) != prev_dims || video.kind() != prev_kind)
+            && let Some(tx) = evt_tx
+        {
+            let pos_frame = u32::try_from(frame_index).unwrap_or(0);
+            let _ = tx.send(PlayerEvent::PacketReady {
+                info: info.clone(),
+                position: (pts_ms, pos_frame),
+            });
+        }
+        let expected_len =
+            media::checked_rgba_frame_bytes(width, height).map_err(|e| e.to_string())?;
+        if rgba.len() != expected_len {
+            return Err(format!(
+                "decoded RGBA buffer mismatch: got {}, expected {expected_len}",
+                rgba.len()
+            ));
+        }
         let props = video.last_frame_props();
         let deint_field = resolve_deinterlace_field(self.deinterlace_mode, &props);
         let source_pts = video.presentation_ns(frame_index);
@@ -1369,6 +1731,8 @@ impl WorkerState {
             && exact
             && let Some(buf) = self.clean_paused_buffer(rgba)
         {
+            self.clean_paused_cache
+                .retain(|c| c.frame_index != frame_index);
             self.clean_paused_cache.push_back(CleanPausedFrame {
                 frame_index,
                 source_pts,
@@ -1411,7 +1775,7 @@ impl WorkerState {
             self.clean_paused_cache.push_back(clean);
             out
         } else {
-            match self.decode_software_uncached(frame_index, cache_clean, &mut rgba, evt_tx) {
+            match self.decode_software_uncached(frame_index, cache_clean, &mut rgba, Some(evt_tx)) {
                 Ok(decoded) => decoded,
                 Err(err) => {
                     self.buffer_pool.push(rgba);
@@ -1429,12 +1793,14 @@ impl WorkerState {
         );
 
         let t_render = Instant::now();
+        let rot_deg = self.display_rotation_deg;
+        let (disp_w, disp_h) = render::display_dimensions_for_rotation(width, height, rot_deg);
         let render_res = match self.should_render_subtitles(pts_ms) {
-            Ok(true) => match self.ensure_renderer(width, height) {
+            Ok(true) => match self.ensure_renderer(disp_w, disp_h) {
                 Ok(renderer) => {
                     let _trace = perf_metrics::frame_trace::span("worker.rgba_overlay");
                     renderer
-                        .render_and_blend_rgba(pts_ms, &mut rgba, width, height)
+                        .render_and_blend_rotated_rgba(pts_ms, &mut rgba, width, height, rot_deg)
                         .map(|_| ())
                         .map_err(|e| e.to_string())
                 }
@@ -1451,7 +1817,8 @@ impl WorkerState {
         }
 
         let preview_image = (self.playback_drive == PlaybackDrive::Transport)
-            .then(|| prepare_preview_image(&mut rgba, width, height));
+            .then(|| prepare_preview_image(&mut rgba, width, height))
+            .flatten();
         Ok(ReadyFrame {
             generation: self.generation,
             request: self.frame_request,
@@ -1701,11 +2068,20 @@ fn deinterlace_software_rgba(
     ring.push_back(curr_frame);
 }
 
+#[inline]
+const fn pre_overlay_matches(frame: &ReadyFrame, meta: Option<(u32, u32, i64)>) -> bool {
+    let Some((w, h, pts_ms)) = meta else {
+        return false;
+    };
+    frame.width == w && frame.height == h && frame.pts_ms == pts_ms
+}
+
 #[derive(Default)]
 struct CoalesceSegment {
     ass_snapshot: Option<PlayerCmd>,
     ass_edit: PendingAssEdit,
     request_frame: Option<(usize, bool, u64)>,
+    prefetch_frame: Option<usize>,
 }
 
 impl CoalesceSegment {
@@ -1727,11 +2103,14 @@ impl CoalesceSegment {
         }
 
         if let Some((target, playback, request)) = self.request_frame.take() {
+            self.prefetch_frame = None;
             out.push(PlayerCmd::RequestFrame {
                 target,
                 playback,
                 request,
             });
+        } else if let Some(target) = self.prefetch_frame.take() {
+            out.push(PlayerCmd::PrefetchFrame(target));
         }
     }
 }
@@ -1805,6 +2184,9 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
                     seg.ass_edit = PendingAssEdit::Edit(edit);
                 }
             }
+            PlayerCmd::PrefetchFrame(target) => {
+                seg.prefetch_frame = Some(target);
+            }
             barrier => {
                 seg.flush(&mut out);
                 push_barrier_coalescing_motion(&mut out, barrier);
@@ -1822,6 +2204,7 @@ fn worker_loop(
     recycle_rx: &mpsc::Receiver<Vec<u8>>,
     latest_open_id: &AtomicU64,
     queued_frames: &AtomicUsize,
+    frame_arrival: &FrameArrivalSlot,
     pending_ass: &PendingAssSlot,
     initial_ass: &str,
     idle_preindex_siblings: bool,
@@ -1842,6 +2225,7 @@ fn worker_loop(
         activity,
     );
     state.pending_ass = Arc::clone(pending_ass);
+    state.frame_arrival = Some(Arc::clone(frame_arrival));
 
     loop {
         drain_recycled_buffers(&mut state, recycle_rx);
@@ -1906,7 +2290,39 @@ fn worker_loop(
             step_playback(&mut state, evt_tx, queued_frames, ctx);
         } else if let Some(target) = state.lookahead_target() {
             prefetch_hardware(&mut state, target);
+        } else if !state.playing
+            && let Some(target) = state.pending_prefetch.take()
+        {
+            prefetch_paused_frame(&mut state, target);
         }
+    }
+}
+
+fn prefetch_paused_frame(state: &mut WorkerState, target: usize) {
+    if state.video.is_none()
+        || state
+            .clean_paused_cache
+            .iter()
+            .any(|c| c.frame_index == target)
+    {
+        return;
+    }
+    if let Some(v) = state.video.as_ref()
+        && target >= v.info().num_frames
+    {
+        return;
+    }
+    if let Ok(Some(frame)) = state.decode_hardware(target, false, None) {
+        state.cache_clean_hw_frame(&frame);
+        return;
+    }
+    let mut rgba = state.buffer_pool.pop().unwrap_or_default();
+    if state
+        .decode_software_uncached(target, true, &mut rgba, None)
+        .is_err()
+        || !rgba.is_empty()
+    {
+        state.buffer_pool.push(rgba);
     }
 }
 
@@ -1960,7 +2376,9 @@ fn recv_next_cmd(
                 Err(mpsc::RecvTimeoutError::Disconnected) => NextCmd::Disconnected,
             }
         }
-    } else if state.lookahead_target().is_some() {
+    } else if state.lookahead_target().is_some()
+        || (!state.playing && state.pending_prefetch.is_some())
+    {
         match cmd_rx.try_recv() {
             Ok(c) => NextCmd::Command(c),
             Err(mpsc::TryRecvError::Empty) => NextCmd::IdleTick,
@@ -1983,6 +2401,14 @@ fn recv_next_cmd(
             Ok(c) => NextCmd::Command(c),
             Err(_) => NextCmd::Disconnected,
         }
+    }
+}
+
+fn notify_frame_arrival(slot: Option<&FrameArrivalSlot>, frame_index: usize, request: u64) {
+    if let Some(shared) = slot {
+        let (lock, cvar) = &**shared;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = (Some(frame_index), request);
+        cvar.notify_all();
     }
 }
 
@@ -2012,6 +2438,7 @@ fn step_playback(
 
     match state.render_frame(next_frame, false, true, evt_tx) {
         Ok(frame) => {
+            let arrival = (frame.frame_index, frame.request);
             state.subtitle_redraw_pending = false;
             state.current_frame = next_frame;
             state.displayed_pts = Some(frame.pts_ms);
@@ -2019,6 +2446,7 @@ fn step_playback(
             state.displayed_exact = frame.exact;
             queued_frames.fetch_add(1, Ordering::Relaxed);
             let _ = evt_tx.send(PlayerEvent::Frame(frame));
+            notify_frame_arrival(state.frame_arrival.as_ref(), arrival.0, arrival.1);
             ctx.request_repaint();
         }
         Err(err) => {
@@ -2073,7 +2501,7 @@ fn predecode_first_frame(
     }
 
     let mut rgba = state.buffer_pool.pop().unwrap_or_default();
-    match state.decode_software_uncached(0, cache_clean, &mut rgba, evt_tx) {
+    match state.decode_software_uncached(0, cache_clean, &mut rgba, Some(evt_tx)) {
         Ok(meta) => PredecodedFirstFrame::Software {
             rgba,
             pts_ms: meta.pts_ms,
@@ -2111,12 +2539,16 @@ fn finish_first_frame(
             decode_ms,
         } => {
             let t_render = Instant::now();
+            let rot_deg = state.display_rotation_deg;
+            let (disp_w, disp_h) = render::display_dimensions_for_rotation(width, height, rot_deg);
             let render_res = match state.should_render_subtitles(pts_ms) {
-                Ok(true) => match state.ensure_renderer(width, height) {
+                Ok(true) => match state.ensure_renderer(disp_w, disp_h) {
                     Ok(renderer) => {
                         let _trace = perf_metrics::frame_trace::span("worker.rgba_overlay");
                         renderer
-                            .render_and_blend_rgba(pts_ms, &mut rgba, width, height)
+                            .render_and_blend_rotated_rgba(
+                                pts_ms, &mut rgba, width, height, rot_deg,
+                            )
                             .map(|_| ())
                             .map_err(|e| e.to_string())
                     }
@@ -2129,7 +2561,8 @@ fn finish_first_frame(
             match render_res {
                 Ok(()) => {
                     let preview_image = (state.playback_drive == PlaybackDrive::Transport)
-                        .then(|| prepare_preview_image(&mut rgba, width, height));
+                        .then(|| prepare_preview_image(&mut rgba, width, height))
+                        .flatten();
                     Ok(ReadyFrame {
                         generation: state.generation,
                         request: state.frame_request,
@@ -2155,6 +2588,7 @@ fn finish_first_frame(
     };
     match ready {
         Ok(frame) => {
+            let arrival = (frame.frame_index, frame.request);
             state.subtitle_redraw_pending = false;
             state.current_frame = 0;
             state.displayed_pts = Some(frame.pts_ms);
@@ -2162,6 +2596,7 @@ fn finish_first_frame(
             state.displayed_exact = frame.exact;
             queued_frames.fetch_add(1, Ordering::Relaxed);
             let _ = evt_tx.send(PlayerEvent::Frame(frame));
+            notify_frame_arrival(state.frame_arrival.as_ref(), arrival.0, arrival.1);
         }
         Err(err) => {
             let _ = evt_tx.send(PlayerEvent::Error(err));
@@ -2187,6 +2622,9 @@ fn handle_open_video(
     state.deferred_frame = None;
     state.set_playing(false);
     state.clear_clean_paused();
+    state.pending_prefetch = None;
+    state.display_rotation_deg = 0;
+    state.hw_prior_plane = None;
     state.hw_prev_plane = None;
     state.sw_temporal_ring.clear();
     state.stop_preindex(evt_tx);
@@ -2268,6 +2706,7 @@ fn handle_open_video(
         let predecoded = match res {
             Ok(mut video) => {
                 if open_id == latest_open_id.load(Ordering::Acquire) {
+                    video.set_limits(state.frame_cache_max_bytes, 0);
                     let notice = video.take_fallback_notice();
                     let initial_progress = video.index_progress();
                     let info = video.info().clone();
@@ -2276,6 +2715,7 @@ fn handle_open_video(
                         || path.display().to_string(),
                         |n| n.to_string_lossy().into_owned(),
                     );
+                    state.display_rotation_deg = rotation_deg;
                     state.video = Some(video);
                     state.hardware_failed = false;
                     state.lookahead_limit = 0;
@@ -2392,6 +2832,7 @@ fn handle_exact_upgrade_switched(
     let preserve_cached_frames = video.verified_timeline_matches() && !frame_numbers_changed;
     let still_indexing = video.is_indexing();
     let exact_rotation = video.stream_metadata().rotation_deg;
+    state.display_rotation_deg = exact_rotation;
     let pts_ms = state.displayed_pts.unwrap_or(0);
     let mapped = remap_position(
         video,
@@ -2507,6 +2948,7 @@ fn publish_packet_ready(
 ) {
     state.clear_clean_paused();
     state.discard_lookahead();
+    state.hw_prior_plane = None;
     state.hw_prev_plane = None;
     state.sw_temporal_ring.clear();
     state.current_frame = position.1 as usize;
@@ -2547,6 +2989,7 @@ fn reconcile_caches_after_upgrade(state: &mut WorkerState, preserve_cached_frame
     if !preserve_cached_frames {
         state.clear_clean_paused();
         state.discard_lookahead();
+        state.hw_prior_plane = None;
         state.hw_prev_plane = None;
         state.sw_temporal_ring.clear();
     }
@@ -2655,6 +3098,7 @@ fn handle_command_inner(
             | PlayerCmd::SetDeinterlaceMode(_)
     ) {
         state.discard_lookahead();
+        state.pending_prefetch = None;
     }
     match cmd {
         PlayerCmd::FrameSlotAvailable => {}
@@ -2681,6 +3125,7 @@ fn handle_command_inner(
                 state.deinterlace_mode = mode;
                 state.clear_clean_paused();
                 if matches!(mode, settings::DeinterlaceMode::Off) {
+                    state.hw_prior_plane = None;
                     state.hw_prev_plane = None;
                     state.sw_temporal_ring.clear();
                 }
@@ -2688,6 +3133,12 @@ fn handle_command_inner(
                     state.generation = state.generation.wrapping_add(1);
                     emit_seek_frame(state, state.current_frame, evt_tx, queued_frames, ctx);
                 }
+            }
+        }
+        PlayerCmd::SetFrameCacheBudgetMb(max_mb) => state.set_frame_cache_budget_mb(max_mb),
+        PlayerCmd::PrefetchFrame(target) => {
+            if !state.playing {
+                state.pending_prefetch = Some(target);
             }
         }
         PlayerCmd::UpdateIndexSettings {
@@ -2770,6 +3221,7 @@ fn handle_command_inner(
             playback,
             request,
         } => {
+            state.pending_prefetch = None;
             state.frame_request = request;
             emit_requested_frame(state, target, playback, evt_tx, queued_frames, ctx);
         }
@@ -2960,6 +3412,7 @@ fn emit_frame(
     let ready = state.render_frame(target, !playback && !state.playing, playback, evt_tx);
     match ready {
         Ok(frame) => {
+            let arrival = (frame.frame_index, frame.request);
             state.subtitle_redraw_pending = false;
             state.current_frame = target;
             state.displayed_pts = Some(frame.pts_ms);
@@ -2967,6 +3420,7 @@ fn emit_frame(
             state.displayed_exact = frame.exact;
             queued_frames.fetch_add(1, Ordering::Relaxed);
             let _ = evt_tx.send(PlayerEvent::Frame(frame));
+            notify_frame_arrival(state.frame_arrival.as_ref(), arrival.0, arrival.1);
         }
         Err(err) => {
             let _ = evt_tx.send(PlayerEvent::Error(err));
@@ -3363,6 +3817,9 @@ mod tests {
                 props: media::VideoFrameProps::default(),
                 hdr_output: HdrOutputMode::EncodedPassthrough,
                 deinterlace: DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
                 curr_planes: None,
                 prev_planes: None,
                 next_planes: None,
@@ -3981,6 +4438,9 @@ mod tests {
                     props: media::VideoFrameProps::default(),
                     hdr_output: HdrOutputMode::EncodedPassthrough,
                     deinterlace: DeinterlaceField::TopFieldFirst,
+                    hw_frame: None,
+                    hw_prev: None,
+                    hw_next: None,
                     curr_planes: Some(Arc::clone(&shared)),
                     prev_planes: None,
                     next_planes: None,
@@ -4016,5 +4476,257 @@ mod tests {
         reconcile_caches_after_upgrade(&mut state, false);
         assert!(state.hw_prev_plane.is_none());
         assert!(state.sw_temporal_ring.is_empty());
+    }
+
+    #[test]
+    fn w14_p1_frame_cache_budget_8k_active_frame_and_temporal_accounting() {
+        let mut state = test_state();
+        let bytes_8k_rgba = 7_680 * 4_320 * 4;
+        // At base 64 MiB default, 8K RGBA (126.6 MiB) does not fit; once dynamic budget is raised
+        // to settings default 256 MiB via `set_frame_cache_budget_mb(256)`, 8K fits cleanly.
+        assert_eq!(state.frame_cache_max_bytes, 64 * 1024 * 1024);
+        state.set_frame_cache_budget_mb(256);
+        assert_eq!(state.frame_cache_max_bytes, 256 * 1024 * 1024);
+        assert!(bytes_8k_rgba <= state.frame_cache_max_bytes);
+        let retained_ok = state.evict_clean_paused_to_fit(bytes_8k_rgba);
+        let _ = retained_ok;
+        // Verify active paused frame with temporal prev+next accounts for all planes cleanly.
+        let entry_with_temporal = CleanPausedFrame {
+            frame_index: 10,
+            source_pts: None,
+            pts_ms: 400,
+            width: 64,
+            height: 64,
+            rgba: Vec::new(),
+            yuv: Some(ReadyYuv {
+                depth: 8,
+                strides: [64; 2],
+                color: render::yuv::Color {
+                    coefficients: [104_597, 132_201, 25_675, 53_279],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps::default(),
+                hdr_output: HdrOutputMode::EncodedPassthrough,
+                deinterlace: DeinterlaceField::TopFieldFirst,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(vec![1; 1024])),
+                prev_planes: Some(Arc::new(vec![2; 1024])),
+                next_planes: Some(Arc::new(vec![3; 1024])),
+                overlay: None,
+            }),
+        };
+        assert_eq!(entry_with_temporal.byte_len(), 3072);
+
+        state.set_frame_cache_budget_mb(32);
+        assert_eq!(state.frame_cache_max_bytes, 32 * 1024 * 1024);
+        assert!(bytes_8k_rgba > state.frame_cache_max_bytes);
+        state.set_frame_cache_budget_mb(512);
+        assert_eq!(state.frame_cache_max_bytes, 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn w14_p1_paused_redraw_keeps_temporal_prev_plane_without_shifting() {
+        let mut state = test_state();
+        state.deinterlace_mode = settings::DeinterlaceMode::TopFieldFirst;
+        let mk_hw = |idx: usize, byte: u8| ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: idx,
+            pts_ms: i64::try_from(idx).unwrap_or(0) * 40,
+            source_pts: None,
+            exact: true,
+            width: 64,
+            height: 64,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(ReadyYuv {
+                depth: 8,
+                strides: [64; 2],
+                color: render::yuv::Color {
+                    coefficients: [104_597, 132_201, 25_675, 53_279],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps::default(),
+                hdr_output: HdrOutputMode::EncodedPassthrough,
+                deinterlace: DeinterlaceField::TopFieldFirst,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(vec![byte; 64 * 64 * 3 / 2])),
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        let mut f0 = mk_hw(0, 10);
+        let f0_arc = Arc::clone(f0.yuv.as_ref().unwrap().curr_planes.as_ref().unwrap());
+        state.attach_temporal_hw_planes(&mut f0);
+
+        // First render of frame 1 picks up frame 0 as `prev_planes`.
+        let mut f1_first = mk_hw(1, 20);
+        state.attach_temporal_hw_planes(&mut f1_first);
+        assert!(Arc::ptr_eq(
+            f1_first.yuv.as_ref().unwrap().prev_planes.as_ref().unwrap(),
+            &f0_arc
+        ));
+
+        // Second render of frame 1 (paused subtitle redraw while typing) must STILL retain
+        // frame 0 in `prev_planes` instead of losing BWDIF temporal reference.
+        let mut f1_redraw = mk_hw(1, 20);
+        state.attach_temporal_hw_planes(&mut f1_redraw);
+        assert!(
+            Arc::ptr_eq(
+                f1_redraw
+                    .yuv
+                    .as_ref()
+                    .unwrap()
+                    .prev_planes
+                    .as_ref()
+                    .unwrap(),
+                &f0_arc
+            ),
+            "paused redraw on frame 1 must preserve frame 0 prev_planes"
+        );
+    }
+
+    #[test]
+    fn w14_p1_pre_overlay_mismatch_and_w14_p0_prepare_preview_image_guard() {
+        let f = ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 5,
+            pts_ms: 200,
+            source_pts: None,
+            exact: true,
+            width: 1280,
+            height: 720,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        assert!(pre_overlay_matches(&f, Some((1280, 720, 200))));
+        assert!(!pre_overlay_matches(&f, Some((1920, 1080, 200))));
+        assert!(!pre_overlay_matches(&f, Some((1280, 720, 240))));
+
+        // Mismatched RGBA slice length must return None cleanly instead of panicking inside ColorImage.
+        let mut bad_rgba = vec![255u8; 64 * 64 * 4];
+        assert!(prepare_preview_image(&mut bad_rgba, 128, 64).is_none());
+        let mut ok_rgba = vec![255u8; 4 * 4 * 4];
+        assert!(prepare_preview_image(&mut ok_rgba, 4, 4).is_some());
+    }
+
+    #[test]
+    fn w14_p2_prefetch_coalescing_and_frame_arrival_condvar_wake() {
+        let batched = coalesce_commands(vec![
+            PlayerCmd::PrefetchFrame(10),
+            PlayerCmd::PrefetchFrame(12),
+        ]);
+        assert!(matches!(batched.as_slice(), [PlayerCmd::PrefetchFrame(12)]));
+
+        let superseded = coalesce_commands(vec![
+            PlayerCmd::PrefetchFrame(10),
+            PlayerCmd::RequestFrame {
+                target: 5,
+                playback: false,
+                request: 9,
+            },
+        ]);
+        assert!(matches!(
+            superseded.as_slice(),
+            [PlayerCmd::RequestFrame {
+                target: 5,
+                request: 9,
+                ..
+            }]
+        ));
+
+        let ctx = egui::Context::default();
+        let h = VideoPlayerHandle::spawn_inner(
+            String::new(),
+            false,
+            256,
+            ctx,
+            false,
+            false,
+            PlaybackDrive::Transport,
+        )
+        .expect("spawn");
+        let slot = Arc::clone(&h.frame_arrival);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            notify_frame_arrival(Some(&slot), 42, 7);
+        });
+        assert!(h.wait_frame_arrival(42, 7, Duration::from_millis(500)));
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn w14_p2_rotated_90deg_hardware_render_composites_subtitles_for_upright_display() {
+        let mut state = test_state();
+        state.display_rotation_deg = 90;
+        let ass = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\n\
+                   [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+                   Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1\n\
+                   [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+                   Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an5\\pos(540,1800)\\bord0\\shad0\\p1}m 0 0 l 60 0 60 30 0 30{\\p0}\n";
+        state.ass_script = AssContent::Memory(ass.to_owned());
+        let frame = ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 0,
+            pts_ms: 1000,
+            source_pts: None,
+            exact: true,
+            width: 1920,
+            height: 1080,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(ReadyYuv {
+                depth: 8,
+                strides: [1920, 1920],
+                color: render::yuv::Color {
+                    coefficients: [104_597, 132_201, 25_675, 53_279],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps {
+                    rotation_deg: 90,
+                    ..media::VideoFrameProps::default()
+                },
+                hdr_output: HdrOutputMode::EncodedPassthrough,
+                deinterlace: DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(vec![16; 1920 * 1080 * 3 / 2])),
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        let rendered = state.render_hardware(frame).expect("render_hardware");
+        let ov = rendered
+            .yuv
+            .as_ref()
+            .and_then(|y| y.overlay.as_ref())
+            .expect("90-deg overlay must render");
+        let rect = ov.rect();
+        assert!(
+            ov.sample_at(1800, 539).is_some_and(|p| p[3] > 200),
+            "expected upright rotated overlay near (1800, 539), rect={rect:?}"
+        );
     }
 }

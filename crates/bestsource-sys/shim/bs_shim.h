@@ -177,8 +177,15 @@ typedef struct bs_display_frame {
 /* Pre-warms the shared D3D11VA hardware device on any thread (idempotent). */
 void bs_d3d11_prewarm(void);
 
+typedef struct bs_retained_display_frame bs_retained_display_frame;
+
 /* Plane pointers are valid until the next video decode call or close. */
 int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_frame *out, char *err, size_t err_len);
+/* Same as `bs_video_get_frame_d3d11`, but also retains the underlying refcounted frame buffers
+   so callers can upload/reuse planes directly without an intermediate AVFrame -> Vec<u8> copy. */
+int bs_video_get_frame_d3d11_retained(bs_video *v, int64_t n, int playback, bs_display_frame *out,
+                                      bs_retained_display_frame **retained_out, char *err, size_t err_len);
+void bs_retained_display_frame_free(bs_retained_display_frame *f);
 
 int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptrdiff_t stride, int width,
                             int height, int64_t *pts_out, char *err, size_t err_len);
@@ -239,6 +246,8 @@ void bs_quick_set_partial_index(bs_quick *q, bs_partial_index *partial);
 void bs_quick_close(bs_quick *q);
 /* An empty output means the packet target did not match a decoded frame. */
 int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame *out, char *err, size_t err_len);
+int bs_quick_get_frame_d3d11_retained(bs_quick *q, int64_t n, bs_display_frame *out,
+                                      bs_retained_display_frame **retained_out, char *err, size_t err_len);
 void bs_quick_get_props(const bs_quick *q, bs_quick_props *out);
 void bs_quick_get_frame_props(const bs_quick *q, bs_frame_props *out);
 /* Decodes the frame displayed at frame slot n (CFR estimate) into RGBA8. Sequential n is cheap;

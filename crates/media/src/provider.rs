@@ -120,6 +120,25 @@ pub trait VideoProvider: Send {
         self.decode_d3d11(frame_index)
     }
 
+    /// D3D11VA display frames returning owned reference-counted planes (`#175`).
+    fn decode_d3d11_owned(
+        &mut self,
+        _frame_index: usize,
+    ) -> Result<Option<crate::bestsource::OwnedDisplayFrame>, MediaError> {
+        Ok(None)
+    }
+
+    /// Clock-driven owned D3D11VA request (`#175`).
+    fn decode_d3d11_playback_owned(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<crate::bestsource::OwnedDisplayFrame>, MediaError> {
+        self.decode_d3d11_owned(frame_index)
+    }
+
+    /// Updates internal decoder cache limits (`max_cache_bytes`, `max_decoders`).
+    fn set_limits(&mut self, _max_cache_bytes: usize, _max_decoders: i32) {}
+
     /// `true` when frame numbers, timestamps and keyframes are exact (indexed). An
     /// approximate source has no keyframe list and estimates frame numbers from time.
     fn is_frame_exact(&self) -> bool {
@@ -531,6 +550,7 @@ pub struct HybridVideo {
     path: PathBuf,
     video_track: i32,
     partial: Option<PartialIndex>,
+    limits: Option<(usize, i32)>,
     fallback_notice: Option<String>,
     runtime_fallback_error: Option<MediaError>,
 }
@@ -660,6 +680,7 @@ impl HybridVideo {
             path: path.to_path_buf(),
             video_track: opts.bestsource.track,
             partial: Some(partial),
+            limits: None,
             fallback_notice,
             runtime_fallback_error: None,
         })
@@ -793,6 +814,7 @@ impl HybridVideo {
             path: path.to_path_buf(),
             video_track: opts.bestsource.track,
             partial: None,
+            limits: None,
             fallback_notice: None,
             runtime_fallback_error: None,
         })
@@ -966,10 +988,13 @@ impl HybridVideo {
                     "indexing thread died".to_owned(),
                 ));
             }
-            Ok(Ok(bs)) => {
+            Ok(Ok(mut bs)) => {
                 if let (Some(packet), Some(verified)) = (self.active.time_map(), bs.time_map()) {
                     self.verified_timeline_matches = packet.agrees_with(verified);
                     self.verified_frame_numbers_match = packet.pts_ns == verified.pts_ns;
+                }
+                if let Some((max_cache, max_dec)) = self.limits {
+                    bs.set_limits(max_cache, max_dec);
                 }
                 self.active = Box::new(bs);
                 self.partial = None;
@@ -1067,6 +1092,31 @@ impl HybridVideo {
         }
     }
 
+    fn try_accept_fallback(
+        &mut self,
+        mut candidate: Box<dyn VideoProvider>,
+        msg: String,
+        frame_index: usize,
+        out_rgba: &mut Vec<u8>,
+        tone_map_hdr: bool,
+    ) -> Option<i64> {
+        let cur = self.active.info();
+        let info = candidate.info();
+        if (info.width, info.height) != (cur.width, cur.height) {
+            return None;
+        }
+        let pts = candidate
+            .decode_frame_with_options_into(frame_index, out_rgba, tone_map_hdr)
+            .ok()?;
+        if let Some((max_cache, max_dec)) = self.limits {
+            candidate.set_limits(max_cache, max_dec);
+        }
+        self.active = candidate;
+        self.partial = None;
+        self.fallback_notice = Some(msg);
+        Some(pts)
+    }
+
     fn fallback_after_decode_error(
         &mut self,
         frame_index: usize,
@@ -1075,50 +1125,66 @@ impl HybridVideo {
         err: MediaError,
     ) -> Result<i64, MediaError> {
         let cancel = AtomicBool::new(false);
-        let fallback: Option<(Box<dyn VideoProvider>, String)> = match self.active.kind() {
-            ProviderKind::BestSource => {
-                if let Ok(mut ff) = FfmsVideo::open_with_progress(&self.path, &cancel, |_, _| {})
-                    && let Ok(pts) =
-                        ff.decode_frame_with_options_into(frame_index, out_rgba, tone_map_hdr)
-                {
-                    let msg = format!("BestSource decode failed ({err}); fell back to FFMS2.");
-                    self.active = Box::new(ff);
-                    self.partial = None;
-                    self.runtime_fallback_error = Some(err);
-                    self.fallback_notice = Some(msg);
-                    return Ok(pts);
-                }
-                QuickVideo::open(&self.path, self.video_track, 4)
-                    .ok()
-                    .map(|q| {
-                        (
-                            Box::new(q) as Box<dyn VideoProvider>,
-                            format!(
-                                "BestSource decode failed ({err}); fell back to quick decoder."
-                            ),
-                        )
-                    })
-            }
-            ProviderKind::Quick => FfmsVideo::open_with_progress(&self.path, &cancel, |_, _| {})
-                .ok()
-                .map(|ff| {
-                    (
-                        Box::new(ff) as Box<dyn VideoProvider>,
-                        format!("Quick decode failed ({err}); fell back to FFMS2."),
-                    )
-                }),
-            ProviderKind::Ffms2 => None,
-        };
+        let target_track = self.active.selected_track().unwrap_or(self.video_track);
 
-        if let Some((mut fb, msg)) = fallback
-            && let Ok(pts) = fb.decode_frame_with_options_into(frame_index, out_rgba, tone_map_hdr)
-        {
-            self.active = fb;
-            self.partial = None;
-            self.runtime_fallback_error = Some(err);
-            self.fallback_notice = Some(msg);
-            return Ok(pts);
+        match self.active.kind() {
+            ProviderKind::BestSource => {
+                if let Ok(ff) = FfmsVideo::open_track_with_progress(
+                    &self.path,
+                    target_track,
+                    &cancel,
+                    |_, _| {},
+                ) {
+                    let msg = format!("BestSource decode failed ({err}); fell back to FFMS2.");
+                    if let Some(pts) = self.try_accept_fallback(
+                        Box::new(ff),
+                        msg,
+                        frame_index,
+                        out_rgba,
+                        tone_map_hdr,
+                    ) {
+                        self.runtime_fallback_error = Some(err);
+                        return Ok(pts);
+                    }
+                }
+                if let Ok(q) = QuickVideo::open(&self.path, target_track, 4) {
+                    let msg =
+                        format!("BestSource decode failed ({err}); fell back to quick decoder.");
+                    if let Some(pts) = self.try_accept_fallback(
+                        Box::new(q),
+                        msg,
+                        frame_index,
+                        out_rgba,
+                        tone_map_hdr,
+                    ) {
+                        self.runtime_fallback_error = Some(err);
+                        return Ok(pts);
+                    }
+                }
+            }
+            ProviderKind::Quick => {
+                if let Ok(ff) = FfmsVideo::open_track_with_progress(
+                    &self.path,
+                    target_track,
+                    &cancel,
+                    |_, _| {},
+                ) {
+                    let msg = format!("Quick decode failed ({err}); fell back to FFMS2.");
+                    if let Some(pts) = self.try_accept_fallback(
+                        Box::new(ff),
+                        msg,
+                        frame_index,
+                        out_rgba,
+                        tone_map_hdr,
+                    ) {
+                        self.runtime_fallback_error = Some(err);
+                        return Ok(pts);
+                    }
+                }
+            }
+            ProviderKind::Ffms2 => {}
         }
+
         Err(err)
     }
 }
@@ -1151,12 +1217,29 @@ fn open_fast_provider(
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(i64, i64),
 ) -> Result<(Box<dyn VideoProvider>, Option<String>), MediaError> {
+    let resolved_ffms_track = if track >= 0 {
+        crate::track_types(path)
+            .ok()
+            .and_then(|types| {
+                usize::try_from(track)
+                    .ok()
+                    .filter(|&i| types.get(i) == Some(&0))
+            })
+            .map_or(-1, |_| track)
+    } else {
+        track
+    };
     match fast {
         FastOpen::Quick => {
             match QuickVideo::open_with_partial(path, track, quick_threads, Some(partial.clone())) {
                 Ok(q) => Ok((Box::new(q), None)),
                 Err(quick_err) => {
-                    let ff = match FfmsVideo::open_with_progress(path, cancel, &mut on_progress) {
+                    let ff = match FfmsVideo::open_track_with_progress(
+                        path,
+                        resolved_ffms_track,
+                        cancel,
+                        &mut on_progress,
+                    ) {
                         Ok(ff) => ff,
                         Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
                         Err(ff_err) => {
@@ -1174,33 +1257,40 @@ fn open_fast_provider(
                 }
             }
         }
-        FastOpen::Ffms2 => match FfmsVideo::open_with_progress(path, cancel, &mut on_progress) {
-            Ok(ff) => Ok((Box::new(ff), None)),
-            Err(ff_err) => {
-                if matches!(ff_err, MediaError::Cancelled) {
-                    return Err(ff_err);
-                }
-                let q = match QuickVideo::open_with_partial(
-                    path,
-                    track,
-                    quick_threads,
-                    Some(partial.clone()),
-                ) {
-                    Ok(q) => q,
-                    Err(quick_err) => {
-                        return Err(MediaError::Ffms(format!(
-                            "{ff_err}; quick fallback failed: {quick_err}"
-                        )));
+        FastOpen::Ffms2 => {
+            match FfmsVideo::open_track_with_progress(
+                path,
+                resolved_ffms_track,
+                cancel,
+                &mut on_progress,
+            ) {
+                Ok(ff) => Ok((Box::new(ff), None)),
+                Err(ff_err) => {
+                    if matches!(ff_err, MediaError::Cancelled) {
+                        return Err(ff_err);
                     }
-                };
-                Ok((
-                    Box::new(q),
-                    Some(format!(
-                        "FFMS2 unavailable ({ff_err}); using quick decoder."
-                    )),
-                ))
+                    let q = match QuickVideo::open_with_partial(
+                        path,
+                        track,
+                        quick_threads,
+                        Some(partial.clone()),
+                    ) {
+                        Ok(q) => q,
+                        Err(quick_err) => {
+                            return Err(MediaError::Ffms(format!(
+                                "{ff_err}; quick fallback failed: {quick_err}"
+                            )));
+                        }
+                    };
+                    Ok((
+                        Box::new(q),
+                        Some(format!(
+                            "FFMS2 unavailable ({ff_err}); using quick decoder."
+                        )),
+                    ))
+                }
             }
-        },
+        }
     }
 }
 
@@ -1433,6 +1523,9 @@ impl VideoProvider for HybridVideo {
     fn presentation_ns(&self, frame: usize) -> Option<i64> {
         self.active.presentation_ns(frame)
     }
+    fn selected_track(&self) -> Option<i32> {
+        self.active.selected_track()
+    }
     fn time_map(&self) -> Option<&keyframes::FrameTimeMap> {
         self.active.time_map()
     }
@@ -1456,6 +1549,33 @@ impl VideoProvider for HybridVideo {
             self.first_frame_gate.signal();
         }
         res
+    }
+
+    fn decode_d3d11_owned(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<crate::bestsource::OwnedDisplayFrame>, MediaError> {
+        let res = self.active.decode_d3d11_owned(frame_index);
+        if matches!(res, Ok(Some(_))) {
+            self.first_frame_gate.signal();
+        }
+        res
+    }
+
+    fn decode_d3d11_playback_owned(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<crate::bestsource::OwnedDisplayFrame>, MediaError> {
+        let res = self.active.decode_d3d11_playback_owned(frame_index);
+        if matches!(res, Ok(Some(_))) {
+            self.first_frame_gate.signal();
+        }
+        res
+    }
+
+    fn set_limits(&mut self, max_cache_bytes: usize, max_decoders: i32) {
+        self.limits = Some((max_cache_bytes, max_decoders));
+        self.active.set_limits(max_cache_bytes, max_decoders);
     }
 
     fn kind(&self) -> ProviderKind {
@@ -1688,6 +1808,88 @@ mod tests {
         } else {
             assert_eq!(tonemapped.len(), 64 * 64 * 4);
         }
+
+        drop(hybrid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w14_p0_hybrid_multitrack_fallback_uses_selected_track_and_rejects_dimension_mismatch() {
+        let Some(ffmpeg) = find_test_ffmpeg() else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("hlouis-w14-p24-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let clip = dir.join("two_video_tracks.mkv");
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=160x120:r=24:d=0.25",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x64:r=24:d=0.25",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:v:0",
+                "-c:v",
+                "ffv1",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("run ffmpeg");
+        assert!(status.success(), "ffmpeg failed generating 2-track clip");
+
+        let opts = HybridOptions {
+            fast: FastOpen::Quick,
+            store: None,
+            index_audio: false,
+            bestsource: BestSourceOptions {
+                track: 1,
+                cache: crate::IndexCache::Disabled,
+                ..BestSourceOptions::default()
+            },
+            ..HybridOptions::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut hybrid = HybridVideo::open(&clip, &opts, &cancel, |_, _| {}).expect("open hybrid");
+        let _ = hybrid.wait_upgrade();
+        let mut info = hybrid.info().clone();
+        assert_eq!((info.width, info.height), (64, 64));
+
+        // 1) Normal multi-track fallback: track 1 fallback must decode track 1's 64x64 frame,
+        // NOT track 0's 160x120 frame.
+        hybrid.active = Box::new(FailingDecodeProvider {
+            kind: ProviderKind::BestSource,
+            info: info.clone(),
+        });
+        let mut rgba = Vec::new();
+        hybrid
+            .decode_frame_into(1, &mut rgba)
+            .expect("track 1 fallback succeeds");
+        assert_eq!((hybrid.info().width, hybrid.info().height), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+
+        // 2) Simulated track/dimension mismatch: if active expected 96x96 while tracks are 160x120
+        // and 64x64, fallback must refuse instead of substituting mismatched buffer length.
+        info.width = 96;
+        info.height = 96;
+        hybrid.active = Box::new(FailingDecodeProvider {
+            kind: ProviderKind::BestSource,
+            info,
+        });
+        let mut mismatch_buf = Vec::new();
+        assert!(hybrid.decode_frame_into(1, &mut mismatch_buf).is_err());
 
         drop(hybrid);
         let _ = std::fs::remove_dir_all(&dir);

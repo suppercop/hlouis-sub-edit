@@ -78,6 +78,11 @@ pub struct bs_video {
 }
 
 #[repr(C)]
+pub struct bs_retained_display_frame {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
 pub struct bs_audio {
     _private: [u8; 0],
 }
@@ -325,11 +330,21 @@ unsafe extern "C" {
         count: i64,
     ) -> c_int;
     pub fn bs_d3d11_prewarm();
+    pub fn bs_retained_display_frame_free(f: *mut bs_retained_display_frame);
     pub fn bs_video_get_frame_d3d11(
         v: *mut bs_video,
         n: i64,
         playback: c_int,
         out: *mut bs_display_frame,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_video_get_frame_d3d11_retained(
+        v: *mut bs_video,
+        n: i64,
+        playback: c_int,
+        out: *mut bs_display_frame,
+        retained_out: *mut *mut bs_retained_display_frame,
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
@@ -414,6 +429,14 @@ unsafe extern "C" {
         q: *mut bs_quick,
         n: i64,
         out: *mut bs_display_frame,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_quick_get_frame_d3d11_retained(
+        q: *mut bs_quick,
+        n: i64,
+        out: *mut bs_display_frame,
+        retained_out: *mut *mut bs_retained_display_frame,
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
@@ -969,6 +992,76 @@ mod tests {
         }
         assert_eq!(out_dispatch, out_scalar);
 
+        // #169: Bit-exact checks across 6ch (5.1) and 8ch (7.1) AVX2 kernels and scalar hoisted
+        // path across arbitrary sample sizes, offsets, and frame counts.
+        for &(ch, sample_bytes, offset, count) in &[
+            (6usize, 4usize, 0usize, 0usize),
+            (6, 4, 3, 1),
+            (6, 4, 5, 7),
+            (6, 4, 1, 8),
+            (6, 4, 2, 19),
+            (6, 2, 3, 15),
+            (6, 2, 7, 16),
+            (6, 2, 4, 37),
+            (8, 4, 2, 7),
+            (8, 4, 1, 8),
+            (8, 4, 5, 29),
+            (8, 2, 3, 16),
+            (8, 2, 6, 41),
+            (3, 1, 1, 25),
+            (5, 8, 2, 17),
+            (24, 4, 1, 13),
+        ] {
+            let total = offset + count;
+            let plane_bytes = total * sample_bytes;
+            let planes_data: Vec<Vec<u8>> = (0..ch)
+                .map(|c| {
+                    (0..plane_bytes)
+                        .map(|b| ((c * 37 + b * 13 + 7) & 0xFF) as u8)
+                        .collect()
+                })
+                .collect();
+            let ptrs: Vec<*const u8> = planes_data.iter().map(Vec::as_ptr).collect();
+            let mut got = vec![0u8; count * ch * sample_bytes];
+            let mut expected = vec![0u8; count * ch * sample_bytes];
+            if count > 0 {
+                // SAFETY: Each plane buffer holds `(offset + count) * sample_bytes` readable bytes,
+                // and `got`/`expected` hold `count * ch * sample_bytes` writable bytes.
+                unsafe {
+                    audio_interleave::bs_rust_interleave_audio(
+                        ptrs.as_ptr(),
+                        offset,
+                        count,
+                        ch,
+                        sample_bytes,
+                        1,
+                        got.as_mut_ptr(),
+                    );
+                    audio_interleave::interleave_audio_scalar(
+                        ptrs.as_ptr(),
+                        offset,
+                        count,
+                        ch,
+                        sample_bytes,
+                        true,
+                        expected.as_mut_ptr(),
+                    );
+                }
+                assert_eq!(
+                    got, expected,
+                    "interleave mismatch ch={ch} bytes={sample_bytes} count={count}"
+                );
+                // Verify directly against packed sample indexing so scalar hoist also matches naive ref.
+                for frame in 0..count {
+                    for (c, plane) in planes_data.iter().enumerate().take(ch) {
+                        let s0 = (offset + frame) * sample_bytes;
+                        let d0 = (frame * ch + c) * sample_bytes;
+                        assert_eq!(&got[d0..d0 + sample_bytes], &plane[s0..s0 + sample_bytes]);
+                    }
+                }
+            }
+        }
+
         assert_eq!(d3d11::compute_headroom(1_000, 200), 100);
         assert_eq!(d3d11::compute_headroom(200, 1_000), 0);
         assert_eq!(d3d11::compute_display_budget(0, 1080, false, 10_000, 1), 0);
@@ -1111,6 +1204,92 @@ mod tests {
                 std::mem::offset_of!(super::bs_display_frame, rotation_deg),
             )
         };
+        assert_eq!(rc, super::BS_OK);
+    }
+
+    #[test]
+    fn w14_p1_scene_downscale_step2_8bit_masks_low_byte_instead_of_saturating_255() {
+        unsafe extern "C" fn capture(
+            user: *mut c_void,
+            _frame_idx: u32,
+            plane: *const u8,
+            w: c_int,
+            h: c_int,
+        ) -> c_int {
+            // SAFETY: `user` points to `Vec<u8>`, `plane` has `w * h` readable bytes.
+            unsafe {
+                let dst = &mut *user.cast::<Vec<u8>>();
+                let bytes = std::slice::from_raw_parts(
+                    plane,
+                    usize::try_from(w).unwrap_or(0) * usize::try_from(h).unwrap_or(0),
+                );
+                dst.extend_from_slice(bytes);
+            }
+            0
+        }
+
+        // Small frame (< 8): direct byte-0 extraction (`[0x40, 0xFF]` -> `0x40`, never `255`).
+        let mut small = Vec::with_capacity(4 * 4 * 2);
+        for _ in 0..(4 * 4) {
+            small.extend_from_slice(&[0x40u8, 0xFFu8]);
+        }
+        let mut small_out = Vec::<u8>::new();
+        // SAFETY: `small` is valid 4x4 packed 2-byte/pixel plane (`stride = 8`), `small_out` valid.
+        let rc_small = unsafe {
+            scene_downscale::bs_rust_scene_downscale_and_emit(
+                small.as_ptr(),
+                4,
+                4,
+                8,
+                2,
+                8,
+                0,
+                0,
+                Some(capture),
+                (&raw mut small_out).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc_small, 0);
+        assert_eq!(small_out, vec![0x40u8; 4 * 4]);
+
+        // Larger frame (>= 8, exercising AVX2 + tail): `[0x40, 0xFF]` box-filters to `0x40`.
+        let (w, h) = (36usize, 12usize);
+        let mut large = Vec::with_capacity(w * h * 2);
+        for _ in 0..(w * h) {
+            large.extend_from_slice(&[0x40u8, 0xFFu8]);
+        }
+        let mut large_out = Vec::<u8>::new();
+        // SAFETY: `large` holds `w * h * 2` bytes (`stride = w * 2`).
+        let rc_large = unsafe {
+            scene_downscale::bs_rust_scene_downscale_and_emit(
+                large.as_ptr(),
+                w as c_int,
+                h as c_int,
+                (w * 2) as isize,
+                2,
+                8,
+                0,
+                1,
+                Some(capture),
+                (&raw mut large_out).cast::<c_void>(),
+            )
+        };
+        assert_eq!(rc_large, 0);
+        assert_eq!(large_out, vec![0x40u8; w.div_ceil(4) * h.div_ceil(4)]);
+    }
+
+    #[test]
+    fn w14_shard3_cpp_shim_checks_pass() {
+        unsafe extern "C" {
+            fn bs_test_w14_shard3_checks(attached_mkv_path: *const super::c_char) -> c_int;
+        }
+        let mkv_path =
+            std::env::temp_dir().join(format!("hlouis_bs_w14_shard3_{}.mkv", std::process::id()));
+        let c_mkv = std::ffi::CString::new(mkv_path.to_string_lossy().as_bytes())
+            .expect("temp path has no NUL bytes");
+        // SAFETY: Deterministic C++ self-test verifying #85, #86, #166, #167, #170, #175.
+        let rc = unsafe { bs_test_w14_shard3_checks(c_mkv.as_ptr()) };
+        let _ = std::fs::remove_file(&mkv_path);
         assert_eq!(rc, super::BS_OK);
     }
 }

@@ -1,5 +1,6 @@
 //! `BestSource` video/audio providers (safe layer over `ffi::bestsource`).
 
+pub use crate::ffi::bestsource::OwnedPlane;
 use crate::ffi::bestsource::{self as raw, OpenArgs, PartialIndex, RawBsAudio, RawBsVideo};
 use crate::provider::{AudioInfo, AudioProvider, ProviderKind, VideoProvider};
 use crate::{MediaError, VideoFrameProps, VideoInfo, VideoStreamMetadata, pts_to_ms_rounded};
@@ -157,6 +158,86 @@ impl DisplayFrame<'_> {
             mastering_max_nits: self.mastering_max_nits,
             rotation_deg: self.rotation_deg,
         }
+    }
+}
+
+/// Owned D3D11VA readback frame backed by reference-counted pooled CPU planes (`#175`).
+///
+/// Cloning shares the immutable decoded planes with `O(1)` atomic refcount increments so
+/// temporal references (such as BWDIF deinterlacing) never duplicate 4K buffers.
+#[derive(Clone)]
+pub struct OwnedDisplayFrame {
+    pub planes: [OwnedPlane; 2],
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub matrix: i32,
+    pub coefficients: [i32; 4],
+    pub full_range: bool,
+    pub primaries: i32,
+    pub transfer: i32,
+    pub pts_ms: i64,
+    pub lookahead_budget: u64,
+    pub interlaced_frame: bool,
+    pub top_field_first: bool,
+    pub colorspace: i32,
+    pub max_cll: u32,
+    pub max_fall: u32,
+    pub mastering_max_nits: f32,
+    pub rotation_deg: i32,
+}
+
+impl OwnedDisplayFrame {
+    /// Borrows this owned readback frame as a non-owning [`DisplayFrame`] view.
+    #[must_use]
+    pub fn as_display_frame(&self) -> DisplayFrame<'_> {
+        DisplayFrame {
+            planes: [
+                self.planes[0].as_display_plane(),
+                self.planes[1].as_display_plane(),
+            ],
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            matrix: self.matrix,
+            coefficients: self.coefficients,
+            full_range: self.full_range,
+            primaries: self.primaries,
+            transfer: self.transfer,
+            pts_ms: self.pts_ms,
+            lookahead_budget: self.lookahead_budget,
+            interlaced_frame: self.interlaced_frame,
+            top_field_first: self.top_field_first,
+            colorspace: self.colorspace,
+            max_cll: self.max_cll,
+            max_fall: self.max_fall,
+            mastering_max_nits: self.mastering_max_nits,
+            rotation_deg: self.rotation_deg,
+        }
+    }
+
+    /// Extracts normalized per-frame properties for GPU shader / UI inspection.
+    #[must_use]
+    pub const fn frame_props(&self) -> VideoFrameProps {
+        VideoFrameProps {
+            interlaced_frame: self.interlaced_frame,
+            top_field_first: self.top_field_first,
+            colorspace: self.colorspace,
+            primaries: self.primaries,
+            transfer: self.transfer,
+            max_cll: self.max_cll,
+            max_fall: self.max_fall,
+            mastering_max_nits: self.mastering_max_nits,
+            rotation_deg: self.rotation_deg,
+        }
+    }
+
+    /// Combined backing byte footprint of Y + UV planes (for cache budget accounting).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.planes[0]
+            .byte_len()
+            .saturating_add(self.planes[1].byte_len())
     }
 }
 
@@ -335,90 +416,19 @@ impl BestSourceProvider {
         let p = raw.props();
         let width = u32::try_from(p.width).map_err(|_| MediaError::InvalidMetadata)?;
         let height = u32::try_from(p.height).map_err(|_| MediaError::InvalidMetadata)?;
+        let _ = crate::checked_rgba_frame_bytes(width, height)?;
         let num_frames = usize::try_from(p.num_frames).map_err(|_| MediaError::InvalidMetadata)?;
-        if width == 0 || height == 0 || num_frames == 0 {
+        if num_frames == 0 {
             return Err(MediaError::InvalidMetadata);
         }
         let (pts, key) = raw.frame_table(num_frames)?;
-        let tb_num = i64::from(p.time_base_num) * 1000;
-        let tb_den = i64::from(p.time_base_den);
-        let raw_first_pts = pts.iter().copied().find(|&t| t != i64::MIN);
-        let pts_origin = p
-            .pts_origin
-            .max(raw_first_pts.filter(|&t| t > 0).unwrap_or(0))
-            .max(0);
-        let mut frame_pts_ms = Vec::with_capacity(num_frames);
-        let mut pts_ns = Vec::with_capacity(num_frames);
-        let mut keyframes = Vec::new();
-        for (i, (&t, &k)) in pts.iter().zip(key.iter()).enumerate() {
-            let norm_t = if t == i64::MIN || pts_origin == 0 {
-                t
-            } else {
-                t.saturating_sub(pts_origin)
-            };
-            frame_pts_ms.push(pts_to_ms_rounded(norm_t, tb_num, tb_den));
-            pts_ns.push(crate::timestamp_ns(
-                norm_t,
-                p.time_base_num,
-                p.time_base_den,
-            ));
-            if k != 0 {
-                keyframes.push(i);
-            }
-        }
-        let fps_num = i64::from(p.fps_num);
-        let fps_den = i64::from(p.fps_den);
-        let fps = if fps_den > 0 && fps_num > 0 {
-            fps_num as f64 / fps_den as f64
-        } else {
-            23.976
-        };
-        let first = frame_pts_ms.first().copied().unwrap_or(0);
-        let last = frame_pts_ms.last().copied().unwrap_or(0);
-        let duration_ms =
-            compute_bestsource_duration_ms(first, last, p.duration, tb_num, tb_den, fps);
-        let pts_first = raw_first_pts.map_or(i64::MIN, |t| {
-            if pts_origin == 0 {
-                t
-            } else {
-                t.saturating_sub(pts_origin)
-            }
-        });
+        let (info, time_map) = build_bestsource_timeline(&p, width, height, &pts, &key)?;
         let planar = planar_format(&p, width, height)?;
         let stream_meta = VideoStreamMetadata::from_video_props(&p);
-        let time_map_keyframes = keyframes.clone();
         Ok(Self {
             raw,
-            info: VideoInfo {
-                width,
-                height,
-                num_frames,
-                fps_num,
-                fps_den,
-                fps,
-                duration_ms,
-                keyframes,
-                frame_pts_ms,
-                sar_num: u32::try_from(p.sar_num).unwrap_or(0),
-                sar_den: u32::try_from(p.sar_den).unwrap_or(0),
-            },
-            time_map: keyframes::FrameTimeMap {
-                pts_ns,
-                keyframes: time_map_keyframes,
-                duration_ns: if p.duration > 0
-                    && p.time_base_num > 0
-                    && p.time_base_den > 0
-                    && pts_first != i64::MIN
-                {
-                    crate::timestamp_ns(
-                        pts_first.saturating_add(p.duration),
-                        p.time_base_num,
-                        p.time_base_den,
-                    )
-                } else {
-                    duration_ms_to_ns(duration_ms)
-                },
-            },
+            info,
+            time_map,
             planar,
             track: p.track,
             stream_meta,
@@ -452,6 +462,11 @@ impl BestSourceProvider {
         Arc::clone(&self.cancel)
     }
 
+    pub(crate) fn share_cancel(&mut self, flag: Arc<AtomicBool>) {
+        self.raw.set_cancel(Arc::clone(&flag));
+        self.cancel = flag;
+    }
+
     /// Layout of [`Self::decode_planar_into`] output.
     #[must_use]
     pub fn planar_format(&self) -> PlanarFormat {
@@ -467,9 +482,23 @@ impl BestSourceProvider {
         self.check_range(frame_index)?;
         let (strides, min_lens) =
             compute_planar_layout(self.planar.plane_dims, self.planar.bytes_per_sample)?;
+        let total_planar = min_lens
+            .iter()
+            .try_fold(0usize, |acc, &len| acc.checked_add(len))
+            .ok_or(MediaError::InvalidMetadata)?;
+        if total_planar > crate::MAX_FRAME_BYTES {
+            return Err(MediaError::InvalidMetadata);
+        }
         out.strides = strides;
         for i in 0..3 {
-            out.planes[i].resize(min_lens[i].max(1), 0);
+            let needed = min_lens[i].max(1);
+            if out.planes[i].capacity() < needed {
+                out.planes[i].clear();
+                out.planes[i]
+                    .try_reserve_exact(needed)
+                    .map_err(|_| MediaError::InvalidMetadata)?;
+            }
+            out.planes[i].resize(needed, 0);
         }
         let [a, b, c] = &mut out.planes;
         self.raw.frame_planar(
@@ -491,11 +520,8 @@ impl BestSourceProvider {
         tone_map_hdr: bool,
     ) -> Result<i64, MediaError> {
         self.check_range(frame_index)?;
-        let total = (self.info.width as usize)
-            .checked_mul(self.info.height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or(MediaError::InvalidMetadata)?;
-        out_rgba.resize(total, 0);
+        let total = crate::checked_rgba_frame_bytes(self.info.width, self.info.height)?;
+        crate::try_reserve_and_zero_rgba(out_rgba, total)?;
         let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
         self.raw
             .frame_rgba_opt(n, out_rgba, self.info.width, self.info.height, tone_map_hdr)?;
@@ -506,6 +532,14 @@ impl BestSourceProvider {
     /// until the next decode. Call the software method after a hardware failure.
     pub fn decode_d3d11(&mut self, frame_index: usize) -> Result<DisplayFrame<'_>, MediaError> {
         self.decode_d3d11_for(frame_index, false)
+    }
+
+    /// Decodes an indexed frame using D3D11VA returning owned reference-counted planes.
+    pub fn decode_d3d11_owned(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<OwnedDisplayFrame, MediaError> {
+        self.decode_d3d11_owned_for(frame_index, false)
     }
 
     fn decode_d3d11_for(
@@ -524,6 +558,22 @@ impl BestSourceProvider {
         res
     }
 
+    fn decode_d3d11_owned_for(
+        &mut self,
+        frame_index: usize,
+        playback: bool,
+    ) -> Result<OwnedDisplayFrame, MediaError> {
+        self.check_range(frame_index)?;
+        let plan = plan_d3d11_seek(&self.info.keyframes, self.last_d3d11_frame, frame_index);
+        let effective_playback = playback || plan.is_sequential;
+        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
+        let res =
+            self.raw
+                .frame_d3d11_owned(n, self.info.frame_pts_ms[frame_index], effective_playback);
+        self.last_d3d11_frame = if res.is_ok() { Some(frame_index) } else { None };
+        res
+    }
+
     fn check_range(&self, frame_index: usize) -> Result<(), MediaError> {
         if frame_index >= self.info.num_frames {
             return Err(MediaError::FrameOutOfRange {
@@ -533,6 +583,112 @@ impl BestSourceProvider {
         }
         Ok(())
     }
+}
+
+fn build_bestsource_timeline(
+    p: &bestsource_sys::bs_video_props,
+    width: u32,
+    height: u32,
+    pts: &[i64],
+    key: &[u8],
+) -> Result<(VideoInfo, keyframes::FrameTimeMap), MediaError> {
+    let num_frames = pts.len();
+    let tb_num = i64::from(p.time_base_num) * 1000;
+    let tb_den = i64::from(p.time_base_den);
+    let raw_first_pts = pts.iter().copied().find(|&t| t != i64::MIN);
+    let pts_origin = p
+        .pts_origin
+        .max(raw_first_pts.filter(|&t| t > 0).unwrap_or(0))
+        .max(0);
+    let mut frame_pts_ms = Vec::new();
+    frame_pts_ms
+        .try_reserve_exact(num_frames)
+        .map_err(|_| MediaError::InvalidMetadata)?;
+    let mut pts_ns = Vec::new();
+    pts_ns
+        .try_reserve_exact(num_frames)
+        .map_err(|_| MediaError::InvalidMetadata)?;
+    let mut keyframes = Vec::new();
+    for (i, (&t, &k)) in pts.iter().zip(key.iter()).enumerate() {
+        let norm_t = if t == i64::MIN || pts_origin == 0 {
+            t
+        } else {
+            t.saturating_sub(pts_origin)
+        };
+        frame_pts_ms.push(pts_to_ms_rounded(norm_t, tb_num, tb_den));
+        pts_ns.push(crate::timestamp_ns(
+            norm_t,
+            p.time_base_num,
+            p.time_base_den,
+        ));
+        if k != 0 {
+            keyframes.push(i);
+        }
+    }
+    let raw_fps_num = i64::from(p.fps_num);
+    let raw_fps_den = i64::from(p.fps_den);
+    let (fps_num, fps_den) = crate::normalize_fps_pair(raw_fps_num, raw_fps_den);
+    let fps = fps_num as f64 / fps_den as f64;
+    let replaced_constant = crate::sanitize_frame_pts_ms(&mut frame_pts_ms, fps_num, fps_den);
+    if replaced_constant {
+        let first_ns = pts_ns
+            .first()
+            .copied()
+            .filter(|&ns| ns != i64::MIN)
+            .unwrap_or(0);
+        for (i, slot) in pts_ns.iter_mut().enumerate() {
+            let num = i128::try_from(i).unwrap_or(i128::MAX) * i128::from(fps_den) * 1_000_000_000;
+            let den = i128::from(fps_num);
+            let delta = i64::try_from((num + den / 2) / den).unwrap_or(i64::MAX);
+            *slot = first_ns.saturating_add(delta);
+        }
+    }
+    let first = frame_pts_ms.first().copied().unwrap_or(0);
+    let last = frame_pts_ms.last().copied().unwrap_or(0);
+    let duration_ms = compute_bestsource_duration_ms(first, last, p.duration, tb_num, tb_den, fps);
+    let pts_first = raw_first_pts.map_or(i64::MIN, |t| {
+        if pts_origin == 0 {
+            t
+        } else {
+            t.saturating_sub(pts_origin)
+        }
+    });
+    let time_map_keyframes = keyframes.clone();
+    let info = VideoInfo {
+        width,
+        height,
+        num_frames,
+        fps_num,
+        fps_den,
+        fps,
+        duration_ms,
+        keyframes,
+        frame_pts_ms,
+        sar_num: u32::try_from(p.sar_num).unwrap_or(0),
+        sar_den: u32::try_from(p.sar_den).unwrap_or(0),
+    };
+    let map_duration_ns = if !replaced_constant
+        && p.duration > 0
+        && p.time_base_num > 0
+        && p.time_base_den > 0
+        && pts_first != i64::MIN
+    {
+        crate::timestamp_ns(
+            pts_first.saturating_add(p.duration),
+            p.time_base_num,
+            p.time_base_den,
+        )
+    } else {
+        duration_ms_to_ns(duration_ms)
+    };
+    Ok((
+        info,
+        keyframes::FrameTimeMap {
+            pts_ns,
+            keyframes: time_map_keyframes,
+            duration_ns: map_duration_ns,
+        },
+    ))
 }
 
 fn planar_bytes_per_sample(bits: i32) -> Result<usize, MediaError> {
@@ -584,6 +740,24 @@ impl VideoProvider for BestSourceProvider {
         frame_index: usize,
     ) -> Result<Option<DisplayFrame<'_>>, MediaError> {
         self.decode_d3d11_for(frame_index, true).map(Some)
+    }
+
+    fn decode_d3d11_owned(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<OwnedDisplayFrame>, MediaError> {
+        Self::decode_d3d11_owned(self, frame_index).map(Some)
+    }
+
+    fn decode_d3d11_playback_owned(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<OwnedDisplayFrame>, MediaError> {
+        self.decode_d3d11_owned_for(frame_index, true).map(Some)
+    }
+
+    fn set_limits(&mut self, max_cache_bytes: usize, max_decoders: i32) {
+        Self::set_limits(self, max_cache_bytes, max_decoders);
     }
 
     fn kind(&self) -> ProviderKind {
@@ -811,5 +985,26 @@ mod tests {
         let p1 = plan_d3d11_seek(&kfs, Some(135), 136);
         assert!(p1.is_sequential);
         assert_eq!(p1.nearest_keyframe, 120);
+    }
+
+    #[test]
+    fn w14_p1_bestsource_constant_pts_and_zero_fps_fall_back_to_24000_1001_cfr() {
+        let props = bestsource_sys::bs_video_props {
+            width: 640,
+            height: 360,
+            num_frames: 5,
+            fps_num: 0,
+            fps_den: 0,
+            time_base_num: 1,
+            time_base_den: 1000,
+            duration: 0,
+            ..Default::default()
+        };
+        let pts = [i64::MIN; 5];
+        let key = [1u8, 0, 0, 0, 0];
+        let (info, tmap) = build_bestsource_timeline(&props, 640, 360, &pts, &key).unwrap();
+        assert_eq!((info.fps_num, info.fps_den), (24_000, 1_001));
+        assert_eq!(info.frame_pts_ms, vec![0, 42, 83, 125, 167]);
+        assert!(tmap.pts_ns.windows(2).all(|w| w[1] > w[0]));
     }
 }

@@ -8,6 +8,93 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use thiserror::Error;
 
+/// Maximum byte size accepted for any decoded RGBA8 frame (`256 MiB`, well above 8K RGBA
+/// `7680 * 4320 * 4 = 132.7 MiB`, while blocking `65535 * 65535 * 4` 16 GiB OOM allocations).
+pub const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+
+/// Computes the byte size of an RGBA8 `width x height` frame, rejecting zero, overflow, or
+/// frames exceeding [`MAX_FRAME_BYTES`].
+#[inline]
+pub fn checked_rgba_frame_bytes(width: u32, height: u32) -> Result<usize, MediaError> {
+    usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&n| n > 0 && n <= MAX_FRAME_BYTES)
+        .ok_or(MediaError::InvalidMetadata)
+}
+
+#[inline]
+pub(crate) fn try_reserve_and_zero_rgba(
+    out_rgba: &mut Vec<u8>,
+    total: usize,
+) -> Result<(), MediaError> {
+    if total > MAX_FRAME_BYTES {
+        return Err(MediaError::InvalidMetadata);
+    }
+    if out_rgba.capacity() < total {
+        out_rgba.clear();
+        out_rgba
+            .try_reserve_exact(total)
+            .map_err(|_| MediaError::InvalidMetadata)?;
+    }
+    out_rgba.resize(total, 0);
+    Ok(())
+}
+
+/// Normalizes `(fps_num, fps_den)` to `(24000, 1001)` when either component is non-positive
+/// or produces a non-finite rate.
+#[must_use]
+pub(crate) fn normalize_fps_pair(fps_num: i64, fps_den: i64) -> (i64, i64) {
+    if fps_num > 0 && fps_den > 0 {
+        let fps = fps_num as f64 / fps_den as f64;
+        if fps.is_finite() && fps > 0.0 {
+            return (fps_num, fps_den);
+        }
+    }
+    (24_000, 1_001)
+}
+
+/// Builds `num_frames` CFR millisecond timestamps starting from `first_ms` with saturating math
+/// and fallible allocation.
+pub(crate) fn build_cfr_pts_ms(
+    num_frames: usize,
+    first_ms: i64,
+    fps_num: i64,
+    fps_den: i64,
+) -> Result<Vec<i64>, MediaError> {
+    let (num, den) = normalize_fps_pair(fps_num, fps_den);
+    let mut out = Vec::new();
+    out.try_reserve_exact(num_frames)
+        .map_err(|_| MediaError::InvalidMetadata)?;
+    for i in 0..num_frames {
+        let idx = i64::try_from(i).unwrap_or(i64::MAX);
+        let delta = pts_to_ms_rounded(idx.saturating_mul(den), 1000, num);
+        out.push(first_ms.saturating_add(delta));
+    }
+    Ok(out)
+}
+
+/// Replaces degenerate constant `frame_pts_ms` (`first == last` across `len > 1`, e.g. when every
+/// packet carried `AV_NOPTS_VALUE`) with synthetic CFR millisecond timestamps.
+pub(crate) fn sanitize_frame_pts_ms(frame_pts_ms: &mut [i64], fps_num: i64, fps_den: i64) -> bool {
+    let Some(&first) = frame_pts_ms.first() else {
+        return false;
+    };
+    let Some(&last) = frame_pts_ms.last() else {
+        return false;
+    };
+    if frame_pts_ms.len() <= 1 || first != last {
+        return false;
+    }
+    let (num, den) = normalize_fps_pair(fps_num, fps_den);
+    for (i, slot) in frame_pts_ms.iter_mut().enumerate() {
+        let idx = i64::try_from(i).unwrap_or(i64::MAX);
+        *slot = first.saturating_add(pts_to_ms_rounded(idx.saturating_mul(den), 1000, num));
+    }
+    true
+}
+
 fn timestamp_ns(pts: i64, num: i32, den: i32) -> i64 {
     if pts == i64::MIN || num <= 0 || den <= 0 {
         return i64::MIN;
@@ -59,8 +146,8 @@ mod provider;
 mod quick;
 
 pub use bestsource::{
-    BestSourceAudio, BestSourceOptions, BestSourceProvider, DisplayFrame, IndexCache, PlanarFormat,
-    PlanarFrame, track_types,
+    BestSourceAudio, BestSourceOptions, BestSourceProvider, DisplayFrame, IndexCache,
+    OwnedDisplayFrame, OwnedPlane, PlanarFormat, PlanarFrame, track_types,
 };
 pub use ffi::bestsource::{
     AudioTrackDesc, DisplayPlane, PartialIndex, VideoTrackDesc, VideoTrackEntry, list_audio_tracks,
@@ -299,9 +386,15 @@ mod ffi {
         height: usize,
         total_bytes: usize,
         out_rgba: &mut Vec<u8>,
-    ) {
+    ) -> Result<(), MediaError> {
+        if total_bytes > crate::MAX_FRAME_BYTES {
+            return Err(MediaError::InvalidMetadata);
+        }
         if out_rgba.capacity() < total_bytes {
-            out_rgba.reserve(total_bytes - out_rgba.len());
+            out_rgba.clear();
+            out_rgba
+                .try_reserve_exact(total_bytes)
+                .map_err(|_| MediaError::InvalidMetadata)?;
         }
         // SAFETY: Caller verified `src.len() >= (height - 1) * linesize + row_bytes` and
         // `out_rgba.capacity() >= total_bytes == height * row_bytes`. Every byte in
@@ -340,6 +433,7 @@ mod ffi {
             }
             out_rgba.set_len(total_bytes);
         }
+        Ok(())
     }
 
     static FFMS_INIT: Once = Once::new();
@@ -439,8 +533,9 @@ mod ffi {
             unsafe { FFMS_GetVersion() }
         }
 
-        pub(crate) fn open_with_progress(
+        pub(crate) fn open_track_with_progress(
             path: &Path,
+            track: i32,
             cancel: &AtomicBool,
             mut on_progress: impl FnMut(i64, i64),
         ) -> Result<Self, MediaError> {
@@ -452,13 +547,28 @@ mod ffi {
             let mut err = ErrorBuf::new();
             let mut err_info = err.as_info();
 
-            // SAFETY: `index.0` is valid.
-            let track_idx = unsafe {
-                FFMS_GetFirstTrackOfType(index.0.as_ptr(), FFMS_TYPE_VIDEO, &raw mut err_info)
+            let track_idx = if track >= 0 {
+                c_int::from(track)
+            } else if track < -1 {
+                let want = usize::try_from(-track - 1).map_err(|_| MediaError::InvalidMetadata)?;
+                let types = crate::track_types(path)?;
+                types
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &ty)| ty == 0)
+                    .nth(want)
+                    .and_then(|(idx, _)| c_int::try_from(idx).ok())
+                    .ok_or(MediaError::InvalidMetadata)?
+            } else {
+                // SAFETY: `index.0` is valid.
+                let first = unsafe {
+                    FFMS_GetFirstTrackOfType(index.0.as_ptr(), FFMS_TYPE_VIDEO, &raw mut err_info)
+                };
+                if first < 0 {
+                    return Err(MediaError::Ffms(err.message()));
+                }
+                first
             };
-            if track_idx < 0 {
-                return Err(MediaError::Ffms(err.message()));
-            }
 
             let threads = std::thread::available_parallelism()
                 .map_or(4, |n| c_int::try_from(n.get().min(4)).unwrap_or(4));
@@ -527,9 +637,7 @@ mod ffi {
                 return Err(MediaError::InvalidMetadata);
             }
 
-            let total_bytes = row_bytes
-                .checked_mul(height_usize)
-                .ok_or(MediaError::InvalidMetadata)?;
+            let total_bytes = crate::checked_rgba_frame_bytes(width, height)?;
             let readable_bytes = (height_usize - 1)
                 .checked_mul(linesize)
                 .and_then(|n| n.checked_add(row_bytes))
@@ -618,9 +726,7 @@ mod ffi {
         let probe = unsafe { &*probe_ptr };
         let width = u32::try_from(probe.EncodedWidth).map_err(|_| MediaError::InvalidMetadata)?;
         let height = u32::try_from(probe.EncodedHeight).map_err(|_| MediaError::InvalidMetadata)?;
-        if width == 0 || height == 0 {
-            return Err(MediaError::InvalidMetadata);
-        }
+        let _ = crate::checked_rgba_frame_bytes(width, height)?;
 
         // SAFETY: `c"rgba"` is a static NUL-terminated C string.
         let rgba_fmt = unsafe { FFMS_GetPixFmt(c"rgba".as_ptr()) };
@@ -674,7 +780,10 @@ mod ffi {
         let tb = unsafe { *tb_nn.as_ref() };
 
         let mut keyframes = Vec::new();
-        let mut frame_pts_ms = Vec::with_capacity(num_frames);
+        let mut frame_pts_ms = Vec::new();
+        frame_pts_ms
+            .try_reserve_exact(num_frames)
+            .map_err(|_| MediaError::InvalidMetadata)?;
         for idx in 0..num_frames {
             let frame_c = c_int::try_from(idx).unwrap_or(c_int::MAX);
             // SAFETY: `track` is valid and `idx < num_frames`.
@@ -692,11 +801,13 @@ mod ffi {
             }
         }
 
-        let fps_num = i64::from(props.FPSNumerator);
-        let fps_den = i64::from(props.FPSDenominator);
+        let raw_fps_num = i64::from(props.FPSNumerator);
+        let raw_fps_den = i64::from(props.FPSDenominator);
+        let (fps_num, fps_den) = super::normalize_fps_pair(raw_fps_num, raw_fps_den);
+        super::sanitize_frame_pts_ms(&mut frame_pts_ms, fps_num, fps_den);
         let (fps, duration_ms) = super::compute_ffms_fps_and_duration(
-            fps_num,
-            fps_den,
+            raw_fps_num,
+            raw_fps_den,
             props.LastEndTime,
             frame_pts_ms.last().copied(),
         );
@@ -753,7 +864,19 @@ impl FfmsVideo {
         cancel: &AtomicBool,
         on_progress: impl FnMut(i64, i64),
     ) -> Result<Self, MediaError> {
-        let inner = ffi::RawVideoSource::open_with_progress(path, cancel, on_progress)?;
+        Self::open_track_with_progress(path, -1, cancel, on_progress)
+    }
+
+    /// Opens and indexes a specific video `track` (`>= 0` stream index, `-1` first video track,
+    /// `< -1` nth video track), reporting `(current_bytes, total_bytes)` progress.
+    pub fn open_track_with_progress(
+        path: &Path,
+        track: i32,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(i64, i64),
+    ) -> Result<Self, MediaError> {
+        let inner =
+            ffi::RawVideoSource::open_track_with_progress(path, track, cancel, on_progress)?;
         Ok(Self { inner })
     }
 
@@ -803,9 +926,7 @@ pub fn copy_rgba_plane(
     if row_bytes == 0 || height_usize == 0 || linesize < row_bytes {
         return Err(MediaError::InvalidMetadata);
     }
-    let total_bytes = row_bytes
-        .checked_mul(height_usize)
-        .ok_or(MediaError::InvalidMetadata)?;
+    let total_bytes = checked_rgba_frame_bytes(width, height)?;
     let required_src = (height_usize - 1)
         .checked_mul(linesize)
         .and_then(|n| n.checked_add(row_bytes))
@@ -821,7 +942,7 @@ pub fn copy_rgba_plane(
         height_usize,
         total_bytes,
         out_rgba,
-    );
+    )?;
     Ok(())
 }
 
@@ -1014,5 +1135,37 @@ mod tests {
             title: String::new(),
         };
         assert_eq!(fractional_rate.display_label(3), "#3 [eng] (2ch, 44.1 kHz)");
+    }
+
+    #[test]
+    fn w14_p0_copy_rgba_plane_rejects_oversized_65535_frame_bytes_without_oom() {
+        assert!(matches!(
+            checked_rgba_frame_bytes(65_535, 65_535),
+            Err(MediaError::InvalidMetadata)
+        ));
+        assert!(checked_rgba_frame_bytes(7680, 4320).is_ok());
+        let mut out = Vec::new();
+        let src = [0u8; 64];
+        assert!(matches!(
+            copy_rgba_plane(&src, 65_535 * 4, 65_535, 65_535, &mut out),
+            Err(MediaError::InvalidMetadata)
+        ));
+        assert_eq!(out.capacity(), 0);
+    }
+
+    #[test]
+    fn w14_p1_sanitize_frame_pts_ms_replaces_all_nopts_zeros_and_normalizes_zero_fps() {
+        assert_eq!(normalize_fps_pair(0, 1001), (24_000, 1_001));
+        assert_eq!(normalize_fps_pair(-24, 1), (24_000, 1_001));
+        assert_eq!(normalize_fps_pair(60_000, 1_001), (60_000, 1_001));
+
+        let mut pts_ms: Vec<i64> = [i64::MIN; 5]
+            .into_iter()
+            .map(|t| pts_to_ms_rounded(t, 1000, 1000))
+            .collect();
+        assert_eq!(pts_ms, vec![0, 0, 0, 0, 0]);
+        let (num, den) = normalize_fps_pair(0, 0);
+        assert!(sanitize_frame_pts_ms(&mut pts_ms, num, den));
+        assert_eq!(pts_ms, vec![0, 42, 83, 125, 167]);
     }
 }

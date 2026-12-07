@@ -62,6 +62,8 @@ struct HelperSceneSender {
     tx: Option<mpsc::SyncSender<HelperScenePacket>>,
     recycle_rx: mpsc::Receiver<Vec<u8>>,
     broken: Arc<AtomicBool>,
+    expected_idx: u32,
+    sent_count: u64,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -79,7 +81,7 @@ impl HelperSceneSender {
                     if crate::scene_feed::write_scene_frame(&mut writer, frame_idx, w, h, &buf)
                         .is_err()
                     {
-                        broken_w.store(true, Ordering::Relaxed);
+                        broken_w.store(true, Ordering::Release);
                         return;
                     }
                     let _ = recycle_tx.try_send(buf);
@@ -90,15 +92,19 @@ impl HelperSceneSender {
             tx: Some(tx),
             recycle_rx,
             broken,
+            expected_idx: 0,
+            sent_count: 0,
             worker: Some(worker),
         })
     }
 
     fn push(&mut self, frame_idx: u32, plane: &[u8], w: usize, h: usize) -> bool {
-        if self.broken.load(Ordering::Relaxed) {
+        if self.broken.load(Ordering::Acquire) || frame_idx != self.expected_idx {
+            self.broken.store(true, Ordering::Release);
             return false;
         }
         let (Ok(w32), Ok(h32)) = (u32::try_from(w), u32::try_from(h)) else {
+            self.broken.store(true, Ordering::Release);
             return false;
         };
         let Some(tx) = &self.tx else {
@@ -108,19 +114,25 @@ impl HelperSceneSender {
         buf.clear();
         buf.extend_from_slice(plane);
         match tx.try_send((frame_idx, w32, h32, buf)) {
-            Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                self.broken.store(true, Ordering::Relaxed);
+            Ok(()) => {
+                self.expected_idx = frame_idx.saturating_add(1);
+                self.sent_count = self.sent_count.saturating_add(1);
+                true
+            }
+            Err(mpsc::TrySendError::Full(_) | mpsc::TrySendError::Disconnected(_)) => {
+                // Dropping a frame corrupts sequential `.scenekf` indices; abort scene tap.
+                self.broken.store(true, Ordering::Release);
                 false
             }
         }
     }
 
-    fn finish(mut self) {
+    fn finish(mut self) -> (u64, bool) {
         self.tx = None;
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        (self.sent_count, self.broken.load(Ordering::Acquire))
     }
 }
 
@@ -264,9 +276,7 @@ fn verify(
             )
         }
     };
-    if let Some(sender) = scene_sender.take() {
-        sender.finish();
-    }
+    let scene_summary = scene_sender.take().map(HelperSceneSender::finish);
     if let Some(err) = control
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -279,11 +289,17 @@ fn verify(
         return Err(helper_error(err));
     }
     let verified = verified?;
-    if verified.info().num_frames == 0 {
+    let total_frames = verified.info().num_frames;
+    if total_frames == 0 {
         return Err(MediaError::InvalidMetadata);
     }
     let mut output = output.lock();
     publisher.flush(&mut output).map_err(helper_error)?;
+    writeln!(output, "progress {total_frames} {total_frames}").map_err(helper_error)?;
+    if let Some((sent_count, had_gap)) = scene_summary {
+        writeln!(output, "scene_summary {sent_count} {}", u8::from(had_gap))
+            .map_err(helper_error)?;
+    }
     writeln!(output, "track {}", verified.track())
         .and_then(|()| output.flush())
         .map_err(helper_error)
@@ -813,11 +829,44 @@ fn spawn_progress_reader(
         .map_err(helper_error)
 }
 
+type SceneReaderOutcome = (Option<Box<dyn SceneFrameConsumer>>, u64, bool);
+type SceneReaderJoin = thread::JoinHandle<SceneReaderOutcome>;
+
+fn consume_scene_stream<R: Read>(
+    stream: R,
+    consumer: &mut dyn SceneFrameConsumer,
+    cancel: &AtomicBool,
+) -> (u64, bool) {
+    let mut reader = BufReader::with_capacity(256 * 1024, stream);
+    let mut buf = Vec::new();
+    let mut expected_idx = 0u32;
+    let mut count = 0u64;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return (count, false);
+        }
+        match crate::scene_feed::read_scene_frame(&mut reader, &mut buf) {
+            Ok(Some((frame_idx, w, h))) => {
+                if frame_idx != expected_idx {
+                    return (count, false);
+                }
+                expected_idx = frame_idx.saturating_add(1);
+                count = count.saturating_add(1);
+                if !consumer.on_downscaled_y8(frame_idx, &buf, w, h, w) {
+                    return (count, false);
+                }
+            }
+            Ok(None) => return (count, count > 0 && !cancel.load(Ordering::Acquire)),
+            Err(_) => return (count, false),
+        }
+    }
+}
+
 fn spawn_scene_reader(
     stderr: std::process::ChildStderr,
     mut consumer: Box<dyn SceneFrameConsumer>,
     cancel: Arc<AtomicBool>,
-) -> Result<thread::JoinHandle<()>, MediaError> {
+) -> Result<SceneReaderJoin, MediaError> {
     thread::Builder::new()
         .name("verify-scene-rx".into())
         .spawn(move || {
@@ -825,27 +874,11 @@ fn spawn_scene_reader(
                 crate::ffi::win::ThreadPriority::BelowNormal,
             );
             let _ = crate::ffi::win::set_current_thread_eco_qos(true);
-            let mut reader = BufReader::with_capacity(256 * 1024, stderr);
-            let mut buf = Vec::new();
-            let mut saw_frame = false;
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                match crate::scene_feed::read_scene_frame(&mut reader, &mut buf) {
-                    Ok(Some((frame_idx, w, h))) => {
-                        saw_frame = true;
-                        if !consumer.on_downscaled_y8(frame_idx, &buf, w, h, w) {
-                            return;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(_) => return,
-                }
-            }
-            if saw_frame && !cancel.load(Ordering::Relaxed) {
-                consumer.finish();
-            }
+            let (count, clean_eof) = consume_scene_stream(stderr, consumer.as_mut(), &cancel);
+            // Never call `consumer.finish()` here on raw pipe EOF: wait until the helper exits
+            // cleanly with `completed == total` and zero frame drops (`finish_monitor_child`).
+            let consumer = clean_eof.then_some(consumer);
+            (consumer, count, clean_eof)
         })
         .map_err(helper_error)
 }
@@ -946,15 +979,74 @@ impl MonitorSchedule {
     }
 }
 
+struct MonitorLineState<'a> {
+    schedule: &'a mut MonitorSchedule,
+    partial: Option<&'a crate::PartialIndex>,
+    partial_acc: &'a mut crate::partial_protocol::PartialBatchAccumulator,
+    diagnostic: &'a mut Option<String>,
+    track: &'a mut Option<i32>,
+    scene_summary: &'a mut Option<(u64, bool)>,
+    last_progress: &'a mut Option<(i64, i64)>,
+}
+
+fn handle_monitor_line(
+    line: &str,
+    st: &mut MonitorLineState<'_>,
+    on_progress: &mut impl FnMut(i64, i64),
+) -> Result<(), MediaError> {
+    if line == "boost 1" {
+        st.schedule.boosted = true;
+    } else if line == "boost 0" {
+        st.schedule.boosted = false;
+    } else if let Some(msg) = line.strip_prefix("error ") {
+        *st.diagnostic = Some(msg.to_owned());
+    } else if let Some(value) = line.strip_prefix("track ") {
+        *st.track = Some(value.parse().map_err(helper_error)?);
+    } else if let Some(pair) = line.strip_prefix("scene_summary ")
+        && let Some((cnt, gap)) = pair.split_once(' ')
+    {
+        let cnt = cnt.parse::<u64>().map_err(helper_error)?;
+        let gap = gap.parse::<u8>().map_err(helper_error)? != 0;
+        *st.scene_summary = Some((cnt, gap));
+    } else if line.starts_with(crate::partial_protocol::FRAMES_LINE_PREFIX) {
+        ingest_partial_batch(line, st.partial_acc, st.partial)?;
+    } else if let Some(pair) = line.strip_prefix("progress ")
+        && let Some((cur, total)) = pair.split_once(' ')
+    {
+        let cur_n = cur.parse::<i64>().map_err(helper_error)?;
+        let tot_n = total.parse::<i64>().map_err(helper_error)?;
+        *st.last_progress = Some((cur_n, tot_n));
+        on_progress(cur_n, tot_n);
+    }
+    Ok(())
+}
+
+fn finalize_scene_consumer(
+    scene_res: Option<SceneReaderOutcome>,
+    scene_complete: bool,
+    scene_summary: Option<(u64, bool)>,
+) {
+    if scene_complete
+        && let Some((Some(mut consumer), count, clean_eof)) = scene_res
+        && clean_eof
+        && scene_summary
+            .is_some_and(|(expected, had_gap)| !had_gap && count == expected && count > 0)
+    {
+        consumer.finish();
+    }
+}
+
 fn finish_monitor_child(
     child: &mut Child,
     scene_cancel: &AtomicBool,
-    scene_reader: Option<thread::JoinHandle<()>>,
+    scene_reader: Option<SceneReaderJoin>,
+    scene_complete: bool,
+    scene_summary: Option<(u64, bool)>,
     reader: thread::JoinHandle<()>,
     result: Result<i32, MediaError>,
 ) -> Result<i32, MediaError> {
-    if result.is_err() {
-        scene_cancel.store(true, Ordering::Relaxed);
+    if result.is_err() || !scene_complete {
+        scene_cancel.store(true, Ordering::Release);
     }
     if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
         // Reap before joining the reader so cancellation can never leave it blocked.
@@ -965,14 +1057,13 @@ fn finish_monitor_child(
             eprintln!("cannot reap cancelled verifier: {e}");
         }
     }
-    if let Some(scene_reader) = scene_reader {
-        let _ = scene_reader.join();
-    }
+    let scene_res = scene_reader.and_then(|h| h.join().ok());
     let reader_result = reader
         .join()
         .map_err(|_| helper_error("progress reader stopped unexpectedly"));
     let track = result?;
     reader_result?;
+    finalize_scene_consumer(scene_res, scene_complete, scene_summary);
     Ok(track)
 }
 
@@ -1013,6 +1104,8 @@ fn monitor(
     );
     let _wake_guard = WakeGuard(activity);
     let reader = spawn_progress_reader(output, tx)?;
+    let mut last_progress: Option<(i64, i64)> = None;
+    let mut scene_summary: Option<(u64, bool)> = None;
     let result = (|| {
         // BrokenPipe can accompany a useful startup diagnostic already on stdout.
         if let Err(error) = input.write_all(&[START])
@@ -1042,24 +1135,16 @@ fn monitor(
             }
             match rx.recv_timeout(POLL) {
                 Ok(MonitorEvent::Line(Ok(line))) => {
-                    if line == "boost 1" {
-                        schedule.boosted = true;
-                    } else if line == "boost 0" {
-                        schedule.boosted = false;
-                    } else if let Some(msg) = line.strip_prefix("error ") {
-                        diagnostic = Some(msg.to_owned());
-                    } else if let Some(value) = line.strip_prefix("track ") {
-                        track = Some(value.parse().map_err(helper_error)?);
-                    } else if line.starts_with(crate::partial_protocol::FRAMES_LINE_PREFIX) {
-                        ingest_partial_batch(&line, &mut partial_acc, partial)?;
-                    } else if let Some(pair) = line.strip_prefix("progress ")
-                        && let Some((cur, total)) = pair.split_once(' ')
-                    {
-                        on_progress(
-                            cur.parse().map_err(helper_error)?,
-                            total.parse().map_err(helper_error)?,
-                        );
-                    }
+                    let mut st = MonitorLineState {
+                        schedule: &mut schedule,
+                        partial,
+                        partial_acc: &mut partial_acc,
+                        diagnostic: &mut diagnostic,
+                        track: &mut track,
+                        scene_summary: &mut scene_summary,
+                        last_progress: &mut last_progress,
+                    };
+                    handle_monitor_line(&line, &mut st, &mut on_progress)?;
                 }
                 Ok(MonitorEvent::Line(Err(e))) => return Err(helper_error(e)),
                 Ok(MonitorEvent::Wake) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1079,7 +1164,18 @@ fn monitor(
         track.ok_or_else(|| helper_error("helper did not return a video track"))
     })();
     drop(input);
-    finish_monitor_child(child, &scene_cancel, scene_reader, reader, result)
+    let scene_complete = result.is_ok()
+        && !cancel.load(Ordering::Acquire)
+        && last_progress.is_some_and(|(cur, tot)| tot > 0 && cur >= tot);
+    finish_monitor_child(
+        child,
+        &scene_cancel,
+        scene_reader,
+        scene_complete,
+        scene_summary,
+        reader,
+        result,
+    )
 }
 
 #[cfg(test)]
@@ -1168,4 +1264,79 @@ fn job_terminates_a_helper_when_its_editor_is_killed() {
             fs::remove_file(pid_file).unwrap();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w14_p1_verify_early_eof_and_gap_skip_consumer_finish() {
+    struct MockConsumer(Arc<AtomicBool>);
+    impl SceneFrameConsumer for MockConsumer {
+        fn on_downscaled_y8(&mut self, _: u32, _: &[u8], _: usize, _: usize, _: usize) -> bool {
+            true
+        }
+        fn on_y8(&mut self, _: u32, _: &[u8], _: usize, _: usize, _: usize) -> bool {
+            true
+        }
+        fn on_y16(&mut self, _: u32, _: &[u16], _: usize, _: usize, _: usize, _: u8) -> bool {
+            true
+        }
+        fn finish(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let mut good_wire = Vec::new();
+    crate::scene_feed::write_scene_frame(&mut good_wire, 0, 2, 2, &[1, 2, 3, 4]).unwrap();
+    crate::scene_feed::write_scene_frame(&mut good_wire, 1, 2, 2, &[5, 6, 7, 8]).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    // 1) Truncated pipe mid-frame must report clean_eof = false.
+    let mut trunc_wire = good_wire.clone();
+    trunc_wire.extend_from_slice(&[2, 0, 0, 0]);
+    let f1 = Arc::new(AtomicBool::new(false));
+    let (cnt_t, clean_t) = consume_scene_stream(
+        io::Cursor::new(trunc_wire),
+        &mut MockConsumer(Arc::clone(&f1)),
+        &cancel,
+    );
+    assert!(!clean_t);
+    assert_eq!(cnt_t, 2);
+    assert!(!f1.load(Ordering::Acquire));
+
+    // 2) Early helper termination (`scene_complete = false`, e.g. died at frame 500 of 1000)
+    // must NOT finish consumer even if the binary pipe closed cleanly between frames.
+    let f2 = Arc::new(AtomicBool::new(false));
+    let mut c2 = MockConsumer(Arc::clone(&f2));
+    let (cnt2, clean2) = consume_scene_stream(io::Cursor::new(&good_wire), &mut c2, &cancel);
+    assert!(clean2);
+    finalize_scene_consumer(
+        Some((Some(Box::new(MockConsumer(Arc::clone(&f2)))), cnt2, clean2)),
+        false,
+        Some((2, false)),
+    );
+    assert!(!f2.load(Ordering::Acquire));
+
+    // 3) Gapped stream (`frame 0` then `frame 2`) rejects finish().
+    let mut gap_wire = Vec::new();
+    crate::scene_feed::write_scene_frame(&mut gap_wire, 0, 2, 2, &[1; 4]).unwrap();
+    crate::scene_feed::write_scene_frame(&mut gap_wire, 2, 2, 2, &[2; 4]).unwrap();
+    let f3 = Arc::new(AtomicBool::new(false));
+    let (_, clean3) = consume_scene_stream(
+        io::Cursor::new(gap_wire),
+        &mut MockConsumer(Arc::clone(&f3)),
+        &cancel,
+    );
+    assert!(!clean3);
+
+    // 4) Complete stream + matching summary + `scene_complete = true` finishes cleanly.
+    let f4 = Arc::new(AtomicBool::new(false));
+    let mut c4 = MockConsumer(Arc::clone(&f4));
+    let (cnt4, clean4) = consume_scene_stream(io::Cursor::new(&good_wire), &mut c4, &cancel);
+    assert!(clean4);
+    finalize_scene_consumer(
+        Some((Some(Box::new(MockConsumer(Arc::clone(&f4)))), cnt4, clean4)),
+        true,
+        Some((2, false)),
+    );
+    assert!(f4.load(Ordering::Acquire));
 }

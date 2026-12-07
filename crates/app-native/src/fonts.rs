@@ -47,12 +47,31 @@ impl NativeFontProvider {
     fn with_provider<R>(&self, f: impl FnOnce(&DWriteFontProvider) -> R) -> Option<R> {
         self.with_provider_using(DWriteFontProvider::new, f)
     }
+
+    /// Queries font availability preserving exact `(family, weight, italic)` styling (`#152`).
+    #[must_use]
+    pub fn has_font_with_style(&self, family: &str, weight: u16, italic: bool) -> bool {
+        self.with_provider(|p| {
+            fonts::FontProvider::has_font(p, &FontSpec::new(family, weight, italic))
+        })
+        .unwrap_or(false)
+    }
+}
+
+impl fonts::FontProvider for NativeFontProvider {
+    fn has_font(&self, spec: &FontSpec) -> bool {
+        self.has_font_with_style(&spec.family, spec.weight, spec.italic)
+    }
+
+    fn missing_glyphs(&self, spec: &FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
+        self.with_provider(|p| fonts::FontProvider::missing_glyphs(p, spec, glyphs))
+            .unwrap_or_default()
+    }
 }
 
 impl FontProvider for NativeFontProvider {
     fn has_font(&self, family: &str) -> bool {
-        self.with_provider(|p| fonts::FontProvider::has_font(p, &FontSpec::new(family, 400, false)))
-            .unwrap_or(false)
+        self.has_font_with_style(family, 400, false)
     }
 
     fn available_fonts(&self) -> Vec<String> {
@@ -457,5 +476,22 @@ mod tests {
             .with_provider_using::<String, _>(|| Err("synthetic dwrite error".to_owned()), |_| 42);
         assert_eq!(res, None);
         assert!(provider.init_warned.get());
+    }
+
+    #[test]
+    fn w14_p2_native_font_provider_preserves_weight_and_italic_in_has_font() {
+        let provider = NativeFontProvider::new().unwrap();
+        let regular_spec = FontSpec::new("Arial", 400, false);
+        let bold_italic_spec = FontSpec::new("Arial", 700, true);
+        let missing_spec = FontSpec::new("NonExistentW14FontFamilyXYZ", 900, true);
+        assert!(!fonts::FontProvider::has_font(&provider, &missing_spec));
+        assert_eq!(
+            fonts::FontProvider::has_font(&provider, &regular_spec),
+            provider.has_font_with_style("Arial", 400, false)
+        );
+        assert_eq!(
+            fonts::FontProvider::has_font(&provider, &bold_italic_spec),
+            provider.has_font_with_style("Arial", 700, true)
+        );
     }
 }
