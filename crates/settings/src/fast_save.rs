@@ -165,7 +165,7 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && s.spellcheck.enabled
         && s.advanced.hardware_decode
         && s.unknown.is_empty()
-        && s.appearance.theme_mode == ThemeMode::System
+        && s.appearance.theme_mode == ThemeMode::Light
         && s.interface.hidden_tag_marker == HiddenTagMarker::AegisubCircle
         && s.interface.grid_header_color == Some([165, 207, 231, 255])
         && s.interface.grid_line_num_color == Some([196, 236, 201, 255])
@@ -409,6 +409,8 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
         ThemeMode::Dark => "Dark",
         ThemeMode::EyeComfortLight => "EyeComfortLight",
         ThemeMode::EyeComfortDark => "EyeComfortDark",
+        ThemeMode::AquaSplash => "AquaSplash",
+        ThemeMode::EyeComfortAquaSplash => "EyeComfortAquaSplash",
     });
     out.push_str("\",\n    \"eye_comfort_strength\": ");
     push_u64(&mut out, u64::from(s.appearance.eye_comfort_strength));

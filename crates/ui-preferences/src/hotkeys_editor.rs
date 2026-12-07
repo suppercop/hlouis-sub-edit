@@ -7,6 +7,8 @@ use egui::{Color32, Event, Galley, Key, Modifiers, ScrollArea, Sense, TextStyle,
 use i18n_catalog::{Catalog, Locale};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ui_theme::GalleyEpoch;
 
@@ -1167,6 +1169,1015 @@ pub fn show_hotkeys_editor_page(
     });
 }
 
+/// Resolves the default Aegisub `hotkey.json` path (`%APPDATA%\Aegisub\hotkey.json` on Windows,
+/// `~/.aegisub/hotkey.json` on Unix).
+#[must_use]
+pub fn default_aegisub_hotkey_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata).join("Aegisub").join("hotkey.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".aegisub").join("hotkey.json");
+    }
+    PathBuf::from("Aegisub").join("hotkey.json")
+}
+
+/// Imports an Aegisub `hotkey.json` file from `path` into `commands`, returning a status message.
+///
+/// # Errors
+/// Returns a human-readable error if the file cannot be read or parsed.
+pub fn import_aegisub_hotkeys_from_path(
+    path: &Path,
+    commands: &mut CommandRegistry,
+) -> Result<String, String> {
+    let raw =
+        fs::read_to_string(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let count = commands
+        .import_aegisub_hotkey_json(&raw)
+        .map_err(|e| format!("Invalid Aegisub hotkey.json: {e}"))?;
+    Ok(format!(
+        "Imported {count} Aegisub hotkey(s) from {}",
+        path.display()
+    ))
+}
+
+/// Filter pill selector for the standalone Hotkeys modal table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HotkeyFilterKind {
+    #[default]
+    All,
+    Assigned,
+    Customized,
+    Conflicts,
+}
+
+/// Outcome returned by [`show_hotkeys_dialog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeysDialogAction {
+    None,
+    Ok,
+    Cancel,
+    Apply,
+    Help,
+    ImportAegisub,
+}
+
+#[derive(Debug, Clone)]
+struct StandaloneHotkeyRow {
+    context: HotkeyContext,
+    command_id: &'static str,
+    command_label: String,
+    context_label: String,
+    default_text: String,
+    current_text: String,
+    is_customized: bool,
+    has_conflict: bool,
+}
+
+/// Persistent UI state for the standalone redesigned Hotkeys dialog (`ActiveDialog::Hotkeys`).
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct StandaloneHotkeysState {
+    pub selected_context: Option<HotkeyContext>,
+    pub search: String,
+    pub filter_kind: HotkeyFilterKind,
+    pub selected_row: Option<(HotkeyContext, &'static str)>,
+    pub mod_ctrl: bool,
+    pub mod_alt: bool,
+    pub mod_shift: bool,
+    pub key_name: String,
+    pub capturing: bool,
+    pub status_message: Option<String>,
+    pub status_is_error: bool,
+    pub aegisub_hotkey_path: PathBuf,
+    session_snapshot: Option<CommandRegistry>,
+    cache_valid: bool,
+    cache_context: Option<HotkeyContext>,
+    cache_filter_kind: HotkeyFilterKind,
+    cache_locale: Option<Locale>,
+    cache_search: String,
+    cached_rows: Vec<StandaloneHotkeyRow>,
+    cached_conflict_count: usize,
+}
+
+impl Default for StandaloneHotkeysState {
+    fn default() -> Self {
+        Self {
+            selected_context: None,
+            search: String::new(),
+            filter_kind: HotkeyFilterKind::All,
+            selected_row: None,
+            mod_ctrl: true,
+            mod_alt: false,
+            mod_shift: false,
+            key_name: "K".to_owned(),
+            capturing: false,
+            status_message: None,
+            status_is_error: false,
+            aegisub_hotkey_path: default_aegisub_hotkey_path(),
+            session_snapshot: None,
+            cache_valid: false,
+            cache_context: None,
+            cache_filter_kind: HotkeyFilterKind::All,
+            cache_locale: None,
+            cache_search: String::new(),
+            cached_rows: Vec::new(),
+            cached_conflict_count: 0,
+        }
+    }
+}
+
+impl StandaloneHotkeysState {
+    /// Captures the initial [`CommandRegistry`] snapshot if not already open so `Cancel` / `[X]`
+    /// / `Esc` can cleanly discard uncommitted edits.
+    pub fn begin_session(&mut self, commands: &CommandRegistry) {
+        if self.session_snapshot.is_none() {
+            self.session_snapshot = Some(commands.clone());
+            self.cache_valid = false;
+        }
+    }
+
+    /// Commits changes (`OK`) and ends the modal session.
+    pub fn commit_session(&mut self) {
+        self.session_snapshot = None;
+        self.capturing = false;
+    }
+
+    /// Saves current bindings as the new rollback baseline (`Apply`) while keeping the dialog
+    /// open.
+    pub fn apply_session(&mut self, commands: &CommandRegistry) {
+        self.session_snapshot = Some(commands.clone());
+        self.capturing = false;
+    }
+
+    /// Restores `commands` back to the session baseline (`Cancel` / `[X]` / `Esc`).
+    pub fn cancel_session(&mut self, commands: &mut CommandRegistry) -> bool {
+        self.capturing = false;
+        self.cache_valid = false;
+        self.status_message = None;
+        self.status_is_error = false;
+        if let Some(saved) = self.session_snapshot.take() {
+            *commands = saved;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks the cached table rows dirty so the next frame refreshes from `CommandRegistry`.
+    pub const fn invalidate_cache(&mut self) {
+        self.cache_valid = false;
+    }
+
+    /// Returns `true` when the active chord `(mod_ctrl, mod_alt, mod_shift, key_name)` is valid.
+    #[must_use]
+    pub fn build_chord(&self) -> Option<KeyChord> {
+        let mut mods = 0u8;
+        if self.mod_ctrl {
+            mods |= KeyChord::CTRL;
+        }
+        if self.mod_alt {
+            mods |= KeyChord::ALT;
+        }
+        if self.mod_shift {
+            mods |= KeyChord::SHIFT;
+        }
+        KeyChord::from_parts(mods, &self.key_name)
+    }
+
+    /// Processes a live key press while `self.capturing` is armed (`Esc` cancels capture).
+    pub fn capture_key_event_locale(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+        locale: Locale,
+    ) -> bool {
+        if !self.capturing {
+            return false;
+        }
+        if key == Key::Escape {
+            self.capturing = false;
+            self.status_is_error = false;
+            self.status_message = Some(if locale == Locale::Vi {
+                "Đã hủy bắt phím tắt.".to_owned()
+            } else {
+                "Key capture cancelled.".to_owned()
+            });
+            return true;
+        }
+        if let Some(name) = egui_key_to_name(key) {
+            self.mod_ctrl = modifiers.ctrl || modifiers.command;
+            self.mod_alt = modifiers.alt;
+            self.mod_shift = modifiers.shift;
+            name.clone_into(&mut self.key_name);
+            self.capturing = false;
+            self.status_is_error = false;
+            if let Some(c) = self.build_chord() {
+                let fmt = format_chord(c, locale);
+                self.status_message = Some(if locale == Locale::Vi {
+                    format!("Đã bắt phím {fmt} (chưa gán).")
+                } else {
+                    format!("Captured {fmt} (click Assign to apply).")
+                });
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Returns the conflicting command ID in `target_ctx` if the current chord already belongs to
+    /// another command.
+    #[must_use]
+    pub fn preview_conflict(
+        &self,
+        target_ctx: HotkeyContext,
+        target_cmd: Option<&str>,
+        commands: &CommandRegistry,
+    ) -> Option<String> {
+        let chord = self.build_chord()?;
+        if let Some(existing) = commands.lookup_in_context(target_ctx, chord)
+            && target_cmd != Some(existing)
+        {
+            return Some(existing.to_owned());
+        }
+        None
+    }
+
+    fn effective_target(&self) -> (HotkeyContext, Option<&'static str>) {
+        match (self.selected_context, self.selected_row) {
+            (_, Some((ctx, cmd_id))) => (ctx, Some(cmd_id)),
+            (Some(ctx), None) => (ctx, None),
+            (None, None) => (HotkeyContext::Default, None),
+        }
+    }
+
+    fn select_row(&mut self, ctx: HotkeyContext, cmd_id: &'static str, commands: &CommandRegistry) {
+        self.selected_row = Some((ctx, cmd_id));
+        let active = commands.current_chords_for_command(ctx, cmd_id);
+        let default = commands.default_chords_for_command(ctx, cmd_id);
+        if let Some(chord) = active.first().or_else(|| default.first()).copied() {
+            apply_chord_to_fields(
+                chord,
+                &mut self.mod_ctrl,
+                &mut self.mod_alt,
+                &mut self.mod_shift,
+                &mut self.key_name,
+            );
+        }
+    }
+
+    /// Assigns the pending chord to the currently selected `(context, command)`.
+    pub fn assign_selected(&mut self, commands: &mut CommandRegistry, catalog: &Catalog) -> bool {
+        let (target_ctx, Some(cmd_id)) = self.effective_target() else {
+            self.status_is_error = true;
+            self.status_message = Some(
+                catalog
+                    .get("prefs-hotkeys-click-above")
+                    .unwrap_or("Select a command first.")
+                    .to_owned(),
+            );
+            return false;
+        };
+        let Some(chord) = self.build_chord() else {
+            self.status_is_error = true;
+            self.status_message = Some(format!("Invalid key: '{}'", self.key_name));
+            return false;
+        };
+        commands.rebind(target_ctx, chord, cmd_id);
+        self.invalidate_cache();
+        let loc = catalog.locale();
+        self.status_is_error = false;
+        self.status_message = Some(format!(
+            "{} -> {} ({})",
+            format_chord(chord, loc),
+            cmd_id,
+            context_label(target_ctx, catalog)
+        ));
+        true
+    }
+
+    /// Clears all active shortcuts for the currently selected `(context, command)`.
+    pub fn clear_selected(&mut self, commands: &mut CommandRegistry, catalog: &Catalog) -> bool {
+        let (target_ctx, Some(cmd_id)) = self.effective_target() else {
+            return false;
+        };
+        let removed = commands.clear_command_bindings(target_ctx, cmd_id);
+        if removed == 0 {
+            return false;
+        }
+        self.invalidate_cache();
+        let ctx_str = context_label(target_ctx, catalog);
+        self.status_is_error = false;
+        self.status_message = Some(if catalog.locale() == Locale::Vi {
+            format!("Đã xóa phím tắt của '{cmd_id}' trong {ctx_str}.")
+        } else {
+            format!("Cleared shortcut for '{cmd_id}' in {ctx_str}.")
+        });
+        true
+    }
+
+    /// Resets the currently selected `(context, command)` back to its built-in default shortcut(s).
+    pub fn reset_selected(&mut self, commands: &mut CommandRegistry, catalog: &Catalog) -> bool {
+        let (target_ctx, Some(cmd_id)) = self.effective_target() else {
+            return false;
+        };
+        if !commands.reset_command_to_default(target_ctx, cmd_id) {
+            return false;
+        }
+        self.invalidate_cache();
+        self.select_row(target_ctx, cmd_id, commands);
+        self.status_is_error = false;
+        self.status_message = Some(if catalog.locale() == Locale::Vi {
+            format!("Đã khôi phục mặc định cho '{cmd_id}'.")
+        } else {
+            format!("Restored default shortcut for '{cmd_id}'.")
+        });
+        true
+    }
+
+    /// Resets every hotkey across all contexts back to built-in defaults.
+    pub fn reset_all(&mut self, commands: &mut CommandRegistry, catalog: &Catalog) {
+        commands.reset_to_defaults();
+        self.invalidate_cache();
+        if let Some((ctx, cmd_id)) = self.selected_row {
+            self.select_row(ctx, cmd_id, commands);
+        }
+        self.status_is_error = false;
+        self.status_message = Some(
+            catalog
+                .get("prefs-hotkeys-reset-done")
+                .unwrap_or("Restored default hotkeys.")
+                .to_owned(),
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn sync_rows(&mut self, commands: &CommandRegistry, catalog: &Catalog) {
+        let loc = catalog.locale();
+        let conflict_count = commands.conflicts().len();
+        if self.cache_valid
+            && self.cache_context == self.selected_context
+            && self.cache_filter_kind == self.filter_kind
+            && self.cache_locale == Some(loc)
+            && self.cache_search == self.search
+            && self.cached_conflict_count == conflict_count
+        {
+            return;
+        }
+        self.cache_context = self.selected_context;
+        self.cache_filter_kind = self.filter_kind;
+        self.cache_locale = Some(loc);
+        self.cache_search.clear();
+        self.cache_search.push_str(&self.search);
+        self.cached_conflict_count = conflict_count;
+        self.cached_rows.clear();
+
+        let q = self.search.trim().to_ascii_lowercase();
+        let all_contexts = self.selected_context.is_none();
+
+        let mut active_by_cmd: HashMap<&str, [Vec<KeyChord>; 10]> = HashMap::new();
+        for ctx in HotkeyContext::ALL {
+            for (chord, cmd_id) in commands.bindings_for_context(ctx) {
+                active_by_cmd
+                    .entry(commands.get(&cmd_id).map_or("", |meta| meta.id))
+                    .or_default()[ctx as usize]
+                    .push(chord);
+            }
+        }
+
+        let mut push_row = |ctx: HotkeyContext, cmd: &'static commands::CommandMeta| {
+            let mut active = active_by_cmd
+                .get(cmd.id)
+                .map_or_else(Vec::new, |arr| arr[ctx as usize].clone());
+            active.sort_unstable_by_key(|c| c.raw_code());
+            let default = commands.default_chords_for_command(ctx, cmd.id);
+            let is_customized = active != default;
+            let has_conflict = !commands.conflicts().is_empty()
+                && active.iter().any(|chord| {
+                    commands
+                        .conflicts()
+                        .iter()
+                        .any(|c| c.context == ctx && c.chord == *chord)
+                });
+
+            let include = match self.filter_kind {
+                HotkeyFilterKind::All => true,
+                HotkeyFilterKind::Assigned => !active.is_empty(),
+                HotkeyFilterKind::Customized => is_customized,
+                HotkeyFilterKind::Conflicts => has_conflict,
+            };
+            if !include {
+                return;
+            }
+
+            let command_label = catalog.get(cmd.ftl_name).unwrap_or(cmd.id).to_owned();
+            let ctx_label = context_label(ctx, catalog).to_owned();
+            let default_text = format_chord_list(&default, loc, "—");
+            let current_text = format_chord_list(&active, loc, "—");
+            if !q.is_empty()
+                && !contains_ascii_ci(cmd.id, &q)
+                && !contains_ascii_ci(&command_label, &q)
+                && !contains_ascii_ci(&ctx_label, &q)
+                && !contains_ascii_ci(&current_text, &q)
+                && !contains_ascii_ci(&default_text, &q)
+            {
+                return;
+            }
+
+            self.cached_rows.push(StandaloneHotkeyRow {
+                context: ctx,
+                command_id: cmd.id,
+                command_label,
+                context_label: ctx_label,
+                default_text,
+                current_text,
+                is_customized,
+                has_conflict,
+            });
+        };
+
+        for cmd in commands::COMMANDS {
+            if let Some(ctx) = self.selected_context {
+                push_row(ctx, cmd);
+            } else {
+                let mut emitted_any = false;
+                let defs = commands.all_default_chords_for_command(cmd.id);
+                let active_arr = active_by_cmd.get(cmd.id);
+                for ctx in HotkeyContext::ALL {
+                    let has_def = defs.iter().any(|&(c, _)| c == ctx);
+                    let has_act = active_arr.is_some_and(|arr| !arr[ctx as usize].is_empty());
+                    if has_def || has_act {
+                        push_row(ctx, cmd);
+                        emitted_any = true;
+                    }
+                }
+                if !emitted_any && all_contexts {
+                    push_row(HotkeyContext::Default, cmd);
+                }
+            }
+        }
+        self.cache_valid = true;
+    }
+}
+
+fn format_chord_list(chords: &[KeyChord], locale: Locale, empty: &str) -> String {
+    if chords.is_empty() {
+        return empty.to_owned();
+    }
+    let mut out = String::new();
+    for (idx, chord) in chords.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}", format_chord(*chord, locale));
+    }
+    out
+}
+
+fn apply_chord_to_fields(
+    chord: KeyChord,
+    mod_ctrl: &mut bool,
+    mod_alt: &mut bool,
+    mod_shift: &mut bool,
+    key_name: &mut String,
+) {
+    let raw = chord.raw_code();
+    let mods = raw >> 16;
+    *mod_ctrl = (mods & u32::from(KeyChord::CTRL)) != 0;
+    *mod_alt = (mods & u32::from(KeyChord::ALT)) != 0;
+    *mod_shift = (mods & u32::from(KeyChord::SHIFT)) != 0;
+    let code = raw & 0xFFFF;
+    let mapped = match code {
+        256 => Some("Space".to_owned()),
+        257 => Some("Return".to_owned()),
+        258 => Some("Escape".to_owned()),
+        259 => Some("Tab".to_owned()),
+        260 => Some("Backspace".to_owned()),
+        261 => Some("Delete".to_owned()),
+        262 => Some("Insert".to_owned()),
+        263 => Some("Home".to_owned()),
+        264 => Some("End".to_owned()),
+        265 => Some("PageUp".to_owned()),
+        266 => Some("PageDown".to_owned()),
+        267 => Some("Left".to_owned()),
+        268 => Some("Right".to_owned()),
+        269 => Some("Up".to_owned()),
+        270 => Some("Down".to_owned()),
+        281..=292 => Some(format!("F{}", code - 280)),
+        32..=126 => u8::try_from(code).ok().map(|b| char::from(b).to_string()),
+        _ => None,
+    };
+    if let Some(name) = mapped {
+        *key_name = name;
+    }
+}
+
+fn poll_standalone_hotkey_capture(
+    ui: &Ui,
+    search_id: egui::Id,
+    state: &mut StandaloneHotkeysState,
+    locale: Locale,
+) {
+    let search_focused = ui.memory(|m| m.has_focus(search_id));
+    if !state.capturing || search_focused || ui.ctx().egui_wants_keyboard_input() {
+        return;
+    }
+    let captured: Option<(Key, Modifiers)> = ui.ctx().input(|i| {
+        i.events.iter().find_map(|ev| match *ev {
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => Some((key, modifiers)),
+            _ => None,
+        })
+    });
+    if let Some((key, mods)) = captured
+        && state.capture_key_event_locale(key, mods, locale)
+    {
+        ui.ctx().input_mut(|i| {
+            let _ = i.consume_key(mods, key);
+            if key == Key::Escape {
+                let _ = i.consume_key(Modifiers::NONE, Key::Escape);
+            }
+        });
+    }
+}
+
+fn show_standalone_context_sidebar(
+    ui: &mut Ui,
+    state: &mut StandaloneHotkeysState,
+    catalog: &Catalog,
+) {
+    ui.vertical(|ui| {
+        ui.set_min_width(156.0);
+        ui.set_max_width(156.0);
+        ui.strong(
+            catalog
+                .get("dlg-hotkeys-contexts-heading")
+                .unwrap_or("Contexts"),
+        );
+        ui.add_space(4.0);
+        ScrollArea::vertical()
+            .id_salt("standalone_hotkeys_contexts")
+            .auto_shrink([false, false])
+            .max_height((ui.available_height() - 40.0).max(160.0))
+            .show(ui, |ui| {
+                let all_lbl = catalog.get("dlg-hotkeys-ctx-all").unwrap_or("All Contexts");
+                if ui
+                    .selectable_label(state.selected_context.is_none(), all_lbl)
+                    .clicked()
+                {
+                    state.selected_context = None;
+                    state.invalidate_cache();
+                }
+                for &(ctx, _) in EDITABLE_CONTEXTS {
+                    let selected = state.selected_context == Some(ctx);
+                    if ui
+                        .selectable_label(selected, context_label(ctx, catalog))
+                        .clicked()
+                    {
+                        state.selected_context = Some(ctx);
+                        state.invalidate_cache();
+                    }
+                }
+            });
+    });
+}
+
+fn show_standalone_filter_bar(
+    ui: &mut Ui,
+    search_id: egui::Id,
+    state: &mut StandaloneHotkeysState,
+    catalog: &Catalog,
+) {
+    ui.horizontal_wrapped(|ui| {
+        let search_resp = ui.add(
+            egui::TextEdit::singleline(&mut state.search)
+                .id(search_id)
+                .hint_text(
+                    catalog
+                        .get("prefs-hotkeys-search-hint")
+                        .unwrap_or("Search command..."),
+                )
+                .desired_width(185.0),
+        );
+        if search_resp.gained_focus() || search_resp.has_focus() {
+            state.capturing = false;
+        }
+        if search_resp.changed() {
+            state.invalidate_cache();
+        }
+        for (kind, key, fb) in [
+            (HotkeyFilterKind::All, "dlg-hotkeys-filter-all", "All"),
+            (
+                HotkeyFilterKind::Assigned,
+                "dlg-hotkeys-filter-assigned",
+                "Assigned",
+            ),
+            (
+                HotkeyFilterKind::Customized,
+                "dlg-hotkeys-filter-customized",
+                "Customized",
+            ),
+            (
+                HotkeyFilterKind::Conflicts,
+                "dlg-hotkeys-filter-conflicts",
+                "Conflicts",
+            ),
+        ] {
+            let lbl = catalog.get(key).unwrap_or(fb);
+            if ui
+                .selectable_label(state.filter_kind == kind, lbl)
+                .clicked()
+            {
+                state.filter_kind = kind;
+                state.invalidate_cache();
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn show_standalone_command_table(
+    ui: &mut Ui,
+    state: &mut StandaloneHotkeysState,
+    commands: &CommandRegistry,
+    catalog: &Catalog,
+) {
+    let avail_w = ui.available_width().max(320.0);
+    let cmd_w = (avail_w * 0.36).max(150.0);
+    let ctx_w = (avail_w * 0.22).max(95.0);
+    let def_w = (avail_w * 0.20).max(85.0);
+    let cur_w = (avail_w - cmd_w - ctx_w - def_w - 8.0).max(85.0);
+
+    // Fixed column header bar
+    let header_h = 22.0;
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, header_h), Sense::hover());
+    if ui.is_rect_visible(hdr_rect) {
+        let painter = ui.painter();
+        painter.rect_filled(hdr_rect, 2.0, ui.visuals().faint_bg_color);
+        let font = TextStyle::Small.resolve(ui.style());
+        let col = ui.visuals().strong_text_color();
+        let headers = [
+            (
+                0.0,
+                catalog.get("dlg-hotkeys-col-command").unwrap_or("Command"),
+            ),
+            (
+                cmd_w,
+                catalog.get("dlg-hotkeys-col-context").unwrap_or("Context"),
+            ),
+            (
+                cmd_w + ctx_w,
+                catalog.get("dlg-hotkeys-col-default").unwrap_or("Default"),
+            ),
+            (
+                cmd_w + ctx_w + def_w,
+                catalog
+                    .get("dlg-hotkeys-col-shortcut")
+                    .unwrap_or("Shortcut"),
+            ),
+        ];
+        for (x_off, text) in headers {
+            painter.text(
+                egui::pos2(hdr_rect.min.x + x_off + 6.0, hdr_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                text,
+                font.clone(),
+                col,
+            );
+        }
+    }
+
+    let row_h = 22.0;
+    let table_h = (ui.available_height() - 186.0).clamp(150.0, 260.0);
+    let mut clicked_row: Option<(HotkeyContext, &'static str)> = None;
+    let body_font = TextStyle::Body.resolve(ui.style());
+    let small_font = TextStyle::Small.resolve(ui.style());
+    let accent_col = ui.visuals().hyperlink_color;
+    let err_col = ui.visuals().error_fg_color;
+    let weak_col = ui.visuals().weak_text_color();
+
+    ScrollArea::vertical()
+        .id_salt("standalone_hotkeys_rows")
+        .auto_shrink([false, false])
+        .max_height(table_h)
+        .show_rows(ui, row_h, state.cached_rows.len(), |ui, range| {
+            let row_w = ui.available_width().max(avail_w);
+            for row in &state.cached_rows[range] {
+                let is_sel = state.selected_row == Some((row.context, row.command_id));
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+                resp.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::Button, true, is_sel, &row.command_label)
+                });
+                if ui.is_rect_visible(rect) {
+                    let visuals = ui.style().interact_selectable(&resp, is_sel);
+                    let painter = ui.painter();
+                    if is_sel || resp.hovered() || resp.has_focus() {
+                        painter.rect(
+                            rect,
+                            visuals.corner_radius,
+                            visuals.bg_fill,
+                            visuals.bg_stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let txt_col = if is_sel {
+                        visuals.text_color()
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    let shortcut_col = if row.has_conflict {
+                        err_col
+                    } else if row.is_customized {
+                        accent_col
+                    } else {
+                        txt_col
+                    };
+                    let cols: [(f32, f32, &str, &egui::FontId, Color32); 4] = [
+                        (0.0, cmd_w, &row.command_label, &body_font, txt_col),
+                        (cmd_w, ctx_w, &row.context_label, &small_font, weak_col),
+                        (
+                            cmd_w + ctx_w,
+                            def_w,
+                            &row.default_text,
+                            &small_font,
+                            weak_col,
+                        ),
+                        (
+                            cmd_w + ctx_w + def_w,
+                            cur_w,
+                            &row.current_text,
+                            &body_font,
+                            shortcut_col,
+                        ),
+                    ];
+                    for (x_off, col_width, txt, font, col) in cols {
+                        let cell_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.min.x + x_off, rect.min.y),
+                            Vec2::new(col_width - 4.0, row_h),
+                        );
+                        painter.with_clip_rect(cell_rect).text(
+                            egui::pos2(cell_rect.min.x + 6.0, cell_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            txt,
+                            font.clone(),
+                            col,
+                        );
+                    }
+                }
+                if resp.clicked() {
+                    clicked_row = Some((row.context, row.command_id));
+                }
+            }
+        });
+
+    if let Some((ctx, cmd_id)) = clicked_row {
+        state.select_row(ctx, cmd_id, commands);
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn show_standalone_personalization_card(
+    ui: &mut Ui,
+    state: &mut StandaloneHotkeysState,
+    commands: &mut CommandRegistry,
+    catalog: &Catalog,
+) -> bool {
+    let mut import_clicked = false;
+    let loc = catalog.locale();
+    let (target_ctx, target_cmd) = state.effective_target();
+    let has_cmd = target_cmd.is_some();
+    let is_custom = target_cmd.is_some_and(|id| commands.is_command_customized(target_ctx, id));
+    let has_active = target_cmd.is_some_and(|id| {
+        !commands
+            .current_chords_for_command(target_ctx, id)
+            .is_empty()
+    });
+
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            let cmd_disp = target_cmd.unwrap_or_else(|| {
+                catalog
+                    .get("prefs-hotkeys-click-above")
+                    .unwrap_or("(click a command above)")
+            });
+            let mut hdr = String::new();
+            if !catalog.format_into("prefs-hotkeys-edit-for", &[("cmd", cmd_disp)], &mut hdr) {
+                hdr = format!("Edit binding for: {cmd_disp}");
+            }
+            ui.strong(hdr);
+            if is_custom {
+                ui.colored_label(
+                    ui.visuals().hyperlink_color,
+                    catalog.get("dlg-hotkeys-badge-custom").unwrap_or("Custom"),
+                );
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            let cap_lbl = if state.capturing {
+                catalog
+                    .get("prefs-hotkeys-press-combo")
+                    .unwrap_or("Press a key combination (Esc to cancel)...")
+            } else {
+                catalog
+                    .get("dlg-hotkeys-press-shortcut")
+                    .unwrap_or("Press Shortcut...")
+            };
+            let cap_btn = egui::Button::new(cap_lbl).selected(state.capturing);
+            if ui.add_enabled(has_cmd, cap_btn).clicked() {
+                state.capturing = !state.capturing;
+            }
+            ui.checkbox(&mut state.mod_ctrl, "Ctrl");
+            ui.checkbox(&mut state.mod_alt, "Alt");
+            ui.checkbox(&mut state.mod_shift, "Shift");
+            egui::ComboBox::from_id_salt("standalone_hotkeys_key")
+                .selected_text(&state.key_name)
+                .width(82.0)
+                .show_ui(ui, |ui| {
+                    for &k in KEY_CHOICES {
+                        if ui.selectable_label(state.key_name == k, k).clicked() {
+                            k.clone_into(&mut state.key_name);
+                        }
+                    }
+                });
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    has_cmd,
+                    egui::Button::new(catalog.get("dlg-hotkeys-assign").unwrap_or("Assign")),
+                )
+                .clicked()
+            {
+                let _ = state.assign_selected(commands, catalog);
+            }
+            if ui
+                .add_enabled(
+                    has_active,
+                    egui::Button::new(catalog.get("dlg-hotkeys-clear").unwrap_or("Clear")),
+                )
+                .clicked()
+            {
+                let _ = state.clear_selected(commands, catalog);
+            }
+            if ui
+                .add_enabled(
+                    is_custom,
+                    egui::Button::new(
+                        catalog
+                            .get("dlg-hotkeys-reset-cmd")
+                            .unwrap_or("Reset to Default"),
+                    ),
+                )
+                .clicked()
+            {
+                let _ = state.reset_selected(commands, catalog);
+            }
+            if ui
+                .button(
+                    catalog
+                        .get("prefs-hotkeys-reset")
+                        .unwrap_or("Reset Defaults"),
+                )
+                .clicked()
+            {
+                state.reset_all(commands, catalog);
+            }
+            if ui
+                .button(
+                    catalog
+                        .get("dlg-hotkeys-import-aegisub")
+                        .unwrap_or("Import Aegisub Hotkeys..."),
+                )
+                .clicked()
+            {
+                import_clicked = true;
+            }
+        });
+
+        // Fixed-height reserved_status_slot prevents footer jitter when conflict/status toggles.
+        let slot_w = ui.available_width().max(180.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(slot_w, 20.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if let Some(conflict_cmd) = state.preview_conflict(target_ctx, target_cmd, commands) {
+                    let chord_disp = state
+                        .build_chord()
+                        .map_or_else(String::new, |c| format_chord(c, loc));
+                    let ctx_str = context_label(target_ctx, catalog);
+                    let mut msg = String::new();
+                    if !catalog.format_into(
+                        "prefs-hotkeys-conflict-msg",
+                        &[
+                            ("chord", &chord_disp),
+                            ("cmd", &conflict_cmd),
+                            ("context", ctx_str),
+                        ],
+                        &mut msg,
+                    ) {
+                        msg = format!(
+                            "Conflict: {chord_disp} is already bound to '{conflict_cmd}' in {ctx_str}."
+                        );
+                    }
+                    ui.colored_label(ui.visuals().error_fg_color, msg);
+                } else if let Some(ref msg) = state.status_message {
+                    let col = if state.status_is_error {
+                        ui.visuals().error_fg_color
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.colored_label(col, msg);
+                }
+            },
+        );
+    });
+    import_clicked
+}
+
+fn show_standalone_footer(ui: &mut Ui, catalog: &Catalog) -> HotkeysDialogAction {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    let mut action = HotkeysDialogAction::None;
+    let avail = ui.available_width().max(260.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(avail, 27.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            let help_lbl = catalog.get("btn-help").unwrap_or("Help");
+            if ui_theme::dialog_button_enabled(ui, true, help_lbl, false).clicked() {
+                action = HotkeysDialogAction::Help;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let apply_lbl = catalog.get("btn-apply").unwrap_or("Apply");
+                let cancel_lbl = catalog.get("btn-cancel").unwrap_or("Cancel");
+                let ok_lbl = catalog.get("btn-ok").unwrap_or("OK");
+                if ui_theme::dialog_button_enabled(ui, true, apply_lbl, false).clicked() {
+                    action = HotkeysDialogAction::Apply;
+                }
+                if ui_theme::dialog_button_enabled(ui, true, cancel_lbl, false).clicked() {
+                    action = HotkeysDialogAction::Cancel;
+                }
+                if ui_theme::dialog_button_enabled(ui, true, ok_lbl, true).clicked() {
+                    action = HotkeysDialogAction::Ok;
+                }
+            });
+        },
+    );
+    action
+}
+
+/// Renders the standalone redesigned Hotkeys dialog (~780x540) with left Context sidebar,
+/// search + filter pills, 4-column command table (`Default` vs `Shortcut`), bottom personalization
+/// card (`Press Shortcut...`, `Assign`/`Clear`/`Reset to Default`), and `[Help]` + `[OK] [Cancel] [Apply]`.
+pub fn show_hotkeys_dialog(
+    ui: &mut Ui,
+    state: &mut StandaloneHotkeysState,
+    commands: &mut CommandRegistry,
+    catalog: &Catalog,
+) -> HotkeysDialogAction {
+    state.begin_session(commands);
+    let search_id = ui.make_persistent_id("standalone_hotkeys_search");
+    poll_standalone_hotkey_capture(ui, search_id, state, catalog.locale());
+    state.sync_rows(commands, catalog);
+
+    let mut import_clicked = false;
+    ui.horizontal(|ui| {
+        show_standalone_context_sidebar(ui, state, catalog);
+        ui.separator();
+        ui.vertical(|ui| {
+            ui.set_min_width(480.0);
+            show_standalone_filter_bar(ui, search_id, state, catalog);
+            ui.add_space(4.0);
+            show_standalone_command_table(ui, state, commands, catalog);
+            ui.add_space(4.0);
+            import_clicked = show_standalone_personalization_card(ui, state, commands, catalog);
+        });
+    });
+
+    let action = show_standalone_footer(ui, catalog);
+    if import_clicked && action == HotkeysDialogAction::None {
+        return HotkeysDialogAction::ImportAegisub;
+    }
+    match action {
+        HotkeysDialogAction::Ok => state.commit_session(),
+        HotkeysDialogAction::Apply => state.apply_session(commands),
+        HotkeysDialogAction::Cancel => {
+            let _ = state.cancel_session(commands);
+        }
+        HotkeysDialogAction::None
+        | HotkeysDialogAction::Help
+        | HotkeysDialogAction::ImportAegisub => {}
+    }
+    action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1406,6 +2417,78 @@ mod tests {
         assert!(
             !st.capturing,
             "focusing filter must disarm hotkey capture cleanly"
+        );
+    }
+
+    #[test]
+    fn standalone_hotkeys_dialog_shows_defaults_customizes_resets_and_cancels() {
+        use egui_kittest::Harness;
+        use egui_kittest::kittest::Queryable;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cmds = Rc::new(RefCell::new(CommandRegistry::new_default()));
+        let state = Rc::new(RefCell::new(StandaloneHotkeysState::default()));
+        let last_action = Rc::new(RefCell::new(HotkeysDialogAction::None));
+        let cat = Catalog::for_locale(Locale::En);
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        let c_ui = Rc::clone(&cmds);
+        let s_ui = Rc::clone(&state);
+        let a_ui = Rc::clone(&last_action);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(780.0, 540.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let act =
+                    show_hotkeys_dialog(ui, &mut s_ui.borrow_mut(), &mut c_ui.borrow_mut(), &cat);
+                if act != HotkeysDialogAction::None {
+                    *a_ui.borrow_mut() = act;
+                }
+            });
+        harness.run();
+
+        assert!(harness.query_by_label("All Contexts").is_some());
+        assert!(harness.query_by_label("Customized").is_some());
+        assert!(harness.query_by_label("Conflicts").is_some());
+
+        // Assign a custom shortcut to subtitle/save and verify Customized filter shows it.
+        {
+            let mut st = state.borrow_mut();
+            st.selected_row = Some((HotkeyContext::Always, "subtitle/save"));
+            st.mod_ctrl = true;
+            st.mod_alt = true;
+            st.mod_shift = false;
+            "F8".clone_into(&mut st.key_name);
+        }
+        harness.get_by_label("Assign").click();
+        harness.run();
+
+        let custom_chord =
+            KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "F8").expect("Ctrl+Alt+F8");
+        assert_eq!(
+            cmds.borrow()
+                .lookup_in_context(HotkeyContext::Always, custom_chord),
+            Some("subtitle/save")
+        );
+        assert!(
+            cmds.borrow()
+                .is_command_customized(HotkeyContext::Always, "subtitle/save")
+        );
+
+        // Cancel rolls back uncommitted customization cleanly.
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert_eq!(*last_action.borrow(), HotkeysDialogAction::Cancel);
+        assert!(
+            !cmds
+                .borrow()
+                .is_command_customized(HotkeyContext::Always, "subtitle/save")
         );
     }
 }

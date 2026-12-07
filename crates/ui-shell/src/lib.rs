@@ -65,7 +65,9 @@ use ui_editbox::{
 use ui_grid::{GridAction, SubtitleGridState, show_subtitle_grid_with_second_sub};
 use ui_mkv_import::{MkvImportAction, MkvImportDialogState, show_mkv_import_dialog};
 use ui_preferences::{
-    PreferencesDialogState, PrefsDialogAction, PrefsPage, show_preferences_dialog,
+    HotkeysDialogAction, PreferencesDialogState, PrefsDialogAction, PrefsPage,
+    StandaloneHotkeysState, import_aegisub_hotkeys_from_path, show_hotkeys_dialog,
+    show_preferences_dialog,
 };
 use ui_style_manager::{
     StyleEditorAction, StyleEditorState, StyleManagerState, StyleManagerUiAction,
@@ -174,6 +176,7 @@ pub struct AppShell {
     pub video: VideoPanelState,
     pub dialogs: DialogHostState,
     pub prefs_dialog: PreferencesDialogState,
+    pub hotkeys_dialog: StandaloneHotkeysState,
     pub mkv_dialog: MkvImportDialogState,
     pub style_manager: StyleManagerState,
     pub style_editor: StyleEditorState,
@@ -300,6 +303,7 @@ struct ShellInitParts {
     catalog: Catalog,
     cached_menu_labels: CachedMenuLabels,
     prefs_dialog: PreferencesDialogState,
+    hotkeys_dialog: StandaloneHotkeysState,
     mkv_dialog: MkvImportDialogState,
     style_manager: StyleManagerState,
     style_editor: StyleEditorState,
@@ -323,7 +327,7 @@ impl AppShell {
         if !script_style_names.is_empty() {
             dialogs.script_styles = script_style_names;
         }
-        let theme = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let theme = ThemeController::new(ThemeSpec::Light, FontConfig::default());
         let cached_palette = Arc::new(theme.palette().clone());
         let cached_is_light = palette_is_light(&cached_palette);
         let cached_palette_rev = theme.revision();
@@ -339,6 +343,7 @@ impl AppShell {
             catalog,
             cached_menu_labels,
             prefs_dialog: PreferencesDialogState::default(),
+            hotkeys_dialog: StandaloneHotkeysState::default(),
             mkv_dialog: MkvImportDialogState::default(),
             style_manager: StyleManagerState::default(),
             style_editor: StyleEditorState::default(),
@@ -389,6 +394,7 @@ impl AppShell {
             video: VideoPanelState::new(0, 0),
             dialogs: p.dialogs,
             prefs_dialog: p.prefs_dialog,
+            hotkeys_dialog: p.hotkeys_dialog,
             mkv_dialog: p.mkv_dialog,
             style_manager: p.style_manager,
             style_editor: p.style_editor,
@@ -467,6 +473,7 @@ impl AppShell {
         };
         shell.sync_autosave_interval_from_settings();
         shell.sync_audio_from_prefs();
+        shell.sync_grid_theme_overrides();
         shell
     }
 
@@ -518,6 +525,7 @@ impl AppShell {
         }
         self.theme
             .sync_from_prefs(&self.settings.appearance, self.system_is_dark, 12 * 60);
+        self.sync_grid_theme_overrides();
         let iface = &self.settings.interface;
         self.grid.model.columns.actor = iface.show_col_actor;
         self.grid.model.columns.effect = iface.show_col_effect;
@@ -972,11 +980,53 @@ impl AppShell {
         self.dialogue_timing.set_audio_duration_ms(0);
     }
 
+    /// Synchronizes grid light/AquaSplash colors and warm-adapted header / `#` column overrides
+    /// from the active theme and [`InterfacePrefs`].
+    pub fn sync_grid_theme_overrides(&mut self) {
+        const LIGHT_DEFAULT_HEADER: [u8; 4] = [165, 207, 231, 255];
+        const LIGHT_DEFAULT_LINE_NUM: [u8; 4] = [196, 236, 201, 255];
+
+        let spec = self.theme.spec();
+        let (is_aqua, warm_strength) = match spec {
+            ThemeSpec::AquaSplash => (true, 0u8),
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength,
+            } => (true, strength.min(100)),
+            _ => (false, 0u8),
+        };
+        self.grid.classic_light_colors = !is_aqua;
+
+        let warm_c32 = |c: [u8; 4]| {
+            let mut rgba8 = theme::Rgba8::rgba(c[0], c[1], c[2], c[3]);
+            if warm_strength > 0 {
+                rgba8 = theme::warm(rgba8, warm_strength);
+            }
+            egui::Color32::from_rgba_unmultiplied(rgba8.r, rgba8.g, rgba8.b, rgba8.a)
+        };
+
+        self.grid.header_bg_override = match self.settings.interface.grid_header_color {
+            Some(c) if is_aqua && c == LIGHT_DEFAULT_HEADER => {
+                Some(warm_c32([0xBB, 0xE4, 0xE6, 255]))
+            }
+            Some(c) if is_aqua || c != LIGHT_DEFAULT_HEADER => Some(warm_c32(c)),
+            _ => None,
+        };
+        self.grid.line_num_bg_override = match self.settings.interface.grid_line_num_color {
+            Some(c) if is_aqua && c == LIGHT_DEFAULT_LINE_NUM => {
+                Some(warm_c32([0xE2, 0xE9, 0xC5, 255]))
+            }
+            Some(c) if is_aqua || c != LIGHT_DEFAULT_LINE_NUM => Some(warm_c32(c)),
+            _ => None,
+        };
+    }
+
     /// Switches theme specification live at runtime and updates `settings.appearance`.
     pub fn set_theme(&mut self, spec: ThemeSpec) {
         self.settings.appearance.theme_mode = match spec {
             ThemeSpec::Light => ThemeMode::Light,
             ThemeSpec::Dark => ThemeMode::Dark,
+            ThemeSpec::AquaSplash => ThemeMode::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Light,
                 strength,
@@ -991,8 +1041,16 @@ impl AppShell {
                 self.settings.appearance.eye_comfort_strength = strength.min(100);
                 ThemeMode::EyeComfortDark
             }
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength,
+            } => {
+                self.settings.appearance.eye_comfort_strength = strength.min(100);
+                ThemeMode::EyeComfortAquaSplash
+            }
         };
         let _ = self.theme.set_spec(spec);
+        self.sync_grid_theme_overrides();
     }
 
     /// Switches UI locale (`En` / `Vi`) live at runtime and updates `settings.general.language`.
@@ -1510,13 +1568,8 @@ impl AppShell {
                 self.video.zoom_mode = ui_video::ZoomMode::Fixed;
                 self.video_split = VideoSplit::Auto;
             }
-            "video/zoom/100" => {
+            "video/zoom/100" | "video/zoom/200" => {
                 self.video.zoom_tenths = 1000;
-                self.video.zoom_mode = ui_video::ZoomMode::Fixed;
-                self.video_split = VideoSplit::Auto;
-            }
-            "video/zoom/200" => {
-                self.video.zoom_tenths = 2000;
                 self.video.zoom_mode = ui_video::ZoomMode::Fixed;
                 self.video_split = VideoSplit::Auto;
             }
@@ -1554,10 +1607,8 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::Preferences);
             }
             "app/hotkeys" => {
-                self.prefs_dialog
-                    .begin_session(&self.settings, &self.commands);
-                self.prefs_dialog.active_page = PrefsPage::Hotkeys;
-                self.dialogs.open = Some(ActiveDialog::Preferences);
+                self.hotkeys_dialog.begin_session(&self.commands);
+                self.dialogs.open = Some(ActiveDialog::Hotkeys);
             }
             "video/detach" => {
                 let next = !self.layout_state.detached_video.detached;
@@ -1590,8 +1641,8 @@ impl AppShell {
             "app/layout/reset" => {
                 let _ = self
                     .layout_presets
-                    .apply_preset("Classic 3.2.2 (Default)", &mut self.layout_state);
-                "Restored Classic 3.2.2 layout.".clone_into(&mut self.status_message);
+                    .apply_preset("Classic", &mut self.layout_state);
+                "Restored Classic layout.".clone_into(&mut self.status_message);
             }
             "video/keyframes/open" => {
                 if !self.headless_no_rfd
@@ -1970,6 +2021,7 @@ impl AppShell {
             self.cached_is_light = palette_is_light(&p);
             self.cached_palette = Arc::new(p);
             self.cached_palette_rev = pal_rev;
+            self.sync_grid_theme_overrides();
         }
         self.video.playback_speed = self.settings.playback_speed;
 
@@ -2298,21 +2350,30 @@ impl AppShell {
                     && self.video_split == VideoSplit::Auto
                     && self.video.zoom_mode == ui_video::ZoomMode::Fixed
                 {
-                    let (draw_w, draw_h) = self.video.fixed_zoom_draw_size();
+                    let (raw_w, raw_h) = self.video.fixed_zoom_draw_size();
                     let extra_bar_h = self.video.extra_subtoolbar_height();
-                    let pref_w = layout::VIDEO_PANEL_CHROME_W + draw_w;
-                    let pref_h = layout::VIDEO_PANEL_CHROME_H + extra_bar_h + draw_h;
-                    let max_grow_ratio = ((avail_h
-                        - self.layout_state.mins.grid_h
-                        - self.layout_state.mins.splitter)
-                        .max(layout::VIDEO_PANEL_CHROME_H + 120.0)
-                        / avail_h)
-                        .clamp(effective_layout.top_height_ratio, 0.92);
-                    if pref_h > avail_h * effective_layout.top_height_ratio {
-                        effective_layout.top_height_ratio = (pref_h / avail_h)
-                            .clamp(effective_layout.top_height_ratio, max_grow_ratio);
-                    }
-                    Some((pref_w, pref_h))
+                    let sp = self.layout_state.mins.splitter.max(0.0);
+                    let eff_grid_min_h = self.layout_state.mins.grid_h.min(72.0);
+                    let right_min_w = if self.layout_state.mode.shows_audio() {
+                        self.layout_state.mins.audio_w.min(220.0)
+                    } else {
+                        180.0
+                    };
+                    let max_canvas_w =
+                        (avail_w - sp - right_min_w - layout::VIDEO_PANEL_CHROME_W).max(120.0);
+                    let max_canvas_h = (avail_h
+                        - sp
+                        - eff_grid_min_h
+                        - layout::VIDEO_PANEL_CHROME_H
+                        - extra_bar_h)
+                        .max(72.0);
+                    let cap = (max_canvas_w / raw_w.max(1.0))
+                        .min(max_canvas_h / raw_h.max(1.0))
+                        .min(1.0);
+                    Some((
+                        layout::VIDEO_PANEL_CHROME_W + raw_w * cap,
+                        layout::VIDEO_PANEL_CHROME_H + extra_bar_h + raw_h * cap,
+                    ))
                 } else {
                     None
                 };
@@ -2359,6 +2420,8 @@ impl AppShell {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(vr));
                     child.set_clip_rect(vr);
                     if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
+                        let (prev_zoom_mode, prev_zoom_tenths) =
+                            (self.video.zoom_mode, self.video.zoom_tenths);
                         let act = show_video_panel(
                             &mut child,
                             &mut self.video,
@@ -2368,6 +2431,13 @@ impl AppShell {
                             &pal,
                             &self.catalog,
                         );
+                        if (self.video.zoom_mode, self.video.zoom_tenths)
+                            != (prev_zoom_mode, prev_zoom_tenths)
+                        {
+                            self.video_split = VideoSplit::Auto;
+                            self.video.display.pan = ui_video::visual_tools::Vec2::default();
+                            child.ctx().request_repaint();
+                        }
                         self.on_video_panel_action(act, clock);
                         if let Some(pb) = self.playback.as_mut()
                             && pb.commit_scrub(clock).is_some()
@@ -2808,6 +2878,8 @@ impl AppShell {
                                 if let (Some(vs), Some(pb)) =
                                     (video_supplier, self.playback.as_mut())
                                 {
+                                    let (prev_zoom_mode, prev_zoom_tenths) =
+                                        (self.video.zoom_mode, self.video.zoom_tenths);
                                     let act = show_video_panel(
                                         ui,
                                         &mut self.video,
@@ -2817,6 +2889,14 @@ impl AppShell {
                                         &pal,
                                         &self.catalog,
                                     );
+                                    if (self.video.zoom_mode, self.video.zoom_tenths)
+                                        != (prev_zoom_mode, prev_zoom_tenths)
+                                    {
+                                        self.video_split = VideoSplit::Auto;
+                                        self.video.display.pan =
+                                            ui_video::visual_tools::Vec2::default();
+                                        ui.ctx().request_repaint();
+                                    }
                                     self.on_video_panel_action(act, clock);
                                     if let Some(pb) = self.playback.as_mut()
                                         && pb.commit_scrub(clock).is_some()
@@ -2888,6 +2968,8 @@ impl AppShell {
                                     if let (Some(vs), Some(pb)) =
                                         (video_supplier, self.playback.as_mut())
                                     {
+                                        let (prev_zoom_mode, prev_zoom_tenths) =
+                                            (self.video.zoom_mode, self.video.zoom_tenths);
                                         let act = show_video_panel(
                                             ui,
                                             &mut self.video,
@@ -2897,6 +2979,14 @@ impl AppShell {
                                             &pal,
                                             &self.catalog,
                                         );
+                                        if (self.video.zoom_mode, self.video.zoom_tenths)
+                                            != (prev_zoom_mode, prev_zoom_tenths)
+                                        {
+                                            self.video_split = VideoSplit::Auto;
+                                            self.video.display.pan =
+                                                ui_video::visual_tools::Vec2::default();
+                                            ui.ctx().request_repaint();
+                                        }
                                         self.on_video_panel_action(act, clock);
                                         if let Some(pb) = self.playback.as_mut()
                                             && pb.commit_scrub(clock).is_some()
@@ -2943,8 +3033,9 @@ impl AppShell {
         // 4. Active modal dialog window (localized title, centered, opaque foreground frame).
         if let Some(active_dlg) = self.dialogs.open {
             let popup_was_open = egui::Popup::is_any_open(ui.ctx());
-            let was_capturing_hotkey = active_dlg == ActiveDialog::Preferences
-                && self.prefs_dialog.hotkey_editor.capturing;
+            let was_capturing_hotkey = (active_dlg == ActiveDialog::Preferences
+                && self.prefs_dialog.hotkey_editor.capturing)
+                || (active_dlg == ActiveDialog::Hotkeys && self.hotkeys_dialog.capturing);
             let title = if active_dlg == ActiveDialog::AutomationLuaDialog
                 && !self.dialogs.lua_dialog.spec.title.is_empty()
             {
@@ -2960,6 +3051,7 @@ impl AppShell {
             let def_size = active_dlg.default_size();
             let mut dialog_action: Option<DialogAction> = None;
             let mut prefs_action = PrefsDialogAction::None;
+            let mut hotkeys_action = HotkeysDialogAction::None;
             let mut mkv_action = MkvImportAction::None;
             let mut style_mgr_action = StyleManagerUiAction::None;
             let mut style_ed_action = StyleEditorAction::None;
@@ -2990,6 +3082,14 @@ impl AppShell {
                                 &mut self.prefs_dialog,
                                 &mut self.settings,
                                 &mut self.theme,
+                                &mut self.commands,
+                                &self.catalog,
+                            );
+                        }
+                        ActiveDialog::Hotkeys => {
+                            hotkeys_action = show_hotkeys_dialog(
+                                ui,
+                                &mut self.hotkeys_dialog,
                                 &mut self.commands,
                                 &self.catalog,
                             );
@@ -3159,6 +3259,9 @@ impl AppShell {
                     ActiveDialog::Preferences => {
                         self.rollback_preferences_session();
                     }
+                    ActiveDialog::Hotkeys => {
+                        let _ = self.hotkeys_dialog.cancel_session(&mut self.commands);
+                    }
                     ActiveDialog::StyleManager | ActiveDialog::StyleEditor => {
                         self.second_sub_ui.style_editor_targets_second = false;
                     }
@@ -3180,6 +3283,41 @@ impl AppShell {
                     self.dialogs.open = None;
                 }
                 PrefsDialogAction::None => {}
+            }
+            match hotkeys_action {
+                HotkeysDialogAction::Ok | HotkeysDialogAction::Cancel => {
+                    self.dialogs.open = None;
+                }
+                HotkeysDialogAction::Apply => {
+                    "Applied hotkey changes.".clone_into(&mut self.status_message);
+                }
+                HotkeysDialogAction::Help => {
+                    self.dialogs.open = Some(ActiveDialog::Help(ui_dialogs::HelpTopic::Overview));
+                }
+                HotkeysDialogAction::ImportAegisub => {
+                    let chosen = if self.headless_no_rfd {
+                        Some(self.hotkeys_dialog.aegisub_hotkey_path.clone())
+                    } else {
+                        rfd::FileDialog::new()
+                            .set_title("Import Aegisub Hotkeys")
+                            .add_filter("Aegisub hotkey.json", &["json"])
+                            .pick_file()
+                    };
+                    if let Some(path) = chosen {
+                        match import_aegisub_hotkeys_from_path(&path, &mut self.commands) {
+                            Ok(msg) => {
+                                self.hotkeys_dialog.invalidate_cache();
+                                self.hotkeys_dialog.status_is_error = false;
+                                self.hotkeys_dialog.status_message = Some(msg);
+                            }
+                            Err(err) => {
+                                self.hotkeys_dialog.status_is_error = true;
+                                self.hotkeys_dialog.status_message = Some(err);
+                            }
+                        }
+                    }
+                }
+                HotkeysDialogAction::None => {}
             }
             match mkv_action {
                 MkvImportAction::ImportSelected {
@@ -3364,6 +3502,10 @@ impl AppShell {
                     }
                     ActiveDialog::Preferences => {
                         self.rollback_preferences_session();
+                        self.dialogs.open = None;
+                    }
+                    ActiveDialog::Hotkeys => {
+                        let _ = self.hotkeys_dialog.cancel_session(&mut self.commands);
                         self.dialogs.open = None;
                     }
                     ActiveDialog::UnsavedChangesPrompt => {

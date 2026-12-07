@@ -9,7 +9,6 @@ use playback::Clock;
 use tempfile::tempdir;
 use theme::{BaseTheme, ThemeSpec};
 use ui_dialogs::ActiveDialog;
-use ui_preferences::PrefsPage;
 
 struct ZeroClock;
 impl Clock for ZeroClock {
@@ -60,23 +59,21 @@ fn keyframes_and_timecodes_load_save_close_roundtrip() {
 fn context_hotkey_editor_bind_unbind_reset_and_detach_video_and_layout_presets() {
     let mut app = EditorApp::new(build_demo_script(8));
 
-    // 1. Context hotkey editor in Preferences
+    // 1. Standalone Hotkeys modal dialog
     app.execute_command("app/hotkeys")
-        .expect("open hotkeys in prefs");
-    assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::Preferences));
-    assert_eq!(app.shell.prefs_dialog.active_page, PrefsPage::Hotkeys);
+        .expect("open standalone hotkeys dialog");
+    assert_eq!(app.shell.dialogs.open, Some(ActiveDialog::Hotkeys));
 
-    app.shell.prefs_dialog.hotkey_editor.context = HotkeyContext::Audio;
-    app.shell.prefs_dialog.hotkey_editor.selected_command = Some("audio/commit".to_owned());
-    app.shell.prefs_dialog.hotkey_editor.mod_ctrl = true;
-    app.shell.prefs_dialog.hotkey_editor.mod_alt = true;
-    app.shell.prefs_dialog.hotkey_editor.mod_shift = false;
-    "J".clone_into(&mut app.shell.prefs_dialog.hotkey_editor.key_name);
+    app.shell.hotkeys_dialog.selected_context = Some(HotkeyContext::Audio);
+    app.shell.hotkeys_dialog.selected_row = Some((HotkeyContext::Audio, "audio/commit"));
+    app.shell.hotkeys_dialog.mod_ctrl = true;
+    app.shell.hotkeys_dialog.mod_alt = true;
+    app.shell.hotkeys_dialog.mod_shift = false;
+    "J".clone_into(&mut app.shell.hotkeys_dialog.key_name);
     assert!(
         app.shell
-            .prefs_dialog
-            .hotkey_editor
-            .apply_binding(&mut app.shell.commands)
+            .hotkeys_dialog
+            .assign_selected(&mut app.shell.commands, &app.shell.catalog)
     );
     let chord = KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "J").expect("chord");
     assert_eq!(

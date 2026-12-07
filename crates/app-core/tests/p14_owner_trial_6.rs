@@ -218,7 +218,6 @@ fn item9_item14_item15_item16_grid_dialogs_autosave_and_smart_cps() {
         ActiveDialog::MkvImport,
         ActiveDialog::StyleEditor,
         ActiveDialog::TemplateDoctor,
-        ActiveDialog::Hotkeys,
         ActiveDialog::ShiftTimes,
     ] {
         let sz = dlg.default_size();
@@ -228,8 +227,13 @@ fn item9_item14_item15_item16_grid_dialogs_autosave_and_smart_cps() {
             "dialog {dlg:?} size {sz:?} is not 16:9 (ratio={ratio})"
         );
     }
+    assert_eq!(
+        ActiveDialog::Hotkeys.default_size(),
+        egui::Vec2::new(780.0, 540.0)
+    );
 
-    assert_eq!(PrefsPage::ALL.len(), 7);
+    assert_eq!(PrefsPage::ALL.len(), 6);
+    assert!(!PrefsPage::ALL.contains(&PrefsPage::Hotkeys));
     assert!(ui_editbox::EditBoxState::default().auto_save);
 
     let raw = script_with_render_features(3);
@@ -240,14 +244,16 @@ fn item9_item14_item15_item16_grid_dialogs_autosave_and_smart_cps() {
         .expect("amend");
     app.file_dialogs = Some(Box::new(MockFileDialogs { save_result: None }));
     assert!(!app.request_close());
-    assert!(!app.close_prompt_open);
+    assert!(app.close_prompt_open);
 
     let tmp_dir = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
     let dest = tmp_dir.join("p14_autosave_untitled.ass");
     app.file_dialogs = Some(Box::new(MockFileDialogs {
         save_result: Some(dest.clone()),
     }));
-    assert!(app.request_close());
+    assert!(!app.request_close());
+    assert!(app.close_prompt_open);
+    assert!(app.save_or_save_as().expect("save as"));
     assert!(Path::new(&dest).exists());
     let _ = std::fs::remove_file(&dest);
 

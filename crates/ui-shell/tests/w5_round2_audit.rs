@@ -78,7 +78,7 @@ const ALL_DIALOGS: &[(ActiveDialog, &str)] = &[
     (ActiveDialog::FontsCheck, "Cancel"),
     (ActiveDialog::JumpTo, "Cancel"),
     (ActiveDialog::Preferences, "Cancel"),
-    (ActiveDialog::Hotkeys, "Close"),
+    (ActiveDialog::Hotkeys, "Cancel"),
     (ActiveDialog::MkvImport, "Cancel"),
     (ActiveDialog::CrashRecovery, "Cancel"),
     (ActiveDialog::MismatchPrompt, "Keep As Is"),

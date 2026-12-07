@@ -590,6 +590,8 @@ fn parse_appearance(sc: &mut Scanner<'_>, dst: &mut AppearancePrefs) -> Option<(
                     "Dark" => ThemeMode::Dark,
                     "EyeComfortLight" => ThemeMode::EyeComfortLight,
                     "EyeComfortDark" => ThemeMode::EyeComfortDark,
+                    "AquaSplash" => ThemeMode::AquaSplash,
+                    "EyeComfortAquaSplash" => ThemeMode::EyeComfortAquaSplash,
                     _ => return None,
                 };
             }
@@ -1303,7 +1305,7 @@ fn empty_strings_default() -> AppSettings {
             save_on_close: true,
         },
         appearance: AppearancePrefs {
-            theme_mode: ThemeMode::System,
+            theme_mode: ThemeMode::Light,
             eye_comfort_strength: 60,
             eye_comfort_schedule_enabled: false,
             eye_comfort_from_min: 1200,
@@ -1472,6 +1474,8 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         "Dark" => ThemeMode::Dark,
         "EyeComfortLight" => ThemeMode::EyeComfortLight,
         "EyeComfortDark" => ThemeMode::EyeComfortDark,
+        "AquaSplash" => ThemeMode::AquaSplash,
+        "EyeComfortAquaSplash" => ThemeMode::EyeComfortAquaSplash,
         _ => return None,
     };
     if !s.comma_key_colon(br#""eye_comfort_strength""#) {

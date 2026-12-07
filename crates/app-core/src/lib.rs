@@ -1017,48 +1017,24 @@ impl EditorApp {
             return true;
         }
         if self.shell.settings.general.save_on_close {
-            if main_dirty {
-                if let Some(path) = self.current_path.clone() {
-                    if let Err(e) = self.save_as(&path) {
-                        self.notify_error(format!("Auto-save on close failed: {e}"));
-                        return false;
-                    }
-                } else if self.file_dialogs.is_some() {
-                    match self.save_or_save_as() {
-                        Ok(true) => {}
-                        Ok(false) => return false,
-                        Err(e) => {
-                            self.notify_error(format!("Save As failed: {e}"));
-                            return false;
-                        }
-                    }
-                } else {
-                    self.second_sub_close_prompt_open = false;
-                    self.close_prompt_open = true;
-                    return false;
-                }
+            let main_untitled = main_dirty && self.current_path.is_none();
+            let second_untitled =
+                second_dirty && self.second_sub.as_ref().is_some_and(|s| s.path.is_none());
+            if main_untitled || second_untitled {
+                self.second_sub_close_prompt_open = false;
+                self.close_prompt_open = true;
+                return false;
             }
-            if second_dirty {
-                let sec_has_path = self.second_sub.as_ref().is_some_and(|s| s.path.is_some());
-                if sec_has_path {
-                    if let Err(e) = self.save_second_subtitle() {
-                        self.notify_error(format!("Auto-save second subtitle failed: {e}"));
-                        return false;
-                    }
-                } else if self.file_dialogs.is_some() {
-                    match self.save_second_subtitle_or_save_as() {
-                        Ok(true) => {}
-                        Ok(false) => return false,
-                        Err(e) => {
-                            self.notify_error(format!("Save second subtitle failed: {e}"));
-                            return false;
-                        }
-                    }
-                } else {
-                    self.second_sub_close_prompt_open = false;
-                    self.close_prompt_open = true;
-                    return false;
-                }
+            if main_dirty
+                && let Some(path) = self.current_path.clone()
+                && let Err(e) = self.save_as(&path)
+            {
+                self.notify_error(format!("Auto-save on close failed: {e}"));
+                return false;
+            }
+            if second_dirty && let Err(e) = self.save_second_subtitle() {
+                self.notify_error(format!("Auto-save second subtitle failed: {e}"));
+                return false;
             }
             self.second_sub_close_prompt_open = false;
             self.flush_ui_state_save();
@@ -1201,6 +1177,7 @@ impl EditorApp {
             self.shell.system_is_dark,
             12 * 60,
         );
+        self.shell.sync_grid_theme_overrides();
         let lang = self.shell.settings.general.language.to_ascii_lowercase();
         if lang.starts_with("vi") {
             self.shell.set_locale(Locale::Vi);

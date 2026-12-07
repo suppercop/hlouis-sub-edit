@@ -1,6 +1,24 @@
-//! Named workspace layout presets for the classic Aegisub 3.2.2 four-panel layout.
+//! Named workspace layout presets for the four-panel layout.
 
 use layout::{DetachedVideoState, LayoutState, ViewMode};
+
+/// Canonical built-in preset name identifiers.
+pub const BUILTIN_CLASSIC: &str = "Classic";
+pub const BUILTIN_TIMING_FOCUS: &str = "Timing Focus";
+pub const BUILTIN_TYPESETTING_FOCUS: &str = "Typesetting Focus";
+pub const BUILTIN_SUBS_ONLY: &str = "Subs Only";
+
+/// Maps legacy built-in preset names to their current canonical identifiers.
+#[must_use]
+pub fn canonical_preset_name(name: &str) -> &str {
+    match name {
+        "Classic 3.2.2 (Default)" => BUILTIN_CLASSIC,
+        "Timing Focus (Wide Audio)" => BUILTIN_TIMING_FOCUS,
+        "Typesetting Focus (Large Video)" => BUILTIN_TYPESETTING_FOCUS,
+        "Subs Only (Full Grid)" => BUILTIN_SUBS_ONLY,
+        other => other,
+    }
+}
 
 /// Named layout preset storing a complete [`LayoutState`].
 #[derive(Debug, Clone, PartialEq)]
@@ -25,7 +43,7 @@ impl Default for LayoutPresetManager {
 }
 
 impl LayoutPresetManager {
-    /// Creates the default preset catalog (Classic 3.2.2, Timing Focus, Typesetting Focus, Subs Only).
+    /// Creates the default preset catalog (`Classic`, `Timing Focus`, `Typesetting Focus`, `Subs Only`).
     #[must_use]
     pub fn new_with_builtins() -> Self {
         let classic = LayoutState::default();
@@ -53,36 +71,38 @@ impl LayoutPresetManager {
         Self {
             presets: vec![
                 LayoutPreset {
-                    name: "Classic 3.2.2 (Default)".to_owned(),
+                    name: BUILTIN_CLASSIC.to_owned(),
                     builtin: true,
                     state: classic,
                 },
                 LayoutPreset {
-                    name: "Timing Focus (Wide Audio)".to_owned(),
+                    name: BUILTIN_TIMING_FOCUS.to_owned(),
                     builtin: true,
                     state: timing_focus,
                 },
                 LayoutPreset {
-                    name: "Typesetting Focus (Large Video)".to_owned(),
+                    name: BUILTIN_TYPESETTING_FOCUS.to_owned(),
                     builtin: true,
                     state: typesetting_focus,
                 },
                 LayoutPreset {
-                    name: "Subs Only (Full Grid)".to_owned(),
+                    name: BUILTIN_SUBS_ONLY.to_owned(),
                     builtin: true,
                     state: subs_only,
                 },
             ],
-            active_preset: "Classic 3.2.2 (Default)".to_owned(),
+            active_preset: BUILTIN_CLASSIC.to_owned(),
             new_preset_name: String::new(),
         }
     }
 
-    /// Applies the preset named `name` onto `target`, returning `true` if found.
+    /// Applies the preset named `name` (or its legacy alias) onto `target`, returning `true` if
+    /// found.
     pub fn apply_preset(&mut self, name: &str, target: &mut LayoutState) -> bool {
-        if let Some(p) = self.presets.iter().find(|p| p.name == name) {
+        let canonical = canonical_preset_name(name);
+        if let Some(p) = self.presets.iter().find(|p| p.name == canonical) {
             *target = p.state;
-            name.clone_into(&mut self.active_preset);
+            canonical.clone_into(&mut self.active_preset);
             true
         } else {
             false
@@ -91,7 +111,7 @@ impl LayoutPresetManager {
 
     /// Saves `current` as a new (or updated) user preset named `name`.
     pub fn save_preset(&mut self, name: &str, current: LayoutState) -> bool {
-        let clean = name.trim();
+        let clean = canonical_preset_name(name.trim());
         if clean.is_empty() {
             return false;
         }
@@ -117,8 +137,40 @@ impl LayoutPresetManager {
         self.presets.retain(|p| p.builtin || p.name != name);
         let removed = self.presets.len() < before;
         if removed && self.active_preset == name {
-            "Classic 3.2.2 (Default)".clone_into(&mut self.active_preset);
+            BUILTIN_CLASSIC.clone_into(&mut self.active_preset);
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_builtin_names_and_legacy_aliases_work() {
+        let mut mgr = LayoutPresetManager::new_with_builtins();
+        let names: Vec<&str> = mgr.presets.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Classic", "Timing Focus", "Typesetting Focus", "Subs Only"]
+        );
+
+        let mut st = LayoutState::default();
+        assert!(mgr.apply_preset("Typesetting Focus (Large Video)", &mut st));
+        assert_eq!(mgr.active_preset, "Typesetting Focus");
+        assert!((st.video_width_ratio - 0.66).abs() < 1e-4);
+
+        assert!(mgr.apply_preset("Classic 3.2.2 (Default)", &mut st));
+        assert_eq!(mgr.active_preset, "Classic");
+
+        assert!(!mgr.save_preset("Classic", st));
+        assert!(!mgr.save_preset("Classic 3.2.2 (Default)", st));
+        assert!(mgr.save_preset("My Custom", st));
+        assert_eq!(mgr.presets.len(), 5);
+        assert_eq!(mgr.presets[4].name, "My Custom");
+        assert!(!mgr.presets[4].builtin);
+        assert!(mgr.delete_preset("My Custom"));
+        assert_eq!(mgr.active_preset, "Classic");
     }
 }

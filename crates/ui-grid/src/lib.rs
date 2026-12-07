@@ -563,6 +563,10 @@ pub struct SubtitleGridState {
     /// When `true` and the active palette is light, apply classic Aegisub 3.2.2 grid colours
     /// (light-blue header, light-green `#` column, white rows, Aegisub blue selection).
     pub classic_light_colors: bool,
+    /// Optional theme/user override for the grid column header fill.
+    pub header_bg_override: Option<Color32>,
+    /// Optional theme/user override for the `#` line-number column fill.
+    pub line_num_bg_override: Option<Color32>,
     /// Spell-check underlines (byte ranges relative to each row's display text).
     pub spell: GridSpell,
     pub filter: GridFilter,
@@ -662,6 +666,8 @@ impl Default for SubtitleGridState {
             cps_error_threshold: 18,
             scroll_to_active_requested: false,
             classic_light_colors: true,
+            header_bg_override: None,
+            line_num_bg_override: None,
             filter: GridFilter::default(),
             spell: GridSpell {
                 enabled: true,
@@ -2017,6 +2023,11 @@ pub fn format_ass_time_into(t: AssTime, out: &mut String) {
 fn is_light_palette(pal: &Palette) -> bool {
     let lum = u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b);
     lum > 384
+}
+
+#[inline]
+pub(crate) fn is_light_color32(c: Color32) -> bool {
+    u16::from(c.r()) + u16::from(c.g()) + u16::from(c.b()) > 384
 }
 
 #[cfg(test)]

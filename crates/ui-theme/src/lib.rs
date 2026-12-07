@@ -239,44 +239,36 @@ pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
 
 /// Resolves [`AppearancePrefs`] + system polarity + current minute-of-day (`0..1440`) into a
 /// concrete [`ThemeSpec`] (zero allocations).
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 #[must_use]
 pub const fn resolve_theme_spec(
     prefs: &AppearancePrefs,
     system_is_dark: bool,
     now_minutes: u16,
 ) -> ThemeSpec {
-    let base = match prefs.theme_mode {
-        ThemeMode::Light => BaseTheme::Light,
-        ThemeMode::Dark => BaseTheme::Dark,
-        ThemeMode::System => {
-            if system_is_dark {
-                BaseTheme::Dark
-            } else {
-                BaseTheme::Light
-            }
-        }
-        ThemeMode::EyeComfortLight => {
-            return ThemeSpec::EyeComfort {
-                base: BaseTheme::Light,
-                strength: prefs.eye_comfort_strength,
-            };
-        }
-        ThemeMode::EyeComfortDark => {
-            return ThemeSpec::EyeComfort {
-                base: BaseTheme::Dark,
-                strength: prefs.eye_comfort_strength,
-            };
-        }
+    let sys_base = if system_is_dark {
+        BaseTheme::Dark
+    } else {
+        BaseTheme::Light
     };
-
-    let scheduled = prefs.eye_comfort_schedule_enabled
-        && eye_comfort_active(
-            now_minutes,
-            prefs.eye_comfort_from_min,
-            prefs.eye_comfort_to_min,
-        );
-    if scheduled {
+    let (base, forced_eye) = match prefs.theme_mode {
+        ThemeMode::System => (sys_base, false),
+        ThemeMode::Light => (BaseTheme::Light, false),
+        ThemeMode::Dark => (BaseTheme::Dark, false),
+        ThemeMode::AquaSplash => (BaseTheme::AquaSplash, false),
+        ThemeMode::EyeComfortLight => (BaseTheme::Light, true),
+        ThemeMode::EyeComfortDark => (BaseTheme::Dark, true),
+        ThemeMode::EyeComfortAquaSplash => (BaseTheme::AquaSplash, true),
+    };
+    let eye_on = forced_eye
+        | (prefs.eye_comfort_schedule_enabled
+            & eye_comfort_active(
+                now_minutes,
+                prefs.eye_comfort_from_min,
+                prefs.eye_comfort_to_min,
+            ));
+    if eye_on {
         ThemeSpec::EyeComfort {
             base,
             strength: prefs.eye_comfort_strength,
@@ -285,6 +277,7 @@ pub const fn resolve_theme_spec(
         match base {
             BaseTheme::Light => ThemeSpec::Light,
             BaseTheme::Dark => ThemeSpec::Dark,
+            BaseTheme::AquaSplash => ThemeSpec::AquaSplash,
         }
     }
 }
@@ -557,7 +550,7 @@ pub struct ThemeController {
 
 impl Default for ThemeController {
     fn default() -> Self {
-        Self::new(ThemeSpec::Dark, FontConfig::default())
+        Self::new(ThemeSpec::Light, FontConfig::default())
     }
 }
 
@@ -688,6 +681,7 @@ mod tests {
         let specs = [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
                 strength: 60,
@@ -695,6 +689,10 @@ mod tests {
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Light,
                 strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength: 60,
             },
         ];
 
@@ -733,6 +731,7 @@ mod tests {
         for spec in [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
                 strength: 60,
@@ -816,12 +815,17 @@ mod tests {
         for spec in [
             ThemeSpec::Light,
             ThemeSpec::Dark,
+            ThemeSpec::AquaSplash,
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Light,
                 strength: 50,
             },
             ThemeSpec::EyeComfort {
                 base: BaseTheme::Dark,
+                strength: 50,
+            },
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
                 strength: 50,
             },
         ] {
@@ -840,6 +844,52 @@ mod tests {
                 visuals.widgets.hovered.bg_stroke, visuals.widgets.inactive.bg_stroke,
                 "hovered border must differ from idle for {spec:?}"
             );
+        }
+    }
+
+    #[test]
+    fn resolve_aqua_splash_and_light_default_controller() {
+        assert_eq!(ThemeController::default().spec(), ThemeSpec::Light);
+        let mut prefs = AppearancePrefs::default();
+        assert_eq!(prefs.theme_mode, ThemeMode::Light);
+        assert_eq!(resolve_theme_spec(&prefs, true, 12 * 60), ThemeSpec::Light);
+
+        prefs.theme_mode = ThemeMode::AquaSplash;
+        assert_eq!(
+            resolve_theme_spec(&prefs, true, 12 * 60),
+            ThemeSpec::AquaSplash
+        );
+        prefs.eye_comfort_schedule_enabled = true;
+        assert_eq!(
+            resolve_theme_spec(&prefs, true, 22 * 60),
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength: prefs.eye_comfort_strength,
+            }
+        );
+
+        prefs.eye_comfort_schedule_enabled = false;
+        prefs.theme_mode = ThemeMode::EyeComfortAquaSplash;
+        assert_eq!(
+            resolve_theme_spec(&prefs, false, 12 * 60),
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                strength: prefs.eye_comfort_strength,
+            }
+        );
+
+        // Forced EyeComfort variants ignore schedule disabled and preserve BaseTheme.
+        for (mode, sys_dark, expected_base) in [
+            (ThemeMode::EyeComfortLight, true, BaseTheme::Light),
+            (ThemeMode::EyeComfortDark, false, BaseTheme::Dark),
+            (ThemeMode::EyeComfortAquaSplash, true, BaseTheme::AquaSplash),
+            (ThemeMode::System, true, BaseTheme::Dark),
+            (ThemeMode::System, false, BaseTheme::Light),
+        ] {
+            prefs.theme_mode = mode;
+            let got = resolve_theme_spec(&prefs, sys_dark, 12 * 60);
+            assert_eq!(got.base_theme(), expected_base);
+            assert_eq!(got.is_eye_comfort(), mode != ThemeMode::System);
         }
     }
 

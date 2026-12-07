@@ -74,6 +74,20 @@ pub enum HotkeyContext {
 }
 
 impl HotkeyContext {
+    /// All 10 hotkey contexts in canonical slot order.
+    pub const ALL: [Self; 10] = [
+        Self::Always,
+        Self::Default,
+        Self::MainFrame,
+        Self::SubtitleGrid,
+        Self::SubtitleEditBox,
+        Self::Audio,
+        Self::Video,
+        Self::Timing,
+        Self::Karaoke,
+        Self::StylingAssistant,
+    ];
+
     /// Parses Aegisub `hotkey.json` context names.
     #[must_use]
     pub fn from_aegisub_name(name: &str) -> Option<Self> {
@@ -1184,6 +1198,117 @@ impl CommandRegistry {
         }
     }
 
+    /// Returns all built-in default [`KeyChord`]s bound to `command_id` inside `context`, sorted
+    /// deterministically by raw chord code.
+    #[must_use]
+    pub fn default_chords_for_command(
+        &self,
+        context: HotkeyContext,
+        command_id: &str,
+    ) -> Vec<KeyChord> {
+        let mut chords: Vec<KeyChord> = default_bindings()[context as usize]
+            .iter()
+            .filter_map(|(&chord, &cmd)| (cmd == command_id).then_some(chord))
+            .collect();
+        chords.sort_unstable_by_key(|c| c.raw_code());
+        chords
+    }
+
+    /// Returns all `(HotkeyContext, KeyChord)` pairs bound by default to `command_id` across all
+    /// contexts, sorted deterministically by `(context_index, chord)`.
+    #[must_use]
+    pub fn all_default_chords_for_command(
+        &self,
+        command_id: &str,
+    ) -> Vec<(HotkeyContext, KeyChord)> {
+        let defaults = default_bindings();
+        let mut out = Vec::new();
+        for ctx in HotkeyContext::ALL {
+            let mut per_ctx: Vec<KeyChord> = defaults[ctx as usize]
+                .iter()
+                .filter_map(|(&chord, &cmd)| (cmd == command_id).then_some(chord))
+                .collect();
+            per_ctx.sort_unstable_by_key(|c| c.raw_code());
+            for chord in per_ctx {
+                out.push((ctx, chord));
+            }
+        }
+        out
+    }
+
+    /// Returns the active [`KeyChord`]s currently bound to `command_id` inside `context`, sorted
+    /// deterministically by raw chord code.
+    #[must_use]
+    pub fn current_chords_for_command(
+        &self,
+        context: HotkeyContext,
+        command_id: &str,
+    ) -> Vec<KeyChord> {
+        let mut chords: Vec<KeyChord> = if let Some(ref custom) = self.custom_bindings {
+            custom[context as usize]
+                .iter()
+                .filter_map(|(&chord, cmd)| (cmd.as_ref() == command_id).then_some(chord))
+                .collect()
+        } else {
+            default_bindings()[context as usize]
+                .iter()
+                .filter_map(|(&chord, &cmd)| (cmd == command_id).then_some(chord))
+                .collect()
+        };
+        chords.sort_unstable_by_key(|c| c.raw_code());
+        chords
+    }
+
+    /// Returns `true` when `command_id`'s bindings in `context` differ from the built-in defaults.
+    #[must_use]
+    pub fn is_command_customized(&self, context: HotkeyContext, command_id: &str) -> bool {
+        let Some(ref custom) = self.custom_bindings else {
+            return false;
+        };
+        let def_map = &default_bindings()[context as usize];
+        let cur_map = &custom[context as usize];
+        let mut def_count = 0usize;
+        for (&chord, &cmd) in def_map {
+            if cmd == command_id {
+                def_count += 1;
+                if cur_map.get(&chord).map(Cow::as_ref) != Some(command_id) {
+                    return true;
+                }
+            }
+        }
+        let cur_count = cur_map
+            .values()
+            .filter(|cmd| cmd.as_ref() == command_id)
+            .count();
+        cur_count != def_count
+    }
+
+    /// Unbinds every chord currently mapped to `command_id` inside `context`, returning the number
+    /// of removed bindings.
+    pub fn clear_command_bindings(&mut self, context: HotkeyContext, command_id: &str) -> usize {
+        let chords = self.current_chords_for_command(context, command_id);
+        let mut removed = 0usize;
+        for chord in chords {
+            if self.unbind(context, chord) {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Restores `command_id`'s bindings in `context` back to built-in defaults, returning `true`
+    /// when any binding changed.
+    pub fn reset_command_to_default(&mut self, context: HotkeyContext, command_id: &str) -> bool {
+        if !self.is_command_customized(context, command_id) {
+            return false;
+        }
+        let _ = self.clear_command_bindings(context, command_id);
+        for chord in self.default_chords_for_command(context, command_id) {
+            self.rebind(context, chord, command_id);
+        }
+        true
+    }
+
     /// Returns all detected hotkey conflicts.
     #[must_use]
     pub fn conflicts(&self) -> &[HotkeyConflict] {
@@ -1962,5 +2087,32 @@ mod tests {
                 .iter()
                 .any(|c| c.context == HotkeyContext::Video && c.chord == k)
         );
+    }
+
+    #[test]
+    fn default_query_and_per_command_reset_restore_exact_defaults() {
+        let mut reg = CommandRegistry::new_default();
+        assert!(!reg.is_command_customized(HotkeyContext::Always, "subtitle/save"));
+        let def_chords = reg.default_chords_for_command(HotkeyContext::Always, "subtitle/save");
+        assert!(def_chords.contains(&KeyChord::from_parts(KeyChord::CTRL, "S").expect("Ctrl+S")));
+        let all_defaults = reg.all_default_chords_for_command("subtitle/save");
+        assert_ne!(all_defaults, Vec::new());
+
+        let custom =
+            KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "F8").expect("Ctrl+Alt+F8");
+        reg.rebind(HotkeyContext::Always, custom, "subtitle/save");
+        assert!(reg.is_command_customized(HotkeyContext::Always, "subtitle/save"));
+        assert!(
+            reg.current_chords_for_command(HotkeyContext::Always, "subtitle/save")
+                .contains(&custom)
+        );
+
+        assert!(reg.reset_command_to_default(HotkeyContext::Always, "subtitle/save"));
+        assert!(!reg.is_command_customized(HotkeyContext::Always, "subtitle/save"));
+        assert_eq!(
+            reg.current_chords_for_command(HotkeyContext::Always, "subtitle/save"),
+            def_chords
+        );
+        assert!(!reg.reset_command_to_default(HotkeyContext::Always, "subtitle/save"));
     }
 }

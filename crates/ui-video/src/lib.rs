@@ -279,7 +279,7 @@ pub struct VideoPanelState {
     /// When `ZoomMode::Fit`, scales video proportionally to fill the panel canvas; when
     /// `ZoomMode::Fixed`, uses [`Self::zoom_tenths`] directly.
     pub zoom_mode: ZoomMode,
-    /// Zoom percentage × 10 (e.g. `125` = `12.5%`, `375` = `37.5%`, `1000` = `100%`, `8000` = `800%`).
+    /// Zoom percentage × 10 (e.g. `125` = `12.5%`, `375` = `37.5%`, `1000` = `100%`).
     pub zoom_tenths: u16,
     /// Preview is displaying an approximate frame while its source is being indexed or sought.
     pub frame_accuracy: FrameAccuracy,
@@ -395,12 +395,12 @@ impl VideoPanelState {
         self.draw_size_for_tenths(self.zoom_tenths)
     }
 
-    /// Logical `(width, height)` of the video picture at an explicit `tenths` zoom (`125..=8000`).
+    /// Logical `(width, height)` of the video picture at an explicit `tenths` zoom (`125..=1000`).
     #[must_use]
     pub fn draw_size_for_tenths(&self, tenths: u16) -> (f32, f32) {
         let (_vw, vh) = self.display_video_dims();
         let video_aspect = self.effective_display_aspect().max(0.01);
-        let scale = (f32::from(tenths.clamp(125, 8000)) / 1000.0).max(0.125);
+        let scale = (f32::from(tenths.clamp(125, 1000)) / 1000.0).clamp(0.125, 1.0);
         match self.display.rotation {
             Rotation::Deg0 | Rotation::Deg180 => (vh * scale * video_aspect, vh * scale),
             Rotation::Deg90 | Rotation::Deg270 => (vh * scale, (vh / video_aspect) * scale),
@@ -1196,12 +1196,6 @@ fn zoom_label_static(tenths: u16) -> Option<&'static str> {
         500 => Some("50%"),
         750 => Some("75%"),
         1000 => Some("100%"),
-        1500 => Some("150%"),
-        2000 => Some("200%"),
-        3000 => Some("300%"),
-        4000 => Some("400%"),
-        6000 => Some("600%"),
-        8000 => Some("800%"),
         _ => None,
     }
 }
@@ -1264,7 +1258,7 @@ pub fn format_playback_speed_into(speed: f64, buf: &mut String) -> bool {
 }
 
 /// Steps `current` zoom (in tenths of a percent, e.g. `500` = `50%`) to the next preset up or
-/// down, clamped cleanly to `[125 ..= 8000]` (`12.5% ..= 800%`).
+/// down, clamped cleanly to `[125 ..= 1000]` (`12.5% ..= 100%`).
 #[must_use]
 pub fn step_zoom_preset(current: u16, zoom_in: bool) -> u16 {
     video_geometry::step_zoom_tenths(current, zoom_in)
@@ -1429,12 +1423,16 @@ pub fn show_video_panel(
                     (rect.width(), rect.width() / video_aspect)
                 }
             } else {
-                st.fixed_zoom_draw_size()
+                let (dw, dh) = st.fixed_zoom_draw_size();
+                let cap = (rect.width() / dw.max(1.0))
+                    .min(rect.height() / dh.max(1.0))
+                    .min(1.0);
+                (dw * cap, dh * cap)
             }
         };
         let (mut draw_w, mut draw_h) = compute_draw_size(state);
 
-        // Middle-mouse drag panning & cursor-anchored Ctrl+Wheel zoom up to 800%.
+        // Middle-mouse drag panning & cursor-anchored Ctrl+Wheel zoom up to 100%.
         let mut hover_pos: Option<Pos2> = None;
         if resp.hovered() || state.middle_pan_active {
             let (scroll_y, ctrl, hp, middle_down, middle_released, pointer_delta) =
@@ -1493,11 +1491,19 @@ pub fn show_video_panel(
                 if ctrl {
                     let (base_1x_w, _) = state.draw_size_for_tenths(1000);
                     let old_scale =
-                        (f64::from(draw_w) / f64::from(base_1x_w.max(1.0))).clamp(0.125, 8.0);
-                    let cur_tenths = video_geometry::zoom_factor_to_tenths(old_scale);
+                        (f64::from(draw_w) / f64::from(base_1x_w.max(1.0))).clamp(0.125, 1.0);
+                    let cur_tenths = if state.zoom_mode == ZoomMode::Fixed {
+                        state.zoom_tenths.clamp(125, 1000)
+                    } else {
+                        video_geometry::zoom_factor_to_tenths(old_scale)
+                    };
                     let next_tenths = step_zoom_preset(cur_tenths, scroll_y > 0.0);
-                    let next_scale = video_geometry::tenths_to_zoom_factor(next_tenths);
                     let anchor = hp.unwrap_or_else(|| rect.center());
+                    state.zoom_tenths = next_tenths;
+                    state.zoom_mode = ZoomMode::Fixed;
+                    let (nw, nh) = compute_draw_size(state);
+                    let next_scale =
+                        (f64::from(nw) / f64::from(base_1x_w.max(1.0))).clamp(0.125, 1.0);
                     state.display.viewport_w = f64::from(rect.width().max(1.0));
                     state.display.viewport_h = f64::from(rect.height().max(1.0));
                     state.display.dpi_scale = 1.0;
@@ -1509,9 +1515,6 @@ pub fn show_video_panel(
                             f64::from(anchor.y - rect.top()),
                         ),
                     );
-                    state.zoom_tenths = next_tenths;
-                    state.zoom_mode = ZoomMode::Fixed;
-                    let (nw, nh) = compute_draw_size(state);
                     draw_w = nw;
                     draw_h = nh;
                 } else if total > 1 {
@@ -2715,19 +2718,15 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        assert_eq!(
-            zoom_presets_tenths(),
-            &[
-                125, 250, 375, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000, 8000
-            ]
-        );
-        assert_eq!(step_zoom_preset(1000, true), 1500);
-        assert_eq!(step_zoom_preset(6000, true), 8000);
-        assert_eq!(step_zoom_preset(8000, true), 8000);
+        assert_eq!(zoom_presets_tenths(), &[125, 250, 375, 500, 750, 1000]);
         assert_eq!(step_zoom_preset(750, true), 1000);
-        assert_eq!(zoom_label_static(1500), Some("150%"));
-        assert_eq!(zoom_label_static(2000), Some("200%"));
-        assert_eq!(zoom_label_static(8000), Some("800%"));
+        assert_eq!(step_zoom_preset(1000, true), 1000);
+        assert_eq!(step_zoom_preset(1000, false), 750);
+        assert_eq!(step_zoom_preset(125, false), 125);
+        assert_eq!(zoom_label_static(125), Some("12.5%"));
+        assert_eq!(zoom_label_static(500), Some("50%"));
+        assert_eq!(zoom_label_static(1000), Some("100%"));
+        assert_eq!(zoom_label_static(2000), None);
 
         let mut buf = String::new();
         assert!(format_playback_speed_into(0.25, &mut buf));
@@ -2973,8 +2972,10 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn ctrl_wheel_cursor_anchored_zoom_to_800pct_and_middle_pan_work() {
+    fn ctrl_wheel_cursor_anchored_zoom_to_100pct_and_middle_pan_work() {
         let mut state = VideoPanelState::new(1280, 720);
+        state.zoom_mode = ZoomMode::Fixed;
+        state.zoom_tenths = 250;
         let sup = DummySupplier::new();
         let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
         let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
@@ -2984,9 +2985,9 @@ mod tests {
         ctx.set_fonts(ui_theme::build_font_definitions(
             &ui_theme::FontConfig::default(),
         ));
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
 
-        // Frame 1: initialize canvas/video_rect.
+        // Frame 1: initialize canvas/video_rect at 25%.
         let mut out0 = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3007,8 +3008,8 @@ mod tests {
             ..Default::default()
         };
 
-        // Zoom in repeatedly via Ctrl+Wheel all the way to 8000 (800%).
-        for _ in 0..16 {
+        // Zoom in repeatedly via Ctrl+Wheel from 250 (25%) up to 1000 (100%) and clamp there.
+        for _ in 0..8 {
             let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
@@ -3031,14 +3032,14 @@ mod tests {
             out.textures_delta.clear();
         }
         assert_eq!(state.zoom_mode, ZoomMode::Fixed);
-        assert_eq!(state.zoom_tenths, 8000);
+        assert_eq!(state.zoom_tenths, 1000);
         let after_uv = Pos2::new(
             (anchor.x - state.last_video_rect.left()) / state.last_video_rect.width(),
             (anchor.y - state.last_video_rect.top()) / state.last_video_rect.height(),
         );
         assert!(
             (before_uv.x - after_uv.x).abs() < 1e-3 && (before_uv.y - after_uv.y).abs() < 1e-3,
-            "cursor-anchored video pixel drifted across zoom to 800%: {before_uv:?} -> {after_uv:?}"
+            "cursor-anchored video pixel drifted across zoom to 100%: {before_uv:?} -> {after_uv:?}"
         );
 
         // Middle-mouse drag pans viewport cleanly without modifying active tool state.

@@ -174,7 +174,7 @@ fn shell_menu_toolbar_theme_and_locale_interactions_update_state() {
 
     // Verify live theme + locale switching via toolbar clicks in kittest.
     shell.dialogs.open = None;
-    let state_check = std::rc::Rc::new(std::cell::Cell::new((ThemeSpec::Dark, Locale::En)));
+    let state_check = std::rc::Rc::new(std::cell::Cell::new((ThemeSpec::Light, Locale::En)));
     let state_c = state_check.clone();
 
     let mut harness = Harness::builder()
@@ -197,7 +197,7 @@ fn shell_menu_toolbar_theme_and_locale_interactions_update_state() {
     assert!(harness.query_by_label("Language").is_some());
 
     let (spec, loc) = state_check.get();
-    assert_eq!(spec, ThemeSpec::Dark);
+    assert_eq!(spec, ThemeSpec::Light);
     assert_eq!(loc, Locale::En);
 }
 
@@ -968,13 +968,13 @@ fn video_zoom_fit_50_75_100_grows_without_clipping_and_fit_restores_split() {
     let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
     let shell_ui = std::rc::Rc::clone(&shell_rc);
     let mut harness = Harness::builder()
-        .with_size(Vec2::new(1400.0, 1020.0))
+        .with_size(Vec2::new(1600.0, 1020.0))
         .with_accessibility_check(false)
         .build_ui(move |ui| {
             shell_ui.borrow_mut().show(ui, Some(&vid), None, &ZeroClock);
         });
 
-    let step_and_measure = |h: &mut Harness<'_>, zoom_cmd: Option<&str>| -> (f32, f32, Rect) {
+    let step_and_measure = |h: &mut Harness<'_>, zoom_cmd: Option<&str>| -> (f32, f32, f32, Rect) {
         if let Some(cmd) = zoom_cmd {
             shell_rc.borrow_mut().execute_command(cmd);
         }
@@ -983,15 +983,19 @@ fn video_zoom_fit_50_75_100_grows_without_clipping_and_fit_restores_split() {
         let pane = s.last_pane_rects.video.expect("video pane");
         (
             pane.height(),
+            s.video.last_video_rect.width(),
             s.video.last_video_rect.height(),
             s.video.last_canvas_rect,
         )
     };
 
-    let (fit_pane_h, _, _) = step_and_measure(&mut harness, None);
-    let (h50_pane, h50_draw, canvas50) = step_and_measure(&mut harness, Some("video/zoom/50"));
-    let (h75_pane, h75_draw, canvas75) = step_and_measure(&mut harness, Some("video/zoom/75"));
-    let (h100_pane, h100_draw, canvas100) = step_and_measure(&mut harness, Some("video/zoom/100"));
+    let (fit_pane_h, _, _, _) = step_and_measure(&mut harness, None);
+    let (h50_pane, w50_draw, h50_draw, canvas50) =
+        step_and_measure(&mut harness, Some("video/zoom/50"));
+    let (h75_pane, w75_draw, h75_draw, canvas75) =
+        step_and_measure(&mut harness, Some("video/zoom/75"));
+    let (h100_pane, w100_draw, h100_draw, canvas100) =
+        step_and_measure(&mut harness, Some("video/zoom/100"));
 
     assert!(
         h75_pane > h50_pane + 40.0,
@@ -1002,28 +1006,97 @@ fn video_zoom_fit_50_75_100_grows_without_clipping_and_fit_restores_split() {
         "100% zoom should grow top panel ({h100_pane} vs {h75_pane})"
     );
     assert!(
-        (h50_draw - 360.0).abs() <= 2.0 && h50_draw <= canvas50.height() + 0.5,
-        "50% zoom height clipped: draw={h50_draw}, canvas={}",
+        (h50_draw - 360.0).abs() <= 2.0
+            && w50_draw <= canvas50.width() + 0.5
+            && h50_draw <= canvas50.height() + 0.5,
+        "50% zoom clipped: draw=({w50_draw}x{h50_draw}), canvas=({}x{})",
+        canvas50.width(),
         canvas50.height()
     );
     assert!(
-        (h75_draw - 540.0).abs() <= 2.0 && h75_draw <= canvas75.height() + 0.5,
-        "75% zoom height clipped: draw={h75_draw}, canvas={}",
+        (h75_draw - 540.0).abs() <= 2.0
+            && w75_draw <= canvas75.width() + 0.5
+            && h75_draw <= canvas75.height() + 0.5,
+        "75% zoom clipped: draw=({w75_draw}x{h75_draw}), canvas=({}x{})",
+        canvas75.width(),
         canvas75.height()
     );
     assert!(
-        (h100_draw - 720.0).abs() <= 2.0 && h100_draw <= canvas100.height() + 0.5,
-        "100% zoom height clipped: draw={h100_draw}, canvas={}",
+        (h100_draw - 720.0).abs() <= 2.0
+            && w100_draw <= canvas100.width() + 0.5
+            && h100_draw <= canvas100.height() + 0.5,
+        "100% zoom clipped: draw=({w100_draw}x{h100_draw}), canvas=({}x{})",
+        canvas100.width(),
         canvas100.height()
     );
 
     // Base split ratio was never overwritten, and returning to Fit restores the original height.
     assert!((shell_rc.borrow().layout_state.top_height_ratio - base_ratio).abs() < 1e-6);
-    let (fit_back_h, _, _) = step_and_measure(&mut harness, Some("video/zoom/fit"));
+    let (fit_back_h, _, _, _) = step_and_measure(&mut harness, Some("video/zoom/fit"));
     assert!(
         (fit_back_h - fit_pane_h).abs() <= 1.0,
         "Fit should restore base video pane height: {fit_back_h} vs {fit_pane_h}"
     );
+}
+
+#[test]
+fn video_zoom_100_expands_1080p_pane_without_crop_and_combo_resets_manual_split() {
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    shell.attach_video(tc, 1_000, vec![0], 1920, 1080);
+    let vid = TinyVideo(vec![90u8; 16 * 9 * 4]);
+    let shell_rc = std::rc::Rc::new(std::cell::RefCell::new(shell));
+    let shell_ui = std::rc::Rc::clone(&shell_rc);
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1920.0, 1080.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, Some(&vid), None, &ZeroClock);
+        });
+
+    shell_rc.borrow_mut().execute_command("video/zoom/75");
+    harness.run_steps(2);
+    let pane_75 = shell_rc
+        .borrow()
+        .last_pane_rects
+        .video
+        .expect("video pane 75%");
+
+    shell_rc.borrow_mut().execute_command("video/zoom/100");
+    harness.run_steps(2);
+    let (pane_100, vid_100, canvas_100) = {
+        let s = shell_rc.borrow();
+        (
+            s.last_pane_rects.video.expect("video pane 100%"),
+            s.video.last_video_rect,
+            s.video.last_canvas_rect,
+        )
+    };
+    assert!(
+        pane_100.width() > pane_75.width() && pane_100.height() > pane_75.height(),
+        "100% 1080p pane ({pane_100:?}) must grow beyond 75% ({pane_75:?})"
+    );
+    assert!(
+        vid_100.left() >= canvas_100.left() - 0.5
+            && vid_100.right() <= canvas_100.right() + 0.5
+            && vid_100.top() >= canvas_100.top() - 0.5
+            && vid_100.bottom() <= canvas_100.bottom() + 0.5,
+        "100% 1080p video ({vid_100:?}) must fit completely inside canvas ({canvas_100:?}) with zero crop"
+    );
+
+    // Changing zoom via the UI Zoom combobox resets `VideoSplit::Manual` back to `Auto`.
+    shell_rc.borrow_mut().video_split = VideoSplit::Manual;
+    harness.run_steps(2);
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Zoom")
+        .click();
+    harness.run();
+    harness.get_by_label("50%").click();
+    harness.run_steps(2);
+    assert_eq!(shell_rc.borrow().video_split, VideoSplit::Auto);
+    assert_eq!(shell_rc.borrow().video.zoom_tenths, 500);
 }
 
 fn assert_edit_menu_w8_structure(
@@ -1708,7 +1781,7 @@ fn w9_p3_timing_and_video_menus() {
     harness.run();
     assert_eq!(shell_rc.borrow().video.zoom_mode, ui_video::ZoomMode::Fit);
     shell_rc.borrow_mut().execute_command("video/zoom/200");
-    assert_eq!(shell_rc.borrow().video.zoom_tenths, 2000);
+    assert_eq!(shell_rc.borrow().video.zoom_tenths, 1000);
 }
 
 #[test]
@@ -2105,6 +2178,8 @@ fn w11_edit_menu_checkbox_hover_and_equal_outer_menu_widths() {
         settings::ThemeMode::EyeComfortDark,
         settings::ThemeMode::Light,
         settings::ThemeMode::EyeComfortLight,
+        settings::ThemeMode::AquaSplash,
+        settings::ThemeMode::EyeComfortAquaSplash,
     ];
     for mode in themes {
         let mut shell = AppShell::new(ScriptFile::new_default());
@@ -2138,12 +2213,13 @@ fn w11_edit_menu_checkbox_hover_and_equal_outer_menu_widths() {
 
     let (shell_rc, mut harness) = build_harness_for_w9_p3_menus();
     let _ = shell_rc;
-    let mut widths = [0.0_f32; 4];
+    let mut widths = [0.0_f32; 5];
     for (idx, (menu_lbl, sample_item)) in [
         ("File", "Save Subtitles"),
         ("Edit", "Spell Check"),
         ("Subtitle", "Sort All Lines"),
         ("Timing", "Shift Times..."),
+        ("View", "Preferences..."),
     ]
     .iter()
     .enumerate()
@@ -2238,7 +2314,7 @@ fn w11_audit_regressions_commands_layout_and_modals() {
     );
 
     // 3. app/options opens General page (F-20) & detach sanitizes -32000 coords (E-03)
-    shell.prefs_dialog.active_page = ui_preferences::PrefsPage::Hotkeys;
+    shell.prefs_dialog.active_page = ui_preferences::PrefsPage::Spelling;
     shell.execute_command("app/options");
     assert_eq!(
         shell.prefs_dialog.active_page,
@@ -2585,9 +2661,9 @@ fn w12_video_menu_six_groups_width_enablement_and_removed_items() {
     harness.key_press(Key::Escape);
     harness.run();
 
-    // Backend zoom command removed from menu still functions programmatically.
+    // Backend zoom command removed from menu clamps safely to 100% (1000 tenths).
     shell_rc.borrow_mut().execute_command("video/zoom/200");
-    assert_eq!(shell_rc.borrow().video.zoom_tenths, 2000);
+    assert_eq!(shell_rc.borrow().video.zoom_tenths, 1000);
 }
 
 #[test]
@@ -3104,4 +3180,215 @@ fn audio_menu_places_audio_track_below_recent_and_spatial_sound_below_equalizer(
         assert_eq!(guard.settings.audio.spatial_mode, expected_mode);
         assert_eq!(guard.pending_spatial_mode, Some(expected_mode));
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w13_view_menu_3_groups_horizontal_submenus_and_aqua_splash_eye_comfort() {
+    let shell = AppShell::new(ScriptFile::new_default());
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+
+    // 1. Verify View dropdown width matches File dropdown width cleanly.
+    harness.get_by_label("File").click();
+    harness.run();
+    let file_w = harness.get_by_label("Save Subtitles").rect().width();
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness.get_by_label("View").click();
+    harness.run();
+    for expected in [
+        "View Mode",
+        "Tags Display Mode",
+        "Line Filter",
+        "Layout Presets",
+        "Show Main Toolbar",
+        "Theme",
+        "Language",
+        "Command Palette...",
+        "Hotkeys...",
+        "Preferences...",
+    ] {
+        assert!(
+            harness
+                .query_all_by_label(expected)
+                .any(|n| n.rect().height() >= 24.5 && n.rect().width() >= 80.0),
+            "missing View menu item: {expected}"
+        );
+    }
+    let view_row_r = harness.get_by_label("Preferences...").rect();
+    assert!(
+        (view_row_r.width() - file_w).abs() <= 4.0,
+        "View width ({}) must match File ({file_w})",
+        view_row_r.width()
+    );
+
+    // 2. Verify horizontal-only submenu placement (no downward overlap onto sibling items).
+    let theme_btn_r = harness.get_by_label("Theme").rect();
+    harness.get_by_label("Theme").hover();
+    harness.run();
+    let aqua_r = harness.get_by_label("Aqua Splash").rect();
+    assert!(
+        aqua_r.left() >= theme_btn_r.right() - 6.0 || aqua_r.right() <= theme_btn_r.left() + 6.0,
+        "Theme submenu must open strictly horizontally beside parent (btn={theme_btn_r:?}, sub={aqua_r:?})"
+    );
+
+    // 3. Switching to Aqua Splash sets AquaSplash + grid overrides; Eye Comfort toggles independently.
+    harness.get_by_label("Aqua Splash").click();
+    harness.run();
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(s.theme.spec(), ThemeSpec::AquaSplash);
+        assert_eq!(
+            s.settings.appearance.theme_mode,
+            settings::ThemeMode::AquaSplash
+        );
+        assert!(!s.grid.classic_light_colors);
+        assert_eq!(
+            s.grid.header_bg_override,
+            Some(egui::Color32::from_rgb(0xBB, 0xE4, 0xE6))
+        );
+        assert_eq!(
+            s.grid.line_num_bg_override,
+            Some(egui::Color32::from_rgb(0xE2, 0xE9, 0xC5))
+        );
+    }
+
+    // Re-open View -> Theme -> toggle Eye Comfort ON without closing parent popup.
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Theme").hover();
+    harness.run();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::CheckBox, "Eye Comfort")
+        .click();
+    harness.run();
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(
+            s.settings.appearance.theme_mode,
+            settings::ThemeMode::EyeComfortAquaSplash
+        );
+        assert!(matches!(
+            s.theme.spec(),
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::AquaSplash,
+                ..
+            }
+        ));
+    }
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    // 4. Layout Presets submenu lists canonical built-ins + allows saving/deleting user preset below Subs Only.
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Layout Presets").hover();
+    harness.run();
+    for builtin in ["Classic", "Timing Focus", "Typesetting Focus", "Subs Only"] {
+        assert!(
+            harness.query_by_label(builtin).is_some(),
+            "missing built-in layout preset {builtin}"
+        );
+    }
+    shell_rc.borrow_mut().layout_presets.new_preset_name = "Stream Setup".to_owned();
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert!(harness.query_by_label("Stream Setup").is_some());
+    assert!(
+        harness.get_by_label("Stream Setup").rect().top()
+            > harness.get_by_label("Subs Only").rect().top(),
+        "user preset must appear below Subs Only"
+    );
+    harness.get_by_label("Delete").click();
+    harness.run();
+    assert!(harness.query_by_label("Stream Setup").is_none());
+}
+
+#[test]
+fn w13_standalone_hotkeys_modal_and_6_page_preferences_work() {
+    let shell = AppShell::new(ScriptFile::new_default());
+    let (shell_rc, mut harness) = build_w12_harness(shell);
+
+    // 1. Preferences has 6 pages and excludes Hotkeys.
+    shell_rc.borrow_mut().execute_command("app/options");
+    harness.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ActiveDialog::Preferences)
+    );
+    assert!(harness.query_by_label("General").is_some());
+    assert!(harness.query_by_label("Interface").is_some());
+    assert!(harness.query_by_label("Advanced").is_some());
+    assert!(harness.query_by_label("Hotkeys").is_none());
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert_eq!(shell_rc.borrow().dialogs.open, None);
+
+    // 2. app/hotkeys opens standalone Hotkeys modal (780x540), supports Esc capture disarm & Cancel rollback.
+    shell_rc.borrow_mut().execute_command("app/hotkeys");
+    harness.run();
+    assert_eq!(shell_rc.borrow().dialogs.open, Some(ActiveDialog::Hotkeys));
+    assert_eq!(
+        ActiveDialog::Hotkeys.default_size(),
+        Vec2::new(780.0, 540.0)
+    );
+
+    // Arm capture and verify Esc disarms capture without closing standalone Hotkeys modal.
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.hotkeys_dialog.selected_row = Some((commands::HotkeyContext::Always, "subtitle/save"));
+        s.hotkeys_dialog.capturing = true;
+    }
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(s.dialogs.open, Some(ActiveDialog::Hotkeys));
+        assert!(!s.hotkeys_dialog.capturing);
+    }
+
+    // Assign custom shortcut, click Apply (updates baseline), assign another, then Cancel rolls back to Apply baseline.
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.hotkeys_dialog.mod_ctrl = true;
+        s.hotkeys_dialog.mod_alt = true;
+        s.hotkeys_dialog.mod_shift = false;
+        "F8".clone_into(&mut s.hotkeys_dialog.key_name);
+    }
+    harness.get_by_label("Assign").click();
+    harness.run();
+    harness.get_by_label("Apply").click();
+    harness.run();
+    assert_eq!(shell_rc.borrow().dialogs.open, Some(ActiveDialog::Hotkeys));
+
+    {
+        let mut s = shell_rc.borrow_mut();
+        "F9".clone_into(&mut s.hotkeys_dialog.key_name);
+    }
+    harness.get_by_label("Assign").click();
+    harness.run();
+    harness.get_by_label("Cancel").click();
+    harness.run();
+
+    let c_f8 =
+        commands::KeyChord::from_parts(commands::KeyChord::CTRL | commands::KeyChord::ALT, "F8")
+            .expect("Ctrl+Alt+F8");
+    let c_f9 =
+        commands::KeyChord::from_parts(commands::KeyChord::CTRL | commands::KeyChord::ALT, "F9")
+            .expect("Ctrl+Alt+F9");
+    let s = shell_rc.borrow();
+    assert_eq!(s.dialogs.open, None);
+    assert_eq!(
+        s.commands
+            .lookup_in_context(commands::HotkeyContext::Always, c_f8),
+        Some("subtitle/save")
+    );
+    assert_eq!(
+        s.commands
+            .lookup_in_context(commands::HotkeyContext::Always, c_f9),
+        None
+    );
 }
