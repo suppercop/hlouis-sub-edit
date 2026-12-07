@@ -174,7 +174,7 @@ impl MkvMetadata {
 /// Returns [`MkvError`] if the Matroska container header or Tracks element is malformed.
 pub fn list_tracks<R: Read + Seek>(reader: R) -> Result<Vec<TrackInfo>, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let meta = read_metadata(&mut ebml, false)?;
+    let meta = read_metadata(&mut ebml, false, true)?;
     Ok(meta.tracks)
 }
 
@@ -184,6 +184,7 @@ pub fn list_tracks<R: Read + Seek>(reader: R) -> Result<Vec<TrackInfo>, MkvError
 pub(crate) fn read_metadata<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
     load_cues: bool,
+    stop_at_cluster_when_ready: bool,
 ) -> Result<MkvMetadata, MkvError> {
     reader.seek_to(reader.start_pos())?;
     let file_len = reader.len();
@@ -229,6 +230,7 @@ pub(crate) fn read_metadata<R: Read + Seek>(
         seg.end_pos().map_or(file_len, |e| e.min(file_len)),
         seg.size.is_none(),
         load_cues,
+        stop_at_cluster_when_ready,
         &mut tracks,
         &mut cue_clusters_by_track,
         &mut encrypted_tracks,
@@ -267,6 +269,7 @@ pub(crate) fn read_metadata<R: Read + Seek>(
                 hdr.end_pos().map_or(file_len, |e| e.min(file_len)),
                 hdr.size.is_none(),
                 load_cues,
+                stop_at_cluster_when_ready,
                 &mut seg_tracks,
                 &mut seg_cues,
                 &mut seg_encrypted,
@@ -340,6 +343,7 @@ fn parse_single_segment_metadata<R: Read + Seek>(
     segment_end: u64,
     segment_unknown_size: bool,
     load_cues: bool,
+    stop_at_cluster_when_ready: bool,
     tracks: &mut Vec<TrackInfo>,
     cue_clusters_by_track: &mut HashMap<u64, Vec<u64>>,
     encrypted_tracks: &mut HashSet<u64>,
@@ -428,7 +432,7 @@ fn parse_single_segment_metadata<R: Read + Seek>(
                 if first_cluster_pos.is_none() {
                     first_cluster_pos = Some(hdr.header_pos);
                 }
-                if !segment_unknown_size {
+                if !segment_unknown_size || (stop_at_cluster_when_ready && saw_info && saw_tracks) {
                     break;
                 }
                 if let Some(size) = hdr.size {
@@ -562,12 +566,22 @@ fn parse_seek_head<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
+        let Some(elem_end) = hdr.end_pos().map(|e| e.min(end)) else {
+            return Err(MkvError::MalformedEbml(format!(
+                "unknown-size child element 0x{:X} inside SeekHead at offset {}",
+                hdr.id, hdr.header_pos
+            )));
+        };
         if hdr.id == id::SEEK {
             let mut target_id: Option<u32> = None;
             let mut rel_pos: Option<u64> = None;
             while let Some(sub) = reader.read_header(elem_end)? {
-                let sub_end = sub.end_pos().map_or(elem_end, |e| e.min(elem_end));
+                let Some(sub_end) = sub.end_pos().map(|e| e.min(elem_end)) else {
+                    return Err(MkvError::MalformedEbml(format!(
+                        "unknown-size child element 0x{:X} inside Seek at offset {}",
+                        sub.id, sub.header_pos
+                    )));
+                };
                 match sub.id {
                     id::SEEK_ID => {
                         if let Some(sz) = sub.size
@@ -612,7 +626,12 @@ fn parse_info<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
+        let Some(elem_end) = hdr.end_pos().map(|e| e.min(end)) else {
+            return Err(MkvError::MalformedEbml(format!(
+                "unknown-size child element 0x{:X} inside Info at offset {}",
+                hdr.id, hdr.header_pos
+            )));
+        };
         if hdr.id == id::TIMESTAMP_SCALE
             && let Some(sz) = hdr.size
         {
@@ -648,7 +667,12 @@ fn parse_tracks<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
+        let Some(elem_end) = hdr.end_pos().map(|e| e.min(end)) else {
+            return Err(MkvError::MalformedEbml(format!(
+                "unknown-size child element 0x{:X} inside Tracks at offset {}",
+                hdr.id, hdr.header_pos
+            )));
+        };
         if hdr.id == id::TRACK_ENTRY
             && let Some((track, is_encrypted, default_dur)) = parse_track_entry(reader, elem_end)?
         {
@@ -901,15 +925,34 @@ fn parse_cues<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
+        let Some(elem_end) = hdr.end_pos().map(|e| e.min(end)) else {
+            return Err(MkvError::MalformedEbml(format!(
+                "unknown-size child element 0x{:X} inside Cues at offset {}",
+                hdr.id, hdr.header_pos
+            )));
+        };
         if hdr.id == id::CUE_POINT {
             while let Some(sub) = reader.read_header(elem_end)? {
-                let sub_end = sub.end_pos().map_or(elem_end, |e| e.min(elem_end));
+                if sub.id == id::CUE_POINT || is_segment_top_level_id(sub.id) {
+                    reader.seek_to(sub.header_pos)?;
+                    break;
+                }
+                let Some(sub_end) = sub.end_pos().map(|e| e.min(elem_end)) else {
+                    return Err(MkvError::MalformedEbml(format!(
+                        "unknown-size child element 0x{:X} inside CuePoint at offset {}",
+                        sub.id, sub.header_pos
+                    )));
+                };
                 if sub.id == id::CUE_TRACK_POSITIONS {
                     let mut track: Option<u64> = None;
                     let mut cluster_rel: Option<u64> = None;
                     while let Some(pos_el) = reader.read_header(sub_end)? {
-                        let pos_end = pos_el.end_pos().map_or(sub_end, |e| e.min(sub_end));
+                        let Some(pos_end) = pos_el.end_pos().map(|e| e.min(sub_end)) else {
+                            return Err(MkvError::MalformedEbml(format!(
+                                "unknown-size child element 0x{:X} inside CueTrackPositions at offset {}",
+                                pos_el.id, pos_el.header_pos
+                            )));
+                        };
                         match pos_el.id {
                             id::CUE_TRACK => {
                                 if let Some(sz) = pos_el.size {

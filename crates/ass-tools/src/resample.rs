@@ -739,6 +739,8 @@ fn resample_event_text_into(text: &str, state: &ResampleState, out: &mut String)
                 RawOverrideItem::Tag { name, raw_args } => {
                     if name == "p" {
                         update_drawing_level(raw_args, &mut drawing_level);
+                    } else if name == "r" {
+                        drawing_level = 0;
                     }
                     write_resampled_tag(out, name, raw_args, state, &mut changed, 0);
                 }
@@ -1419,7 +1421,7 @@ fn write_num(out: &mut String, v: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ass_core::{UndoHistory, parse_ass};
+    use ass_core::{AssEvent, AssTime, UndoHistory, parse_ass};
 
     #[test]
     fn resamples_720p_to_1080p_styles_tags_and_drawings_and_undoes() {
@@ -2022,5 +2024,32 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\c&H00FF00&}Green
             with_override.events().next().unwrap().text(),
             r"{\c&H00FF00&}Green"
         );
+    }
+
+    #[test]
+    fn resample_resets_drawing_mode_on_r_but_not_rnd() {
+        let mut script = ScriptFile::new_default();
+        let info = script.ensure_script_info_mut();
+        info.set("PlayResX", "1000");
+        info.set("PlayResY", "1000");
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\p1}m 10 20 l 30 40{\r}Score 100 200",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\p1}m 10 20{\rnd5} l 30 40",
+            )),
+        ]);
+        let mut opts = ResampleOptions::new(2000, 2000);
+        opts.ar_mode = AspectRatioMode::Stretch;
+        let cmd = resample_resolution(&script, &opts).expect("resample");
+        cmd.apply(&mut script).expect("apply");
+        let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(texts[0], r"{\p1}m 20 40 l 60 80{\r}Score 100 200");
+        assert_eq!(texts[1], r"{\p1}m 20 40{\rnd5}l 60 80");
     }
 }

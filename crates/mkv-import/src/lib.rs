@@ -1001,6 +1001,53 @@ fn srt_text_to_ass_into_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
     srt_text_to_ass_append_opts::<STRIP_WEBVTT, BARE_CLOSE>(input, out);
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn consume_lt_in_srt<'a, const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
+    input: &'a str,
+    bytes: &[u8],
+    i: usize,
+    cached_gt: &mut Option<usize>,
+    no_more_gt: &mut bool,
+    styles: &mut StyleStack,
+    font_stack: &mut Option<FontStack<'a>>,
+    out: &mut String,
+) -> usize {
+    if bytes.get(i + 1) == Some(&b'<') {
+        let mut run_end = i + 2;
+        while bytes.get(run_end) == Some(&b'<') {
+            run_end += 1;
+        }
+        out.push_str(&input[i..run_end - 1]);
+        return run_end - 1;
+    }
+    if !*no_more_gt {
+        let gt_opt = match *cached_gt {
+            Some(g) if g > i => Some(g),
+            _ => {
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
+                    let g = i + 1 + rel_end;
+                    *cached_gt = Some(g);
+                    Some(g)
+                } else {
+                    *no_more_gt = true;
+                    None
+                }
+            }
+        };
+        if let Some(end) = gt_opt {
+            let trimmed = input[i + 1..end].trim_ascii();
+            if emit_html_tag_as_ass::<BARE_CLOSE>(trimmed, styles, font_stack, out)
+                || (STRIP_WEBVTT && is_webvtt_tag(trimmed))
+            {
+                return end + 1;
+            }
+        }
+    }
+    out.push('<');
+    i + 1
+}
+
 #[inline]
 fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>(
     input: &str,
@@ -1020,6 +1067,7 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
 
     let mut styles = StyleStack::default();
     let mut font_stack: Option<FontStack<'_>> = None;
+    let mut cached_gt: Option<usize> = None;
     let mut no_more_gt = false;
     let mut i = first;
 
@@ -1041,30 +1089,16 @@ fn srt_text_to_ass_append_opts<const STRIP_WEBVTT: bool, const BARE_CLOSE: bool>
                 i += 1;
             }
             b'<' => {
-                if !no_more_gt {
-                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
-                        let tag = &input[i + 1..i + 1 + rel_end];
-                        let trimmed = tag.trim_ascii();
-                        if emit_html_tag_as_ass::<BARE_CLOSE>(
-                            trimmed,
-                            &mut styles,
-                            &mut font_stack,
-                            out,
-                        ) {
-                            i += rel_end + 2;
-                            continue;
-                        }
-                        // Strip known `WebVTT` cue tags (`<c...>`, `</c>`, `<v ...>`, `</v>`, `<ruby>`, `<00:..>`).
-                        if STRIP_WEBVTT && is_webvtt_tag(trimmed) {
-                            i += rel_end + 2;
-                            continue;
-                        }
-                    } else {
-                        no_more_gt = true;
-                    }
-                }
-                out.push('<');
-                i += 1;
+                i = consume_lt_in_srt::<STRIP_WEBVTT, BARE_CLOSE>(
+                    input,
+                    bytes,
+                    i,
+                    &mut cached_gt,
+                    &mut no_more_gt,
+                    &mut styles,
+                    &mut font_stack,
+                    out,
+                );
             }
             b'{' => {
                 if let Some(rel_end) = bytes[i + 1..].iter().take(8).position(|&b| b == b'}') {
@@ -1842,5 +1876,20 @@ mod tests {
             out_ev.text(),
             r"{\t(\rTrack1_Sign)\t(0,100,\r*Track1_Sign)\rnd5\rndx10\rndy20\rndz30}Hi"
         );
+    }
+
+    #[test]
+    fn srt_text_to_ass_repeated_unrecognized_lt_before_distant_gt_is_linear_time() {
+        let mut s = "<".repeat(200_000);
+        s.push('>');
+        let t0 = std::time::Instant::now();
+        let mut out = String::new();
+        srt_text_to_ass_into(&s, &mut out);
+        assert!(
+            t0.elapsed().as_millis() < 30,
+            "srt_text_to_ass_into took {:?} (expected O(n))",
+            t0.elapsed()
+        );
+        assert_eq!(out, s);
     }
 }

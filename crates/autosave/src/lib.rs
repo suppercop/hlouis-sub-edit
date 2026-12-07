@@ -441,17 +441,73 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
 }
 
 /// Fast crash-safe atomic write (temp file + atomic rename) without a blocking `FlushFileBuffers`
-/// / `fsync` barrier, returning the written file's metadata for `DiskStamp` tracking.
+/// / `fsync` barrier, returning the post-rename file metadata for `DiskStamp` tracking.
 /// Intended for interactive user saves (`Ctrl+S`) where rename atomicity protects against app
 /// crashes while avoiding the 8-15 ms NTFS `FlushFileBuffers` stall.
 ///
 /// # Errors
 /// Returns an [`AutosaveError`] on permission, read-only target, disk-full, or I/O failures.
 pub fn write_atomic_fast(dest: &Path, bytes: &[u8]) -> Result<fs::Metadata, AutosaveError> {
-    match write_atomic_inner(dest, bytes, true, false, true)? {
+    write_atomic_with_durability(dest, bytes, false)
+}
+
+/// Crash-safe atomic write returning post-rename [`fs::Metadata`] with configurable `durability_sync`
+/// (`FlushFileBuffers` / `sync_all` when `true`).
+///
+/// # Errors
+/// Returns an [`AutosaveError`] on permission, read-only target, disk-full, or I/O failures.
+pub fn write_atomic_with_durability(
+    dest: &Path,
+    bytes: &[u8],
+    durability_sync: bool,
+) -> Result<fs::Metadata, AutosaveError> {
+    match write_atomic_inner(dest, bytes, true, durability_sync, true)? {
         Some(meta) => Ok(meta),
         None => fs::metadata(dest).map_err(|e| classify_io_err(dest.to_path_buf(), e)),
     }
+}
+
+#[inline]
+fn is_transient_rename_lock(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::PermissionDenied {
+        return true;
+    }
+    // Windows: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn rename_with_retry(temp_path: &Path, dest: &Path) -> std::io::Result<()> {
+    match fs::rename(temp_path, dest) {
+        Ok(()) => Ok(()),
+        Err(first_err) if !is_transient_rename_lock(&first_err) => Err(first_err),
+        Err(first_err) => rename_with_retry_slow(temp_path, dest, first_err),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn rename_with_retry_slow(
+    temp_path: &Path,
+    dest: &Path,
+    mut last_err: std::io::Error,
+) -> std::io::Result<()> {
+    const BACKOFF_MS: [u64; 5] = [5, 10, 20, 40, 80];
+    for &delay_ms in &BACKOFF_MS {
+        thread::sleep(Duration::from_millis(delay_ms));
+        match fs::rename(temp_path, dest) {
+            Ok(()) => return Ok(()),
+            Err(err) if !is_transient_rename_lock(&err) => return Err(err),
+            Err(err) => last_err = err,
+        }
+    }
+    #[cfg(windows)]
+    if is_transient_rename_lock(&last_err)
+        && fs::symlink_metadata(dest).is_ok()
+        && ffi::replace_file_fallback(dest, temp_path).is_ok()
+    {
+        return Ok(());
+    }
+    Err(last_err)
 }
 
 fn write_atomic_inner(
@@ -508,7 +564,7 @@ fn write_atomic_inner(
     let _ = write!(temp_name, ".tmp-{pid}-{seq}");
     let temp_path = parent.join(&temp_name);
 
-    let write_res = (|| -> Result<Option<fs::Metadata>, std::io::Error> {
+    let write_res = (|| -> Result<(), std::io::Error> {
         let mut f = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -531,23 +587,17 @@ fn write_atomic_inner(
             #[cfg(not(unix))]
             f.sync_all()?;
         }
-        if want_metadata {
-            Ok(Some(f.metadata()?))
-        } else {
-            Ok(None)
-        }
+        drop(f);
+        Ok(())
     })();
 
-    let meta = match write_res {
-        Ok(m) => m,
-        Err(err) => {
-            // Best-effort cleanup of temp file before returning the primary write error.
-            let _ = fs::remove_file(&temp_path);
-            return Err(classify_io_err(temp_path, err));
-        }
-    };
+    if let Err(err) = write_res {
+        // Best-effort cleanup of temp file before returning the primary write error.
+        let _ = fs::remove_file(&temp_path);
+        return Err(classify_io_err(temp_path, err));
+    }
 
-    if let Err(err) = fs::rename(&temp_path, dest) {
+    if let Err(err) = rename_with_retry(&temp_path, dest) {
         // Best-effort cleanup of temp file before returning the primary rename error.
         let _ = fs::remove_file(&temp_path);
         return Err(classify_io_err(dest.to_path_buf(), err));
@@ -559,7 +609,12 @@ fn write_atomic_inner(
         let _ = dir.sync_all();
     }
 
-    Ok(meta)
+    if want_metadata {
+        let meta = fs::metadata(dest).map_err(|e| classify_io_err(dest.to_path_buf(), e))?;
+        Ok(Some(meta))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Writes one autosave snapshot `<stem>.AUTOSAVE.<epoch_ms>-<seq>.ass` and prunes older
@@ -640,6 +695,7 @@ pub fn create_autobackup_namespaced(
     saved_file: &Path,
     backup_dir: &Path,
 ) -> Result<PathBuf, AutosaveError> {
+    let _ = fs::create_dir_all(backup_dir);
     let stem = namespaced_doc_stem(Some(saved_file), "untitled");
     let ext = autobackup_extension(saved_file);
     let dest = backup_dir.join(format!("{stem}.ORIGINAL.{ext}"));
@@ -652,6 +708,54 @@ pub fn create_autobackup_namespaced(
     let bytes = fs::read(saved_file).map_err(|e| classify_io_err(saved_file.to_path_buf(), e))?;
     write_atomic(&dest, &bytes)?;
     Ok(dest)
+}
+
+/// Exclusive per-destination save lock held during `save_as` and automatically unlocked & cleaned up
+/// on drop (`<hash16>.save.lock` inside `autosave_dir`).
+pub struct SaveLockGuard {
+    path: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl SaveLockGuard {
+    /// Attempts to acquire the non-blocking exclusive `.save.lock` file for `dest` inside
+    /// `autosave_dir`. Returns `Ok(None)` when another active saver holds the lock.
+    ///
+    /// # Errors
+    /// Returns [`AutosaveError`] if creating/opening or locking the marker fails with a real I/O error.
+    pub fn try_acquire(autosave_dir: &Path, dest: &Path) -> Result<Option<Self>, AutosaveError> {
+        fs::create_dir_all(autosave_dir)
+            .map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+        let dest_key = canonical_path_hash(dest);
+        let lock_path = autosave_dir.join(format!("{dest_key:016x}.save.lock"));
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| classify_io_err(lock_path.clone(), e))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                path: lock_path,
+                file: Some(file),
+            })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(classify_io_err(lock_path, e)),
+        }
+    }
+}
+
+impl Drop for SaveLockGuard {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
+        // Best-effort cleanup of uncontested `.save.lock` files so they never accumulate forever;
+        // on Windows, remove_file safely leaves the file alone if another saver opened it first.
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 /// Active session lock marker (`<stem>.session.lock`) recording PID + process start time to
@@ -1168,6 +1272,7 @@ pub struct AutosaveWorker {
 struct CacheAligned<T>(T);
 
 struct WorkerShared {
+    config: Mutex<AutosaveConfig>,
     queue: Mutex<WorkerQueue>,
     cvar: Condvar,
     cancel_gen: CacheAligned<AtomicU64>,
@@ -1240,15 +1345,19 @@ fn execute_worker_job(
     Ok(path)
 }
 
-fn run_worker_thread(
-    config: &AutosaveConfig,
-    shared: &WorkerShared,
-    res_tx: &mpsc::Sender<Result<PathBuf, AutosaveError>>,
-) {
+fn run_worker_thread(shared: &WorkerShared, res_tx: &mpsc::Sender<Result<PathBuf, AutosaveError>>) {
     let _exit_guard = WorkerExitGuard(&shared.queue);
-    if config.max_age_days > 0
-        && let Err(err) =
-            prune_expired_autosaves(&config.autosave_dir, config.max_age_days, SystemTime::now())
+    let initial_cfg = shared
+        .config
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if initial_cfg.max_age_days > 0
+        && let Err(err) = prune_expired_autosaves(
+            &initial_cfg.autosave_dir,
+            initial_cfg.max_age_days,
+            SystemTime::now(),
+        )
     {
         eprintln!("autosave: startup age-based prune failed: {err}");
     }
@@ -1282,12 +1391,17 @@ fn run_worker_thread(
         let Some(job) = next else {
             break;
         };
+        let config = shared
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let run_age_prune =
             config.max_age_days > 0 && last_age_prune.elapsed() >= AGE_PRUNE_INTERVAL;
         if run_age_prune {
             last_age_prune = Instant::now();
         }
-        let res = execute_worker_job(config, shared, &stem_buf, job, run_age_prune);
+        let res = execute_worker_job(&config, shared, &stem_buf, job, run_age_prune);
         if res_tx.send(res).is_ok() {
             shared.results_ready.0.store(true, Ordering::SeqCst);
         }
@@ -1301,6 +1415,7 @@ impl AutosaveWorker {
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn spawn(config: AutosaveConfig) -> Result<Self, AutosaveError> {
         let shared = Arc::new(WorkerShared {
+            config: Mutex::new(config),
             queue: Mutex::new(WorkerQueue {
                 active_stem: String::new(),
                 active_job: None,
@@ -1319,7 +1434,7 @@ impl AutosaveWorker {
 
         let handle = thread::Builder::new()
             .name("hlouis-autosave".to_owned())
-            .spawn(move || run_worker_thread(&config, &shared_clone, &res_tx))
+            .spawn(move || run_worker_thread(&shared_clone, &res_tx))
             .map_err(AutosaveError::WorkerSpawn)?;
 
         Ok(Self {
@@ -1327,6 +1442,17 @@ impl AutosaveWorker {
             rx,
             handle: Some(handle),
         })
+    }
+
+    /// Updates the worker's live [`AutosaveConfig`] (`autosave_dir`, `max_keep`, `max_age_days`, etc.)
+    /// in place without stopping the thread or spawning a competing worker.
+    pub fn update_config(&self, config: AutosaveConfig) {
+        let mut guard = self
+            .shared
+            .config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = config;
     }
 
     fn enqueue_job(&self, doc_stem: &str, payload: PendingPayload) -> Result<(), AutosaveError> {
@@ -2237,6 +2363,121 @@ mod tests {
             "f2 must also be pruned instead of counting failed f0 removal"
         );
         assert!(f3.exists(), "newest f3 kept");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_atomic_fast_returns_post_rename_metadata_and_retries_transient_lock() {
+        let dir = temp_test_dir("post_rename_meta_retry");
+        let dest = dir.join("sub.ass");
+
+        let meta1 = write_atomic_fast(&dest, b"initial").expect("initial fast write");
+        let disk_meta1 = fs::metadata(&dest).expect("disk meta1");
+        assert_eq!(meta1.len(), disk_meta1.len());
+        assert_eq!(meta1.modified().ok(), disk_meta1.modified().ok());
+
+        let meta_durable =
+            write_atomic_with_durability(&dest, b"durable payload", true).expect("durable write");
+        let disk_meta_durable = fs::metadata(&dest).expect("disk meta durable");
+        assert_eq!(meta_durable.len(), disk_meta_durable.len());
+        assert_eq!(
+            meta_durable.modified().ok(),
+            disk_meta_durable.modified().ok()
+        );
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            // Simulate transient AV/OneDrive handle holding `dest` without FILE_SHARE_DELETE for 25ms.
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(3)
+                .open(&dest)
+                .expect("lock dest");
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                drop(held);
+            });
+
+            let meta2 =
+                write_atomic_fast(&dest, b"updated after transient lock").expect("retry succeeds");
+            releaser.join().expect("join releaser");
+            let disk_meta2 = fs::metadata(&dest).expect("disk meta2");
+            assert_eq!(meta2.len(), disk_meta2.len());
+            assert_eq!(meta2.modified().ok(), disk_meta2.modified().ok());
+            assert_eq!(
+                fs::read(&dest).expect("read"),
+                b"updated after transient lock"
+            );
+
+            // Also verify ReplaceFileW helper directly replaces an existing destination cleanly.
+            let repl = dir.join("replacement.tmp");
+            fs::write(&repl, b"replaced via ReplaceFileW").expect("write repl");
+            ffi::replace_file_fallback(&dest, &repl).expect("ReplaceFileW fallback");
+            assert!(!repl.exists());
+            assert_eq!(
+                fs::read(&dest).expect("read replaced"),
+                b"replaced via ReplaceFileW"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autobackup_overwrites_zero_byte_target_save_lock_cleans_up_and_worker_updates_config() {
+        let dir = temp_test_dir("autobackup_savelock_config");
+        let backup_dir = dir.join("backups");
+        let as_dir_1 = dir.join("as1");
+        let as_dir_2 = dir.join("as2");
+        let saved = dir.join("ep01.ass");
+        fs::write(&saved, b"[Script Info]\n").expect("write saved");
+
+        // 1. Existing 0-byte `.ORIGINAL` file must not block creating a real backup (#153).
+        fs::create_dir_all(&backup_dir).expect("mkdir backups");
+        let zero_dest = backup_dir.join(format!(
+            "{}.ORIGINAL.ass",
+            namespaced_doc_stem(Some(&saved), "untitled")
+        ));
+        fs::write(&zero_dest, b"").expect("write 0-byte backup");
+        let out_bak = create_autobackup_namespaced(&saved, &backup_dir).expect("overwrite 0-byte");
+        assert_eq!(out_bak, zero_dest);
+        assert_eq!(fs::read(&out_bak).expect("read"), b"[Script Info]\n");
+
+        // 2. SaveLockGuard blocks concurrent acquisition and deletes `.save.lock` on drop (#155).
+        let dest_key = canonical_path_hash(&saved);
+        let lock_file = as_dir_1.join(format!("{dest_key:016x}.save.lock"));
+        {
+            let guard = SaveLockGuard::try_acquire(&as_dir_1, &saved)
+                .expect("acquire")
+                .expect("acquired");
+            assert!(lock_file.exists());
+            assert!(
+                SaveLockGuard::try_acquire(&as_dir_1, &saved)
+                    .expect("try_acquire")
+                    .is_none()
+            );
+            drop(guard);
+        }
+        assert!(!lock_file.exists(), ".save.lock should be removed on drop");
+
+        // 3. AutosaveWorker::update_config redirects live jobs to updated dir/keep_count (#154).
+        let mut cfg1 = AutosaveConfig::from_base_dir(&dir);
+        cfg1.autosave_dir = as_dir_1;
+        cfg1.max_keep = 10;
+        let worker = AutosaveWorker::spawn(cfg1).expect("spawn");
+        let mut cfg2 = AutosaveConfig::from_base_dir(&dir);
+        cfg2.autosave_dir = as_dir_2.clone();
+        cfg2.max_keep = 1;
+        worker.update_config(cfg2);
+        worker
+            .enqueue_bytes("doc", b"first".to_vec())
+            .expect("enqueue 1");
+        let res1 = worker.recv_result().expect("res1");
+        assert!(res1.starts_with(&as_dir_2), "{res1:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

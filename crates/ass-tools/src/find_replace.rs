@@ -12,6 +12,7 @@ use ass_core::{AssEvent, EditCommand, EventEntry, EventKind, ScriptFile};
 use regex::RegexBuilder;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ops::Bound;
 
 /// Event field targeted by Find & Replace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,18 +391,35 @@ fn process_event(
         SearchField::Effect => ev.effect(),
     };
 
-    let Some((replaced, count)) = (if opts.field == SearchField::Text && opts.skip_tags {
-        replace_skipping_tags(current_val, opts.replacement, matcher)?
+    let prefix_len = if opts.field == SearchField::Text && current_val.as_bytes().starts_with(b"{=")
+    {
+        ass_core::extradata::event_extradata_prefix_len(current_val)
     } else {
-        replace_segment(current_val, opts.replacement, matcher)?
+        0
+    };
+    let target_slice = &current_val[prefix_len..];
+
+    let Some((replaced_body, count)) = (if opts.field == SearchField::Text && opts.skip_tags {
+        replace_skipping_tags(target_slice, opts.replacement, matcher)?
+    } else {
+        replace_segment(target_slice, opts.replacement, matcher)?
     }) else {
         return Ok(());
     };
 
-    if count == 0 || (opts.query == opts.replacement && replaced == current_val) {
+    if count == 0 || (opts.query == opts.replacement && replaced_body == target_slice) {
         return Ok(());
     }
     *total_replacements += count;
+
+    let replaced = if prefix_len > 0 {
+        let mut full = String::with_capacity(prefix_len + replaced_body.len());
+        full.push_str(&current_val[..prefix_len]);
+        full.push_str(&replaced_body);
+        full
+    } else {
+        replaced_body
+    };
 
     if opts.field == SearchField::Text {
         cmds.push(EditCommand::ModifyEventText {
@@ -424,6 +442,178 @@ fn process_event(
         });
     }
     Ok(())
+}
+
+/// Finds the next event index matching `opts` starting after `after_index` (wrapping around to
+/// `0..=after_index`) without cloning events or allocating replacement strings/commands.
+///
+/// # Errors
+/// Returns [`ToolsError`] if the search regex is invalid.
+pub fn find_next_matching_event(
+    script: &ScriptFile,
+    opts: FindReplaceOptions<'_>,
+    after_index: Option<usize>,
+    skip_comments: bool,
+) -> Result<Option<usize>, ToolsError> {
+    if opts.query.is_empty() {
+        return Ok(None);
+    }
+    let Some(events_sec) = script.events_section() else {
+        return Ok(None);
+    };
+    let mut matcher = SearchMatcher::new(opts)?;
+
+    match opts.scope {
+        SearchScope::Selected(sel) => {
+            if let Some(cur) = after_index {
+                for &idx in sel.range((Bound::Excluded(cur), Bound::Unbounded)) {
+                    if let Some(ev) = events_sec.get_event(idx)
+                        && (!skip_comments || ev.kind() != EventKind::Comment)
+                        && event_has_match(ev, opts.field, opts.skip_tags, &mut matcher)?
+                    {
+                        return Ok(Some(idx));
+                    }
+                }
+                for &idx in sel.range(..=cur) {
+                    if let Some(ev) = events_sec.get_event(idx)
+                        && (!skip_comments || ev.kind() != EventKind::Comment)
+                        && event_has_match(ev, opts.field, opts.skip_tags, &mut matcher)?
+                    {
+                        return Ok(Some(idx));
+                    }
+                }
+            } else {
+                for &idx in sel {
+                    if let Some(ev) = events_sec.get_event(idx)
+                        && (!skip_comments || ev.kind() != EventKind::Comment)
+                        && event_has_match(ev, opts.field, opts.skip_tags, &mut matcher)?
+                    {
+                        return Ok(Some(idx));
+                    }
+                }
+            }
+        }
+        SearchScope::All => {
+            let count = events_sec.event_count();
+            if count == 0 {
+                return Ok(None);
+            }
+            let entries = events_sec.entries();
+            let dense = entries.len() == count;
+            let start = after_index.map_or(0, |cur| if cur + 1 < count { cur + 1 } else { 0 });
+
+            let check_idx =
+                |idx: usize, matcher: &mut SearchMatcher<'_>| -> Result<bool, ToolsError> {
+                    let ev = if dense {
+                        let Some(EventEntry::Event(ev)) = entries.get(idx) else {
+                            return Ok(false);
+                        };
+                        ev
+                    } else {
+                        let Some(ev) = events_sec.get_event(idx) else {
+                            return Ok(false);
+                        };
+                        ev
+                    };
+                    if skip_comments && ev.kind() == EventKind::Comment {
+                        return Ok(false);
+                    }
+                    event_has_match(ev, opts.field, opts.skip_tags, matcher)
+                };
+
+            for idx in start..count {
+                if check_idx(idx, &mut matcher)? {
+                    return Ok(Some(idx));
+                }
+            }
+            for idx in 0..start {
+                if check_idx(idx, &mut matcher)? {
+                    return Ok(Some(idx));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+#[inline]
+fn event_has_match(
+    ev: &AssEvent,
+    field: SearchField,
+    skip_tags: bool,
+    matcher: &mut SearchMatcher<'_>,
+) -> Result<bool, ToolsError> {
+    let val = match field {
+        SearchField::Text => ev.text(),
+        SearchField::Style => ev.style(),
+        SearchField::Actor => ev.name(),
+        SearchField::Effect => ev.effect(),
+    };
+    let slice = if field == SearchField::Text && val.as_bytes().starts_with(b"{=") {
+        let plen = ass_core::extradata::event_extradata_prefix_len(val);
+        &val[plen..]
+    } else {
+        val
+    };
+    if field == SearchField::Text && skip_tags {
+        line_has_match_skipping_tags(slice, matcher)
+    } else {
+        matcher.may_match_line(slice)
+    }
+}
+
+fn line_has_match_skipping_tags(
+    text: &str,
+    matcher: &mut SearchMatcher<'_>,
+) -> Result<bool, ToolsError> {
+    if !matches!(matcher, SearchMatcher::Regex { .. }) && !matcher.may_match_line(text)? {
+        return Ok(false);
+    }
+    let bytes = text.as_bytes();
+    if !crate::contains_either_byte_swar(bytes, b'{', b'\\') {
+        return Ok(true);
+    }
+    let len = bytes.len();
+    let mut drawing_level = 0u32;
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'{' {
+            i = skip_override_block_tracking_drawing(text, bytes, i, &mut drawing_level);
+        } else {
+            let next_brace = text[i..].find('{').map_or(len, |rel| i + rel);
+            if drawing_level == 0 {
+                let span = &text[i..next_brace];
+                if span.as_bytes().contains(&b'\\') {
+                    let mut seg_start = i;
+                    let mut j = i;
+                    while j < next_brace {
+                        if bytes[j] == b'\\'
+                            && j + 1 < next_brace
+                            && matches!(bytes[j + 1], b'N' | b'n' | b'h')
+                        {
+                            if j > seg_start && matcher.may_match_line(&text[seg_start..j])? {
+                                return Ok(true);
+                            }
+                            j += 2;
+                            seg_start = j;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    if next_brace > seg_start
+                        && matcher.may_match_line(&text[seg_start..next_brace])?
+                    {
+                        return Ok(true);
+                    }
+                } else if matcher.may_match_line(span)? {
+                    return Ok(true);
+                }
+            }
+            i = next_brace;
+        }
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1152,5 +1342,100 @@ mod tests {
         .expect("replace2");
         cmd2.apply(&mut script2).expect("apply2");
         assert_eq!(script2.events().next().unwrap().text(), r"\");
+    }
+
+    #[test]
+    fn extradata_prefix_and_drawing_r_reset_and_find_next_200k_work_cleanly() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "{=1}12",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                r"{\p1}m 10 20{\r}Score 100",
+            )),
+        ]);
+
+        // Even with `skip_tags = false`, `{=1}` extradata prefix must not be mutated.
+        let (cmd, count) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "1",
+                replacement: "9",
+                field: SearchField::Text,
+                case_sensitive: true,
+                use_regex: false,
+                skip_tags: false,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("replace with prefix");
+        assert_eq!(count, 4); // line 0 has "1" in "12" (1); line 1 has "\p1", "10", "100" (3).
+        let mut s_rep = script.clone();
+        cmd.apply(&mut s_rep).expect("apply");
+        assert_eq!(s_rep.events().next().unwrap().text(), "{=1}92");
+
+        // With `skip_tags = true`, drawing after `\p1` is skipped, but `Score 100` after `{\r}` is matched!
+        let (cmd_draw, count_draw) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "10",
+                replacement: "55",
+                field: SearchField::Text,
+                case_sensitive: true,
+                use_regex: false,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("replace skip tags");
+        assert_eq!(count_draw, 1);
+        cmd_draw.apply(&mut script).expect("apply draw");
+        assert_eq!(
+            script.events().nth(1).unwrap().text(),
+            r"{\p1}m 10 20{\r}Score 550"
+        );
+
+        // `find_next_matching_event` on 200k lines stops on first hit and wraps cleanly.
+        let mut big = ScriptFile::new_default();
+        let sec = big.ensure_events_section_mut();
+        sec.reserve_entries(200_000);
+        for i in 0..200_000u32 {
+            let txt = if i == 150_000 {
+                "Target Needle Here"
+            } else {
+                "Ordinary dialogue line"
+            };
+            sec.push_event(AssEvent::dialogue(
+                AssTime::from_cs(i),
+                AssTime::from_cs(i + 1),
+                txt,
+            ));
+        }
+        let find_opts = FindReplaceOptions {
+            query: "Needle",
+            replacement: "",
+            field: SearchField::Text,
+            case_sensitive: true,
+            use_regex: false,
+            skip_tags: true,
+            scope: SearchScope::All,
+        };
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            find_next_matching_event(&big, find_opts, Some(149_999), false).expect("next"),
+            Some(150_000)
+        );
+        // Wrap around from 160_000 -> finds 150_000 cleanly.
+        assert_eq!(
+            find_next_matching_event(&big, find_opts, Some(160_000), false).expect("wrap"),
+            Some(150_000)
+        );
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(ms < 40.0, "200k find_next took {ms:.2} ms");
     }
 }

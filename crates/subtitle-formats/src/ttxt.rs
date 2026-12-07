@@ -59,42 +59,60 @@ fn format_ttxt_time(t: AssTime, out: &mut String) {
     let _ = write!(out, "{h:02}:{m:02}:{s:02}.{ms:03}");
 }
 
+#[inline]
+fn is_xml_entity_start(bytes: &[u8], i: usize) -> bool {
+    bytes[i] == b'&' && matches!(bytes.get(i + 1), Some(b'a' | b'l' | b'g' | b'q' | b'#'))
+}
+
 /// Unescapes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NNN;`, `&#xHHH;`).
 fn xml_unescape_into(input: &str, out: &mut String) {
     out.clear();
     let bytes = input.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(rel_semi) = bytes[i + 1..].iter().position(|&b| b == b';')
-            && rel_semi <= 12
-        {
-            let entity = &input[i + 1..i + 1 + rel_semi];
-            let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
+        if is_xml_entity_start(bytes, i) {
+            let max_end = (i + 14).min(bytes.len());
+            let mut k = i + 1;
+            let mut semi_pos = None;
+            while k < max_end {
+                let b = bytes[k];
+                if b == b';' {
+                    semi_pos = Some(k);
+                    break;
                 }
-                _ if entity.starts_with('#') => {
-                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                if b == b'&' {
+                    break;
                 }
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                i += rel_semi + 2;
-                continue;
+                k += 1;
+            }
+            if let Some(semi) = semi_pos {
+                let entity = &input[i + 1..semi];
+                let decoded = match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                        u32::from_str_radix(&entity[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                    _ if entity.starts_with('#') => {
+                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    i = semi + 1;
+                    continue;
+                }
             }
         }
         let start = i;
         i += 1;
-        while i < bytes.len() && bytes[i] != b'&' {
+        while i < bytes.len() && !is_xml_entity_start(bytes, i) {
             i += 1;
         }
         out.push_str(&input[start..i]);
@@ -529,5 +547,20 @@ mod tests {
             parse_ttxt_time("00:00:01.2509"),
             Some(AssTime::from_cs(125))
         );
+    }
+
+    #[test]
+    fn xml_unescape_bounded_lookahead_scans_in_linear_time() {
+        let mut s = "&".repeat(200_000);
+        s.push(';');
+        let t0 = std::time::Instant::now();
+        let mut out = String::new();
+        xml_unescape_into(&s, &mut out);
+        assert!(
+            t0.elapsed().as_millis() < 30,
+            "xml_unescape_into took {:?} (expected O(n))",
+            t0.elapsed()
+        );
+        assert_eq!(out.len(), s.len());
     }
 }

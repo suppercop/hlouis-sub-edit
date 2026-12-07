@@ -110,6 +110,10 @@ fn ass_color_to_ssa(raw: &str) -> u32 {
 }
 
 fn format_ssa_float(v: f64, out: &mut String) {
+    if !v.is_finite() {
+        out.push('0');
+        return;
+    }
     if (v - v.round()).abs() < 1e-6 {
         #[allow(clippy::cast_possible_truncation)]
         let i = v.round() as i64;
@@ -161,7 +165,7 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
     script.line_ending = line_ending;
-    script.trailing_newline = body.ends_with('\n');
+    script.trailing_newline = body.ends_with('\n') || body.ends_with('\r');
     script.sections.clear();
 
     let mut warnings = Vec::new();
@@ -179,9 +183,9 @@ pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
 
     let mut sec = SsaSection::None;
 
-    for (idx, raw_line) in body.lines().enumerate() {
+    for (idx, raw_line) in crate::split_lines_any(body).enumerate() {
         let line_no = idx + 1;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line = raw_line;
         let trimmed = line.trim();
 
         let in_uuencoded = matches!(sec, SsaSection::Fonts | SsaSection::Graphics);
@@ -393,7 +397,9 @@ fn parse_ssa_style(
             "name" => style.set_name(val),
             "fontname" => style.set_fontname(val),
             "fontsize" => {
-                if let Ok(v) = val.parse::<f64>() {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
                     style.set_fontsize(v);
                 } else {
                     warnings.push(format!("line {line_no}: invalid SSA Fontsize `{val}`"));
@@ -436,12 +442,16 @@ fn parse_ssa_style(
                 }
             }
             "outline" => {
-                if let Ok(v) = val.parse::<f64>() {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
                     style.set_outline(v);
                 }
             }
             "shadow" => {
-                if let Ok(v) = val.parse::<f64>() {
+                if let Ok(v) = val.parse::<f64>()
+                    && v.is_finite()
+                {
                     style.set_shadow(v);
                 }
             }
@@ -641,14 +651,14 @@ pub fn write_ssa(script: &ScriptFile) -> String {
                         out.push_str(nl);
                         wrote_script_type = true;
                     } else {
-                        out.push_str(key);
-                        out.push_str(separator);
-                        out.push_str(value);
+                        push_no_newlines(key, &mut out);
+                        push_no_newlines(separator, &mut out);
+                        push_no_newlines(value, &mut out);
                         out.push_str(nl);
                     }
                 }
                 KeyValueEntry::Comment(c) | KeyValueEntry::Raw(c) => {
-                    out.push_str(c);
+                    push_no_newlines(c, &mut out);
                     out.push_str(nl);
                 }
                 KeyValueEntry::Blank => {}
@@ -753,4 +763,33 @@ pub fn write_ssa(script: &ScriptFile) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_ssa_rejects_non_finite_floats_and_write_ssa_sanitizes_script_info_newlines() {
+        let bad_ssa = "[Script Info]\nScriptType: v4.00\n\n[V4 Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding\nStyle: Default,Arial,NaN,65535,65535,0,0,0,0,1,inf,-inf,2,10,10,10,0,1\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi\n";
+        let (mut script, warnings) = open_ssa(bad_ssa).expect("parse ssa");
+        assert!(warnings.iter().any(|w| w.contains("Fontsize")));
+        let st = script.styles().next().expect("style");
+        assert!(st.fontsize().is_finite());
+        assert!(st.outline().is_finite());
+        assert!(st.shadow().is_finite());
+
+        script
+            .ensure_script_info_mut()
+            .set("Title", "Hello\r\n[Events]\nInjected");
+        script
+            .ensure_styles_section_mut()
+            .get_style_mut(0)
+            .expect("st")
+            .set_fontsize(f64::NAN);
+        let out = write_ssa(&script);
+        assert!(!out.contains("NaN"));
+        assert!(!out.contains("\nInjected"));
+        assert!(out.contains("Title: Hello[Events]Injected"));
+    }
 }

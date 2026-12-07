@@ -47,8 +47,7 @@ pub fn open_txt_with_options(
     let mut current_actor = String::new();
     let sec = script.ensure_events_section_mut();
 
-    for raw_line in body.lines() {
-        let mut value = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for mut value in crate::split_lines_any(body) {
         if value.is_empty() {
             if opts.include_blank_lines {
                 sec.push_event(AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, ""));

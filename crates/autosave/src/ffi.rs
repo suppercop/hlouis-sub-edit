@@ -1,7 +1,12 @@
 use std::io;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::path::Path;
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE, SYSTEMTIME};
 use windows_sys::Win32::Globalization::GetACP;
+use windows_sys::Win32::Storage::FileSystem::{
+    REPLACEFILE_IGNORE_ACL_ERRORS, REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
+};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -94,4 +99,40 @@ pub(crate) fn active_ansi_codepage() -> Option<u32> {
     // SAFETY: `GetACP` takes no parameters and returns the current system ANSI code page ID.
     let acp = unsafe { GetACP() };
     (acp != 0).then_some(acp)
+}
+
+fn encode_wide_null(path: &Path) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        ));
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// Atomically replaces an existing `dest` with `replacement` using `ReplaceFileW` when
+/// `MoveFileExW`/`fs::rename` encounters a transient sharing/permission lock on an existing file.
+pub(crate) fn replace_file_fallback(dest: &Path, replacement: &Path) -> io::Result<()> {
+    let dest_w = encode_wide_null(dest)?;
+    let repl_w = encode_wide_null(replacement)?;
+    // SAFETY: Both pointers are valid null-terminated UTF-16 strings for the duration of the call,
+    // and backup/exclude/reserved pointers are explicitly null as allowed by `ReplaceFileW`.
+    let ok = unsafe {
+        ReplaceFileW(
+            dest_w.as_ptr(),
+            repl_w.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }

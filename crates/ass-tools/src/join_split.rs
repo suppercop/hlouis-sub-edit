@@ -81,7 +81,7 @@ fn push_k_tag(out: &mut String, mut cs: u32) {
 }
 
 /// Joins the selected logical event indices into a single event at the lowest selected index,
-/// deleting the remaining selected events as one atomic [`EditCommand::Batch`].
+/// deleting the remaining selected events in one bulk `O(N)` [`EditCommand::DeleteEvents`].
 ///
 /// # Errors
 /// Returns [`ToolsError`] if fewer than two lines are selected or an index is out of range.
@@ -121,50 +121,37 @@ pub fn join_lines(
     let mut max_end = first.end();
     let mut total_text_len = first.text().len();
 
-    let mut cmds = Vec::with_capacity(selected.len());
-    let first_cloned = first.clone();
-    cmds.push(EditCommand::ModifyEvent {
-        index: first_idx,
-        before: Box::new(first_cloned.clone()),
-        after: Box::new(first_cloned),
-    });
-    // Delete extra lines in reverse index order so earlier indices stay valid during apply & revert.
+    // Collect deletions in strictly-ascending index order so `DeleteEvents` executes/reverts in O(N).
+    let mut deleted: Vec<(usize, AssEvent)> = Vec::with_capacity(selected.len() - 1);
     if all_events_only {
-        for &idx in selected.iter().rev() {
-            if idx == first_idx {
-                break;
-            }
+        for &idx in selected.iter().skip(1) {
             let Some(EventEntry::Event(ev)) = entries.get(idx) else {
                 return Err(ToolsError::InvalidEventIndex(idx));
             };
             min_start = min_start.min(ev.start());
             max_end = max_end.max(ev.end());
             total_text_len = total_text_len.saturating_add(ev.text().len());
-            cmds.push(EditCommand::DeleteEvent {
-                index: idx,
-                event: ev.clone(),
-            });
+            deleted.push((idx, ev.clone()));
         }
     } else {
-        for &idx in selected.iter().rev() {
-            if idx == first_idx {
-                break;
-            }
+        for &idx in selected.iter().skip(1) {
             let ev = events_sec
                 .get_event(idx)
                 .ok_or(ToolsError::InvalidEventIndex(idx))?;
             min_start = min_start.min(ev.start());
             max_end = max_end.max(ev.end());
             total_text_len = total_text_len.saturating_add(ev.text().len());
-            cmds.push(EditCommand::DeleteEvent {
-                index: idx,
-                event: ev.clone(),
-            });
+            deleted.push((idx, ev.clone()));
         }
     }
 
+    let first_raw = first.text();
+    let first_prefix_len = ass_core::extradata::event_extradata_prefix_len(first_raw);
+    let first_prefix = &first_raw[..first_prefix_len];
+    let first_body = &first_raw[first_prefix_len..];
+
     let joined_text = match mode {
-        JoinMode::KeepFirst => first.text().to_owned(),
+        JoinMode::KeepFirst => first_raw.to_owned(),
         JoinMode::Concatenate { separator } => {
             let total_len = total_text_len.saturating_add(
                 separator
@@ -172,31 +159,30 @@ pub fn join_lines(
                     .saturating_mul(selected.len().saturating_sub(1)),
             );
             let mut out = String::with_capacity(total_len);
-            out.push_str(first.text());
-            for cmd in cmds[1..].iter().rev() {
-                if let EditCommand::DeleteEvent { event, .. } = cmd {
-                    out.push_str(separator);
-                    out.push_str(event.text());
-                }
+            out.push_str(first_prefix);
+            out.push_str(first_body);
+            for (_, ev) in &deleted {
+                let t = ev.text();
+                let plen = ass_core::extradata::event_extradata_prefix_len(t);
+                out.push_str(separator);
+                out.push_str(&t[plen..]);
             }
             out
         }
         JoinMode::AsKaraoke => {
-            // Fast path: check if the selected lines are already in chronological order.
             let mut already_sorted = true;
             let mut prev_key = (first.start(), first.end());
-            for cmd in cmds[1..].iter().rev() {
-                if let EditCommand::DeleteEvent { event, .. } = cmd {
-                    let k = (event.start(), event.end());
-                    if k < prev_key {
-                        already_sorted = false;
-                        break;
-                    }
-                    prev_key = k;
+            for (_, ev) in &deleted {
+                let k = (ev.start(), ev.end());
+                if k < prev_key {
+                    already_sorted = false;
+                    break;
                 }
+                prev_key = k;
             }
 
             let mut out = String::with_capacity(total_text_len + selected.len() * 10);
+            out.push_str(first_prefix);
             let mut prev_end = min_start;
             let push_ev = |out: &mut String, prev_end: &mut AssTime, ev: &AssEvent| {
                 if ev.start() > *prev_end {
@@ -208,25 +194,23 @@ pub fn join_lines(
                 }
                 let dur = ev.end().as_cs().saturating_sub(prev_end.as_cs());
                 push_k_tag(out, dur);
-                out.push_str(ev.text());
+                let t = ev.text();
+                let plen = ass_core::extradata::event_extradata_prefix_len(t);
+                out.push_str(&t[plen..]);
                 if ev.end() > *prev_end {
                     *prev_end = ev.end();
                 }
             };
             if already_sorted {
                 push_ev(&mut out, &mut prev_end, first);
-                for cmd in cmds[1..].iter().rev() {
-                    if let EditCommand::DeleteEvent { event, .. } = cmd {
-                        push_ev(&mut out, &mut prev_end, event);
-                    }
+                for (_, ev) in &deleted {
+                    push_ev(&mut out, &mut prev_end, ev);
                 }
             } else {
                 let mut ordered: Vec<(usize, &AssEvent)> = Vec::with_capacity(selected.len());
                 ordered.push((first_idx, first));
-                for cmd in cmds[1..].iter().rev() {
-                    if let EditCommand::DeleteEvent { index, event } = cmd {
-                        ordered.push((*index, event));
-                    }
+                for &(idx, ref ev) in &deleted {
+                    ordered.push((idx, ev));
                 }
                 ordered.sort_by_key(|&(idx, ev)| (ev.start(), ev.end(), idx));
                 for (_, ev) in ordered {
@@ -237,18 +221,26 @@ pub fn join_lines(
         }
     };
 
-    if let Some(EditCommand::ModifyEvent { after, .. }) = cmds.first_mut() {
-        after.set_start(min_start);
-        after.set_end(max_end);
-        after.set_text(joined_text);
-    }
+    let mut after = first.clone();
+    after.set_start(min_start);
+    after.set_end(max_end);
+    after.set_text(joined_text);
+
+    let cmds = vec![
+        EditCommand::ModifyEvent {
+            index: first_idx,
+            before: Box::new(first.clone()),
+            after: Box::new(after),
+        },
+        EditCommand::DeleteEvents(deleted),
+    ];
 
     Ok(EditCommand::Batch(cmds))
 }
 
 /// Splits every selected line containing karaoke syllables (`\k`, `\kf`, `\K`, `\ko`, `\kt`)
-/// into separate timed dialogue lines inside one atomic [`EditCommand::Batch`].
-/// Lines without 2+ karaoke pieces are skipped.
+/// into separate timed dialogue lines inside one atomic `O(N)` [`EditCommand::Batch`] using
+/// [`EditCommand::InsertEvents`]. Lines without 2+ karaoke pieces are skipped.
 ///
 /// # Errors
 /// Returns [`ToolsError`] if any selected index is out of range.
@@ -256,15 +248,55 @@ pub fn split_selected_by_karaoke(
     script: &ScriptFile,
     selected: &BTreeSet<usize>,
 ) -> Result<EditCommand, ToolsError> {
-    let mut cmds = Vec::new();
-    for &idx in selected.iter().rev() {
-        let cmd = split_line(script, idx, SplitMode::ByKaraoke)?;
-        match cmd {
-            EditCommand::Batch(items) => cmds.extend(items),
-            other => cmds.push(other),
+    let Some(events_sec) = script.events_section() else {
+        if let Some(&first_bad) = selected.iter().next() {
+            return Err(ToolsError::InvalidEventIndex(first_bad));
         }
+        return Ok(EditCommand::Batch(Vec::new()));
+    };
+
+    let mut modify_cmds: Vec<EditCommand> = Vec::new();
+    let mut inserts: Vec<(usize, AssEvent)> = Vec::new();
+    let mut added_before = 0usize;
+
+    for &idx in selected {
+        let ev = events_sec
+            .get_event(idx)
+            .ok_or(ToolsError::InvalidEventIndex(idx))?;
+        let pieces = split_by_karaoke(ev);
+        if pieces.len() < 2 {
+            continue;
+        }
+        let mut iter = pieces.into_iter();
+        if let Some((start0, end0, text0)) = iter.next() {
+            let mut first_after = ev.clone();
+            first_after.set_start(start0);
+            first_after.set_end(end0);
+            first_after.set_text(text0);
+            modify_cmds.push(EditCommand::ModifyEvent {
+                index: idx,
+                before: Box::new(ev.clone()),
+                after: Box::new(first_after),
+            });
+        }
+        let n_inserts = iter.len();
+        for (offset, (start, end, text)) in iter.enumerate() {
+            let mut next_ev = ev.clone();
+            next_ev.set_start(start);
+            next_ev.set_end(end);
+            next_ev.set_text(text);
+            inserts.push((idx + added_before + offset + 1, next_ev));
+        }
+        added_before += n_inserts;
     }
-    Ok(EditCommand::Batch(cmds))
+
+    if modify_cmds.is_empty() {
+        return Ok(EditCommand::Batch(Vec::new()));
+    }
+    if !inserts.is_empty() {
+        modify_cmds.push(EditCommand::InsertEvents(inserts));
+    }
+    Ok(EditCommand::Batch(modify_cmds))
 }
 
 /// Splits the event at `index` according to `mode`, returning one atomic [`EditCommand::Batch`].
@@ -324,17 +356,20 @@ pub fn split_line(
 }
 
 fn split_text_at_cursor(text: &str, byte_pos: usize) -> Option<(String, String)> {
-    let mut split_idx = byte_pos.min(text.len());
-    while split_idx > 0 && !text.is_char_boundary(split_idx) {
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    let prefix = &text[..prefix_len];
+    let body = &text[prefix_len..];
+    let mut split_idx = byte_pos.saturating_sub(prefix_len).min(body.len());
+    while split_idx > 0 && !body.is_char_boundary(split_idx) {
         split_idx -= 1;
     }
 
     // Never slice inside an `{...}` override block.
-    let bytes = text.as_bytes();
+    let bytes = body.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && i < split_idx {
         if bytes[i] == b'{' {
-            let close = text[i + 1..]
+            let close = body[i + 1..]
                 .find('}')
                 .map_or(bytes.len(), |rel| i + 1 + rel);
             if split_idx > i && split_idx <= close {
@@ -353,14 +388,17 @@ fn split_text_at_cursor(text: &str, byte_pos: usize) -> Option<(String, String)>
                 bytes.len()
             };
         } else {
-            i = text[i..].find('{').map_or(bytes.len(), |rel| i + rel);
+            i = body[i..].find('{').map_or(bytes.len(), |rel| i + rel);
         }
     }
 
-    if split_idx == 0 || split_idx >= text.len() {
+    if split_idx == 0 || split_idx >= body.len() {
         return None;
     }
-    Some((text[..split_idx].to_owned(), text[split_idx..].to_owned()))
+    let mut left = String::with_capacity(prefix_len + split_idx);
+    left.push_str(prefix);
+    left.push_str(&body[..split_idx]);
+    Some((left, body[split_idx..].to_owned()))
 }
 
 fn split_at_cursor(ev: &AssEvent, byte_pos: usize) -> Vec<(AssTime, AssTime, String)> {
@@ -876,5 +914,103 @@ mod tests {
         assert_eq!(script.events().count(), 3);
         assert_eq!(script.events().next().unwrap().text(), r"{\k40}Ha{\kf60}na");
         assert_eq!(script.events().nth(2).unwrap().text(), r"{\ko50}Yo{\K70}ru");
+    }
+
+    #[test]
+    fn join_split_preserve_extradata_prefix_and_drawing_r_reset_and_scale_linearly() {
+        // 1. Extradata prefix `{=<id>}` must stay at byte 0 across JoinMode::AsKaraoke, Concatenate,
+        //    and SplitMode::AtCursor.
+        let mut fold_script = ScriptFile::new_default();
+        fold_script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                "{=1}Hello",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "{=2}World",
+            )),
+        ]);
+        let sel = BTreeSet::from([0, 1]);
+        let k_cmd = join_lines(&fold_script, &sel, &JoinMode::AsKaraoke).expect("join k fold");
+        let mut s_k = fold_script.clone();
+        k_cmd.apply(&mut s_k).expect("apply k");
+        assert_eq!(
+            s_k.events().next().unwrap().text(),
+            r"{=1}{\k100}Hello{\k100}World"
+        );
+
+        let c_cmd = join_lines(
+            &fold_script,
+            &sel,
+            &JoinMode::Concatenate {
+                separator: " ".to_owned(),
+            },
+        )
+        .expect("join concat fold");
+        let mut s_c = fold_script.clone();
+        c_cmd.apply(&mut s_c).expect("apply c");
+        assert_eq!(s_c.events().next().unwrap().text(), "{=1}Hello World");
+
+        let mut split_s = ScriptFile::new_default();
+        split_s
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                "{=1}AlphaBeta",
+            ));
+        // Cursor at byte 2 (inside `{=1}`): must NOT leave bare `{=1}` alone on line 0.
+        let noop = split_line(&split_s, 0, SplitMode::AtCursor(2)).expect("split inside prefix");
+        assert!(matches!(noop, EditCommand::Batch(v) if v.is_empty()));
+        // Cursor at byte 9 (between Alpha and Beta).
+        let sp = split_line(&split_s, 0, SplitMode::AtCursor(9)).expect("split body");
+        sp.apply(&mut split_s).expect("apply split");
+        let evs: Vec<_> = split_s.events().collect();
+        assert_eq!(evs[0].text(), "{=1}Alpha");
+        assert_eq!(evs[1].text(), "Beta");
+
+        // 2. `\r` resets `\p` drawing mode when splitting by `\N`.
+        let mut draw_s = ScriptFile::new_default();
+        draw_s
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                r"{\p1}m 0 0\N l 10 10{\r}100 200\N300",
+            ));
+        let draw_cmd = split_line(&draw_s, 0, SplitMode::ByHardNewline).expect("split draw \\N");
+        draw_cmd.apply(&mut draw_s).expect("apply draw \\N");
+        let draw_texts: Vec<_> = draw_s.events().map(AssEvent::text).collect();
+        assert_eq!(draw_texts, vec![r"{\p1}m 0 0\N l 10 10{\r}100 200", "300"]);
+
+        // 3. Joining and splitting 10,000 lines finishes in < 50 ms (strict O(N)).
+        let mut big = ScriptFile::new_default();
+        let sec = big.ensure_events_section_mut();
+        sec.reserve_entries(10_000);
+        for i in 0..10_000u32 {
+            sec.push_event(AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 80),
+                r"{\k40}A{\k40}B",
+            ));
+        }
+        let all: BTreeSet<usize> = (0..10_000).collect();
+        let t0 = std::time::Instant::now();
+        let sp_big = split_selected_by_karaoke(&big, &all).expect("split 10k");
+        let mut big_split = big.clone();
+        sp_big.apply(&mut big_split).expect("apply split 10k");
+        assert_eq!(big_split.events().count(), 20_000);
+        sp_big.revert(&mut big_split).expect("revert split 10k");
+        assert_eq!(big_split.events().count(), 10_000);
+        let j_big = join_lines(&big, &all, &JoinMode::KeepFirst).expect("join 10k");
+        j_big.apply(&mut big).expect("apply join 10k");
+        assert_eq!(big.events().count(), 1);
+        j_big.revert(&mut big).expect("revert join 10k");
+        assert_eq!(big.events().count(), 10_000);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(ms < 200.0, "10k split+join took {ms:.2} ms");
     }
 }

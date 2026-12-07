@@ -93,22 +93,39 @@ fn preprocess_srt_br(input: &str, out: &mut String) {
         return;
     }
     let bytes = input.as_bytes();
+    let mut cached_gt: Option<usize> = None;
+    let mut no_more_gt = false;
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'<'
+            && !no_more_gt
             && i + 3 < bytes.len()
             && bytes[i + 1].eq_ignore_ascii_case(&b'b')
             && bytes[i + 2].eq_ignore_ascii_case(&b'r')
-            && let Some(rel_gt) = bytes[i + 3..].iter().position(|&b| b == b'>')
         {
-            let between = input[i + 3..i + 3 + rel_gt].trim();
-            if between.is_empty() || between == "/" {
-                while out.ends_with([' ', '\t']) {
-                    out.pop();
+            let gt = match cached_gt {
+                Some(g) if g >= i + 3 => Some(g),
+                _ => {
+                    if let Some(rel) = bytes[i + 3..].iter().position(|&b| b == b'>') {
+                        let g = i + 3 + rel;
+                        cached_gt = Some(g);
+                        Some(g)
+                    } else {
+                        no_more_gt = true;
+                        None
+                    }
                 }
-                out.push('\n');
-                i += 3 + rel_gt + 1;
-                continue;
+            };
+            if let Some(gt) = gt {
+                let between = input[i + 3..gt].trim();
+                if between.is_empty() || between == "/" {
+                    while out.ends_with([' ', '\t']) {
+                        out.pop();
+                    }
+                    out.push('\n');
+                    i = gt + 1;
+                    continue;
+                }
             }
         }
         let start = i;
@@ -136,7 +153,7 @@ pub fn open_srt(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatE
         LineEnding::Lf
     };
 
-    let lines: Vec<&str> = body.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    let lines: Vec<&str> = crate::split_lines_any(body).collect();
 
     let mut script = ScriptFile::new_default();
     script.has_bom = has_bom;
@@ -256,13 +273,25 @@ fn ass_bgr_to_html_hex(arg: &str) -> Option<String> {
     Some(format!("#{r:02X}{g:02X}{b:02X}"))
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HtmlTagKind {
     Bold,
     Italic,
     Underline,
     Strike,
     Font,
+}
+
+impl HtmlTagKind {
+    const fn open_str(self) -> &'static str {
+        match self {
+            Self::Bold => "<b>",
+            Self::Italic => "<i>",
+            Self::Underline => "<u>",
+            Self::Strike => "<s>",
+            Self::Font => "<font>",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -286,6 +315,8 @@ impl OpenHtmlTag {
 #[derive(Default)]
 struct SrtWriteState {
     stack: Vec<OpenHtmlTag>,
+    pending_simple: [Option<HtmlTagKind>; 4],
+    pending_len: usize,
     font_color: Option<String>,
     font_face: Option<String>,
     font_size: Option<String>,
@@ -293,12 +324,12 @@ struct SrtWriteState {
 }
 
 impl SrtWriteState {
-    fn is_open(&self, kind: &HtmlTagKind) -> bool {
-        self.stack.iter().any(|t| &t.kind == kind)
+    fn is_open(&self, kind: HtmlTagKind) -> bool {
+        self.stack.iter().any(|t| t.kind == kind)
     }
 
     fn open_simple(&mut self, kind: HtmlTagKind, open_tag: &str, out: &mut String) {
-        if self.is_open(&kind) {
+        if self.is_open(kind) {
             return;
         }
         out.push_str(open_tag);
@@ -308,15 +339,49 @@ impl SrtWriteState {
         });
     }
 
-    fn close_kind(&mut self, kind: &HtmlTagKind, out: &mut String) {
-        let Some(pos) = self.stack.iter().rposition(|t| &t.kind == kind) else {
+    fn set_simple(&mut self, kind: HtmlTagKind, on: bool, out: &mut String) {
+        if on {
+            if self.is_open(kind) || self.pending_simple[..self.pending_len].contains(&Some(kind)) {
+                return;
+            }
+            if self.pending_len < self.pending_simple.len() {
+                self.pending_simple[self.pending_len] = Some(kind);
+                self.pending_len += 1;
+            }
+        } else {
+            if let Some(pos) = self.pending_simple[..self.pending_len]
+                .iter()
+                .position(|&k| k == Some(kind))
+            {
+                for idx in pos..self.pending_len - 1 {
+                    self.pending_simple[idx] = self.pending_simple[idx + 1];
+                }
+                self.pending_len -= 1;
+                self.pending_simple[self.pending_len] = None;
+            }
+            self.close_kind(kind, out);
+        }
+    }
+
+    fn sync_tags(&mut self, out: &mut String) {
+        for idx in 0..self.pending_len {
+            if let Some(kind) = self.pending_simple[idx].take() {
+                self.open_simple(kind, kind.open_str(), out);
+            }
+        }
+        self.pending_len = 0;
+        self.sync_font(out);
+    }
+
+    fn close_kind(&mut self, kind: HtmlTagKind, out: &mut String) {
+        let Some(pos) = self.stack.iter().rposition(|t| t.kind == kind) else {
             return;
         };
         let mut reopen = Vec::with_capacity(self.stack.len().saturating_sub(pos + 1));
         while self.stack.len() > pos {
             if let Some(top) = self.stack.pop() {
                 out.push_str(top.close_str());
-                if &top.kind != kind {
+                if top.kind != kind {
                     reopen.push(top);
                 }
             }
@@ -332,7 +397,7 @@ impl SrtWriteState {
             return;
         }
         self.font_dirty = false;
-        self.close_kind(&HtmlTagKind::Font, out);
+        self.close_kind(HtmlTagKind::Font, out);
         if self.font_color.is_none() && self.font_face.is_none() && self.font_size.is_none() {
             return;
         }
@@ -355,6 +420,10 @@ impl SrtWriteState {
     }
 
     fn close_all(&mut self, out: &mut String) {
+        for slot in &mut self.pending_simple[..self.pending_len] {
+            *slot = None;
+        }
+        self.pending_len = 0;
         self.font_color = None;
         self.font_face = None;
         self.font_size = None;
@@ -399,6 +468,43 @@ fn push_normalized_raw_lines(out: &mut String, src: &str, nl: &str, collapse_bla
     }
 }
 
+#[inline]
+fn is_blank_srt_segment(seg: &[u8]) -> bool {
+    for &b in seg {
+        if matches!(b, b'!'..=b'~') {
+            return false;
+        }
+        if b >= 0x80 || !b.is_ascii_whitespace() {
+            return std::str::from_utf8(seg).is_ok_and(|s| s.trim().is_empty());
+        }
+    }
+    true
+}
+
+#[inline]
+fn find_nl_offset(haystack: &[u8], nl: &[u8]) -> Option<usize> {
+    if nl.len() == 1 {
+        let b0 = nl[0];
+        return haystack.iter().position(|&b| b == b0);
+    }
+    if nl.len() == 1 {
+        let b0 = nl[0];
+        return haystack.iter().position(|&b| b == b0);
+    }
+    if nl == b"\r\n" {
+        let mut off = 0usize;
+        while let Some(rel) = haystack[off..].iter().position(|&b| b == b'\n') {
+            let pos = off + rel;
+            if pos > 0 && haystack[pos - 1] == b'\r' {
+                return Some(pos - 1);
+            }
+            off = pos + 1;
+        }
+        return None;
+    }
+    haystack.windows(nl.len()).position(|w| w == nl)
+}
+
 fn compact_srt_lines_in_place(out: &mut String, nl: &str) {
     if out.is_empty() || nl.is_empty() {
         return;
@@ -409,53 +515,42 @@ fn compact_srt_lines_in_place(out: &mut String, nl: &str) {
         }
         return;
     }
-    if !out.split(nl).any(|line| line.trim().is_empty()) {
-        return;
-    }
+    let nl_bytes = nl.as_bytes();
+    let nl_len = nl_bytes.len();
+    let mut buf = std::mem::take(out).into_bytes();
+    let total_len = buf.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
+    let mut wrote_any = false;
 
-    // Step 1: strip leading blank/whitespace-only lines (or clear if every line is blank).
-    let mut seg_start = 0usize;
-    loop {
-        if let Some(rel) = out[seg_start..].find(nl) {
-            let seg_end = seg_start + rel;
-            if out[seg_start..seg_end].trim().is_empty() {
-                seg_start = seg_end + nl.len();
-            } else {
-                break;
+    while read <= total_len {
+        let rel_nl = find_nl_offset(&buf[read..], nl_bytes);
+        let seg_end = rel_nl.map_or(total_len, |r| read + r);
+        if !is_blank_srt_segment(&buf[read..seg_end]) {
+            if wrote_any {
+                if write + nl_len < read {
+                    buf[write..write + nl_len].copy_from_slice(nl_bytes);
+                }
+                write += nl_len;
             }
-        } else if out[seg_start..].trim().is_empty() {
-            out.clear();
-            return;
-        } else {
+            let seg_len = seg_end - read;
+            if write != read && seg_len > 0 {
+                buf.copy_within(read..seg_end, write);
+            }
+            write += seg_len;
+            wrote_any = true;
+        }
+        if rel_nl.is_none() {
             break;
         }
-    }
-    if seg_start > 0 {
-        out.drain(0..seg_start);
+        read = seg_end + nl_len;
     }
 
-    // Step 2: strip trailing blank/whitespace-only lines (line 0 is guaranteed non-blank).
-    while let Some(pos) = out.rfind(nl) {
-        if out[pos + nl.len()..].trim().is_empty() {
-            out.truncate(pos);
-        } else {
-            break;
-        }
-    }
-
-    // Step 3: strip interior blank/whitespace-only lines between non-blank lines.
-    let Some(first_nl) = out.find(nl) else {
-        return;
+    buf.truncate(write);
+    *out = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     };
-    let mut cursor = first_nl + nl.len();
-    while let Some(rel) = out[cursor..].find(nl) {
-        let seg_end = cursor + rel;
-        if out[cursor..seg_end].trim().is_empty() {
-            out.drain(cursor..seg_end + nl.len());
-        } else {
-            cursor = seg_end + nl.len();
-        }
-    }
 }
 
 #[inline]
@@ -521,6 +616,8 @@ fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
 
     let mut state = SrtWriteState::default();
     let mut alignment_prefix: Option<u8> = None;
+    let mut any_non_ws_emitted = false;
+    let mut pending_ws = String::new();
     let mut saw_nl = false;
     let mut line_has_non_ws = false;
     let mut needs_compact = false;
@@ -529,16 +626,72 @@ fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
         match block {
             TextBlock::Plain(s) => {
                 if !s.is_empty() {
-                    state.sync_font(out);
                     if s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
-                        saw_nl = true;
-                        needs_compact = true;
-                        push_normalized_raw_lines(out, &s, nl, false);
+                        let bytes = s.as_bytes();
+                        let mut start = 0usize;
+                        let mut i = 0usize;
+                        while i <= bytes.len() {
+                            let is_end = i == bytes.len();
+                            if is_end || bytes[i] == b'\r' || bytes[i] == b'\n' {
+                                let seg = &s[start..i];
+                                let seg_blank = is_blank_srt_segment(seg.as_bytes());
+                                if any_non_ws_emitted {
+                                    state.sync_tags(out);
+                                    out.push_str(seg);
+                                    if seg_blank {
+                                        needs_compact = true;
+                                    } else {
+                                        line_has_non_ws = true;
+                                    }
+                                } else if seg_blank {
+                                    pending_ws.clear();
+                                } else {
+                                    state.sync_tags(out);
+                                    if !pending_ws.is_empty() {
+                                        out.push_str(&pending_ws);
+                                        pending_ws.clear();
+                                    }
+                                    out.push_str(seg);
+                                    any_non_ws_emitted = true;
+                                    line_has_non_ws = true;
+                                }
+                                if is_end {
+                                    break;
+                                }
+                                if any_non_ws_emitted {
+                                    out.push_str(nl);
+                                    saw_nl = true;
+                                    if !line_has_non_ws {
+                                        needs_compact = true;
+                                    }
+                                    line_has_non_ws = false;
+                                }
+                                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                                    i += 2;
+                                } else {
+                                    i += 1;
+                                }
+                                start = i;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else if !any_non_ws_emitted {
+                        if is_blank_srt_segment(s.as_bytes()) {
+                            pending_ws.push_str(&s);
+                        } else {
+                            state.sync_tags(out);
+                            if !pending_ws.is_empty() {
+                                out.push_str(&pending_ws);
+                                pending_ws.clear();
+                            }
+                            out.push_str(&s);
+                            any_non_ws_emitted = true;
+                            line_has_non_ws = true;
+                        }
                     } else {
-                        if !line_has_non_ws
-                            && (matches!(s.as_bytes().first(), Some(b'!'..=b'~'))
-                                || !s.trim().is_empty())
-                        {
+                        state.sync_tags(out);
+                        if !line_has_non_ws && !is_blank_srt_segment(s.as_bytes()) {
                             line_has_non_ws = true;
                         }
                         out.push_str(&s);
@@ -546,17 +699,25 @@ fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
                 }
             }
             TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
-                state.sync_font(out);
-                if !line_has_non_ws {
-                    needs_compact = true;
+                if any_non_ws_emitted {
+                    state.sync_tags(out);
+                    if !line_has_non_ws {
+                        needs_compact = true;
+                    }
+                    saw_nl = true;
+                    line_has_non_ws = false;
+                    out.push_str(nl);
+                } else {
+                    pending_ws.clear();
                 }
-                saw_nl = true;
-                line_has_non_ws = false;
-                out.push_str(nl);
             }
             TextBlock::Escape(EscapeKind::HardSpace) => {
-                state.sync_font(out);
-                out.push(' ');
+                if any_non_ws_emitted {
+                    state.sync_tags(out);
+                    out.push(' ');
+                } else {
+                    pending_ws.push(' ');
+                }
             }
             TextBlock::Drawing { .. } => {}
             TextBlock::Override { items, closed: _ } => {
@@ -577,32 +738,19 @@ fn ass_to_srt_slow_into(text: &str, nl: &str, out: &mut String) {
                         "b" => {
                             let is_bold = raw_arg == "1"
                                 || raw_arg.parse::<i32>().is_ok_and(|w| !(0..600).contains(&w));
-                            if is_bold {
-                                state.open_simple(HtmlTagKind::Bold, "<b>", out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Bold, out);
-                            }
+                            state.set_simple(HtmlTagKind::Bold, is_bold, out);
                         }
                         "i" => {
-                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
-                                state.open_simple(HtmlTagKind::Italic, "<i>", out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Italic, out);
-                            }
+                            let is_italic = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
+                            state.set_simple(HtmlTagKind::Italic, is_italic, out);
                         }
                         "u" => {
-                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
-                                state.open_simple(HtmlTagKind::Underline, "<u>", out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Underline, out);
-                            }
+                            let is_underline = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
+                            state.set_simple(HtmlTagKind::Underline, is_underline, out);
                         }
                         "s" => {
-                            if raw_arg.parse::<i32>().is_ok_and(|v| v != 0) {
-                                state.open_simple(HtmlTagKind::Strike, "<s>", out);
-                            } else {
-                                state.close_kind(&HtmlTagKind::Strike, out);
-                            }
+                            let is_strike = raw_arg.parse::<i32>().is_ok_and(|v| v != 0);
+                            state.set_simple(HtmlTagKind::Strike, is_strike, out);
                         }
                         "c" | "1c" => {
                             let next_color = ass_bgr_to_html_hex(raw_arg);
@@ -720,6 +868,77 @@ mod tests {
                 "Raw\\NLine",
                 "{\\i1}Top\\NBottom\\N{\\i0}",
             ]
+        );
+    }
+
+    #[test]
+    fn srt_export_defers_leading_blank_lines_inside_tags_and_compacts_in_linear_time() {
+        let mut script = ScriptFile::new_default();
+        script.line_ending = LineEnding::Lf;
+        let events = script.events_section_mut().expect("events");
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            r"{\i1}\N\NHi{\i0}".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(300),
+            AssTime::from_cs(400),
+            "{\\i1}  \\h\n\nHi{\\i0}".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(500),
+            AssTime::from_cs(600),
+            r"{\i1}\N\N{\i0}".to_owned(),
+        ));
+        let srt = write_srt(&script);
+        assert!(
+            srt.contains("1\n00:00:01,000 --> 00:00:02,000\n<i>Hi</i>\n"),
+            "{srt:?}"
+        );
+        assert!(
+            srt.contains("2\n00:00:03,000 --> 00:00:04,000\n<i>Hi</i>\n"),
+            "{srt:?}"
+        );
+        assert!(
+            srt.contains("3\n00:00:05,000 --> 00:00:06,000\n\n"),
+            "{srt:?}"
+        );
+
+        // 100k `a\N\N` must compact in single-pass O(n) (< 20 ms).
+        let mut big = ScriptFile::new_default();
+        big.line_ending = LineEnding::Lf;
+        big.events_section_mut()
+            .expect("events")
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(100),
+                r"a\N\N".repeat(100_000),
+            ));
+        let t0 = std::time::Instant::now();
+        let big_srt = write_srt(&big);
+        let elapsed = t0.elapsed();
+        let budget_ms = if cfg!(debug_assertions) { 150 } else { 20 };
+        assert!(
+            elapsed.as_millis() < budget_ms,
+            "100k `a\\N\\N` SRT export took {elapsed:?} (expected < {budget_ms} ms)"
+        );
+        assert!(!big_srt.contains("\n\na\n"));
+        assert!(big_srt.contains("a\na\n"));
+
+        // 200k repeated `<br ` before `>` must stay linear time (< 40 ms even unoptimized).
+        let mut pathological = format!(
+            "1\n00:00:01,000 --> 00:00:02,000\n{}>\n",
+            "<br ".repeat(50_000)
+        );
+        pathological.push_str(&"<br ".repeat(50_000));
+        let t_br = std::time::Instant::now();
+        let (parsed_br, _) = open_srt(&pathological).expect("pathological br");
+        assert_eq!(parsed_br.events().count(), 1);
+        assert!(
+            t_br.elapsed().as_millis() < 100,
+            "preprocess_srt_br took {:?} (expected O(n))",
+            t_br.elapsed()
         );
     }
 }

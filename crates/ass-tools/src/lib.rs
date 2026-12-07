@@ -19,6 +19,7 @@ use thiserror::Error;
 
 pub use find_replace::{
     FindReplaceOptions, SearchField, SearchScope, find_and_replace, find_and_replace_filtering,
+    find_next_matching_event,
 };
 pub use join_split::{JoinMode, SplitMode, join_lines, split_line, split_selected_by_karaoke};
 pub use karaoke::{
@@ -342,7 +343,7 @@ pub(crate) fn scan_override_block_fast<'a>(
 }
 
 /// Skips an override block starting at `open_idx` (`bytes[open_idx] == b'{'`), updating
-/// `drawing_level` only if the block contains an actual `\p` tag (ignoring `\pos`, `\pbo`, etc.).
+/// `drawing_level` only if the block contains a `\p` or `\r` tag (ignoring `\pos`, `\pbo`, `\rnd*`, etc.).
 #[inline]
 pub(crate) fn skip_override_block_tracking_drawing(
     text: &str,
@@ -352,7 +353,7 @@ pub(crate) fn skip_override_block_tracking_drawing(
 ) -> usize {
     let len = bytes.len();
     let mut close = open_idx + 1;
-    let mut has_p_tag = false;
+    let mut has_drawing_or_reset = false;
     while close < len {
         let b = bytes[close];
         if b == b'}' {
@@ -360,21 +361,22 @@ pub(crate) fn skip_override_block_tracking_drawing(
         }
         if b == b'\\'
             && close + 1 < len
-            && bytes[close + 1] == b'p'
-            && (close + 2 >= len || !bytes[close + 2].is_ascii_alphabetic())
+            && ((bytes[close + 1] == b'p'
+                && (close + 2 >= len || !bytes[close + 2].is_ascii_alphabetic()))
+                || (bytes[close + 1] == b'r' && !bytes[close + 2..].starts_with(b"nd")))
         {
-            has_p_tag = true;
+            has_drawing_or_reset = true;
         }
         close += 1;
     }
-    if has_p_tag {
+    if has_drawing_or_reset {
         let (next, _) = scan_override_block_fast(text, open_idx + 1, |item| {
-            if let RawOverrideItem::Tag {
-                name: "p",
-                raw_args,
-            } = item
-            {
-                update_drawing_level(raw_args, drawing_level);
+            if let RawOverrideItem::Tag { name, raw_args } = item {
+                match name {
+                    "p" => update_drawing_level(raw_args, drawing_level),
+                    "r" => *drawing_level = 0,
+                    _ => {}
+                }
             }
         });
         next
@@ -408,5 +410,23 @@ mod tests {
             assert_eq!(act_res, exp_res, "result mismatch on {case}");
             assert_eq!(actual, expected, "items mismatch on {case}");
         }
+
+        let mut level = 0u32;
+        let line = r"{\p1}m 0 0{\r}Score 100";
+        let next = skip_override_block_tracking_drawing(line, line.as_bytes(), 0, &mut level);
+        assert_eq!(next, 5);
+        assert_eq!(level, 1);
+        let next2 = skip_override_block_tracking_drawing(line, line.as_bytes(), 10, &mut level);
+        assert_eq!(next2, 14);
+        assert_eq!(level, 0);
+
+        level = 1;
+        let _ = skip_override_block_tracking_drawing(
+            r"{\rnd10}m 0 0",
+            r"{\rnd10}m 0 0".as_bytes(),
+            0,
+            &mut level,
+        );
+        assert_eq!(level, 1);
     }
 }

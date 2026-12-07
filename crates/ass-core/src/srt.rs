@@ -346,18 +346,51 @@ fn srt_html_to_ass_into(input: &str, out: &mut String, scratch: &mut SrtHtmlScra
     }
     scratch.font_stack.clear();
     scratch.arena.clear();
-    let mut rest = input;
+    let mut pos = 0usize;
+    let mut cached_gt: Option<usize> = None;
 
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let after_lt = &rest[lt + 1..];
-        let Some(gt) = after_lt.find('>') else {
-            out.push_str(&rest[lt..]);
-            return;
+    let bytes = input.as_bytes();
+    while let Some(rel_lt) = input[pos..].find('<') {
+        let lt = pos + rel_lt;
+        out.push_str(&input[pos..lt]);
+        let after_lt = lt + 1;
+        // Fast-skip contiguous `<` runs (`<<<...<tag>`): no valid HTML tag begins with `'<'`,
+        // so all leading `'<'` except the last in a contiguous run are guaranteed literal.
+        if bytes.get(after_lt) == Some(&b'<') {
+            let mut run_end = after_lt + 1;
+            while bytes.get(run_end) == Some(&b'<') {
+                run_end += 1;
+            }
+            out.push_str(&input[lt..run_end - 1]);
+            pos = run_end - 1;
+            continue;
+        }
+        let gt = match cached_gt {
+            Some(g) if g >= after_lt => g,
+            _ => {
+                if let Some(rel_gt) = input[after_lt..].find('>') {
+                    let g = after_lt + rel_gt;
+                    cached_gt = Some(g);
+                    g
+                } else {
+                    out.push_str(&input[lt..]);
+                    return;
+                }
+            }
         };
-        let tag_content = after_lt[..gt].trim();
+        let tag_content = input[after_lt..gt].trim();
+        let can_match_tag = tag_content.as_bytes().first().is_some_and(|&b| {
+            matches!(
+                b,
+                b'i' | b'I' | b'b' | b'B' | b'u' | b'U' | b's' | b'S' | b'f' | b'F' | b'/'
+            )
+        });
 
-        if tag_content.eq_ignore_ascii_case("i") {
+        if !can_match_tag {
+            out.push('<');
+            pos = after_lt;
+            continue;
+        } else if tag_content.eq_ignore_ascii_case("i") {
             out.push_str(r"{\i1}");
         } else if tag_content.eq_ignore_ascii_case("/i") {
             out.push_str(r"{\i0}");
@@ -380,21 +413,26 @@ fn srt_html_to_ass_into(input: &str, out: &mut String, scratch: &mut SrtHtmlScra
             out.push_str(r"\N");
         } else if tag_content.eq_ignore_ascii_case("/font") {
             emit_font_close_tag(out, scratch);
-        } else if tag_content.len() >= 4
-            && tag_content[..4].eq_ignore_ascii_case("font")
-            && (tag_content.len() == 4 || tag_content.as_bytes()[4].is_ascii_whitespace())
+        } else if tag_content
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"font"))
+            && tag_content
+                .as_bytes()
+                .get(4)
+                .is_none_or(u8::is_ascii_whitespace)
         {
             emit_font_open_tag(tag_content, out, scratch);
         } else {
             // Unrecognized `<...`: emit literal `'<'` and advance by 1 byte so a stray `<`
             // never swallows a following valid HTML tag (e.g. `"a < b <b>hi</b>"`).
             out.push('<');
-            rest = after_lt;
+            pos = after_lt;
             continue;
         }
-        rest = &after_lt[gt + 1..];
+        pos = gt + 1;
     }
-    out.push_str(rest);
+    out.push_str(&input[pos..]);
 }
 
 /// Parses HTML attributes from `tag_content` (e.g. `font color="#F00" face="Arial"`), skipping
@@ -759,5 +797,49 @@ mod tests {
             .text()
             .to_owned();
         assert_eq!(text_lt, r"a < b {\b1}hi{\b0} & <unknown>x</unknown>");
+    }
+
+    #[test]
+    fn issue_96_multibyte_utf8_in_srt_angle_brackets_does_not_panic() {
+        for tag in [
+            "<chữ>",
+            "<音楽>",
+            "<♪♪>",
+            "<font字>",
+            "<font color=\"#FF0000\">字</font>",
+        ] {
+            let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{tag}\n");
+            let outcome = parse_srt(&srt);
+            assert_eq!(outcome.value.events().count(), 1, "tag={tag}");
+        }
+        let non_ascii_tag = parse_srt("1\n00:00:01,000 --> 00:00:02,000\n<chữ>ok\n");
+        assert_eq!(
+            non_ascii_tag.value.events().next().expect("ev").text(),
+            "<chữ>ok"
+        );
+
+        // Invalid UTF-8 bytes decoded to U+FFFD at byte offset <= 4 inside `<...>`.
+        let raw_bad = b"1\n00:00:01,000 --> 00:00:02,000\n<ab\xFFc>hi\n";
+        let (bad_outcome, _) = parse_srt_bytes(raw_bad);
+        assert_eq!(bad_outcome.value.events().count(), 1);
+        let text = bad_outcome.value.events().next().expect("ev").text();
+        assert!(text.starts_with('<') && text.ends_with(">hi"), "{text:?}");
+    }
+
+    #[test]
+    fn repeated_unrecognized_lt_before_distant_gt_is_linear_time() {
+        let mut payload = "<".repeat(100_000);
+        payload.push_str("<b>ok</b>");
+        let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{payload}\n");
+        let start = std::time::Instant::now();
+        let outcome = parse_srt(&srt);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 20,
+            "100k `<` before `>` took {elapsed:?} (expected < 20 ms)"
+        );
+        let text = outcome.value.events().next().expect("ev").text();
+        assert!(text.ends_with(r"{\b1}ok{\b0}"));
+        assert!(text.starts_with(&"<".repeat(100_000)));
     }
 }

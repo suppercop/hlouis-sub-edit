@@ -801,14 +801,34 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
     out
 }
 
+#[inline]
+fn is_drive_relative(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && !matches!(b.get(2), Some(b'\\' | b'/'))
+}
+
 /// Resolves a stored project path (relative, `?script/...`, or absolute) against `script_dir`.
-/// Preserves Aegisub virtual markers (`?video`, `?audio`, `?dummy:...`) and absolute paths unchanged.
+/// Preserves Aegisub virtual markers (`?video`, `?audio`, `?dummy:...`), drive-relative Windows
+/// paths (`C:ep01.mkv`), and fully-qualified paths unchanged, and resolves root-relative Windows
+/// paths (`\raws\ep01.mkv`, `/raws/ep01.mkv`) against `script_dir`'s drive/UNC root.
 #[must_use]
 pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
     let trimmed = stored.trim();
     if trimmed.is_empty() {
         return String::new();
     }
+    if is_drive_relative(trimmed)
+        && split_win_path(script_dir).is_some_and(|(base_root, _)| base_root.is_windows())
+    {
+        return trimmed.to_owned();
+    }
+    let is_root_relative_slash = trimmed.starts_with(['\\', '/'])
+        && !trimmed.starts_with(r"\\")
+        && !trimmed.starts_with("//");
+    let mut from_root_only = false;
     let effective = if trimmed.len() >= 8
         && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"?script")
         && matches!(trimmed.as_bytes()[7], b'/' | b'\\')
@@ -817,7 +837,25 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
     } else if trimmed.eq_ignore_ascii_case("?script") {
         return script_dir.to_owned();
     } else if is_aegisub_marker(trimmed) || parse_path_root(trimmed).is_some() {
-        return trimmed.to_owned();
+        if trimmed.starts_with('/')
+            && !trimmed.starts_with("//")
+            && let Some((base_root, _)) = split_win_path(script_dir)
+            && base_root.is_windows()
+        {
+            from_root_only = true;
+            &trimmed[1..]
+        } else {
+            return trimmed.to_owned();
+        }
+    } else if is_root_relative_slash {
+        let Some((base_root, _)) = split_win_path(script_dir) else {
+            return trimmed.to_owned();
+        };
+        if !base_root.is_windows() {
+            return trimmed.to_owned();
+        }
+        from_root_only = true;
+        &trimmed[1..]
     } else {
         trimmed
     };
@@ -825,6 +863,9 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
     let Some((root, mut parts)) = split_win_path(script_dir) else {
         return effective.to_owned();
     };
+    if from_root_only {
+        parts = SmallParts::new();
+    }
     let is_win = root.is_windows();
     if is_win {
         for seg in effective.split(['/', '\\']) {
@@ -1129,6 +1170,27 @@ Audio URI: ep01.mka
         assert_eq!(
             resolve_project_path(r"D:\Fansub\Ep01", "  video.mkv  "),
             r"D:\Fansub\Ep01\video.mkv"
+        );
+
+        // Windows root-relative (`\...` / `/...`) resolves against drive/UNC root,
+        // and drive-relative (`C:ep01.mkv`) is preserved verbatim instead of concatenated.
+        assert_eq!(resolve_project_path(r"D:\subs", r"\ep.mkv"), r"D:\ep.mkv");
+        assert_eq!(
+            resolve_project_path(r"D:\subs\ep01", r"\raws\ep01.mkv"),
+            r"D:\raws\ep01.mkv"
+        );
+        assert_eq!(
+            resolve_project_path(r"D:\subs\ep01", "/raws/ep01.mkv"),
+            r"D:\raws\ep01.mkv"
+        );
+        assert_eq!(
+            resolve_project_path(r"\\NAS\Anime\Ep01\Subs", r"\raws\ep01.mkv"),
+            r"\\NAS\Anime\raws\ep01.mkv"
+        );
+        assert_eq!(resolve_project_path(r"D:\subs", "C:ep01.mkv"), "C:ep01.mkv");
+        assert_eq!(
+            resolve_project_path("/home/user/subs", "/media/ep01.mkv"),
+            "/media/ep01.mkv"
         );
     }
 }
