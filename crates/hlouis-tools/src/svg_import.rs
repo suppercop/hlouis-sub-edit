@@ -758,6 +758,8 @@ fn parse_svg_color(raw: &str) -> Option<([u8; 3], u8)> {
                 _ => None,
             }
         };
+        let hex_byte =
+            |hi: u8, lo: u8| -> Option<u8> { Some((hex_digit(hi)? << 4) | hex_digit(lo)?) };
         if bytes.len() == 3 || bytes.len() == 4 {
             let red = hex_digit(bytes[0])? * 17;
             let green = hex_digit(bytes[1])? * 17;
@@ -770,11 +772,11 @@ fn parse_svg_color(raw: &str) -> Option<([u8; 3], u8)> {
             return Some(([red, green, blue], alpha));
         }
         if bytes.len() == 6 || bytes.len() == 8 {
-            let red = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let green = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let blue = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let red = hex_byte(bytes[0], bytes[1])?;
+            let green = hex_byte(bytes[2], bytes[3])?;
+            let blue = hex_byte(bytes[4], bytes[5])?;
             let alpha = if bytes.len() == 8 {
-                255 - u8::from_str_radix(&hex[6..8], 16).ok()?
+                255 - hex_byte(bytes[6], bytes[7])?
             } else {
                 0
             };
@@ -1199,5 +1201,18 @@ mod tests {
         assert_eq!(separate.len(), 3);
         assert!(separate[0].text().starts_with(r"{\an7\pos(100,200)"));
         assert!(separate[0].text().contains(r"\p2}"));
+    }
+
+    #[test]
+    fn parse_svg_color_non_ascii_6_and_8_bytes_do_not_panic() {
+        assert_eq!(parse_svg_color("#aébcd"), None);
+        assert_eq!(parse_svg_color("#ữ12345"), None);
+        assert_eq!(parse_svg_color("#112233"), Some(([0x11, 0x22, 0x33], 0)));
+        assert_eq!(parse_svg_color("#112233FF"), Some(([0x11, 0x22, 0x33], 0)));
+
+        let svg = r##"<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+            <rect x="0" y="0" width="10" height="10" fill="#aébcd" stroke="#ữ12345" stroke-width="1"/>
+        </svg>"##;
+        let _ = import_svg_to_ass_events(svg, &SvgImportConfig::default());
     }
 }

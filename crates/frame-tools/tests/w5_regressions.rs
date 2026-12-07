@@ -168,3 +168,107 @@ fn w14_recombine_lines_dense_overlap_2k_triggers_linear_chaining() {
     assert_eq!(shared[0].start().as_cs(), 0);
     assert_eq!(shared[0].end().as_cs(), 2020);
 }
+
+#[test]
+fn w14_p1_63_recombine_20k_identical_non_overlapping_and_intervening_sign_split() {
+    use ass_core::EditCommand;
+    use std::time::Instant;
+
+    // 1) 20k non-overlapping "..." lines + 10 overlapping lines triggering dense_mode must stay O(N log N)
+    // and emit batched DeleteEvents instead of thousands of individual DeleteEvent items.
+    let mut raw = String::with_capacity(20_050 * 64);
+    raw.push_str("[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n");
+    for i in 0..10u32 {
+        let _ = writeln!(
+            raw,
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,OverlapSign_{i}"
+        );
+    }
+    raw.push_str("Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,MergedRepeat\n");
+    raw.push_str("Dialogue: 0,0:00:01.00,0:00:06.00,Default,,0,0,0,,MergedRepeat\n");
+    for i in 0..20_000u32 {
+        let s = 1000 + i * 20;
+        let e = s + 10;
+        let _ = writeln!(
+            raw,
+            "Dialogue: 0,{}:{:02}:{:02}.{:02},{}:{:02}:{:02}.{:02},Default,,0,0,0,,...",
+            s / 360_000,
+            (s / 6000) % 60,
+            (s / 100) % 60,
+            s % 100,
+            e / 360_000,
+            (e / 6000) % 60,
+            (e / 100) % 60,
+            e % 100
+        );
+    }
+    let mut script = ass_core::parse_ass(&raw).value;
+    let orig_count = script.events().count();
+    let sel: Vec<usize> = (0..orig_count).collect();
+    let t0 = Instant::now();
+    let cmd = recombine_lines(&script, &sel).expect("recombine 20k");
+    assert!(
+        t0.elapsed().as_secs() < 2,
+        "20k dense recombine took {:?}",
+        t0.elapsed()
+    );
+    match &cmd {
+        EditCommand::Batch(items) => {
+            assert!(
+                items
+                    .iter()
+                    .any(|c| matches!(c, EditCommand::DeleteEvents(_))),
+                "expected batched EditCommand::DeleteEvents, got {items:?}"
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|c| matches!(c, EditCommand::DeleteEvent { .. })),
+                "unexpected individual EditCommand::DeleteEvent"
+            );
+        }
+        other => panic!("expected Batch, got {other:?}"),
+    }
+    cmd.apply(&mut script).expect("apply 20k");
+    assert_eq!(script.events().count(), orig_count - 1);
+    cmd.revert(&mut script).expect("revert 20k");
+    assert_eq!(script.events().count(), orig_count);
+
+    // 2) `A / Sign / A\NB` splits cleanly both in sparse mode (3 lines) and in dense mode (>8 lines).
+    for extra_signs in [0usize, 12usize] {
+        let mut s_raw = String::from(
+            "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+        s_raw.push_str("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,A\n");
+        s_raw.push_str("Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Sign\n");
+        for k in 0..extra_signs {
+            let _ = writeln!(
+                s_raw,
+                "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,ExtraSign_{k}"
+            );
+        }
+        s_raw.push_str("Dialogue: 0,0:00:01.50,0:00:03.00,Default,,0,0,0,,A\\NB\n");
+        let mut s = ass_core::parse_ass(&s_raw).value;
+        let sel_s: Vec<usize> = (0..s.events().count()).collect();
+        let c = recombine_lines(&s, &sel_s).expect("split A/Sign/A\\NB");
+        c.apply(&mut s).expect("apply split");
+        let texts: Vec<&str> = s.events().map(ass_core::AssEvent::text).collect();
+        assert!(texts.contains(&"A"), "extra={extra_signs}: {texts:?}");
+        assert!(texts.contains(&"Sign"), "extra={extra_signs}: {texts:?}");
+        assert!(texts.contains(&"B"), "extra={extra_signs}: {texts:?}");
+        assert!(!texts.contains(&"A\\NB"), "extra={extra_signs}: {texts:?}");
+        let a_ev = s.events().find(|e| e.text() == "A").expect("A");
+        assert_eq!((a_ev.start().as_cs(), a_ev.end().as_cs()), (100, 300));
+    }
+
+    // 3) #159: make_times_continuous and snap_to_video_frames emit EditCommand::ModifyEventTimes.
+    let mut ts_script = build_script(4);
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("ntsc");
+    let snap_cmd = frame_tools::snap_to_video_frames(&ts_script, None, &tc).expect("snap");
+    assert!(matches!(snap_cmd, EditCommand::ModifyEventTimes(_)));
+    snap_cmd.apply(&mut ts_script).expect("apply snap");
+    snap_cmd.revert(&mut ts_script).expect("revert snap");
+    let cont_cmd =
+        make_times_continuous(&ts_script, &[0, 1, 2, 3], ContinuousMode::ChangeStart).expect("cs");
+    assert!(matches!(cont_cmd, EditCommand::ModifyEventTimes(_)));
+}

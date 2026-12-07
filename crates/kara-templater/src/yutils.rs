@@ -3,32 +3,25 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, MultiValue, Table, Value, Variadic};
-use ttf_parser::{Face, GlyphId, OutlineBuilder, name_id};
+use ttf_parser::{Face, GlyphId, OutlineBuilder};
+
+const MAX_TEXT_SHAPE_BYTES: usize = 64 * 1024;
+const MAX_SHAPE_VERTICES: usize = 500_000;
 
 /// Font lookup & outline cache shared across `Yutils` calls in a VM (and cached system-wide).
 #[derive(Default)]
 struct SystemFontIndex {
-    scanned: bool,
-    /// `(family_lower, bold, italic)` -> `(path, face_index)`
-    faces: HashMap<(String, bool, bool), (PathBuf, u32)>,
+    /// `(family_lower, bold, italic)` -> `Some((path, face_index))` or `None` negative cache hit.
+    faces: HashMap<(String, bool, bool), Option<(PathBuf, u32)>>,
     loaded: HashMap<PathBuf, Arc<Vec<u8>>>,
 }
 
 static SYSTEM_FONT_INDEX: OnceLock<Mutex<SystemFontIndex>> = OnceLock::new();
-static FONT_SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-
-struct ScanFlagGuard;
-
-impl Drop for ScanFlagGuard {
-    fn drop(&mut self) {
-        FONT_SCAN_IN_PROGRESS.store(false, Ordering::Release);
-    }
-}
 
 fn system_font_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -99,69 +92,26 @@ fn known_font_candidates(family_lower: &str, bold: bool, italic: bool) -> &'stat
     }
 }
 
-fn index_font_dir_recursive(
-    dir: &Path,
-    faces: &mut HashMap<(String, bool, bool), (PathBuf, u32)>,
-    depth: u8,
-) {
-    if depth > 4 {
-        return;
+#[cfg(windows)]
+fn resolve_via_directwrite(clean: &str, bold: bool, italic: bool) -> Option<(PathBuf, u32)> {
+    thread_local! {
+        static DWRITE_PROVIDER: std::cell::RefCell<Option<fonts_dwrite::DWriteFontProvider>> =
+            const { std::cell::RefCell::new(None) };
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            index_font_dir_recursive(&path, faces, depth + 1);
-            continue;
+    DWRITE_PROVIDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = fonts_dwrite::DWriteFontProvider::new().ok();
         }
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-            continue;
+        let provider = slot.as_ref()?;
+        let weight = if bold {
+            fonts::WEIGHT_BOLD
+        } else {
+            fonts::WEIGHT_NORMAL
         };
-        if !ext.eq_ignore_ascii_case("ttf")
-            && !ext.eq_ignore_ascii_case("otf")
-            && !ext.eq_ignore_ascii_case("ttc")
-        {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        let count = ttf_parser::fonts_in_collection(&bytes).unwrap_or(1);
-        for face_idx in 0..count {
-            let Ok(face) = Face::parse(&bytes, face_idx) else {
-                continue;
-            };
-            let bold = face.is_bold();
-            let italic = face.is_italic();
-            for name in face.names() {
-                if matches!(
-                    name.name_id,
-                    name_id::FAMILY | name_id::TYPOGRAPHIC_FAMILY | name_id::FULL_NAME
-                ) && let Some(s) = name.to_string()
-                {
-                    let key = (s.trim().to_ascii_lowercase(), bold, italic);
-                    faces.entry(key).or_insert_with(|| (path.clone(), face_idx));
-                }
-            }
-        }
-    }
-}
-
-fn find_indexed_face(
-    idx: &SystemFontIndex,
-    fam_lower: &str,
-    bold: bool,
-    italic: bool,
-) -> Option<(PathBuf, u32)> {
-    let key = (fam_lower.to_owned(), bold, italic);
-    idx.faces
-        .get(&key)
-        .or_else(|| idx.faces.get(&(fam_lower.to_owned(), bold, false)))
-        .or_else(|| idx.faces.get(&(fam_lower.to_owned(), false, italic)))
-        .or_else(|| idx.faces.get(&(fam_lower.to_owned(), false, false)))
-        .cloned()
+        let spec = fonts::FontSpec::new(clean, weight, italic);
+        provider.matched_face(&spec)?.file
+    })
 }
 
 fn load_cached_path_uncontended(
@@ -213,18 +163,21 @@ fn read_font_within_dir(
 fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u8>>, u32)> {
     let clean = safe_font_family(family)?;
     let fam_lower = clean.to_ascii_lowercase();
+    let key = (fam_lower.clone(), bold, italic);
     let lock = SYSTEM_FONT_INDEX.get_or_init(|| Mutex::new(SystemFontIndex::default()));
 
     // Phase 1: fast in-memory lookup under brief lock; perform any disk I/O outside lock.
-    let (cached_hit, already_scanned) = {
+    {
         let guard = lock.lock().ok()?;
-        (
-            find_indexed_face(&guard, &fam_lower, bold, italic),
-            guard.scanned,
-        )
-    };
-    if let Some((path, face_idx)) = cached_hit {
-        return load_cached_path_uncontended(lock, path, face_idx);
+        if let Some(entry) = guard.faces.get(&key) {
+            return match entry.clone() {
+                Some((path, face_idx)) => {
+                    drop(guard);
+                    load_cached_path_uncontended(lock, path, face_idx)
+                }
+                None => None,
+            };
+        }
     }
 
     // Phase 2: uncontended candidate path probing (zero Mutex held during filesystem checks/reads).
@@ -236,7 +189,7 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
                 let arc = Arc::new(raw);
                 if let Ok(mut guard) = lock.lock() {
                     guard.loaded.insert(canon_p.clone(), Arc::clone(&arc));
-                    guard.faces.insert((fam_lower, bold, italic), (canon_p, 0));
+                    guard.faces.insert(key, Some((canon_p, 0)));
                 }
                 return Some((arc, 0));
             }
@@ -248,7 +201,7 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
                     let arc = Arc::new(raw);
                     if let Ok(mut guard) = lock.lock() {
                         guard.loaded.insert(canon_p.clone(), Arc::clone(&arc));
-                        guard.faces.insert((fam_lower, false, false), (canon_p, 0));
+                        guard.faces.insert(key, Some((canon_p, 0)));
                     }
                     return Some((arc, 0));
                 }
@@ -256,32 +209,88 @@ fn load_system_font(family: &str, bold: bool, italic: bool) -> Option<(Arc<Vec<u
         }
     }
 
-    // Phase 3: run fallback directory index walk completely outside `SYSTEM_FONT_INDEX` Mutex.
-    if !already_scanned
-        && FONT_SCAN_IN_PROGRESS
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+    // Phase 3: DirectWrite targeted lookup (Windows) — zero recursive directory/byte scan.
+    #[cfg(windows)]
+    if let Some((path, face_idx)) = resolve_via_directwrite(clean, bold, italic)
+        && path.is_file()
+        && let Some((arc, idx)) = load_cached_path_uncontended(lock, path.clone(), face_idx)
     {
-        let _scan_guard = ScanFlagGuard;
-        let mut discovered = HashMap::new();
-        for dir in &dirs {
-            index_font_dir_recursive(dir, &mut discovered, 0);
+        if let Ok(mut guard) = lock.lock() {
+            guard.faces.insert(key, Some((path, face_idx)));
         }
-        let hit = if let Ok(mut guard) = lock.lock() {
-            guard.scanned = true;
-            for (k, v) in discovered {
-                guard.faces.entry(k).or_insert(v);
-            }
-            find_indexed_face(&guard, &fam_lower, bold, italic)
-        } else {
-            None
-        };
-        if let Some((path, face_idx)) = hit {
-            return load_cached_path_uncontended(lock, path, face_idx);
+        return Some((arc, idx));
+    }
+
+    if let Ok(mut guard) = lock.lock() {
+        guard.faces.insert(key, None);
+    }
+    None
+}
+
+type LazyFontCache = Mutex<HashMap<(String, bool, bool), Option<Arc<Vec<u8>>>>>;
+
+#[derive(Clone)]
+struct YutilsFontStore {
+    custom_fonts: Arc<HashMap<String, Vec<u8>>>,
+    font_loader: Option<crate::FontBytesLoader>,
+    loader_cache: Arc<LazyFontCache>,
+}
+
+impl YutilsFontStore {
+    fn new(
+        custom_fonts: Arc<HashMap<String, Vec<u8>>>,
+        font_loader: Option<crate::FontBytesLoader>,
+    ) -> Self {
+        Self {
+            custom_fonts,
+            font_loader,
+            loader_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    None
+    fn resolve_lazy_font(&self, family: &str, bold: bool, italic: bool) -> Option<Arc<Vec<u8>>> {
+        let loader = self.font_loader.as_ref()?;
+        let fam_lower = family.trim().trim_start_matches('@').to_ascii_lowercase();
+        if fam_lower.is_empty() {
+            return None;
+        }
+        let key = (fam_lower.clone(), bold, italic);
+        if let Ok(guard) = self.loader_cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return hit.clone();
+        }
+        let fetched_bytes = loader(&fam_lower, bold, italic);
+        if let Ok(mut guard) = self.loader_cache.lock() {
+            guard.insert(key, fetched_bytes.clone());
+        }
+        fetched_bytes
+    }
+
+    fn with_face<R>(
+        &self,
+        font_name: &str,
+        bold: bool,
+        italic: bool,
+        f: impl FnOnce(&Face<'_>) -> R,
+    ) -> Option<R> {
+        if let Some(bytes) = find_custom_font(&self.custom_fonts, font_name, bold, italic)
+            && let Ok(face) = Face::parse(bytes, 0)
+        {
+            return Some(f(&face));
+        }
+        if let Some(arc) = self.resolve_lazy_font(font_name, bold, italic)
+            && let Ok(face) = Face::parse(&arc, 0)
+        {
+            return Some(f(&face));
+        }
+        if let Some((bytes, face_idx)) = load_system_font(font_name, bold, italic)
+            && let Ok(face) = Face::parse(&bytes, face_idx)
+        {
+            return Some(f(&face));
+        }
+        None
+    }
 }
 
 fn find_custom_font<'a>(
@@ -489,7 +498,17 @@ struct FontSpec {
     spacing: f64,
 }
 
-fn text_to_shape_with_face(face: &Face<'_>, text: &str, spec: FontSpec) -> String {
+fn text_to_shape_with_face(
+    face: &Face<'_>,
+    text: &str,
+    spec: FontSpec,
+) -> Result<String, mlua::Error> {
+    if text.len() > MAX_TEXT_SHAPE_BYTES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Yutils text_to_shape input ({} bytes) exceeds limit {MAX_TEXT_SHAPE_BYTES}",
+            text.len()
+        )));
+    }
     let size = spec.size.max(1.0);
     let scale_x = spec.xscale / 100.0;
     let scale_y = spec.yscale / 100.0;
@@ -518,7 +537,7 @@ fn text_to_shape_with_face(face: &Face<'_>, text: &str, spec: FontSpec) -> Strin
         size / f64::from(face.units_per_em().max(1))
     };
 
-    let mut out = String::with_capacity(text.len() * 64);
+    let mut out = String::with_capacity(text.len().saturating_mul(64).min(1024 * 1024));
     let mut cursor_x = 0.0;
     for ch in text.chars() {
         let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
@@ -554,12 +573,18 @@ fn text_to_shape_with_face(face: &Face<'_>, text: &str, spec: FontSpec) -> Strin
             append_rect(&mut out, 0.0, y0, total_w, y0 + thick);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Clean geometric vector outline fallback used only when the requested font is absent on disk
 /// (e.g., synthetic test font names in headless CI).
-fn text_to_shape_fallback(text: &str, spec: FontSpec) -> String {
+fn text_to_shape_fallback(text: &str, spec: FontSpec) -> Result<String, mlua::Error> {
+    if text.len() > MAX_TEXT_SHAPE_BYTES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Yutils text_to_shape input ({} bytes) exceeds limit {MAX_TEXT_SHAPE_BYTES}",
+            text.len()
+        )));
+    }
     let size = spec.size.max(1.0);
     let scale_x = spec.xscale / 100.0;
     let scale_y = spec.yscale / 100.0;
@@ -568,7 +593,7 @@ fn text_to_shape_fallback(text: &str, spec: FontSpec) -> String {
     let top = size * 0.14 * scale_y;
     let bot = size * 0.84 * scale_y;
 
-    let mut out = String::with_capacity(text.len() * 64);
+    let mut out = String::with_capacity(text.len().saturating_mul(64).min(1024 * 1024));
     let mut cursor_x = 0.0;
     for ch in text.chars() {
         if !ch.is_whitespace() {
@@ -618,27 +643,28 @@ fn text_to_shape_fallback(text: &str, spec: FontSpec) -> String {
             append_rect(&mut out, 0.0, y0, total_w, y0 + thick);
         }
     }
-    out
+    Ok(out)
 }
 
 fn generate_text_shape(
-    custom_fonts: &HashMap<String, Vec<u8>>,
+    fonts: &YutilsFontStore,
     font_name: &str,
     text: &str,
     spec: FontSpec,
-) -> String {
+) -> Result<String, mlua::Error> {
+    if text.len() > MAX_TEXT_SHAPE_BYTES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Yutils text_to_shape input ({} bytes) exceeds limit {MAX_TEXT_SHAPE_BYTES}",
+            text.len()
+        )));
+    }
     if text.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
-    if let Some(bytes) = find_custom_font(custom_fonts, font_name, spec.bold, spec.italic)
-        && let Ok(face) = Face::parse(bytes, 0)
-    {
-        return text_to_shape_with_face(&face, text, spec);
-    }
-    if let Some((bytes, face_idx)) = load_system_font(font_name, spec.bold, spec.italic)
-        && let Ok(face) = Face::parse(&bytes, face_idx)
-    {
-        return text_to_shape_with_face(&face, text, spec);
+    if let Some(res) = fonts.with_face(font_name, spec.bold, spec.italic, |face| {
+        text_to_shape_with_face(face, text, spec)
+    }) {
+        return res;
     }
     text_to_shape_fallback(text, spec)
 }
@@ -783,7 +809,7 @@ fn parse_shape_cmds(shape: &str) -> Vec<ShapeCmd> {
 }
 
 fn format_cmds(cmds: &[ShapeCmd]) -> String {
-    let mut out = String::with_capacity(cmds.len() * 16);
+    let mut out = String::with_capacity(cmds.len().saturating_mul(16).min(16 * 1024 * 1024));
     let mut prev_cmd = 0u8;
     for cmd in cmds {
         match *cmd {
@@ -866,6 +892,7 @@ fn shape_bounding(shape: &str) -> Option<(f64, f64, f64, f64)> {
     x0.is_finite().then_some((x0, y0, x1, y1))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flatten_cubic_into(
     p0: (f64, f64),
     p1: (f64, f64),
@@ -873,8 +900,9 @@ fn flatten_cubic_into(
     p3: (f64, f64),
     tol_sq: f64,
     depth: u8,
+    max_vertices: usize,
     out: &mut Vec<ShapeCmd>,
-) {
+) -> Result<(), mlua::Error> {
     let dx = p3.0 - p0.0;
     let dy = p3.1 - p0.1;
     let len_sq = dx * dx + dy * dy;
@@ -892,8 +920,13 @@ fn flatten_cubic_into(
     };
 
     if depth >= 10 || (d1_sq <= tol_sq && d2_sq <= tol_sq) {
+        if out.len() >= max_vertices {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Yutils shape vertex limit exceeded ({max_vertices})"
+            )));
+        }
         out.push(ShapeCmd::Line(p3.0, p3.1));
-        return;
+        return Ok(());
     }
 
     let m01 = (f64::midpoint(p0.0, p1.0), f64::midpoint(p0.1, p1.1));
@@ -903,37 +936,69 @@ fn flatten_cubic_into(
     let q123 = (f64::midpoint(m12.0, m23.0), f64::midpoint(m12.1, m23.1));
     let mid = (f64::midpoint(q012.0, q123.0), f64::midpoint(q012.1, q123.1));
 
-    flatten_cubic_into(p0, m01, q012, mid, tol_sq, depth + 1, out);
-    flatten_cubic_into(mid, q123, m23, p3, tol_sq, depth + 1, out);
+    flatten_cubic_into(p0, m01, q012, mid, tol_sq, depth + 1, max_vertices, out)?;
+    flatten_cubic_into(mid, q123, m23, p3, tol_sq, depth + 1, max_vertices, out)
 }
 
-fn flatten_cmds(cmds: &[ShapeCmd], tolerance: f64) -> Vec<ShapeCmd> {
-    let tol_sq = tolerance.max(0.05).powi(2);
-    let mut out = Vec::with_capacity(cmds.len() * 2);
+fn flatten_cmds(
+    cmds: &[ShapeCmd],
+    tolerance: f64,
+    max_vertices: usize,
+) -> Result<Vec<ShapeCmd>, mlua::Error> {
+    if cmds.len() > max_vertices {
+        return Err(mlua::Error::RuntimeError(format!(
+            "Yutils shape vertex limit exceeded ({max_vertices})"
+        )));
+    }
+    let tol_sq = if tolerance.is_finite() {
+        tolerance.max(0.05).powi(2)
+    } else {
+        0.25
+    };
+    let mut out = Vec::with_capacity(cmds.len().saturating_mul(2).min(max_vertices));
     let mut cur = (0.0, 0.0);
     for &cmd in cmds {
         match cmd {
             ShapeCmd::Move(x, y) => {
+                if out.len() >= max_vertices {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Yutils shape vertex limit exceeded ({max_vertices})"
+                    )));
+                }
                 cur = (x, y);
                 out.push(ShapeCmd::Move(x, y));
             }
             ShapeCmd::Line(x, y) => {
+                if out.len() >= max_vertices {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "Yutils shape vertex limit exceeded ({max_vertices})"
+                    )));
+                }
                 cur = (x, y);
                 out.push(ShapeCmd::Line(x, y));
             }
             ShapeCmd::Bezier(x1, y1, x2, y2, x3, y3) => {
-                flatten_cubic_into(cur, (x1, y1), (x2, y2), (x3, y3), tol_sq, 0, &mut out);
+                flatten_cubic_into(
+                    cur,
+                    (x1, y1),
+                    (x2, y2),
+                    (x3, y3),
+                    tol_sq,
+                    0,
+                    max_vertices,
+                    &mut out,
+                )?;
                 cur = (x3, y3);
             }
         }
     }
-    out
+    Ok(out)
 }
 
 const MAX_SPLIT_VERTICES: usize = 1_000_000;
 
 fn split_shape(shape: &str, max_len: f64) -> Result<String, mlua::Error> {
-    let cmds = flatten_cmds(&parse_shape_cmds(shape), 0.5);
+    let cmds = flatten_cmds(&parse_shape_cmds(shape), 0.5, MAX_SHAPE_VERTICES)?;
     if cmds.len() > MAX_SPLIT_VERTICES {
         return Err(mlua::Error::RuntimeError(format!(
             "Yutils.shape.split: vertex limit exceeded ({MAX_SPLIT_VERTICES})"
@@ -1015,8 +1080,14 @@ fn split_shape(shape: &str, max_len: f64) -> Result<String, mlua::Error> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn shape_to_outline(shape: &str, wx: f64, wy: f64, mode: &str) -> String {
-    let flat = flatten_cmds(&parse_shape_cmds(shape), 0.5);
+fn shape_to_outline(
+    shape: &str,
+    wx: f64,
+    wy: f64,
+    mode: &str,
+    max_vertices: usize,
+) -> Result<String, mlua::Error> {
+    let flat = flatten_cmds(&parse_shape_cmds(shape), 0.5, max_vertices)?;
     let mut contours: Vec<Vec<(f64, f64)>> = Vec::new();
     for cmd in flat {
         match cmd {
@@ -1056,6 +1127,12 @@ fn shape_to_outline(shape: &str, wx: f64, wy: f64, mode: &str) -> String {
             pts.pop();
         }
         let n = pts.len();
+        let added = if n <= 2 { 4 } else { n.saturating_mul(2) };
+        if out.len().saturating_add(added) > max_vertices {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Yutils shape.to_outline vertex limit exceeded ({max_vertices})"
+            )));
+        }
         if n == 1 {
             let (x, y) = pts[0];
             out.push(ShapeCmd::Move(x - wx, y - wy));
@@ -1144,7 +1221,7 @@ fn shape_to_outline(shape: &str, wx: f64, wy: f64, mode: &str) -> String {
             }
         }
     }
-    format_cmds(&out)
+    Ok(format_cmds(&out))
 }
 
 fn parse_bool_or_num(val: &Value) -> bool {
@@ -1560,15 +1637,16 @@ end
 pub(crate) fn install_yutils(
     lua: &Lua,
     custom_fonts: &Arc<HashMap<String, Vec<u8>>>,
+    font_loader: Option<&crate::FontBytesLoader>,
 ) -> Result<Table, mlua::Error> {
     let globals = lua.globals();
     let yutils_tbl = lua.create_table_with_capacity(0, 6)?;
     let shape_tbl = lua.create_table_with_capacity(0, 10)?;
     let decode_tbl = lua.create_table_with_capacity(0, 2)?;
 
-    let custom_arc = Arc::clone(custom_fonts);
+    let font_store = YutilsFontStore::new(Arc::clone(custom_fonts), font_loader.cloned());
 
-    let custom_for_text = Arc::clone(&custom_arc);
+    let store_for_text = font_store.clone();
     let shape_text = lua.create_function(
         move |_,
               (
@@ -1605,12 +1683,7 @@ pub(crate) fn install_yutils(
                 yscale,
                 spacing,
             );
-            Ok(generate_text_shape(
-                &custom_for_text,
-                &font_name,
-                &text,
-                spec,
-            ))
+            generate_text_shape(&store_for_text, &font_name, &text, spec)
         },
     )?;
 
@@ -1690,7 +1763,11 @@ pub(crate) fn install_yutils(
     )?;
 
     let shape_flatten = lua.create_function(|_, (shape, tolerance): (String, Option<f64>)| {
-        let cmds = flatten_cmds(&parse_shape_cmds(&shape), tolerance.unwrap_or(0.5));
+        let cmds = flatten_cmds(
+            &parse_shape_cmds(&shape),
+            tolerance.unwrap_or(0.5),
+            MAX_SHAPE_VERTICES,
+        )?;
         Ok(format_cmds(&cmds))
     })?;
 
@@ -1740,7 +1817,7 @@ pub(crate) fn install_yutils(
         |_, (shape, width_xy, width_y, mode): (String, f64, Option<f64>, Option<String>)| {
             let wy = width_y.unwrap_or(width_xy);
             let mode_str = mode.as_deref().unwrap_or("round");
-            Ok(shape_to_outline(&shape, width_xy, wy, mode_str))
+            shape_to_outline(&shape, width_xy, wy, mode_str, MAX_SHAPE_VERTICES)
         },
     )?;
 
@@ -1754,7 +1831,7 @@ pub(crate) fn install_yutils(
     shape_tbl.raw_set("split", shape_split)?;
     shape_tbl.raw_set("to_outline", shape_to_outline)?;
 
-    let custom_for_decode = Arc::clone(&custom_arc);
+    let store_for_decode = font_store;
     let decode_create_font = lua.create_function(
         move |lua,
               (font_arg, bold, italic, underline, strikeout, size, xscale, yscale, spacing): (
@@ -1781,40 +1858,30 @@ pub(crate) fn install_yutils(
             );
             let font_tbl = lua.create_table_with_capacity(0, 3)?;
             let fn_name_shape = font_name.clone();
-            let custom_shape = Arc::clone(&custom_for_decode);
+            let store_shape = store_for_decode.clone();
             let to_shape = lua.create_function(move |_, text: String| {
-                Ok(generate_text_shape(
-                    &custom_shape,
-                    &fn_name_shape,
-                    &text,
-                    spec,
-                ))
+                generate_text_shape(&store_shape, &fn_name_shape, &text, spec)
             })?;
             let fn_name_ext = font_name;
-            let custom_ext = Arc::clone(&custom_for_decode);
+            let store_ext = store_for_decode.clone();
             let text_extents = lua.create_function(move |_, text: String| {
-                let (w, h, d, el) = if let Some(bytes) =
-                    find_custom_font(&custom_ext, &fn_name_ext, spec.bold, spec.italic)
-                    && let Ok(face) = Face::parse(bytes, 0)
-                {
-                    measure_with_face(&face, &text, spec)
-                } else if let Some((bytes, idx)) =
-                    load_system_font(&fn_name_ext, spec.bold, spec.italic)
-                    && let Ok(face) = Face::parse(&bytes, idx)
-                {
-                    measure_with_face(&face, &text, spec)
-                } else {
-                    let s = spec.size.max(1.0);
-                    let sx = spec.xscale / 100.0;
-                    let sy = spec.yscale / 100.0;
-                    let n = text.chars().count() as f64;
-                    (
-                        (n * s * 0.58 + n * spec.spacing) * sx,
-                        s * sy,
-                        s * sy * 0.2,
-                        0.0,
-                    )
-                };
+                let (w, h, d, el) = store_ext
+                    .with_face(&fn_name_ext, spec.bold, spec.italic, |face| {
+                        measure_with_face(face, &text, spec)
+                    })
+                    .unwrap_or_else(|| {
+                        let s = spec.size.max(1.0);
+                        let sx = spec.xscale / 100.0;
+                        let sy = spec.yscale / 100.0;
+                        #[allow(clippy::cast_precision_loss)]
+                        let n = text.chars().count() as f64;
+                        (
+                            (n * s * 0.58 + n * spec.spacing) * sx,
+                            s * sy,
+                            s * sy * 0.2,
+                            0.0,
+                        )
+                    });
                 Ok((w, h, d, el))
             })?;
             font_tbl.raw_set("text_to_shape", to_shape)?;
@@ -1830,7 +1897,9 @@ pub(crate) fn install_yutils(
     globals.raw_set("Yutils", yutils_tbl.clone())?;
     globals.raw_set("yutils", yutils_tbl.clone())?;
 
-    lua.load(PURE_LUA_YUTILS_HELPERS).exec()?;
+    lua.load(PURE_LUA_YUTILS_HELPERS)
+        .set_mode(ChunkMode::Text)
+        .exec()?;
     Ok(yutils_tbl)
 }
 

@@ -1322,3 +1322,217 @@ fn w14_basesyl_char_furi_keeptags_hash_and_dollar_ci_cn() {
     assert_eq!(vfx[0].text(), "99:88|1:2-a");
     assert_eq!(vfx[1].text(), "99:88|2:2-b");
 }
+
+#[test]
+fn w14_p0_13_14_15_and_p1_37_38_sandbox_yutils_frames_and_getfenv() {
+    // 1) P0 #13 & #14: `newproxy` and `coroutine` are nil; coroutine.wrap infinite loop and pcall loop abort cleanly.
+    let sandbox_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,assert(newproxy == nil and coroutine == nil)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text_stripped!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (_, s_rep) = run_ass(&sandbox_ass);
+    assert_eq!(s_rep.processed_karaoke_lines, 1);
+
+    let coroutine_dos_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,coroutine.wrap(function() while true do end end)()\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut co_script = parse_ass(&coroutine_dos_ass).value;
+    let engine_short = KaraTemplater::new(EngineConfig {
+        max_instructions: 50_000,
+        ..EngineConfig::default()
+    });
+    let err_co = engine_short
+        .apply(&mut co_script, &MonoExtents)
+        .expect_err("coroutine.wrap must error cleanly");
+    assert!(matches!(err_co, KaraError::LuaError { .. }), "{err_co:?}");
+
+    let pcall_dos_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,while true do pcall(function() while true do end end) end\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut pcall_script = parse_ass(&pcall_dos_ass).value;
+    let err_pcall = engine_short
+        .apply(&mut pcall_script, &MonoExtents)
+        .expect_err("pcall infinite loop must abort cleanly");
+    assert!(
+        matches!(err_pcall, KaraError::LuaError { .. }),
+        "{err_pcall:?}"
+    );
+
+    // 2) P0 #15: Yutils oversized text_to_shape & high-subdivision cubic flatten/split/to_outline return clean Err.
+    let big_text_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!Yutils.shape.text(string.rep(\"a\", 65 * 1024), \"MissingFont\")!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut bt_script = parse_ass(&big_text_ass).value;
+    let err_bt = KaraTemplater::new(EngineConfig::default())
+        .apply(&mut bt_script, &MonoExtents)
+        .expect_err("oversized text_to_shape must return LuaError");
+    assert!(matches!(err_bt, KaraError::LuaError { .. }), "{err_bt:?}");
+
+    let font_big_text_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,local f = Yutils.decode.create_font(\"MissingFont\", false, false, false, false, 40); f.text_to_shape(string.rep(\"b\", 65 * 1024))\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut fbt_script = parse_ass(&font_big_text_ass).value;
+    let err_font_shape = KaraTemplater::new(EngineConfig::default())
+        .apply(&mut fbt_script, &MonoExtents)
+        .expect_err("font.text_to_shape oversized input must return LuaError");
+    assert!(
+        matches!(err_font_shape, KaraError::LuaError { .. }),
+        "{err_font_shape:?}"
+    );
+
+    for shape_fn in ["flatten", "split", "to_outline"] {
+        let arg = if shape_fn == "split" {
+            ", 1"
+        } else if shape_fn == "to_outline" {
+            ", 2"
+        } else {
+            ""
+        };
+        let cubic_ass = format!(
+            "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,local s = \"m 0 0 \" .. string.rep(\"b 0 1e7 1e7 1e7 1e7 0 l 0 0 \", 2000); Yutils.shape.{shape_fn}(s{arg})\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+            base_header()
+        );
+        let mut cubic_script = parse_ass(&cubic_ass).value;
+        let err_c = KaraTemplater::new(EngineConfig::default())
+            .apply(&mut cubic_script, &MonoExtents)
+            .expect_err("high-subdivision cubic must hit vertex limit cleanly");
+        assert!(
+            matches!(err_c, KaraError::LuaError { .. }),
+            "{shape_fn}: {err_c:?}"
+        );
+    }
+
+    // 3) #37: utils.frames(0/0, 10, 1) and utils.frames(0, 1/0, 1) terminate immediately.
+    let frames_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,local c = 0; for _ in utils.frames(0/0, 10, 1) do c = c + 1 end; for _ in utils.frames(0, 1/0, 1) do c = c + 1 end; assert(c == 0)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text_stripped!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (_, f_rep) = run_ass(&frames_ass);
+    assert_eq!(f_rep.processed_karaoke_lines, 1);
+
+    // 4) #38: getfenv().retime and getfenv().j match between FAST and Lua fallback paths.
+    let getfenv_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,local orig_rt = retime; getfenv().retime = function(m, s, e) orig_rt(m, (s or 0) + 100, (e or 0) + 100); return \"\" end\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank loop 2,!retime(\"syl\",0,0)!!(getfenv().j == 1 and (function() getfenv().j = 2; return \"\" end)() or \"\")!!$start!-!$j!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (gf_script, gf_rep) = run_ass_both(&getfenv_ass);
+    assert_eq!(gf_rep.generated_fx_lines, 2);
+    let gf_fx = fx_lines(&gf_script);
+    assert_eq!(gf_fx[0].start().as_cs(), 110);
+    assert_eq!(gf_fx[0].text(), "1100-2a");
+}
+
+struct CountingExtents(std::cell::Cell<usize>);
+impl TextExtents for CountingExtents {
+    fn extents(&self, style: &ass_core::AssStyle, text: &str) -> karaskel::TextMetric {
+        self.0.set(self.0.get() + 1);
+        #[allow(clippy::cast_precision_loss)]
+        let width = (text.chars().count() as f64) * style.fontsize() * 0.5;
+        karaskel::TextMetric {
+            width,
+            height: style.fontsize(),
+            descent: style.fontsize() * 0.2,
+            ext_lead: 0.0,
+        }
+    }
+}
+
+#[test]
+fn w14_p1_36_39_40_41_interleaved_char_furi_alignment_lazy_font_loader_and_extents_cache() {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1) #36: `code char` + `template char` interleaves per character (`g_c = char.i`) and `code furi` + `template furi` interleaves per furigana.
+    let interleave_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code char,g_c = char.i\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char noblank,!g_c!:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code furi,g_f = furi.i\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template furi noblank,!g_f!>\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}abc|xy\n",
+        base_header()
+    );
+    let (il_script, il_rep) = run_ass_both(&interleave_ass);
+    assert_eq!(il_rep.generated_fx_lines, 4);
+    let il_fx = fx_lines(&il_script);
+    assert_eq!(il_fx[0].text(), "1:a");
+    assert_eq!(il_fx[1].text(), "2:b");
+    assert_eq!(il_fx[2].text(), "3:c");
+    assert_eq!(il_fx[3].text(), "1>xy");
+
+    // 2) #39: `populate_furi_table` sets `syl.x`/`syl.y` and `furi.x`/`furi.y` matching `$x`/`$y` under `\an2` and `\an7`.
+    let furi_align_ass = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Bot,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: Top,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,7,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Bot,,0,0,0,template furi noblank,$x,$y|!math.floor(syl.x+0.5)!,!math.floor(syl.y+0.5)!|!math.floor(furi.x+0.5)!,!math.floor(furi.y+0.5)!:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Top,,0,0,0,template furi noblank,$x,$y|!math.floor(syl.x+0.5)!,!math.floor(syl.y+0.5)!|!math.floor(furi.x+0.5)!,!math.floor(furi.y+0.5)!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Bot,,0,0,0,karaoke,{\\k50}漢|か\n\
+         Dialogue: 0,0:00:02.00,0:00:03.00,Top,,0,0,0,karaoke,{\\k50}漢|か\n";
+    let (fa_script, fa_rep) = run_ass_both(furi_align_ass);
+    assert_eq!(fa_rep.generated_fx_lines, 2);
+    let fa_fx = fx_lines(&fa_script);
+    for fx in &fa_fx {
+        let body = fx.text().split(':').next().expect("coords");
+        let parts: Vec<&str> = body.split('|').collect();
+        assert_eq!(parts[0], parts[1], "dollar vs syl mismatch: {body}");
+        assert_eq!(parts[0], parts[2], "dollar vs furi mismatch: {body}");
+    }
+
+    // 3) #40: lint_script skipped unless abort_on_lint_errors, lazy font_loader only fires when Yutils requests a font, and char TextExtents is cached per style.
+    let cache_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char noblank,{{\\pos($x,$y)}}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char noblank,{{\\pos($center,$middle)}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}aaaaaaaaaa\n",
+        base_header()
+    );
+    let loader_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let loader_calls_c = std::sync::Arc::clone(&loader_calls);
+    let engine = KaraTemplater::new(EngineConfig {
+        font_loader: Some(std::sync::Arc::new(move |_fam, _b, _i| {
+            loader_calls_c.fetch_add(1, Ordering::Relaxed);
+            None
+        })),
+        ..EngineConfig::default()
+    });
+    let mut cache_script = parse_ass(&cache_ass).value;
+    let counter = CountingExtents(Cell::new(0));
+    let cache_rep = engine.apply(&mut cache_script, &counter).expect("apply");
+    assert_eq!(cache_rep.lint_diagnostics.len(), 0);
+    assert_eq!(loader_calls.load(Ordering::Relaxed), 0);
+    // Without cache, 20 `template char` calls for 'a' would happen inside template loop; with cache, only karaskel line/syl calls + at most 1 char 'a' call!
+    let calls_with_cache = counter.0.get();
+    assert!(
+        calls_with_cache < 10,
+        "expected cached char extents < 10 calls, got {calls_with_cache}"
+    );
+
+    // 4) #41: unknown font triggers fallback cleanly without scanning C:\\Windows\\Fonts AND lazy loader fires on Yutils demand.
+    let yutils_miss_ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,local f = Yutils.decode.create_font(\"__W14UnknownMissingFont999__\", false, false, false, false, 40); local w, h = f.text_extents(\"hi\"); assert(w > 0 and h > 0)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,!syl.text_stripped!\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut miss_script = parse_ass(&yutils_miss_ass).value;
+    let rep_miss = engine
+        .apply(&mut miss_script, &MonoExtents)
+        .expect("yutils miss");
+    assert_eq!(rep_miss.processed_karaoke_lines, 1);
+    assert_eq!(loader_calls.load(Ordering::Relaxed), 1);
+}

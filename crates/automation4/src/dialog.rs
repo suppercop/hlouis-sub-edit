@@ -10,6 +10,7 @@ use crate::error::AutomationError;
 
 const MAX_DIALOG_CONTROLS: usize = 4_096;
 const MAX_DIALOG_ITEMS: usize = 16_384;
+const MAX_TOTAL_DIALOG_ITEMS: usize = 65_536;
 const MAX_DIALOG_BUTTONS: usize = 64;
 
 /// Aegisub Automation 4 dialog control class.
@@ -354,7 +355,10 @@ fn clamp_i32(v: i64) -> i32 {
     }
 }
 
-fn parse_control_items(ctrl_tbl: &Table) -> Result<Vec<String>, AutomationError> {
+fn parse_control_items(
+    ctrl_tbl: &Table,
+    total_items: &mut usize,
+) -> Result<Vec<String>, AutomationError> {
     let mut items = Vec::new();
     if let Ok(Value::Table(items_tbl)) = ctrl_tbl.get::<Value>("items") {
         let len = items_tbl.raw_len();
@@ -363,6 +367,12 @@ fn parse_control_items(ctrl_tbl: &Table) -> Result<Vec<String>, AutomationError>
                 "dialog dropdown item count {len} exceeds limit {MAX_DIALOG_ITEMS}"
             )));
         }
+        if total_items.saturating_add(len) > MAX_TOTAL_DIALOG_ITEMS {
+            return Err(AutomationError::InvalidDialogSpec(format!(
+                "total dialog items across controls exceeds limit {MAX_TOTAL_DIALOG_ITEMS}"
+            )));
+        }
+        *total_items += len;
         items.reserve(len.min(256));
         for idx in 1..=len {
             if let Ok(val) = items_tbl.raw_get::<Value>(idx) {
@@ -453,7 +463,11 @@ fn parse_control_value(
     }
 }
 
-fn parse_control(ctrl_tbl: &Table, fallback_y: i32) -> Result<LuaDialogControl, AutomationError> {
+fn parse_control(
+    ctrl_tbl: &Table,
+    fallback_y: i32,
+    total_items: &mut usize,
+) -> Result<LuaDialogControl, AutomationError> {
     let class_str = lua_opt_string(ctrl_tbl, "class")?.ok_or_else(|| {
         AutomationError::InvalidDialogSpec("control missing 'class' field".to_owned())
     })?;
@@ -466,7 +480,7 @@ fn parse_control(ctrl_tbl: &Table, fallback_y: i32) -> Result<LuaDialogControl, 
     let label = lua_opt_string(ctrl_tbl, "label")?.unwrap_or_default();
     let hint = lua_opt_string(ctrl_tbl, "hint")?;
 
-    let items = parse_control_items(ctrl_tbl)?;
+    let items = parse_control_items(ctrl_tbl, total_items)?;
     let min_int = lua_opt_i64(ctrl_tbl, "min")?;
     let max_int = lua_opt_i64(ctrl_tbl, "max")?;
     let min_float = lua_opt_f64(ctrl_tbl, "min")?;
@@ -516,6 +530,7 @@ pub(crate) fn parse_dialog_yield_args(
         )));
     }
     let mut controls = Vec::with_capacity(len.min(256));
+    let mut total_items = 0usize;
     for idx in 1..=len {
         let entry = cfg_tbl.raw_get::<Value>(idx)?;
         let Value::Table(ctrl_tbl) = entry else {
@@ -524,7 +539,7 @@ pub(crate) fn parse_dialog_yield_args(
             )));
         };
         let fallback_y = i32::try_from(idx.saturating_sub(1)).unwrap_or(i32::MAX);
-        controls.push(parse_control(&ctrl_tbl, fallback_y)?);
+        controls.push(parse_control(&ctrl_tbl, fallback_y, &mut total_items)?);
     }
 
     let mut role_by_label: HashMap<String, String> = HashMap::new();

@@ -1025,6 +1025,124 @@ pub fn handle_shift_enter(
     }
 }
 
+/// Pre-lowercased autocomplete candidate `(display, lowercase, frequency)` for caching in UI state.
+pub type CachedCandidate = (String, String, usize);
+
+/// Reusable scratch buffers for zero-allocation per-frame candidate ranking.
+#[derive(Debug, Clone, Default)]
+pub struct AutocompleteScratch {
+    query_lower: String,
+    scored: Vec<(u8, usize, usize)>,
+}
+
+fn finalize_candidate_list(counts: HashMap<&str, usize>) -> Vec<CachedCandidate> {
+    let mut items: Vec<CachedCandidate> = counts
+        .into_iter()
+        .map(|(name, freq)| (name.to_owned(), name.to_lowercase(), freq))
+        .collect();
+    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    items
+}
+
+/// Collects pre-lowercased style candidates `(display, lower, count)` sorted by descending frequency.
+#[must_use]
+pub fn collect_style_candidates(script: &ScriptFile) -> Vec<CachedCandidate> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for st in script.styles() {
+        counts.entry(st.name()).or_insert(1);
+    }
+    for ev in script.events() {
+        if !ev.style().is_empty() {
+            *counts.entry(ev.style()).or_insert(0) += 1;
+        }
+    }
+    finalize_candidate_list(counts)
+}
+
+/// Collects pre-lowercased actor (`Name`) candidates `(display, lower, count)` sorted by descending frequency.
+#[must_use]
+pub fn collect_actor_candidates(script: &ScriptFile) -> Vec<CachedCandidate> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for ev in script.events() {
+        if !ev.name().is_empty() {
+            *counts.entry(ev.name()).or_insert(0) += 1;
+        }
+    }
+    finalize_candidate_list(counts)
+}
+
+/// Collects pre-lowercased `Effect` candidates `(display, lower, count)` sorted by descending frequency.
+#[must_use]
+pub fn collect_effect_candidates(script: &ScriptFile) -> Vec<CachedCandidate> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for ev in script.events() {
+        if !ev.effect().is_empty() {
+            *counts.entry(ev.effect()).or_insert(0) += 1;
+        }
+    }
+    finalize_candidate_list(counts)
+}
+
+/// Ranks pre-collected [`CachedCandidate`] items into `out` reusing `scratch` (0 heap allocations once warmed).
+pub fn rank_cached_candidates_into<'a>(
+    cached: &'a [CachedCandidate],
+    query: &str,
+    limit: usize,
+    scratch: &mut AutocompleteScratch,
+    out: &mut Vec<&'a str>,
+) {
+    out.clear();
+    if limit == 0 || cached.is_empty() {
+        return;
+    }
+    if query.is_empty() {
+        out.extend(cached.iter().take(limit).map(|c| c.0.as_str()));
+        return;
+    }
+    scratch.query_lower.clear();
+    for ch in query.chars() {
+        for lc in ch.to_lowercase() {
+            scratch.query_lower.push(lc);
+        }
+    }
+    let q_lower = scratch.query_lower.as_str();
+    scratch.scored.clear();
+    for (idx, (_, lower, freq)) in cached.iter().enumerate() {
+        if lower == q_lower {
+            scratch.scored.push((0, *freq, idx));
+        } else if lower.starts_with(q_lower) {
+            scratch.scored.push((1, *freq, idx));
+        } else if lower.contains(q_lower) {
+            scratch.scored.push((2, *freq, idx));
+        }
+    }
+    scratch.scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| cached[a.2].0.cmp(&cached[b.2].0))
+    });
+    out.extend(
+        scratch
+            .scored
+            .iter()
+            .take(limit)
+            .map(|&(_, _, idx)| cached[idx].0.as_str()),
+    );
+}
+
+/// Convenience wrapper returning ranked owned candidate strings from a pre-collected cache.
+#[must_use]
+pub fn rank_cached_candidates(
+    cached: &[CachedCandidate],
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    let mut scratch = AutocompleteScratch::default();
+    let mut refs = Vec::new();
+    rank_cached_candidates_into(cached, query, limit, &mut scratch, &mut refs);
+    refs.into_iter().map(str::to_owned).collect()
+}
+
 /// Ranked, case-insensitive autocomplete candidates for style names in `script`.
 #[must_use]
 pub fn autocomplete_styles(script: &ScriptFile, query: &str, limit: usize) -> Vec<String> {
@@ -2562,5 +2680,46 @@ mod tests {
             std::slice::from_ref(&nd2),
         );
         assert_eq!(reset.text, r"{\rDefault}a");
+    }
+
+    #[test]
+    fn w14_p2_162_cached_candidates_match_uncached_without_per_frame_alloc() {
+        let raw = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+            Dialogue: 0,0:00:00.00,0:00:01.00,Default,Alice,0,0,0,fx1,hi\n\
+            Dialogue: 0,0:00:01.00,0:00:02.00,Default,Bob,0,0,0,fx2,hi\n\
+            Dialogue: 0,0:00:02.00,0:00:03.00,Alt,alice,0,0,0,fx1,hi\n\
+            Dialogue: 0,0:00:03.00,0:00:04.00,Default,Malice,0,0,0,scroll,hi\n";
+        let script = ass_core::parse_ass(raw).value;
+
+        let cached_actors = collect_actor_candidates(&script);
+        let cached_effects = collect_effect_candidates(&script);
+        let cached_styles = collect_style_candidates(&script);
+
+        assert_eq!(
+            rank_cached_candidates(&cached_actors, "ali", 10),
+            autocomplete_actors(&script, "ali", 10)
+        );
+        assert_eq!(
+            rank_cached_candidates(&cached_effects, "fx", 10),
+            autocomplete_effects(&script, "fx", 10)
+        );
+        assert_eq!(
+            rank_cached_candidates(&cached_styles, "", 10),
+            autocomplete_styles(&script, "", 10)
+        );
+
+        let mut scratch = AutocompleteScratch::default();
+        let mut out = Vec::with_capacity(16);
+        // Warm scratch & output buffers.
+        rank_cached_candidates_into(&cached_actors, "al", 10, &mut scratch, &mut out);
+        assert_eq!(out, vec!["Alice", "alice", "Malice"]);
+        let out_cap = out.capacity();
+        let lower_cap = scratch.query_lower.capacity();
+        let scored_cap = scratch.scored.capacity();
+        rank_cached_candidates_into(&cached_actors, "ali", 10, &mut scratch, &mut out);
+        assert_eq!(out, vec!["Alice", "alice", "Malice"]);
+        assert_eq!(out.capacity(), out_cap);
+        assert_eq!(scratch.query_lower.capacity(), lower_cap);
+        assert_eq!(scratch.scored.capacity(), scored_cap);
     }
 }

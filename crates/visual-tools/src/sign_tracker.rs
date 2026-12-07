@@ -1776,8 +1776,22 @@ pub(crate) fn parse_leading_scalar_tag(text: &str, tag_name: &str) -> Option<f64
     let body = &rest[..close];
     let (s, e) = find_last_tag_span(body, tag_name)?;
     let raw = &body[s + 1..e];
-    let val_str = raw.strip_prefix(tag_name)?.trim();
+    let val_str = if tag_name == "frz" {
+        raw.strip_prefix("frz").or_else(|| raw.strip_prefix("fr"))?
+    } else {
+        raw.strip_prefix(tag_name)?
+    }
+    .trim();
     val_str.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn finite_clamp_i32(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    v.clamp(-1_000_000.0, 1_000_000.0).round() as i32
 }
 
 pub(crate) fn parse_leading_pos_tag(text: &str) -> Option<Vec2> {
@@ -1824,29 +1838,30 @@ where
         scratch.clear();
         let prefix = if inverted { r"\iclip" } else { r"\clip" };
         if axis_aligned {
-            let min_x = tl.x.min(br.x).round();
-            let min_y = tl.y.min(br.y).round();
-            let max_x = tl.x.max(br.x).round();
-            let max_y = tl.y.max(br.y).round();
-            #[allow(clippy::cast_possible_truncation)]
+            let min_x = tl.x.min(br.x);
+            let min_y = tl.y.min(br.y);
+            let max_x = tl.x.max(br.x);
+            let max_y = tl.y.max(br.y);
             let _ = write!(
                 scratch,
                 "{prefix}({},{},{},{})",
-                min_x as i32, min_y as i32, max_x as i32, max_y as i32
+                finite_clamp_i32(min_x),
+                finite_clamp_i32(min_y),
+                finite_clamp_i32(max_x),
+                finite_clamp_i32(max_y)
             );
         } else {
-            #[allow(clippy::cast_possible_truncation)]
             let _ = write!(
                 scratch,
                 "{prefix}(m {} {} l {} {} {} {} {} {})",
-                tl.x.round() as i32,
-                tl.y.round() as i32,
-                tr.x.round() as i32,
-                tr.y.round() as i32,
-                br.x.round() as i32,
-                br.y.round() as i32,
-                bl.x.round() as i32,
-                bl.y.round() as i32,
+                finite_clamp_i32(tl.x),
+                finite_clamp_i32(tl.y),
+                finite_clamp_i32(tr.x),
+                finite_clamp_i32(tr.y),
+                finite_clamp_i32(br.x),
+                finite_clamp_i32(br.y),
+                finite_clamp_i32(bl.x),
+                finite_clamp_i32(bl.y),
             );
         }
         return upsert_leading_tag(text, "clip", scratch);
@@ -1908,7 +1923,6 @@ fn quad_expand(quad: [Vec2; 4], pad: f64) -> [Vec2; 4] {
     out
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn format_mask_line_text(quad: [Vec2; 4], blur: f32, rgb: [u8; 3]) -> String {
     format!(
         r"{{\an7\pos(0,0)\bord0\shad0\blur{:.2}\1c&H{:02X}{:02X}{:02X}&\p1}}m {} {} l {} {} {} {} {} {}",
@@ -1916,14 +1930,14 @@ fn format_mask_line_text(quad: [Vec2; 4], blur: f32, rgb: [u8; 3]) -> String {
         rgb[2],
         rgb[1],
         rgb[0],
-        quad[0].x.round() as i32,
-        quad[0].y.round() as i32,
-        quad[1].x.round() as i32,
-        quad[1].y.round() as i32,
-        quad[2].x.round() as i32,
-        quad[2].y.round() as i32,
-        quad[3].x.round() as i32,
-        quad[3].y.round() as i32,
+        finite_clamp_i32(quad[0].x),
+        finite_clamp_i32(quad[0].y),
+        finite_clamp_i32(quad[1].x),
+        finite_clamp_i32(quad[1].y),
+        finite_clamp_i32(quad[2].x),
+        finite_clamp_i32(quad[2].y),
+        finite_clamp_i32(quad[3].x),
+        finite_clamp_i32(quad[3].y),
     )
 }
 
@@ -1996,7 +2010,7 @@ struct PoseExportGeom {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_pose_tags_to_text(
+fn apply_pose_tags_to_text_into(
     base_text: &str,
     pose: &TrackedFramePose,
     anchor: &AnchorExportGeom,
@@ -2005,7 +2019,8 @@ fn apply_pose_tags_to_text(
     scratch: &mut String,
     tag_buf: &mut String,
     tmp_buf: &mut String,
-) -> String {
+    out_buf: &mut String,
+) {
     let anc_center = anchor.center;
     let cur_center = pose_geom.cur_center;
 
@@ -2028,22 +2043,38 @@ fn apply_pose_tags_to_text(
         )
     };
 
+    let base_pos = parse_leading_pos_tag(base_text);
+    let orig_scale_x = parse_leading_scalar_tag(base_text, "fscx").unwrap_or(100.0);
+    let orig_scale_y = parse_leading_scalar_tag(base_text, "fscy").unwrap_or(100.0);
+    let base_frz = parse_leading_scalar_tag(base_text, "frz").unwrap_or(0.0);
+
+    if let Some(tags) = pose_geom.persp_tags.as_ref() {
+        let mut composed = *tags;
+        composed.fscx *= orig_scale_x / 100.0;
+        composed.fscy *= orig_scale_y / 100.0;
+        composed.frz += base_frz;
+        if let Some(bp) = base_pos {
+            let mapped = map_script_pt(bp);
+            let dx = mapped.x - composed.pos.x;
+            let dy = mapped.y - composed.pos.y;
+            composed.pos = mapped;
+            composed.org.x += dx;
+            composed.org.y += dy;
+        }
+        if track_clip {
+            let clipped = transform_clip_tags_with(base_text, map_script_pt, scratch);
+            apply_perspective_tags_into(&clipped, &composed, tag_buf, tmp_buf, out_buf);
+        } else {
+            apply_perspective_tags_into(base_text, &composed, tag_buf, tmp_buf, out_buf);
+        }
+        return;
+    }
+
     let mut out = if track_clip {
         transform_clip_tags_with(base_text, map_script_pt, scratch)
     } else {
         base_text.to_owned()
     };
-
-    if let Some(tags) = pose_geom.persp_tags.as_ref() {
-        let mut applied = String::new();
-        apply_perspective_tags_into(&out, tags, tag_buf, tmp_buf, &mut applied);
-        return applied;
-    }
-
-    let base_pos = parse_leading_pos_tag(base_text);
-    let orig_scale_x = parse_leading_scalar_tag(base_text, "fscx").unwrap_or(100.0);
-    let orig_scale_y = parse_leading_scalar_tag(base_text, "fscy").unwrap_or(100.0);
-    let base_frz = parse_leading_scalar_tag(base_text, "frz").unwrap_or(0.0);
 
     let target_pos = base_pos.map_or(cur_center, map_script_pt);
     let _ = write!(
@@ -2084,7 +2115,8 @@ fn apply_pose_tags_to_text(
         );
         out = upsert_leading_tag(&out, "frz", scratch);
     }
-    out
+    out_buf.clear();
+    out_buf.push_str(&out);
 }
 
 fn resolve_mask_frame_style(
@@ -2161,6 +2193,7 @@ pub fn apply_sign_track_to_script(
     anchor_rgba: Option<(&[u8], u32, u32)>,
     export: &SignExportConfig,
 ) -> Result<(EditCommand, SignTrackExportReport), String> {
+    const MAX_EMITTED_EVENTS: usize = 500_000;
     if poses.is_empty() {
         return Err("no tracked poses provided".to_owned());
     }
@@ -2205,7 +2238,34 @@ pub fn apply_sign_track_to_script(
         .collect();
 
     let frame_times_sorted = frame_times_ms.windows(2).all(|w| w[0].0 <= w[1].0);
-    let mut emitted = Vec::with_capacity(poses.len() * source_events.len() * 2);
+    let active_poses = poses
+        .iter()
+        .filter(|p| match p.confidence {
+            FrameConfidence::Occluded => false,
+            FrameConfidence::Estimated(_) => export.include_estimated,
+            FrameConfidence::Tracked(_) => true,
+        })
+        .count();
+    let per_pair = if export.export_mask {
+        if mask_style.config.gradient && mask_style.top_rgb != mask_style.bottom_rgb {
+            2usize
+        } else {
+            1usize
+        }
+    } else {
+        0usize
+    } + usize::from(export.export_text);
+    let expected_emitted = active_poses
+        .checked_mul(source_events.len())
+        .and_then(|n| n.checked_mul(per_pair))
+        .filter(|&n| n <= MAX_EMITTED_EVENTS)
+        .ok_or_else(|| {
+            format!(
+                "sign tracker export ({active_poses} poses * {} rows * {per_pair}) exceeds maximum {MAX_EMITTED_EVENTS} events",
+                source_events.len()
+            )
+        })?;
+    let mut emitted = Vec::with_capacity(expected_emitted);
     let mut frames_tracked = 0usize;
     let mut frames_estimated = 0usize;
     let mut frames_occluded_skipped = 0usize;
@@ -2213,6 +2273,7 @@ pub fn apply_sign_track_to_script(
     let mut scratch = String::with_capacity(128);
     let mut tag_buf = String::with_capacity(128);
     let mut tmp_buf = String::with_capacity(128);
+    let mut out_buf = String::with_capacity(256);
 
     for pose in poses {
         match pose.confidence {
@@ -2266,7 +2327,7 @@ pub fn apply_sign_track_to_script(
             if export.export_text
                 && let Some(ref pg) = pose_geom
             {
-                let next_text = apply_pose_tags_to_text(
+                apply_pose_tags_to_text_into(
                     src_ev.text(),
                     pose,
                     &anchor_geom,
@@ -2275,11 +2336,12 @@ pub fn apply_sign_track_to_script(
                     &mut scratch,
                     &mut tag_buf,
                     &mut tmp_buf,
+                    &mut out_buf,
                 );
                 let mut ev = src_ev.clone_with_new_id();
                 ev.set_start(start);
                 ev.set_end(end);
-                ev.set_text(next_text);
+                ev.set_text(out_buf.clone());
                 emitted.push(ev);
             }
         }
@@ -2287,7 +2349,15 @@ pub fn apply_sign_track_to_script(
 
     let insert_base = rows[0];
     let lines_emitted = emitted.len();
-    let mut cmds = Vec::with_capacity(lines_emitted + 1);
+    let cmd_cap = lines_emitted
+        .checked_add(1)
+        .filter(|&n| n <= MAX_EMITTED_EVENTS + 1)
+        .ok_or_else(|| {
+            format!(
+                "sign tracker command count {lines_emitted} exceeds maximum {MAX_EMITTED_EVENTS}"
+            )
+        })?;
+    let mut cmds = Vec::with_capacity(cmd_cap);
     if export.export_text {
         cmds.push(EditCommand::DeleteEvents(source_events));
     }

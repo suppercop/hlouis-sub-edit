@@ -17,11 +17,15 @@ luajit = ["mlua/luajit"]
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+fonts = { path = "../fonts" }
 karaskel = { path = "../karaskel" }
 mlua = { version = "0.12", default-features = false, features = ["vendored"] }
 template-doctor = { path = "../template-doctor" }
 thiserror = "2.0"
 ttf-parser = "0.25.1"
+
+[target.'cfg(windows)'.dependencies]
+fonts-dwrite = { path = "../fonts-dwrite" }
 
 [dev-dependencies]
 criterion.workspace = true

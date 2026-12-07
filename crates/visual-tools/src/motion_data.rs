@@ -10,7 +10,8 @@ use std::ops::Bound;
 use ass_core::{AssEvent, EditCommand, ScriptFile};
 
 use crate::perspective::{
-    is_valid_perspective_quad, solve_perspective_quad, solve_planar_homography,
+    PerspectiveTags, PlanarHomography, apply_perspective_tags_into, is_valid_perspective_quad,
+    solve_perspective_quad, solve_planar_homography,
 };
 use crate::sign_tracker::{
     TrackedFramePose, frame_time_window_cs, parse_leading_pos_tag, parse_leading_scalar_tag,
@@ -257,11 +258,13 @@ fn parse_metadata_line(line: &str, acc: &mut ParseAccum) -> bool {
     if lower.starts_with("source width") {
         if let Ok(v) = raw_val.parse::<f64>()
             && v.is_finite()
-            && v > 0.0
         {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            {
-                acc.source_width = Some(v.round() as u32);
+            let rounded = v.round();
+            if (1.0..=65_536.0).contains(&rounded) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    acc.source_width = Some(rounded as u32);
+                }
             }
         }
         return true;
@@ -269,11 +272,13 @@ fn parse_metadata_line(line: &str, acc: &mut ParseAccum) -> bool {
     if lower.starts_with("source height") {
         if let Ok(v) = raw_val.parse::<f64>()
             && v.is_finite()
-            && v > 0.0
         {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            {
-                acc.source_height = Some(v.round() as u32);
+            let rounded = v.round();
+            if (1.0..=65_536.0).contains(&rounded) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    acc.source_height = Some(rounded as u32);
+                }
             }
         }
         return true;
@@ -673,6 +678,66 @@ pub fn export_after_effects_keyframe_data(
     out
 }
 
+#[inline]
+fn scale_motion_quad(q: [Vec2; 4], sx: f64, sy: f64) -> [Vec2; 4] {
+    [
+        Vec2::new(q[0].x * sx, q[0].y * sy),
+        Vec2::new(q[1].x * sx, q[1].y * sy),
+        Vec2::new(q[2].x * sx, q[2].y * sy),
+        Vec2::new(q[3].x * sx, q[3].y * sy),
+    ]
+}
+
+struct AnchorMotionPersp {
+    anc_h: Option<PlanarHomography>,
+    half_w: f64,
+    half_h: f64,
+}
+
+impl AnchorMotionPersp {
+    fn from_ref_kf(ref_kf: &MotionKeyframe, sx: f64, sy: f64) -> Option<Self> {
+        let ref_q_raw = ref_kf.corner_quad?;
+        let anc_q = scale_motion_quad(ref_q_raw, sx, sy);
+        let anc_w = f64::midpoint(
+            (anc_q[1].x - anc_q[0].x).hypot(anc_q[1].y - anc_q[0].y),
+            (anc_q[2].x - anc_q[3].x).hypot(anc_q[2].y - anc_q[3].y),
+        );
+        let anc_hh = f64::midpoint(
+            (anc_q[3].x - anc_q[0].x).hypot(anc_q[3].y - anc_q[0].y),
+            (anc_q[2].x - anc_q[1].x).hypot(anc_q[2].y - anc_q[1].y),
+        );
+        Some(Self {
+            anc_h: solve_planar_homography(anc_q, 1.0, 1.0),
+            half_w: (anc_w * 0.5).max(1.0),
+            half_h: (anc_hh * 0.5).max(1.0),
+        })
+    }
+}
+
+struct KfMotionPersp {
+    cur_h: Option<PlanarHomography>,
+    tags: PerspectiveTags,
+}
+
+impl KfMotionPersp {
+    fn from_kf(
+        kf: &MotionKeyframe,
+        anchor: &AnchorMotionPersp,
+        sx: f64,
+        sy: f64,
+        play_res_y: f64,
+    ) -> Option<Self> {
+        let cur_q = scale_motion_quad(kf.corner_quad?, sx, sy);
+        if !is_valid_perspective_quad(cur_q) {
+            return None;
+        }
+        let tags = solve_perspective_quad(cur_q, anchor.half_w, anchor.half_h, play_res_y)?;
+        let cur_h = solve_planar_homography(cur_q, 1.0, 1.0);
+        Some(Self { cur_h, tags })
+    }
+}
+
+#[cfg(test)]
 fn apply_motion_kf_to_text(
     base_text: &str,
     kf: &MotionKeyframe,
@@ -683,71 +748,88 @@ fn apply_motion_kf_to_text(
     scratch: &mut String,
 ) -> String {
     let (sx, sy) = scale;
-    let scale_quad = |q: [Vec2; 4]| -> [Vec2; 4] {
-        [
-            Vec2::new(q[0].x * sx, q[0].y * sy),
-            Vec2::new(q[1].x * sx, q[1].y * sy),
-            Vec2::new(q[2].x * sx, q[2].y * sy),
-            Vec2::new(q[3].x * sx, q[3].y * sy),
-        ]
-    };
+    let anchor_persp = opts
+        .apply_perspective
+        .then(|| AnchorMotionPersp::from_ref_kf(ref_kf, sx, sy))
+        .flatten();
+    let kf_persp = anchor_persp
+        .as_ref()
+        .and_then(|anc| KfMotionPersp::from_kf(kf, anc, sx, sy, play_res_y));
+    let mut tag_buf = String::new();
+    let mut tmp_buf = String::new();
+    let mut out_buf = String::new();
+    apply_motion_kf_to_text_into(
+        base_text,
+        kf,
+        ref_kf,
+        scale,
+        anchor_persp.as_ref(),
+        kf_persp.as_ref(),
+        opts,
+        scratch,
+        &mut tag_buf,
+        &mut tmp_buf,
+        &mut out_buf,
+    );
+    out_buf
+}
 
+#[allow(clippy::too_many_arguments)]
+fn apply_motion_kf_to_text_into(
+    base_text: &str,
+    kf: &MotionKeyframe,
+    ref_kf: &MotionKeyframe,
+    scale: (f64, f64),
+    anchor_persp: Option<&AnchorMotionPersp>,
+    kf_persp: Option<&KfMotionPersp>,
+    opts: &MotionApplyOptions,
+    scratch: &mut String,
+    tag_buf: &mut String,
+    tmp_buf: &mut String,
+    out_buf: &mut String,
+) {
+    let (sx, sy) = scale;
     if opts.apply_perspective
-        && let (Some(ref_q_raw), Some(cur_q_raw)) = (ref_kf.corner_quad, kf.corner_quad)
+        && let (Some(anchor), Some(cur)) = (anchor_persp, kf_persp)
     {
-        let anc_q = scale_quad(ref_q_raw);
-        let cur_q = scale_quad(cur_q_raw);
-        if is_valid_perspective_quad(cur_q) {
-            let anc_h = solve_planar_homography(anc_q, 1.0, 1.0);
-            let cur_h = solve_planar_homography(cur_q, 1.0, 1.0);
-            let text = if opts.track_clip_tags {
-                transform_clip_tags_with(
-                    base_text,
-                    |pt| {
-                        if let (Some(ah), Some(ch)) = (anc_h.as_ref(), cur_h.as_ref())
-                            && let Some(uv) = ah.unproject(pt.x, pt.y)
-                            && let Some(proj) = ch.project(uv.x, uv.y)
-                        {
-                            return proj;
-                        }
-                        pt
-                    },
-                    scratch,
-                )
-            } else {
-                base_text.to_owned()
-            };
-            let anc_w = f64::midpoint(
-                (anc_q[1].x - anc_q[0].x).hypot(anc_q[1].y - anc_q[0].y),
-                (anc_q[2].x - anc_q[3].x).hypot(anc_q[2].y - anc_q[3].y),
-            );
-            let anc_hh = f64::midpoint(
-                (anc_q[3].x - anc_q[0].x).hypot(anc_q[3].y - anc_q[0].y),
-                (anc_q[2].x - anc_q[1].x).hypot(anc_q[2].y - anc_q[1].y),
-            );
-            if let Some(tags) = solve_perspective_quad(
-                cur_q,
-                (anc_w * 0.5).max(1.0),
-                (anc_hh * 0.5).max(1.0),
-                play_res_y,
-            ) {
-                let mut tag_buf = String::new();
-                let mut tmp = String::new();
-                let mut applied = String::new();
-                crate::perspective::apply_perspective_tags_into(
-                    &text,
-                    &tags,
-                    &mut tag_buf,
-                    &mut tmp,
-                    &mut applied,
-                );
-                return applied;
+        let warp_pt = |pt: Vec2| -> Vec2 {
+            if let (Some(ah), Some(ch)) = (anchor.anc_h.as_ref(), cur.cur_h.as_ref())
+                && let Some(uv) = ah.unproject(pt.x, pt.y)
+                && let Some(proj) = ch.project(uv.x, uv.y)
+            {
+                return proj;
             }
-            return apply_affine_motion_tags(base_text, kf, ref_kf, sx, sy, opts, scratch);
+            pt
+        };
+        let mut composed = cur.tags;
+        if opts.relative_to_first_keyframe {
+            let horz_scale = parse_leading_scalar_tag(base_text, "fscx").unwrap_or(100.0);
+            let vert_scale = parse_leading_scalar_tag(base_text, "fscy").unwrap_or(100.0);
+            let orig_rz_deg = parse_leading_scalar_tag(base_text, "frz").unwrap_or(0.0);
+            composed.fscx *= horz_scale / 100.0;
+            composed.fscy *= vert_scale / 100.0;
+            composed.frz += orig_rz_deg;
+            if let Some(bp) = parse_leading_pos_tag(base_text) {
+                let mapped = warp_pt(bp);
+                let dx = mapped.x - composed.pos.x;
+                let dy = mapped.y - composed.pos.y;
+                composed.pos = mapped;
+                composed.org.x += dx;
+                composed.org.y += dy;
+            }
         }
+        if opts.track_clip_tags {
+            let clipped = transform_clip_tags_with(base_text, warp_pt, scratch);
+            apply_perspective_tags_into(&clipped, &composed, tag_buf, tmp_buf, out_buf);
+        } else {
+            apply_perspective_tags_into(base_text, &composed, tag_buf, tmp_buf, out_buf);
+        }
+        return;
     }
 
-    apply_affine_motion_tags(base_text, kf, ref_kf, sx, sy, opts, scratch)
+    let affine = apply_affine_motion_tags(base_text, kf, ref_kf, sx, sy, opts, scratch);
+    out_buf.clear();
+    out_buf.push_str(&affine);
 }
 
 fn apply_affine_motion_tags(
@@ -866,6 +948,7 @@ fn apply_affine_motion_tags(
 }
 
 /// Applies parsed [`ParsedMotionData`] keyframes onto `selected_rows` as one atomic [`EditCommand`].
+#[allow(clippy::too_many_lines)]
 pub fn apply_motion_data_to_script(
     script: &ScriptFile,
     selected_rows: &[usize],
@@ -873,6 +956,7 @@ pub fn apply_motion_data_to_script(
     frame_times_ms: &[(u32, i64, i64)],
     opts: &MotionApplyOptions,
 ) -> Result<(EditCommand, usize), String> {
+    const MAX_EMITTED_EVENTS: usize = 500_000;
     if data.keyframes.is_empty() {
         return Err("motion data contains no keyframes".to_owned());
     }
@@ -916,8 +1000,28 @@ pub fn apply_motion_data_to_script(
 
     let ref_kf = &data.keyframes[0];
     let frame_times_sorted = frame_times_ms.windows(2).all(|w| w[0].0 <= w[1].0);
-    let mut emitted = Vec::with_capacity(data.keyframes.len() * source_events.len());
+    let expected_emitted = data
+        .keyframes
+        .len()
+        .checked_mul(source_events.len())
+        .filter(|&n| n <= MAX_EMITTED_EVENTS)
+        .ok_or_else(|| {
+            format!(
+                "motion data emission ({} keyframes * {} rows) exceeds maximum {MAX_EMITTED_EVENTS} events",
+                data.keyframes.len(),
+                source_events.len()
+            )
+        })?;
+    let mut emitted = Vec::with_capacity(expected_emitted);
     let mut scratch = String::with_capacity(128);
+    let mut tag_buf = String::with_capacity(128);
+    let mut tmp_buf = String::with_capacity(128);
+    let mut out_buf = String::with_capacity(256);
+
+    let anchor_persp = opts
+        .apply_perspective
+        .then(|| AnchorMotionPersp::from_ref_kf(ref_kf, sx, sy))
+        .flatten();
 
     for kf in &data.keyframes {
         let (start, end) = frame_time_window_cs(
@@ -927,27 +1031,42 @@ pub fn apply_motion_data_to_script(
             frame_times_sorted,
             fallback_dur,
         );
+        let kf_persp = anchor_persp
+            .as_ref()
+            .and_then(|anc| KfMotionPersp::from_kf(kf, anc, sx, sy, play_res_y));
         for (_, src_ev) in &source_events {
-            let next_text = apply_motion_kf_to_text(
+            apply_motion_kf_to_text_into(
                 src_ev.text(),
                 kf,
                 ref_kf,
                 (sx, sy),
-                play_res_y,
+                anchor_persp.as_ref(),
+                kf_persp.as_ref(),
                 opts,
                 &mut scratch,
+                &mut tag_buf,
+                &mut tmp_buf,
+                &mut out_buf,
             );
             let mut ev = src_ev.clone_with_new_id();
             ev.set_start(start);
             ev.set_end(end);
-            ev.set_text(next_text);
+            ev.set_text(out_buf.clone());
             emitted.push(ev);
         }
     }
 
     let insert_base = rows[0];
     let emitted_count = emitted.len();
-    let mut cmds = Vec::with_capacity(emitted_count + 1);
+    let cmd_cap = emitted_count
+        .checked_add(1)
+        .filter(|&n| n <= MAX_EMITTED_EVENTS + 1)
+        .ok_or_else(|| {
+            format!(
+                "motion data command count {emitted_count} exceeds maximum {MAX_EMITTED_EVENTS}"
+            )
+        })?;
+    let mut cmds = Vec::with_capacity(cmd_cap);
     cmds.push(EditCommand::DeleteEvents(source_events));
     for (offset, ev) in emitted.into_iter().enumerate() {
         cmds.push(EditCommand::InsertEvent {
@@ -1083,5 +1202,74 @@ End of Keyframe Data\n";
         cmd.apply(&mut script).expect("apply");
         assert_eq!(script.events().next().expect("e0").start().as_cs(), 0);
         assert_eq!(script.events().next().expect("e0").end().as_cs(), 4);
+    }
+
+    #[test]
+    fn w14_p0_21_motion_data_rejects_oversized_emission_product_without_oom() {
+        let mut script = ass_core::ScriptFile::new_default();
+        let ev_sec = script.ensure_events_section_mut();
+        for _ in 0..501 {
+            ev_sec.push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::ZERO,
+                ass_core::AssTime::from_cs(100),
+                "Line",
+            ));
+        }
+        let rows: Vec<usize> = (0..501).collect();
+        let base_kf = MotionKeyframe {
+            frame: 0,
+            time_ms: 0,
+            position: Vec2::new(10.0, 20.0),
+            anchor: None,
+            scale_x: 100.0,
+            scale_y: 100.0,
+            rotation_z: 0.0,
+            rotation_x: 0.0,
+            rotation_y: 0.0,
+            opacity: None,
+            corner_quad: None,
+        };
+        let pdata = ParsedMotionData {
+            format: MotionDataFormat::AfterEffectsTransform,
+            units_per_second: 24.0,
+            source_width: None,
+            source_height: None,
+            keyframes: vec![base_kf; 1_001],
+        };
+        let err = apply_motion_data_to_script(
+            &script,
+            &rows,
+            &pdata,
+            &[],
+            &MotionApplyOptions::default(),
+        )
+        .expect_err("501 * 1001 > 500_000 must fail cleanly");
+        assert!(err.contains("500000"), "{err}");
+    }
+
+    #[test]
+    fn w14_p2_165_motion_data_rejects_huge_source_dimensions_and_avoids_move_overflow() {
+        let bad_ae = "\
+Adobe After Effects 6.0 Keyframe Data\n\
+\tSource Width\t1000000000000\n\
+\tSource Height\t0.1\n\
+Transform\tPosition\n\
+\tFrame\tX pixels\tY pixels\n\
+\t0\t100\t200\n\
+End of Keyframe Data\n";
+        let parsed = parse_motion_data(bad_ae, 24.0, 0, 0).expect("parse bad source dims");
+        assert_eq!(parsed.source_width, None);
+        assert_eq!(parsed.source_height, None);
+
+        let mv = crate::MoveTag {
+            p1: Vec2::new(0.0, 0.0),
+            p2: Vec2::new(100.0, 200.0),
+            t1: Some(i64::MIN),
+            t2: Some(i64::MAX),
+        };
+        let pos = crate::interpolate_move_pos(&mv, 0, 1000);
+        assert!(pos.x.is_finite() && pos.y.is_finite());
+        assert!((pos.x - 50.0).abs() < 1e-6);
+        assert!((pos.y - 100.0).abs() < 1e-6);
     }
 }

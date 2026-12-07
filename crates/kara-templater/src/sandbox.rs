@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ass_core::{AssEvent, AssStyle};
@@ -267,14 +267,14 @@ utils = {
     words = string.words,
     frames = function(starts, ends, step)
         if _type(starts) ~= "number" or _type(ends) ~= "number" or _type(step) ~= "number"
-            or step <= 0 or starts >= ends then
+            or not (step > 0) or not (starts < ends) or not ((ends - starts) < (1 / 0)) then
             return function() return nil end
         end
         local cur = starts
         local i = 0
         local n = _ceil((ends - starts) / step)
         return function()
-            if cur >= ends then
+            if not (cur < ends) then
                 return nil
             end
             i = i + 1
@@ -367,6 +367,7 @@ pub(crate) struct SandboxState {
     pub(crate) cancelled: Rc<Cell<bool>>,
     video: Option<VideoContext>,
     font_bytes: Arc<HashMap<String, Vec<u8>>>,
+    font_loader: Option<crate::FontBytesLoader>,
     aegisub_tbl: Rc<RefCell<Option<Table>>>,
     pending_text_extents: Rc<RefCell<Option<mlua::Function>>>,
     flags: Rc<LazyFlags>,
@@ -394,6 +395,7 @@ impl SandboxState {
 struct LazyLoaderCtx {
     video: Option<VideoContext>,
     font_bytes: Arc<HashMap<String, Vec<u8>>>,
+    font_loader: Option<crate::FontBytesLoader>,
     logs: Rc<RefCell<Vec<String>>>,
     cancelled: Rc<Cell<bool>>,
     aegisub_tbl: Rc<RefCell<Option<Table>>>,
@@ -845,7 +847,7 @@ fn ensure_yutils(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
     }
     ctx.flags.yutils.set(true);
     let _ = ensure_unicode(lua, ctx)?;
-    crate::yutils::install_yutils(lua, &ctx.font_bytes)
+    crate::yutils::install_yutils(lua, &ctx.font_bytes, ctx.font_loader.as_ref())
 }
 
 fn ensure_bit(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<Table> {
@@ -1130,6 +1132,8 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
         "load",
         "loadstring",
         "collectgarbage",
+        "newproxy",
+        "coroutine",
     ] {
         let _ = globals.raw_set(forbidden, Value::Nil);
     }
@@ -1141,6 +1145,7 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
             "loadlib",
             "loaders",
             "searchers",
+            "searchpath",
             "preload",
             "path",
             "cpath",
@@ -1224,15 +1229,46 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
     }
 
     let inst_counter = Arc::new(AtomicU64::new(0));
+    let aborted = Arc::new(AtomicBool::new(false));
     let start_time = Instant::now();
     let max_inst = config.max_instructions;
     let timeout = config.timeout;
 
-    lua.set_hook(
+    for fn_name in ["pcall", "xpcall"] {
+        if let Ok(Value::Function(orig)) = globals.raw_get::<Value>(fn_name) {
+            let aborted_c = Arc::clone(&aborted);
+            let wrapped = lua
+                .create_function(move |_, args: Variadic<Value>| {
+                    if aborted_c.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "`LuaJIT` sandbox limit exceeded (timeout or instruction budget)"
+                                .to_owned(),
+                        ));
+                    }
+                    let res = orig.call::<MultiValue>(MultiValue::from_iter(args));
+                    if aborted_c.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "`LuaJIT` sandbox limit exceeded (timeout or instruction budget)"
+                                .to_owned(),
+                        ));
+                    }
+                    res
+                })
+                .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+            let _ = globals.raw_set(fn_name, wrapped);
+        }
+    }
+
+    let hook_aborted = Arc::clone(&aborted);
+    lua.set_global_hook(
         HookTriggers::new().every_nth_instruction(10_000),
         move |_lua, _debug| {
             let count = inst_counter.fetch_add(10_000, Ordering::Relaxed) + 10_000;
-            if count > max_inst || start_time.elapsed() > timeout {
+            if hook_aborted.load(Ordering::Relaxed)
+                || count > max_inst
+                || start_time.elapsed() > timeout
+            {
+                hook_aborted.store(true, Ordering::Relaxed);
                 return Err(mlua::Error::RuntimeError(
                     "`LuaJIT` sandbox limit exceeded (timeout or instruction budget)".to_owned(),
                 ));
@@ -1255,6 +1291,7 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
             } else {
                 Arc::new(config.font_bytes.clone())
             },
+            font_loader: config.font_loader.clone(),
             aegisub_tbl: Rc::new(RefCell::new(None)),
             pending_text_extents: Rc::new(RefCell::new(None)),
             flags,
@@ -1446,6 +1483,7 @@ pub(crate) fn install_tenv_helpers(
     let lazy_ctx = LazyLoaderCtx {
         video: sb.video.clone(),
         font_bytes: Arc::clone(&sb.font_bytes),
+        font_loader: sb.font_loader.clone(),
         logs: Rc::clone(&sb.logs),
         cancelled: Rc::clone(&sb.cancelled),
         aegisub_tbl: Rc::clone(&sb.aegisub_tbl),
@@ -1992,8 +2030,8 @@ fn populate_furi_table(
     let _ = tbl.raw_set("bottom", furi.bottom);
     let _ = tbl.raw_set("width", furi.width);
     let _ = tbl.raw_set("height", furi.height);
-    let _ = tbl.raw_set("x", line.left + furi.center);
-    let _ = tbl.raw_set("y", furi.middle);
+    let _ = tbl.raw_set("x", crate::furi_x_coord(line, furi));
+    let _ = tbl.raw_set("y", crate::syl_y_coord(line, Some(furi)));
     let _ = tbl.raw_set("text", furi_text);
     let _ = tbl.raw_set("text_stripped", furi_text);
     let _ = tbl.raw_set("isfuri", true);

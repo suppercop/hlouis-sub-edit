@@ -242,6 +242,9 @@ pub fn decompose_homography_to_ass(
     let u = [h[0] - ox * h[6], h[3] - oy * h[6], screen_z * h[6]];
     let v = [h[1] - ox * h[7], h[4] - oy * h[7], screen_z * h[7]];
 
+    // Keep true oriented normal `u x v` (without forcing `nz >= 0`) so both CW and
+    // reflection/flipped quads decompose to strictly positive `fscx > 0` and `fscy > 0`
+    // via 3D `frx` / `fry` rotation (libass clamps negative `\fscy` to 0).
     let mut nx = u[1] * v[2] - u[2] * v[1];
     let mut ny = u[2] * v[0] - u[0] * v[2];
     let mut nz = u[0] * v[1] - u[1] * v[0];
@@ -252,11 +255,6 @@ pub fn decompose_homography_to_ass(
     nx /= nlen;
     ny /= nlen;
     nz /= nlen;
-    if nz < 0.0 {
-        nx = -nx;
-        ny = -ny;
-        nz = -nz;
-    }
 
     // Decompose n = Rx(frx) * Ry(fry) * (0, 0, 1).
     let yaw_y = nx.clamp(-1.0, 1.0).asin();
@@ -284,7 +282,7 @@ pub fn decompose_homography_to_ass(
     let (sin_roll, cos_roll) = roll_z.sin_cos();
     let shear_x = vx * cos_roll - vy * sin_roll;
     let sy = vx * sin_roll + vy * cos_roll;
-    if !sy.is_finite() || sy.abs() < 1e-6 {
+    if !sy.is_finite() || sy <= 1e-6 {
         return None;
     }
     let fax = shear_x / sx;
@@ -420,7 +418,7 @@ pub fn rotate_quad_around_center(start_quad: [Vec2; 4], delta_rad: f64) -> [Vec2
 }
 
 /// Applies all ASS override tags from `tags` (`\pos`, `\org`, `\frz`, `\fry`, `\frx`, `\fscx`,
-/// `\fscy`, `\fax`, `\fay`) into `out`, reusing `scratch` and `tag_buf` without allocating once warmed.
+/// `\fscy`, `\fax`, `\fay`) into `out` in a single linear pass, reusing `out` without extra scans.
 pub fn apply_perspective_tags_into(
     base_text: &str,
     tags: &PerspectiveTags,
@@ -428,52 +426,110 @@ pub fn apply_perspective_tags_into(
     scratch: &mut String,
     out: &mut String,
 ) {
+    let _ = (tag_buf, scratch);
     out.clear();
-    out.push_str(base_text);
-
-    let mut apply_one = |name: &str, alt: Option<&str>, formatted: &str| {
-        scratch.clear();
-        upsert_persp_tag_into(out, name, alt, formatted, scratch);
-        std::mem::swap(out, scratch);
+    out.reserve(base_text.len() + 128);
+    let prefix_len = if base_text.as_bytes().starts_with(b"{=") {
+        ass_core::extradata::event_extradata_prefix_len(base_text)
+    } else {
+        0
     };
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\pos({:.2},{:.2})", tags.pos.x, tags.pos.y);
-    apply_one("pos", Some("move"), tag_buf);
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\org({:.2},{:.2})", tags.org.x, tags.org.y);
-    apply_one("org", None, tag_buf);
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\frz{:.2}", tags.frz);
-    apply_one("frz", Some("fr"), tag_buf);
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\fry{:.2}", tags.fry);
-    apply_one("fry", None, tag_buf);
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\frx{:.2}", tags.frx);
-    apply_one("frx", None, tag_buf);
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\fscx{:.2}", tags.fscx);
-    apply_one("fscx", None, tag_buf);
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\fscy{:.2}", tags.fscy);
-    apply_one("fscy", None, tag_buf);
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\fax{:.4}", tags.fax);
-    apply_one("fax", None, tag_buf);
-
-    tag_buf.clear();
-    let _ = write!(tag_buf, r"\fay{:.4}", tags.fay);
-    apply_one("fay", None, tag_buf);
+    out.push_str(&base_text[..prefix_len]);
+    let rest = &base_text[prefix_len..];
+    let bytes = rest.as_bytes();
+    if bytes.first() == Some(&b'{')
+        && let Some(close) = bytes.iter().position(|&b| b == b'}')
+    {
+        let inner = &rest[1..close];
+        out.push('{');
+        copy_body_stripping_perspective_tags(inner, out);
+        write_all_perspective_tags(out, tags);
+        out.push_str(&rest[close..]);
+    } else {
+        out.push('{');
+        write_all_perspective_tags(out, tags);
+        out.push('}');
+        out.push_str(rest);
+    }
 }
 
+#[inline]
+fn write_all_perspective_tags(out: &mut String, tags: &PerspectiveTags) {
+    let _ = write!(
+        out,
+        r"\pos({:.2},{:.2})\org({:.2},{:.2})\frz{:.2}\fry{:.2}\frx{:.2}\fscx{:.2}\fscy{:.2}\fax{:.4}\fay{:.4}",
+        tags.pos.x,
+        tags.pos.y,
+        tags.org.x,
+        tags.org.y,
+        tags.frz,
+        tags.fry,
+        tags.frx,
+        tags.fscx,
+        tags.fscy,
+        tags.fax,
+        tags.fay,
+    );
+}
+
+#[inline]
+fn is_perspective_tag(seg: &str) -> bool {
+    matches_tag_name(seg, "pos")
+        || matches_tag_name(seg, "move")
+        || matches_tag_name(seg, "org")
+        || matches_tag_name(seg, "frz")
+        || matches_tag_name(seg, "fr")
+        || matches_tag_name(seg, "fry")
+        || matches_tag_name(seg, "frx")
+        || matches_tag_name(seg, "fscx")
+        || matches_tag_name(seg, "fscy")
+        || matches_tag_name(seg, "fax")
+        || matches_tag_name(seg, "fay")
+}
+
+fn copy_body_stripping_perspective_tags(inner: &str, out: &mut String) {
+    let ib = inner.as_bytes();
+    let mut i = 0usize;
+    let mut parens = 0usize;
+    let mut span_start = 0usize;
+    while i < ib.len() {
+        if ib[i] == b'\\' && parens == 0 {
+            if span_start < i {
+                out.push_str(&inner[span_start..i]);
+            }
+            let mut end = i + 1;
+            let mut local_p = 0usize;
+            while end < ib.len() {
+                if ib[end] == b'(' {
+                    local_p += 1;
+                } else if ib[end] == b')' {
+                    local_p = local_p.saturating_sub(1);
+                } else if ib[end] == b'\\' && local_p == 0 {
+                    break;
+                }
+                end += 1;
+            }
+            let seg = &inner[i + 1..end];
+            if !is_perspective_tag(seg) {
+                out.push_str(&inner[i..end]);
+            }
+            i = end;
+            span_start = i;
+        } else {
+            if ib[i] == b'(' {
+                parens += 1;
+            } else if ib[i] == b')' {
+                parens = parens.saturating_sub(1);
+            }
+            i += 1;
+        }
+    }
+    if span_start < ib.len() {
+        out.push_str(&inner[span_start..]);
+    }
+}
+
+#[allow(dead_code)]
 fn upsert_persp_tag_into(
     text: &str,
     tag_name: &str,
@@ -731,5 +787,56 @@ mod tests {
             "whitespace after tag name must still match and replace \\pos: {out}"
         );
         assert!(out.ends_with("Chào bạn"), "{out}");
+    }
+
+    #[test]
+    fn w14_p1_83_and_p2_164_flipped_quads_positive_fscy_and_zero_extra_alloc_perspective_tags() {
+        let hw = 100.0;
+        let hh = 50.0;
+        let play_res_y = 1080.0;
+        let screen_z = libass_screen_z(play_res_y);
+
+        // Vertically flipped quad (TL/BL and TR/BR swapped -> CCW winding).
+        let vflip = [
+            Vec2::new(860.0, 590.0),
+            Vec2::new(1060.0, 590.0),
+            Vec2::new(1060.0, 490.0),
+            Vec2::new(860.0, 490.0),
+        ];
+        let vtags = solve_perspective_quad(vflip, hw, hh, play_res_y).expect("vflip solve");
+        assert!(vtags.fscx > 0.0 && vtags.fscy > 0.0, "{vtags:?}");
+        let local_corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+        for (i, &(lx, ly)) in local_corners.iter().enumerate() {
+            let p = project_perspective_point(&vtags, lx, ly, screen_z).expect("proj");
+            assert!((p.x - vflip[i].x).abs() < 1e-3 && (p.y - vflip[i].y).abs() < 1e-3);
+        }
+
+        // Horizontally flipped quad (TL/TR and BL/BR swapped).
+        let hflip = [
+            Vec2::new(1060.0, 490.0),
+            Vec2::new(860.0, 490.0),
+            Vec2::new(860.0, 590.0),
+            Vec2::new(1060.0, 590.0),
+        ];
+        let htags = solve_perspective_quad(hflip, hw, hh, play_res_y).expect("hflip solve");
+        assert!(htags.fscx > 0.0 && htags.fscy > 0.0, "{htags:?}");
+        for (i, &(lx, ly)) in local_corners.iter().enumerate() {
+            let p = project_perspective_point(&htags, lx, ly, screen_z).expect("proj");
+            assert!((p.x - hflip[i].x).abs() < 1e-3 && (p.y - hflip[i].y).abs() < 1e-3);
+        }
+
+        // 1-pass apply_perspective_tags_into reuses warmed `out` without extra reallocations.
+        let mut tbuf = String::with_capacity(64);
+        let mut scratch = String::with_capacity(256);
+        let mut out = String::with_capacity(256);
+        let base = r"{\pos(10,20)\fr45\fscx200\fnArial\t(0,500,\frz90)}Hello";
+        apply_perspective_tags_into(base, &vtags, &mut tbuf, &mut scratch, &mut out);
+        let out_cap = out.capacity();
+        apply_perspective_tags_into(base, &htags, &mut tbuf, &mut scratch, &mut out);
+        assert_eq!(out.capacity(), out_cap);
+        assert!(out.contains(r"\fnArial"));
+        assert!(out.contains(r"\t(0,500,\frz90)"));
+        assert_eq!(out.matches(r"\pos(").count(), 1);
+        assert_eq!(out.matches(r"\frz").count(), 2); // 1 top-level + 1 inside \t
     }
 }

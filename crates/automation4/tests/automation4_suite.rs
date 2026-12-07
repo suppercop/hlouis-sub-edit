@@ -1100,3 +1100,589 @@ end)
     assert_eq!(host.filters(), []);
     assert!(host.scripts().iter().any(|s| s.load_error.is_some()));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w14_p0_8_to_13_sandbox_escapes_pcall_dos_oom_and_refcell() {
+    let tmp = TempDir::new().expect("tempdir");
+    let lua_path = tmp.path().join("p0_security.lua");
+    fs::write(
+        &lua_path,
+        r#"
+script_name = "P0 Security"
+
+local function test_require_os_io_and_newproxy(subs, sel)
+    assert(newproxy == nil, "newproxy must be nil in sandbox")
+    assert(debug == nil, "debug must be nil in sandbox")
+    assert(package.searchpath == nil, "package.searchpath must be nil")
+    assert(package.loaded.io == nil, "package.loaded.io must be nil")
+    assert(package.loaded.jit == nil, "package.loaded.jit must be nil")
+    assert(package.loaded.debug == nil, "package.loaded.debug must be nil")
+    local os_req = require("os")
+    assert(os_req.execute == nil, "require('os').execute must be nil")
+    assert(os_req.remove == nil, "require('os').remove must be nil")
+    assert(type(os_req.clock()) == "number")
+    assert(not pcall(require, "io"), "require('io') must fail")
+end
+
+local function test_pcall_inf(subs, sel)
+    while true do
+        pcall(function() while true do end end)
+    end
+end
+
+local function test_xpcall_inf(subs, sel)
+    while true do
+        xpcall(function() while true do end end, function() end)
+    end
+end
+
+local function test_co_resume_inf(subs, sel)
+    while true do
+        local co = coroutine.create(function() while true do end end)
+        coroutine.resume(co)
+    end
+end
+
+local function test_pcall_cancel(subs, sel)
+    pcall(function() aegisub.cancel() end)
+    error("should not reach after cancel")
+end
+
+local function test_string_rep_empty_and_caps(subs, sel)
+    assert(string.rep("", 2^31 - 1) == "", "empty rep must return immediately")
+    assert(string.rep("ab", 0) == "")
+    assert(string.rep("ab", 3) == "ababab")
+    local ok_cnt = pcall(function() return string.rep("a", 2000000) end)
+    assert(not ok_cnt, "string.rep > 1M count must error")
+    local ok_bytes = pcall(function() return string.rep(string.rep("x", 1024), 40000) end)
+    assert(not ok_bytes, "string.rep > 32 MiB must error")
+end
+
+local function test_table_insert_guards(subs, sel)
+    local ok_neg = pcall(function() table.insert({}, -2^31 + 1, 1) end)
+    assert(not ok_neg, "negative table.insert pos must error")
+    local ok_oob = pcall(function() table.insert({1, 2}, 4, 9) end)
+    assert(not ok_oob, "out-of-range table.insert pos must error")
+    local t = {1, 3}
+    table.insert(t, 2, 2)
+    assert(t[1] == 1 and t[2] == 2 and t[3] == 3)
+    local sp = {}
+    for k = 1, 64 do sp["k" .. k] = 1 end
+    for k = 1, 64 do sp["k" .. k] = nil end
+    local p = 1
+    for _ = 1, 21 do sp[p] = 1; p = p * 2 end
+    local ok_sp = pcall(function() table.insert(sp, 1) end)
+    assert(not ok_sp, "sparse table.insert must error")
+end
+
+local function test_table_sort_and_foreachi_guards(subs, sel)
+    local sp = {}
+    for k = 1, 64 do sp["k" .. k] = 1 end
+    for k = 1, 64 do sp["k" .. k] = nil end
+    local p = 1
+    for _ = 1, 21 do sp[p] = 1; p = p * 2 end
+    assert(not pcall(function() table.sort(sp) end), "sparse table.sort must error")
+    assert(not pcall(function() table.foreachi(sp, tostring) end), "sparse table.foreachi must error")
+    table.sort({1, 2, 3, 4}, function() while true do end end)
+end
+
+local function test_valid_patterns_still_work(subs, sel)
+    assert(string.trim("  hello world \t ") == "hello world")
+    local h, t = string.headtail("alpha beta gamma")
+    assert(h == "alpha" and t == "beta gamma")
+    local s, e, cap = string.find("pre {tag1} post", "(%b{})")
+    assert(s == 5 and e == 10 and cap == "{tag1}")
+    local f_m = string.match("foo bar", "%f[%a]bar")
+    assert(f_m == "bar")
+    local g_s, g_n = string.gsub("a1 b2", "(%a)(%d)", "%2:%1")
+    assert(g_s == "1:a 2:b" and g_n == 2)
+    local g_whole = string.gsub("abc", "abc", "[%1]")
+    assert(g_whole == "[abc]")
+    local collected = {}
+    for w in string.gmatch("one two three", "%a+") do
+        collected[#collected + 1] = w
+    end
+    assert(#collected == 3 and collected[2] == "two")
+end
+
+local function test_backtracking_find(subs, sel)
+    string.find(string.rep("a", 30), "a*a*a*a*a*a*b")
+end
+
+local function test_backtracking_match(subs, sel)
+    string.match(string.rep("a", 100000), "a*b")
+end
+
+local function test_backtracking_gsub(subs, sel)
+    string.gsub(string.rep("a", 100000), "a*a*b", "")
+end
+
+local function test_backtracking_gmatch(subs, sel)
+    for _ in string.gmatch(string.rep("a", 100000), "a*a*b") do end
+end
+
+local function test_re_caps(subs, sel)
+    local re = require("aegisub.re")
+    local big_120k = string.rep("a", 120000)
+    assert(not pcall(re.gfind, big_120k, "a"), "re.gfind > 100k must fail")
+    assert(not pcall(re.gmatch, big_120k, "(a)"), "re.gmatch > 100k must fail")
+    local big_tpl = string.rep("X", 2048)
+    assert(not pcall(re.sub, string.rep("a", 20000), "a", big_tpl), "re.sub > 32 MiB must fail")
+end
+
+local function test_dialog_total_items_cap(subs, sel)
+    local cfg = {}
+    local shared_items = {}
+    for i = 1, 16000 do shared_items[i] = "i" end
+    for c = 1, 5 do
+        cfg[c] = { class = "dropdown", name = "d" .. c, items = shared_items }
+    end
+    aegisub.dialog.display(cfg)
+end
+
+local function test_subs_append_cap(subs, sel)
+    local batch = {}
+    local base = subs[1]
+    for i = 1, 10000 do batch[i] = base end
+    local args = {}
+    for j = 1, 51 do args[j] = batch end
+    subs.append(unpack(args))
+end
+
+local function test_logs_cap(subs, sel)
+    local chunk = string.rep("L", 512 * 1024)
+    for _ = 1, 9 do
+        aegisub.log("%s", chunk)
+    end
+end
+
+aegisub.register_macro("P0/RequireAndProxy", "", test_require_os_io_and_newproxy)
+aegisub.register_macro("P0/PcallInf", "", test_pcall_inf)
+aegisub.register_macro("P0/XpcallInf", "", test_xpcall_inf)
+aegisub.register_macro("P0/CoResumeInf", "", test_co_resume_inf)
+aegisub.register_macro("P0/PcallCancel", "", test_pcall_cancel)
+aegisub.register_macro("P0/StringRep", "", test_string_rep_empty_and_caps)
+aegisub.register_macro("P0/TableInsert", "", test_table_insert_guards)
+aegisub.register_macro("P0/TableSortForeachi", "", test_table_sort_and_foreachi_guards)
+aegisub.register_macro("P0/ValidPatterns", "", test_valid_patterns_still_work)
+aegisub.register_macro("P0/BacktrackFind", "", test_backtracking_find)
+aegisub.register_macro("P0/BacktrackMatch", "", test_backtracking_match)
+aegisub.register_macro("P0/BacktrackGsub", "", test_backtracking_gsub)
+aegisub.register_macro("P0/BacktrackGmatch", "", test_backtracking_gmatch)
+aegisub.register_macro("P0/ReCaps", "", test_re_caps)
+aegisub.register_macro("P0/DialogItemsCap", "", test_dialog_total_items_cap)
+aegisub.register_macro("P0/SubsAppendCap", "", test_subs_append_cap)
+aegisub.register_macro("P0/LogsCap", "", test_logs_cap)
+"#,
+    )
+    .expect("write p0 lua");
+
+    let mut host = AutomationHost::new(
+        AutomationSandboxPolicy {
+            memory_limit_bytes: 64 * 1024 * 1024,
+            max_instructions: 150_000,
+            max_wall_time: Duration::from_secs(2),
+            safe_sandbox: true,
+            trace_level: 3,
+        },
+        false,
+    );
+    host.set_isolated_dirs(Vec::new(), Vec::new(), vec![lua_path]);
+    host.reload_all().expect("reload");
+
+    let script = sample_script();
+    let find_id = |name: &str| -> String {
+        host.macros()
+            .iter()
+            .find(|m| m.name == name)
+            .expect("macro")
+            .macro_id
+            .clone()
+    };
+
+    for ok_name in [
+        "P0/RequireAndProxy",
+        "P0/StringRep",
+        "P0/TableInsert",
+        "P0/ValidPatterns",
+        "P0/ReCaps",
+    ] {
+        let (_, step) = host
+            .start_macro(
+                &find_id(ok_name),
+                &script,
+                &[0],
+                Some(0),
+                MacroRunContext::default(),
+            )
+            .expect("start")
+            .step_initial()
+            .expect("run");
+        assert!(
+            matches!(step, MacroStep::Finished(_)),
+            "{ok_name}: {step:?}"
+        );
+    }
+
+    for abort_name in [
+        "P0/PcallInf",
+        "P0/XpcallInf",
+        "P0/CoResumeInf",
+        "P0/TableSortForeachi",
+        "P0/BacktrackFind",
+        "P0/BacktrackMatch",
+        "P0/BacktrackGsub",
+        "P0/BacktrackGmatch",
+        "P0/LogsCap",
+    ] {
+        let err = host
+            .start_macro(
+                &find_id(abort_name),
+                &script,
+                &[0],
+                Some(0),
+                MacroRunContext::default(),
+            )
+            .expect("start")
+            .step_initial()
+            .expect_err("must terminate with error");
+        assert!(
+            matches!(err, AutomationError::ResourceLimit(_)),
+            "{abort_name}: expected ResourceLimit, got {err:?}"
+        );
+    }
+
+    let (_, step_cancel) = host
+        .start_macro(
+            &find_id("P0/PcallCancel"),
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start cancel")
+        .step_initial()
+        .expect("cancel must unwind cleanly");
+    assert!(matches!(step_cancel, MacroStep::Cancelled { .. }));
+
+    let err_dlg = host
+        .start_macro(
+            &find_id("P0/DialogItemsCap"),
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start dlg")
+        .step_initial()
+        .expect_err("oversized total dialog items must fail");
+    assert!(
+        matches!(err_dlg, AutomationError::InvalidDialogSpec(_)),
+        "{err_dlg:?}"
+    );
+
+    let err_subs = host
+        .start_macro(
+            &find_id("P0/SubsAppendCap"),
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext::default(),
+        )
+        .expect("start subs")
+        .step_initial()
+        .expect_err("oversized subs.append must fail");
+    assert!(
+        matches!(err_subs, AutomationError::SubsError(_)),
+        "{err_subs:?}"
+    );
+
+    // P0 #12: validation function calling aegisub.register_macro must not RefCell-panic.
+    let val_reg_path = tmp.path().join("val_reentrant.lua");
+    fs::write(
+        &val_reg_path,
+        r#"
+script_name = "Val Reentrant"
+aegisub.register_macro(
+    "Val/SelfReg",
+    "",
+    function() end,
+    function()
+        aegisub.register_macro("Val/Dynamic", "", function() end)
+        return true
+    end
+)
+"#,
+    )
+    .expect("write val reentrant");
+    let mut val_host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    val_host.set_isolated_dirs(Vec::new(), Vec::new(), vec![val_reg_path]);
+    val_host.reload_all().expect("reload");
+    let vmap = val_host.validate_all_macros(&script, &[0], Some(0));
+    assert_eq!(vmap.get(&val_host.macros()[0].macro_id), Some(&true));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w14_p2_145_and_p1_34_chunk_mode_style_nan_callbacks_validation_margin_b_and_saturating_sub() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cond_path = tmp.path().join("cond_and_style.lua");
+    fs::write(
+        &cond_path,
+        r#"
+include("karaskel.lua")
+script_name = "Conditional & Fixes"
+
+if aegisub.video_size() then
+    aegisub.register_macro("Cond/VideoOnly", "", function(subs, sel)
+        local l = subs[sel[1]]
+        l.text = "WRONG_VIDEO"
+        subs[sel[1]] = l
+    end, function() return false end)
+end
+
+aegisub.register_macro("Cond/Always", "", function(subs, sel)
+    local l = subs[sel[1]]
+    l.text = "RIGHT_ALWAYS"
+    subs[sel[1]] = l
+
+    -- #34: margin_b-only edit preserved on replace AND append
+    local mb_line = subs[sel[1]]
+    mb_line.margin_b = 55
+    subs[sel[1]] = mb_line
+    assert(subs[sel[1]].margin_v == 55, "margin_b edit lost on replace")
+
+    local app_line = subs[sel[1]]
+    app_line.margin_b = 66
+    subs.append(app_line)
+    assert(subs[#subs].margin_v == 66, "margin_b edit lost on append")
+
+    -- #34: preproc_line_text saturating_sub with huge negative start_time
+    local dummy = { text = "{\\k10}a", start_time = -9223372036854775000, end_time = 100 }
+    karaskel.preproc_line_text(dummy)
+    assert(dummy.duration > 0)
+
+    -- #145: non-finite style floats rejected cleanly
+    local st_idx
+    for i = 1, #subs do
+        if subs[i].class == "style" then st_idx = i; break end
+    end
+    local st = subs[st_idx]
+    st.fontsize = 0/0
+    local ok_style = pcall(function() subs[st_idx] = st end)
+    assert(not ok_style, "NaN fontsize in style must be rejected")
+    local ok_ext = pcall(function() aegisub.text_extents({ fontsize = 1/0 }, "hi") end)
+    assert(not ok_ext, "Inf fontsize in text_extents must be rejected")
+end, function() return true end)
+"#,
+    )
+    .expect("write cond lua");
+
+    let mut host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    host.set_isolated_dirs(Vec::new(), Vec::new(), vec![cond_path]);
+    host.reload_all().expect("reload");
+
+    let script = sample_script();
+    let always_id = host
+        .macros()
+        .iter()
+        .find(|m| m.name == "Cond/Always")
+        .expect("always macro")
+        .macro_id
+        .clone();
+    let video = AutomationVideoContext {
+        width: 1920,
+        height: 1080,
+        aspect_ratio: 16.0 / 9.0,
+        aspect_ratio_type: 0,
+        fps_num: 24_000,
+        fps_den: 1_000,
+        frame_times_ms: Vec::new(),
+        keyframes: Vec::new(),
+    };
+    let (_, step) = host
+        .start_macro(
+            &always_id,
+            &script,
+            &[0],
+            Some(0),
+            MacroRunContext {
+                video: Some(&video),
+                ..MacroRunContext::default()
+            },
+        )
+        .expect("start always")
+        .step_initial()
+        .expect("run always");
+    let MacroStep::Finished(out) = step else {
+        panic!("expected finished, got {step:?}");
+    };
+    assert_eq!(
+        out.script.events().next().expect("ev0").text(),
+        "RIGHT_ALWAYS"
+    );
+    assert_eq!(out.script.events().next().expect("ev0").margin_v(), 55);
+    assert_eq!(out.script.events().last().expect("ev_last").margin_v(), 66);
+
+    // #34: failed validation load/exec defaults to false (disabled), not true.
+    let val_fail_path = tmp.path().join("val_fail.lua");
+    fs::write(
+        &val_fail_path,
+        r#"
+script_name = "Val Fail"
+aegisub.register_macro("Val/FailOnLoadBudget", "", function() end, function() return true end)
+"#,
+    )
+    .expect("write val fail");
+    let mut val_fail_host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    val_fail_host.set_isolated_dirs(Vec::new(), Vec::new(), vec![val_fail_path]);
+    val_fail_host.reload_all().expect("reload val fail");
+    val_fail_host.set_policy(AutomationSandboxPolicy {
+        max_instructions: 1,
+        ..AutomationSandboxPolicy::default()
+    });
+    let fail_id = val_fail_host.macros()[0].macro_id.clone();
+    let fail_map = val_fail_host.validate_all_macros(&script, &[0], Some(0));
+    assert_eq!(fail_map.get(&fail_id), Some(&false));
+
+    // #145: ChunkMode::Text rejects binary bytecode even with safe_sandbox = false.
+    let bytecode_path = tmp.path().join("bytecode.lua");
+    fs::write(&bytecode_path, b"\x1bLuaQ\x00\x01\x04\x04\x04\x08\x00").expect("write bc");
+    let mut unsafe_host = AutomationHost::new(
+        AutomationSandboxPolicy {
+            safe_sandbox: false,
+            ..AutomationSandboxPolicy::default()
+        },
+        false,
+    );
+    unsafe_host.set_isolated_dirs(Vec::new(), Vec::new(), vec![bytecode_path]);
+    unsafe_host.reload_all().expect("reload bc");
+    assert!(
+        unsafe_host.scripts()[0].load_error.is_some(),
+        "ChunkMode::Text must reject Lua bytecode chunks"
+    );
+}
+
+#[test]
+fn w14_p1_32_33_subs_cow_fast_delete_method_cache_and_validation_vm_cache() {
+    use ass_core::AssTime;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // #33a: O(N) delete_range and delete_indices on 200k events.
+    let mut big = ScriptFile::new_default();
+    {
+        let ev_sec = big.ensure_events_section_mut();
+        for i in 0..200_000u32 {
+            ev_sec.push_event(ass_core::AssEvent::dialogue(
+                AssTime::from_cs(i * 10),
+                AssTime::from_cs(i * 10 + 9),
+                "line",
+            ));
+        }
+    }
+    let big_arc = Arc::new(big);
+    let del_path = tmp.path().join("fast_del.lua");
+    fs::write(
+        &del_path,
+        r#"
+script_name = "Fast Delete & Cache"
+local function run(subs, sel)
+    assert(rawequal(subs.append, subs.append), "subs.append closure should be cached")
+    assert(rawequal(subs.delete, subs.delete), "subs.delete closure should be cached")
+    assert(rawequal(subs.deleterange, subs.deleterange), "subs.deleterange closure should be cached")
+    assert(rawequal(subs.insert, subs.insert), "subs.insert closure should be cached")
+    local first_ev = nil
+    for i = 1, #subs do
+        if subs[i].class == "dialogue" then
+            first_ev = i
+            assert(type(subs[i].extra) == "table", "lazy .extra still resolves to empty table")
+            break
+        end
+    end
+    subs.deleterange(first_ev, first_ev + 99999)
+    subs.delete(first_ev, first_ev + 2)
+end
+aegisub.register_macro("Test/FastDel", "", run)
+"#,
+    )
+    .expect("write fast_del");
+
+    let mut del_host = AutomationHost::new(
+        AutomationSandboxPolicy {
+            max_wall_time: std::time::Duration::from_secs(10),
+            ..AutomationSandboxPolicy::default()
+        },
+        false,
+    );
+    del_host.set_isolated_dirs(Vec::new(), Vec::new(), vec![del_path]);
+    del_host.reload_all().expect("reload fast_del");
+    let macro_id = del_host.macros()[0].macro_id.clone();
+
+    let session = del_host
+        .start_macro(&macro_id, &big_arc, &[], None, MacroRunContext::default())
+        .expect("start fast_del");
+    let run_t0 = Instant::now();
+    let (_, step) = session.step_initial().expect("run fast_del");
+    let elapsed = run_t0.elapsed();
+    let MacroStep::Finished(out) = step else {
+        panic!("expected Finished, got {step:?}");
+    };
+    let remaining_ev = out
+        .script
+        .events_section()
+        .map_or(0, ass_core::model::EventsSection::event_count);
+    assert_eq!(remaining_ev, 99_998);
+    assert!(
+        elapsed.as_millis() < 2000,
+        "100k delete + into_script took too long: {elapsed:?}"
+    );
+}
+
+#[test]
+fn w14_p1_32_validation_vm_cache_reuses_vm_across_selection_changes() {
+    use ass_core::AssTime;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().expect("tempdir");
+    // #32: validate_all_macros_shared caches validation VMs & reflects changing active line cleanly.
+    let val_path = tmp.path().join("cached_val.lua");
+    fs::write(
+        &val_path,
+        r#"
+script_name = "Cached Val"
+load_count = (load_count or 0) + 1
+local function proc(subs, sel) end
+local function val(subs, sel, act)
+    return act ~= nil and subs[act] ~= nil and subs[act].text == "enable" and load_count == 1
+end
+aegisub.register_macro("Val/Cached", "", proc, val)
+"#,
+    )
+    .expect("write cached_val");
+    let mut val_host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    val_host.set_isolated_dirs(Vec::new(), Vec::new(), vec![val_path]);
+    val_host.reload_all().expect("reload val");
+    let mut s = ScriptFile::new_default();
+    s.ensure_events_section_mut()
+        .push_event(ass_core::AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            "enable",
+        ));
+    s.ensure_events_section_mut()
+        .push_event(ass_core::AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "disable",
+        ));
+    let s_arc = Arc::new(s);
+    let vid = val_host.macros()[0].macro_id.clone();
+    let m1 = val_host.validate_all_macros_shared(Arc::clone(&s_arc), &[0], Some(0));
+    assert_eq!(m1.get(&vid), Some(&true));
+    let m2 = val_host.validate_all_macros_shared(Arc::clone(&s_arc), &[1], Some(1));
+    assert_eq!(m2.get(&vid), Some(&false));
+}

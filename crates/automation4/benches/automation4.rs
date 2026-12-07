@@ -85,6 +85,37 @@ aegisub.register_macro("Bench/Shift", "Shift all", run)
             }
         });
     });
+
+    let mut script_20k = ScriptFile::new_default();
+    {
+        let ev_sec = script_20k.ensure_events_section_mut();
+        for i in 0..20_000u32 {
+            let start = AssTime::from_cs(i * 100);
+            let end = AssTime::from_cs(i * 100 + 90);
+            ev_sec.push_event(AssEvent::dialogue(start, end, format!("Dialogue {i}")));
+        }
+    }
+    let val_path = dir.path().join("bench_val.lua");
+    fs::write(
+        &val_path,
+        r#"
+script_name = "Bench Val"
+local function run(subs, sel) end
+local function val(subs, sel) return #sel > 0 end
+aegisub.register_macro("Bench/Validate", "Val", run, val)
+"#,
+    )
+    .expect("write bench val");
+    let mut val_host = AutomationHost::new(AutomationSandboxPolicy::default(), false);
+    val_host.set_isolated_dirs(Vec::new(), Vec::new(), vec![val_path]);
+    val_host.reload_all().expect("reload val");
+
+    c.bench_function("automation4_validate_menu_20k_lines", |b| {
+        b.iter(|| {
+            let res = val_host.validate_all_macros(black_box(&script_20k), &[0], Some(0));
+            black_box(res);
+        });
+    });
 }
 
 criterion_group!(benches, bench_automation4);

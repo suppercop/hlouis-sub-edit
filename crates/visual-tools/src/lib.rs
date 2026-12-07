@@ -688,7 +688,7 @@ pub fn interpolate_move_pos(mv: &MoveTag, rel_ms: i64, line_dur_ms: i64) -> Vec2
     } else {
         #[allow(clippy::cast_precision_loss)]
         {
-            (rel_ms - t1) as f64 / (t2 - t1) as f64
+            (rel_ms as f64 - t1 as f64) / (t2 as f64 - t1 as f64)
         }
     };
     Vec2::new(

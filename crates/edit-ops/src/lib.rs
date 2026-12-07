@@ -898,7 +898,7 @@ pub fn paste_lines(
     let body = clipboard.strip_prefix('\u{FEFF}').unwrap_or(clipboard);
     let mut offset = 0usize;
     for line in body.lines() {
-        if line.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
         let ev = parse_ass_event_line(line).unwrap_or_else(|| {
@@ -911,6 +911,26 @@ pub fn paste_lines(
         offset += 1;
     }
     Ok(EditCommand::Batch(cmds))
+}
+
+/// Builds an atomic [`EditCommand`] inserting parsed clipboard lines at `insert_at`, returning
+/// `Ok(None)` when the clipboard has only whitespace or empty lines (preventing empty undo batches).
+///
+/// # Errors
+/// Returns [`EditOpsError`] if `[Events]` is missing or `insert_at > event_count`.
+pub fn paste_lines_nonempty(
+    script: &ScriptFile,
+    insert_at: usize,
+    clipboard: &str,
+) -> Result<Option<EditCommand>, EditOpsError> {
+    let EditCommand::Batch(cmds) = paste_lines(script, insert_at, clipboard)? else {
+        unreachable!("paste_lines always returns EditCommand::Batch");
+    };
+    if cmds.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(EditCommand::Batch(cmds)))
+    }
 }
 
 /// Pastes selected fields (`mask`) from clipboard lines over `target_indices` in order
@@ -1348,5 +1368,20 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
         history.redo(&mut script).expect("redo");
         let redone: Vec<&str> = script.events().map(AssEvent::text).collect();
         assert_eq!(redone, vec!["Third line", "First line", "Second line"]);
+    }
+
+    #[test]
+    fn w14_p2_183_whitespace_only_paste_produces_empty_command_without_junk_events() {
+        let script = sample_script();
+        let EditCommand::Batch(cmds) =
+            paste_lines(&script, 0, "   \r\n\t  \n   ").expect("paste whitespace")
+        else {
+            panic!("expected Batch");
+        };
+        assert!(cmds.is_empty(), "expected no pasted events, got {cmds:?}");
+        assert_eq!(
+            paste_lines_nonempty(&script, 0, "   \r\n\t  ").expect("paste nonempty"),
+            None
+        );
     }
 }

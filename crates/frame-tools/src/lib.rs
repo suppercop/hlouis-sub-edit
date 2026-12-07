@@ -10,7 +10,7 @@
 
 pub mod tag_time;
 
-use ass_core::{AssEvent, AssTime, EditCommand, ScriptFile};
+use ass_core::{AssEvent, AssTime, EditCommand, EventTimeChange, ScriptFile};
 use keyframes::{TimeType, Timecodes};
 pub use tag_time::{convert_time_ms, transform_text_time_tags};
 use thiserror::Error;
@@ -489,7 +489,7 @@ pub fn snap_to_video_frames(
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let fast_cfr = timecodes.fast_cfr();
-    let push_if_changed = |cmds: &mut Vec<EditCommand>, idx: usize, ev: &AssEvent| {
+    let push_if_changed = |changes: &mut Vec<EventTimeChange>, idx: usize, ev: &AssEvent| {
         let old_s = ev.start();
         let old_e = ev.end();
         let (new_s, new_e) = if let Some(fc) = fast_cfr {
@@ -506,38 +506,40 @@ pub fn snap_to_video_frames(
             snap_event_times(old_s, old_e, timecodes)
         };
         if new_s != old_s || new_e != old_e {
-            let before = ev.clone();
-            let mut after = before.clone();
-            after.set_start(new_s);
-            after.set_end(new_e);
-            cmds.push(EditCommand::ModifyEvent {
+            changes.push(EventTimeChange {
                 index: idx,
-                before: Box::new(before),
-                after: Box::new(after),
+                before_start: old_s,
+                before_end: old_e,
+                after_start: new_s,
+                after_end: new_e,
             });
         }
     };
 
-    let mut cmds;
+    let mut changes;
     if let Some(sel) = selection {
         let mut sorted: Vec<usize> = sel.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        cmds = Vec::with_capacity(sorted.len());
+        changes = Vec::with_capacity(sorted.len());
         let mut sel_cursor = 0usize;
         sec.events().enumerate().for_each(|(idx, ev)| {
             if sel_cursor < sorted.len() && sorted[sel_cursor] == idx {
-                push_if_changed(&mut cmds, idx, ev);
+                push_if_changed(&mut changes, idx, ev);
                 sel_cursor += 1;
             }
         });
     } else {
-        cmds = Vec::with_capacity(sec.event_count());
+        changes = Vec::with_capacity(sec.event_count());
         sec.events().enumerate().for_each(|(idx, ev)| {
-            push_if_changed(&mut cmds, idx, ev);
+            push_if_changed(&mut changes, idx, ev);
         });
     }
-    Ok(EditCommand::Batch(cmds))
+    if changes.is_empty() {
+        Ok(EditCommand::Batch(Vec::new()))
+    } else {
+        Ok(EditCommand::ModifyEventTimes(changes))
+    }
 }
 
 #[inline]
@@ -594,7 +596,7 @@ pub fn make_times_continuous(
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
-    let mut cmds = Vec::with_capacity(idxs.len() - 1);
+    let mut changes = Vec::with_capacity(idxs.len() - 1);
     let all_selected = idxs.len() == total;
     let mut sel_cursor = 0usize;
     match mode {
@@ -607,14 +609,12 @@ pub fn make_times_continuous(
                         let new_start = pe;
                         let new_end = cur.end().max(new_start);
                         if cur.start() != new_start || cur.end() != new_end {
-                            let before = cur.clone();
-                            let mut after = before.clone();
-                            after.set_start(new_start);
-                            after.set_end(new_end);
-                            cmds.push(EditCommand::ModifyEvent {
+                            changes.push(EventTimeChange {
                                 index: idx,
-                                before: Box::new(before),
-                                after: Box::new(after),
+                                before_start: cur.start(),
+                                before_end: cur.end(),
+                                after_start: new_start,
+                                after_end: new_end,
                             });
                         }
                         prev_end = Some(new_end);
@@ -629,7 +629,7 @@ pub fn make_times_continuous(
             if all_selected {
                 for (idx, cur) in sec.events().enumerate() {
                     if let Some((prev_idx, prev_ev)) = prev {
-                        push_change_end(&mut cmds, prev_idx, prev_ev, cur);
+                        push_change_end(&mut changes, prev_idx, prev_ev, cur);
                     }
                     prev = Some((idx, cur));
                 }
@@ -638,7 +638,7 @@ pub fn make_times_continuous(
                     if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
                         sel_cursor += 1;
                         if let Some((prev_idx, prev_ev)) = prev {
-                            push_change_end(&mut cmds, prev_idx, prev_ev, cur);
+                            push_change_end(&mut changes, prev_idx, prev_ev, cur);
                         }
                         prev = Some((idx, cur));
                     }
@@ -646,12 +646,16 @@ pub fn make_times_continuous(
             }
         }
     }
-    Ok(EditCommand::Batch(cmds))
+    if changes.is_empty() {
+        Ok(EditCommand::Batch(Vec::new()))
+    } else {
+        Ok(EditCommand::ModifyEventTimes(changes))
+    }
 }
 
 #[inline]
 fn push_change_end(
-    cmds: &mut Vec<EditCommand>,
+    changes: &mut Vec<EventTimeChange>,
     prev_idx: usize,
     prev_ev: &AssEvent,
     cur: &AssEvent,
@@ -659,14 +663,12 @@ fn push_change_end(
     let new_end = cur.start();
     let new_start = prev_ev.start().min(new_end);
     if prev_ev.start() != new_start || prev_ev.end() != new_end {
-        let before = prev_ev.clone();
-        let mut after = before.clone();
-        after.set_start(new_start);
-        after.set_end(new_end);
-        cmds.push(EditCommand::ModifyEvent {
+        changes.push(EventTimeChange {
             index: prev_idx,
-            before: Box::new(before),
-            after: Box::new(after),
+            before_start: prev_ev.start(),
+            before_end: prev_ev.end(),
+            after_start: new_start,
+            after_end: new_end,
         });
     }
 }
@@ -721,18 +723,40 @@ pub fn recombine_lines(
         })
         .collect();
     let mut next_work: Vec<Option<RecombineWorkItem>> = Vec::with_capacity(work.len());
-    let mut coalesced: Vec<Option<RecombineWorkItem>> = Vec::new();
+    let mut dense_items: Vec<RecombineWorkItem> = Vec::new();
+    let mut coalesced: Vec<RecombineWorkItem> = Vec::new();
+    let mut split_mids: Vec<RecombineWorkItem> = Vec::new();
     let mut buckets: RecombineBuckets = RecombineBuckets::default();
-    let mut prev_same_hash: Vec<usize> = Vec::new();
+    let mut chain_nodes: Vec<(usize, usize)> = Vec::new();
+    let mut split_buckets: RecombineBuckets = RecombineBuckets::default();
+    let mut split_nodes: Vec<(usize, usize)> = Vec::new();
     let mut deleted: Vec<(usize, AssEvent)> = Vec::new();
     let mut dense_mode = false;
 
     let max_passes = work.len();
+    let mut work_needs_sort = false;
     for _pass in 0..max_passes {
         let mut changed = false;
         next_work.clear();
+        let mut next_needs_sort = false;
+        let mut prev_pushed_key: Option<(AssTime, AssTime)> = None;
+        let mut push_next = |item: Option<RecombineWorkItem>| {
+            if let Some(ref w) = item {
+                let k = (w.ev.start(), w.ev.end());
+                if let Some(pk) = prev_pushed_key
+                    && pk > k
+                {
+                    next_needs_sort = true;
+                }
+                prev_pushed_key = Some(k);
+            }
+            next_work.push(item);
+        };
 
         if !dense_mode {
+            if work_needs_sort && work.len() > 1 {
+                work.sort_by_key(|it| it.as_ref().map(|w| (w.ev.start(), w.ev.end())));
+            }
             let len = work.len();
             let mut i = 0usize;
             while i < len {
@@ -791,112 +815,170 @@ pub fn recombine_lines(
                     break;
                 }
 
-                let mut k_idx = next_live;
-                if k_idx.is_none() {
+                let mut s_idx = next_live.unwrap_or_else(|| {
                     let mut scan = j;
                     while scan < len {
                         if work[scan].is_some() {
-                            k_idx = Some(scan);
-                            break;
+                            return scan;
                         }
                         scan += 1;
                     }
-                }
-
-                if let Some(k) = k_idx
-                    && let Some(ref mut nxt) = work[k]
-                {
+                    len
+                });
+                let mut cur_opt = Some(cur);
+                let mut did_split = false;
+                let mut split_probes = 0usize;
+                while s_idx < len {
+                    let Some(nxt) = work[s_idx].as_mut() else {
+                        s_idx += 1;
+                        continue;
+                    };
+                    let Some(ref mut cur_ref) = cur_opt else {
+                        break;
+                    };
+                    if nxt.ev.start() > cur_ref.ev.end() {
+                        break;
+                    }
+                    split_probes += 1;
+                    if split_probes > DENSE_OVERLAP_THRESHOLD + 1 {
+                        work[i] = cur_opt.take();
+                        dense_mode = true;
+                        switch_dense = true;
+                        break;
+                    }
                     let mut mid_item = None;
-                    if try_split_overlap_pair(&mut cur, nxt, &mut mid_item) {
-                        next_work.push(Some(cur));
+                    if try_split_overlap_pair(cur_ref, nxt, &mut mid_item) {
+                        push_next(cur_opt.take());
                         if let Some(mid) = mid_item {
-                            next_work.push(Some(mid));
+                            push_next(Some(mid));
                         }
                         changed = true;
-                        i = k;
-                        continue;
+                        did_split = true;
+                        break;
                     }
+                    s_idx += 1;
+                }
+                if switch_dense {
+                    break;
                 }
 
-                next_work.push(Some(cur));
+                if !did_split && let Some(cur_leftover) = cur_opt.take() {
+                    push_next(Some(cur_leftover));
+                }
                 i += 1;
             }
         }
 
         if dense_mode {
-            // O(N) indexed pass using identity u64 buckets over pre-mixed FxHash keys.
+            // O(N log N) sorted-interval merge per `(meta, text)` (updating active interval head
+            // in-place when disjoint) + O(N) hash-indexed overlap splitting across intervening lines.
+            dense_items.clear();
+            dense_items.extend(next_work.drain(..).flatten());
+            dense_items.extend(work.drain(..).flatten());
+            dense_items.sort_by_key(|it| (it.ev.start(), it.ev.end()));
+
             coalesced.clear();
             buckets.clear();
-            prev_same_hash.clear();
-            if coalesced.capacity() < work.len() {
-                coalesced.reserve(work.len());
-                prev_same_hash.reserve(work.len());
-                buckets.reserve(work.len());
+            chain_nodes.clear();
+            if coalesced.capacity() < dense_items.len() {
+                coalesced.reserve(dense_items.len() - coalesced.capacity());
+                chain_nodes.reserve(dense_items.len() - chain_nodes.capacity());
+                buckets.reserve(dense_items.len());
             }
 
-            for item in next_work
-                .drain(..)
-                .flatten()
-                .chain(work.drain(..).flatten())
-            {
+            for item in dense_items.drain(..) {
                 let h = hash_event_merge_key(&item.ev);
-                let mut matched_idx = None;
-                let mut cur_bucket = buckets.get(&h).copied();
-                while let Some(idx) = cur_bucket {
-                    if let Some(Some(target)) = coalesced.get(idx)
-                        && item.ev.start() <= target.ev.end()
-                        && item.ev.end() >= target.ev.start()
-                        && same_meta(&target.ev, &item.ev)
-                        && target.ev.text() == item.ev.text()
-                    {
-                        matched_idx = Some(idx);
+                let mut found_node = None;
+                let mut node_cursor = buckets.get(&h).copied();
+                while let Some(node_idx) = node_cursor {
+                    let (c_idx, next_node) = chain_nodes[node_idx];
+                    let target = &coalesced[c_idx];
+                    if same_meta(&target.ev, &item.ev) && target.ev.text() == item.ev.text() {
+                        found_node = Some((node_idx, c_idx));
                         break;
                     }
-                    cur_bucket = prev_same_hash
-                        .get(idx)
-                        .copied()
-                        .filter(|&p| p != usize::MAX);
+                    node_cursor = (next_node != usize::MAX).then_some(next_node);
                 }
-                if let Some(idx) = matched_idx
-                    && let Some(Some(target)) = coalesced.get_mut(idx)
-                {
-                    let a_start = target.ev.start().min(item.ev.start());
-                    let a_end = target.ev.end().max(item.ev.end());
-                    target.ev.set_start(a_start);
-                    target.ev.set_end(a_end);
-                    if let RecombineOrigin::Existing(orig_idx) = item.origin {
-                        deleted.push((orig_idx, evs[orig_idx].clone()));
-                    }
-                    changed = true;
-                    continue;
-                }
-                let new_idx = coalesced.len();
-                let prev = buckets.insert(h, new_idx).unwrap_or(usize::MAX);
-                prev_same_hash.push(prev);
-                coalesced.push(Some(item));
-            }
-
-            next_work.clear();
-            let len = coalesced.len();
-            for i in 0..len {
-                let Some(mut cur) = coalesced[i].take() else {
-                    continue;
-                };
-                if let Some(Some(nxt)) = coalesced.get_mut(i + 1) {
-                    let mut mid_item = None;
-                    if try_split_overlap_pair(&mut cur, nxt, &mut mid_item) {
-                        next_work.push(Some(cur));
-                        if let Some(mid) = mid_item {
-                            next_work.push(Some(mid));
+                if let Some((node_idx, c_idx)) = found_node {
+                    if item.ev.start() <= coalesced[c_idx].ev.end() {
+                        let a_end = coalesced[c_idx].ev.end().max(item.ev.end());
+                        coalesced[c_idx].ev.set_end(a_end);
+                        if let RecombineOrigin::Existing(orig_idx) = item.origin {
+                            deleted.push((orig_idx, evs[orig_idx].clone()));
                         }
                         changed = true;
-                        continue;
+                    } else {
+                        // All later items have start >= item.start > old_end, so replace active head.
+                        let new_idx = coalesced.len();
+                        coalesced.push(item);
+                        chain_nodes[node_idx].0 = new_idx;
+                    }
+                } else {
+                    let new_idx = coalesced.len();
+                    coalesced.push(item);
+                    let prev = buckets.insert(h, chain_nodes.len()).unwrap_or(usize::MAX);
+                    chain_nodes.push((new_idx, prev));
+                }
+            }
+
+            // Re-sort coalesced intervals before splitting overlapping pairs.
+            coalesced.sort_by_key(|it| (it.ev.start(), it.ev.end()));
+
+            split_mids.clear();
+            split_buckets.clear();
+            split_nodes.clear();
+            if split_nodes.capacity() < coalesced.len() {
+                split_nodes.reserve(coalesced.len() - split_nodes.capacity());
+                split_buckets.reserve(coalesced.len());
+            }
+
+            let c_len = coalesced.len();
+            for j in 0..c_len {
+                let cur_start = coalesced[j].ev.start();
+                let split_candidate_idx = find_dense_split_candidate(
+                    &coalesced,
+                    j,
+                    cur_start,
+                    &split_buckets,
+                    &split_nodes,
+                );
+                let mut did_split_with_i = None;
+                if let Some(i) = split_candidate_idx {
+                    let (left, right) = coalesced.split_at_mut(j);
+                    let mut mid_item = None;
+                    if try_split_overlap_pair(&mut left[i], &mut right[0], &mut mid_item) {
+                        if let Some(mid) = mid_item {
+                            split_mids.push(mid);
+                        }
+                        changed = true;
+                        did_split_with_i = Some(i);
                     }
                 }
-                next_work.push(Some(cur));
+                if let Some(i) = did_split_with_i {
+                    index_split_item(
+                        &coalesced,
+                        i,
+                        cur_start,
+                        &mut split_buckets,
+                        &mut split_nodes,
+                    );
+                }
+                index_split_item(
+                    &coalesced,
+                    j,
+                    cur_start,
+                    &mut split_buckets,
+                    &mut split_nodes,
+                );
             }
+
+            next_needs_sort = !split_mids.is_empty();
+            next_work.clear();
+            next_work.extend(coalesced.drain(..).map(Some));
+            next_work.extend(split_mids.drain(..).map(Some));
         }
 
+        work_needs_sort = next_needs_sort;
         std::mem::swap(&mut work, &mut next_work);
         if !changed {
             break;
@@ -904,7 +986,7 @@ pub fn recombine_lines(
     }
 
     let mut mods = Vec::new();
-    let mut structural: Vec<RecombineStructural> = Vec::with_capacity(deleted.len() + work.len());
+    let mut inserts: Vec<(usize, AssEvent)> = Vec::new();
 
     for item in work.into_iter().flatten() {
         match item.origin {
@@ -918,33 +1000,234 @@ pub fn recombine_lines(
                 }
             }
             RecombineOrigin::Inserted(anchor_idx) => {
-                structural.push(RecombineStructural::Insert(anchor_idx, item.ev));
+                inserts.push((anchor_idx, item.ev));
             }
         }
     }
-    for (idx, ev) in deleted {
-        structural.push(RecombineStructural::Delete(idx, ev));
+
+    if !deleted.is_empty() {
+        deleted.sort_by_key(|(idx, _)| *idx);
+        deleted.dedup_by_key(|(idx, _)| *idx);
+        let deleted_idxs: Vec<usize> = deleted.iter().map(|(idx, _)| *idx).collect();
+        mods.push(EditCommand::DeleteEvents(deleted));
+        for (anchor_idx, _) in &mut inserts {
+            *anchor_idx -= deleted_idxs.partition_point(|&d| d < *anchor_idx);
+        }
     }
 
-    // Apply inserts and deletes in descending index order after modifications so indices remain
-    // valid. When a Delete and an Insert target the same index, run Delete before Insert so the
-    // Delete removes the original event rather than the newly inserted one.
-    structural.sort_by_key(|s| match s {
-        RecombineStructural::Delete(i, _) => (std::cmp::Reverse(*i), 0u8),
-        RecombineStructural::Insert(i, _) => (std::cmp::Reverse(*i), 1u8),
-    });
-    for op in structural {
-        match op {
-            RecombineStructural::Delete(index, event) => {
-                mods.push(EditCommand::DeleteEvent { index, event });
-            }
-            RecombineStructural::Insert(index, event) => {
-                mods.push(EditCommand::InsertEvent { index, event });
-            }
+    if !inserts.is_empty() {
+        // Insert in descending target index order so earlier inserts do not shift later indices.
+        inserts.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
+        for (index, event) in inserts {
+            mods.push(EditCommand::InsertEvent { index, event });
         }
     }
 
     Ok(EditCommand::Batch(mods))
+}
+
+#[inline]
+fn hash_meta_plus_tag_frag(ev: &AssEvent, kind: u8, frag: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    let kind_b = match ev.kind() {
+        ass_core::EventKind::Dialogue => 0u8,
+        ass_core::EventKind::Comment => 1u8,
+    };
+    feed(&[kind_b, kind]);
+    feed(&ev.layer().to_le_bytes());
+    feed(&ev.margin_l().to_le_bytes());
+    feed(&ev.margin_r().to_le_bytes());
+    feed(&ev.margin_v().to_le_bytes());
+    feed(ev.style().as_bytes());
+    feed(ev.name().as_bytes());
+    feed(ev.effect().as_bytes());
+    feed(frag);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h
+}
+
+fn find_in_split_bucket(
+    coalesced: &[RecombineWorkItem],
+    cur: &RecombineWorkItem,
+    hash: u64,
+    split_buckets: &RecombineBuckets,
+    split_nodes: &[(usize, usize)],
+    pred: impl Fn(&RecombineWorkItem) -> bool,
+) -> Option<usize> {
+    let mut node_cursor = split_buckets.get(&hash).copied();
+    while let Some(node_idx) = node_cursor {
+        let (cand_idx, next_node) = split_nodes[node_idx];
+        let cand = &coalesced[cand_idx];
+        if cand.ev.end() >= cur.ev.start() && same_meta(&cand.ev, &cur.ev) && pred(cand) {
+            return Some(cand_idx);
+        }
+        node_cursor = (next_node != usize::MAX).then_some(next_node);
+    }
+    None
+}
+
+fn find_dense_split_candidate(
+    coalesced: &[RecombineWorkItem],
+    j: usize,
+    _cur_start: ass_core::AssTime,
+    split_buckets: &RecombineBuckets,
+    split_nodes: &[(usize, usize)],
+) -> Option<usize> {
+    let cur = &coalesced[j];
+    let text = cur.ev.text();
+    if text.is_empty() {
+        return None;
+    }
+
+    // 1) Earlier item has `A\N...` or `...\NA` matching current whole `text` (`Case 2c` / `2d`).
+    let hash_prefix = hash_meta_plus_tag_frag(&cur.ev, 1, text.as_bytes());
+    if let Some(hit) = find_in_split_bucket(
+        coalesced,
+        cur,
+        hash_prefix,
+        split_buckets,
+        split_nodes,
+        |c| {
+            c.ev.text()
+                .strip_prefix(text)
+                .is_some_and(|rest| rest.strip_prefix(r"\N").is_some_and(|s| !s.is_empty()))
+        },
+    ) {
+        return Some(hit);
+    }
+    let hash_suffix = hash_meta_plus_tag_frag(&cur.ev, 2, text.as_bytes());
+    if let Some(hit) = find_in_split_bucket(
+        coalesced,
+        cur,
+        hash_suffix,
+        split_buckets,
+        split_nodes,
+        |c| {
+            c.ev.text()
+                .strip_suffix(text)
+                .is_some_and(|rest| rest.strip_suffix(r"\N").is_some_and(|s| !s.is_empty()))
+        },
+    ) {
+        return Some(hit);
+    }
+
+    // 2) Current item has `\N`: match earlier whole `A` (`Case 2a` / `2b`) or `P\NA` (`Case 2e`).
+    if let Some((first, second)) = text.split_once(r"\N")
+        && !first.is_empty()
+        && !second.is_empty()
+    {
+        let h_whole_first = hash_meta_plus_tag_frag(&cur.ev, 0, first.as_bytes());
+        if let Some(hit) = find_in_split_bucket(
+            coalesced,
+            cur,
+            h_whole_first,
+            split_buckets,
+            split_nodes,
+            |c| c.ev.text() == first,
+        ) {
+            return Some(hit);
+        }
+        let h_second = hash_meta_plus_tag_frag(&cur.ev, 3, first.as_bytes());
+        if let Some(hit) =
+            find_in_split_bucket(coalesced, cur, h_second, split_buckets, split_nodes, |c| {
+                c.ev.text()
+                    .split_once(r"\N")
+                    .is_some_and(|(cf, cs)| !cf.is_empty() && cs == first)
+            })
+        {
+            return Some(hit);
+        }
+    }
+    if let Some((before_last, last)) = text.rsplit_once(r"\N")
+        && !before_last.is_empty()
+        && !last.is_empty()
+    {
+        let h_whole_last = hash_meta_plus_tag_frag(&cur.ev, 0, last.as_bytes());
+        if let Some(hit) = find_in_split_bucket(
+            coalesced,
+            cur,
+            h_whole_last,
+            split_buckets,
+            split_nodes,
+            |c| c.ev.text() == last,
+        ) {
+            return Some(hit);
+        }
+    }
+
+    None
+}
+
+fn insert_split_key(
+    coalesced: &[RecombineWorkItem],
+    idx: usize,
+    cur_start: ass_core::AssTime,
+    hash: u64,
+    split_buckets: &mut RecombineBuckets,
+    split_nodes: &mut Vec<(usize, usize)>,
+) {
+    let mut cursor = split_buckets.get(&hash).copied();
+    while let Some(node_idx) = cursor {
+        let (cand_idx, next_node) = split_nodes[node_idx];
+        if cand_idx == idx || coalesced[cand_idx].ev.end() < cur_start {
+            split_nodes[node_idx].0 = idx;
+            return;
+        }
+        cursor = (next_node != usize::MAX).then_some(next_node);
+    }
+    let prev = split_buckets
+        .insert(hash, split_nodes.len())
+        .unwrap_or(usize::MAX);
+    split_nodes.push((idx, prev));
+}
+
+fn index_split_item(
+    coalesced: &[RecombineWorkItem],
+    idx: usize,
+    cur_start: ass_core::AssTime,
+    split_buckets: &mut RecombineBuckets,
+    split_nodes: &mut Vec<(usize, usize)>,
+) {
+    let item = &coalesced[idx];
+    let text = item.ev.text();
+    if text.is_empty() {
+        return;
+    }
+    let h_whole = hash_meta_plus_tag_frag(&item.ev, 0, text.as_bytes());
+    insert_split_key(
+        coalesced,
+        idx,
+        cur_start,
+        h_whole,
+        split_buckets,
+        split_nodes,
+    );
+    if let Some((first, second)) = text.split_once(r"\N")
+        && !first.is_empty()
+        && !second.is_empty()
+    {
+        let h_pfx = hash_meta_plus_tag_frag(&item.ev, 1, first.as_bytes());
+        insert_split_key(coalesced, idx, cur_start, h_pfx, split_buckets, split_nodes);
+        let h_sec = hash_meta_plus_tag_frag(&item.ev, 3, second.as_bytes());
+        insert_split_key(coalesced, idx, cur_start, h_sec, split_buckets, split_nodes);
+    }
+    if let Some((before_last, last)) = text.rsplit_once(r"\N")
+        && !before_last.is_empty()
+        && !last.is_empty()
+    {
+        let h_sfx = hash_meta_plus_tag_frag(&item.ev, 2, last.as_bytes());
+        insert_split_key(coalesced, idx, cur_start, h_sfx, split_buckets, split_nodes);
+    }
 }
 
 #[derive(Default)]
@@ -982,11 +1265,6 @@ struct RecombineWorkItem {
     ev: AssEvent,
 }
 
-enum RecombineStructural {
-    Insert(usize, AssEvent),
-    Delete(usize, AssEvent),
-}
-
 #[inline]
 fn try_split_overlap_pair(
     cur: &mut RecombineWorkItem,
@@ -1001,65 +1279,74 @@ fn try_split_overlap_pair(
     if !overlaps {
         return false;
     }
-    let a_text = cur.ev.text().to_owned();
-    let b_text = nxt.ev.text().to_owned();
+    let a_str = cur.ev.text();
+    let b_str = nxt.ev.text();
+    if !(a_str.contains(r"\N") || b_str.contains(r"\N")) {
+        return false;
+    }
     let comb_start = cur.ev.start().min(nxt.ev.start());
     let comb_end = cur.ev.end().max(nxt.ev.end());
 
     // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-    if let Some(rest) = b_text.strip_prefix(a_text.as_str())
+    if let Some(rest) = b_str.strip_prefix(a_str)
         && let Some(b_only) = rest.strip_prefix(r"\N")
         && !b_only.is_empty()
     {
+        let b_owned = b_only.to_owned();
         cur.ev.set_start(comb_start);
         cur.ev.set_end(comb_end);
-        nxt.ev.set_text(b_only);
+        nxt.ev.set_text(&b_owned);
         return true;
     }
     // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-    if let Some(rest) = b_text.strip_suffix(a_text.as_str())
+    if let Some(rest) = b_str.strip_suffix(a_str)
         && let Some(b_only) = rest.strip_suffix(r"\N")
         && !b_only.is_empty()
     {
+        let b_owned = b_only.to_owned();
         cur.ev.set_start(comb_start);
         cur.ev.set_end(comb_end);
-        nxt.ev.set_text(b_only);
+        nxt.ev.set_text(&b_owned);
         return true;
     }
     // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
-    if let Some(rest) = a_text.strip_suffix(b_text.as_str())
+    if let Some(rest) = a_str.strip_suffix(b_str)
         && let Some(a_only) = rest.strip_suffix(r"\N")
         && !a_only.is_empty()
     {
-        cur.ev.set_text(a_only);
+        let a_owned = a_only.to_owned();
+        cur.ev.set_text(&a_owned);
         nxt.ev.set_start(comb_start);
         nxt.ev.set_end(comb_end);
         return true;
     }
     // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
-    if let Some(rest) = a_text.strip_prefix(b_text.as_str())
+    if let Some(rest) = a_str.strip_prefix(b_str)
         && let Some(a_only) = rest.strip_prefix(r"\N")
         && !a_only.is_empty()
     {
-        cur.ev.set_text(a_only);
+        let a_owned = a_only.to_owned();
+        cur.ev.set_text(&a_owned);
         nxt.ev.set_start(comb_start);
         nxt.ev.set_end(comb_end);
         return true;
     }
     // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
-    if let Some((a_first, a_second)) = a_text.split_once(r"\N")
-        && let Some((b_first, b_second)) = b_text.split_once(r"\N")
+    if let Some((a_first, a_second)) = a_str.split_once(r"\N")
+        && let Some((b_first, b_second)) = b_str.split_once(r"\N")
         && a_second == b_first
         && !a_first.is_empty()
         && !a_second.is_empty()
         && !b_second.is_empty()
     {
+        let a_first_owned = a_first.to_owned();
+        let b_second_owned = b_second.to_owned();
         let mut mid_ev = cur.ev.clone();
         mid_ev.set_start(comb_start);
         mid_ev.set_end(comb_end);
         mid_ev.set_text(a_second);
-        cur.ev.set_text(a_first);
-        nxt.ev.set_text(b_second);
+        cur.ev.set_text(&a_first_owned);
+        nxt.ev.set_text(&b_second_owned);
         let insert_anchor = match nxt.origin {
             RecombineOrigin::Existing(idx) | RecombineOrigin::Inserted(idx) => idx,
         };

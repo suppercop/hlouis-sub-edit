@@ -15,6 +15,7 @@ pub mod bundled;
 pub mod dialog;
 pub mod error;
 pub mod host;
+mod lua_pattern;
 pub mod stdlib;
 pub mod subs;
 

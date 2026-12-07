@@ -5,14 +5,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ass_core::ScriptFile;
 use karaskel::{FontTextExtents, TextExtents};
+use mlua::chunk::ChunkMode;
 use mlua::thread::ThreadStatus;
-use mlua::{HookTriggers, Lua, MultiValue, Table, Thread, Value, VmState};
+use mlua::{HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Thread, Value, VmState};
 
 use crate::bundled::BUNDLED_SCRIPTS;
 use crate::dialog::{
@@ -267,33 +268,52 @@ fn configure_sandbox_vm(
     policy: &AutomationSandboxPolicy,
     runtime: &Rc<RefCell<RuntimeState>>,
 ) -> Result<(Lua, Table), AutomationError> {
-    let lua = Lua::new();
+    let lua = if policy.safe_sandbox {
+        Lua::new_with(
+            StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::OS | StdLib::PACKAGE,
+            LuaOptions::default(),
+        )?
+    } else {
+        Lua::new()
+    };
     let _ = lua.set_memory_limit(policy.memory_limit_bytes);
 
     let aegisub_tbl = lua.create_table_with_capacity(0, 16)?;
     lua.globals().raw_set("aegisub", aegisub_tbl.clone())?;
     install_aegisub_runtime(&lua, &aegisub_tbl, runtime)?;
 
+    let hook_interval = u32::try_from(policy.max_instructions.clamp(1, 4_096)).unwrap_or(4_096);
+    let hook_step = u64::from(hook_interval);
     let hook_rt = Rc::clone(runtime);
     lua.set_global_hook(
-        HookTriggers::new().every_nth_instruction(4_096),
+        HookTriggers::new().every_nth_instruction(hook_interval),
         move |_lua, _debug| {
             let mut st = hook_rt.borrow_mut();
-            st.instructions_executed = st.instructions_executed.saturating_add(4_096);
+            st.instructions_executed = st.instructions_executed.saturating_add(hook_step);
             if st.is_cancelled() {
+                st.aborted = true;
                 return Err(mlua::Error::external(CancelledSentinel));
             }
+            if st.aborted {
+                return Err(st.abort_lua_error());
+            }
             if st.instructions_executed > st.max_instructions {
-                return Err(mlua::Error::RuntimeError(format!(
+                st.aborted = true;
+                let msg = format!(
                     "sandbox instruction budget exceeded ({})",
                     st.max_instructions
-                )));
+                );
+                st.abort_reason = Some(msg.clone());
+                return Err(mlua::Error::RuntimeError(msg));
             }
             if st.total_exec_elapsed() > st.max_wall_time {
-                return Err(mlua::Error::RuntimeError(format!(
+                st.aborted = true;
+                let msg = format!(
                     "sandbox wall-clock timeout exceeded ({:?})",
                     st.max_wall_time
-                )));
+                );
+                st.abort_reason = Some(msg.clone());
+                return Err(mlua::Error::RuntimeError(msg));
             }
             Ok(VmState::Continue)
         },
@@ -348,8 +368,11 @@ fn make_registration_runtime(
 ) -> Rc<RefCell<RuntimeState>> {
     Rc::new(RefCell::new(RuntimeState {
         logs: Vec::new(),
+        log_bytes: 0,
         trace_level: policy.trace_level,
         cancelled: false,
+        aborted: false,
+        abort_reason: None,
         cancel_flag: Arc::new(AtomicBool::new(false)),
         progress_pct: 0.0,
         progress_task: None,
@@ -476,7 +499,11 @@ fn eval_registration(
     }
 
     runtime.borrow_mut().begin_exec_slice();
-    let load_res = lua.load(&input.source).set_name(&input.filename).exec();
+    let load_res = lua
+        .load(&input.source)
+        .set_name(&input.filename)
+        .set_mode(ChunkMode::Text)
+        .exec();
     runtime.borrow_mut().pause_exec_slice();
 
     let info = build_script_info_from_globals(
@@ -531,6 +558,40 @@ impl std::fmt::Debug for MacroSession {
             .field("pending_dialog", &self.pending_dialog)
             .finish_non_exhaustive()
     }
+}
+
+fn parse_lua_selection_return(
+    ret_vals: MultiValue,
+) -> Result<(Vec<isize>, Option<isize>), AutomationError> {
+    let ret_vec: Vec<Value> = ret_vals.into_iter().collect();
+    let mut lua_sel = Vec::new();
+    let parse_isize = |v: &Value| -> Option<isize> {
+        match v {
+            Value::Integer(n) => isize::try_from(*n).ok(),
+            Value::Number(f) if f.is_finite() =>
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                Some(f.trunc() as isize)
+            }
+            _ => None,
+        }
+    };
+    if let Some(Value::Table(sel_tbl)) = ret_vec.first() {
+        let sel_len = sel_tbl.raw_len();
+        if sel_len > MAX_SUBS_BATCH {
+            return Err(AutomationError::ResourceLimit(format!(
+                "returned selection table length {sel_len} exceeds maximum {MAX_SUBS_BATCH}"
+            )));
+        }
+        lua_sel.reserve(sel_len.min(1024));
+        for i in 1..=sel_len {
+            if let Some(idx) = parse_isize(&sel_tbl.raw_get::<Value>(i)?) {
+                lua_sel.push(idx);
+            }
+        }
+    }
+    let lua_act = ret_vec.get(1).and_then(parse_isize);
+    Ok((lua_sel, lua_act))
 }
 
 impl MacroSession {
@@ -613,45 +674,36 @@ impl MacroSession {
                     return Ok((None, MacroStep::Cancelled { logs }));
                 }
 
-                let ret_vec: Vec<Value> = ret_vals.into_iter().collect();
-                let mut lua_sel = Vec::new();
-                let parse_isize = |v: &Value| -> Option<isize> {
-                    match v {
-                        Value::Integer(n) => isize::try_from(*n).ok(),
-                        Value::Number(f) if f.is_finite() =>
-                        {
-                            #[allow(clippy::cast_possible_truncation)]
-                            Some(f.trunc() as isize)
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some(Value::Table(sel_tbl)) = ret_vec.first() {
-                    let sel_len = sel_tbl.raw_len();
-                    if sel_len > MAX_SUBS_BATCH {
-                        return Err(AutomationError::ResourceLimit(format!(
-                            "returned selection table length {sel_len} exceeds maximum {MAX_SUBS_BATCH}"
-                        )));
-                    }
-                    lua_sel.reserve(sel_len.min(1024));
-                    for i in 1..=sel_len {
-                        if let Some(idx) = parse_isize(&sel_tbl.raw_get::<Value>(i)?) {
-                            lua_sel.push(idx);
-                        }
-                    }
-                }
-                let lua_act = ret_vec.get(1).and_then(parse_isize);
+                let (lua_sel, lua_act) = parse_lua_selection_return(ret_vals)?;
 
-                let subs_snapshot = self.subs_state.borrow().clone();
+                let Self {
+                    macro_info,
+                    thread,
+                    subs_state,
+                    runtime,
+                    pending_dialog: _,
+                    initial_subs_ud,
+                    initial_sel_tbl,
+                    initial_act_val,
+                    lua,
+                } = self;
+                drop(initial_subs_ud);
+                drop(initial_sel_tbl);
+                drop(initial_act_val);
+                drop(thread);
+                drop(lua);
+
+                let subs_snapshot = Rc::try_unwrap(subs_state)
+                    .map_or_else(|rc| rc.borrow().clone(), RefCell::into_inner);
                 let (selected_events, active_event) =
                     subs_snapshot.lua_to_events_selection(&lua_sel, lua_act);
                 let out_script = subs_snapshot.into_script();
-                let rt = self.runtime.borrow();
+                let rt = runtime.borrow();
                 let logs = rt.logs.clone();
-                let summary = format!("Automation: {}", self.macro_info.name);
+                let summary = format!("Automation: {}", macro_info.name);
                 let outcome = MacroOutcome {
-                    macro_id: self.macro_info.macro_id.clone(),
-                    macro_name: self.macro_info.name.clone(),
+                    macro_id: macro_info.macro_id,
+                    macro_name: macro_info.name,
                     script: out_script,
                     selected_events,
                     active_event,
@@ -710,6 +762,7 @@ fn map_lua_exec_error(err: mlua::Error, runtime: &RuntimeState) -> AutomationErr
     if msg.contains("budget exceeded")
         || msg.contains("timeout exceeded")
         || msg.contains("not enough memory")
+        || (msg.contains("exceeds") && msg.contains("limit"))
     {
         return AutomationError::ResourceLimit(msg);
     }
@@ -727,8 +780,42 @@ pub struct FilterOutcome {
     pub logs: Vec<MacroLogEntry>,
 }
 
+static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
+
+struct CachedValidationVm {
+    source_len: usize,
+    source_hash: u64,
+    policy: AutomationSandboxPolicy,
+    include_dirs: Vec<PathBuf>,
+    runtime: Rc<RefCell<RuntimeState>>,
+    val_fns: Vec<(String, Option<mlua::Function>)>,
+    // Keep `lua` LAST so Lua function handles drop before the VM.
+    lua: Lua,
+}
+
+thread_local! {
+    static VALIDATION_VM_CACHE: RefCell<HashMap<(u64, String), CachedValidationVm>> =
+        RefCell::new(HashMap::new());
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn clear_validation_cache_for_host(host_id: u64) {
+    VALIDATION_VM_CACHE.with(|cache| {
+        cache.borrow_mut().retain(|(hid, _), _| *hid != host_id);
+    });
+}
+
 /// Central host managing discovered Lua Automation 4 scripts, macros, filters, and execution.
 pub struct AutomationHost {
+    host_id: u64,
     policy: AutomationSandboxPolicy,
     include_bundled: bool,
     autoload_dirs: Vec<PathBuf>,
@@ -742,6 +829,12 @@ pub struct AutomationHost {
     validation_cache: HashMap<String, bool>,
 }
 
+impl Drop for AutomationHost {
+    fn drop(&mut self) {
+        clear_validation_cache_for_host(self.host_id);
+    }
+}
+
 impl Default for AutomationHost {
     fn default() -> Self {
         Self::new(AutomationSandboxPolicy::default(), true)
@@ -752,7 +845,9 @@ impl AutomationHost {
     /// Creates a new Automation 4 host with optional bundled example macros.
     #[must_use]
     pub fn new(policy: AutomationSandboxPolicy, include_bundled: bool) -> Self {
+        let host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
         let mut host = Self {
+            host_id,
             policy,
             include_bundled,
             autoload_dirs: Vec::new(),
@@ -781,7 +876,10 @@ impl AutomationHost {
 
     /// Updates sandbox policy.
     pub fn set_policy(&mut self, policy: AutomationSandboxPolicy) {
-        self.policy = policy;
+        if self.policy != policy {
+            self.policy = policy;
+            clear_validation_cache_for_host(self.host_id);
+        }
     }
 
     /// Returns active sandbox policy.
@@ -855,6 +953,7 @@ impl AutomationHost {
         self.macros.clear();
         self.filters.clear();
         self.validation_cache.clear();
+        clear_validation_cache_for_host(self.host_id);
 
         if self.include_bundled {
             let inc_dirs = self.include_dirs.clone();
@@ -1156,10 +1255,65 @@ impl AutomationHost {
         selected_events: &[usize],
         active_event: Option<usize>,
     ) -> HashMap<String, bool> {
+        let any_validation = self.scripts.iter().any(|rec| {
+            rec.info.load_error.is_none()
+                && self
+                    .macros
+                    .iter()
+                    .any(|m| m.script_id == rec.info.script_id && m.has_validation)
+        });
+        if !any_validation {
+            let mut results = HashMap::with_capacity(self.macros.len());
+            for rec in &self.scripts {
+                let enabled = rec.info.load_error.is_none();
+                for m in self
+                    .macros
+                    .iter()
+                    .filter(|m| m.script_id == rec.info.script_id)
+                {
+                    results.insert(m.macro_id.clone(), enabled);
+                }
+            }
+            self.validation_cache.clone_from(&results);
+            return results;
+        }
+        self.validate_all_macros_shared(Arc::new(script.clone()), selected_events, active_event)
+    }
+
+    /// Evaluates macro validations using a shared [`Arc<ScriptFile>`] (zero full-script clone).
+    pub fn validate_all_macros_shared(
+        &mut self,
+        script: Arc<ScriptFile>,
+        selected_events: &[usize],
+        active_event: Option<usize>,
+    ) -> HashMap<String, bool> {
         let mut results = HashMap::with_capacity(self.macros.len());
-        let subs_snapshot = SubsState::from_script(script);
-        let (lua_sel, lua_act) =
-            subs_snapshot.events_to_lua_selection(selected_events, active_event);
+        let any_validation = self.scripts.iter().any(|rec| {
+            rec.info.load_error.is_none()
+                && self
+                    .macros
+                    .iter()
+                    .any(|m| m.script_id == rec.info.script_id && m.has_validation)
+        });
+        if !any_validation {
+            for rec in &self.scripts {
+                let enabled = rec.info.load_error.is_none();
+                for m in self
+                    .macros
+                    .iter()
+                    .filter(|m| m.script_id == rec.info.script_id)
+                {
+                    results.insert(m.macro_id.clone(), enabled);
+                }
+            }
+            self.validation_cache.clone_from(&results);
+            return results;
+        }
+
+        let shared_subs = Rc::new(RefCell::new(SubsState::from_shared_script(script)));
+        let (lua_sel, lua_act) = shared_subs
+            .borrow()
+            .events_to_lua_selection(selected_events, active_event);
 
         for rec in &self.scripts {
             let script_macros: Vec<&AutomationMacroSpec> = self
@@ -1183,17 +1337,24 @@ impl AutomationHost {
                 continue;
             }
 
-            let val_map = eval_script_validations(
+            let val_map = eval_script_validations_cached(
+                self.host_id,
+                &rec.info.script_id,
                 &rec.source,
                 &rec.info.filename,
                 &rec.include_dirs,
                 &self.policy,
-                subs_snapshot.clone(),
+                &shared_subs,
                 &lua_sel,
                 lua_act,
             );
-            for (idx, m) in script_macros.into_iter().enumerate() {
-                let enabled = val_map.get(idx).copied().unwrap_or(true);
+            for (idx, m) in script_macros.iter().enumerate() {
+                let same_name_ordinal = script_macros[..idx]
+                    .iter()
+                    .filter(|prev| prev.name == m.name)
+                    .count();
+                let enabled = resolve_named_callback(&val_map, &m.name, idx, same_name_ordinal)
+                    .unwrap_or(false);
                 results.insert(m.macro_id.clone(), enabled);
             }
         }
@@ -1214,8 +1375,11 @@ impl AutomationHost {
     ) -> Rc<RefCell<RuntimeState>> {
         Rc::new(RefCell::new(RuntimeState {
             logs: Vec::new(),
+            log_bytes: 0,
             trace_level: self.policy.trace_level,
             cancelled: false,
+            aborted: false,
+            abort_reason: None,
             cancel_flag: ctx
                 .cancel_flag
                 .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
@@ -1277,6 +1441,13 @@ impl AutomationHost {
             .filter(|m| m.script_id == script_rec.info.script_id)
             .position(|m| m.macro_id == macro_id)
             .ok_or_else(|| AutomationError::MacroNotFound(macro_id.to_owned()))?;
+        let same_name_ordinal = self
+            .macros
+            .iter()
+            .filter(|m| m.script_id == script_rec.info.script_id)
+            .take(macro_local_idx)
+            .filter(|m| m.name == macro_spec.name)
+            .count();
 
         let subs_state = Rc::new(RefCell::new(SubsState::from_script(script)));
         let (lua_sel, lua_act) = subs_state
@@ -1285,20 +1456,21 @@ impl AutomationHost {
         let runtime = self.create_macro_runtime(&script_rec.include_dirs, ctx);
 
         let (lua, aegisub_tbl) = configure_sandbox_vm(&self.policy, &runtime)?;
-        let proc_fns: Rc<RefCell<Vec<mlua::Function>>> = Rc::new(RefCell::new(Vec::new()));
+        let proc_fns: Rc<RefCell<Vec<(String, mlua::Function)>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let pf_c = Rc::clone(&proc_fns);
         aegisub_tbl.raw_set(
             "register_macro",
             lua.create_function(
                 move |_,
-                      (_name, _desc, proc_fn, _val, _act): (
+                      (name, _desc, proc_fn, _val, _act): (
                     String,
                     Option<String>,
                     mlua::Function,
                     Option<Value>,
                     Option<Value>,
                 )| {
-                    pf_c.borrow_mut().push(proc_fn);
+                    pf_c.borrow_mut().push((name, proc_fn));
                     Ok(())
                 },
             )?,
@@ -1317,22 +1489,22 @@ impl AutomationHost {
         let load_res = lua
             .load(&script_rec.source)
             .set_name(&script_rec.info.filename)
+            .set_mode(ChunkMode::Text)
             .exec();
         runtime.borrow_mut().pause_exec_slice();
         if let Err(err) = load_res {
             return Err(map_lua_exec_error(err, &runtime.borrow()));
         }
 
-        let target_fn = proc_fns
-            .borrow()
-            .get(macro_local_idx)
-            .cloned()
-            .ok_or_else(|| AutomationError::MacroNotFound(macro_id.to_owned()))?;
+        let target_fn = resolve_named_callback(
+            &proc_fns.borrow(),
+            &macro_spec.name,
+            macro_local_idx,
+            same_name_ordinal,
+        )
+        .ok_or_else(|| AutomationError::MacroNotFound(macro_id.to_owned()))?;
 
-        let subs_ud = lua.create_userdata(SubsHandle {
-            state: Rc::clone(&subs_state),
-            read_only: false,
-        })?;
+        let subs_ud = lua.create_userdata(SubsHandle::new(Rc::clone(&subs_state), false))?;
         let sel_tbl = lua.create_table_with_capacity(lua_sel.len(), 0)?;
         for (pos, idx1) in lua_sel.into_iter().enumerate() {
             #[allow(clippy::cast_possible_wrap)]
@@ -1384,12 +1556,22 @@ impl AutomationHost {
             .filter(|f| f.script_id == script_rec.info.script_id)
             .position(|f| f.filter_id == filter_id)
             .ok_or_else(|| AutomationError::FilterNotFound(filter_id.to_owned()))?;
+        let same_name_ordinal = self
+            .filters
+            .iter()
+            .filter(|f| f.script_id == script_rec.info.script_id)
+            .take(local_idx)
+            .filter(|f| f.name == filter_spec.name)
+            .count();
 
         let subs_state = Rc::new(RefCell::new(SubsState::from_script(script)));
         let runtime = Rc::new(RefCell::new(RuntimeState {
             logs: Vec::new(),
+            log_bytes: 0,
             trace_level: self.policy.trace_level,
             cancelled: false,
+            aborted: false,
+            abort_reason: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             progress_pct: 0.0,
             progress_task: None,
@@ -1409,7 +1591,8 @@ impl AutomationHost {
         }));
 
         let (lua, aegisub_tbl) = configure_sandbox_vm(&self.policy, &runtime)?;
-        let proc_fns: Rc<RefCell<Vec<mlua::Function>>> = Rc::new(RefCell::new(Vec::new()));
+        let proc_fns: Rc<RefCell<Vec<(String, mlua::Function)>>> =
+            Rc::new(RefCell::new(Vec::new()));
         let pf_c = Rc::clone(&proc_fns);
         aegisub_tbl.raw_set(
             "register_macro",
@@ -1419,14 +1602,14 @@ impl AutomationHost {
             "register_filter",
             lua.create_function(
                 move |_,
-                      (_name, _desc, _prio, proc_fn, _panel): (
+                      (name, _desc, _prio, proc_fn, _panel): (
                     String,
                     Option<String>,
                     Option<i32>,
                     mlua::Function,
                     Option<Value>,
                 )| {
-                    pf_c.borrow_mut().push(proc_fn);
+                    pf_c.borrow_mut().push((name, proc_fn));
                     Ok(())
                 },
             )?,
@@ -1440,20 +1623,20 @@ impl AutomationHost {
         let load_res = lua
             .load(&script_rec.source)
             .set_name(&script_rec.info.filename)
+            .set_mode(ChunkMode::Text)
             .exec();
         runtime.borrow_mut().pause_exec_slice();
         if let Err(err) = load_res {
             return Err(map_lua_exec_error(err, &runtime.borrow()));
         }
-        let target_fn = proc_fns
-            .borrow()
-            .get(local_idx)
-            .cloned()
-            .ok_or_else(|| AutomationError::FilterNotFound(filter_id.to_owned()))?;
-        let subs_ud = lua.create_userdata(SubsHandle {
-            state: Rc::clone(&subs_state),
-            read_only: false,
-        })?;
+        let target_fn = resolve_named_callback(
+            &proc_fns.borrow(),
+            &filter_spec.name,
+            local_idx,
+            same_name_ordinal,
+        )
+        .ok_or_else(|| AutomationError::FilterNotFound(filter_id.to_owned()))?;
+        let subs_ud = lua.create_userdata(SubsHandle::new(Rc::clone(&subs_state), false))?;
         let cfg_tbl = lua.create_table()?;
         if let Some(vals) = settings {
             for (k, v) in vals {
@@ -1470,8 +1653,15 @@ impl AutomationHost {
             return Err(AutomationError::Cancelled);
         }
 
-        let out_script = subs_state.borrow().clone().into_script();
+        drop(target_fn);
+        drop(proc_fns);
+        drop(aegisub_tbl);
+        drop(lua);
+
         let logs = runtime.borrow().logs.clone();
+        let out_script = Rc::try_unwrap(subs_state)
+            .map_or_else(|rc| rc.borrow().clone(), RefCell::into_inner)
+            .into_script();
         Ok(FilterOutcome {
             filter_name: filter_spec.name,
             script: out_script,
@@ -1480,19 +1670,40 @@ impl AutomationHost {
     }
 }
 
-fn eval_script_validations(
+fn resolve_named_callback<T: Clone>(
+    entries: &[(String, T)],
+    target_name: &str,
+    local_idx: usize,
+    same_name_ordinal: usize,
+) -> Option<T> {
+    if let Some((name, val)) = entries.get(local_idx)
+        && name == target_name
+    {
+        return Some(val.clone());
+    }
+    entries
+        .iter()
+        .filter(|(name, _)| name == target_name)
+        .nth(same_name_ordinal)
+        .map(|(_, val)| val.clone())
+}
+
+type ValidationFnEntry = (String, Option<mlua::Function>);
+
+fn build_validation_vm(
     source: &str,
     filename: &str,
     include_dirs: &[PathBuf],
     policy: &AutomationSandboxPolicy,
-    subs_snapshot: SubsState,
-    sel1: &[usize],
-    act1: Option<usize>,
-) -> Vec<bool> {
+    source_hash: u64,
+) -> Option<CachedValidationVm> {
     let runtime = Rc::new(RefCell::new(RuntimeState {
         logs: Vec::new(),
+        log_bytes: 0,
         trace_level: policy.trace_level,
         cancelled: false,
+        aborted: false,
+        abort_reason: None,
         cancel_flag: Arc::new(AtomicBool::new(false)),
         progress_pct: 0.0,
         progress_task: None,
@@ -1510,21 +1721,15 @@ fn eval_script_validations(
         clipboard: Arc::new(Mutex::new(String::new())),
         safe_sandbox: policy.safe_sandbox,
     }));
-
-    if policy.safe_sandbox && source.as_bytes().starts_with(b"\x1b") {
-        return Vec::new();
-    }
-    let Ok((lua, aegisub_tbl)) = configure_sandbox_vm(policy, &runtime) else {
-        return Vec::new();
-    };
-    let val_fns: Rc<RefCell<Vec<Option<mlua::Function>>>> = Rc::new(RefCell::new(Vec::new()));
+    let (lua, aegisub_tbl) = configure_sandbox_vm(policy, &runtime).ok()?;
+    let val_fns: Rc<RefCell<Vec<ValidationFnEntry>>> = Rc::new(RefCell::new(Vec::new()));
     let vf_c = Rc::clone(&val_fns);
-    if aegisub_tbl
+    aegisub_tbl
         .raw_set(
             "register_macro",
             lua.create_function(
                 move |_,
-                      (_name, _desc, _proc, val_fn, _act): (
+                      (name, _desc, _proc, val_fn, _act): (
                     String,
                     Option<String>,
                     Value,
@@ -1535,16 +1740,13 @@ fn eval_script_validations(
                         Some(Value::Function(func)) => Some(func),
                         _ => None,
                     };
-                    vf_c.borrow_mut().push(f);
+                    vf_c.borrow_mut().push((name, f));
                     Ok(())
                 },
             )
             .ok(),
         )
-        .is_err()
-    {
-        return Vec::new();
-    }
+        .ok()?;
     let _ = aegisub_tbl.raw_set(
         "register_filter",
         lua.create_function(|_, _: mlua::Variadic<Value>| Ok(()))
@@ -1552,20 +1754,89 @@ fn eval_script_validations(
     );
 
     runtime.borrow_mut().begin_exec_slice();
-    let load_res = lua.load(source).set_name(filename).exec();
+    let load_res = lua
+        .load(source)
+        .set_name(filename)
+        .set_mode(ChunkMode::Text)
+        .exec();
     runtime.borrow_mut().pause_exec_slice();
     if load_res.is_err() {
+        return None;
+    }
+    let fns = val_fns.borrow().clone();
+    drop(val_fns);
+    drop(aegisub_tbl);
+    Some(CachedValidationVm {
+        source_len: source.len(),
+        source_hash,
+        policy: policy.clone(),
+        include_dirs: include_dirs.to_vec(),
+        runtime,
+        val_fns: fns,
+        lua,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_script_validations_cached(
+    host_id: u64,
+    script_id: &str,
+    source: &str,
+    filename: &str,
+    include_dirs: &[PathBuf],
+    policy: &AutomationSandboxPolicy,
+    shared_subs: &Rc<RefCell<SubsState>>,
+    sel1: &[usize],
+    act1: Option<usize>,
+) -> Vec<(String, bool)> {
+    if policy.safe_sandbox && source.as_bytes().starts_with(b"\x1b") {
         return Vec::new();
     }
+    let source_len = source.len();
+    let source_hash = fnv1a_64(source.as_bytes());
+    let key = (host_id, script_id.to_owned());
 
-    let subs_rc = Rc::new(RefCell::new(subs_snapshot));
-    let Ok(subs_ud) = lua.create_userdata(SubsHandle {
-        state: subs_rc,
-        read_only: true,
-    }) else {
+    let mut cached = VALIDATION_VM_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if let Some(entry) = map.get(&key)
+            && entry.source_len == source_len
+            && entry.source_hash == source_hash
+            && entry.policy == *policy
+            && entry.include_dirs == include_dirs
+        {
+            return map.remove(&key);
+        }
+        map.remove(&key);
+        None
+    });
+
+    if let Some(ref mut entry) = cached {
+        let mut rt = entry.runtime.borrow_mut();
+        rt.logs.clear();
+        rt.log_bytes = 0;
+        rt.cancelled = false;
+        rt.aborted = false;
+        rt.abort_reason = None;
+        rt.active_execution_ns = 0;
+        rt.active_slice_start = None;
+        rt.instructions_executed = 0;
+        rt.max_wall_time = policy.max_wall_time;
+        rt.max_instructions = policy.max_instructions;
+    } else {
+        cached = build_validation_vm(source, filename, include_dirs, policy, source_hash);
+    }
+
+    let Some(entry) = cached else {
         return Vec::new();
     };
-    let Ok(sel_tbl) = lua.create_table_with_capacity(sel1.len(), 0) else {
+
+    let Ok(subs_ud) = entry
+        .lua
+        .create_userdata(SubsHandle::new(Rc::clone(shared_subs), true))
+    else {
+        return Vec::new();
+    };
+    let Ok(sel_tbl) = entry.lua.create_table_with_capacity(sel1.len(), 0) else {
         return Vec::new();
     };
     for (pos, &idx1) in sel1.iter().enumerate() {
@@ -1575,21 +1846,36 @@ fn eval_script_validations(
     #[allow(clippy::cast_possible_wrap)]
     let act_val = act1.map_or(Value::Nil, |a| Value::Integer(a as i64));
 
-    let fns = val_fns.borrow();
-    let mut out = Vec::with_capacity(fns.len());
-    for opt_fn in fns.iter() {
+    let mut out = Vec::with_capacity(entry.val_fns.len());
+    let mut keep_cached = true;
+    for (name, opt_fn) in &entry.val_fns {
         let Some(f) = opt_fn else {
-            out.push(true);
+            out.push((name.clone(), true));
             continue;
         };
-        runtime.borrow_mut().begin_exec_slice();
-        let ok = f
-            .call::<MultiValue>((subs_ud.clone(), sel_tbl.clone(), act_val.clone()))
-            .ok()
-            .and_then(|mv| mv.into_iter().next())
-            .is_some_and(|v| !matches!(v, Value::Boolean(false) | Value::Nil));
-        runtime.borrow_mut().pause_exec_slice();
-        out.push(ok);
+        entry.runtime.borrow_mut().begin_exec_slice();
+        let call_res = f.call::<MultiValue>((subs_ud.clone(), sel_tbl.clone(), act_val.clone()));
+        entry.runtime.borrow_mut().pause_exec_slice();
+        let ok = if let Ok(mv) = call_res {
+            mv.into_iter()
+                .next()
+                .is_some_and(|v| !matches!(v, Value::Boolean(false) | Value::Nil))
+        } else {
+            keep_cached = false;
+            false
+        };
+        if entry.runtime.borrow().aborted || entry.runtime.borrow().is_cancelled() {
+            keep_cached = false;
+        }
+        out.push((name.clone(), ok));
+    }
+
+    drop(subs_ud);
+    drop(sel_tbl);
+    if keep_cached {
+        VALIDATION_VM_CACHE.with(|cache| {
+            cache.borrow_mut().insert(key, entry);
+        });
     }
     out
 }
