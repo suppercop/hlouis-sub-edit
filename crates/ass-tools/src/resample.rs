@@ -286,17 +286,28 @@ fn parse_ycbcr_colorspace(s: &str) -> Option<YcbcrColorspace> {
     }
 }
 
-fn resolve_color_converter(script: &ScriptFile, opts: &ResampleOptions) -> Option<YcbcrConverter> {
+fn resolve_color_converter(
+    script: &ScriptFile,
+    opts: &ResampleOptions,
+    source_ycbcr_matrix: Option<&str>,
+) -> Option<YcbcrConverter> {
     let dst = parse_ycbcr_colorspace(opts.ycbcr_matrix.as_deref()?)?;
-    let existing = script.script_info().and_then(|s| s.get("YCbCr Matrix"));
-    let src = match existing.map(str::trim) {
-        None | Some("") => YcbcrColorspace {
-            // Matches Aegisub's Header::to_effective() default on missing header.
-            matrix: YcbcrMatrix::Bt601,
-            range: YcbcrRange::Tv,
-        },
-        Some(s) if s.eq_ignore_ascii_case("None") => return None,
-        Some(s) => parse_ycbcr_colorspace(s)?,
+    let override_src = source_ycbcr_matrix
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+    let src = if let Some(s) = override_src {
+        parse_ycbcr_colorspace(s)?
+    } else {
+        let existing = script.script_info().and_then(|s| s.get("YCbCr Matrix"));
+        match existing.map(str::trim) {
+            None | Some("") => YcbcrColorspace {
+                // Matches Aegisub's Header::to_effective() default on missing header.
+                matrix: YcbcrMatrix::Bt601,
+                range: YcbcrRange::Tv,
+            },
+            Some(s) if s.eq_ignore_ascii_case("None") => return None,
+            Some(s) => parse_ycbcr_colorspace(s)?,
+        }
     };
     if src == dst {
         None
@@ -314,10 +325,24 @@ fn resolve_color_converter(script: &ScriptFile, opts: &ResampleOptions) -> Optio
 ///
 /// # Errors
 /// Returns [`ToolsError`] if source or destination dimensions are zero or invalid.
-#[allow(clippy::too_many_lines)]
 pub fn resample_resolution(
     script: &ScriptFile,
     opts: &ResampleOptions,
+) -> Result<EditCommand, ToolsError> {
+    resample_resolution_with_source_matrix(script, opts, None)
+}
+
+/// Resamples `script` to the target resolution in `opts`, honoring an optional non-empty,
+/// non-`"None"` `source_ycbcr_matrix` override when resolving color conversion (falling back to
+/// `[Script Info] YCbCr Matrix` when `None`, empty, or `"None"`).
+///
+/// # Errors
+/// Returns [`ToolsError`] if source or destination dimensions are zero or invalid.
+#[allow(clippy::too_many_lines)]
+pub fn resample_resolution_with_source_matrix(
+    script: &ScriptFile,
+    opts: &ResampleOptions,
+    source_ycbcr_matrix: Option<&str>,
 ) -> Result<EditCommand, ToolsError> {
     if opts.dest_x == 0 || opts.dest_y == 0 {
         return Err(ToolsError::InvalidResolution(opts.dest_x, opts.dest_y));
@@ -340,7 +365,7 @@ pub fn resample_resolution(
         opts,
         scaled_border_and_shadow,
     );
-    state.color_conv = resolve_color_converter(script, opts);
+    state.color_conv = resolve_color_converter(script, opts, source_ycbcr_matrix);
 
     let ev_cap = script
         .events_section()
@@ -892,40 +917,61 @@ fn write_resampled_transform(
     changed: &mut bool,
     depth: u8,
 ) {
-    let mut parts = [""; 4];
-    let mut count = 0usize;
+    let mut comma_positions = [0usize; 3];
+    let mut comma_count = 0usize;
     let mut depth_parens: u32 = 0;
-    let mut start = 0usize;
     for (idx, b) in inner.bytes().enumerate() {
         match b {
             b'(' => depth_parens = depth_parens.saturating_add(1),
             b')' => depth_parens = depth_parens.saturating_sub(1),
-            b',' if depth_parens == 0 && count < 3 => {
-                parts[count] = &inner[start..idx];
-                count += 1;
-                start = idx + 1;
+            b'\\' if depth_parens == 0 => break,
+            b',' if depth_parens == 0 && comma_count < 3 => {
+                comma_positions[comma_count] = idx;
+                comma_count += 1;
             }
             _ => {}
         }
     }
-    parts[count] = &inner[start..];
-    count += 1;
 
-    let (t1, t2, accel, tags_str) = match count {
-        1 => (None, None, None, parts[0]),
-        2 => (None, None, fast_parse_f64(parts[0]), parts[1]),
-        3 => (
-            parts[0].trim().parse::<i64>().ok(),
-            parts[1].trim().parse::<i64>().ok(),
-            None,
-            parts[2],
-        ),
-        _ => (
-            parts[0].trim().parse::<i64>().ok(),
-            parts[1].trim().parse::<i64>().ok(),
-            fast_parse_f64(parts[2]),
-            parts[3],
-        ),
+    let (t1, t2, accel, tags_str) = match comma_count {
+        0 => (None, None, None, inner),
+        1 => {
+            let c0 = comma_positions[0];
+            if let Some(a) = fast_parse_f64(&inner[..c0]) {
+                (None, None, Some(a), &inner[c0 + 1..])
+            } else {
+                (None, None, None, inner)
+            }
+        }
+        2 => {
+            let c0 = comma_positions[0];
+            let c1 = comma_positions[1];
+            if let (Ok(a), Ok(b)) = (
+                inner[..c0].trim().parse::<i64>(),
+                inner[c0 + 1..c1].trim().parse::<i64>(),
+            ) {
+                (Some(a), Some(b), None, &inner[c1 + 1..])
+            } else {
+                (None, None, None, inner)
+            }
+        }
+        _ => {
+            let c0 = comma_positions[0];
+            let c1 = comma_positions[1];
+            let c2 = comma_positions[2];
+            if let (Ok(a), Ok(b)) = (
+                inner[..c0].trim().parse::<i64>(),
+                inner[c0 + 1..c1].trim().parse::<i64>(),
+            ) {
+                if let Some(acc) = fast_parse_f64(&inner[c1 + 1..c2]) {
+                    (Some(a), Some(b), Some(acc), &inner[c2 + 1..])
+                } else {
+                    (Some(a), Some(b), None, &inner[c1 + 1..])
+                }
+            } else {
+                (None, None, None, inner)
+            }
+        }
     };
 
     let save_len = out.len();
@@ -1892,6 +1938,89 @@ Dialogue: 0,0:00:00.00,0:00:02.00,*TOPSIGN,,0,0,40,,Top with star prefix
         assert_ne!(
             mv_ci[0], 60,
             "expected top alignment 8 MarginV shift, got {mv_ci:?}"
+        );
+    }
+
+    #[test]
+    fn transform_preserves_tags_before_commas_and_unparsed_prefix_slots() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\t(0,500,\\fnArial, Bold\\fs20)\\t(\\fnComic, Sans\\fs24)\\t(0,500,bad,\\fs30)\\t(bad,slot,\\fs40)}Hi
+";
+        let mut script = parse_ass(raw).value;
+        resample_resolution(&script, &ResampleOptions::new(1920, 1080))
+            .expect("resample")
+            .apply(&mut script)
+            .expect("apply");
+        let text = script.events().next().unwrap().text();
+        assert_eq!(
+            text,
+            r"{\t(0,500,\fnArial, Bold\fs30)\t(\fnComic, Sans\fs36)\t(0,500,bad,\fs45)\t(bad,slot,\fs60)}Hi"
+        );
+    }
+
+    #[test]
+    fn resample_with_source_ycbcr_matrix_overrides_none_header() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+YCbCr Matrix: None
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H0000FF00,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\c&H00FF00&}Green
+";
+        let mut opts = ResampleOptions::new(1280, 720);
+        opts.ycbcr_matrix = Some("TV.709".to_owned());
+
+        // Without source override (or with None / "None"), `[Script Info] YCbCr Matrix: None` disables color conversion.
+        let mut no_override = parse_ass(raw).value;
+        resample_resolution_with_source_matrix(&no_override, &opts, Some("None"))
+            .expect("no override")
+            .apply(&mut no_override)
+            .expect("apply no override");
+        assert_eq!(
+            no_override.styles().next().unwrap().primary_colour(),
+            "&H0000FF00"
+        );
+        assert_eq!(
+            no_override.events().next().unwrap().text(),
+            r"{\c&H00FF00&}Green"
+        );
+
+        // With `source_ycbcr_matrix = Some("TV.601")` -> `dest = "TV.709"`, colours convert even when header is `None`.
+        let mut with_override = parse_ass(raw).value;
+        resample_resolution_with_source_matrix(&with_override, &opts, Some("TV.601"))
+            .expect("with override")
+            .apply(&mut with_override)
+            .expect("apply with override");
+        assert_eq!(
+            with_override.script_info().unwrap().get("YCbCr Matrix"),
+            Some("TV.709")
+        );
+        assert_ne!(
+            with_override.styles().next().unwrap().primary_colour(),
+            "&H0000FF00"
+        );
+        assert_ne!(
+            with_override.events().next().unwrap().text(),
+            r"{\c&H00FF00&}Green"
         );
     }
 }

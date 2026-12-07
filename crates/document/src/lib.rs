@@ -305,6 +305,7 @@ pub struct DocumentController {
     saved_undo_depth: Option<usize>,
     undo_min_steps: usize,
     last_load_warnings: Vec<ParseWarning>,
+    last_flush_error: Option<String>,
 }
 
 impl Default for DocumentController {
@@ -347,6 +348,7 @@ impl DocumentController {
             saved_undo_depth: Some(0),
             undo_min_steps: DEFAULT_MIN_HISTORY_STEPS,
             last_load_warnings: Vec::new(),
+            last_flush_error: None,
         }
     }
 
@@ -452,16 +454,19 @@ impl DocumentController {
         }
     }
 
-    /// Updates active line and selection set, flushing any pending amend on a different line.
-    pub fn set_selection(&mut self, active: Option<usize>, selected: &[usize]) {
+    fn flush_amend_for_selection(&mut self, active: Option<usize>) -> Result<(), DocumentError> {
         if let Some(ref a) = self.amend_state {
             let amend_line = match a.field {
                 AmendField::Text(i) | AmendField::StartTime(i) | AmendField::EndTime(i) => i,
             };
             if active != Some(amend_line) {
-                let _ = self.flush_amend();
+                self.flush_amend()?;
             }
         }
+        Ok(())
+    }
+
+    fn apply_selection_state(&mut self, active: Option<usize>, selected: &[usize]) {
         let count = self
             .script
             .events_section()
@@ -489,6 +494,39 @@ impl DocumentController {
             self.active_line = None;
         }
         self.notify(CommitType::SELECTION, false);
+    }
+
+    /// Updates active line and selection set, flushing any pending amend on a different line and
+    /// returning any flush error instead of ignoring it.
+    ///
+    /// # Errors
+    /// Returns [`DocumentError`] if flushing the active amend buffer fails.
+    pub fn try_set_selection(
+        &mut self,
+        active: Option<usize>,
+        selected: &[usize],
+    ) -> Result<(), DocumentError> {
+        self.flush_amend_for_selection(active)?;
+        self.apply_selection_state(active, selected);
+        Ok(())
+    }
+
+    /// Updates active line and selection set, flushing any pending amend on a different line.
+    ///
+    /// If flushing an orphaned amend buffer fails, the error is logged and stored for inspection
+    /// via [`Self::take_last_flush_error`] rather than silently discarded.
+    pub fn set_selection(&mut self, active: Option<usize>, selected: &[usize]) {
+        if let Err(err) = self.flush_amend_for_selection(active) {
+            eprintln!("document: set_selection failed to flush pending amend: {err}");
+            self.last_flush_error = Some(err.to_string());
+        }
+        self.apply_selection_state(active, selected);
+    }
+
+    /// Returns and clears the last error captured by [`Self::set_selection`], if any.
+    #[must_use]
+    pub fn take_last_flush_error(&mut self) -> Option<String> {
+        self.last_flush_error.take()
     }
 
     /// Whether the document has unsaved edits relative to the last save/open.
@@ -617,6 +655,19 @@ impl DocumentController {
         &mut self,
         folds: &[ass_core::FoldRange],
     ) -> Result<(), DocumentError> {
+        let existing = ass_core::extract_folds(&self.script);
+        let unchanged = if existing.as_slice() == folds {
+            true
+        } else if existing.len() == folds.len() && folds.len() > 1 {
+            let mut sorted = folds.to_vec();
+            sorted.sort_by_key(|f| (f.start, std::cmp::Reverse(f.end), f.id));
+            existing == sorted
+        } else {
+            false
+        };
+        if unchanged {
+            return Ok(());
+        }
         self.flush_amend()?;
         ass_core::write_folds(&mut self.script, folds);
         self.dirty = true;
@@ -1090,6 +1141,7 @@ impl DocumentController {
         self.desc_cursor = 0;
         self.amend_text_idx = usize::MAX;
         self.amend_state = None;
+        self.last_flush_error = None;
         let count = self
             .script
             .events_section()
@@ -1379,5 +1431,96 @@ mod tests {
         }])
         .expect("valid flush succeeds");
         assert_eq!(doc.script().events().next().expect("ev").text(), "Edited");
+    }
+
+    #[test]
+    fn try_sync_folds_to_script_noop_preserves_clean_state_saved_depth_and_pending_amend() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Line 0",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(200),
+            AssTime::from_cs(400),
+            "Line 1",
+        ));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("folds.ass");
+
+        let mut doc = DocumentController::new(script);
+        doc.save_as(&file).expect("save initial");
+        assert!(!doc.is_dirty());
+        let commit_before = doc.commit_id();
+        let nt_before = doc.non_text_revision();
+
+        // Syncing empty folds on a script with no folds must be a complete no-op.
+        doc.try_sync_folds_to_script(&[]).expect("noop empty");
+        assert!(!doc.is_dirty());
+        assert!(!doc.is_autosave_dirty());
+        assert_eq!(doc.saved_undo_depth, Some(0));
+        assert_eq!(doc.commit_id(), commit_before);
+        assert_eq!(doc.non_text_revision(), nt_before);
+
+        // Syncing an existing fold must mark dirty, and syncing the identical fold again must be a no-op.
+        let fold = ass_core::FoldRange {
+            id: 1,
+            start: 0,
+            end: 1,
+            collapsed: true,
+        };
+        doc.try_sync_folds_to_script(&[fold]).expect("add fold");
+        assert!(doc.is_dirty());
+        doc.save_as(&file).expect("save folded");
+        assert!(!doc.is_dirty());
+        let commit_after_save = doc.commit_id();
+        let nt_after_save = doc.non_text_revision();
+
+        // Active amend is NOT flushed prematurely when folds are unchanged.
+        doc.amend_text(0, "typing", "Line 0 edit").expect("amend");
+        let commit_amid_amend = doc.commit_id();
+        doc.try_sync_folds_to_script(&[fold]).expect("noop fold");
+        assert!(doc.amended_text_line().is_some());
+        assert_eq!(doc.commit_id(), commit_amid_amend);
+        assert_eq!(doc.non_text_revision(), nt_after_save);
+
+        // Once flushed and saved cleanly, another no-op fold sync leaves saved_undo_depth intact.
+        doc.save_as(&file).expect("save after amend");
+        let saved_depth = doc.saved_undo_depth;
+        assert!(saved_depth.is_some());
+        doc.try_sync_folds_to_script(&[fold]).expect("noop again");
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.saved_undo_depth, saved_depth);
+        assert_ne!(commit_after_save, 0);
+    }
+
+    #[test]
+    fn set_selection_and_try_set_selection_handle_flush_amend_errors() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "Line 0",
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "Line 1",
+        ));
+        let mut doc = DocumentController::new(script);
+        doc.amend_text(1, "typing", "Line 1 edited").expect("amend");
+        // Corrupt backing events count directly to simulate an out-of-range flush failure.
+        doc.script.events_section_mut().unwrap().remove_event(1);
+
+        let err = doc.try_set_selection(Some(0), &[0]).unwrap_err();
+        assert!(matches!(err, DocumentError::Ass(_)));
+
+        doc.set_selection(Some(0), &[0]);
+        let recorded = doc.take_last_flush_error();
+        assert!(recorded.is_some(), "flush error must not be discarded");
+        assert!(doc.take_last_flush_error().is_none());
     }
 }

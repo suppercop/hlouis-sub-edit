@@ -448,7 +448,7 @@ fn stream_validate_and_count_ass_events(path: &Path) -> Result<usize, StreamCoun
         }
         let trimmed = slice.strip_suffix(b"\n").unwrap_or(slice);
         let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
-        if std::str::from_utf8(trimmed).is_err() {
+        if trimmed.contains(&b'\0') || std::str::from_utf8(trimmed).is_err() {
             // Fall back to encoding detector (Shift_JIS / CP1252 / BOM-less UTF-16) from offset 0.
             let mut full_file = reader.into_inner();
             full_file
@@ -1393,6 +1393,22 @@ mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].event_line_count, 2);
+    }
+
+    #[test]
+    fn scan_recoverable_scripts_counts_bomless_pure_ascii_utf16le_and_utf16be() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line1\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line2\n";
+        let little_endian_bytes: Vec<u8> = ass.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let big_endian_bytes: Vec<u8> = ass.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        fs::write(dir.path().join("le.ass"), &little_endian_bytes).expect("write le");
+        fs::write(dir.path().join("be.ass"), &big_endian_bytes).expect("write be");
+
+        let report = scan_recoverable_scripts(dir.path()).expect("scan");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].event_line_count, 2);
+        assert_eq!(report.entries[1].event_line_count, 2);
     }
 }
 

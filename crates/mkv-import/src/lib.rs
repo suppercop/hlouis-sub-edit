@@ -609,13 +609,27 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         let ev_sec = merged.ensure_events_section_mut();
         for ev in ext.script.events() {
             let mut cloned = ev.clone();
+            let raw_style = ev.style();
             style_key_buf.clear();
-            style_key_buf.push_str(ev.style());
+            style_key_buf.push_str(raw_style);
             style_key_buf.make_ascii_lowercase();
-            let mapped_style = style_rename_map
-                .get(&style_key_buf)
-                .unwrap_or(&fallback_style);
-            cloned.set_style(mapped_style.clone());
+            if let Some(mapped) = style_rename_map.get(&style_key_buf) {
+                cloned.set_style(mapped.clone());
+            } else if let Some(stripped) = raw_style.strip_prefix('*') {
+                style_key_buf.clear();
+                style_key_buf.push_str(stripped);
+                style_key_buf.make_ascii_lowercase();
+                if let Some(mapped) = style_rename_map.get(&style_key_buf) {
+                    r_tag_buf.clear();
+                    r_tag_buf.push('*');
+                    r_tag_buf.push_str(mapped);
+                    cloned.set_style(r_tag_buf.as_str());
+                } else {
+                    cloned.set_style(fallback_style.clone());
+                }
+            } else {
+                cloned.set_style(fallback_style.clone());
+            }
             if rewrite_r_tags_in_text(
                 cloned.text(),
                 &style_rename_map,
@@ -658,9 +672,20 @@ fn rewrite_r_tags_in_text(
         let mut j = i + 1;
         while j < block_end {
             if bytes[j] == b'\\' && j + 1 < block_end && bytes[j + 1] == b'r' {
+                if bytes[j + 1..block_end].starts_with(b"rnd") {
+                    j += 4;
+                    continue;
+                }
                 let arg_start = j + 2;
                 let mut arg_end = arg_start;
+                let mut paren_depth: u32 = 0;
                 while arg_end < block_end && bytes[arg_end] != b'\\' {
+                    match bytes[arg_end] {
+                        b'(' => paren_depth = paren_depth.saturating_add(1),
+                        b')' if paren_depth == 0 => break,
+                        b')' => paren_depth -= 1,
+                        _ => {}
+                    }
                     arg_end += 1;
                 }
                 let raw_arg = &text[arg_start..arg_end];
@@ -674,6 +699,19 @@ fn rewrite_r_tags_in_text(
                         out.push_str(new_style);
                         copied_up_to = arg_end;
                         changed = true;
+                    } else if let Some(after_star) = trimmed.strip_prefix('*')
+                        && !after_star.is_empty()
+                    {
+                        key_buf.clear();
+                        key_buf.push_str(after_star);
+                        key_buf.make_ascii_lowercase();
+                        if let Some(new_style) = rename_map.get(key_buf) {
+                            let star_offset = raw_arg.len() - raw_arg.trim_start().len();
+                            out.push_str(&text[copied_up_to..=(arg_start + star_offset)]);
+                            out.push_str(new_style);
+                            copied_up_to = arg_end;
+                            changed = true;
+                        }
                     }
                 }
                 j = arg_end;
@@ -1736,5 +1774,73 @@ mod tests {
         let evs: Vec<&AssEvent> = merged.events().collect();
         assert_eq!(evs[0].style(), "Track1_Sign");
         assert_eq!(evs[0].text(), r"{\rTrack1_Sign\rnd10}Hi");
+    }
+
+    #[test]
+    fn merge_extracted_preserves_star_style_transform_r_and_never_matches_rnd_tags() {
+        let mut s1 = ScriptFile::new_default();
+        s1.styles_section_mut()
+            .expect("styles")
+            .get_style_mut(0)
+            .expect("default")
+            .set_name("Main");
+        let mut sign_st = ass_core::AssStyle::default();
+        sign_st.set_name("Sign");
+        s1.ensure_styles_section_mut().insert_style(1, sign_st);
+        // Include a decoy style named "nd5" / "ndx10" to prove `\rnd*` never matches `\r`.
+        let mut rnd_decoy_st = ass_core::AssStyle::default();
+        rnd_decoy_st.set_name("nd5");
+        s1.ensure_styles_section_mut().insert_style(2, rnd_decoy_st);
+        let mut axis_decoy_st = ass_core::AssStyle::default();
+        axis_decoy_st.set_name("ndx10");
+        s1.ensure_styles_section_mut()
+            .insert_style(3, axis_decoy_st);
+
+        let mut ev = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\t(\rSign)\t(0,100,\r*Sign)\rnd5\rndx10\rndy20\rndz30}Hi",
+        );
+        ev.set_style("*Sign");
+        s1.ensure_events_section_mut().push_event(ev);
+
+        let track = TrackInfo {
+            number: 1,
+            track_type: TrackType::Subtitle,
+            codec_id: "S_TEXT/ASS".to_owned(),
+            subtitle_codec: SubtitleCodec::Ass,
+            language: Some("eng".to_owned()),
+            language_bcp47: None,
+            name: None,
+            is_default: true,
+            is_forced: false,
+            codec_private: None,
+            encodings: Vec::new(),
+        };
+        let track2 = TrackInfo {
+            number: 2,
+            is_default: false,
+            ..track.clone()
+        };
+        let merged = merge_extracted(vec![
+            ExtractedTrack {
+                track,
+                script: s1,
+                event_count: 1,
+                warnings: Vec::new(),
+            },
+            ExtractedTrack {
+                track: track2,
+                script: ScriptFile::new_default(),
+                event_count: 0,
+                warnings: Vec::new(),
+            },
+        ]);
+        let out_ev = merged.events().next().expect("ev");
+        assert_eq!(out_ev.style(), "*Track1_Sign");
+        assert_eq!(
+            out_ev.text(),
+            r"{\t(\rTrack1_Sign)\t(0,100,\r*Track1_Sign)\rnd5\rndx10\rndy20\rndz30}Hi"
+        );
     }
 }

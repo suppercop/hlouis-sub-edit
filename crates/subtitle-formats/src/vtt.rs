@@ -78,7 +78,9 @@ fn is_vtt_non_cue_block(trimmed: &str, next_line: Option<&str>) -> bool {
 pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
     let mut script = ScriptFile::new_default();
     let mut warnings = Vec::new();
-    let text = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let (has_bom, line_ending, text) = crate::strip_bom_and_detect_line_ending(input);
+    script.has_bom = has_bom;
+    script.line_ending = line_ending;
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
 
@@ -153,7 +155,14 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
 
         ass_buf.clear();
         srt_text_to_ass_into(&raw_cue, &mut ass_buf);
+        if end < start {
+            warnings.push("WebVTT cue ends earlier than start, clamped".to_owned());
+        }
         sec.push_event(AssEvent::dialogue(start, end.max(start), ass_buf.clone()));
+    }
+
+    if script.events_section().is_none_or(|e| e.event_count() == 0) {
+        warnings.push("WebVTT file contains 0 subtitle cues".to_owned());
     }
 
     (script, warnings)
@@ -162,8 +171,10 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
 /// Decodes bytes with charset detection and parses `WebVTT`.
 #[must_use]
 pub fn parse_vtt_bytes(bytes: &[u8]) -> (ScriptFile, Vec<String>) {
-    let (decoded, _enc) = decode_bytes(bytes);
-    parse_vtt(&decoded)
+    let (decoded, enc) = decode_bytes(bytes);
+    let (mut script, warnings) = parse_vtt(&decoded);
+    script.has_bom = enc.has_bom;
+    (script, warnings)
 }
 
 fn format_vtt_time(t: AssTime, out: &mut String) {
@@ -297,6 +308,8 @@ mod tests {
             REGION_2\n00:00:05.000 --> 00:00:06.000\nThird cue\n";
         let (script, warnings) = parse_vtt(vtt);
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(!script.has_bom);
+        assert_eq!(script.line_ending, ass_core::LineEnding::Lf);
         let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts, vec!["First cue", "Second cue", "Third cue"]);
     }
@@ -333,7 +346,17 @@ mod tests {
             00:00:02.500 --> 00:00:04.500\r\n\
             Overlapping cue\r\n";
         let (script, warnings) = parse_vtt(vtt);
-        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected inverted cue warning: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("earlier than start"),
+            "unexpected warning: {warnings:?}"
+        );
+        assert!(script.has_bom);
+        assert_eq!(script.line_ending, ass_core::LineEnding::CrLf);
         let evs: Vec<&AssEvent> = script.events().collect();
         assert_eq!(evs.len(), 4);
         assert_eq!(evs[0].start().as_cs(), 125);

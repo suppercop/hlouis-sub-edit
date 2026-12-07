@@ -684,3 +684,92 @@ fn g14_preview_track_does_not_skip_uncued_cluster_zero() {
         .collect();
     assert_eq!(texts, vec!["Earliest Cluster 0", "Late line 1"]);
 }
+
+#[test]
+fn preview_track_uses_cues_to_jump_over_uncued_intermediate_clusters() {
+    let mut te1 = elem_uint(id::TRACK_NUMBER, 1);
+    te1.extend(elem_uint(id::TRACK_TYPE, 17));
+    te1.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+    let mut te2 = elem_uint(id::TRACK_NUMBER, 2);
+    te2.extend(elem_uint(id::TRACK_TYPE, 1));
+    te2.extend(elem_str(id::CODEC_ID, "V_UNCOMPRESSED"));
+
+    let mut tracks_body = elem(id::TRACK_ENTRY, &te1);
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te2));
+    let info_el = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    let tracks_el = elem(id::TRACKS, &tracks_body);
+
+    // Cluster 0: only video (track 2) -> 0 lines for track 1.
+    let mut c0_body = elem_uint(id::CLUSTER_TIMESTAMP, 0);
+    c0_body.extend(elem(
+        id::BLOCK_GROUP,
+        &elem(id::BLOCK, &build_block_payload(2, 0, 0, b"video")),
+    ));
+    let cluster0 = elem(id::CLUSTER, &c0_body);
+
+    // Cluster 1 (uncued for track 1): skipped when Cues jump directly to Cluster 2.
+    let mut c1_body = elem_uint(id::CLUSTER_TIMESTAMP, 10_000);
+    let mut bg1 = elem(
+        id::BLOCK,
+        &build_block_payload(1, 0, 0, b"Uncued intermediate line"),
+    );
+    bg1.extend(elem_uint(id::BLOCK_DURATION, 500));
+    c1_body.extend(elem(id::BLOCK_GROUP, &bg1));
+    let cluster1 = elem(id::CLUSTER, &c1_body);
+
+    // Cluster 2 (cued for track 1): Cues acceleration jumps directly here.
+    let mut c2_body = elem_uint(id::CLUSTER_TIMESTAMP, 30_000);
+    for (idx, txt) in [b"Cued line 1", b"Cued line 2"].iter().enumerate() {
+        let mut bg = elem(
+            id::BLOCK,
+            &build_block_payload(1, i16::try_from(idx * 500).expect("i16"), 0, *txt),
+        );
+        bg.extend(elem_uint(id::BLOCK_DURATION, 400));
+        c2_body.extend(elem(id::BLOCK_GROUP, &bg));
+    }
+    let cluster2 = elem(id::CLUSTER, &c2_body);
+
+    let make_seek_head = |cues_rel: u32| {
+        let mut entry = elem_uint(id::SEEK_ID, u64::from(id::CUES));
+        encode_id(id::SEEK_POSITION, &mut entry);
+        encode_vint(4, &mut entry);
+        entry.extend_from_slice(&cues_rel.to_be_bytes());
+        elem(id::SEEK_HEAD, &elem(id::SEEK, &entry))
+    };
+    let sh_len = make_seek_head(0).len();
+
+    let c2_rel =
+        (sh_len + info_el.len() + tracks_el.len() + cluster0.len() + cluster1.len()) as u64;
+    let mut ctp = elem_uint(id::CUE_TRACK, 1);
+    ctp.extend(elem_uint(id::CUE_CLUSTER_POSITION, c2_rel));
+    let cues_el = elem(
+        id::CUES,
+        &elem(id::CUE_POINT, &elem(id::CUE_TRACK_POSITIONS, &ctp)),
+    );
+    let cues_offset_rel = u32::try_from(
+        sh_len + info_el.len() + tracks_el.len() + cluster0.len() + cluster1.len() + cluster2.len(),
+    )
+    .expect("u32");
+    let seek_head = make_seek_head(cues_offset_rel);
+    assert_eq!(seek_head.len(), sh_len);
+
+    let mut seg_body = Vec::new();
+    seg_body.extend(&seek_head);
+    seg_body.extend(&info_el);
+    seg_body.extend(&tracks_el);
+    seg_body.extend(&cluster0);
+    seg_body.extend(&cluster1);
+    seg_body.extend(&cluster2);
+    seg_body.extend(&cues_el);
+
+    let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv.extend(elem(id::SEGMENT, &seg_body));
+
+    let preview = preview_track(Cursor::new(&mkv), 1, 2, None).expect("preview");
+    let texts: Vec<&str> = preview
+        .script
+        .events()
+        .map(ass_core::AssEvent::text)
+        .collect();
+    assert_eq!(texts, vec!["Cued line 1", "Cued line 2"]);
+}

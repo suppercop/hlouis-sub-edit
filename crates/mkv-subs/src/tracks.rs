@@ -140,7 +140,6 @@ pub(crate) struct MkvMetadata {
     /// Tracks belonging specifically to the primary (first) Segment when chained segments override `tracks`.
     primary_tracks_override: Option<Vec<TrackInfo>>,
     /// Cluster byte offsets (absolute file offsets) indexed by track number from `Cues`.
-    #[allow(dead_code)]
     pub cue_clusters_by_track: HashMap<u64, Vec<u64>>,
     /// First cluster offset encountered during initial scan, if any.
     pub first_cluster_pos: Option<u64>,

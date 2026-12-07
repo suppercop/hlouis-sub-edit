@@ -603,13 +603,7 @@ pub fn open_subtitle_text(
             txt::open_txt_with_options(text, &txt_opts)?
         }
         SubtitleFormat::Ttxt => ttxt::open_ttxt(text)?,
-        SubtitleFormat::WebVtt => {
-            let (s, mut w) = vtt::parse_vtt(text);
-            if s.events_section().is_none_or(|e| e.event_count() == 0) {
-                w.push("WebVTT file contains 0 subtitle cues".to_owned());
-            }
-            (s, w)
-        }
+        SubtitleFormat::WebVtt => vtt::parse_vtt(text),
         SubtitleFormat::EbuStl | SubtitleFormat::Encore | SubtitleFormat::TranStation => {
             return Err(SubtitleFormatError::UnsupportedFormat(
                 format.extension().to_owned(),
@@ -978,6 +972,20 @@ fn compose_vn_tones(text: &str) -> String {
 }
 
 #[inline]
+pub(crate) fn strip_bom_and_detect_line_ending(text: &str) -> (bool, ass_core::LineEnding, &str) {
+    let (has_bom, body) = match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let line_ending = if body.contains("\r\n") {
+        ass_core::LineEnding::CrLf
+    } else {
+        ass_core::LineEnding::Lf
+    };
+    (has_bom, line_ending, body)
+}
+
+#[inline]
 fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
     bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
@@ -985,7 +993,57 @@ fn ends_with_ascii_ci(bytes: &[u8], suffix: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::SubtitleFormat;
+    use crate::microdvd::open_microdvd;
+    use crate::ttxt::open_ttxt;
+    use crate::txt::{TxtImportOptions, open_txt_with_options};
+    use crate::vtt::{parse_vtt, parse_vtt_bytes};
+    use ass_core::LineEnding;
     use std::path::Path;
+
+    #[test]
+    fn direct_parsers_detect_bom_and_line_ending_and_vtt_warnings() {
+        let (vtt_lf, vtt_warn) = parse_vtt("WEBVTT\n\n00:05.000 --> 00:02.000\nInverted\n");
+        assert!(!vtt_lf.has_bom);
+        assert_eq!(vtt_lf.line_ending, LineEnding::Lf);
+        assert!(vtt_warn.iter().any(|w| w.contains("earlier than start")));
+
+        let (vtt_empty, empty_warn) = parse_vtt("WEBVTT\n\n");
+        assert!(!vtt_empty.has_bom);
+        assert_eq!(vtt_empty.line_ending, LineEnding::Lf);
+        assert!(empty_warn.iter().any(|w| w.contains("0 subtitle cues")));
+
+        let (vtt_bom, _) =
+            parse_vtt_bytes(b"\xEF\xBB\xBFWEBVTT\r\n\r\n00:01.000 --> 00:02.000\r\nHi\r\n");
+        assert!(vtt_bom.has_bom);
+        assert_eq!(vtt_bom.line_ending, LineEnding::CrLf);
+
+        let (mdvd_lf, _) = open_microdvd("{0}{25}Hello\n", Some(25.0)).expect("microdvd lf");
+        assert!(!mdvd_lf.has_bom);
+        assert_eq!(mdvd_lf.line_ending, LineEnding::Lf);
+        let (mdvd_bom, _) =
+            open_microdvd("\u{FEFF}{0}{25}Hello\r\n", Some(25.0)).expect("microdvd bom");
+        assert!(mdvd_bom.has_bom);
+        assert_eq!(mdvd_bom.line_ending, LineEnding::CrLf);
+
+        let ttxt_xml = "<TextStream version=\"1.1\"><TextSample sampleTime=\"00:00:01.000\">Hi</TextSample></TextStream>\n";
+        let (ttxt_lf, _) = open_ttxt(ttxt_xml).expect("ttxt lf");
+        assert!(!ttxt_lf.has_bom);
+        assert_eq!(ttxt_lf.line_ending, LineEnding::Lf);
+        let (ttxt_bom, _) =
+            open_ttxt(&format!("\u{FEFF}{}", ttxt_xml.replace('\n', "\r\n"))).expect("ttxt bom");
+        assert!(ttxt_bom.has_bom);
+        assert_eq!(ttxt_bom.line_ending, LineEnding::CrLf);
+
+        let (plain_lf, _) =
+            open_txt_with_options("Line one\n", &TxtImportOptions::default()).expect("txt lf");
+        assert!(!plain_lf.has_bom);
+        assert_eq!(plain_lf.line_ending, LineEnding::Lf);
+        let (plain_bom, _) =
+            open_txt_with_options("\u{FEFF}Line one\r\n", &TxtImportOptions::default())
+                .expect("txt bom");
+        assert!(plain_bom.has_bom);
+        assert_eq!(plain_bom.line_ending, LineEnding::CrLf);
+    }
 
     #[test]
     fn from_path_handles_multibyte_utf8_and_compound_suffixes() {

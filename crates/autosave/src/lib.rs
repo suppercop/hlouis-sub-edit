@@ -49,7 +49,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const AGE_PRUNE_INTERVAL: Duration = Duration::from_secs(3600);
 use thiserror::Error;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1211,6 +1213,7 @@ fn execute_worker_job(
     shared: &WorkerShared,
     stem: &str,
     job: PendingJob,
+    run_age_prune: bool,
 ) -> Result<PathBuf, AutosaveError> {
     if shared.cancel_gen.0.load(Ordering::Acquire) > job.enqueued_gen {
         return Err(AutosaveError::Cancelled);
@@ -1227,9 +1230,12 @@ fn execute_worker_job(
             write_autosave_now(&config.autosave_dir, stem, &bytes, config.max_keep, None)?
         }
     };
-    if config.max_age_days > 0 {
-        let _ =
-            prune_expired_autosaves(&config.autosave_dir, config.max_age_days, SystemTime::now())?;
+    if run_age_prune
+        && config.max_age_days > 0
+        && let Err(err) =
+            prune_expired_autosaves(&config.autosave_dir, config.max_age_days, SystemTime::now())
+    {
+        eprintln!("autosave: periodic age-based prune failed: {err}");
     }
     Ok(path)
 }
@@ -1246,6 +1252,7 @@ fn run_worker_thread(
     {
         eprintln!("autosave: startup age-based prune failed: {err}");
     }
+    let mut last_age_prune = Instant::now();
     let mut stem_buf = String::new();
     loop {
         let next = {
@@ -1275,7 +1282,12 @@ fn run_worker_thread(
         let Some(job) = next else {
             break;
         };
-        let res = execute_worker_job(config, shared, &stem_buf, job);
+        let run_age_prune =
+            config.max_age_days > 0 && last_age_prune.elapsed() >= AGE_PRUNE_INTERVAL;
+        if run_age_prune {
+            last_age_prune = Instant::now();
+        }
+        let res = execute_worker_job(config, shared, &stem_buf, job, run_age_prune);
         if res_tx.send(res).is_ok() {
             shared.results_ready.0.store(true, Ordering::SeqCst);
         }
@@ -1498,8 +1510,8 @@ fn prune_old_autosaves(
                 continue;
             }
             match fs::remove_file(old) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => removed += 1,
                 Err(e) => {
                     if first_failure.is_none() {
                         first_failure = Some(AutosaveError::PruneFailed {
@@ -1509,7 +1521,6 @@ fn prune_old_autosaves(
                     }
                 }
             }
-            removed += 1;
         }
         if let Some(err) = first_failure {
             return Err(err);
@@ -2128,5 +2139,105 @@ mod tests {
         let raw_long_second = format!("{}.second", "TiếngViệt".repeat(30));
         assert!(sanitize_stem(&raw_long_second).ends_with(".second"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worker_rate_limits_age_prune_and_treats_age_prune_errors_as_non_fatal() {
+        let base = temp_test_dir("worker_age_prune_rate_limit");
+        let cfg = AutosaveConfig {
+            autosave_dir: base.join("autosave"),
+            max_keep: 3,
+            max_age_days: 1,
+            ..AutosaveConfig::from_base_dir(&base)
+        };
+        let worker = AutosaveWorker::spawn(cfg.clone()).expect("spawn");
+        worker
+            .enqueue_bytes("ep", b"warmup".to_vec())
+            .expect("enqueue warmup");
+        let _ = worker.recv_result().expect("warmup save must succeed");
+
+        let expired = cfg
+            .autosave_dir
+            .join("unrelated.AUTOSAVE.1700000000000-1.ass");
+        fs::write(&expired, b"expired").expect("write expired");
+        let stale_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&expired)
+            .expect("open expired")
+            .set_modified(stale_time)
+            .expect("set_modified");
+
+        worker
+            .enqueue_bytes("ep", b"second".to_vec())
+            .expect("enqueue second");
+        let second_path = worker.recv_result().expect("second save must succeed");
+        assert!(second_path.exists());
+        assert!(
+            expired.exists(),
+            "per-save worker should not scan/delete expired unrelated files within rate-limit interval"
+        );
+        let shared = Arc::clone(&worker.shared);
+        drop(worker);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            let locked_handle = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&expired)
+                .expect("lock expired");
+            assert!(
+                prune_expired_autosaves(&cfg.autosave_dir, cfg.max_age_days, SystemTime::now())
+                    .is_err(),
+                "locked expired file should make prune_expired_autosaves return Err"
+            );
+
+            let saved = execute_worker_job(
+                &cfg,
+                &shared,
+                "ep",
+                PendingJob {
+                    enqueued_gen: 0,
+                    payload: PendingPayload::Bytes(b"with-age-prune".to_vec()),
+                },
+                true,
+            )
+            .expect("age prune error must be non-fatal after save succeeds");
+            assert!(saved.exists());
+            drop(locked_handle);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_old_autosaves_only_counts_removed_files_when_oldest_is_locked() {
+        let dir = temp_test_dir("prune_counts_removed");
+        let f0 = dir.join("ep.AUTOSAVE.1700000000000-1.ass");
+        let f1 = dir.join("ep.AUTOSAVE.1700000000000-2.ass");
+        let f2 = dir.join("ep.AUTOSAVE.1700000000000-3.ass");
+        let f3 = dir.join("ep.AUTOSAVE.1700000000000-4.ass");
+        // A directory squatting on the oldest autosave name fails fs::remove_file on all OSes.
+        fs::create_dir_all(&f0).expect("mkdir f0");
+        for f in [&f1, &f2, &f3] {
+            fs::write(f, b"x").expect("write");
+        }
+
+        // 4 entries total, max_keep = 2 => must remove 2 removable files even when f0 fails.
+        let res = prune_old_autosaves(&dir, "ep", 2, None);
+        assert!(matches!(res, Err(AutosaveError::PruneFailed { .. })));
+        assert!(f0.exists(), "locked oldest entry remains");
+        assert!(!f1.exists(), "f1 must be pruned");
+        assert!(
+            !f2.exists(),
+            "f2 must also be pruned instead of counting failed f0 removal"
+        );
+        assert!(f3.exists(), "newest f3 kept");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

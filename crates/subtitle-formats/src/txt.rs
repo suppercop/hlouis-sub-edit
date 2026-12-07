@@ -39,8 +39,10 @@ pub fn open_txt_with_options(
         return Err(SubtitleFormatError::EmptyInput);
     }
 
-    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let (has_bom, line_ending, body) = crate::strip_bom_and_detect_line_ending(text);
     let mut script = ScriptFile::new_default();
+    script.has_bom = has_bom;
+    script.line_ending = line_ending;
     let mut warnings = Vec::new();
     let mut current_actor = String::new();
     let sec = script.ensure_events_section_mut();

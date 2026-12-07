@@ -25,7 +25,9 @@ pub use karaoke::{
     KaraokeSyllable, merge_syllables, parse_karaoke_syllables, rebuild_karaoke_line,
     rebuild_karaoke_line_into, split_syllable,
 };
-pub use resample::{AspectRatioMode, ResampleOptions, resample_resolution};
+pub use resample::{
+    AspectRatioMode, ResampleOptions, resample_resolution, resample_resolution_with_source_matrix,
+};
 pub use select::{MatchMode, SelectField, SelectLinesOptions, SelectionAction, select_lines};
 pub use shift::{ShiftAffect, ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget, shift_times};
 pub use tpp::{AdjacentLinkConfig, KeyframeSnapConfig, TppOptions, timing_post_process};
@@ -198,7 +200,13 @@ fn match_tag_name_fast(bytes: &[u8], start: usize) -> (&str, usize) {
             b'm' if rest.starts_with(b"move") => Some("move"),
             b'o' if rest.starts_with(b"org") => Some("org"),
             b'r' => {
-                if rest.starts_with(b"rnd") {
+                if rest.starts_with(b"rndx") {
+                    Some("rndx")
+                } else if rest.starts_with(b"rndy") {
+                    Some("rndy")
+                } else if rest.starts_with(b"rndz") {
+                    Some("rndz")
+                } else if rest.starts_with(b"rnd") {
                     Some("rnd")
                 } else {
                     Some("r")
@@ -385,7 +393,7 @@ mod tests {
     fn scan_override_block_fast_matches_ass_core() {
         let cases = [
             r"{comment\pos(960,540)\org(100,200)\move(10,20,30,40,0,500)\fad(150,200)\t(0,400,1.5,\frz360\alpha&HFF&)\clip(0,0,100,50)\iclip(2,m 0 0 l 10 10)\k25\kf40\K10\ko15\kt5\unknownTag42}",
-            r"{\1img(a)\2vc(b)\3va(c)\4c&HFF&\1a&H00&\xbord2\ybord3\xshad1\yshad-1\fscx120\fscy80\fade(0,1,2,3,4,5,6)\blur2\bord1\shad1\fsvp1\fsc100\fsp2\frx10\fry20\frz30\fax0.1\fay0.2\pbo4\frs5\rnd1\fnArial\fs40\fe1\fr15\be1\an8\a2\b1\i1\u1\s1\c&H00&\p1\q2\rDefault}",
+            r"{\1img(a)\2vc(b)\3va(c)\4c&HFF&\1a&H00&\xbord2\ybord3\xshad1\yshad-1\fscx120\fscy80\fade(0,1,2,3,4,5,6)\blur2\bord1\shad1\fsvp1\fsc100\fsp2\frx10\fry20\frz30\fax0.1\fay0.2\pbo4\frs5\rnd1\rndx10\rndy20\rndz30\fnArial\fs40\fe1\fr15\be1\an8\a2\b1\i1\u1\s1\c&H00&\p1\q2\rDefault}",
             r"{Tiếng Việt\pos(1,2) unclosed",
             r"{\123\foo99}",
             r"{\fnFont (1\fs40}",

@@ -386,9 +386,11 @@ fn srt_html_to_ass_into(input: &str, out: &mut String, scratch: &mut SrtHtmlScra
         {
             emit_font_open_tag(tag_content, out, scratch);
         } else {
-            // Unknown HTML-like tag (or literal `<...>`): keep verbatim.
+            // Unrecognized `<...`: emit literal `'<'` and advance by 1 byte so a stray `<`
+            // never swallows a following valid HTML tag (e.g. `"a < b <b>hi</b>"`).
             out.push('<');
-            out.push_str(&after_lt[..=gt]);
+            rest = after_lt;
+            continue;
         }
         rest = &after_lt[gt + 1..];
     }
@@ -746,5 +748,16 @@ mod tests {
             .text()
             .to_owned();
         assert_eq!(text_unmatched, "Plain text");
+
+        // Stray `<` before an HTML tag must emit literal `<` without swallowing `<b>hi</b>`.
+        let srt_lt = "1\n00:00:01,000 --> 00:00:02,000\na < b <b>hi</b> & <unknown>x</unknown>\n";
+        let text_lt = parse_srt(srt_lt)
+            .value
+            .events()
+            .next()
+            .unwrap()
+            .text()
+            .to_owned();
+        assert_eq!(text_lt, r"a < b {\b1}hi{\b0} & <unknown>x</unknown>");
     }
 }

@@ -7,6 +7,7 @@
 use egui::{Color32, FontId, Galley, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use settings::AppSettings;
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
@@ -63,6 +64,25 @@ pub struct LogRecord {
     pub message: String,
 }
 
+#[derive(Debug, Clone)]
+struct InnerLogRecord {
+    timestamp_ms: u64,
+    level: LogLevel,
+    target: Cow<'static, str>,
+    message: String,
+}
+
+impl From<&InnerLogRecord> for LogRecord {
+    fn from(r: &InnerLogRecord) -> Self {
+        Self {
+            timestamp_ms: r.timestamp_ms,
+            level: r.level,
+            target: r.target.as_ref().to_owned(),
+            message: r.message.clone(),
+        }
+    }
+}
+
 /// Thread-safe bounded ring buffer backing both [`TracingRingLayer`] and [`show_log_window`].
 #[derive(Debug, Clone)]
 pub struct RingLogBuffer {
@@ -81,11 +101,11 @@ struct RingInner {
     capacity: usize,
     head: usize,
     revision: u64,
-    entries: Vec<LogRecord>,
+    entries: Vec<InnerLogRecord>,
 }
 
 impl RingInner {
-    fn iter_chronological(&self) -> impl Iterator<Item = &LogRecord> {
+    fn iter_chronological(&self) -> impl Iterator<Item = &InnerLogRecord> {
         let (first, second) = if self.entries.len() < self.capacity {
             (self.entries.as_slice(), &[][..])
         } else {
@@ -144,7 +164,7 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
 }
 
 #[inline]
-fn record_matches(r: &LogRecord, min_level: LogLevel, m_low: &str, s_low: &str) -> bool {
+fn record_matches(r: &InnerLogRecord, min_level: LogLevel, m_low: &str, s_low: &str) -> bool {
     r.level >= min_level
         && (m_low.is_empty() || contains_ascii_ci(&r.target, m_low))
         && (s_low.is_empty()
@@ -175,6 +195,16 @@ impl RingLogBuffer {
     /// capacity).
     #[inline]
     pub fn push(&self, record: LogRecord) {
+        self.push_inner(InnerLogRecord {
+            timestamp_ms: record.timestamp_ms,
+            level: record.level,
+            target: Cow::Owned(record.target),
+            message: record.message,
+        });
+    }
+
+    #[inline]
+    fn push_inner(&self, record: InnerLogRecord) {
         let mut guard = self
             .shared
             .inner
@@ -236,7 +266,7 @@ impl RingLogBuffer {
         guard
             .iter_chronological()
             .filter(|r| record_matches(r, min_level, &m_low, &s_low))
-            .cloned()
+            .map(LogRecord::from)
             .collect()
     }
 
@@ -288,42 +318,62 @@ impl RingLogBuffer {
         Arc::as_ptr(&self.shared) as usize
     }
 
-    fn fill_formatted_rows(
+    fn fill_formatted_rows_with_scratch(
         &self,
         min_level: LogLevel,
         module_filter: &str,
         search: &str,
+        scratch: &mut Vec<InnerLogRecord>,
         out: &mut Vec<(LogLevel, String)>,
     ) -> u64 {
-        out.clear();
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
-        let guard = self
-            .shared
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for r in guard
-            .iter_chronological()
-            .filter(|r| record_matches(r, min_level, &m_low, &s_low))
-        {
-            let secs = (r.timestamp_ms / 1_000) % 86_400;
-            let h = secs / 3_600;
-            let m = (secs % 3_600) / 60;
-            let s = secs % 60;
-            let ms = r.timestamp_ms % 1_000;
-            let mut line = String::with_capacity(32 + r.target.len() + r.message.len());
-            let _ = write!(
-                line,
-                "[{h:02}:{m:02}:{s:02}.{ms:03}] [{:5}] [{}] {}",
-                r.level.tag(),
-                r.target,
-                r.message
+        scratch.clear();
+        let rev = {
+            let guard = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            scratch.extend(
+                guard
+                    .iter_chronological()
+                    .filter(|r| record_matches(r, min_level, &m_low, &s_low))
+                    .cloned(),
             );
-            out.push((r.level, line));
+            guard.revision
+        };
+        let count = scratch.len();
+        for (idx, r) in scratch.drain(..).enumerate() {
+            if let Some((slot_level, slot_buf)) = out.get_mut(idx) {
+                *slot_level = r.level;
+                slot_buf.clear();
+                write_formatted_row(slot_buf, &r);
+            } else {
+                let mut line = String::new();
+                write_formatted_row(&mut line, &r);
+                out.push((r.level, line));
+            }
         }
-        guard.revision
+        out.truncate(count);
+        rev
     }
+}
+
+fn write_formatted_row(dst: &mut String, r: &InnerLogRecord) {
+    let secs = (r.timestamp_ms / 1_000) % 86_400;
+    let h = secs / 3_600;
+    let m = (secs % 3_600) / 60;
+    let s = secs % 60;
+    let ms = r.timestamp_ms % 1_000;
+    dst.reserve(32 + r.target.len() + r.message.len());
+    let _ = write!(
+        dst,
+        "[{h:02}:{m:02}:{s:02}.{ms:03}] [{:5}] [{}] {}",
+        r.level.tag(),
+        r.target,
+        r.message
+    );
 }
 
 /// `tracing-subscriber` layer capturing structured events directly into [`RingLogBuffer`].
@@ -376,10 +426,10 @@ impl<S: Subscriber> Layer<S> for TracingRingLayer {
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
-        self.buffer.push(LogRecord {
+        self.buffer.push_inner(InnerLogRecord {
             timestamp_ms,
             level: LogLevel::from_tracing(meta.level()),
-            target: meta.target().to_owned(),
+            target: Cow::Borrowed(meta.target()),
             message: visitor.out,
         });
     }
@@ -428,6 +478,7 @@ fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
             bytes[basic_end],
             b'\\'
                 | b'/'
+                | b':'
                 | b' '
                 | b'\t'
                 | b'"'
@@ -631,6 +682,7 @@ pub struct LogWindowState {
     cache_search: String,
     cache_valid: bool,
     cached_rows: Vec<(LogLevel, String)>,
+    scratch_records: Vec<InnerLogRecord>,
     cached_galleys: Vec<Option<Arc<Galley>>>,
     cache_font_id: Option<FontId>,
     cache_wrap_width_bits: u32,
@@ -658,6 +710,7 @@ impl Default for LogWindowState {
             cache_search: String::new(),
             cache_valid: false,
             cached_rows: Vec::new(),
+            scratch_records: Vec::new(),
             cached_galleys: Vec::new(),
             cache_font_id: None,
             cache_wrap_width_bits: 0,
@@ -683,10 +736,11 @@ impl LogWindowState {
         {
             return;
         }
-        let synced_rev = buffer.fill_formatted_rows(
+        let synced_rev = buffer.fill_formatted_rows_with_scratch(
             self.min_level,
             &self.module_filter,
             &self.search,
+            &mut self.scratch_records,
             &mut self.cached_rows,
         );
         self.cached_galleys.clear();
@@ -1283,5 +1337,56 @@ mod tests {
         );
         assert!(harness.query_by_label("Mức:").is_some());
         assert!(harness.query_by_label("Tự cuộn").is_some());
+    }
+
+    #[test]
+    fn redact_personal_paths_stops_at_colon_and_redacts_both_users() {
+        let raw = format!("{}:{}", r"C:\Users\Alice", r"E:\Users\Bob\sub.ass");
+        let redacted = redact_personal_paths(&raw);
+        assert!(!redacted.contains("Alice"), "leaked Alice: {redacted}");
+        assert!(!redacted.contains("Bob"), "leaked Bob: {redacted}");
+        assert_eq!(redacted, r"<REDACTED_USER>:<REDACTED_USER>\sub.ass");
+    }
+
+    #[test]
+    fn tracing_layer_borrows_static_target_and_fill_rows_reuses_string_buffers() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let buf = RingLogBuffer::new(4);
+        let subscriber = tracing_subscriber::registry().with(TracingRingLayer::new(buf.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "static_mod", "first message");
+        });
+        {
+            let guard = buf.shared.inner.lock().expect("lock");
+            assert_eq!(guard.entries.len(), 1);
+            assert!(matches!(
+                guard.entries[0].target,
+                Cow::Borrowed("static_mod")
+            ));
+        }
+
+        let mut scratch = Vec::new();
+        let mut out = Vec::new();
+        let rev1 =
+            buf.fill_formatted_rows_with_scratch(LogLevel::Trace, "", "", &mut scratch, &mut out);
+        assert_eq!(rev1, 1);
+        assert_eq!(out.len(), 1);
+        out[0].1.reserve(256);
+        let cap_before = out[0].1.capacity();
+        let ptr_before = out[0].1.as_ptr();
+
+        buf.push(LogRecord {
+            timestamp_ms: 2_000,
+            level: LogLevel::Warn,
+            target: "other".to_owned(),
+            message: "second".to_owned(),
+        });
+        let rev2 =
+            buf.fill_formatted_rows_with_scratch(LogLevel::Trace, "", "", &mut scratch, &mut out);
+        assert_eq!(rev2, 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].1.capacity(), cap_before);
+        assert_eq!(out[0].1.as_ptr(), ptr_before);
     }
 }

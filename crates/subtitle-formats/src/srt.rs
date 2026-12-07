@@ -368,11 +368,107 @@ impl SrtWriteState {
 /// Converts ASS dialogue text into SRT cue text, preserving `{\an1}`..`{\an9}`, converting
 /// `\b`/`\i`/`\u`/`\s`/`\c`/`\1c`/`\fn`/`\fs`/`\r`, converting `\N`/`\n` to `nl`, and emitting
 /// properly nested, closed HTML tags before end of cue.
+fn push_normalized_raw_lines(out: &mut String, src: &str, nl: &str, collapse_blank: bool) {
+    let bytes = src.as_bytes();
+    let mut start = 0usize;
+    let mut wrote_any = false;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        let is_end = i == bytes.len();
+        if is_end || bytes[i] == b'\r' || bytes[i] == b'\n' {
+            let line = &src[start..i];
+            if !collapse_blank || !line.trim().is_empty() {
+                if wrote_any {
+                    out.push_str(nl);
+                }
+                out.push_str(line);
+                wrote_any = true;
+            }
+            if is_end {
+                break;
+            }
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn compact_srt_lines_in_place(out: &mut String, nl: &str) {
+    if out.is_empty() || nl.is_empty() {
+        return;
+    }
+    if !out.contains(nl) {
+        if out.trim().is_empty() {
+            out.clear();
+        }
+        return;
+    }
+    if !out.split(nl).any(|line| line.trim().is_empty()) {
+        return;
+    }
+
+    // Step 1: strip leading blank/whitespace-only lines (or clear if every line is blank).
+    let mut seg_start = 0usize;
+    loop {
+        if let Some(rel) = out[seg_start..].find(nl) {
+            let seg_end = seg_start + rel;
+            if out[seg_start..seg_end].trim().is_empty() {
+                seg_start = seg_end + nl.len();
+            } else {
+                break;
+            }
+        } else if out[seg_start..].trim().is_empty() {
+            out.clear();
+            return;
+        } else {
+            break;
+        }
+    }
+    if seg_start > 0 {
+        out.drain(0..seg_start);
+    }
+
+    // Step 2: strip trailing blank/whitespace-only lines (line 0 is guaranteed non-blank).
+    while let Some(pos) = out.rfind(nl) {
+        if out[pos + nl.len()..].trim().is_empty() {
+            out.truncate(pos);
+        } else {
+            break;
+        }
+    }
+
+    // Step 3: strip interior blank/whitespace-only lines between non-blank lines.
+    let Some(first_nl) = out.find(nl) else {
+        return;
+    };
+    let mut cursor = first_nl + nl.len();
+    while let Some(rel) = out[cursor..].find(nl) {
+        let seg_end = cursor + rel;
+        if out[cursor..seg_end].trim().is_empty() {
+            out.drain(cursor..seg_end + nl.len());
+        } else {
+            cursor = seg_end + nl.len();
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
     out.clear();
     if !text.as_bytes().iter().any(|&b| b == b'{' || b == b'\\') {
-        out.push_str(text);
+        if !text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+            if !text.trim().is_empty() {
+                out.push_str(text);
+            }
+            return;
+        }
+        push_normalized_raw_lines(out, text, nl, true);
         return;
     }
 
@@ -384,7 +480,11 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
             TextBlock::Plain(s) => {
                 if !s.is_empty() {
                     state.sync_font(out);
-                    out.push_str(&s);
+                    if s.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+                        push_normalized_raw_lines(out, &s, nl, false);
+                    } else {
+                        out.push_str(&s);
+                    }
                 }
             }
             TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
@@ -472,6 +572,7 @@ fn ass_to_srt_into(text: &str, nl: &str, out: &mut String) {
         }
     }
 
+    compact_srt_lines_in_place(out, nl);
     state.close_all(out);
 
     if let Some(an) = alignment_prefix {
@@ -510,4 +611,51 @@ pub fn write_srt(script: &ScriptFile) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime, ScriptFile};
+
+    #[test]
+    fn write_srt_collapses_blank_lines_on_fast_path_plain_and_ass_newlines_for_clean_roundtrip() {
+        let mut script = ScriptFile::new_default();
+        let events = script.events_section_mut().expect("events section");
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(200),
+            "\n\nFast\r\n   \r\nPath\n\n".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(300),
+            AssTime::from_cs(400),
+            "{\\an8}\\N\\N{\\i1}First\\N  \\h  \\NSecond{\\i0}\\N\\N".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(500),
+            AssTime::from_cs(600),
+            "{}Raw\n\n\r   \nLine".to_owned(),
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(700),
+            AssTime::from_cs(800),
+            "{\\i1}Top\\N\\NBottom\\N\\N{\\i0}\\N".to_owned(),
+        ));
+
+        let srt = write_srt(&script);
+        assert!(!srt.contains("\r\n\r\n\r\n") && !srt.contains("\n\n\n"));
+        let (roundtrip, warnings) = open_srt(&srt).expect("open_srt");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let texts: Vec<&str> = roundtrip.events().map(AssEvent::text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Fast\\NPath",
+                "{\\an8}{\\i1}First\\NSecond{\\i0}",
+                "Raw\\NLine",
+                "{\\i1}Top\\NBottom\\N{\\i0}",
+            ]
+        );
+    }
 }

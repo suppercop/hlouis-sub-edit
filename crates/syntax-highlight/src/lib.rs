@@ -172,14 +172,11 @@ impl IncrementalTokenizer {
         }
         if first_tok > 0
             && first_tok < self.tokens.len()
-            && self.tokens[first_tok].kind == TokenKind::OverrideBrace
-            && new_text.as_bytes().get(self.tokens[first_tok].start) != Some(&b'{')
+            && is_closing_override_brace(&self.tokens, first_tok)
         {
             while first_tok > 0 {
-                first_tok = first_tok.saturating_sub(1);
-                if self.tokens[first_tok].kind == TokenKind::OverrideBrace
-                    && new_text.as_bytes().get(self.tokens[first_tok].start) == Some(&b'{')
-                {
+                first_tok -= 1;
+                if self.tokens[first_tok].kind == TokenKind::OverrideBrace {
                     break;
                 }
             }
@@ -308,6 +305,24 @@ const fn is_inside_override_token(kind: TokenKind) -> bool {
             | TokenKind::Comment
             | TokenKind::Error
     )
+}
+
+#[inline]
+fn is_closing_override_brace(tokens: &[TokenSpan], idx: usize) -> bool {
+    if tokens[idx].kind != TokenKind::OverrideBrace {
+        return false;
+    }
+    let mut j = idx;
+    while j > 0 && tokens[j - 1].kind == TokenKind::OverrideBrace {
+        j -= 1;
+    }
+    let starts_with_close = j > 0 && is_inside_override_at(tokens, j - 1);
+    let offset = idx - j;
+    if starts_with_close {
+        offset.is_multiple_of(2)
+    } else {
+        !offset.is_multiple_of(2)
+    }
 }
 
 #[inline]
@@ -1337,6 +1352,23 @@ mod tests {
         inc.set_text(r"Hello\NWorld");
         inc.re_tokenize_edit("HelloNWorld", 5, 6, 5);
         assert_eq!(inc.tokens(), tokenize("HelloNWorld").as_slice());
+
+        // Inserting `{` or replacing `}` at/around closing `}` must step back to opening `{`.
+        inc.set_text("{}");
+        inc.re_tokenize_edit("{{}", 1, 1, 2);
+        assert_eq!(inc.tokens(), tokenize("{{}").as_slice());
+
+        inc.set_text("{}");
+        inc.re_tokenize_edit("{{", 1, 2, 2);
+        assert_eq!(inc.tokens(), tokenize("{{").as_slice());
+
+        inc.set_text("x{}{}y");
+        inc.re_tokenize_edit("x{}{{}y", 4, 4, 5);
+        assert_eq!(inc.tokens(), tokenize("x{}{{}y").as_slice());
+
+        inc.set_text(r"{\b1}");
+        inc.re_tokenize_edit(r"{\b1{", 4, 5, 5);
+        assert_eq!(inc.tokens(), tokenize(r"{\b1{").as_slice());
     }
 
     #[test]

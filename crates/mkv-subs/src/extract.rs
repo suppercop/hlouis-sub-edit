@@ -380,6 +380,7 @@ fn scan_segment_clusters<R: Read + Seek>(
 ///
 /// # Errors
 /// Returns [`MkvError`] if the Matroska stream is malformed, cancelled, or fails I/O.
+#[allow(clippy::too_many_lines)]
 pub fn preview_track<R: Read + Seek>(
     reader: R,
     track_number: u64,
@@ -387,7 +388,7 @@ pub fn preview_track<R: Read + Seek>(
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractedTrack, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let mut meta = read_metadata(&mut ebml, false)?;
+    let mut meta = read_metadata(&mut ebml, true)?;
     let selected = validate_selected_tracks(&mut meta, &[track_number])?;
     let mut table = TrackPacketTable::new(selected, &meta.default_durations_ns);
     let limit = max_events.max(1);
@@ -400,19 +401,88 @@ pub fn preview_track<R: Read + Seek>(
             &meta.default_durations_ns,
         )?;
     }
-    let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
-    scan_segment_clusters(
-        &mut ebml,
-        scan_start,
-        meta.segment_end,
-        meta.timestamp_scale_ns,
-        total_len,
-        &mut table,
-        Some(limit),
-        None,
-        cancel,
-        &mut |_, _| {},
-    )?;
+
+    let mut visited_clusters = HashSet::new();
+    let mut used_cues = false;
+    let mut used_fallback = false;
+
+    if let Some(cued_clusters) = meta.cue_clusters_by_track.get(&track_number) {
+        let first_cued_in_primary = cued_clusters
+            .iter()
+            .copied()
+            .find(|&pos| pos < meta.segment_end);
+
+        // If Cluster 0 precedes the first cued cluster, inspect it first so uncued earliest events
+        // in Cluster 0 are not skipped when Cues point only to later clusters.
+        if let (Some(first_pos), Some(first_cued)) = (meta.first_cluster_pos, first_cued_in_primary)
+            && first_pos < first_cued
+            && first_pos < meta.segment_end
+        {
+            ebml.seek_to(first_pos)?;
+            if let Some(hdr) = ebml.read_header(meta.segment_end)?
+                && hdr.id == id::CLUSTER
+            {
+                visited_clusters.insert(hdr.header_pos);
+                scan_cluster(
+                    &mut ebml,
+                    hdr.end_pos().map(|e| e.min(meta.segment_end)),
+                    meta.segment_end,
+                    meta.timestamp_scale_ns,
+                    &mut table,
+                    Some(limit),
+                    cancel,
+                )?;
+            }
+        }
+
+        for &cluster_pos in cued_clusters {
+            if is_cancelled(cancel) {
+                return Err(MkvError::Cancelled);
+            }
+            if table.all_reached(limit) {
+                break;
+            }
+            if cluster_pos >= meta.segment_end || visited_clusters.contains(&cluster_pos) {
+                continue;
+            }
+            ebml.seek_to(cluster_pos)?;
+            if let Some(hdr) = ebml.read_header(meta.segment_end)?
+                && hdr.id == id::CLUSTER
+            {
+                used_cues = true;
+                visited_clusters.insert(hdr.header_pos);
+                scan_cluster(
+                    &mut ebml,
+                    hdr.end_pos().map(|e| e.min(meta.segment_end)),
+                    meta.segment_end,
+                    meta.timestamp_scale_ns,
+                    &mut table,
+                    Some(limit),
+                    cancel,
+                )?;
+            }
+        }
+    }
+
+    if !table.all_reached(limit) {
+        if used_cues {
+            used_fallback = true;
+        }
+        let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
+        let skip_ref = (!visited_clusters.is_empty()).then_some(&visited_clusters);
+        scan_segment_clusters(
+            &mut ebml,
+            scan_start,
+            meta.segment_end,
+            meta.timestamp_scale_ns,
+            total_len,
+            &mut table,
+            Some(limit),
+            skip_ref,
+            cancel,
+            &mut |_, _| {},
+        )?;
+    }
 
     for seg in &meta.extra_segments {
         if table.all_reached(limit) {
@@ -439,6 +509,9 @@ pub fn preview_track<R: Read + Seek>(
     }
 
     if let Some(list) = table.packets.first_mut() {
+        if used_cues || used_fallback {
+            list.sort_by_key(|p| p.start_ns);
+        }
         list.truncate(limit);
     }
 
