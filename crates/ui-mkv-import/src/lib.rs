@@ -460,8 +460,12 @@ pub fn show_mkv_import_dialog(
     // Progress + Cancel bar when reading
     if state.in_progress {
         ui.horizontal(|ui| {
-            let pb_resp =
-                ui.add(ProgressBar::new(state.progress.clamp(0.0, 1.0)).show_percentage());
+            let bar_w = (ui.available_width() - 96.0).max(160.0);
+            let pb_resp = ui.add(
+                ProgressBar::new(state.progress.clamp(0.0, 1.0))
+                    .desired_width(bar_w)
+                    .show_percentage(),
+            );
             ui.ctx().accesskit_node_builder(pb_resp.id, |builder| {
                 builder.set_label(
                     catalog
@@ -725,8 +729,10 @@ pub fn show_mkv_import_dialog(
     } else if cancel_clicked {
         if state.in_progress {
             state.cancel_flag.store(true, Ordering::Relaxed);
+            action = MkvImportAction::CancelReading;
+        } else {
+            action = MkvImportAction::Close;
         }
-        action = MkvImportAction::Close;
     }
 
     if action == MkvImportAction::None
@@ -734,8 +740,10 @@ pub fn show_mkv_import_dialog(
     {
         if state.in_progress {
             state.cancel_flag.store(true, Ordering::Relaxed);
+            action = MkvImportAction::CancelReading;
+        } else {
+            action = MkvImportAction::Close;
         }
-        action = MkvImportAction::Close;
     }
 
     action
@@ -1251,5 +1259,84 @@ mod tests {
             st.borrow().1
         );
         assert_eq!(st.borrow().0.selected_track_numbers(), vec![1, 2]);
+    }
+
+    #[test]
+    fn in_progress_footer_cancel_and_escape_emit_cancel_reading_and_set_flag() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let mut base_state =
+            MkvImportDialogState::from_picker(TrackPickerModel::from_tracks(&tracks));
+        base_state.in_progress = true;
+        base_state.progress = 0.4;
+
+        // (a) Footer Cancel while reading -> emits CancelReading & sets cancel_flag, keeps open=true.
+        {
+            let open = Rc::new(RefCell::new(true));
+            let last_action = Rc::new(RefCell::new(MkvImportAction::None));
+            let cancel_flag = Arc::clone(&base_state.cancel_flag);
+            let open_c = Rc::clone(&open);
+            let act_c = Rc::clone(&last_action);
+            let mut st = base_state.clone();
+            let cat = Catalog::for_locale(Locale::En);
+            let cancel_label = cat.get("btn-cancel").unwrap_or("Cancel").to_owned();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1024.0, 680.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut is_open = *open_c.borrow();
+                    let act = show_mkv_import_window(ui.ctx(), &mut is_open, &mut st, &cat);
+                    *open_c.borrow_mut() = is_open;
+                    if act != MkvImportAction::None {
+                        *act_c.borrow_mut() = act;
+                    }
+                });
+            harness.run();
+            harness.run();
+            let mut cancel_btns: Vec<_> = harness
+                .get_all_by_role_and_label(egui::accesskit::Role::Button, &cancel_label)
+                .collect();
+            assert_eq!(
+                cancel_btns.len(),
+                2,
+                "expected inline progress Cancel and footer Cancel buttons while in_progress"
+            );
+            cancel_btns.pop().expect("footer cancel button").click();
+            harness.run();
+            assert!(cancel_flag.load(Ordering::Relaxed));
+            assert_eq!(*last_action.borrow(), MkvImportAction::CancelReading);
+            assert!(
+                *open.borrow(),
+                "CancelReading should keep window open until worker ack or close"
+            );
+        }
+
+        // (b) Escape while reading -> emits CancelReading & sets cancel_flag.
+        {
+            let open = Rc::new(RefCell::new(true));
+            let last_action = Rc::new(RefCell::new(MkvImportAction::None));
+            let mut st = base_state;
+            st.cancel_flag = Arc::new(AtomicBool::new(false));
+            let cancel_flag = Arc::clone(&st.cancel_flag);
+            let open_c = Rc::clone(&open);
+            let act_c = Rc::clone(&last_action);
+            let cat = Catalog::for_locale(Locale::En);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(1024.0, 680.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut is_open = *open_c.borrow();
+                    let act = show_mkv_import_window(ui.ctx(), &mut is_open, &mut st, &cat);
+                    *open_c.borrow_mut() = is_open;
+                    if act != MkvImportAction::None {
+                        *act_c.borrow_mut() = act;
+                    }
+                });
+            harness.run();
+            harness.key_press(egui::Key::Escape);
+            harness.run();
+            assert!(cancel_flag.load(Ordering::Relaxed));
+            assert_eq!(*last_action.borrow(), MkvImportAction::CancelReading);
+        }
     }
 }

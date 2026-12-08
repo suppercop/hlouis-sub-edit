@@ -7,7 +7,10 @@
 
 use egui::PaintCallback;
 use egui_wgpu::{Callback, CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
-use spectrum::{ColorLut, GpuSpectrumTile, GpuTileKey, SPECTRUM_WGSL, SpectrumShaderUniforms};
+use spectrum::{
+    ColorLut, GpuSpectrumTile, GpuTileKey, SPECTRUM_WGSL, SpectrumColorScheme,
+    SpectrumShaderUniforms,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -28,6 +31,7 @@ pub struct GpuTileDraw {
 /// Paint callback submitted to `egui::Painter::add` when rendering on an `egui_wgpu` backend.
 pub struct SpectrumGpuCallback {
     pub palette_rev: u64,
+    pub scheme: SpectrumColorScheme,
     pub lut_rgba: Arc<[u8; 256 * 4]>,
     pub draws: Vec<GpuTileDraw>,
     pub target_format: Option<wgpu::TextureFormat>,
@@ -86,6 +90,7 @@ struct SpectrumGpuResources {
     lut_texture: wgpu::Texture,
     lut_view: wgpu::TextureView,
     lut_rev: u64,
+    lut_key: Option<(u64, SpectrumColorScheme)>,
     frame_counter: u64,
     tile_textures: HashMap<GpuTileKey, CachedGpuTile>,
     draw_slots: Vec<DrawUniformSlot>,
@@ -244,6 +249,7 @@ impl SpectrumGpuResources {
             lut_texture,
             lut_view,
             lut_rev: u64::MAX,
+            lut_key: None,
             frame_counter: 0,
             tile_textures: HashMap::with_capacity(MAX_CACHED_GPU_TILES),
             draw_slots: Vec::with_capacity(8),
@@ -413,6 +419,15 @@ pub(crate) fn tile_needs_upload(cached_revision: Option<u64>, new_revision: u64)
     cached_revision != Some(new_revision)
 }
 
+#[inline]
+pub(crate) fn lut_needs_upload(
+    cached: Option<(u64, SpectrumColorScheme)>,
+    palette_rev: u64,
+    scheme: SpectrumColorScheme,
+) -> bool {
+    cached != Some((palette_rev, scheme))
+}
+
 pub(crate) fn resolve_target_format(
     resources: &CallbackResources,
     explicit: Option<wgpu::TextureFormat>,
@@ -445,7 +460,8 @@ impl CallbackTrait for SpectrumGpuCallback {
         };
         res.ensure_target_format(device, target_format);
         res.frame_counter = res.frame_counter.wrapping_add(1);
-        if res.lut_rev != self.palette_rev {
+        if lut_needs_upload(res.lut_key, self.palette_rev, self.scheme) {
+            res.lut_key = Some((self.palette_rev, self.scheme));
             res.lut_rev = self.palette_rev;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -612,5 +628,30 @@ mod tests {
         assert!(!draw_slot_needs_rebind(Some((key, 1, 1)), key, 1, 1));
         assert!(draw_slot_needs_rebind(Some((key, 1, 1)), key, 2, 1));
         assert!(draw_slot_needs_rebind(Some((key, 1, 1)), key, 1, 2));
+    }
+
+    #[test]
+    fn b30_lut_upload_key_tracks_spectrum_color_scheme_at_identical_palette_rev() {
+        assert!(lut_needs_upload(None, 7, SpectrumColorScheme::IcyBlue));
+        assert!(!lut_needs_upload(
+            Some((7, SpectrumColorScheme::IcyBlue)),
+            7,
+            SpectrumColorScheme::IcyBlue
+        ));
+        for next in [
+            SpectrumColorScheme::Green,
+            SpectrumColorScheme::ThemePalette,
+            SpectrumColorScheme::Perceptual,
+        ] {
+            assert!(
+                lut_needs_upload(Some((7, SpectrumColorScheme::IcyBlue)), 7, next),
+                "switching scheme to {next:?} at identical palette_rev=7 must trigger 1D LUT upload"
+            );
+        }
+        assert!(lut_needs_upload(
+            Some((7, SpectrumColorScheme::Perceptual)),
+            8,
+            SpectrumColorScheme::Perceptual
+        ));
     }
 }

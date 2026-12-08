@@ -412,10 +412,12 @@ pub struct VideoPanelState {
     speed_buf: String,
     speed_tip_buf: String,
     last_readout_key: Option<(i64, u32, i64, i64, bool)>,
+    max_texture_side: Option<usize>,
+    seek_drag_active: bool,
     pub(crate) crosshair_buf: String,
     pub(crate) crosshair_epoch: ui_theme::GalleyEpoch,
-    pub(crate) crosshair_galley:
-        Option<(i64, i64, Color32, u32, u64, std::sync::Arc<egui::Galley>)>,
+    pub(crate) crosshair_glyph_atlas: Option<std::sync::Arc<overlay::CrosshairGlyphAtlas>>,
+    pub(crate) crosshair_mesh_cache: Option<overlay::CrosshairMeshCache>,
     loupe_buf: String,
     loupe_galley: Option<LoupeGalleyCache>,
     middle_pan_active: bool,
@@ -531,6 +533,16 @@ impl VideoPanelState {
         }
     }
 
+    /// Cancels any active visual tool, tracker quad, or seekbar drag without emitting `DragEnd`
+    /// (called when Undo/Redo or document replacement interrupts an in-progress gesture).
+    pub fn cancel_active_drag(&mut self) {
+        self.overlay.cancel_active_drag();
+        self.dragging_vertex = None;
+        self.tracker_drag_idx = None;
+        self.tracker_drag_last_video = None;
+        self.seek_drag_active = false;
+    }
+
     /// Creates a video panel state initialized for a `video_w × video_h` stream.
     #[must_use]
     pub fn new(video_w: u32, video_h: u32) -> Self {
@@ -597,9 +609,12 @@ impl VideoPanelState {
             speed_buf: String::with_capacity(12),
             speed_tip_buf: String::with_capacity(32),
             last_readout_key: None,
+            max_texture_side: None,
+            seek_drag_active: false,
             crosshair_buf: String::with_capacity(24),
             crosshair_epoch: ui_theme::GalleyEpoch::default(),
-            crosshair_galley: None,
+            crosshair_glyph_atlas: None,
+            crosshair_mesh_cache: None,
             loupe_buf: String::with_capacity(64),
             loupe_galley: None,
             middle_pan_active: false,
@@ -1113,6 +1128,21 @@ fn sample_screen_uv_rgba(
     None
 }
 
+#[inline]
+fn screen_delta_to_patch_index(display: &VideoDisplayState, dx: i32, dy: i32) -> usize {
+    let sx = if display.flip_h { -dx } else { dx };
+    let sy = if display.flip_v { -dy } else { dy };
+    let (tx, ty) = match display.rotation {
+        Rotation::Deg0 => (sx, sy),
+        Rotation::Deg90 => (sy, -sx),
+        Rotation::Deg180 => (-sx, -sy),
+        Rotation::Deg270 => (-sy, sx),
+    };
+    let px = usize::try_from((4 + tx).clamp(0, 8)).unwrap_or(4);
+    let py = usize::try_from((4 + ty).clamp(0, 8)).unwrap_or(4);
+    py * 9 + px
+}
+
 /// Paints the 8x magnifier pixel-grid loupe + script/hex/ASS BGR readout beside `cursor_pos` with
 /// zero per-frame heap allocations once cached.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1134,12 +1164,48 @@ fn paint_eyedropper_loupe(
     let rh = video_rect.height().max(1.0);
     let u_c = ((cursor_pos.x - video_rect.left()) / rw).clamp(0.0, 0.999_999);
     let v_c = ((cursor_pos.y - video_rect.top()) / rh).clamp(0.0, 0.999_999);
+    let (tex_u, tex_v) = screen_uv_to_video_uv(&state.display, u_c, v_c);
 
-    let cached_ref = state.last_sampled_image.as_deref();
-    let Some((center_rgba, fw, fh)) =
-        sample_screen_uv_rgba(supplier, frame, cached_ref, &state.display, u_c, v_c)
-    else {
-        return;
+    let raw_opt = supplier.frame_rgba(frame);
+    let img_opt = if raw_opt.is_none() {
+        supplier
+            .frame_image(frame)
+            .map(std::sync::Arc::as_ref)
+            .or(state.last_sampled_image.as_deref())
+    } else {
+        None
+    };
+
+    let mut patch_9x9: Option<[[u8; 4]; 81]> = None;
+    let (center_rgba, fw, fh) = if let Some(ref raw) = raw_opt {
+        let w = raw.width as usize;
+        let h = raw.height as usize;
+        let Some(px) = sample_frame_pixel_at_uv(raw.rgba, w, h, tex_u, tex_v) else {
+            return;
+        };
+        (px, w, h)
+    } else if let Some(img) = img_opt {
+        let Some(px) = sample_color_image_at_uv(img, tex_u, tex_v) else {
+            return;
+        };
+        (px, img.size[0], img.size[1])
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fw = state.display.video_w.round().max(1.0) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let fh = state.display.video_h.round().max(1.0) as usize;
+        if let Some(patch) = supplier.sample_uv_patch_9x9(tex_u, tex_v) {
+            let center = patch[4 * 9 + 4];
+            patch_9x9 = Some(patch);
+            (center, fw, fh)
+        } else if let Some(px) = supplier
+            .sample_uv_rgba(tex_u, tex_v)
+            .or_else(|| supplier.sample_pixel_uv_rgba(frame, f64::from(tex_u), f64::from(tex_v)))
+        {
+            (px, fw, fh)
+        } else {
+            return;
+        }
     };
 
     let grid_side = GRID as f32 * CELL;
@@ -1220,40 +1286,23 @@ fn paint_eyedropper_loupe(
         Rotation::Deg90 | Rotation::Deg270 => (step_v, step_u),
     };
     let half = GRID / 2;
-    let raw_opt = supplier.frame_rgba(frame);
-    let img_opt = supplier
-        .frame_image(frame)
-        .map(std::sync::Arc::as_ref)
-        .or(state.last_sampled_image.as_deref());
-    let patch_9x9 = if raw_opt.is_none()
-        && img_opt.is_none()
-        && state.display.rotation == Rotation::Deg0
-        && !state.display.flip_h
-        && !state.display.flip_v
-    {
-        let (tex_u, tex_v) = screen_uv_to_video_uv(&state.display, u_c, v_c);
-        supplier.sample_uv_patch_9x9(tex_u, tex_v)
-    } else {
-        None
-    };
 
     for gy in 0..GRID {
         for gx in 0..GRID {
-            let su = (u_c + (gx - half) as f32 * du).clamp(0.0, 0.999_999);
-            let sv = (v_c + (gy - half) as f32 * dv).clamp(0.0, 0.999_999);
-            let (vu, vv) = screen_uv_to_video_uv(&state.display, su, sv);
             let rgba_cell = if let Some(ref patch) = patch_9x9 {
-                let py = usize::try_from(gy).unwrap_or(0);
-                let px = usize::try_from(gx).unwrap_or(0);
-                Some(patch[py * 9 + px])
+                Some(patch[screen_delta_to_patch_index(&state.display, gx - half, gy - half)])
             } else if let Some(ref raw) = raw_opt {
+                let su = (u_c + (gx - half) as f32 * du).clamp(0.0, 0.999_999);
+                let sv = (v_c + (gy - half) as f32 * dv).clamp(0.0, 0.999_999);
+                let (vu, vv) = screen_uv_to_video_uv(&state.display, su, sv);
                 sample_frame_pixel_at_uv(raw.rgba, raw.width as usize, raw.height as usize, vu, vv)
             } else if let Some(img) = img_opt {
+                let su = (u_c + (gx - half) as f32 * du).clamp(0.0, 0.999_999);
+                let sv = (v_c + (gy - half) as f32 * dv).clamp(0.0, 0.999_999);
+                let (vu, vv) = screen_uv_to_video_uv(&state.display, su, sv);
                 sample_color_image_at_uv(img, vu, vv)
             } else {
-                supplier
-                    .sample_uv_rgba(vu, vv)
-                    .or_else(|| supplier.sample_pixel_uv_rgba(frame, f64::from(vu), f64::from(vv)))
+                Some(center_rgba)
             }
             .unwrap_or(center_rgba);
             let cell_r = Rect::from_min_size(
@@ -1719,24 +1768,25 @@ pub fn show_video_panel(
                 state.uploaded_key = Some((frame, rev));
             }
         }
-        let max_side = ui.ctx().input(|i| i.max_texture_side);
-        if native.is_none()
-            && state.uploaded_key != Some((frame, rev))
-            && let Some(img) = prepare_frame_image(supplier, frame, max_side)
-        {
-            let _trace = perf_metrics::frame_trace::span("ui.rgba_upload");
-            state.last_sampled_image = Some(std::sync::Arc::clone(&img));
-            if let Some(ref mut tex) = state.texture {
-                tex.set(img, TextureOptions::LINEAR);
-            } else {
-                state.texture = Some(ui.ctx().load_texture(
-                    "hlouis_video_frame",
-                    img,
-                    TextureOptions::LINEAR,
-                ));
+        if native.is_none() && state.uploaded_key != Some((frame, rev)) {
+            let max_side = *state
+                .max_texture_side
+                .get_or_insert_with(|| ui.ctx().input(|i| i.max_texture_side));
+            if let Some(img) = prepare_frame_image(supplier, frame, max_side) {
+                let _trace = perf_metrics::frame_trace::span("ui.rgba_upload");
+                state.last_sampled_image = Some(std::sync::Arc::clone(&img));
+                if let Some(ref mut tex) = state.texture {
+                    tex.set(img, TextureOptions::LINEAR);
+                } else {
+                    state.texture = Some(ui.ctx().load_texture(
+                        "hlouis_video_frame",
+                        img,
+                        TextureOptions::LINEAR,
+                    ));
+                }
+                state.uploaded_key = Some((frame, rev));
+                state.texture_uploads += 1;
             }
-            state.uploaded_key = Some((frame, rev));
-            state.texture_uploads += 1;
         }
 
         let painter = ui.painter_at(rect);
@@ -1824,6 +1874,12 @@ pub fn show_video_panel(
                 overlay::handle_video_canvas_interaction(ui, &resp, video_rect, state)
         {
             action = Some(ov_act);
+        }
+        if (state.eyedropper_active || state.middle_pan_active)
+            && (state.overlay.is_dragging() || state.dragging_vertex.is_some())
+        {
+            state.overlay.end_active_drag(state.active_tool);
+            state.dragging_vertex = None;
         }
 
         paint_visual_overlay(&painter, video_rect, vw, vh, state, palette, ppp);
@@ -1973,12 +2029,18 @@ pub fn show_video_panel(
     };
     if raw_total > 0 {
         if seek_resp.drag_started() {
+            state.seek_drag_active = true;
             pb.pause();
             if let Some(pos) = seek_resp.interact_pointer_pos() {
                 pb.scrub_to_frame(seek_pos_target(pos));
             }
             action = Some(VideoPanelAction::SeekDragStart);
-        } else if seek_resp.drag_stopped() {
+        } else if seek_resp.drag_stopped()
+            || (state.seek_drag_active
+                && !seek_resp.dragged()
+                && !ui.input(|i| i.pointer.primary_down()))
+        {
+            state.seek_drag_active = false;
             let target = seek_resp
                 .interact_pointer_pos()
                 .or_else(|| seek_resp.hover_pos())
@@ -1998,6 +2060,8 @@ pub fn show_video_panel(
             pb.scrub_to_frame(target);
             action = Some(VideoPanelAction::SeekFrame(target));
         }
+    } else {
+        state.seek_drag_active = false;
     }
 
     // Row 2 below seek bar (Aegisub exact order, vertically centered in consistent row height):
@@ -3060,7 +3124,15 @@ mod tests {
             );
             out.textures_delta.clear();
         }
-        let g1 = std::sync::Arc::clone(&state.crosshair_galley.as_ref().expect("galley 1").5);
+        let a1 =
+            std::sync::Arc::clone(state.crosshair_glyph_atlas.as_ref().expect("glyph atlas 1"));
+        let m1 = std::sync::Arc::clone(
+            &state
+                .crosshair_mesh_cache
+                .as_ref()
+                .expect("mesh cache 1")
+                .mesh,
+        );
 
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -3073,10 +3145,19 @@ mod tests {
             },
         );
         out.textures_delta.clear();
-        let g2 = &state.crosshair_galley.as_ref().expect("galley 2").5;
+        let a2 = state.crosshair_glyph_atlas.as_ref().expect("glyph atlas 2");
+        let m2 = &state
+            .crosshair_mesh_cache
+            .as_ref()
+            .expect("mesh cache 2")
+            .mesh;
         assert!(
-            std::sync::Arc::ptr_eq(&g1, g2),
-            "crosshair label Galley Arc must be reused when cursor coordinate is unchanged"
+            std::sync::Arc::ptr_eq(&a1, a2),
+            "crosshair 13-glyph atlas Arc must be reused when cursor coordinate is unchanged"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&m1, m2),
+            "crosshair Mesh Arc must be reused when cursor coordinate is unchanged"
         );
     }
 
@@ -3931,9 +4012,186 @@ mod tests {
         );
         assert_eq!(
             sup.uv_calls.get(),
-            2,
-            "loupe center read + 0 fallback cell reads when patch succeeds"
+            1,
+            "loupe must reuse patch center with 0 sample_uv_rgba calls when patch_9x9 succeeds"
         );
+    }
+
+    struct PatternPatchSupplier {
+        patch: [[u8; 4]; 81],
+        patch_calls: std::cell::Cell<usize>,
+        uv_calls: std::cell::Cell<usize>,
+        return_patch: bool,
+    }
+
+    impl VideoFrameSupplier for PatternPatchSupplier {
+        fn total_frames(&self) -> u32 {
+            10
+        }
+        fn is_keyframe(&self, _frame: u32) -> bool {
+            true
+        }
+        fn frame_revision(&self, _frame: u32) -> u64 {
+            1
+        }
+        fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+            Some(egui::TextureId::Managed(1))
+        }
+        fn frame_rgba(&self, _frame: u32) -> Option<RgbaFrameRef<'_>> {
+            None
+        }
+        fn sample_uv_rgba(&self, _u: f32, _v: f32) -> Option<[u8; 4]> {
+            self.uv_calls.set(self.uv_calls.get() + 1);
+            Some([0x55, 0x66, 0x77, 0xFF])
+        }
+        fn sample_uv_patch_9x9(&self, _u: f32, _v: f32) -> Option<[[u8; 4]; 81]> {
+            self.patch_calls.set(self.patch_calls.get() + 1);
+            self.return_patch.then_some(self.patch)
+        }
+    }
+
+    fn collect_loupe_rects(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match shape {
+            egui::epaint::Shape::Rect(r) => out.push(r.clone()),
+            egui::epaint::Shape::Vec(v) => {
+                for s in v {
+                    collect_loupe_rects(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn b08_loupe_rotated_flipped_calls_patch_once_and_maps_exact_pixels() {
+        let mut patch = [[0u8; 4]; 81];
+        for py in 0..9u8 {
+            for px in 0..9u8 {
+                let idx = usize::from(py) * 9 + usize::from(px);
+                patch[idx] = [px * 25 + 10, py * 25 + 10, px + py * 10, 255];
+            }
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let pal = theme::palette(ThemeSpec::Dark);
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+
+        // Test rotated + flipped cases: patch_calls == 1, uv_calls == 0, exact remapped cells.
+        for (rot, fh, fv) in [
+            (Rotation::Deg90, true, false),
+            (Rotation::Deg180, true, true),
+            (Rotation::Deg270, false, true),
+            (Rotation::Deg0, true, false),
+        ] {
+            let sup = PatternPatchSupplier {
+                patch,
+                patch_calls: std::cell::Cell::new(0),
+                uv_calls: std::cell::Cell::new(0),
+                return_patch: true,
+            };
+            let mut state = VideoPanelState::new(640, 360);
+            state.display.rotation = rot;
+            state.display.flip_h = fh;
+            state.display.flip_v = fv;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(canvas),
+                    ..Default::default()
+                },
+                |ui| {
+                    let painter = ui.painter_at(canvas);
+                    paint_eyedropper_loupe(
+                        &painter,
+                        canvas,
+                        canvas,
+                        Pos2::new(320.0, 180.0),
+                        &sup,
+                        0,
+                        &mut state,
+                        &pal,
+                        1.0,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(sup.patch_calls.get(), 1, "{rot:?} fh={fh} fv={fv}");
+            assert_eq!(sup.uv_calls.get(), 0, "{rot:?} fh={fh} fv={fv}");
+
+            let mut rects = Vec::new();
+            for cs in &out.shapes {
+                collect_loupe_rects(&cs.shape, &mut rects);
+            }
+            // The 81 8x8 cell rects precede the swatch (10x10); verify an asymmetric screen offset
+            // (gx=6, gy=3 -> dx=+2, dy=-1).
+            let cell_rects: Vec<_> = rects
+                .into_iter()
+                .filter(|r| {
+                    r.fill != Color32::TRANSPARENT
+                        && (r.rect.width() - 8.0).abs() < 0.01
+                        && (r.rect.height() - 8.0).abs() < 0.01
+                })
+                .collect();
+            assert_eq!(cell_rects.len(), 81);
+            let expected_idx = screen_delta_to_patch_index(&state.display, 2, -1);
+            let exp_px = patch[expected_idx];
+            let expected_col =
+                Color32::from_rgba_unmultiplied(exp_px[0], exp_px[1], exp_px[2], 255);
+            assert_eq!(
+                cell_rects[3 * 9 + 6].fill,
+                expected_col,
+                "cell (6,3) mismatch for {rot:?} fh={fh} fv={fv}"
+            );
+            let center_px = patch[4 * 9 + 4];
+            assert_eq!(
+                cell_rects[4 * 9 + 4].fill,
+                Color32::from_rgba_unmultiplied(center_px[0], center_px[1], center_px[2], 255)
+            );
+        }
+    }
+
+    #[test]
+    fn b08_loupe_none_patch_falls_back_to_single_sample_uv_rgba() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let pal = theme::palette(ThemeSpec::Dark);
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        let sup_none = PatternPatchSupplier {
+            patch: [[0u8; 4]; 81],
+            patch_calls: std::cell::Cell::new(0),
+            uv_calls: std::cell::Cell::new(0),
+            return_patch: false,
+        };
+        let mut st_none = VideoPanelState::new(640, 360);
+        st_none.display.rotation = Rotation::Deg90;
+        st_none.display.flip_h = true;
+        let mut out_none = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(canvas),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter_at(canvas);
+                paint_eyedropper_loupe(
+                    &painter,
+                    canvas,
+                    canvas,
+                    Pos2::new(320.0, 180.0),
+                    &sup_none,
+                    0,
+                    &mut st_none,
+                    &pal,
+                    1.0,
+                );
+            },
+        );
+        out_none.textures_delta.clear();
+        assert_eq!(sup_none.patch_calls.get(), 1);
+        assert!(sup_none.uv_calls.get() <= 1);
     }
 
     #[test]
@@ -4178,5 +4436,231 @@ mod tests {
                 .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(176, 240, 255))),
             "indexing_progress=Some(0.6) must paint bright leading-edge sweep"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn b16_b18_escape_and_lost_pointer_up_reset_drag_and_seekbar_cleanly() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::Drag;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+
+        // Frame 1: discover rects.
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out0.textures_delta.clear();
+        let start_pos = state.last_video_rect.center();
+        let drag_pos = Pos2::new(start_pos.x + 25.0, start_pos.y + 15.0);
+
+        // 1. Escape during active Drag resets is_dragging() and emits DragEnd.
+        let mut out_down = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(start_pos),
+                    egui::Event::PointerButton {
+                        pos: start_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out_down.textures_delta.clear();
+        let mut out_mv = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(drag_pos)],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out_mv.textures_delta.clear();
+        assert!(state.overlay.is_dragging());
+        state.overlay.pending_events.clear();
+
+        let mut out_esc = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out_esc.textures_delta.clear();
+        assert!(!state.overlay.is_dragging());
+        assert_eq!(
+            state.overlay.pending_events,
+            vec![VisualOverlayEvent::DragEnd {
+                tool: ActiveVisualTool::Drag
+            }]
+        );
+
+        let mut out_up = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerButton {
+                    pos: drag_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out_up.textures_delta.clear();
+
+        // 2. Lost pointer-up across visual tools (e.g., RotateZ while !primary_down && !dragged())
+        // resets is_dragging() and emits DragEnd.
+        state.active_tool = ActiveVisualTool::RotateZ;
+        state.overlay.set_drag_active_for_test(true);
+        state.overlay.pending_events.clear();
+        let mut out_lost = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out_lost.textures_delta.clear();
+        assert!(!state.overlay.is_dragging());
+        assert_eq!(
+            state.overlay.pending_events,
+            vec![VisualOverlayEvent::DragEnd {
+                tool: ActiveVisualTool::RotateZ
+            }]
+        );
+
+        // 3. cancel_active_drag() aborts mid-drag without emitting DragEnd (for Ctrl+Z).
+        state.overlay.set_drag_active_for_test(true);
+        state.dragging_vertex = Some(0);
+        state.overlay.pending_events.clear();
+        state.overlay.cancel_active_drag();
+        assert!(!state.overlay.is_dragging());
+        assert_eq!(state.overlay.pending_events, []);
+        state.cancel_active_drag();
+        assert_eq!(state.dragging_vertex, None);
+
+        // 4. Seekbar lost pointer capture emits SeekDragEnd and clears seek_drag_active.
+        state.seek_drag_active = true;
+        let mut seek_lost_act = None;
+        let mut out_seek_lost = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                seek_lost_act =
+                    show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out_seek_lost.textures_delta.clear();
+        assert!(!state.seek_drag_active);
+        assert!(matches!(
+            seek_lost_act,
+            Some(VideoPanelAction::SeekDragEnd(_))
+        ));
+    }
+
+    #[test]
+    fn b35_crosshair_hover_move_reuses_13_glyph_atlas_with_zero_shaping() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::Cross;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+
+        // Warm first hover position inside `video_rect` (center of 720x420 panel).
+        for _ in 0..2 {
+            let mut out0 = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(Pos2::new(360.0, 210.0))],
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                },
+            );
+            out0.textures_delta.clear();
+        }
+        let atlas_0 = std::sync::Arc::clone(
+            state
+                .crosshair_glyph_atlas
+                .as_ref()
+                .expect("glyph atlas built"),
+        );
+
+        // Move across multiple distinct cursor positions -> same atlas Arc reused & Shape::mesh emitted.
+        for dx in 1..=8 {
+            let pos = Pos2::new(360.0 + dx as f32 * 3.0, 210.0 + dx as f32 * 2.0);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                },
+            );
+            out.textures_delta.clear();
+            let atlas_cur = state
+                .crosshair_glyph_atlas
+                .as_ref()
+                .expect("glyph atlas persists");
+            assert!(std::sync::Arc::ptr_eq(&atlas_0, atlas_cur));
+            // Verify Shape::Text is NOT emitted for the coordinate label (Shape::Mesh is used).
+            let text_galleys = ui_theme::galley_check::text_galleys(&out.shapes);
+            assert!(
+                !text_galleys
+                    .iter()
+                    .any(|g| g.job.text == state.crosshair_buf),
+                "crosshair readout must not emit Shape::Text / HarfRust galley"
+            );
+        }
     }
 }

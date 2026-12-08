@@ -34,7 +34,7 @@ pub enum SecondSubPanelAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowGalleyKey {
     main_row: Option<usize>,
-    main_commit_id: u64,
+    main_non_text_rev: u64,
     second_commit_id: u64,
     index_rev: u64,
     cache_gen: u64,
@@ -458,7 +458,7 @@ pub fn show_second_sub_panel(
     ui: &mut Ui,
     main_script: &ScriptFile,
     main_row: Option<usize>,
-    main_commit_id: u64,
+    main_non_text_rev: u64,
     second: &SecondSubController,
     panel_state: &mut SecondSubPanelState,
     palette: &Palette,
@@ -467,7 +467,7 @@ pub fn show_second_sub_panel(
         ui,
         main_script,
         main_row,
-        main_commit_id,
+        main_non_text_rev,
         second,
         panel_state,
         palette,
@@ -483,7 +483,7 @@ pub fn show_second_sub_panel_localized(
     ui: &mut Ui,
     main_script: &ScriptFile,
     main_row: Option<usize>,
-    main_commit_id: u64,
+    main_non_text_rev: u64,
     second: &SecondSubController,
     panel_state: &mut SecondSubPanelState,
     palette: &Palette,
@@ -491,13 +491,13 @@ pub fn show_second_sub_panel_localized(
 ) -> SecondSubPanelAction {
     panel_state
         .cache
-        .refresh(main_script, main_row, main_commit_id, second);
+        .refresh(main_script, main_row, main_non_text_rev, second);
     let generation = panel_state.galley_epoch.sync(ui.ctx());
 
     let wrap_width = (ui.available_width() - 220.0).round().max(120.0);
     let row_key = RowGalleyKey {
         main_row,
-        main_commit_id,
+        main_non_text_rev,
         second_commit_id: second.doc.commit_id(),
         index_rev: second.index.revision(),
         cache_gen: panel_state.cache.generation(),
@@ -754,5 +754,58 @@ mod tests {
             "expected localized Second label: {texts:?}"
         );
         assert!(!texts.iter().any(|t| t == "Copy text"));
+    }
+
+    #[test]
+    fn row_galley_key_preserves_arc_ptr_eq_when_main_non_text_rev_unchanged() {
+        let mut main_doc =
+            document::DocumentController::new(make_script(&[(100, 300, "Main before")]));
+        let second = SecondSubController::from_script(
+            make_script(&[(100, 300, "Second line text")]),
+            None,
+            SecondSubFormat::Ass,
+        );
+        let mut state = SecondSubPanelState::new();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+
+        let non_text_rev = main_doc.non_text_revision();
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_second_sub_panel(
+                ui,
+                main_doc.script(),
+                Some(0),
+                non_text_rev,
+                &second,
+                &mut state,
+                &pal,
+            );
+        });
+        out1.textures_delta.clear();
+        let row1 = state.row_galleys[0].clone();
+
+        // Main dialogue typing bumps commit_id, NOT non_text_revision.
+        main_doc
+            .amend_text(0, "typing", "Main rapidly typing")
+            .expect("amend");
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_second_sub_panel(
+                ui,
+                main_doc.script(),
+                Some(0),
+                main_doc.non_text_revision(),
+                &second,
+                &mut state,
+                &pal,
+            );
+        });
+        out2.textures_delta.clear();
+        let row2 = &state.row_galleys[0];
+        assert!(Arc::ptr_eq(&row1.time, &row2.time));
+        assert!(Arc::ptr_eq(&row1.cps, &row2.cps));
+        assert!(Arc::ptr_eq(&row1.text, &row2.text));
     }
 }

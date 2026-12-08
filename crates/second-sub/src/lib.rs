@@ -307,6 +307,8 @@ pub struct SecondSubController {
     second_style_overrides: Vec<(String, StyleClassOverride)>,
     /// Cached per-row [`LineClass`] for the main subtitle (updated incrementally per row).
     main_classes: Vec<LineClass>,
+    /// Last main-script classification revision synced via [`Self::sync_main_classes_if_changed`].
+    main_classes_rev: Option<u64>,
     /// Active grid line filter (`All` / `Dialogue` / `Karaoke`) scoping matches (Rule 5).
     active_filter: LineFilter,
     /// Last `(commit_id, non_text_revision, amend_text_active)` synchronized into `index`.
@@ -343,6 +345,7 @@ impl SecondSubController {
             second_class: None,
             second_style_overrides: Vec::new(),
             main_classes: Vec::new(),
+            main_classes_rev: None,
             active_filter: LineFilter::All,
             last_indexed_state: sync_state,
             match_scratch: Vec::with_capacity(8),
@@ -376,6 +379,7 @@ impl SecondSubController {
             second_class: Some(second_class),
             second_style_overrides: Vec::new(),
             main_classes: Vec::new(),
+            main_classes_rev: None,
             active_filter: LineFilter::All,
             last_indexed_state: sync_state,
             match_scratch: Vec::with_capacity(8),
@@ -475,6 +479,23 @@ impl SecondSubController {
     /// bumps `index.revision()` only when classes actually changed).
     pub fn sync_main_classes_from(&mut self, main_class: &LineClassIndex) {
         let src = main_class.classes();
+        if self.main_classes.as_slice() == src {
+            return;
+        }
+        self.main_classes_rev = None;
+        self.main_classes.clear();
+        self.main_classes.extend_from_slice(src);
+        self.index.bump_revision();
+    }
+
+    /// Syncs main-script [`LineClass`] values only when `main_rev` changed (O(1) no-op on
+    /// steady frames, skipping the O(N) slice comparison).
+    #[inline]
+    pub fn sync_main_classes_if_changed(&mut self, main_rev: u64, src: &[LineClass]) {
+        if self.main_classes_rev == Some(main_rev) && self.main_classes.len() == src.len() {
+            return;
+        }
+        self.main_classes_rev = Some(main_rev);
         if self.main_classes.as_slice() == src {
             return;
         }
@@ -591,6 +612,7 @@ impl SecondSubController {
         let main_changed =
             !self.main_classes.is_empty() || self.main_groups.as_slice() != main_groups;
         self.main_classes.clear();
+        self.main_classes_rev = None;
         self.main_groups.clear();
         self.main_groups.extend_from_slice(main_groups);
         let rev_before = self.index.revision();
@@ -1411,5 +1433,43 @@ mod tests {
         ctrl.mark_saved_at_path(&ass_dest, SecondSubFormat::Ass, "Shift_JIS", None);
         assert!(!ctrl.has_unsaved_changes());
         assert_eq!(ctrl.path.as_deref(), Some(ass_dest.as_path()));
+    }
+
+    #[test]
+    fn sync_main_classes_if_changed_is_o1_on_matching_rev_and_updates_on_new_rev() {
+        let second = sample_script(&[(100, 300, "S")]);
+        let mut ctrl =
+            SecondSubController::from_script_classified(second, None, SecondSubFormat::Ass);
+
+        let initial = vec![LineClass::Dialogue; 512];
+        let rev0 = ctrl.index.revision();
+        ctrl.sync_main_classes_if_changed(10, &initial);
+        let rev1 = ctrl.index.revision();
+        assert_ne!(rev1, rev0);
+        assert_eq!(ctrl.main_classes.len(), 512);
+
+        // With identical rev (10) and equal length, sync_main_classes_if_changed must skip
+        // scanning the slice in O(1) without bumping index.revision() or mutating main_classes.
+        let mut modified = initial.clone();
+        modified[256] = LineClass::Karaoke;
+        ctrl.sync_main_classes_if_changed(10, &modified);
+        assert_eq!(ctrl.index.revision(), rev1);
+        assert_eq!(ctrl.main_classes[256], LineClass::Dialogue);
+
+        // Advancing rev (11) picks up the updated classification and bumps index.revision().
+        ctrl.sync_main_classes_if_changed(11, &modified);
+        assert_ne!(ctrl.index.revision(), rev1);
+        assert_eq!(ctrl.main_classes[256], LineClass::Karaoke);
+
+        // Calling with the same rev again does not re-bump revision.
+        let rev2 = ctrl.index.revision();
+        ctrl.sync_main_classes_if_changed(11, &modified);
+        assert_eq!(ctrl.index.revision(), rev2);
+
+        // set_group_filter clears main_classes_rev so subsequent sync repopulates cleanly.
+        ctrl.set_group_filter(&[], &[MatchGroup::Dialogue]);
+        assert_eq!(ctrl.main_classes_rev, None);
+        ctrl.sync_main_classes_if_changed(11, &modified);
+        assert_eq!(ctrl.main_classes[256], LineClass::Karaoke);
     }
 }

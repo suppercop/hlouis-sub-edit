@@ -350,6 +350,7 @@ pub struct EditBoxState {
     /// and cached sync state isolated when switching documents.
     pub target_doc_slot: u8,
     dirty_time_field: Option<TimeFieldKind>,
+    focus_baseline_times: Option<(AssTime, AssTime)>,
     secondary_click_byte: Option<(usize, usize)>,
     pending_paste_span: Option<(usize, usize)>,
     pending_external_cursor_sync: bool,
@@ -441,6 +442,7 @@ impl Default for EditBoxState {
             comment_label_right_x: None,
             target_doc_slot: 0,
             dirty_time_field: None,
+            focus_baseline_times: None,
             secondary_click_byte: None,
             pending_paste_span: None,
             pending_external_cursor_sync: false,
@@ -474,6 +476,58 @@ impl EditBoxState {
     /// Sets the target document slot (`0` = Main subtitle, `1` = Second subtitle).
     pub const fn set_target_doc_slot(&mut self, slot: u8) {
         self.target_doc_slot = slot;
+    }
+
+    /// Returns `true` when Start, End, or Duration has an uncommitted edit in the `EditBox` buffer.
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_time_edit(&self) -> bool {
+        self.dirty_time_field.is_some()
+    }
+
+    /// Flushes any uncommitted Start/End/Duration edit buffered in [`EditBoxState`] to `doc`,
+    /// clearing `dirty_time_field` and updating `last_committed_time_edit` so Audio and Grid stay
+    /// synchronized. Returns `true` if a timing change was committed to `doc`.
+    pub fn commit_pending_time_field(
+        &mut self,
+        doc: &mut DocumentController,
+        timecodes: Option<&Timecodes>,
+    ) -> bool {
+        let Some(field) = self.dirty_time_field else {
+            return false;
+        };
+        let Some(line_idx) = self.active_line.or_else(|| doc.active_line()) else {
+            self.dirty_time_field = None;
+            self.focus_baseline_times = None;
+            return false;
+        };
+        let Some(ev_snapshot) = doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(line_idx))
+            .cloned()
+            .or_else(|| self.cached_event.clone())
+        else {
+            self.dirty_time_field = None;
+            self.focus_baseline_times = None;
+            return false;
+        };
+        let active_line_only = self.active_line.is_some()
+            && doc.active_line().is_some()
+            && self.active_line != doc.active_line();
+        let committed = commit_time_field_inner(
+            doc,
+            self,
+            line_idx,
+            &ev_snapshot,
+            field,
+            timecodes,
+            active_line_only,
+        );
+        let _ = doc.flush_amend();
+        self.dirty_time_field = None;
+        self.focus_baseline_times = None;
+        committed
     }
 
     /// Invalidates cached revision/event keys so the next [`Self::sync_active_line`] refreshes
@@ -541,6 +595,8 @@ impl EditBoxState {
             self.active_line = None;
             self.cursor_char_index = None;
             self.reset_selection_bytes();
+            self.dirty_time_field = None;
+            self.focus_baseline_times = None;
             self.cached_event = None;
             self.cached_event_key = None;
             self.cached_doc_rev = Some(doc_rev);
@@ -579,6 +635,7 @@ impl EditBoxState {
         self.active_line = Some(idx);
         self.cached_doc_rev = Some(doc_rev);
         self.cached_script_addr = Some(script_addr);
+        self.focus_baseline_times = None;
         self.text_buf.clear();
         if line_changed {
             self.cursor_char_index = None;
@@ -1351,6 +1408,10 @@ pub fn format_duration_field(
 ) {
     out.clear();
     if frame_mode {
+        if end <= start {
+            out.push('0');
+            return;
+        }
         let fallback;
         let tc = if let Some(tc) = timecodes {
             tc
@@ -1360,7 +1421,7 @@ pub fn format_duration_field(
         };
         let sf = tc.time_cs_to_frame(start.as_cs(), TimeType::Start);
         let ef = tc.time_cs_to_frame(end.as_cs(), TimeType::End);
-        let _ = write!(out, "{}", ef.saturating_sub(sf));
+        let _ = write!(out, "{}", (ef + 1).saturating_sub(sf));
         return;
     }
     let dur = AssTime::from_cs(end.as_cs().saturating_sub(start.as_cs()));
@@ -1435,19 +1496,20 @@ fn commit_time_field_live(
         .cloned()
         .unwrap_or_else(|| ev_snapshot.clone());
     let (live_start, live_end) = (live_ev.start(), live_ev.end());
+    let (base_start, base_end) = state.focus_baseline_times.unwrap_or((live_start, live_end));
     let parsed: Option<(AssTime, AssTime, bool, &'static str)> = match field {
         TimeFieldKind::Start => {
             parse_time_or_frame(&state.start_buf, false, TimeType::Start, timecodes)
                 .ok()
                 .map(|new_start| {
-                    let new_end = live_end.max(new_start);
+                    let new_end = base_end.max(new_start);
                     (new_start, new_end, new_end == live_end, "edit start time")
                 })
         }
         TimeFieldKind::End => parse_time_or_frame(&state.end_buf, false, TimeType::End, timecodes)
             .ok()
             .map(|new_end| {
-                let new_start = live_start.min(new_end);
+                let new_start = base_start.min(new_end);
                 (new_start, new_end, new_start == live_start, "edit end time")
             }),
         TimeFieldKind::Duration => AssTime::parse_ass(state.dur_buf.trim()).map(|dur| {
@@ -1585,6 +1647,9 @@ fn commit_time_field_inner(
             }
         };
         if unchanged {
+            if state.dirty_time_field == Some(field) {
+                state.dirty_time_field = None;
+            }
             return false;
         }
     }
@@ -1597,16 +1662,25 @@ fn commit_time_field_inner(
                 timecodes,
             ) else {
                 sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
+                if state.dirty_time_field == Some(field) {
+                    state.dirty_time_field = None;
+                }
                 return false;
             };
-            if new_start == live_ev.start() {
+            let base_end = state
+                .focus_baseline_times
+                .filter(|_| !state.frame_mode)
+                .map_or_else(|| live_ev.end(), |(_, be)| be);
+            let new_end = base_end.max(new_start);
+            if new_start == live_ev.start() && new_end == live_ev.end() {
                 sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
+                if state.dirty_time_field == Some(field) {
+                    state.dirty_time_field = None;
+                }
                 return false;
             }
             after.set_start(new_start);
-            if after.end() < new_start {
-                after.set_end(new_start);
-            }
+            after.set_end(new_end);
             "edit start time"
         }
         TimeFieldKind::End => {
@@ -1614,31 +1688,45 @@ fn commit_time_field_inner(
                 parse_time_or_frame(&state.end_buf, state.frame_mode, TimeType::End, timecodes)
             else {
                 sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
+                if state.dirty_time_field == Some(field) {
+                    state.dirty_time_field = None;
+                }
                 return false;
             };
-            if new_end == live_ev.end() {
+            let base_start = state
+                .focus_baseline_times
+                .filter(|_| !state.frame_mode)
+                .map_or_else(|| live_ev.start(), |(bs, _)| bs);
+            let new_start = base_start.min(new_end);
+            if new_end == live_ev.end() && new_start == live_ev.start() {
                 sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
+                if state.dirty_time_field == Some(field) {
+                    state.dirty_time_field = None;
+                }
                 return false;
             }
             after.set_end(new_end);
-            if after.start() > new_end {
-                after.set_start(new_end);
-            }
+            after.set_start(new_start);
             "edit end time"
         }
         TimeFieldKind::Duration => {
             let parsed_end = if state.frame_mode {
                 state.dur_buf.trim().parse::<u32>().ok().map(|frames| {
                     duration_frames = Some(frames);
-                    let fallback;
-                    let tc = if let Some(tc) = timecodes {
-                        tc
+                    if frames == 0 {
+                        live_ev.start()
                     } else {
-                        fallback = default_fallback_timecodes();
-                        &fallback
-                    };
-                    let sf = tc.time_cs_to_frame(live_ev.start().as_cs(), TimeType::Start);
-                    AssTime::from_cs(tc.frame_to_time_cs(sf.saturating_add(frames), TimeType::End))
+                        let fallback;
+                        let tc = if let Some(tc) = timecodes {
+                            tc
+                        } else {
+                            fallback = default_fallback_timecodes();
+                            &fallback
+                        };
+                        let sf = tc.time_cs_to_frame(live_ev.start().as_cs(), TimeType::Start);
+                        let target_end_frame = sf.saturating_add(frames - 1);
+                        AssTime::from_cs(tc.frame_to_time_cs(target_end_frame, TimeType::End))
+                    }
                 })
             } else {
                 AssTime::parse_ass(state.dur_buf.trim()).map(|dur| {
@@ -1647,10 +1735,16 @@ fn commit_time_field_inner(
             };
             let Some(new_end) = parsed_end else {
                 sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
+                if state.dirty_time_field == Some(field) {
+                    state.dirty_time_field = None;
+                }
                 return false;
             };
             if new_end == live_ev.end() {
                 sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
+                if state.dirty_time_field == Some(field) {
+                    state.dirty_time_field = None;
+                }
                 return false;
             }
             after.set_end(new_end);
@@ -1700,14 +1794,31 @@ fn commit_time_field_inner(
                 let before_start = ev.start();
                 let before_end = ev.end();
                 let (after_start, after_end) = match field {
-                    TimeFieldKind::Start => (new_start, before_end.max(new_start)),
-                    TimeFieldKind::End => (before_start.min(new_end), new_end),
+                    TimeFieldKind::Start => {
+                        if idx == line_idx {
+                            (new_start, new_end)
+                        } else {
+                            (new_start, before_end.max(new_start))
+                        }
+                    }
+                    TimeFieldKind::End => {
+                        if idx == line_idx {
+                            (new_start, new_end)
+                        } else {
+                            (before_start.min(new_end), new_end)
+                        }
+                    }
                     TimeFieldKind::Duration => {
                         let end_t = if let (Some(frames), Some(tc)) = (duration_frames, frame_tc) {
-                            let sf = tc.time_cs_to_frame(before_start.as_cs(), TimeType::Start);
-                            AssTime::from_cs(
-                                tc.frame_to_time_cs(sf.saturating_add(frames), TimeType::End),
-                            )
+                            if frames == 0 {
+                                before_start
+                            } else {
+                                let sf = tc.time_cs_to_frame(before_start.as_cs(), TimeType::Start);
+                                let target_end_frame = sf.saturating_add(frames - 1);
+                                AssTime::from_cs(
+                                    tc.frame_to_time_cs(target_end_frame, TimeType::End),
+                                )
+                            }
                         } else {
                             AssTime::from_cs(before_start.as_cs().saturating_add(dur_delta))
                         };
@@ -1727,6 +1838,9 @@ fn commit_time_field_inner(
         }
         if changes.is_empty() {
             sync_time_buffers(state, live_ev.start(), live_ev.end(), timecodes);
+            if state.dirty_time_field == Some(field) {
+                state.dirty_time_field = None;
+            }
             return false;
         }
         EditCommand::ModifyEventTimes(changes)
@@ -1828,9 +1942,11 @@ fn commit_dirty_time_on_line_switch(
     if let Some(kind) = kind_opt
         && commit_single_line_time_field(doc, state, prev_idx, &prev_ev, kind, timecodes)
     {
+        state.focus_baseline_times = None;
         state.pending_dirty_time_commit_idx = Some(prev_idx);
         return true;
     }
+    state.focus_baseline_times = None;
     false
 }
 
@@ -2551,6 +2667,7 @@ pub fn show_edit_box(
                 commit_field_and_refresh_state(doc, state, line_idx, "change style", |ev| {
                     ev.set_style(new_style.clone());
                 });
+                state.sync_colour_swatches(doc.script(), &new_style);
                 non_text_or_multi_changed = true;
             }
             if ui
@@ -2715,6 +2832,14 @@ pub fn show_edit_box(
             if a11y_enabled {
                 a11y::set_label_and_value(ui.ctx(), start_resp.id, start_lbl, &state.start_buf);
             }
+            if start_resp.gained_focus() {
+                let live_times = doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(line_idx))
+                    .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
+                state.focus_baseline_times = Some(live_times);
+            }
             if start_resp.changed() {
                 state.dirty_time_field = Some(TimeFieldKind::Start);
                 if !state.frame_mode
@@ -2745,6 +2870,10 @@ pub fn show_edit_box(
                     non_text_or_multi_changed = true;
                 }
                 let _ = doc.flush_amend();
+                if state.dirty_time_field == Some(TimeFieldKind::Start) {
+                    state.dirty_time_field = None;
+                }
+                state.focus_baseline_times = None;
             }
             let end_lbl = catalog.get("grid-col-end").unwrap_or("End");
             let end_resp = show_overwrite_time_edit(
@@ -2757,6 +2886,14 @@ pub fn show_edit_box(
             .on_hover_text(end_lbl);
             if a11y_enabled {
                 a11y::set_label_and_value(ui.ctx(), end_resp.id, end_lbl, &state.end_buf);
+            }
+            if end_resp.gained_focus() {
+                let live_times = doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(line_idx))
+                    .map_or((ev_start, ev_end), |ev| (ev.start(), ev.end()));
+                state.focus_baseline_times = Some(live_times);
             }
             if end_resp.changed() {
                 state.dirty_time_field = Some(TimeFieldKind::End);
@@ -2788,6 +2925,10 @@ pub fn show_edit_box(
                     non_text_or_multi_changed = true;
                 }
                 let _ = doc.flush_amend();
+                if state.dirty_time_field == Some(TimeFieldKind::End) {
+                    state.dirty_time_field = None;
+                }
+                state.focus_baseline_times = None;
             }
             let dur_lbl = catalog.get("editbox-duration").unwrap_or("Duration");
             let dur_resp = show_overwrite_time_edit(
@@ -2800,6 +2941,9 @@ pub fn show_edit_box(
             .on_hover_text(dur_lbl);
             if a11y_enabled {
                 a11y::set_label_and_value(ui.ctx(), dur_resp.id, dur_lbl, &state.dur_buf);
+            }
+            if dur_resp.gained_focus() {
+                state.focus_baseline_times = None;
             }
             if dur_resp.changed() {
                 state.dirty_time_field = Some(TimeFieldKind::Duration);
@@ -2831,6 +2975,10 @@ pub fn show_edit_box(
                     non_text_or_multi_changed = true;
                 }
                 let _ = doc.flush_amend();
+                if state.dirty_time_field == Some(TimeFieldKind::Duration) {
+                    state.dirty_time_field = None;
+                }
+                state.focus_baseline_times = None;
             }
 
             // Plain text-backed margin number boxes (live-commit, "" -> 0 without snapping while focused).
@@ -3081,6 +3229,8 @@ pub fn show_edit_box(
                 catalog.get("editbox-frame").unwrap_or("Frame"),
             );
             if state.frame_mode != prev_frame_mode {
+                state.dirty_time_field = None;
+                state.focus_baseline_times = None;
                 let (cur_start, cur_end) = state
                     .cached_event
                     .as_ref()
@@ -3437,11 +3587,10 @@ pub fn show_edit_box(
         .secondary_click_byte
         .and_then(|(li, b)| (li == line_idx).then_some(b))
         .unwrap_or(state.last_cursor_byte);
-    let target_err = ctx_spell
+    let target_err_idx = ctx_spell
         .iter()
-        .find(|e| hit_byte >= e.start && hit_byte <= e.end)
-        .cloned();
-    let mut chosen_replacement: Option<String> = None;
+        .position(|e| hit_byte >= e.start && hit_byte <= e.end);
+    let mut chosen_replacement: Option<(usize, usize, String)> = None;
     let mut pending_act: Option<SpellContextAction> = None;
     let mut ctx_cut = false;
     let mut ctx_copy = false;
@@ -3454,7 +3603,7 @@ pub fn show_edit_box(
     let has_any_text = !state.text_buf.is_empty();
 
     output.response.context_menu(|ui| {
-        if let Some(ref err) = target_err {
+        if let Some(err) = target_err_idx.and_then(|idx| ctx_spell.get(idx)) {
             let mut title = String::new();
             let title_key = if err.soft {
                 "editbox-spell-tone-title"
@@ -3479,7 +3628,7 @@ pub fn show_edit_box(
             } else {
                 for sug in &err.suggestions {
                     if ui.button(sug).clicked() {
-                        chosen_replacement = Some(sug.clone());
+                        chosen_replacement = Some((err.start, err.end, sug.clone()));
                         ui.close();
                     }
                 }
@@ -3556,15 +3705,14 @@ pub fn show_edit_box(
         }
     });
 
-    if let Some(err) = target_err
-        && let Some(rep) = chosen_replacement
-        && err.start <= err.end
-        && err.end <= state.text_buf.len()
-        && state.text_buf.is_char_boundary(err.start)
-        && state.text_buf.is_char_boundary(err.end)
+    if let Some((err_start, err_end, rep)) = chosen_replacement
+        && err_start <= err_end
+        && err_end <= state.text_buf.len()
+        && state.text_buf.is_char_boundary(err_start)
+        && state.text_buf.is_char_boundary(err_end)
     {
-        state.text_buf.replace_range(err.start..err.end, &rep);
-        let new_cursor_b = err.start + rep.len();
+        state.text_buf.replace_range(err_start..err_end, &rep);
+        let new_cursor_b = err_start + rep.len();
         let new_cursor_c = byte_to_char_idx(&state.text_buf, new_cursor_b);
         state.last_cursor_byte = new_cursor_b;
         state.last_sel_start_byte = new_cursor_b;
@@ -3638,29 +3786,39 @@ pub fn show_edit_box(
     non_text_or_multi_changed || text_only_changed
 }
 
-/// Applies Aegisub-style overwrite editing to an `H:MM:SS.cc` time buffer when a single digit is
-/// typed or deleted, keeping the 10-char mask intact and returning the next caret char index
-/// (skipping over `':'` and `'.'`).
+/// Applies Aegisub-style overwrite editing to an `H:MM:SS.cc` (10-byte) or `HH:MM:SS.cc`
+/// (11-byte) time buffer when a single digit is typed or deleted, keeping the mask intact and
+/// returning the next caret char index (skipping over `':'` and `'.'`).
 #[must_use]
 pub fn apply_time_overwrite_edit(prev: &str, buf: &mut String) -> Option<usize> {
     let pb = prev.as_bytes();
-    if pb.len() != 10 || pb[1] != b':' || pb[4] != b':' || pb[7] != b'.' {
+    let n = pb.len();
+    if n != 10 && n != 11 {
         return None;
     }
+    let hour_digits = n - 9;
+    let colon1 = hour_digits;
+    let colon2 = hour_digits + 3;
+    let dot = hour_digits + 6;
+    if !prev.is_ascii() || pb[colon1] != b':' || pb[colon2] != b':' || pb[dot] != b'.' {
+        return None;
+    }
+    let tens_min = colon1 + 1;
+    let tens_sec = colon2 + 1;
     if !buf.is_ascii() {
         let cb = buf.as_bytes();
         let mut k = 0usize;
-        let limit = cb.len().min(10);
+        let limit = cb.len().min(n);
         while k < limit && pb[k] == cb[k] {
             k += 1;
         }
         prev.clone_into(buf);
-        return Some(k.min(10));
+        return Some(k.min(n));
     }
     let cb = buf.as_bytes();
-    if cb.len() == 11 {
+    if cb.len() == n + 1 {
         let mut k = 0usize;
-        while k < 10 && pb[k] == cb[k] {
+        while k < n && pb[k] == cb[k] {
             k += 1;
         }
         let inserted = cb[k];
@@ -3669,35 +3827,35 @@ pub fn apply_time_overwrite_edit(prev: &str, buf: &mut String) -> Option<usize> 
         }
         if !inserted.is_ascii_digit() {
             prev.clone_into(buf);
-            return Some(k.min(10));
+            return Some(k.min(n));
         }
         let mut slot = k;
-        while slot < 10 && (pb[slot] == b':' || pb[slot] == b'.') {
+        while slot < n && (pb[slot] == b':' || pb[slot] == b'.') {
             slot += 1;
         }
-        if slot >= 10 {
+        if slot >= n {
             prev.clone_into(buf);
-            return Some(10);
+            return Some(n);
         }
-        if (slot == 2 || slot == 5) && inserted > b'5' {
+        if (slot == tens_min || slot == tens_sec) && inserted > b'5' {
             prev.clone_into(buf);
             return Some(slot);
         }
-        let mut out = [0u8; 10];
-        out.copy_from_slice(pb);
+        let mut out = [0u8; 11];
+        out[..n].copy_from_slice(pb);
         out[slot] = inserted;
-        if let Ok(s) = std::str::from_utf8(&out) {
+        if let Ok(s) = std::str::from_utf8(&out[..n]) {
             s.clone_into(buf);
         }
         let mut next = slot + 1;
-        while next < 10 && (out[next] == b':' || out[next] == b'.') {
+        while next < n && (out[next] == b':' || out[next] == b'.') {
             next += 1;
         }
         return Some(next);
     }
-    if cb.len() == 9 {
+    if cb.len() == n - 1 {
         let mut k = 0usize;
-        while k < 9 && pb[k] == cb[k] {
+        while k < n - 1 && pb[k] == cb[k] {
             k += 1;
         }
         if cb[k..] != pb[k + 1..] {
@@ -3707,10 +3865,10 @@ pub fn apply_time_overwrite_edit(prev: &str, buf: &mut String) -> Option<usize> 
             prev.clone_into(buf);
             return Some(k.saturating_sub(1));
         }
-        let mut out = [0u8; 10];
-        out.copy_from_slice(pb);
+        let mut out = [0u8; 11];
+        out[..n].copy_from_slice(pb);
         out[k] = b'0';
-        if let Ok(s) = std::str::from_utf8(&out) {
+        if let Ok(s) = std::str::from_utf8(&out[..n]) {
             s.clone_into(buf);
         }
         return Some(k);
@@ -3725,18 +3883,22 @@ fn show_overwrite_time_edit(
     id_salt: (&str, u8, usize),
     overwrite_mode: bool,
 ) -> egui::Response {
-    let prev_bytes: Option<[u8; 10]> = if overwrite_mode && buf.len() == 10 {
-        buf.as_bytes().try_into().ok()
-    } else {
-        None
-    };
+    let prev_buf: Option<([u8; 11], usize)> =
+        if overwrite_mode && (buf.len() == 10 || buf.len() == 11) && buf.is_ascii() {
+            let mut arr = [0u8; 11];
+            let len = buf.len();
+            arr[..len].copy_from_slice(buf.as_bytes());
+            Some((arr, len))
+        } else {
+            None
+        };
     let output = TextEdit::singleline(buf)
         .desired_width(width)
         .id_salt(id_salt)
         .show(ui);
-    if let Some(ref bytes) = prev_bytes
+    if let Some((ref bytes, len)) = prev_buf
         && output.response.changed()
-        && let Ok(prev_str) = std::str::from_utf8(bytes)
+        && let Ok(prev_str) = std::str::from_utf8(&bytes[..len])
         && let Some(next_char) = apply_time_overwrite_edit(prev_str, buf)
     {
         let mut state = output.state;

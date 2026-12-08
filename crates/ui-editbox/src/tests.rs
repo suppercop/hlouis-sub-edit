@@ -684,12 +684,13 @@ fn multiline_frame_mode_duration_computes_per_target_end_frame() {
     let evs: Vec<&AssEvent> = doc.script().events().collect();
     assert_eq!(
         evs[0].end().as_cs(),
-        tc.frame_to_time_cs(10 + 24, TimeType::End)
+        tc.frame_to_time_cs(10 + 24 - 1, TimeType::End)
     );
     assert_eq!(
         evs[1].end().as_cs(),
-        tc.frame_to_time_cs(100 + 24, TimeType::End)
+        tc.frame_to_time_cs(100 + 24 - 1, TimeType::End)
     );
+    assert_eq!(state.dur_buf, "24");
 }
 
 #[test]
@@ -2033,4 +2034,358 @@ fn w15_time_mode_live_commits_while_frame_mode_waits_for_enter_or_blur() {
         ev0_after >= AssTime::from_cs(195),
         "Frame mode must commit on Enter (got {ev0_after:?})"
     );
+}
+
+#[test]
+fn b02_commit_pending_time_field_flushes_uncommitted_frame_mode_edit() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(tc.frame_to_time_cs(10, TimeType::Start)),
+            AssTime::from_cs(tc.frame_to_time_cs(33, TimeType::End)),
+            "B02 frame edit",
+        ));
+    let doc = DocumentController::new(script);
+    let mut st = EditBoxState {
+        frame_mode: true,
+        ..EditBoxState::default()
+    };
+    st.sync_active_line(&doc, Some(&tc));
+    assert!(!st.has_pending_time_edit());
+
+    let shared = Rc::new(RefCell::new((doc, st)));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let tc_c = tc.clone();
+    let shared_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut d, ref mut s) = *g;
+            let _ = show_edit_box(ui, d, s, Some(&tc_c), &pal, &cat);
+        });
+    harness.run();
+
+    // Type new Start frame "48" WITHOUT pressing Enter or blurring.
+    harness.get_by_label("Start").focus();
+    harness.run();
+    {
+        let id = harness
+            .ctx
+            .memory(egui::Memory::focused)
+            .expect("start focused");
+        if let Some(mut te_state) = egui::TextEdit::load_state(&harness.ctx, id) {
+            te_state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(10),
+                )));
+            te_state.store(&harness.ctx, id);
+        }
+    }
+    harness.get_by_label("Start").type_text("48");
+    harness.run();
+
+    {
+        let mut g = shared.borrow_mut();
+        let (ref mut d, ref mut s) = *g;
+        assert!(s.has_pending_time_edit());
+        assert!(s.commit_pending_time_field(d, Some(&tc)));
+        assert!(!s.has_pending_time_edit());
+        assert_eq!(s.last_committed_time_edit, Some((0, true, true)));
+        assert!(d.is_dirty());
+        let ev0 = d
+            .script()
+            .events_section()
+            .and_then(|sec| sec.get_event(0))
+            .expect("ev0");
+        assert_eq!(
+            ev0.start().as_cs(),
+            tc.frame_to_time_cs(48, TimeType::Start)
+        );
+        assert_eq!(ev0.end().as_cs(), tc.frame_to_time_cs(48, TimeType::Start));
+    }
+}
+
+#[test]
+fn b09_edit_style_combo_updates_ab_colour_swatches_immediately() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let raw = "[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: SignCyan,Arial,42,&H00FFE080,&H00112233,&H00445566,&H00778899,0,0,0,0,100,100,0,0,1,2,0,8,10,10,10,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,Style switch test
+";
+    let shared = Rc::new(RefCell::new((
+        DocumentController::new(ass_core::parse_ass(raw).value),
+        EditBoxState::default(),
+    )));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    harness.run();
+    assert_eq!(shared.borrow().1.colour_swatches[0], Color32::WHITE);
+
+    // Open Style combo and pick SignCyan.
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Style")
+        .click();
+    harness.run();
+    harness.get_by_label("SignCyan").click();
+    harness.run();
+
+    let swatches = shared.borrow().1.colour_swatches;
+    assert_eq!(swatches[0], Color32::from_rgb(0x80, 0xE0, 0xFF));
+    assert_eq!(swatches[1], Color32::from_rgb(0x33, 0x22, 0x11));
+    assert_eq!(swatches[2], Color32::from_rgb(0x66, 0x55, 0x44));
+    assert_eq!(swatches[3], Color32::from_rgb(0x99, 0x88, 0x77));
+}
+
+#[test]
+fn b19_frame_mode_duration_zero_and_one_frame_roundtrip() {
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    let sf = 10u32;
+    let t_start = AssTime::from_cs(tc.frame_to_time_cs(sf, TimeType::Start));
+    let t_one_end = AssTime::from_cs(tc.frame_to_time_cs(sf, TimeType::End));
+    let t_24_end = AssTime::from_cs(tc.frame_to_time_cs(33, TimeType::End));
+
+    let mut out = String::new();
+    // 0-duration displays "0"
+    format_duration_field(t_start, t_start, true, Some(&tc), &mut out);
+    assert_eq!(out, "0");
+    // 1-frame sign (sf == ef) displays "1"
+    format_duration_field(t_start, t_one_end, true, Some(&tc), &mut out);
+    assert_eq!(out, "1");
+    // Frames 10..=33 displays "24"
+    format_duration_field(t_start, t_24_end, true, Some(&tc), &mut out);
+    assert_eq!(out, "24");
+
+    // Roundtrip commits: "0" -> end == start, "1" -> end == End(sf).
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(t_start, t_24_end, "Sign"));
+    let mut doc = DocumentController::new(script);
+    let mut st = EditBoxState {
+        frame_mode: true,
+        ..EditBoxState::default()
+    };
+    st.sync_active_line(&doc, Some(&tc));
+    assert_eq!(st.dur_buf, "24");
+
+    "1".clone_into(&mut st.dur_buf);
+    let snap1 = st.cached_event.clone().expect("snap1");
+    assert!(commit_time_field(
+        &mut doc,
+        &mut st,
+        0,
+        &snap1,
+        TimeFieldKind::Duration,
+        Some(&tc)
+    ));
+    let ev1 = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev1");
+    assert_eq!(ev1.end(), t_one_end);
+    assert_eq!(st.dur_buf, "1");
+
+    "0".clone_into(&mut st.dur_buf);
+    let snap0 = st.cached_event.clone().expect("snap0");
+    assert!(commit_time_field(
+        &mut doc,
+        &mut st,
+        0,
+        &snap0,
+        TimeFieldKind::Duration,
+        Some(&tc)
+    ));
+    let ev0 = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev0");
+    assert_eq!(ev0.end(), t_start);
+    assert_eq!(st.dur_buf, "0");
+}
+
+fn set_focused_ccursor(ctx: &egui::Context, pos: usize) {
+    let id = ctx.memory(egui::Memory::focused).expect("focused widget");
+    if let Some(mut te_state) = egui::TextEdit::load_state(ctx, id) {
+        te_state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(pos),
+            )));
+        te_state.store(ctx, id);
+    }
+}
+
+#[test]
+fn b20_11_char_overwrite_edit_supports_10_hour_timestamps() {
+    // 11-byte HH:MM:SS.cc overwrite editing ("10:00:00.00").
+    let mut buf11 = "210:00:00.00".to_owned();
+    let next11 = apply_time_overwrite_edit("10:00:00.00", &mut buf11);
+    assert_eq!(buf11, "20:00:00.00");
+    assert_eq!(next11, Some(1));
+
+    // Digit at index 1 skips colon at index 2 -> next caret = 3.
+    let mut buf11_h2 = "130:00:00.00".to_owned();
+    let next_h2 = apply_time_overwrite_edit("10:00:00.00", &mut buf11_h2);
+    assert_eq!(buf11_h2, "13:00:00.00");
+    assert_eq!(next_h2, Some(3));
+
+    // Tens-of-minutes > '5' (slot 3) and tens-of-seconds > '5' (slot 6) rejected.
+    let mut buf11_bad_m = "10:600:00.00".to_owned();
+    assert_eq!(
+        apply_time_overwrite_edit("10:00:00.00", &mut buf11_bad_m),
+        Some(3)
+    );
+    assert_eq!(buf11_bad_m, "10:00:00.00");
+    let mut buf11_bad_s = "10:00:700.00".to_owned();
+    assert_eq!(
+        apply_time_overwrite_edit("10:00:00.00", &mut buf11_bad_s),
+        Some(6)
+    );
+    assert_eq!(buf11_bad_s, "10:00:00.00");
+
+    // Deleting a digit replaces with '0' on 11-byte mask; deleting ':' preserves it.
+    let mut buf11_del = "10:00:10.00".to_owned();
+    buf11_del.remove(6);
+    assert_eq!(
+        apply_time_overwrite_edit("10:00:10.00", &mut buf11_del),
+        Some(6)
+    );
+    assert_eq!(buf11_del, "10:00:00.00");
+}
+
+#[test]
+fn b20_time_mode_focus_baseline_and_11_char_widget_edit() {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // Focus baseline preservation during live Time-mode typing (`show_edit_box`).
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(6_000), // 0:01:00.00
+            AssTime::from_cs(6_500), // 0:01:05.00
+            "Baseline",
+        ));
+    let shared = Rc::new(RefCell::new((
+        DocumentController::new(script),
+        EditBoxState::default(),
+    )));
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let shared_ui = Rc::clone(&shared);
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(760.0, 260.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = shared_ui.borrow_mut();
+            let (ref mut doc, ref mut st) = *g;
+            let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+        });
+    harness.run();
+
+    // Focus End (`0:01:05.00`), overwrite '1'->'0' (transient `0:00:05.00`), then '0'->'2'.
+    harness.get_by_label("End").focus();
+    harness.run();
+    set_focused_ccursor(&harness.ctx, 3);
+    harness.get_by_label("End").type_text("0");
+    harness.run();
+    {
+        let g = shared.borrow();
+        let ev =
+            g.0.script()
+                .events_section()
+                .and_then(|s| s.get_event(0))
+                .expect("ev");
+        assert_eq!(ev.start(), AssTime::from_cs(500));
+        assert_eq!(ev.end(), AssTime::from_cs(500));
+    }
+
+    // Move caret back to slot 3 and type '2' -> `0:02:05.00`: Start MUST restore to 0:01:00.00.
+    set_focused_ccursor(&harness.ctx, 3);
+    harness.get_by_label("End").type_text("2");
+    harness.run();
+    {
+        let g = shared.borrow();
+        let ev =
+            g.0.script()
+                .events_section()
+                .and_then(|s| s.get_event(0))
+                .expect("ev");
+        assert_eq!(
+            ev.start(),
+            AssTime::from_cs(6_000),
+            "Start must restore to focus baseline 0:01:00.00 instead of remaining clamped"
+        );
+        assert_eq!(ev.end(), AssTime::from_cs(12_500));
+    }
+
+    // Test 11-byte >= 10:00:00.00 overwrite edit inside Start TextEdit widget.
+    {
+        let mut g = shared.borrow_mut();
+        let (ref mut doc, ref mut st) = *g;
+        let ev_10h = AssEvent::dialogue(
+            AssTime::from_cs(3_600_000), // 10:00:00.00
+            AssTime::from_cs(3_600_500), // 10:00:05.00
+            "10h",
+        );
+        doc.commit(
+            "set 10h",
+            EditCommand::ModifyEvent {
+                index: 0,
+                before: Box::new(
+                    doc.script()
+                        .events_section()
+                        .and_then(|s| s.get_event(0))
+                        .expect("ev")
+                        .clone(),
+                ),
+                after: Box::new(ev_10h),
+            },
+            document::CommitType::TIMES,
+        )
+        .expect("commit");
+        st.sync_active_line(doc, None);
+    }
+    harness.run();
+    assert_eq!(shared.borrow().1.start_buf, "10:00:00.00");
+    harness.get_by_label("Start").focus();
+    harness.run();
+    set_focused_ccursor(&harness.ctx, 0);
+    harness.get_by_label("Start").type_text("0");
+    harness.run();
+    assert_eq!(shared.borrow().1.start_buf, "00:00:00.00");
 }
