@@ -429,8 +429,8 @@ const fn base_dark() -> Palette {
         focus_ring: Rgba8::rgb(106, 174, 238),
 
         text_primary: Rgba8::rgb(212, 214, 218),
-        text_secondary: Rgba8::rgb(162, 166, 174),
-        text_disabled: Rgba8::rgb(122, 126, 134),
+        text_secondary: Rgba8::rgb(168, 172, 180),
+        text_disabled: Rgba8::rgb(138, 142, 150),
         text_inverse: Rgba8::rgb(26, 28, 32),
 
         selection_bg: Rgba8::rgb(42, 74, 64),
@@ -1029,6 +1029,59 @@ mod tests {
                     "now={now}, from={from}, to={to}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dark_and_eye_comfort_secondary_disabled_satisfy_all_dark_surfaces_with_zero_nudge() {
+        for strength in 0..=100u8 {
+            let p = palette(ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength,
+            });
+            let mut raw = base_dark();
+            if strength > 0 {
+                let warm_tf = color::WarmTransform::new(strength);
+                raw.window_bg = warm_tf.apply(raw.window_bg);
+                raw.grid_selected_bg = warm_tf.apply(raw.grid_selected_bg);
+                raw.grid_active_bg = warm_tf.apply(raw.grid_active_bg);
+                raw.text_secondary = warm_tf.apply(raw.text_secondary);
+                raw.text_disabled = warm_tf.apply(raw.text_disabled);
+            }
+            for bg in [p.window_bg, p.grid_selected_bg, p.grid_active_bg] {
+                let sec_c = contrast(p.text_secondary, bg);
+                let dis_c = contrast(p.text_disabled, bg);
+                assert!(
+                    (4.5..=9.8).contains(&sec_c),
+                    "strength={strength}: text_secondary contrast {sec_c:.2} out of bounds"
+                );
+                assert!(
+                    (3.0..=7.2).contains(&dis_c),
+                    "strength={strength}: text_disabled contrast {dis_c:.2} out of bounds"
+                );
+            }
+            // Verify raw base_dark() / warmed base_dark() hits nudge_contrast's 0-iteration path
+            // on the brightest dark surface too (`enforce_rules` pays 0 search iterations).
+            let lw = relative_luminance(raw.window_bg);
+            let ls = relative_luminance(raw.grid_selected_bg);
+            let la = relative_luminance(raw.grid_active_bg);
+            let brightest = if ls >= lw && ls >= la {
+                raw.grid_selected_bg
+            } else if la >= lw {
+                raw.grid_active_bg
+            } else {
+                raw.window_bg
+            };
+            let raw_sec = contrast(raw.text_secondary, brightest);
+            let raw_dis = contrast(raw.text_disabled, brightest);
+            assert!(
+                (4.7..=9.5).contains(&raw_sec),
+                "strength={strength}: raw text_secondary contrast {raw_sec:.2} triggers nudge"
+            );
+            assert!(
+                (3.2..=7.0).contains(&raw_dis),
+                "strength={strength}: raw text_disabled contrast {raw_dis:.2} triggers nudge"
+            );
         }
     }
 }

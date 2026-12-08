@@ -204,7 +204,17 @@ fn xyz_to_linear_rgb(xyz: [f64; 3]) -> [f64; 3] {
 
 const D65_XYZ: [f64; 3] = [0.950_47, 1.000_00, 1.088_83];
 const LAB_EPSILON: f64 = 216.0 / 24_389.0;
+const LAB_KAPPA: f64 = 24_389.0 / 27.0;
 const LAB_KAPPA_DIV_116: f64 = 841.0 / 108.0;
+
+#[inline]
+fn lum_to_lab_l(lum: f64) -> f64 {
+    if lum > LAB_EPSILON {
+        116.0 * lum.cbrt() - 16.0
+    } else {
+        LAB_KAPPA * lum
+    }
+}
 
 #[inline]
 fn rgba_to_lab_with_lut(c: Rgba8, luts: &SrgbLuts) -> Lab {
@@ -551,23 +561,24 @@ pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> R
     if cur >= min_r && cur <= max_r {
         return fg;
     }
-    let bg_lab = rgba_to_lab_with_lut(bg, luts);
+    let bg_l = lum_to_lab_l(bg_lum);
     let fg_lab = rgba_to_lab_with_lut(fg, luts);
 
     // When increasing contrast, search the side of `bg` with the larger luminance headroom
-    // (`bg_lab.l >= 50` -> darker fg, `bg_lab.l < 50` -> lighter fg). When decreasing contrast,
+    // (`bg_l >= 50` -> darker fg, `bg_l < 50` -> lighter fg). When decreasing contrast,
     // keep the foreground's existing polarity relative to `bg`.
     let darker_fg = if cur < min_r {
-        bg_lab.l >= 50.0
+        bg_l >= 50.0
     } else {
-        fg_lab.l < bg_lab.l
+        fg_lab.l < bg_l
     };
 
-    // Binary search L* toward the target contrast band.
+    // Binary search L* toward the target contrast band, starting from the closed-form luminance
+    // estimate so well-behaved inputs converge in 1 step instead of ~10.
     let (mut lo, mut hi) = if darker_fg {
-        (4.0_f64, bg_lab.l.min(96.0))
+        (4.0_f64, bg_l.min(96.0))
     } else {
-        (bg_lab.l.max(4.0), 96.0_f64)
+        (bg_l.max(4.0), 96.0_f64)
     };
 
     let mid_band = f64::midpoint(min_r, max_r);
@@ -577,14 +588,21 @@ pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> R
         (max_r - 0.35).max(mid_band)
     };
 
+    let target_lum = if darker_fg {
+        ((bg_lum + 0.05) / target - 0.05).clamp(0.0, 1.0)
+    } else {
+        (target * (bg_lum + 0.05) - 0.05).clamp(0.0, 1.0)
+    };
+    let l_guess = lum_to_lab_l(target_lum).clamp(lo, hi);
+
     let mut best = fg;
     let mut best_err = f64::INFINITY;
+    let tol = if max_r - min_r >= 0.7 { 0.12 } else { 0.02 };
 
-    for _ in 0..14 {
-        let mid = f64::midpoint(lo, hi);
+    let mut step = |l: f64, lo: &mut f64, hi: &mut f64| -> bool {
         let cand = lab_to_rgba_with_lut(
             Lab {
-                l: mid,
+                l,
                 a: fg_lab.a,
                 b: fg_lab.b,
             },
@@ -596,26 +614,35 @@ pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> R
         if err < best_err {
             best_err = err;
             best = cand;
-            if err < 0.02 {
-                break;
+            if r >= min_r && r <= max_r && err < tol {
+                return true;
             }
         }
         if darker_fg {
             // Lower L* => higher contrast
             if r < target {
-                hi = mid;
+                *hi = l;
             } else {
-                lo = mid;
+                *lo = l;
             }
         } else {
             // Higher L* => higher contrast
             if r < target {
-                lo = mid;
+                *lo = l;
             } else {
-                hi = mid;
+                *hi = l;
             }
         }
-        if hi - lo < 0.05 {
+        false
+    };
+
+    if step(l_guess, &mut lo, &mut hi) {
+        return best;
+    }
+
+    for _ in 0..14 {
+        let mid = f64::midpoint(lo, hi);
+        if step(mid, &mut lo, &mut hi) || hi - lo < 0.05 {
             break;
         }
     }
