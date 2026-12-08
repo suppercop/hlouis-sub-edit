@@ -317,6 +317,102 @@ pub fn compute_quick_timing_next_speech(
     })
 }
 
+/// Computes fallback `(start_ms, end_ms)` timings for `remaining` lines when VAD speech segments
+/// are exhausted, maintaining strictly positive durations and zero overlaps.
+fn append_fallback_alignments(
+    out: &mut Vec<(i64, i64)>,
+    remaining: usize,
+    mut cursor_ms: i64,
+    next_bound_ms: Option<i64>,
+    default_duration_ms: i64,
+    audio_duration_ms: i64,
+) {
+    if remaining == 0 {
+        return;
+    }
+    let desired_dur = default_duration_ms.max(10);
+    let upper_cap = match (next_bound_ms.filter(|&b| b >= 0), audio_duration_ms) {
+        (Some(nb), dur) if dur > 0 => Some(nb.min(dur)),
+        (Some(nb), _) => Some(nb),
+        (None, dur) if dur > 0 => Some(dur),
+        (None, _) => None,
+    };
+
+    for idx in 0..remaining {
+        let start_ms = cursor_ms.max(0);
+        let lines_left = i64::try_from(remaining - idx).unwrap_or(i64::MAX);
+        let dur = match upper_cap.filter(|&cap| cap > start_ms) {
+            Some(cap) => {
+                let headroom = cap - start_ms;
+                let max_needed = desired_dur.saturating_mul(lines_left);
+                if headroom >= max_needed {
+                    desired_dur
+                } else {
+                    (headroom / lines_left).max(1)
+                }
+            }
+            None => desired_dur,
+        };
+        let end_ms = start_ms.saturating_add(dur).max(start_ms + 1);
+        out.push((start_ms, end_ms));
+        cursor_ms = end_ms;
+    }
+}
+
+/// Aligns `count` selected lines sequentially to consecutive non-overlapping VAD speech segments
+/// starting at or after `initial_prev_end_ms`, applying [`compute_quick_timing_next_speech`]'s
+/// 5-rule timing and keyframe/ruler snapping.
+///
+/// Advances the search cursor to each committed line's `end_ms` so consecutive lines never
+/// overlap. Once VAD speech segments are exhausted (or bounded space leaves no speech span), falls
+/// back smoothly using `default_duration_ms` and guarantees every returned pair satisfies
+/// `end_ms > start_ms` and `next.start_ms >= prev.end_ms`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn align_lines_to_consecutive_speech(
+    segments: &[SpeechSegment],
+    count: usize,
+    initial_prev_end_ms: i64,
+    next_bound_ms: Option<i64>,
+    default_duration_ms: i64,
+    snap_index: &SnapIndex,
+    audio_duration_ms: i64,
+    cfg: QuickTimingConfig,
+) -> Vec<(i64, i64)> {
+    let mut out = Vec::with_capacity(count);
+    if count == 0 {
+        return out;
+    }
+
+    let mut search_after_ms = initial_prev_end_ms.max(0);
+    for idx in 0..count {
+        let Some(res) = compute_quick_timing_next_speech(
+            segments,
+            search_after_ms,
+            next_bound_ms,
+            snap_index,
+            audio_duration_ms,
+            cfg,
+        )
+        .filter(|r| r.range.end_ms > r.range.start_ms) else {
+            append_fallback_alignments(
+                &mut out,
+                count - idx,
+                search_after_ms,
+                next_bound_ms,
+                default_duration_ms,
+                audio_duration_ms,
+            );
+            break;
+        };
+        let start_ms = res.range.start_ms.max(search_after_ms);
+        let end_ms = res.range.end_ms.max(start_ms + 1);
+        out.push((start_ms, end_ms));
+        search_after_ms = end_ms;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,5 +737,117 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn align_lines_to_consecutive_speech_single_multi_keyframes_and_fallback() {
+        let cfg = QuickTimingConfig::default();
+
+        // 1. Single line snaps start + end to nearest speech segment.
+        let one_seg = [SpeechSegment {
+            start_ms: 1_120,
+            end_ms: 2_310,
+        }];
+        let single = align_lines_to_consecutive_speech(
+            &one_seg,
+            1,
+            0,
+            None,
+            2_000,
+            &SnapIndex::default(),
+            10_000,
+            cfg,
+        );
+        assert_eq!(single, vec![(1_100, 2_600)]);
+
+        // 2. Three consecutive lines snap cleanly without overlapping and join tight spans.
+        let three_segs = [
+            SpeechSegment {
+                start_ms: 1_050,
+                end_ms: 1_550,
+            },
+            SpeechSegment {
+                start_ms: 1_780,
+                end_ms: 2_420,
+            },
+            SpeechSegment {
+                start_ms: 5_140,
+                end_ms: 6_050,
+            },
+        ];
+        let aligned = align_lines_to_consecutive_speech(
+            &three_segs,
+            3,
+            0,
+            None,
+            1_500,
+            &SnapIndex::default(),
+            10_000,
+            cfg,
+        );
+        assert_eq!(aligned.len(), 3);
+        assert_eq!(aligned[0], (1_000, 1_700));
+        assert_eq!(aligned[1], (1_700, 2_700));
+        assert_eq!(aligned[2], (5_100, 6_300));
+        for w in aligned.windows(2) {
+            assert!(w[0].1 > w[0].0 && w[1].1 > w[1].0);
+            assert!(w[1].0 >= w[0].1, "must not overlap: {aligned:?}");
+        }
+
+        // 3. Keyframe snapping wins near speech boundaries.
+        let kf_snap = SnapIndex::from_raw(vec![1_012, 2_488], Vec::new());
+        let kf_segs = [
+            SpeechSegment {
+                start_ms: 1_120,
+                end_ms: 2_420,
+            },
+            SpeechSegment {
+                start_ms: 4_050,
+                end_ms: 4_820,
+            },
+        ];
+        let kf_aligned =
+            align_lines_to_consecutive_speech(&kf_segs, 2, 0, None, 1_500, &kf_snap, 10_000, cfg);
+        assert_eq!(kf_aligned, vec![(1_012, 2_488), (4_000, 5_100)]);
+
+        // 4. Fallback when fewer speech segments exist than selected lines (never inverted/overlapping).
+        let fb = align_lines_to_consecutive_speech(
+            &one_seg,
+            4,
+            0,
+            None,
+            1_500,
+            &SnapIndex::default(),
+            10_000,
+            cfg,
+        );
+        assert_eq!(
+            fb,
+            vec![
+                (1_100, 2_600),
+                (2_600, 4_100),
+                (4_100, 5_600),
+                (5_600, 7_100)
+            ]
+        );
+        for pair in &fb {
+            assert!(pair.1 > pair.0);
+        }
+
+        // 5. Fallback bounded cleanly against next_bound_ms without overlap or zero-duration lines.
+        let bounded = align_lines_to_consecutive_speech(
+            &one_seg,
+            3,
+            0,
+            Some(3_600),
+            1_500,
+            &SnapIndex::default(),
+            10_000,
+            cfg,
+        );
+        assert_eq!(bounded.len(), 3);
+        assert_eq!(bounded[0], (1_100, 2_600));
+        assert_eq!(bounded[1], (2_600, 3_100));
+        assert_eq!(bounded[2], (3_100, 3_600));
     }
 }
