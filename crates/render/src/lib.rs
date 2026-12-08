@@ -59,22 +59,18 @@ mod ffi {
         find_events_section_header, find_format_line,
     };
     use libass_sys::{
-        ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Image, ASS_Library, ASS_Renderer,
-        ASS_SHAPING_COMPLEX, ASS_Track, ass_add_font, ass_clear_fonts, ass_free_track,
-        ass_library_done, ass_library_init, ass_library_version, ass_process_data, ass_read_memory,
-        ass_render_frame, ass_renderer_done, ass_renderer_init, ass_set_cache_limits,
-        ass_set_extract_fonts, ass_set_fonts, ass_set_fonts_dir, ass_set_frame_size,
-        ass_set_hinting, ass_set_message_cb, ass_set_pixel_aspect, ass_set_shaper,
-        ass_set_storage_size,
+        ASS_Event, ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Image, ASS_Library,
+        ASS_Renderer, ASS_SHAPING_COMPLEX, ASS_Track, ass_add_font, ass_clear_fonts,
+        ass_flush_events, ass_free, ass_free_track, ass_library_done, ass_library_init,
+        ass_library_version, ass_process_data, ass_read_memory, ass_render_frame,
+        ass_renderer_done, ass_renderer_init, ass_set_cache_limits, ass_set_extract_fonts,
+        ass_set_fonts, ass_set_fonts_dir, ass_set_frame_size, ass_set_hinting, ass_set_message_cb,
+        ass_set_pixel_aspect, ass_set_shaper, ass_set_storage_size,
     };
     use std::ffi::CString;
     use std::marker::PhantomData;
     use std::os::raw::{c_char, c_int, c_longlong, c_void};
     use std::ptr::{self, NonNull};
-
-    unsafe extern "C" {
-        fn ass_flush_events(track: *mut ASS_Track);
-    }
 
     // SAFETY: Invoked only by `libass` with valid C format pointers (unused here).
     unsafe extern "C" fn silent_log_cb(
@@ -97,6 +93,10 @@ mod ffi {
         loaded_header: Option<String>,
         loaded_events: String,
         events_replaced: bool,
+        sorted_events: Vec<(i64, i64, usize)>,
+        prefix_max_end: Vec<i64>,
+        active_events: Vec<usize>,
+        scratch_active: Vec<usize>,
     }
 
     // SAFETY: `RawAssContext` owns its `ASS_Library`, `ASS_Renderer`, and `ASS_Track`
@@ -164,6 +164,10 @@ mod ffi {
                 loaded_header: None,
                 loaded_events: String::new(),
                 events_replaced: false,
+                sorted_events: Vec::new(),
+                prefix_max_end: Vec::new(),
+                active_events: Vec::new(),
+                scratch_active: Vec::new(),
             })
         }
 
@@ -239,6 +243,10 @@ mod ffi {
                 // SAFETY: `old_track` was owned by `self` and is freed before renderer teardown.
                 unsafe { ass_free_track(old_track.as_ptr()) };
             }
+            self.sorted_events.clear();
+            self.prefix_max_end.clear();
+            self.active_events.clear();
+            self.scratch_active.clear();
             if let Some(renderer) = self.renderer.take() {
                 // SAFETY: `renderer` is uniquely owned and freed before `ass_clear_fonts`.
                 unsafe { ass_renderer_done(renderer.as_ptr()) };
@@ -307,6 +315,7 @@ mod ffi {
             self.loaded_header = Some(extract_loaded_header(content));
             self.loaded_events.clear();
             self.events_replaced = false;
+            self.index_track_events();
             Ok(())
         }
 
@@ -363,7 +372,110 @@ mod ffi {
                     self.loaded_events.push_str(events);
                 }
             }
+            self.index_track_events();
             Ok(())
+        }
+
+        fn index_track_events(&mut self) {
+            self.sorted_events.clear();
+            self.prefix_max_end.clear();
+            self.active_events.clear();
+            self.scratch_active.clear();
+            let Some(track) = self.track else {
+                return;
+            };
+            // SAFETY: `track` is owned by `self` and live; copy header scalars and drop `track_ref`
+            // before mutating per-event `ReadOrder` values below.
+            let (n_events, events_ptr) = unsafe {
+                let track_ref = &*track.as_ptr();
+                (
+                    usize::try_from(track_ref.n_events).unwrap_or(0),
+                    track_ref.events,
+                )
+            };
+            if n_events == 0 || events_ptr.is_null() {
+                return;
+            }
+            self.sorted_events.reserve(n_events);
+            self.prefix_max_end.reserve(n_events);
+            // Pre-reserve both active/scratch sets on track load so steady-state and transition
+            // `images(time_ms)` frames never allocate on typical scripts (`alloc_invariants`).
+            let prealloc = n_events.min(64);
+            self.active_events.reserve(prealloc);
+            self.scratch_active.reserve(prealloc);
+            for idx in 0..n_events {
+                // SAFETY: `idx < n_events` and `events_ptr` points to libass-allocated events.
+                let ev: &mut ASS_Event = unsafe { &mut *events_ptr.add(idx) };
+                if ev.Duration > 0 {
+                    self.sorted_events
+                        .push((ev.Start, ev.Start.saturating_add(ev.Duration), idx));
+                } else {
+                    ev.ReadOrder = c_int::try_from(idx).unwrap_or(c_int::MAX);
+                }
+            }
+            self.sorted_events
+                .sort_unstable_by_key(|&(start, _, idx)| (start, idx));
+            let mut max_end = i64::MIN;
+            for (rank, &(_, end_ms, idx)) in self.sorted_events.iter().enumerate() {
+                // SAFETY: `idx < n_events` was validated above and indices are unique.
+                let ev: &mut ASS_Event = unsafe { &mut *events_ptr.add(idx) };
+                ev.ReadOrder = c_int::try_from(rank).unwrap_or(c_int::MAX);
+                max_end = max_end.max(end_ms);
+                self.prefix_max_end.push(max_end);
+            }
+        }
+
+        fn prepare_active_collisions(&mut self, now_ms: i64) {
+            let Some(track) = self.track else {
+                self.active_events.clear();
+                return;
+            };
+            if self.sorted_events.is_empty() {
+                self.active_events.clear();
+                return;
+            }
+            let hi = self.sorted_events.partition_point(|&(s, _, _)| s <= now_ms);
+            self.scratch_active.clear();
+            let mut i = hi;
+            while i > 0 {
+                i -= 1;
+                if self.prefix_max_end[i] <= now_ms {
+                    break;
+                }
+                let (_, end_ms, idx) = self.sorted_events[i];
+                if end_ms > now_ms {
+                    self.scratch_active.push(idx);
+                }
+            }
+            self.scratch_active.sort_unstable();
+            if self.scratch_active == self.active_events {
+                return;
+            }
+            // SAFETY: `track` is owned by `self` and live; copy scalars before mutating events.
+            let (n_events, events_ptr) = unsafe {
+                let track_ref = &*track.as_ptr();
+                (
+                    usize::try_from(track_ref.n_events).unwrap_or(0),
+                    track_ref.events,
+                )
+            };
+            if !events_ptr.is_null() {
+                for &idx in self.scratch_active.iter().chain(self.active_events.iter()) {
+                    if idx < n_events {
+                        // SAFETY: `idx < n_events` and `events_ptr` points to libass-allocated
+                        // `ASS_Event` entries. Any non-null `render_priv` belongs to `libass` and
+                        // is freed once via `ass_free` then immediately nulled to prevent double-free.
+                        unsafe {
+                            let ev: &mut ASS_Event = &mut *events_ptr.add(idx);
+                            if !ev.render_priv.is_null() {
+                                ass_free(ev.render_priv.cast::<c_void>());
+                                ev.render_priv = ptr::null_mut();
+                            }
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut self.active_events, &mut self.scratch_active);
         }
 
         pub(crate) fn render_images(
@@ -379,6 +491,7 @@ mod ffi {
         }
 
         pub(crate) fn images(&mut self, time_ms: i64) -> Images<'_> {
+            self.prepare_active_collisions(time_ms);
             let mut detect_change: c_int = 0;
             let now = c_longlong::from(time_ms);
             let first = match (self.renderer, self.track) {
@@ -2546,5 +2659,241 @@ Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an5\\pos(540,1800)\\bord0\\
             ov.sample_at(1800, 539).is_some_and(|px| px[3] > 200),
             "rect={r:?}"
         );
+    }
+
+    const W15_TEST_HEADER: &str = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,28,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,20,20,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+";
+
+    fn build_w15_script(events: &str) -> String {
+        let mut script = String::from(W15_TEST_HEADER);
+        script.push_str(events);
+        if !script.ends_with('\n') {
+            script.push('\n');
+        }
+        script
+    }
+
+    fn render_single_rect_640x360(dialogue_line: &str, time_ms: i64) -> OverlayRect {
+        let mut r = AssSubRenderer::new(640, 360).expect("renderer");
+        r.load_ass_memory(&build_w15_script(dialogue_line))
+            .expect("load");
+        r.subtitle_overlay(time_ms, 640, 360)
+            .expect("single overlay")
+            .rect()
+    }
+
+    fn rgba_nonbg_y_bounds(
+        frame: &[u8],
+        width: u32,
+        height: u32,
+        bg: [u8; 4],
+    ) -> Option<(u32, u32)> {
+        let mut min_y = u32::MAX;
+        let mut max_y_excl = 0u32;
+        for y in 0..height {
+            let row_start = (y as usize) * (width as usize) * 4;
+            let row = &frame[row_start..row_start + (width as usize) * 4];
+            if row.as_chunks::<4>().0.iter().any(|&px| px != bg) {
+                min_y = min_y.min(y);
+                max_y_excl = max_y_excl.max(y + 1);
+            }
+        }
+        (min_y < max_y_excl).then_some((min_y, max_y_excl))
+    }
+
+    #[test]
+    fn w15_overlapping_second_line_drops_to_style_vert_after_first_line_ends() {
+        let line1 = "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Alpha baseline line\n";
+        let line2 = "Dialogue: 0,0:00:01.50,0:00:04.50,Default,,0,0,0,,Beta second line\n";
+        let single_rect = render_single_rect_640x360(line2, 2000);
+
+        let bg = [16u8, 24, 32, 255];
+        let mut single_renderer = AssSubRenderer::new(640, 360).expect("renderer");
+        single_renderer
+            .load_ass_memory(&build_w15_script(line2))
+            .expect("load single");
+        let mut single_frame = vec![0u8; 640 * 360 * 4];
+        let (chunks, _) = single_frame.as_chunks_mut::<4>();
+        chunks.fill(bg);
+        single_renderer
+            .render_and_blend_rgba(2000, &mut single_frame, 640, 360)
+            .expect("blend single");
+        let single_y_span = rgba_nonbg_y_bounds(&single_frame, 640, 360, bg).expect("single span");
+
+        let mut two_lines = String::from(line1);
+        two_lines.push_str(line2);
+        let mut renderer = AssSubRenderer::new(640, 360).expect("renderer");
+        renderer
+            .load_ass_memory(&build_w15_script(&two_lines))
+            .expect("load overlap");
+
+        let ov1 = renderer.subtitle_overlay(1200, 640, 360).expect("t=1200");
+        assert!(ov1.rect().bottom > 300, "t=1200 rect={:?}", ov1.rect());
+
+        let ov_overlap = renderer.subtitle_overlay(2000, 640, 360).expect("t=2000");
+        assert!(
+            ov_overlap.rect().y < single_rect.y.saturating_sub(15),
+            "overlap={:?} single={single_rect:?}",
+            ov_overlap.rect()
+        );
+
+        let ov_after = renderer.subtitle_overlay(3200, 640, 360).expect("t=3200");
+        assert_eq!(
+            (ov_after.rect().y, ov_after.rect().bottom),
+            (single_rect.y, single_rect.bottom),
+            "after={:?} single={single_rect:?}",
+            ov_after.rect()
+        );
+
+        // Verify `render_and_blend_rgba` also drops cleanly to `single_rect` / `single_frame`.
+        let mut blend_renderer = AssSubRenderer::new(640, 360).expect("blend renderer");
+        blend_renderer
+            .load_ass_memory(&build_w15_script(&two_lines))
+            .expect("load blend");
+        let mut frame = vec![0u8; 640 * 360 * 4];
+        let (chunks, _) = frame.as_chunks_mut::<4>();
+        chunks.fill(bg);
+        blend_renderer
+            .render_and_blend_rgba(2000, &mut frame, 640, 360)
+            .expect("blend overlap");
+        let overlap_y = rgba_nonbg_y_bounds(&frame, 640, 360, bg).expect("overlap span");
+        assert!(
+            overlap_y.0 < single_y_span.0.saturating_sub(15),
+            "overlap_y={overlap_y:?} single_y={single_y_span:?}"
+        );
+        let (chunks, _) = frame.as_chunks_mut::<4>();
+        chunks.fill(bg);
+        blend_renderer
+            .render_and_blend_rgba(3200, &mut frame, 640, 360)
+            .expect("blend after");
+        let after_y = rgba_nonbg_y_bounds(&frame, 640, 360, bg).expect("after span");
+        assert_eq!(after_y, single_y_span);
+        assert_eq!(frame, single_frame);
+
+        // Verify `replace_events_raw` preserves the same drop behavior.
+        renderer
+            .replace_events_raw(&two_lines)
+            .expect("replace_events_raw");
+        let ov_rep_2000 = renderer.subtitle_overlay(2000, 640, 360).expect("rep 2000");
+        assert!(ov_rep_2000.rect().y < single_rect.y.saturating_sub(15));
+        let ov_rep_3200 = renderer.subtitle_overlay(3200, 640, 360).expect("rep 3200");
+        assert_eq!(ov_rep_3200.rect(), single_rect);
+    }
+
+    #[test]
+    fn w15_out_of_order_grid_rows_keep_earlier_started_line_at_vert_then_drop_later_line() {
+        let row0 = "Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,,Later Start Upper Row\n";
+        let row1 = "Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Earlier Start Lower Row\n";
+        let single_row0 = render_single_rect_640x360(row0, 2500);
+        let single_row1 = render_single_rect_640x360(row1, 1500);
+
+        let mut events = String::from(row0);
+        events.push_str(row1);
+        let mut renderer = AssSubRenderer::new(640, 360).expect("renderer");
+        renderer
+            .load_ass_memory(&build_w15_script(&events))
+            .expect("load out-of-order");
+
+        let ov_1500 = renderer.subtitle_overlay(1500, 640, 360).expect("t=1500");
+        assert_eq!(ov_1500.rect(), single_row1);
+
+        let ov_2500 = renderer.subtitle_overlay(2500, 640, 360).expect("t=2500");
+        assert!(
+            ov_2500.rect().y < single_row1.y.saturating_sub(15)
+                && ov_2500.rect().bottom == single_row1.bottom,
+            "t=2500={:?} single_row1={single_row1:?}",
+            ov_2500.rect()
+        );
+
+        let ov_4500 = renderer.subtitle_overlay(4500, 640, 360).expect("t=4500");
+        assert_eq!(ov_4500.rect(), single_row0);
+    }
+
+    #[test]
+    fn w15_three_line_cascade_and_explicit_pos_unaffected() {
+        let l1 = "Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Alpha baseline line\n";
+        let l2 = "Dialogue: 0,0:00:01.50,0:00:04.00,Default,,0,0,0,,Beta second line\n";
+        let l3 = "Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,,Gamma third line\n";
+        let single_l2 = render_single_rect_640x360(l2, 3200);
+        let single_l3 = render_single_rect_640x360(l3, 4200);
+
+        let mut cascade = String::from(l1);
+        cascade.push_str(l2);
+        cascade.push_str(l3);
+        let mut renderer = AssSubRenderer::new(640, 360).expect("renderer");
+        renderer
+            .load_ass_memory(&build_w15_script(&cascade))
+            .expect("load cascade");
+
+        let _ = renderer.subtitle_overlay(1200, 640, 360).expect("t=1200");
+        let _ = renderer.subtitle_overlay(1700, 640, 360).expect("t=1700");
+        let ov_2500 = renderer.subtitle_overlay(2500, 640, 360).expect("t=2500");
+        assert!(
+            ov_2500.rect().y < single_l2.y.saturating_sub(35),
+            "3-line stack={:?} single_l2={single_l2:?}",
+            ov_2500.rect()
+        );
+
+        let ov_3200 = renderer.subtitle_overlay(3200, 640, 360).expect("t=3200");
+        assert!(
+            ov_3200.rect().bottom == single_l2.bottom
+                && ov_3200.rect().y > ov_2500.rect().y + 15
+                && ov_3200.rect().y < single_l2.y.saturating_sub(15),
+            "2-line drop={:?} ov_2500={:?} single_l2={single_l2:?}",
+            ov_3200.rect(),
+            ov_2500.rect()
+        );
+
+        let ov_4200 = renderer.subtitle_overlay(4200, 640, 360).expect("t=4200");
+        assert_eq!(ov_4200.rect(), single_l3);
+
+        // Explicit `{\pos(320,100)}` line must never shift during or after bottom overlap.
+        let pos_line =
+            "Dialogue: 0,0:00:01.50,0:00:04.50,Default,,0,0,0,,{\\pos(320,100)}Pinned line\n";
+        let single_pos = render_single_rect_640x360(pos_line, 2000);
+        let mut pos_standalone = AssSubRenderer::new(640, 360).expect("pos renderer");
+        pos_standalone
+            .load_ass_memory(&build_w15_script(pos_line))
+            .expect("load pos");
+        let mut expected_top = vec![0u8; 640 * 180 * 4];
+        let mut full_pos = vec![0u8; 640 * 360 * 4];
+        pos_standalone
+            .render_and_blend_rgba(2000, &mut full_pos, 640, 360)
+            .expect("blend pos");
+        expected_top.copy_from_slice(&full_pos[..640 * 180 * 4]);
+
+        let mut pos_overlap_events = String::from(l1);
+        pos_overlap_events.push_str(pos_line);
+        let mut pos_renderer = AssSubRenderer::new(640, 360).expect("pos overlap renderer");
+        pos_renderer
+            .load_ass_memory(&build_w15_script(&pos_overlap_events))
+            .expect("load pos overlap");
+        let _ = pos_renderer
+            .subtitle_overlay(1200, 640, 360)
+            .expect("p1200");
+        let ov_pos_overlap = pos_renderer
+            .subtitle_overlay(2000, 640, 360)
+            .expect("p2000");
+        assert_eq!(ov_pos_overlap.rect().y, single_pos.y);
+        let mut overlap_frame = vec![0u8; 640 * 360 * 4];
+        pos_renderer
+            .render_and_blend_rgba(2000, &mut overlap_frame, 640, 360)
+            .expect("blend pos overlap");
+        assert_eq!(&overlap_frame[..640 * 180 * 4], expected_top.as_slice());
+        let ov_pos_after = pos_renderer
+            .subtitle_overlay(3200, 640, 360)
+            .expect("p3200");
+        assert_eq!(ov_pos_after.rect(), single_pos);
     }
 }

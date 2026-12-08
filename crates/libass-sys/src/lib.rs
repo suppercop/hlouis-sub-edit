@@ -39,14 +39,51 @@ pub struct ASS_Renderer {
 }
 
 #[repr(C)]
-pub struct ASS_Track {
+pub struct ASS_RenderPriv {
     _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct ASS_Event {
+    pub Start: c_longlong,
+    pub Duration: c_longlong,
+    pub ReadOrder: c_int,
+    pub Layer: c_int,
+    pub Style: c_int,
+    pub Name: *mut c_char,
+    pub MarginL: c_int,
+    pub MarginR: c_int,
+    pub MarginV: c_int,
+    pub Effect: *mut c_char,
+    pub Text: *mut c_char,
+    pub render_priv: *mut ASS_RenderPriv,
 }
 
 #[repr(C)]
 pub struct ASS_Style {
     _private: [u8; 0],
 }
+
+#[repr(C)]
+pub struct ASS_Track {
+    pub n_styles: c_int,
+    pub max_styles: c_int,
+    pub n_events: c_int,
+    pub max_events: c_int,
+    pub styles: *mut ASS_Style,
+    pub events: *mut ASS_Event,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<ASS_Event>() == 80);
+    assert!(std::mem::offset_of!(ASS_Event, Start) == 0);
+    assert!(std::mem::offset_of!(ASS_Event, Duration) == 8);
+    assert!(std::mem::offset_of!(ASS_Event, ReadOrder) == 16);
+    assert!(std::mem::offset_of!(ASS_Event, render_priv) == 72);
+    assert!(std::mem::offset_of!(ASS_Track, n_events) == 8);
+    assert!(std::mem::offset_of!(ASS_Track, events) == 24);
+};
 
 #[repr(C)]
 pub struct ASS_Image {
@@ -112,6 +149,8 @@ unsafe extern "C" {
 
     pub fn ass_new_track(library: *mut ASS_Library) -> *mut ASS_Track;
     pub fn ass_free_track(track: *mut ASS_Track);
+    pub fn ass_flush_events(track: *mut ASS_Track);
+    pub fn ass_free(ptr: *mut c_void);
     pub fn ass_read_memory(
         library: *mut ASS_Library,
         buf: *mut c_char,
