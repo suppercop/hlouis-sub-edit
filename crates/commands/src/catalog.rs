@@ -629,6 +629,12 @@ pub const COMMANDS: &[CommandMeta] = &[
         "command/subtitle.cpp",
     ),
     cmd(
+        "subtitle/insert/after/smart",
+        "cmd-sub-insert-after-smart",
+        "cmd-sub-insert-after-smart-help",
+        "hlouis/subtitle",
+    ),
+    cmd(
         "subtitle/insert/after/videotime",
         "cmd-subtitle-insert-after-videotime",
         "cmd-subtitle-insert-after-videotime-help",

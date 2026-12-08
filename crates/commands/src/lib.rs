@@ -1407,6 +1407,160 @@ impl CommandRegistry {
         Ok(self.apply_aegisub_hotkeys_counted(&parsed))
     }
 
+    fn conflicting_existing_command(
+        &self,
+        ctx: HotkeyContext,
+        chord: KeyChord,
+        incoming_cmd: &str,
+    ) -> Option<&str> {
+        if let Some(same) = self.lookup_in_context(ctx, chord) {
+            return (same != incoming_cmd).then_some(same);
+        }
+        if ctx != HotkeyContext::Always
+            && let Some(always_cmd) = self.lookup_in_context(HotkeyContext::Always, chord)
+            && always_cmd != incoming_cmd
+        {
+            return Some(always_cmd);
+        }
+        if ctx == HotkeyContext::Always {
+            for other in HotkeyContext::ALL {
+                if other == HotkeyContext::Always {
+                    continue;
+                }
+                if let Some(existing) = self.lookup_in_context(other, chord)
+                    && existing != incoming_cmd
+                {
+                    return Some(existing);
+                }
+            }
+            return None;
+        }
+        if ctx != HotkeyContext::Default
+            && let Some(def_cmd) = self.lookup_in_context(HotkeyContext::Default, chord)
+            && def_cmd != incoming_cmd
+        {
+            return Some(def_cmd);
+        }
+        None
+    }
+
+    /// Scans an Aegisub `hotkey.json` payload for chords that collide with an existing
+    /// `HLouisSub` or different command in the same or overlapping dispatch context, returning
+    /// `(context_name, chord_display, aegisub_cmd, hlouis_cmd)` tuples.
+    ///
+    /// # Errors
+    /// Propagates [`aegisub_config::ConfigImportError`] on invalid JSON.
+    pub fn scan_aegisub_hotkey_conflicts(
+        &self,
+        raw_json: &str,
+    ) -> Result<Vec<(String, String, String, String)>, aegisub_config::ConfigImportError> {
+        let parsed = aegisub_config::import_hotkey_json(raw_json)?;
+        let mut conflicts = Vec::new();
+        let catalog = commands_by_id();
+
+        let mut check_entry =
+            |ctx: HotkeyContext, cmd_id: &str, combos: &[aegisub_config::KeyCombo]| {
+                for combo in combos {
+                    let Some(chord) = KeyChord::from_aegisub(&combo.modifiers, &combo.key) else {
+                        continue;
+                    };
+                    if let Some(existing) = self.conflicting_existing_command(ctx, chord, cmd_id) {
+                        let row = (
+                            ctx.as_aegisub_name().to_owned(),
+                            chord.display_en(),
+                            cmd_id.to_owned(),
+                            existing.to_owned(),
+                        );
+                        if !conflicts.contains(&row) {
+                            conflicts.push(row);
+                        }
+                    }
+                }
+            };
+
+        for (ctx_name, entries) in &parsed.by_context {
+            let Some(ctx) = HotkeyContext::from_aegisub_name(ctx_name) else {
+                continue;
+            };
+            for entry in entries {
+                let cmd_id = canonicalize_aegisub_command(&entry.aegisub_name);
+                check_entry(ctx, cmd_id, &entry.combos);
+            }
+        }
+        for entry in &parsed.unmapped {
+            let cmd_id = canonicalize_aegisub_command(&entry.aegisub_name);
+            if !catalog.contains_key(cmd_id) {
+                continue;
+            }
+            let Some(ctx) = HotkeyContext::from_aegisub_name(&entry.context) else {
+                continue;
+            };
+            check_entry(ctx, cmd_id, &entry.combos);
+        }
+
+        Ok(conflicts)
+    }
+
+    /// Imports an Aegisub `hotkey.json` payload while skipping any binding that conflicts with an
+    /// existing command in the same or overlapping dispatch context, returning the number of
+    /// non-conflicting bindings applied.
+    ///
+    /// # Errors
+    /// Propagates [`aegisub_config::ConfigImportError`] on invalid JSON.
+    pub fn import_aegisub_hotkey_json_skip_conflicts(
+        &mut self,
+        raw_json: &str,
+    ) -> Result<usize, aegisub_config::ConfigImportError> {
+        let parsed = aegisub_config::import_hotkey_json(raw_json)?;
+        let catalog = commands_by_id();
+        let mut applied = 0usize;
+
+        for (ctx_name, entries) in &parsed.by_context {
+            let Some(ctx) = HotkeyContext::from_aegisub_name(ctx_name) else {
+                continue;
+            };
+            for entry in entries {
+                let cmd_id = canonicalize_aegisub_command(&entry.aegisub_name);
+                for combo in &entry.combos {
+                    let Some(chord) = KeyChord::from_aegisub(&combo.modifiers, &combo.key) else {
+                        continue;
+                    };
+                    if self
+                        .conflicting_existing_command(ctx, chord, cmd_id)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    self.bind(ctx, chord, cmd_id);
+                    applied += 1;
+                }
+            }
+        }
+        for entry in &parsed.unmapped {
+            let cmd_id = canonicalize_aegisub_command(&entry.aegisub_name);
+            if !catalog.contains_key(cmd_id) {
+                continue;
+            }
+            let Some(ctx) = HotkeyContext::from_aegisub_name(&entry.context) else {
+                continue;
+            };
+            for combo in &entry.combos {
+                let Some(chord) = KeyChord::from_aegisub(&combo.modifiers, &combo.key) else {
+                    continue;
+                };
+                if self
+                    .conflicting_existing_command(ctx, chord, cmd_id)
+                    .is_some()
+                {
+                    continue;
+                }
+                self.bind(ctx, chord, cmd_id);
+                applied += 1;
+            }
+        }
+        Ok(applied)
+    }
+
     /// Returns `true` if any custom bindings override the default table (`D-10`).
     #[must_use]
     pub const fn has_custom_bindings(&self) -> bool {
@@ -2250,5 +2404,94 @@ mod tests {
         ] {
             assert!(a.get(id).is_some(), "missing command `{id}`");
         }
+    }
+
+    #[test]
+    fn w16_smart_insert_command_and_aegisub_hotkey_conflict_scanner() {
+        let mut reg = CommandRegistry::new_default();
+        let meta = reg
+            .get("subtitle/insert/after/smart")
+            .expect("subtitle/insert/after/smart registered");
+        assert_eq!(meta.ftl_name, "cmd-sub-insert-after-smart");
+        assert_eq!(meta.ftl_help, "cmd-sub-insert-after-smart-help");
+        assert_eq!(
+            ftl_get("cmd-sub-insert-after-smart", false),
+            Some("Insert (smart timing)")
+        );
+        assert_eq!(
+            ftl_get("cmd-sub-insert-after-smart", true),
+            Some("Chèn dòng (Smart timing)")
+        );
+
+        // Stock Aegisub fixture has zero false-positive conflicts against matching defaults.
+        let stock = include_str!("../../aegisub-config/tests/fixtures/hotkey.json");
+        let stock_conflicts = reg
+            .scan_aegisub_hotkey_conflicts(stock)
+            .expect("scan stock fixture");
+        assert!(
+            stock_conflicts.is_empty(),
+            "stock fixture should not report false conflicts: {stock_conflicts:?}"
+        );
+
+        // Conflicting Aegisub hotkeys vs HLouis-exclusive & overlapping contexts + 1 clean binding.
+        let raw = r#"{
+            "Default": {
+                "time/snap/scene": [{"modifiers": ["Ctrl", "Alt"], "key": "K"}],
+                "subtitle/insert/after/smart": [{"modifiers": ["Ctrl", "Alt"], "key": "F9"}]
+            },
+            "Subtitle Grid": {
+                "edit/line/duplicate": [{"modifiers": ["Ctrl"], "key": "BracketRight"}]
+            },
+            "Always": {
+                "audio/stop": [{"modifiers": [], "key": "Space"}]
+            }
+        }"#;
+        let conflicts = reg.scan_aegisub_hotkey_conflicts(raw).expect("scan raw");
+        assert_eq!(conflicts.len(), 3, "conflicts={conflicts:?}");
+        assert!(conflicts.iter().any(|(ctx, chord, aeg, hl)| {
+            ctx == "Default"
+                && chord == "Ctrl+Alt+K"
+                && aeg == "time/snap/scene"
+                && hl == "view/filter/cycle"
+        }));
+        assert!(conflicts.iter().any(|(ctx, chord, aeg, hl)| {
+            ctx == "Subtitle Grid"
+                && chord == "Ctrl+]"
+                && aeg == "edit/line/duplicate"
+                && hl == "playback/speed_up"
+        }));
+        assert!(conflicts.iter().any(|(ctx, chord, aeg, hl)| {
+            ctx == "Always"
+                && chord == "Space"
+                && aeg == "audio/stop"
+                && (hl == "video/play" || hl == "audio/play/selection")
+        }));
+
+        // Skip-conflicts import preserves all HLouis bindings and applies only the clean binding.
+        let applied = reg
+            .import_aegisub_hotkey_json_skip_conflicts(raw)
+            .expect("skip conflicts import");
+        assert_eq!(applied, 1);
+        assert_eq!(
+            reg.lookup(
+                HotkeyContext::Default,
+                KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "K").expect("chord")
+            ),
+            Some("view/filter/cycle")
+        );
+        assert_eq!(
+            reg.lookup(
+                HotkeyContext::SubtitleGrid,
+                KeyChord::from_parts(KeyChord::CTRL, "]").expect("chord")
+            ),
+            Some("playback/speed_up")
+        );
+        assert_eq!(
+            reg.lookup(
+                HotkeyContext::Default,
+                KeyChord::from_parts(KeyChord::CTRL | KeyChord::ALT, "F9").expect("chord")
+            ),
+            Some("subtitle/insert/after/smart")
+        );
     }
 }

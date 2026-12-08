@@ -1,0 +1,952 @@
+//! Bundled dual-weight `HLouis Sans` (`Light` for Light/Aqua themes, `Regular` for Dark themes),
+//! `HLouis Mono`, background CJK/system fallback loading, pure-Rust system font discovery, and
+//! per-widget (`hlouis_grid` / `hlouis_editbox`) custom font family registration.
+
+use egui::{FontData, FontDefinitions, FontFamily};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Display name for the bundled `HLouis Sans` font family (option 0 in font pickers).
+pub const DEFAULT_UI_FONT_NAME: &str = "HLouis Sans";
+
+/// Font key for the bundled `HLouis Sans` Light weight (`opsz=14, wght=390`), used on Light &
+/// Aqua Splash themes to avoid optical over-bolding on bright backgrounds.
+pub const BUNDLED_UI_LIGHT_FONT_NAME: &str = "hlouis_sans_light";
+
+/// Font key for the bundled `HLouis Sans` Regular weight (`opsz=14, wght=430`), used on Dark
+/// themes for crisp legibility on dark surfaces.
+pub const BUNDLED_UI_DARK_FONT_NAME: &str = "hlouis_sans_dark";
+
+/// Primary bundled `HLouis Sans` font key alias (retained for compatibility with existing callers;
+/// both [`BUNDLED_UI_LIGHT_FONT_NAME`] and [`BUNDLED_UI_DARK_FONT_NAME`] are always embedded).
+pub const BUNDLED_UI_FONT_NAME: &str = BUNDLED_UI_DARK_FONT_NAME;
+
+/// Bundled `HLouis Sans` Light (`SIL OFL 1.1`, `opsz=14, wght=390`, `1.210em` vertical metrics).
+pub const BUNDLED_UI_LIGHT_FONT_BYTES: &[u8] =
+    include_bytes!("../../../assets/fonts/HLouisSans-Light.ttf");
+
+/// Bundled `HLouis Sans` Regular (`SIL OFL 1.1`, `opsz=14, wght=430`, `1.210em` vertical metrics).
+pub const BUNDLED_UI_DARK_FONT_BYTES: &[u8] =
+    include_bytes!("../../../assets/fonts/HLouisSans-Regular.ttf");
+
+/// Bundled `HLouis Sans` Regular bytes alias (retained for compatibility with existing callers).
+pub const BUNDLED_UI_FONT_BYTES: &[u8] = BUNDLED_UI_DARK_FONT_BYTES;
+
+/// Font family entry name for the bundled `HLouis Mono` edit-box/syntax font.
+pub const BUNDLED_MONO_FONT_NAME: &str = "hlouis_mono";
+
+/// Bundled `HLouis Mono` Regular (`SIL OFL 1.1`, recorded in `licenses/OFL-1.1-HLouisFonts.txt`).
+pub const BUNDLED_MONO_FONT_BYTES: &[u8] =
+    include_bytes!("../../../assets/fonts/HLouisMono-Regular.ttf");
+
+/// Named [`FontFamily`] registered for the subtitle grid (`FontFamily::Name("hlouis_grid".into())`).
+pub const GRID_FONT_FAMILY_NAME: &str = "hlouis_grid";
+
+/// Named [`FontFamily`] registered for the subtitle edit box (`FontFamily::Name("hlouis_editbox".into())`).
+pub const EDIT_BOX_FONT_FAMILY_NAME: &str = "hlouis_editbox";
+
+/// Returns the bundled `HLouis Sans` font data key for the requested theme polarity.
+#[inline]
+#[must_use]
+pub const fn bundled_ui_font_key(dark_mode: bool) -> &'static str {
+    if dark_mode {
+        BUNDLED_UI_DARK_FONT_NAME
+    } else {
+        BUNDLED_UI_LIGHT_FONT_NAME
+    }
+}
+
+/// Configurable UI, grid, and edit-box font sizes plus optional system font search paths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontConfig {
+    pub ui_size: f32,
+    pub grid_size: f32,
+    pub edit_box_size: f32,
+    pub small_size: f32,
+    pub heading_size: f32,
+    /// Optional explicit font files to load (UI proportional, monospace, CJK/Vietnamese fallback).
+    pub proportional_paths: Vec<PathBuf>,
+    pub monospace_paths: Vec<PathBuf>,
+    pub fallback_paths: Vec<PathBuf>,
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self {
+            ui_size: 12.0,
+            grid_size: 12.0,
+            edit_box_size: 13.0,
+            small_size: 10.5,
+            heading_size: 14.0,
+            proportional_paths: default_windows_ui_font_candidates(),
+            monospace_paths: default_windows_mono_font_candidates(),
+            fallback_paths: default_cjk_vi_fallback_candidates(),
+        }
+    }
+}
+
+/// Default Windows 10/11 proportional UI font search order (cleanly skipped on non-Windows).
+#[must_use]
+pub fn default_windows_ui_font_candidates() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    ]
+}
+
+/// Default Windows 10/11 monospace edit-box font search order.
+#[must_use]
+pub fn default_windows_mono_font_candidates() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(r"C:\Windows\Fonts\CascadiaMono.ttf"),
+        PathBuf::from(r"C:\Windows\Fonts\consola.ttf"),
+        PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+    ]
+}
+
+/// Default CJK + Vietnamese fallback font chain.
+#[must_use]
+pub fn default_cjk_vi_fallback_candidates() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(r"C:\Windows\Fonts\meiryo.ttc"),
+        PathBuf::from(r"C:\Windows\Fonts\YuGothR.ttc"),
+        PathBuf::from(r"C:\Windows\Fonts\malgun.ttf"),
+        PathBuf::from(r"C:\Windows\Fonts\arial.ttf"),
+        PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        PathBuf::from("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+    ]
+}
+
+fn insert_first_available_font(
+    defs: &mut FontDefinitions,
+    name: &str,
+    paths: &[PathBuf],
+    families: &[FontFamily],
+    front: bool,
+) {
+    for p in paths {
+        if let Ok(bytes) = std::fs::read(p) {
+            defs.font_data
+                .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
+            for family in families {
+                if let Some(list) = defs.families.get_mut(family) {
+                    if front {
+                        list.insert(0, name.to_owned());
+                    } else {
+                        list.push(name.to_owned());
+                    }
+                }
+            }
+            break;
+        }
+    }
+}
+
+fn grid_font_family() -> FontFamily {
+    FontFamily::Name(Arc::from(GRID_FONT_FAMILY_NAME))
+}
+
+fn edit_box_font_family() -> FontFamily {
+    FontFamily::Name(Arc::from(EDIT_BOX_FONT_FAMILY_NAME))
+}
+
+fn ensure_bundled_font_data(defs: &mut FontDefinitions) {
+    defs.font_data
+        .entry(BUNDLED_UI_LIGHT_FONT_NAME.to_owned())
+        .or_insert_with(|| Arc::new(FontData::from_static(BUNDLED_UI_LIGHT_FONT_BYTES)));
+    defs.font_data
+        .entry(BUNDLED_UI_DARK_FONT_NAME.to_owned())
+        .or_insert_with(|| Arc::new(FontData::from_static(BUNDLED_UI_DARK_FONT_BYTES)));
+    defs.font_data
+        .entry(BUNDLED_MONO_FONT_NAME.to_owned())
+        .or_insert_with(|| Arc::new(FontData::from_static(BUNDLED_MONO_FONT_BYTES)));
+}
+
+/// Builds startup-only [`FontDefinitions`] using exclusively the statically bundled dual-weight
+/// `HLouis Sans` (`Light` + `Regular`) and `HLouis Mono` fonts (zero disk I/O), binding
+/// `FontFamily::Proportional[0]` to [`BUNDLED_UI_LIGHT_FONT_NAME`] (`!dark_mode`) or
+/// [`BUNDLED_UI_DARK_FONT_NAME`] (`dark_mode`).
+#[must_use]
+pub fn build_fast_font_definitions_for_polarity(dark_mode: bool) -> FontDefinitions {
+    let mut defs = FontDefinitions::default();
+    let ui_key = bundled_ui_font_key(dark_mode);
+
+    ensure_bundled_font_data(&mut defs);
+
+    if let Some(list) = defs.families.get_mut(&FontFamily::Proportional) {
+        list.insert(0, ui_key.to_owned());
+    }
+    if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
+        list.insert(0, BUNDLED_MONO_FONT_NAME.to_owned());
+        let fallback_idx = list.len().min(1);
+        list.insert(fallback_idx, ui_key.to_owned());
+    }
+    let prop_chain = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_else(|| vec![ui_key.to_owned()]);
+    defs.families.insert(grid_font_family(), prop_chain.clone());
+    defs.families.insert(edit_box_font_family(), prop_chain);
+    defs
+}
+
+/// Builds startup-only [`FontDefinitions`] defaulting to Light polarity (`"hlouis_sans_light"`).
+#[must_use]
+pub fn build_fast_font_definitions() -> FontDefinitions {
+    build_fast_font_definitions_for_polarity(false)
+}
+
+/// Spawns a low-overhead background thread to read optional system/CJK fallback fonts into
+/// [`FontDefinitions`] without stalling Frame-1 startup, binding the requested theme polarity.
+#[must_use]
+pub fn spawn_background_font_loader_for_polarity(
+    cfg: FontConfig,
+    dark_mode: bool,
+) -> std::sync::mpsc::Receiver<FontDefinitions> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("hlouis-fonts".to_owned())
+        .spawn(move || {
+            let defs = build_font_definitions_for_polarity(&cfg, dark_mode);
+            let _ = tx.send(defs);
+        });
+    rx
+}
+
+/// Spawns a background font loader defaulting to Light polarity (`"hlouis_sans_light"`).
+#[must_use]
+pub fn spawn_background_font_loader(cfg: FontConfig) -> std::sync::mpsc::Receiver<FontDefinitions> {
+    spawn_background_font_loader_for_polarity(cfg, false)
+}
+
+/// Builds [`FontDefinitions`] with bundled dual-weight `HLouis Sans` (`Proportional` #1 matching
+/// `dark_mode`) and `HLouis Mono` (`Monospace` #1), optional proportional/monospace system
+/// fallback fonts, and a shared CJK fallback chain.
+#[must_use]
+pub fn build_font_definitions_for_polarity(cfg: &FontConfig, dark_mode: bool) -> FontDefinitions {
+    let mut defs = build_fast_font_definitions_for_polarity(dark_mode);
+    let grid_fam = grid_font_family();
+    let edit_fam = edit_box_font_family();
+
+    insert_first_available_font(
+        &mut defs,
+        "hlouis_ui_fallback",
+        &cfg.proportional_paths,
+        &[FontFamily::Proportional, grid_fam.clone(), edit_fam.clone()],
+        false,
+    );
+    insert_first_available_font(
+        &mut defs,
+        "hlouis_mono_fallback",
+        &cfg.monospace_paths,
+        &[FontFamily::Monospace],
+        false,
+    );
+    insert_first_available_font(
+        &mut defs,
+        "hlouis_cjk_vi",
+        &cfg.fallback_paths,
+        &[
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            grid_fam,
+            edit_fam,
+        ],
+        false,
+    );
+    defs
+}
+
+/// Builds [`FontDefinitions`] defaulting to Light polarity (`"hlouis_sans_light"`).
+#[must_use]
+pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
+    build_font_definitions_for_polarity(cfg, false)
+}
+
+/// Switches bundled `HLouis Sans` font weight inside `defs` to match `dark_mode` with zero disk
+/// I/O. Returns `true` if any family list changed.
+pub fn apply_polarity_to_font_definitions(defs: &mut FontDefinitions, dark_mode: bool) -> bool {
+    let target = bundled_ui_font_key(dark_mode);
+    let other = bundled_ui_font_key(!dark_mode);
+    if !defs.font_data.contains_key(target) {
+        return false;
+    }
+
+    let mut changed = false;
+    for family in [
+        FontFamily::Proportional,
+        FontFamily::Monospace,
+        grid_font_family(),
+        edit_box_font_family(),
+    ] {
+        if let Some(list) = defs.families.get_mut(&family) {
+            for entry in list.iter_mut() {
+                if entry == other {
+                    target.clone_into(entry);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+const CTX_FONT_DEFS_ID: &str = "hlouis_ui_theme_font_defs";
+const CTX_CUSTOM_FACES_ID: &str = "hlouis_ui_theme_custom_faces";
+
+fn read_ctx_font_defs(ctx: &egui::Context) -> Option<FontDefinitions> {
+    let key = egui::Id::unique(CTX_FONT_DEFS_ID);
+    if let Some(cached) = ctx.data(|d| d.get_temp::<FontDefinitions>(key)) {
+        return Some(cached);
+    }
+    // `ctx.fonts(...)` panics in egui 0.37 before the first `Context::run()` pass.
+    if ctx.cumulative_pass_nr() > 0 {
+        return Some(ctx.fonts(|f| f.definitions().clone()));
+    }
+    None
+}
+
+/// Installs `defs` into `ctx` and caches the pending [`FontDefinitions`] in `ctx` temp data so
+/// same-frame or pre-first-pass font polarity / custom family updates never see stale definitions
+/// or panic before `Context::run()`.
+pub fn install_font_definitions(ctx: &egui::Context, defs: FontDefinitions) {
+    let key = egui::Id::unique(CTX_FONT_DEFS_ID);
+    ctx.data_mut(|d| d.insert_temp(key, defs.clone()));
+    ctx.set_fonts(defs);
+}
+
+/// Returns the most recently installed [`FontDefinitions`] on `ctx` (including pending updates
+/// queued before the next `Context::run()` pass).
+#[must_use]
+pub fn active_font_definitions(ctx: &egui::Context) -> Option<FontDefinitions> {
+    read_ctx_font_defs(ctx)
+}
+
+/// Ensures `ctx`'s active `FontDefinitions` bind `FontFamily::Proportional[0]` (and bundled
+/// fallbacks) to the weight matching `dark_mode`, with zero disk I/O and zero clones when already
+/// aligned. Returns `true` if `ctx.set_fonts` was invoked.
+#[must_use]
+pub fn sync_ctx_font_polarity(ctx: &egui::Context, dark_mode: bool) -> bool {
+    let target = bundled_ui_font_key(dark_mode);
+    let other = bundled_ui_font_key(!dark_mode);
+    let grid_fam = grid_font_family();
+    let edit_fam = edit_box_font_family();
+
+    let key = egui::Id::unique(CTX_FONT_DEFS_ID);
+    let cached_needs = ctx.data(|d| {
+        d.get_temp::<FontDefinitions>(key).map(|defs| {
+            defs.font_data.contains_key(target)
+                && [
+                    &FontFamily::Proportional,
+                    &FontFamily::Monospace,
+                    &grid_fam,
+                    &edit_fam,
+                ]
+                .into_iter()
+                .any(|fam| {
+                    defs.families
+                        .get(fam)
+                        .is_some_and(|list| list.iter().any(|name| name == other))
+                })
+        })
+    });
+
+    let needs_update = match cached_needs {
+        Some(v) => v,
+        None if ctx.cumulative_pass_nr() > 0 => ctx.fonts(|f| {
+            let defs = f.definitions();
+            defs.font_data.contains_key(target)
+                && [
+                    &FontFamily::Proportional,
+                    &FontFamily::Monospace,
+                    &grid_fam,
+                    &edit_fam,
+                ]
+                .into_iter()
+                .any(|fam| {
+                    defs.families
+                        .get(fam)
+                        .is_some_and(|list| list.iter().any(|name| name == other))
+                })
+        }),
+        None => false,
+    };
+    if !needs_update {
+        return false;
+    }
+
+    let Some(mut defs) = read_ctx_font_defs(ctx) else {
+        return false;
+    };
+    if apply_polarity_to_font_definitions(&mut defs, dark_mode) {
+        install_font_definitions(ctx, defs);
+        true
+    } else {
+        false
+    }
+}
+
+/// Applies background-loaded [`FontDefinitions`] to `ctx`, aligning bundled `HLouis Sans` weight
+/// to `dark_mode` and preserving any previously registered custom Grid / `EditBox` font faces.
+pub fn apply_background_font_definitions(
+    ctx: &egui::Context,
+    mut defs: FontDefinitions,
+    dark_mode: bool,
+) {
+    let _ = apply_polarity_to_font_definitions(&mut defs, dark_mode);
+    install_font_definitions(ctx, defs);
+    let faces_key = egui::Id::unique(CTX_CUSTOM_FACES_ID);
+    if let Some((grid_face, edit_face)) = ctx.data(|d| d.get_temp::<(String, String)>(faces_key)) {
+        register_custom_font_families(ctx, &grid_face, &edit_face, dark_mode);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust System Font Scanner & Custom Grid / EditBox Family Registration
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct SystemFontEntry {
+    family: String,
+    path: PathBuf,
+    ttc_index: u32,
+    score: u8,
+}
+
+#[derive(Debug)]
+struct SystemFontCatalog {
+    /// Sorted unique display names starting with [`DEFAULT_UI_FONT_NAME`].
+    families: Vec<String>,
+    /// Case-insensitive lookup (`lowercase family -> best Regular font file`).
+    by_lower: HashMap<String, SystemFontEntry>,
+}
+
+type CustomFontCacheMap = HashMap<String, Option<(String, Arc<FontData>)>>;
+
+static SYSTEM_FONT_CATALOG: OnceLock<SystemFontCatalog> = OnceLock::new();
+static CUSTOM_FONT_CACHE: OnceLock<Mutex<CustomFontCacheMap>> = OnceLock::new();
+
+#[inline]
+fn read_be_u16(buf: &[u8], off: usize) -> Option<u16> {
+    let bytes: [u8; 2] = buf.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_be_bytes(bytes))
+}
+
+#[inline]
+fn read_be_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn decode_sfnt_name_string(raw: &[u8], platform_id: u16, encoding_id: u16) -> Option<String> {
+    if platform_id == 3 && matches!(encoding_id, 1 | 10) || platform_id == 0 {
+        if raw.len() < 2 || !raw.len().is_multiple_of(2) {
+            return None;
+        }
+        let mut units = Vec::with_capacity(raw.len() / 2);
+        for &chunk in raw.as_chunks::<2>().0 {
+            units.push(u16::from_be_bytes(chunk));
+        }
+        let s = String::from_utf16(&units).ok()?;
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if platform_id == 1 && encoding_id == 0 {
+        if raw.is_empty() || !raw.iter().all(|&b| (0x20..0x7F).contains(&b)) {
+            return None;
+        }
+        let s = std::str::from_utf8(raw).ok()?.trim();
+        return (!s.is_empty()).then(|| s.to_owned());
+    }
+    None
+}
+
+fn score_font_style(subfamily: &str, weight_class: Option<u16>, is_italic: bool) -> u8 {
+    let lower = subfamily.to_ascii_lowercase();
+    let looks_italic = is_italic || lower.contains("italic") || lower.contains("oblique");
+    let looks_bold = lower.contains("bold")
+        || lower.contains("black")
+        || lower.contains("heavy")
+        || lower.contains("semibold")
+        || lower.contains("demi")
+        || lower.contains("extrabold")
+        || lower.contains("medium");
+    let looks_light = lower.contains("light") || lower.contains("thin") || lower.contains("hair");
+    let looks_condensed =
+        lower.contains("condensed") || lower.contains("narrow") || lower.contains("compressed");
+    let is_regular_name = lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "regular" | "normal" | "book" | "roman" | "plain"
+        );
+
+    if is_regular_name && !looks_italic && weight_class.is_none_or(|w| (380..=420).contains(&w)) {
+        return 100;
+    }
+    if is_regular_name && !looks_italic {
+        return 90;
+    }
+    if !looks_italic && !looks_bold && !looks_light && !looks_condensed {
+        return 80;
+    }
+    if !looks_italic && !looks_bold {
+        return 60;
+    }
+    if !looks_italic {
+        return 40;
+    }
+    15
+}
+
+fn parse_sfnt_face_info(file: &mut File, table_dir_offset: u64) -> Option<(String, u8)> {
+    const MAX_TABLES: usize = 64;
+    const MAX_NAME_TABLE_LEN: usize = 262_144;
+
+    file.seek(SeekFrom::Start(table_dir_offset)).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    let sfnt_ver = read_be_u32(&header, 0)?;
+    if !matches!(sfnt_ver, 0x0001_0000 | 0x4F54_544F | 0x7472_7565) {
+        return None;
+    }
+    let num_tables = usize::from(read_be_u16(&header, 4)?).min(MAX_TABLES);
+    let mut dir = vec![0u8; num_tables * 16];
+    file.read_exact(&mut dir).ok()?;
+
+    let mut name_loc: Option<(u32, u32)> = None;
+    let mut os2_loc: Option<(u32, u32)> = None;
+    for i in 0..num_tables {
+        let base = i * 16;
+        let tag = dir.get(base..base + 4)?;
+        let offset = read_be_u32(&dir, base + 8)?;
+        let length = read_be_u32(&dir, base + 12)?;
+        if tag == b"name" {
+            name_loc = Some((offset, length));
+        } else if tag == b"OS/2" {
+            os2_loc = Some((offset, length));
+        }
+    }
+
+    let (name_off, name_len) = name_loc?;
+    let name_len_usize = usize::try_from(name_len).ok()?;
+    if !(6..=MAX_NAME_TABLE_LEN).contains(&name_len_usize) {
+        return None;
+    }
+
+    let mut weight_class: Option<u16> = None;
+    let mut is_italic = false;
+    if let Some((os2_off, os2_len)) = os2_loc
+        && os2_len >= 64
+    {
+        let mut os2 = [0u8; 64];
+        if file.seek(SeekFrom::Start(u64::from(os2_off))).is_ok()
+            && file.read_exact(&mut os2).is_ok()
+        {
+            weight_class = read_be_u16(&os2, 4);
+            if let Some(fs_sel) = read_be_u16(&os2, 62) {
+                is_italic = (fs_sel & 0x01) != 0;
+            }
+        }
+    }
+
+    file.seek(SeekFrom::Start(u64::from(name_off))).ok()?;
+    let mut name_buf = vec![0u8; name_len_usize];
+    file.read_exact(&mut name_buf).ok()?;
+
+    let (family, subfamily) = parse_name_table_records(&name_buf)?;
+    let score = score_font_style(&subfamily, weight_class, is_italic);
+    Some((family, score))
+}
+
+fn parse_name_table_records(name_buf: &[u8]) -> Option<(String, String)> {
+    let count = usize::from(read_be_u16(name_buf, 2)?);
+    let string_offset = usize::from(read_be_u16(name_buf, 4)?);
+    if string_offset > name_buf.len() {
+        return None;
+    }
+
+    let mut best_typo_family: Option<(u8, String)> = None;
+    let mut best_legacy_family: Option<(u8, String)> = None;
+    let mut best_subfamily: Option<(u8, String)> = None;
+
+    for i in 0..count {
+        let rec = 6 + i * 12;
+        if rec + 12 > name_buf.len() {
+            break;
+        }
+        let platform_id = read_be_u16(name_buf, rec)?;
+        let encoding_id = read_be_u16(name_buf, rec + 2)?;
+        let language_id = read_be_u16(name_buf, rec + 4)?;
+        let name_id = read_be_u16(name_buf, rec + 6)?;
+        if !matches!(name_id, 1 | 2 | 16 | 17) {
+            continue;
+        }
+        let str_len = usize::from(read_be_u16(name_buf, rec + 8)?);
+        let str_off = usize::from(read_be_u16(name_buf, rec + 10)?);
+        let start = string_offset.checked_add(str_off)?;
+        let end = start.checked_add(str_len)?;
+        let raw = name_buf.get(start..end)?;
+
+        let priority: u8 = if platform_id == 3 && encoding_id == 1 && language_id == 0x0409 {
+            4
+        } else if platform_id == 3 && matches!(encoding_id, 1 | 10) {
+            3
+        } else if platform_id == 0 {
+            2
+        } else if platform_id == 1 && encoding_id == 0 {
+            1
+        } else {
+            continue;
+        };
+
+        let Some(decoded) = decode_sfnt_name_string(raw, platform_id, encoding_id) else {
+            continue;
+        };
+        let slot = match name_id {
+            16 => &mut best_typo_family,
+            1 => &mut best_legacy_family,
+            2 | 17 => &mut best_subfamily,
+            _ => continue,
+        };
+        if slot.as_ref().is_none_or(|(p, _)| priority > *p) {
+            *slot = Some((priority, decoded));
+        }
+    }
+
+    let family = best_typo_family.or(best_legacy_family).map(|(_, s)| s)?;
+    if family.starts_with('@') || family.chars().any(char::is_control) {
+        return None;
+    }
+    let subfamily = best_subfamily.map_or(String::new(), |(_, s)| s);
+    Some((family, subfamily))
+}
+
+fn scan_font_file(path: &Path, entries: &mut Vec<SystemFontEntry>) {
+    const MAX_TTC_FACES: usize = 16;
+
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    let mut magic = [0u8; 12];
+    if file.read_exact(&mut magic).is_err() {
+        return;
+    }
+    if &magic[0..4] == b"ttcf" {
+        let Some(num_fonts) = read_be_u32(&magic, 8) else {
+            return;
+        };
+        let face_count = usize::try_from(num_fonts).unwrap_or(0).min(MAX_TTC_FACES);
+        let mut offsets = vec![0u8; face_count * 4];
+        if file.read_exact(&mut offsets).is_err() {
+            return;
+        }
+        for idx in 0..face_count {
+            let Some(face_off) = read_be_u32(&offsets, idx * 4) else {
+                continue;
+            };
+            if let Some((family, score)) = parse_sfnt_face_info(&mut file, u64::from(face_off)) {
+                entries.push(SystemFontEntry {
+                    family,
+                    path: path.to_path_buf(),
+                    ttc_index: u32::try_from(idx).unwrap_or(0),
+                    score,
+                });
+            }
+        }
+    } else if let Some((family, score)) = parse_sfnt_face_info(&mut file, 0) {
+        entries.push(SystemFontEntry {
+            family,
+            path: path.to_path_buf(),
+            ttc_index: 0,
+            score,
+        });
+    }
+}
+
+fn system_font_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        dirs.push(PathBuf::from(windir).join("Fonts"));
+    } else {
+        dirs.push(PathBuf::from(r"C:\Windows\Fonts"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+    let unix_fonts = PathBuf::from("/usr/share/fonts");
+    if unix_fonts.is_dir() {
+        dirs.push(unix_fonts);
+    }
+    dirs
+}
+
+fn scan_dir_recursive(dir: &Path, depth: u8, entries: &mut Vec<SystemFontEntry>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_dir_recursive(&path, depth - 1, entries);
+            continue;
+        }
+        let is_sfnt = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("ttf")
+                    || ext.eq_ignore_ascii_case("otf")
+                    || ext.eq_ignore_ascii_case("ttc")
+            });
+        if is_sfnt {
+            scan_font_file(&path, entries);
+        }
+    }
+}
+
+fn system_font_catalog() -> &'static SystemFontCatalog {
+    SYSTEM_FONT_CATALOG.get_or_init(|| {
+        let mut raw_entries = Vec::new();
+        for dir in system_font_dirs() {
+            if dir.is_dir() {
+                scan_dir_recursive(&dir, 3, &mut raw_entries);
+            }
+        }
+
+        let mut by_lower: HashMap<String, SystemFontEntry> = HashMap::new();
+        for entry in raw_entries {
+            if entry.family.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME) {
+                continue;
+            }
+            let key = entry.family.to_ascii_lowercase();
+            match by_lower.get(&key) {
+                Some(existing) if existing.score >= entry.score => {}
+                _ => {
+                    by_lower.insert(key, entry);
+                }
+            }
+        }
+
+        let mut sorted: BTreeMap<String, String> = BTreeMap::new();
+        for (lower, entry) in &by_lower {
+            sorted.insert(lower.clone(), entry.family.clone());
+        }
+
+        let mut families = Vec::with_capacity(sorted.len() + 1);
+        families.push(DEFAULT_UI_FONT_NAME.to_owned());
+        families.extend(sorted.into_values());
+
+        SystemFontCatalog { families, by_lower }
+    })
+}
+
+/// Returns a cached sorted list of installed system TTF/OTF/TTC font family names, always starting
+/// with [`DEFAULT_UI_FONT_NAME`] (`"HLouis Sans"`) at index `0`.
+#[must_use]
+pub fn installed_system_font_families() -> &'static [String] {
+    &system_font_catalog().families
+}
+
+fn is_bundled_face_name(face: &str) -> bool {
+    let trimmed = face.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(DEFAULT_UI_FONT_NAME)
+        || trimmed.eq_ignore_ascii_case("hlouis_sans")
+        || trimmed.eq_ignore_ascii_case(BUNDLED_UI_LIGHT_FONT_NAME)
+        || trimmed.eq_ignore_ascii_case(BUNDLED_UI_DARK_FONT_NAME)
+}
+
+fn sanitize_custom_font_key(lower_face: &str) -> String {
+    let mut key = String::with_capacity("hlouis_sys_".len() + lower_face.len());
+    key.push_str("hlouis_sys_");
+    for ch in lower_face.chars() {
+        if ch.is_ascii_alphanumeric() {
+            key.push(ch);
+        } else {
+            key.push('_');
+        }
+    }
+    key
+}
+
+fn load_cached_system_font(face: &str) -> Option<(String, Arc<FontData>)> {
+    if is_bundled_face_name(face) {
+        return None;
+    }
+    let lower = face.trim().to_ascii_lowercase();
+    let cache = CUSTOM_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&lower)
+    {
+        return cached.clone();
+    }
+
+    let loaded = system_font_catalog()
+        .by_lower
+        .get(&lower)
+        .and_then(|entry| {
+            let bytes = std::fs::read(&entry.path).ok()?;
+            let mut data = FontData::from_owned(bytes);
+            data.index = entry.ttc_index;
+            let key = sanitize_custom_font_key(&lower);
+            Some((key, Arc::new(data)))
+        });
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(lower, loaded.clone());
+    }
+    loaded
+}
+
+fn build_widget_family_chain(
+    custom_key: Option<&str>,
+    bundled_key: &str,
+    proportional_chain: &[String],
+) -> Vec<String> {
+    let mut chain = Vec::with_capacity(proportional_chain.len() + 2);
+    if let Some(k) = custom_key {
+        chain.push(k.to_owned());
+    }
+    chain.push(bundled_key.to_owned());
+    for existing in proportional_chain {
+        if existing == BUNDLED_UI_LIGHT_FONT_NAME
+            || existing == BUNDLED_UI_DARK_FONT_NAME
+            || custom_key == Some(existing.as_str())
+            || chain.iter().any(|c| c == existing)
+        {
+            continue;
+        }
+        chain.push(existing.clone());
+    }
+    chain
+}
+
+/// Registers `FontFamily::Name("hlouis_grid".into())` and
+/// `FontFamily::Name("hlouis_editbox".into())` on `ctx` pointing to either the theme-matched
+/// bundled `HLouis Sans` weight (`""` / `"HLouis Sans"`) or the cached system TTF/OTF/TTC font
+/// bytes (with bundled `HLouis Sans` and CJK fallbacks behind it).
+///
+/// Safe to call on theme/preference changes: skips `ctx.set_fonts` completely when all font keys
+/// and family chains are already up to date.
+pub fn register_custom_font_families(
+    ctx: &egui::Context,
+    grid_font_face: &str,
+    edit_box_font_face: &str,
+    dark_mode: bool,
+) {
+    let faces_key = egui::Id::unique(CTX_CUSTOM_FACES_ID);
+    ctx.data_mut(|d| {
+        d.insert_temp(
+            faces_key,
+            (grid_font_face.to_owned(), edit_box_font_face.to_owned()),
+        );
+    });
+
+    let bundled = bundled_ui_font_key(dark_mode);
+    let grid_custom = load_cached_system_font(grid_font_face);
+    let edit_custom = load_cached_system_font(edit_box_font_face);
+
+    let grid_fam = grid_font_family();
+    let edit_fam = edit_box_font_family();
+    let grid_key = grid_custom.as_ref().map(|(k, _)| k.as_str());
+    let edit_key = edit_custom.as_ref().map(|(k, _)| k.as_str());
+
+    let defs_aligned = |defs: &FontDefinitions| -> bool {
+        if !defs.font_data.contains_key(BUNDLED_UI_LIGHT_FONT_NAME)
+            || !defs.font_data.contains_key(BUNDLED_UI_DARK_FONT_NAME)
+        {
+            return false;
+        }
+        if let Some(k) = grid_key
+            && !defs.font_data.contains_key(k)
+        {
+            return false;
+        }
+        if let Some(k) = edit_key
+            && !defs.font_data.contains_key(k)
+        {
+            return false;
+        }
+        let prop_ok = defs
+            .families
+            .get(&FontFamily::Proportional)
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            == Some(bundled);
+        let chain_ok = |fam: &FontFamily, custom: Option<&str>| {
+            let Some(list) = defs.families.get(fam) else {
+                return false;
+            };
+            match custom {
+                Some(k) => {
+                    list.first().map(String::as_str) == Some(k)
+                        && list.get(1).map(String::as_str) == Some(bundled)
+                }
+                None => list.first().map(String::as_str) == Some(bundled),
+            }
+        };
+        prop_ok && chain_ok(&grid_fam, grid_key) && chain_ok(&edit_fam, edit_key)
+    };
+
+    let defs_key = egui::Id::unique(CTX_FONT_DEFS_ID);
+    let already_synced = ctx
+        .data(|d| {
+            d.get_temp::<FontDefinitions>(defs_key)
+                .map(|defs| defs_aligned(&defs))
+        })
+        .unwrap_or_else(|| {
+            if ctx.cumulative_pass_nr() > 0 {
+                ctx.fonts(|f| defs_aligned(f.definitions()))
+            } else {
+                false
+            }
+        });
+
+    if already_synced {
+        return;
+    }
+
+    let mut defs = read_ctx_font_defs(ctx)
+        .unwrap_or_else(|| build_fast_font_definitions_for_polarity(dark_mode));
+    ensure_bundled_font_data(&mut defs);
+    if let Some((k, data)) = &grid_custom {
+        defs.font_data.insert(k.clone(), Arc::clone(data));
+    }
+    if let Some((k, data)) = &edit_custom {
+        defs.font_data.insert(k.clone(), Arc::clone(data));
+    }
+
+    // Ensure Proportional starts with the polarity-matched bundled HLouis Sans.
+    let _ = apply_polarity_to_font_definitions(&mut defs, dark_mode);
+    if let Some(prop) = defs.families.get_mut(&FontFamily::Proportional)
+        && prop.first().map(String::as_str) != Some(bundled)
+    {
+        prop.retain(|n| n != BUNDLED_UI_LIGHT_FONT_NAME && n != BUNDLED_UI_DARK_FONT_NAME);
+        prop.insert(0, bundled.to_owned());
+    }
+
+    let prop_chain = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_else(|| vec![bundled.to_owned()]);
+
+    let grid_chain = build_widget_family_chain(grid_key, bundled, &prop_chain);
+    let edit_chain = build_widget_family_chain(edit_key, bundled, &prop_chain);
+    defs.families.insert(grid_fam, grid_chain);
+    defs.families.insert(edit_fam, edit_chain);
+    install_font_definitions(ctx, defs);
+}
