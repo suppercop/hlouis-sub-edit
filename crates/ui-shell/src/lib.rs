@@ -78,6 +78,9 @@ use ui_style_manager::{
 use ui_theme::{FontConfig, ThemeController, clamp_window_pos, rgba};
 use ui_video::{VideoFrameSupplier, VideoPanelAction, VideoPanelState, show_video_panel};
 
+/// Per-`egui::Context` temp-data key recording whether bundled fonts have been installed onto it.
+const SHELL_CTX_FONTS_READY_ID: &str = "hlouis_shell_ctx_fonts_ready";
+
 /// Snapshot of the last computed logical pane rectangles (used for layout & zero-overlap checks).
 #[derive(Debug, Clone, Copy)]
 pub struct LastPaneRects {
@@ -2518,13 +2521,19 @@ impl AppShell {
         mut second_sub: Option<&mut second_sub::SecondSubController>,
         clock: &dyn Clock,
     ) {
-        if !self.fonts_installed {
+        let ctx_fonts_id = egui::Id::unique(SHELL_CTX_FONTS_READY_ID);
+        let ctx_fonts_ready = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(ctx_fonts_id))
+            .unwrap_or(false);
+        if !self.fonts_installed || !ctx_fonts_ready {
             if self.async_startup_fonts {
                 self.pending_font_defs = Some(self.theme.install_fast_startup_fonts(ui.ctx()));
             } else {
                 self.theme.install_fonts(ui.ctx());
             }
             self.fonts_installed = true;
+            ui.ctx().data_mut(|d| d.insert_temp(ctx_fonts_id, true));
         } else if !self.any_modal_open()
             && let Some(ref rx) = self.pending_font_defs
         {
@@ -2546,7 +2555,7 @@ impl AppShell {
             self.second_sub_ui.editable = sec.mode == second_sub::SecondSubMode::Editable;
         }
         let pal_rev = self.theme.revision();
-        if self.last_theme_rev != pal_rev {
+        if self.last_theme_rev != pal_rev || !ctx_fonts_ready {
             self.theme.apply_style(ui.ctx());
             ui.set_style(ui.ctx().global_style());
             self.last_theme_rev = pal_rev;

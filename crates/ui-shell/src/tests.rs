@@ -4914,3 +4914,90 @@ fn w15_clean_text_dialog_live_preview_refreshes_on_toggle_select_and_deselect_al
     );
     assert!(h.query_by_label("Would clean 0 line(s).").is_some());
 }
+
+#[test]
+fn w15_reinstalling_fonts_and_style_on_second_egui_context_installs_hlouis_sans() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    for use_async_startup in [false, true] {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().insert_event(
+            0,
+            AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(200),
+                "Tớ đi đầux cho nhé.",
+            ),
+        );
+        let mut shell = AppShell::new(script);
+        shell.doc.set_selection(Some(0), &[0]);
+        shell.grid.model.click(0);
+        if use_async_startup {
+            shell.enable_fast_startup_fonts();
+        }
+        let shell_rc = Rc::new(RefCell::new(shell));
+
+        // Context #1: run frames (and drain async startup fonts when enabled), then drop Harness #1.
+        {
+            let shell_ui = Rc::clone(&shell_rc);
+            let mut h1 = Harness::builder()
+                .with_size(Vec2::new(1120.0, 560.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+                });
+            h1.run();
+            if use_async_startup {
+                for _ in 0..200 {
+                    h1.step();
+                    if shell_rc.borrow().pending_font_defs.is_none() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(
+                    shell_rc.borrow().pending_font_defs.is_none(),
+                    "async startup fonts should finish loading on Context #1"
+                );
+            }
+            assert!(
+                h1.ctx.fonts(|f| {
+                    let defs = f.definitions();
+                    defs.font_data.contains_key(ui_theme::BUNDLED_UI_FONT_NAME)
+                        && defs
+                            .font_data
+                            .contains_key(ui_theme::BUNDLED_MONO_FONT_NAME)
+                }),
+                "Context #1 must have bundled HLouis fonts installed"
+            );
+        }
+
+        // Context #2: brand-new egui::Context on the same AppShell must also receive fonts & style.
+        {
+            let shell_ui = Rc::clone(&shell_rc);
+            let mut h2 = Harness::builder()
+                .with_size(Vec2::new(1120.0, 560.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+                });
+            h2.run();
+            assert!(
+                h2.ctx.fonts(|f| {
+                    let defs = f.definitions();
+                    defs.font_data.contains_key(ui_theme::BUNDLED_UI_FONT_NAME)
+                        && defs
+                            .font_data
+                            .contains_key(ui_theme::BUNDLED_MONO_FONT_NAME)
+                }),
+                "Context #2 must also install bundled HLouis fonts (use_async_startup={use_async_startup})"
+            );
+            let spacing_x = h2.ctx.global_style().spacing.item_spacing.x;
+            assert!(
+                (spacing_x - 3.0).abs() < 0.01,
+                "Context #2 must also receive AppShell theme style item_spacing.x=3.0, got {spacing_x}"
+            );
+        }
+    }
+}
