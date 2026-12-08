@@ -896,7 +896,7 @@ impl AudioPanelState {
         }
         if self.defer_background_spectrum
             || (self.cache_key == Some(key) && self.spectrum_worker.displays(key))
-            || self.spectrum_worker.busy()
+            || self.spectrum_worker.busy_for(key)
         {
             return;
         }
