@@ -251,6 +251,7 @@ pub struct AudioPanelState {
     /// (`usize::MAX` = complete).
     spectrum_refine_cursor: usize,
     needs_spectrum_calibration: bool,
+    pub defer_background_spectrum: bool,
     spectrum_worker: spectrum_worker::SpectrumWorker,
     frame_layout: AudioFrameLayout,
     frame_layout_key: Option<FrameLayoutCacheKey>,
@@ -593,7 +594,9 @@ fn plan_gpu_tile_draws(
         };
         if !state.gpu_tile_lru.contains(tk) {
             any_missing_exact = true;
-            if let Some(reader) = background_pcm {
+            if !state.defer_background_spectrum
+                && let Some(reader) = background_pcm
+            {
                 state
                     .gpu_tile_worker
                     .request_tile(tk, sr, Arc::clone(reader));
@@ -891,7 +894,8 @@ impl AudioPanelState {
                 }
             }
         }
-        if (self.cache_key == Some(key) && self.spectrum_worker.displays(key))
+        if self.defer_background_spectrum
+            || (self.cache_key == Some(key) && self.spectrum_worker.displays(key))
             || self.spectrum_worker.busy()
         {
             return;
@@ -1000,6 +1004,7 @@ impl AudioPanelState {
             spectrum_col_map: Vec::new(),
             spectrum_refine_cursor: usize::MAX,
             needs_spectrum_calibration: true,
+            defer_background_spectrum: false,
             spectrum_worker: spectrum_worker::SpectrumWorker::default(),
             frame_layout: AudioFrameLayout::default(),
             frame_layout_key: None,
@@ -1620,7 +1625,7 @@ pub fn show_audio_panel_with_snap(
             let mut gpu_draws: Option<Vec<GpuTileDraw>> = None;
             let mut gpu_full_coverage = false;
             if let Some(plan) = plan_gpu_tile_draws(state, vis, sr, background_pcm) {
-                if plan.any_missing_exact {
+                if !state.defer_background_spectrum && plan.any_missing_exact {
                     provider.request_spectrum_audio(vis.start_ms + (vis.end_ms - vis.start_ms) / 2);
                     if state.gpu_tile_worker.hi_pending_count() > 0 {
                         ui.ctx()

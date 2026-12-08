@@ -4539,3 +4539,58 @@ fn w14_ui_shell_log_report_export_and_menu_cache_zero_misses() {
     let misses_after = menus::menu_cache_misses(&h.ctx);
     assert_eq!(misses_after, misses_before);
 }
+
+#[test]
+fn w14_pending_font_defs_deferred_while_modal_open_then_applied_after_close() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.hosted_by_app_core = true;
+    shell.fonts_installed = true;
+    shell.dialogs.open = Some(ActiveDialog::ChooseAudioTrack);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    shell.pending_font_defs = Some(rx);
+    let mut defs = egui::FontDefinitions::default();
+    defs.font_data.insert(
+        "hlouis_deferred_test".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(&[])),
+    );
+    tx.send(defs).expect("send font defs");
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+
+    assert!(
+        shell_rc.borrow().pending_font_defs.is_some(),
+        "pending_font_defs must stay queued while modal dialog is open"
+    );
+    assert!(
+        !h.ctx.fonts(|f| f
+            .definitions()
+            .font_data
+            .contains_key("hlouis_deferred_test")),
+        "font defs must not trigger mid-modal atlas relayout"
+    );
+
+    shell_rc.borrow_mut().dialogs.open = None;
+    h.step();
+    assert!(
+        shell_rc.borrow().pending_font_defs.is_none(),
+        "pending_font_defs must drain on first frame after modal closes"
+    );
+    assert!(
+        h.ctx.fonts(|f| f
+            .definitions()
+            .font_data
+            .contains_key("hlouis_deferred_test")),
+        "deferred font defs must be applied once modal closes"
+    );
+}

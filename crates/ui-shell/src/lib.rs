@@ -2293,7 +2293,9 @@ impl AppShell {
                 self.theme.install_fonts(ui.ctx());
             }
             self.fonts_installed = true;
-        } else if let Some(ref rx) = self.pending_font_defs {
+        } else if !self.any_modal_open()
+            && let Some(ref rx) = self.pending_font_defs
+        {
             match rx.try_recv() {
                 Ok(defs) => {
                     if defs.font_data.keys().any(|k| k.starts_with("hlouis_")) {
@@ -2803,6 +2805,7 @@ impl AppShell {
                             }
                         }
 
+                        self.audio.defer_background_spectrum = modal_open_now;
                         self.last_audio_action = show_audio_panel_with_snap(
                             &mut child,
                             &mut self.audio,

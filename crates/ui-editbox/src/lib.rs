@@ -697,7 +697,7 @@ fn make_font_id<const FONT_KIND: u8>(font_id: &FontId, font_size: f32) -> FontId
 }
 
 struct SectionSink<'a, const FONT_KIND: u8> {
-    sections: &'a mut Vec<LayoutSection>,
+    sections: Vec<LayoutSection>,
     font_id: &'a FontId,
     font_size: f32,
     last_end: usize,
@@ -708,9 +708,9 @@ struct SectionSink<'a, const FONT_KIND: u8> {
 impl<'a, const FONT_KIND: u8> SectionSink<'a, FONT_KIND> {
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn new(sections: &'a mut Vec<LayoutSection>, font_id: &'a FontId) -> Self {
+    fn new(cap: usize, font_id: &'a FontId) -> Self {
         Self {
-            sections,
+            sections: Vec::with_capacity(cap),
             font_id,
             font_size: font_id.size,
             last_end: usize::MAX,
@@ -721,12 +721,49 @@ impl<'a, const FONT_KIND: u8> SectionSink<'a, FONT_KIND> {
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
+    fn into_sections(self) -> Vec<LayoutSection> {
+        self.sections
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn push(&mut self, start: usize, end: usize, color: Color32, underline: Stroke) {
         if end <= start {
             return;
         }
-        if self.last_end == start
-            && self.last_col == color
+        self.push_non_empty(start, end, color, underline);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn push_plain_non_empty(&mut self, start: usize, end: usize, color: Color32) {
+        if self.last_col == color
+            && self.last_end == start
+            && self.last_underline == Stroke::NONE
+            && let Some(last) = self.sections.last_mut()
+        {
+            last.byte_range.end = ByteIndex(end);
+            self.last_end = end;
+            return;
+        }
+        self.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(start)..ByteIndex(end),
+            format: TextFormat::simple(
+                make_font_id::<FONT_KIND>(self.font_id, self.font_size),
+                color,
+            ),
+        });
+        self.last_end = end;
+        self.last_col = color;
+        self.last_underline = Stroke::NONE;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn push_non_empty(&mut self, start: usize, end: usize, color: Color32, underline: Stroke) {
+        if self.last_col == color
+            && self.last_end == start
             && self.last_underline == underline
             && let Some(last) = self.sections.last_mut()
         {
@@ -800,6 +837,35 @@ fn ceil_char_boundary(text: &str, byte_idx: usize) -> usize {
     b
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_slow_span_no_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
+    sink: &mut SectionSink<'_, FONT_KIND>,
+    text: &str,
+    text_len: usize,
+    span: &TokenSpan,
+    colors: &[Color32; 9],
+    plain_col: Color32,
+    cursor: &mut usize,
+) {
+    let mut start = span.start.min(text_len).max(*cursor);
+    let mut end = span.end.min(text_len);
+    if !IS_ASCII {
+        start = ceil_char_boundary(text, start).min(text_len).max(*cursor);
+        end = floor_char_boundary(text, end).max(start);
+    }
+    if start > *cursor {
+        sink.push_plain_non_empty(*cursor, start, plain_col);
+        *cursor = start;
+    }
+    if end > start {
+        let col = colors[token_kind_index(span.kind)];
+        sink.push_plain_non_empty(start, end, col);
+        *cursor = end;
+    }
+}
+
 #[inline]
 fn fill_sections_no_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
     sink: &mut SectionSink<'_, FONT_KIND>,
@@ -811,24 +877,24 @@ fn fill_sections_no_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
     let plain_col = colors[0];
     let mut cursor = 0usize;
     for span in spans {
-        let mut start = span.start.min(text_len).max(cursor);
-        let mut end = span.end.min(text_len);
-        if !IS_ASCII {
-            start = ceil_char_boundary(text, start).min(text_len).max(cursor);
-            end = floor_char_boundary(text, end).max(start);
-        }
-        if start > cursor {
-            sink.push(cursor, start, plain_col, Stroke::NONE);
-            cursor = start;
-        }
-        if end > start {
+        if IS_ASCII && span.start == cursor && span.end > cursor && span.end <= text_len {
             let col = colors[token_kind_index(span.kind)];
-            sink.push(start, end, col, Stroke::NONE);
-            cursor = end;
+            sink.push_plain_non_empty(span.start, span.end, col);
+            cursor = span.end;
+        } else {
+            push_slow_span_no_spell::<IS_ASCII, FONT_KIND>(
+                sink,
+                text,
+                text_len,
+                span,
+                colors,
+                plain_col,
+                &mut cursor,
+            );
         }
     }
     if cursor < text_len {
-        sink.push(cursor, text_len, plain_col, Stroke::NONE);
+        sink.push_plain_non_empty(cursor, text_len, plain_col);
     }
 }
 
@@ -849,12 +915,6 @@ fn push_seg_with_spell_overlap<const IS_ASCII: bool, const FONT_KIND: u8>(
 ) {
     let n_errs = spell_errors.len();
     let mut pos = seg_s;
-    *next_err_start =
-        advance_valid_spell_err::<IS_ASCII>(spell_errors, err_idx, pos, text, text_len);
-    if *next_err_start >= seg_e {
-        sink.push(seg_s, seg_e, col, Stroke::NONE);
-        return;
-    }
 
     while *err_idx < n_errs {
         let err = &spell_errors[*err_idx];
@@ -864,7 +924,10 @@ fn push_seg_with_spell_overlap<const IS_ASCII: bool, const FONT_KIND: u8>(
         }
         if err.start >= seg_e {
             *next_err_start = err.start;
-            break;
+            if pos < seg_e {
+                sink.push(pos, seg_e, col, Stroke::NONE);
+            }
+            return;
         }
         let ov_s = err.start.max(pos);
         let ov_e = err.end.min(seg_e);
@@ -880,17 +943,81 @@ fn push_seg_with_spell_overlap<const IS_ASCII: bool, const FONT_KIND: u8>(
             *err_idx += 1;
         } else {
             *next_err_start = err.start;
-            break;
+            if pos < seg_e {
+                sink.push(pos, seg_e, col, Stroke::NONE);
+            }
+            return;
         }
     }
+    *next_err_start = usize::MAX;
     if pos < seg_e {
         sink.push(pos, seg_e, col, Stroke::NONE);
     }
-    if *err_idx >= n_errs {
-        *next_err_start = usize::MAX;
-    } else if spell_errors[*err_idx].end <= seg_e {
-        *next_err_start =
-            advance_valid_spell_err::<IS_ASCII>(spell_errors, err_idx, seg_e, text, text_len);
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_slow_span_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
+    sink: &mut SectionSink<'_, FONT_KIND>,
+    text: &str,
+    text_len: usize,
+    span: &TokenSpan,
+    spell_errors: &[SpellErrorInfo],
+    colors: &[Color32; 9],
+    plain_col: Color32,
+    cursor: &mut usize,
+    err_idx: &mut usize,
+    next_err_start: &mut usize,
+    hard_stroke: Stroke,
+    soft_stroke: Stroke,
+) {
+    let mut start = span.start.min(text_len).max(*cursor);
+    let mut end = span.end.min(text_len);
+    if !IS_ASCII {
+        start = ceil_char_boundary(text, start).min(text_len).max(*cursor);
+        end = floor_char_boundary(text, end).max(start);
+    }
+    if start > *cursor {
+        if start <= *next_err_start {
+            sink.push_plain_non_empty(*cursor, start, plain_col);
+        } else {
+            push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
+                sink,
+                text,
+                text_len,
+                *cursor,
+                start,
+                plain_col,
+                spell_errors,
+                err_idx,
+                next_err_start,
+                hard_stroke,
+                soft_stroke,
+            );
+        }
+        *cursor = start;
+    }
+    if end > start {
+        let col = colors[token_kind_index(span.kind)];
+        if end <= *next_err_start {
+            sink.push_plain_non_empty(start, end, col);
+        } else {
+            push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
+                sink,
+                text,
+                text_len,
+                start,
+                end,
+                col,
+                spell_errors,
+                err_idx,
+                next_err_start,
+                hard_stroke,
+                soft_stroke,
+            );
+        }
+        *cursor = end;
     }
 }
 
@@ -913,43 +1040,17 @@ fn fill_sections_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
     let mut cursor = 0usize;
 
     for span in spans {
-        let mut start = span.start.min(text_len).max(cursor);
-        let mut end = span.end.min(text_len);
-        if !IS_ASCII {
-            start = ceil_char_boundary(text, start).min(text_len).max(cursor);
-            end = floor_char_boundary(text, end).max(start);
-        }
-        if start > cursor {
-            if start <= next_err_start {
-                sink.push(cursor, start, plain_col, Stroke::NONE);
-            } else {
-                push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
-                    sink,
-                    text,
-                    text_len,
-                    cursor,
-                    start,
-                    plain_col,
-                    spell_errors,
-                    &mut err_idx,
-                    &mut next_err_start,
-                    hard_stroke,
-                    soft_stroke,
-                );
-            }
-            cursor = start;
-        }
-        if end > start {
+        if IS_ASCII && span.start == cursor && span.end > cursor && span.end <= text_len {
             let col = colors[token_kind_index(span.kind)];
-            if end <= next_err_start {
-                sink.push(start, end, col, Stroke::NONE);
+            if span.end <= next_err_start {
+                sink.push_plain_non_empty(span.start, span.end, col);
             } else {
                 push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
                     sink,
                     text,
                     text_len,
-                    start,
-                    end,
+                    span.start,
+                    span.end,
                     col,
                     spell_errors,
                     &mut err_idx,
@@ -958,12 +1059,27 @@ fn fill_sections_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
                     soft_stroke,
                 );
             }
-            cursor = end;
+            cursor = span.end;
+        } else {
+            push_slow_span_with_spell::<IS_ASCII, FONT_KIND>(
+                sink,
+                text,
+                text_len,
+                span,
+                spell_errors,
+                colors,
+                plain_col,
+                &mut cursor,
+                &mut err_idx,
+                &mut next_err_start,
+                hard_stroke,
+                soft_stroke,
+            );
         }
     }
     if cursor < text_len {
         if text_len <= next_err_start {
-            sink.push(cursor, text_len, plain_col, Stroke::NONE);
+            sink.push_plain_non_empty(cursor, text_len, plain_col);
         } else {
             push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
                 sink,
@@ -985,7 +1101,7 @@ fn fill_sections_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_fill_sections<const IS_ASCII: bool, const FONT_KIND: u8>(
-    sections: &mut Vec<LayoutSection>,
+    cap: usize,
     text: &str,
     text_len: usize,
     spans: &[TokenSpan],
@@ -994,8 +1110,8 @@ fn dispatch_fill_sections<const IS_ASCII: bool, const FONT_KIND: u8>(
     font_id: &FontId,
     hard_stroke: Stroke,
     soft_stroke: Stroke,
-) {
-    let mut sink = SectionSink::<FONT_KIND>::new(sections, font_id);
+) -> Vec<LayoutSection> {
+    let mut sink = SectionSink::<FONT_KIND>::new(cap, font_id);
     if spell_errors.is_empty() {
         fill_sections_no_spell::<IS_ASCII, FONT_KIND>(&mut sink, text, text_len, spans, colors);
     } else {
@@ -1010,6 +1126,7 @@ fn dispatch_fill_sections<const IS_ASCII: bool, const FONT_KIND: u8>(
             soft_stroke,
         );
     }
+    sink.into_sections()
 }
 
 /// Builds an [`egui::text::LayoutJob`] from pre-tokenized ASS spans (fast single pass).
@@ -1044,7 +1161,7 @@ pub fn build_highlighted_layout_job_with_spell(
         .saturating_add(1);
     let mut job = LayoutJob {
         text: text.to_owned(),
-        sections: Vec::with_capacity(cap),
+        sections: Vec::new(),
         ..LayoutJob::default()
     };
     job.wrap.max_width = wrap_width;
@@ -1067,9 +1184,9 @@ pub fn build_highlighted_layout_job_with_spell(
     let soft_stroke = Stroke::new(1.0, rgba(palette.warning));
     let is_ascii = text.is_ascii();
 
-    match (is_ascii, &font_id.family) {
+    job.sections = match (is_ascii, &font_id.family) {
         (true, FontFamily::Monospace) => dispatch_fill_sections::<true, FONT_MONOSPACE>(
-            &mut job.sections,
+            cap,
             text,
             text_len,
             spans,
@@ -1080,7 +1197,7 @@ pub fn build_highlighted_layout_job_with_spell(
             soft_stroke,
         ),
         (true, FontFamily::Proportional) => dispatch_fill_sections::<true, FONT_PROPORTIONAL>(
-            &mut job.sections,
+            cap,
             text,
             text_len,
             spans,
@@ -1091,7 +1208,7 @@ pub fn build_highlighted_layout_job_with_spell(
             soft_stroke,
         ),
         (true, FontFamily::Name(_)) => dispatch_fill_sections::<true, FONT_NAMED>(
-            &mut job.sections,
+            cap,
             text,
             text_len,
             spans,
@@ -1102,7 +1219,7 @@ pub fn build_highlighted_layout_job_with_spell(
             soft_stroke,
         ),
         (false, FontFamily::Monospace) => dispatch_fill_sections::<false, FONT_MONOSPACE>(
-            &mut job.sections,
+            cap,
             text,
             text_len,
             spans,
@@ -1113,7 +1230,7 @@ pub fn build_highlighted_layout_job_with_spell(
             soft_stroke,
         ),
         (false, FontFamily::Proportional) => dispatch_fill_sections::<false, FONT_PROPORTIONAL>(
-            &mut job.sections,
+            cap,
             text,
             text_len,
             spans,
@@ -1124,7 +1241,7 @@ pub fn build_highlighted_layout_job_with_spell(
             soft_stroke,
         ),
         (false, FontFamily::Name(_)) => dispatch_fill_sections::<false, FONT_NAMED>(
-            &mut job.sections,
+            cap,
             text,
             text_len,
             spans,
@@ -1134,7 +1251,7 @@ pub fn build_highlighted_layout_job_with_spell(
             hard_stroke,
             soft_stroke,
         ),
-    }
+    };
     job
 }
 
