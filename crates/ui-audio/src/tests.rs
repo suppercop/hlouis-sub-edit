@@ -2184,7 +2184,7 @@ fn play_selection_rect_tracks_visible_toolbar_button_and_resets_when_clipped() {
     );
     out.textures_delta.clear();
     let rect = captured.expect("visible audio toolbar must record PlaySel rect");
-    let expected_side = (state.toolbar_height - 2.0).clamp(14.0, 28.0);
+    let expected_side = (state.toolbar_height - 5.0).clamp(14.0, 22.0);
     assert!((rect.width() - expected_side).abs() < 0.1);
     assert!((rect.height() - expected_side).abs() < 0.1);
 
@@ -3841,8 +3841,10 @@ fn gpu_spectrum_calibrates_quiet_and_loud_tiles_and_has_320_lru_capacity() {
     let plan = plan_gpu_tile_draws(&mut state, vis_range, sr, None).expect("gpu plan");
     assert!(!plan.draws.is_empty());
     assert!(
-        state.gpu_auto_db_ceil < -50.0,
-        "quiet -72 dB speech tile must calibrate ceiling well below -14 dB, got ({}, {})",
+        (-64.0..=-40.0).contains(&state.gpu_auto_db_floor)
+            && state.gpu_auto_db_ceil >= -22.0
+            && (state.gpu_auto_db_ceil - state.gpu_auto_db_floor) >= 40.0,
+        "quiet -72 dB tile must clamp anti-flare bounds properly, got ({}, {})",
         state.gpu_auto_db_floor,
         state.gpu_auto_db_ceil
     );
@@ -3957,6 +3959,7 @@ fn w14_6b_ui_179_frame_layout_key_tracks_markers_generation_against_aba() {
         play_cursor_ms: state.play_cursor_ms,
         video_marker: None,
         inactive_hash: hash_spans(&state.inactive_spans),
+        inactive_lines_mode: state.inactive_lines_mode,
         kara_hash: hash_i64_slice(&empty_kara),
         active_kara_syl: None,
         markers_gen: m1.generation(),
@@ -4082,7 +4085,7 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
     let cat = Catalog::for_locale(Locale::En);
     let markers = TimelineMarkerIndex::default();
     let mut state = AudioPanelState::new(60_000);
-    assert!((state.toolbar_height - 20.85).abs() < 1e-3);
+    assert!((state.toolbar_height - 24.0).abs() < 1e-3);
     assert_eq!(state.indexing_progress, None);
 
     let ctx = egui::Context::default();
@@ -4135,37 +4138,38 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
             .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(82, 148, 255))),
         "expected blue scrollbar thumb #5294FF in Light theme"
     );
-    let sweep_col = Color32::from_rgb(24, 92, 168);
+    let is_cyan_mesh = |s: &egui::epaint::Shape| {
+        matches!(
+            s,
+            egui::epaint::Shape::Mesh(m)
+                if m.vertices.len() >= 10
+                    && m.vertices.iter().any(|v| v.color.b() > 200 && v.color.g() >= 96)
+        )
+    };
     assert!(
-        !shapes_idle
-            .iter()
-            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sweep_col)),
-        "idle indexing_progress=None must not paint indexing sweep"
+        !shapes_idle.iter().any(is_cyan_mesh),
+        "idle indexing_progress=None must not paint indexing sweep mesh"
     );
     let play_r = state
         .play_selection_rect
         .expect("visible PlaySel button rect");
-    let expected_btn_side = (state.toolbar_height - 2.0).clamp(14.0, 28.0);
+    let expected_btn_side = (state.toolbar_height - 5.0).clamp(14.0, 22.0);
     assert!(
         (play_r.height() - expected_btn_side).abs() <= 0.5,
         "PlaySel button height {} must track toolbar_height ({expected_btn_side})",
         play_r.height()
     );
 
-    // Some(0.45) -> renders left-to-right progress fill + bright leading sweep edge.
+    // Some(0.45) -> renders vivid cyan/azure gradient shimmer egui::Mesh along scrollbar track.
     state.indexing_progress = Some(0.45);
     let shapes_prog = run_panel(&mut state);
     assert!(
-        shapes_prog
-            .iter()
-            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sweep_col)),
-        "indexing_progress=Some(0.45) must paint left-to-right progress fill"
+        shapes_prog.iter().any(is_cyan_mesh),
+        "indexing_progress=Some(0.45) must paint vivid cyan/azure shimmer egui::Mesh"
     );
     assert!(
-        shapes_prog
-            .iter()
-            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(176, 240, 255))),
-        "indexing_progress=Some(0.45) must paint bright leading-edge sweep"
+        ctx.has_requested_repaint(),
+        "indexing_progress=Some(_) must request repaint for shimmer wave"
     );
 }
 
@@ -4535,4 +4539,237 @@ fn b15_modal_backdrop_lost_pointer_up_clears_marker_drag() {
     ));
     assert!(state.dragging.is_none());
     assert!(state.active_snap_hint.is_none());
+}
+
+#[test]
+fn w16_gpu_spectrum_anti_flare_clamps_quiet_passages() {
+    let mut state = AudioPanelState::new(60_000);
+    state.use_gpu_spectrum = true;
+    state.spectrum_mode = true;
+    state.viewport.width_px = 256.0;
+    state.viewport.ms_per_px = 5.0;
+    let sr = 48_000u32;
+    state.gpu_sample_rate = sr;
+    let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+
+    // 1) Loud passage pulls ceiling up to ~-4 dBFS.
+    let loud_rg8 = vec![255u8; spectrum::GPU_TILE_COLS * spectrum::GPU_TILE_BINS * 2];
+    state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+        key: spectrum::GpuTileKey {
+            zoom_bucket: bucket,
+            tile_idx: 0,
+        },
+        revision: 0,
+        cols: spectrum::GPU_TILE_COLS,
+        bins: spectrum::GPU_TILE_BINS,
+        rg8: loud_rg8,
+    });
+    let vis = state.viewport.visible_range_ms();
+    let _ = plan_gpu_tile_draws(&mut state, vis, sr, None).expect("loud plan");
+    assert!(state.gpu_auto_db_ceil >= -5.0);
+    assert!((-64.0..=-40.0).contains(&state.gpu_auto_db_floor));
+    assert!(state.gpu_auto_db_ceil - state.gpu_auto_db_floor >= 40.0);
+
+    // 2) Scrolling into near-silent tiles decays ceiling gently and never collapses below -22 dBFS.
+    let quiet_rg8 = vec![4u8; spectrum::GPU_TILE_COLS * spectrum::GPU_TILE_BINS * 2];
+    for step in 0..20 {
+        state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+            key: spectrum::GpuTileKey {
+                zoom_bucket: bucket,
+                tile_idx: 0,
+            },
+            revision: 0,
+            cols: spectrum::GPU_TILE_COLS,
+            bins: spectrum::GPU_TILE_BINS,
+            rg8: quiet_rg8.clone(),
+        });
+        state.needs_spectrum_calibration = true;
+        let _ = plan_gpu_tile_draws(&mut state, vis, sr, None).expect("quiet plan");
+        if step == 0 {
+            assert!(
+                state.gpu_auto_db_ceil > -10.0,
+                "first silent frame must decay gently, got {}",
+                state.gpu_auto_db_ceil
+            );
+        }
+        assert!((-64.0..=-40.0).contains(&state.gpu_auto_db_floor));
+        assert!(state.gpu_auto_db_ceil >= -22.0);
+        assert!(state.gpu_auto_db_ceil - state.gpu_auto_db_floor >= 40.0);
+    }
+
+    // 3) invalidate_decoded_range only invalidates overlapping GPU tiles even when overlapping viewport.
+    let tile_ms = gpu_tile_ms(bucket, sr);
+    let far_tile = 5u32;
+    let far_key = spectrum::GpuTileKey {
+        zoom_bucket: bucket,
+        tile_idx: far_tile,
+    };
+    state.gpu_tile_lru.insert(spectrum::GpuSpectrumTile {
+        key: far_key,
+        revision: 0,
+        cols: spectrum::GPU_TILE_COLS,
+        bins: spectrum::GPU_TILE_BINS,
+        rg8: quiet_rg8,
+    });
+    #[allow(clippy::cast_possible_truncation)]
+    let overlap_end = (tile_ms * 0.5).round() as i64;
+    state.invalidate_decoded_range(0, overlap_end.max(10));
+    assert!(
+        !state.gpu_tile_lru.contains(spectrum::GpuTileKey {
+            zoom_bucket: bucket,
+            tile_idx: 0,
+        }),
+        "overlapping visible tile 0 must be invalidated"
+    );
+    assert!(
+        state.gpu_tile_lru.contains(far_key),
+        "non-overlapping GPU tile must be retained"
+    );
+}
+
+#[test]
+fn w16_audio_ruler_subsecond_tenths_no_duplicate_labels() {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let mut state = AudioPanelState::new(120_000);
+    // Zoom deep enough that `spec.major_ms < 1000` (sub-second ticks around 0:43.0 .. 0:43.8).
+    state.viewport.scroll_ms = 43_000.0;
+    state.viewport.target_scroll_ms = 43_000.0;
+    state.viewport.ms_per_px = 1.0;
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(Pos2::new(200.5, 64.0))],
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui,
+                    &mut state,
+                    &SineProvider,
+                    &markers,
+                    None,
+                    None,
+                    &pal,
+                    1,
+                    &cat,
+                );
+            });
+        },
+    );
+    out.textures_delta.clear();
+
+    // Check ruler height 16.8 (+5% from 16.0) -> total_canvas_h - wave_h - scrollbar_h == 16.8.
+    let mut all_shapes = Vec::new();
+    for cs in &out.shapes {
+        collect_all_shapes(&cs.shape, &mut all_shapes);
+    }
+    let rtex_id = state.ruler_texture.as_ref().expect("ruler texture").id();
+    let ruler_h = all_shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::epaint::Shape::Mesh(m) if m.texture_id == rtex_id && !m.vertices.is_empty() => {
+                let mut min_y = f32::INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for v in &m.vertices {
+                    min_y = min_y.min(v.pos.y);
+                    max_y = max_y.max(v.pos.y);
+                }
+                Some(max_y - min_y)
+            }
+            egui::epaint::Shape::Rect(r) if r.fill_texture_id() == rtex_id => Some(r.rect.height()),
+            _ => None,
+        })
+        .expect("ruler shape at height 16.8");
+    assert!((ruler_h - 16.8).abs() < 0.2);
+
+    let ruler_labels: Vec<String> = ui_theme::galley_check::text_galleys(&out.shapes)
+        .iter()
+        .filter(|g| {
+            let t = g.job.text.as_str();
+            t.contains(":43.") || t.starts_with("0:43")
+        })
+        .map(|g| g.job.text.clone())
+        .collect();
+    assert!(
+        ruler_labels.len() >= 3,
+        "expected multiple sub-second tenth ruler labels around 0:43, got {ruler_labels:?}"
+    );
+    let unique: std::collections::HashSet<&str> = ruler_labels.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        ruler_labels.len(),
+        "sub-second ruler must not emit duplicate labels: {ruler_labels:?}"
+    );
+    assert!(
+        ruler_labels.iter().all(|s| s.contains('.')),
+        "sub-second major ticks must format tenths (`.t`): {ruler_labels:?}"
+    );
+}
+
+#[test]
+fn w16_audio_bottom_toolbar_w14_dimensions() {
+    let mut state = AudioPanelState::new(60_000);
+    assert!((state.toolbar_height - 24.0).abs() < 1e-3);
+    assert!(!state.wheel_default_zoom);
+    assert!(!state.lock_scroll_on_cursor);
+    assert!(state.left_drag_moves_end);
+    assert_eq!(state.inactive_lines_mode, 1);
+    assert!(!state.include_commented_inactive);
+    assert!(state.draw_keyframes_dialogue);
+    assert!(state.draw_keyframes_karaoke);
+    assert!(state.draw_cursor_time);
+    assert!(state.draw_video_position);
+
+    state.set_spectrum_scheme_idx(2);
+    assert_eq!(state.spectrum_scheme, SpectrumColorScheme::Perceptual);
+    state.set_spectrum_scheme_idx(3);
+    assert_eq!(state.spectrum_scheme, SpectrumColorScheme::ThemePalette);
+    state.set_spectrum_scheme_idx(0);
+    assert_eq!(state.spectrum_scheme, SpectrumColorScheme::IcyBlue);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0))),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui,
+                    &mut state,
+                    &SineProvider,
+                    &markers,
+                    None,
+                    None,
+                    &pal,
+                    1,
+                    &cat,
+                );
+            });
+        },
+    );
+    out.textures_delta.clear();
+    let play_r = state
+        .play_selection_rect
+        .expect("PlaySel toolbar button must be visible");
+    assert!(
+        (play_r.width() - 19.0).abs() < 0.2 && (play_r.height() - 19.0).abs() < 0.2,
+        "expected W14 19x19 toolbar button inside 24.0 toolbar, got {play_r:?}"
+    );
 }

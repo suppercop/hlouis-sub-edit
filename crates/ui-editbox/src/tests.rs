@@ -2389,3 +2389,329 @@ fn b20_time_mode_focus_baseline_and_11_char_widget_edit() {
     harness.run();
     assert_eq!(shared.borrow().1.start_buf, "00:00:00.00");
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+fn w16_editbox_square_numeric_boxes_and_max_chars_tint() {
+    fn collect_shapes(s: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+        if let egui::epaint::Shape::Vec(v) = s {
+            for c in v {
+                collect_shapes(c, out);
+            }
+        } else {
+            out.push(s.clone());
+        }
+    }
+    let mut ev = AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Hello");
+    ev.set_layer(2);
+    ev.set_margin_l(5);
+    ev.set_margin_r(6);
+    ev.set_margin_v(7);
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().push_event(ev);
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    assert_eq!(state.max_chars_per_line, 40);
+    assert!(state.enable_call_tips);
+    assert!(state.overwrite_time_boxes);
+    assert!(state.enable_syntax_highlighting);
+    assert!(state.ignore_whitespace);
+    assert!(state.ignore_punctuation);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    ctx.enable_accesskit();
+
+    let run_once = |doc: &mut DocumentController, st: &mut EditBoxState| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(1024.0, 260.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_edit_box(ui, doc, st, None, &pal, &cat);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+
+    // 1) Normal <= 40 chars and <= 2 digit numeric boxes -> exact square `bar_row_height x bar_row_height`.
+    let out1 = run_once(&mut doc, &mut state);
+    let upd1 = out1
+        .platform_output
+        .accesskit_update
+        .expect("accesskit update");
+    let find_bounds = |upd: &egui::accesskit::TreeUpdate, label: &str| -> egui::Rect {
+        let b = upd
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .expect(label);
+        egui::Rect::from_min_max(
+            Pos2::new(b.x0 as f32, b.y0 as f32),
+            Pos2::new(b.x1 as f32, b.y1 as f32),
+        )
+    };
+    let side = state.bar_row_height;
+    for lbl in [
+        "Layer",
+        "Left margin",
+        "Right margin",
+        "Vertical margin",
+        "Maximum line length",
+    ] {
+        let r = find_bounds(&upd1, lbl);
+        assert!(
+            (r.width() - side).abs() < 0.5 && (r.height() - side).abs() < 0.5,
+            "{lbl} must be exact square {side}x{side}, got {r:?}"
+        );
+    }
+
+    // Subtitle text editor uses custom EDIT_BOX_FONT_FAMILY_NAME when registered.
+    let galleys = ui_theme::galley_check::text_galleys(&out1.shapes);
+    let txt_gal = galleys
+        .iter()
+        .find(|g| g.job.text == "Hello")
+        .expect("subtitle text galley");
+    assert!(
+        txt_gal.job.sections.iter().all(|s| matches!(
+            &s.format.font_id.family,
+            FontFamily::Name(n) if n.as_ref() == ui_theme::EDIT_BOX_FONT_FAMILY_NAME
+        )),
+        "EditBox text editor must use EDIT_BOX_FONT_FAMILY_NAME"
+    );
+
+    // 2) >= 3 digits expands width smoothly, and > max_chars_per_line (40) tints counter box with theme warning.
+    commit_field_for_selection(&mut doc, 0, "wide margin", |ev| {
+        ev.set_margin_l(120);
+        ev.set_text("A".repeat(45));
+    });
+    state.sync_active_line(&doc, None);
+    let out2 = run_once(&mut doc, &mut state);
+    let upd2 = out2
+        .platform_output
+        .accesskit_update
+        .expect("accesskit update 2");
+    let ml_r = find_bounds(&upd2, "Left margin");
+    assert!(
+        ml_r.width() > side + 2.0 && (ml_r.height() - side).abs() < 0.5,
+        "3-digit Left margin must expand width while keeping height={side}: {ml_r:?}"
+    );
+    let max_len_r = find_bounds(&upd2, "Maximum line length");
+    let warn_col = rgba(pal.warning);
+    let mut shapes2 = Vec::new();
+    for cs in &out2.shapes {
+        collect_shapes(&cs.shape, &mut shapes2);
+    }
+    assert!(
+        shapes2.iter().any(|s| matches!(
+            s,
+            egui::epaint::Shape::Rect(r)
+                if (r.rect.center() - max_len_r.center()).length() < 1.0
+                    && r.stroke.color == warn_col
+        )),
+        "exceeding max_chars_per_line must paint warning border/tint around Row 1 counter"
+    );
+}
+
+#[test]
+fn w16_editbox_call_tip_lookup_for_ass_tags() {
+    let required_tags = [
+        "pos", "move", "org", "fad", "fade", "t", "clip", "iclip", "blur", "be", "bord", "xbord",
+        "ybord", "shad", "xshad", "yshad", "fn", "fs", "fscx", "fscy", "fsp", "frz", "frx", "fry",
+        "fax", "fay", "an", "a", "c", "1c", "2c", "3c", "4c", "alpha", "1a", "2a", "3a", "4a", "k",
+        "kf", "ko", "K", "r", "p", "pbo", "q", "b", "i", "u", "s",
+    ];
+    for tag in required_tags {
+        let sample = match tag {
+            "fn" => r"{\fnArial}",
+            "r" => r"{\rDefault}",
+            _ => &format!(r"{{\{tag}1}}"),
+        };
+        let tip = lookup_ass_call_tip(sample, sample.len() - 1)
+            .unwrap_or_else(|| panic!("missing call tip for ASS tag \\{tag} in {sample}"));
+        assert!(!tip.0.is_empty() && !tip.1.is_empty());
+    }
+
+    // Outside `{...}` returns None; nested `\t(0,500,\fscx120)` differentiates outer `\t` vs inner `\fscx`.
+    let nested = r"{\t(0,500,\fscx120)}Hello";
+    assert!(lookup_ass_call_tip(nested, nested.len()).is_none());
+    let t_caret = r"{\t(0,50".len();
+    assert!(
+        lookup_ass_call_tip(nested, t_caret)
+            .expect("t tip")
+            .0
+            .starts_with(r"\t(")
+    );
+    let fscx_caret = r"{\t(0,500,\fscx12".len();
+    assert!(
+        lookup_ass_call_tip(nested, fscx_caret)
+            .expect("fscx tip")
+            .0
+            .starts_with(r"\fscx")
+    );
+    // Partial prefix `\bl` must not falsely trigger `\b`.
+    assert!(lookup_ass_call_tip(r"{\bl}", 4).is_none());
+
+    // Render focused EditBox inside `{\pos(100,200)}` -> tooltip paints without stealing focus.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            r"{\pos(100,200)}Hi",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let ctx = egui::Context::default();
+    ctx.set_fonts(fonts);
+    let mut run_focus = |st: &mut EditBoxState| {
+        st.last_cursor_byte = 6; // inside \pos(
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(800.0, 240.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let edit_id = ui.make_persistent_id(("edit_box", 0u8, 0usize));
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                    let _ = show_edit_box(ui, &mut doc, st, None, &pal, &cat);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let _ = run_focus(&mut state);
+    set_focused_ccursor(&ctx, 6);
+    let _ = run_focus(&mut state);
+    let out_tip = run_focus(&mut state);
+    assert!(state.text_has_focus, "call-tip must never steal focus");
+    let galleys = ui_theme::galley_check::text_galleys(&out_tip.shapes);
+    let texts: Vec<&str> = galleys.iter().map(|g| g.job.text.as_str()).collect();
+    assert_eq!(
+        state.last_cursor_byte, 6,
+        "cursor byte mismatch; texts={texts:?}"
+    );
+    assert!(
+        galleys.iter().any(|g| g.job.text.contains(r"\pos(x,y)")),
+        "expected \\pos(x,y) call-tip tooltip when focused inside {{\\pos}}, got texts={texts:?}"
+    );
+
+    state.enable_call_tips = false;
+    let out_no_tip = run_focus(&mut state);
+    let galleys2 = ui_theme::galley_check::text_galleys(&out_no_tip.shapes);
+    assert!(
+        !galleys2.iter().any(|g| g.job.text == r"\pos(x,y)"),
+        "enable_call_tips=false must hide call-tip tooltip"
+    );
+}
+
+#[test]
+fn w16_editbox_char_count_ignore_whitespace_and_punctuation() {
+    let text = r"{\an8}Hello, world!\Nhappy\hday?";
+    // line1 visible: "Hello, world!" (13 total, 12 non-ws, 11 non-punct, 10 letters)
+    // line2 visible: "happy\hday?"   (10 with \h, 9 without \h, 9/8 without `?`)
+    assert_eq!(
+        count_visible_chars_and_cps_with_options(text, 100, true, true),
+        (10, 18)
+    );
+    assert_eq!(
+        count_visible_chars_and_cps_with_options(text, 100, false, true),
+        (11, 18)
+    );
+    assert_eq!(
+        count_visible_chars_and_cps_with_options(text, 100, true, false),
+        (12, 21)
+    );
+    assert_eq!(
+        count_visible_chars_and_cps_with_options(text, 100, false, false),
+        (13, 21)
+    );
+
+    // Check `enable_syntax_highlighting = false` drops tag syntax color while keeping spellcheck underlines.
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(200),
+            r"{\i1}wrld",
+        ));
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0]);
+    let mut state = EditBoxState {
+        enable_syntax_highlighting: false,
+        spell_errors: vec![SpellErrorInfo {
+            start: 5,
+            end: 9,
+            word: "wrld".to_owned(),
+            suggestions: vec![],
+            soft: false,
+        }],
+        spell_errors_key: Some((0, spell_text_hash(r"{\i1}wrld"))),
+        ..Default::default()
+    };
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(800.0, 240.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+            });
+        },
+    );
+    out.textures_delta.clear();
+    let txt_gal = ui_theme::galley_check::text_galleys(&out.shapes)
+        .into_iter()
+        .find(|g| g.job.text == r"{\i1}wrld")
+        .expect("plain editbox galley");
+    assert!(
+        txt_gal
+            .job
+            .sections
+            .iter()
+            .all(|s| s.format.color == rgba(pal.syntax_plain)),
+        "enable_syntax_highlighting=false must render uniform plain text color"
+    );
+    assert!(
+        txt_gal
+            .job
+            .sections
+            .iter()
+            .any(|s| s.format.underline != Stroke::NONE),
+        "enable_syntax_highlighting=false must still retain spellcheck underlines"
+    );
+}

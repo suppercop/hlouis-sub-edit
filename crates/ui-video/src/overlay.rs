@@ -2167,6 +2167,7 @@ pub(crate) fn paint_visual_overlay_impl(
     state: &mut VideoPanelState,
     palette: &Palette,
     pixels_per_point: f32,
+    draw_tools: bool,
 ) {
     if !video_rect.is_finite() || video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
         return;
@@ -2187,6 +2188,9 @@ pub(crate) fn paint_visual_overlay_impl(
     paint_script_guides(painter, video_rect, state, palette, inv_ppp);
     if state.tracker_overlay.is_some() {
         paint_tracker_quad_overlay(painter, video_rect, state, palette, inv_ppp);
+    }
+    if !draw_tools {
+        return;
     }
 
     match state.active_tool {

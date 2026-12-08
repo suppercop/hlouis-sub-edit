@@ -382,6 +382,8 @@ pub enum GridAction {
         active: Option<usize>,
     },
     Command(&'static str),
+    /// Insert a new subtitle line with smart timing immediately after the active/clicked row.
+    InsertAfterSmart,
     FoldChanged,
     SetStyleClassOverride {
         row: usize,
@@ -532,6 +534,7 @@ impl GridSpell {
 
 /// Persistent UI state + reusable scratch buffers for the virtualised subtitle grid.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SubtitleGridState {
     pub model: GridModel,
     pub display_cfg: GridDisplayConfig,
@@ -546,6 +549,14 @@ pub struct SubtitleGridState {
     pub cps_warn_threshold: u32,
     pub cps_error_threshold: u32,
     pub scroll_to_active_requested: bool,
+    /// When `true` (default), highlight rows visible at the current video frame.
+    pub highlight_visible_subtitles: bool,
+    /// When `true` (default), offer `"Insert (smart timing)"` in the grid context menu.
+    pub smart_timing_enabled: bool,
+    /// Set to `true` when the user toggles a column checkbox in the grid header context menu.
+    pub col_visibility_changed_by_user: bool,
+    grid_font_family: egui::FontFamily,
+    custom_font_avail_cache: Option<(u64, bool)>,
     /// When `true` and the active palette is light, apply classic Aegisub 3.2.2 grid colours
     /// (light-blue header, light-green `#` column, white rows, Aegisub blue selection).
     pub classic_light_colors: bool,
@@ -646,9 +657,14 @@ impl Default for SubtitleGridState {
                 38.0,  // MarginV (shown by default)
                 480.0, // Text (fills remaining)
             ],
-            cps_warn_threshold: 17,
-            cps_error_threshold: 18,
+            cps_warn_threshold: 16,
+            cps_error_threshold: 25,
             scroll_to_active_requested: false,
+            highlight_visible_subtitles: true,
+            smart_timing_enabled: true,
+            col_visibility_changed_by_user: false,
+            grid_font_family: egui::FontFamily::Name(Arc::from(ui_theme::GRID_FONT_FAMILY_NAME)),
+            custom_font_avail_cache: None,
             classic_light_colors: true,
             header_bg_override: None,
             line_num_bg_override: None,
@@ -1439,13 +1455,17 @@ impl SubtitleGridState {
     const fn is_non_default_col_populated(mask: u8, col: GridColumn) -> bool {
         match col {
             GridColumn::Layer => mask & (1 << 0) != 0,
+            GridColumn::Effect => mask & (1 << 1) != 0,
+            GridColumn::MarginL => mask & (1 << 2) != 0,
+            GridColumn::MarginR => mask & (1 << 3) != 0,
+            GridColumn::MarginV => mask & (1 << 4) != 0,
             GridColumn::Actor => mask & (1 << 5) != 0,
             _ => true,
         }
     }
 
-    /// Returns `true` when `col` is enabled in column preferences AND (for `Layer`/`Actor`)
-    /// not auto-hidden for being empty/default across the entire file.
+    /// Returns `true` when `col` is enabled in column preferences AND (for auto-hidden
+    /// non-default columns: `Layer`, `Actor`, `Effect`, `MarginL/R/V`) populated in the file.
     #[must_use]
     pub const fn is_column_shown(&self, col: GridColumn) -> bool {
         Self::is_column_visible(&self.model.columns, col)

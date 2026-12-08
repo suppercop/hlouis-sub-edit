@@ -63,10 +63,10 @@ fn virtualised_grid_renders_with_kittest_and_default_hidden_columns() {
     assert!(state.model.columns.cps);
     assert!(!state.is_column_shown(GridColumn::Actor));
     assert!(!state.is_column_shown(GridColumn::Layer));
-    assert!(state.is_column_shown(GridColumn::Effect));
-    assert!(state.is_column_shown(GridColumn::MarginL));
-    assert!(state.is_column_shown(GridColumn::MarginR));
-    assert!(state.is_column_shown(GridColumn::MarginV));
+    assert!(!state.is_column_shown(GridColumn::Effect));
+    assert!(!state.is_column_shown(GridColumn::MarginL));
+    assert!(!state.is_column_shown(GridColumn::MarginR));
+    assert!(!state.is_column_shown(GridColumn::MarginV));
 
     let pal = theme::palette(ThemeSpec::Light);
     let cat = Catalog::for_locale(Locale::En);
@@ -1564,13 +1564,13 @@ fn all_column_headers_are_left_aligned_at_hx_plus_4() {
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 320.0));
     let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
 
-    let mut header_positions: Vec<(String, f32)> = Vec::new();
+    let mut header_positions: Vec<(String, f32, f32)> = Vec::new();
     let header_max_y = 8.0 + state.row_height;
     let mut stack: Vec<&Shape> = out.shapes.iter().map(|cs| &cs.shape).collect();
     while let Some(s) = stack.pop() {
         match s {
             Shape::Text(ts) if ts.pos.y < header_max_y => {
-                header_positions.push((ts.galley.job.text.clone(), ts.pos.x));
+                header_positions.push((ts.galley.job.text.clone(), ts.pos.x, ts.galley.size().x));
             }
             Shape::Vec(v) => stack.extend(v.iter()),
             _ => {}
@@ -1582,22 +1582,31 @@ fn all_column_headers_are_left_aligned_at_hx_plus_4() {
     assert!(n >= 5, "expected multiple visible columns");
 
     let header_left = 8.0; // CentralPanel inner margin
-    for &(col, _, x_rel, _col_w) in &vis[..n] {
+    for &(col, _, x_rel, col_w) in &vis[..n] {
         let lbl = cat
             .get(SubtitleGridState::column_header_key(col))
             .unwrap_or("Second");
-        let found_x = header_positions
+        let (found_x, found_w) = header_positions
             .iter()
-            .find(|(txt, _)| txt == lbl)
+            .find(|(txt, _, _)| txt == lbl)
             .map_or_else(
                 || panic!("missing header text for column {col:?} ({lbl:?})"),
-                |(_, x)| *x,
+                |(_, x, w)| (*x, *w),
             );
-        let expected_x = header_left + x_rel + 4.0;
-        assert!(
-            (found_x - expected_x).abs() < 0.1,
-            "column {col:?} ({lbl}) header not left-aligned: got x={found_x}, expected hx+4={expected_x}"
-        );
+        if matches!(col, GridColumn::Start | GridColumn::End) {
+            let center_x = found_x + found_w * 0.5;
+            let expected_cx = header_left + x_rel + col_w * 0.5;
+            assert!(
+                (center_x - expected_cx).abs() < 1.5,
+                "column {col:?} ({lbl}) header not centered: got cx={center_x}, expected {expected_cx}"
+            );
+        } else {
+            let expected_x = header_left + x_rel + 4.0;
+            assert!(
+                (found_x - expected_x).abs() < 0.1,
+                "column {col:?} ({lbl}) header not left-aligned: got x={found_x}, expected hx+4={expected_x}"
+            );
+        }
     }
 }
 
@@ -1737,10 +1746,10 @@ fn typing_and_clearing_actor_or_effect_immediately_auto_hides_columns() {
     state.sync_from_script(&script);
     assert!(!state.is_column_shown(GridColumn::Actor));
     assert!(!state.is_column_shown(GridColumn::Layer));
-    assert!(state.is_column_shown(GridColumn::Effect));
-    assert!(state.is_column_shown(GridColumn::MarginL));
-    assert!(state.is_column_shown(GridColumn::MarginR));
-    assert!(state.is_column_shown(GridColumn::MarginV));
+    assert!(!state.is_column_shown(GridColumn::Effect));
+    assert!(!state.is_column_shown(GridColumn::MarginL));
+    assert!(!state.is_column_shown(GridColumn::MarginR));
+    assert!(!state.is_column_shown(GridColumn::MarginV));
 
     // Type Actor on row 0 -> Actor appears immediately; Layer stays auto-hidden.
     let mut ev0 = script.events().next().expect("ev0").clone();
@@ -1772,20 +1781,23 @@ fn typing_and_clearing_actor_or_effect_immediately_auto_hides_columns() {
     assert!(!state.is_column_shown(GridColumn::Actor));
     assert!(state.is_column_shown(GridColumn::Layer));
 
-    // Clear Effect / Layer / MarginL on row 1: Layer auto-hides while Effect & MarginL stay shown
-    // by default unless explicitly disabled in ColumnVisibility.
+    // Clear Effect / Layer / MarginL on row 1: Layer, Effect, and MarginL all auto-hide immediately
+    // while keeping their ColumnVisibility preference enabled.
     ev1.set_effect(String::new());
     ev1.set_layer(0);
     ev1.set_margin_l(0);
     state.sync_row(1, &ev1);
     assert!(!state.is_column_shown(GridColumn::Layer));
-    assert!(state.is_column_shown(GridColumn::Effect));
-    assert!(state.is_column_shown(GridColumn::MarginL));
-
-    state.model.columns.effect = false;
-    state.model.columns.margin_l = false;
     assert!(!state.is_column_shown(GridColumn::Effect));
     assert!(!state.is_column_shown(GridColumn::MarginL));
+    assert!(state.model.columns.effect);
+    assert!(state.model.columns.margin_l);
+
+    ev1.set_effect("fx".to_owned());
+    state.sync_row(1, &ev1);
+    assert!(state.is_column_shown(GridColumn::Effect));
+    state.model.columns.effect = false;
+    assert!(!state.is_column_shown(GridColumn::Effect));
 }
 
 #[test]
@@ -2672,4 +2684,323 @@ fn w14_6b_ui_70_sync_times_from_script_refreshes_line_class_under_active_filter(
         !state.model.is_line_class_dirty(),
         "sync_times_from_script must clear dirty LineClassIndex immediately when LineFilter != All"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w16_grid_auto_columns_actor_default_and_effect_margins() {
+    let vis = grid_model::ColumnVisibility::default();
+    assert!(vis.actor);
+    assert!(vis.effect && vis.margin_l && vis.margin_r && vis.margin_v);
+
+    let mut script = sample_script(2);
+    let mut state = SubtitleGridState::default();
+    assert_eq!(state.cps_warn_threshold, 16);
+    assert_eq!(state.cps_error_threshold, 25);
+    assert!(state.highlight_visible_subtitles);
+    assert!(state.smart_timing_enabled);
+    assert!(!state.col_visibility_changed_by_user);
+
+    state.sync_from_script(&script);
+    assert!(!state.is_column_shown(GridColumn::Actor));
+    assert!(!state.is_column_shown(GridColumn::Effect));
+    assert!(!state.is_column_shown(GridColumn::MarginL));
+    assert!(!state.is_column_shown(GridColumn::MarginR));
+    assert!(!state.is_column_shown(GridColumn::MarginV));
+
+    let ev0 = script
+        .ensure_events_section_mut()
+        .get_event_mut(0)
+        .expect("ev0");
+    ev0.set_name("Host".to_owned());
+    ev0.set_effect("scroll".to_owned());
+    ev0.set_margin_r(12);
+    ev0.set_margin_v(8);
+    let ev0_clone = ev0.clone();
+    state.sync_row(0, &ev0_clone);
+    assert!(state.is_column_shown(GridColumn::Actor));
+    assert!(state.is_column_shown(GridColumn::Effect));
+    assert!(state.is_column_shown(GridColumn::MarginR));
+    assert!(state.is_column_shown(GridColumn::MarginV));
+    assert!(!state.is_column_shown(GridColumn::MarginL));
+
+    // User toggling header context menu column sets `col_visibility_changed_by_user`.
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 320.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let hdr_pos = Pos2::new(80.0, 8.0 + state.row_height * 0.5);
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(hdr_pos),
+            egui::Event::PointerButton {
+                pos: hdr_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: hdr_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let (out_menu, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let menu_top = 8.0 + state.row_height;
+    let find_text_rect = |shapes: &[egui::epaint::ClippedShape], label: &str| -> Option<Rect> {
+        fn walk(shape: &Shape, label: &str, min_y: f32) -> Option<Rect> {
+            match shape {
+                Shape::Text(ts) if ts.galley.job.text == label && ts.pos.y > min_y => {
+                    Some(Rect::from_min_size(ts.pos, ts.galley.size()))
+                }
+                Shape::Vec(v) => v.iter().find_map(|s| walk(s, label, min_y)),
+                _ => None,
+            }
+        }
+        shapes
+            .iter()
+            .find_map(|cs| walk(&cs.shape, label, menu_top))
+    };
+    let actor_cb = find_text_rect(&out_menu.shapes, "Actor")
+        .expect("Actor checkbox in header context menu")
+        .center();
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(actor_cb),
+            egui::Event::PointerButton {
+                pos: actor_cb,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: actor_cb,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert!(
+        state.col_visibility_changed_by_user,
+        "header context menu toggle must set col_visibility_changed_by_user"
+    );
+    assert!(!state.model.columns.actor);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn w16_grid_start_end_centered() {
+    fn walk_text_rects(shape: &Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            Shape::Text(ts) => {
+                out.push((
+                    ts.galley.job.text.clone(),
+                    Rect::from_min_size(ts.pos, ts.galley.size()),
+                ));
+            }
+            Shape::Vec(v) => {
+                for s in v {
+                    walk_text_rects(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut script = sample_script(2);
+    script
+        .ensure_events_section_mut()
+        .get_event_mut(0)
+        .expect("ev0")
+        .set_start(AssTime::from_cs(123));
+    script
+        .ensure_events_section_mut()
+        .get_event_mut(0)
+        .expect("ev0")
+        .set_end(AssTime::from_cs(456));
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 300.0));
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let ln_w = state.column_widths[SubtitleGridState::column_index(GridColumn::LineNumber)];
+    let start_w = state.column_widths[SubtitleGridState::column_index(GridColumn::Start)];
+    let end_w = state.column_widths[SubtitleGridState::column_index(GridColumn::End)];
+    let start_left = 8.0 + ln_w;
+    let start_center_x = start_left + start_w * 0.5;
+    let end_left = start_left + start_w;
+    let end_center_x = end_left + end_w * 0.5;
+
+    let mut text_rects = Vec::new();
+    for cs in &out.shapes {
+        walk_text_rects(&cs.shape, &mut text_rects);
+    }
+    let start_hdr = text_rects
+        .iter()
+        .find(|(t, _)| t == "Start")
+        .expect("Start header");
+    let start_hdr_cx = start_hdr.1.center().x;
+    assert!(
+        (start_hdr_cx - start_center_x).abs() < 2.0,
+        "Start header center {start_hdr_cx} must match column center {start_center_x}"
+    );
+    let end_hdr = text_rects
+        .iter()
+        .find(|(t, _)| t == "End")
+        .expect("End header");
+    let end_hdr_cx = end_hdr.1.center().x;
+    assert!(
+        (end_hdr_cx - end_center_x).abs() < 2.0,
+        "End header center {end_hdr_cx} must match column center {end_center_x}"
+    );
+
+    // Verify grid uses hlouis_grid custom font family when loaded.
+    let galleys = ui_theme::galley_check::text_galleys(&out.shapes);
+    let start_hdr_gal = galleys
+        .iter()
+        .find(|g| g.job.text == "Start")
+        .expect("Start header galley");
+    assert!(
+        start_hdr_gal.job.sections.iter().all(|s| matches!(
+            &s.format.font_id.family,
+            egui::FontFamily::Name(n) if n.as_ref() == ui_theme::GRID_FONT_FAMILY_NAME
+        )),
+        "grid galleys must use custom GRID_FONT_FAMILY_NAME"
+    );
+
+    // Check row 0 Start time cell glyphs span symmetrically around start_center_x (H-centered).
+    let header_bot = 8.0 + state.row_height;
+    let row0_start_glyphs: Vec<(f32, f32)> = text_rects
+        .iter()
+        .filter(|(_, r)| {
+            r.top() >= header_bot
+                && r.top() < header_bot + state.row_height
+                && r.left() >= start_left
+                && r.left() < end_left
+        })
+        .map(|(_, r)| (r.left(), r.right()))
+        .collect();
+    let min_x = row0_start_glyphs
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min);
+    let max_x = row0_start_glyphs
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let cell_cx = f32::midpoint(min_x, max_x);
+    assert!(
+        (cell_cx - start_center_x).abs() < 2.5,
+        "Start cell center {cell_cx} must match column center {start_center_x}"
+    );
+}
+
+#[test]
+fn w16_grid_smart_insert_context_menu_action() {
+    let script = sample_script(3);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 320.0));
+    let _ = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+
+    let row0_pos = Pos2::new(200.0, 8.0 + state.row_height * 1.5);
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(row0_pos),
+            egui::Event::PointerButton {
+                pos: row0_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: row0_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let (out_menu, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let smart_lbl = cat
+        .get("grid-ctx-insert-smart")
+        .unwrap_or("Insert (smart timing)");
+    let find_menu_btn = |shapes: &[egui::epaint::ClippedShape], label: &str| -> Option<Pos2> {
+        fn walk(shape: &Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(ts) if ts.galley.job.text == label => {
+                    Some(ts.pos + ts.galley.size() * 0.5)
+                }
+                Shape::Vec(v) => v.iter().find_map(|s| walk(s, label)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|cs| walk(&cs.shape, label))
+    };
+    let smart_btn = find_menu_btn(&out_menu.shapes, smart_lbl)
+        .expect("Insert (smart timing) item must render in row context menu");
+
+    let (_, act) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(smart_btn),
+            egui::Event::PointerButton {
+                pos: smart_btn,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: smart_btn,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    assert_eq!(act, Some(GridAction::InsertAfterSmart));
 }

@@ -70,7 +70,7 @@ impl Default for ColumnVisibility {
             end: true,
             cps: true,
             style: true,
-            actor: false,
+            actor: true,
             effect: true,
             margin_l: true,
             margin_r: true,
@@ -2055,15 +2055,17 @@ mod tests {
     fn column_visibility_defaults_show_effect_and_margins() {
         let vis = ColumnVisibility::default();
         assert!(vis.line_number && vis.layer && vis.start && vis.end && vis.cps && vis.style);
-        assert!(vis.effect && vis.margin_l && vis.margin_r && vis.margin_v && vis.text);
-        assert!(!vis.actor && !vis.second);
+        assert!(
+            vis.actor && vis.effect && vis.margin_l && vis.margin_r && vis.margin_v && vis.text
+        );
+        assert!(!vis.second);
     }
 
     #[test]
     fn selection_semantics_overlap_and_visible_rows() {
         let mut grid = GridModel::new();
         assert!(
-            !grid.columns.actor
+            grid.columns.actor
                 && grid.columns.effect
                 && grid.columns.margin_l
                 && grid.columns.margin_r

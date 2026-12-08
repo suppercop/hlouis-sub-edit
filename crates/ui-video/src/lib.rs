@@ -9,7 +9,7 @@
 //! - Dense seek bar with keyframe tick marks and a crisp small slider thumb.
 //! - Classic Aegisub playback row: Play, Play line (`[▶]`), Pause/Stop, `AUTO` scroll toggle,
 //!   compact time/frame box (`0:05:13.897 - 7526`), offset box (`+3607ms; -23ms`), playback-speed
-//!   combo (`0.25x`..`4x`, default `1x`), and Zoom combo (`Fit`, `12.5%`..`800%`).
+//!   combo (`0.25x`..`4x`, default `1x`), and Zoom combo (`Fit`, `25%`..`100%`).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -38,7 +38,7 @@ pub use visual_tools::vector_clip::{VectorClipMode, VectorClipPath};
 
 const ZOOM_PRESETS_TENTHS: &[u16] = AEGISUB_ZOOM_TENTHS;
 
-/// Returns all fixed zoom preset percentages in tenths of a percent (`12.5%` .. `800%`).
+/// Returns all fixed zoom preset percentages in tenths of a percent (`25%` .. `100%`).
 #[must_use]
 pub const fn zoom_presets_tenths() -> &'static [u16] {
     ZOOM_PRESETS_TENTHS
@@ -384,7 +384,7 @@ pub struct VideoPanelState {
     /// When `ZoomMode::Fit`, scales video proportionally to fill the panel canvas; when
     /// `ZoomMode::Fixed`, uses [`Self::zoom_tenths`] directly.
     pub zoom_mode: ZoomMode,
-    /// Zoom percentage × 10 (e.g. `125` = `12.5%`, `375` = `37.5%`, `1000` = `100%`).
+    /// Zoom percentage × 10 (e.g. `250` = `25%`, `375` = `37.5%`, `1000` = `100%`).
     pub zoom_tenths: u16,
     /// Preview is displaying an approximate frame while its source is being indexed or sought.
     pub frame_accuracy: FrameAccuracy,
@@ -435,6 +435,10 @@ pub struct VideoPanelState {
     pub left_toolbar_width: f32,
     /// Optional video indexing progress in `0.0..=1.0` (`None` when idle or complete).
     pub indexing_progress: Option<f32>,
+    /// Show in-canvas visual typesetting handles only while hovering canvas/toolbar or dragging.
+    pub visual_tools_on_hover_only: bool,
+    /// Show keyframe tick marks along the video seek slider.
+    pub show_keyframes_slider: bool,
 }
 
 impl Default for VideoPanelState {
@@ -506,12 +510,16 @@ impl VideoPanelState {
         self.draw_size_for_tenths(self.zoom_tenths)
     }
 
-    /// Logical `(width, height)` of the video picture at an explicit `tenths` zoom (`125..=1000`).
+    /// Logical `(width, height)` of the video picture at an explicit `tenths` zoom (`250..=1000`).
     #[must_use]
     pub fn draw_size_for_tenths(&self, tenths: u16) -> (f32, f32) {
         let (_vw, vh) = self.display_video_dims();
         let video_aspect = self.effective_display_aspect().max(0.01);
-        let scale = (f32::from(tenths.clamp(125, 1000)) / 1000.0).clamp(0.125, 1.0);
+        let clamped = tenths.clamp(
+            video_geometry::MIN_ZOOM_TENTHS,
+            video_geometry::MAX_ZOOM_TENTHS,
+        );
+        let scale = (f32::from(clamped) / 1000.0).clamp(0.25, 1.0);
         match self.display.rotation {
             Rotation::Deg0 | Rotation::Deg180 => (vh * scale * video_aspect, vh * scale),
             Rotation::Deg90 | Rotation::Deg270 => (vh * scale, (vh / video_aspect) * scale),
@@ -626,6 +634,8 @@ impl VideoPanelState {
             tracker_drag_last_video: None,
             left_toolbar_width: 20.85,
             indexing_progress: None,
+            visual_tools_on_hover_only: true,
+            show_keyframes_slider: true,
         }
     }
 
@@ -1381,12 +1391,92 @@ pub fn paint_visual_overlay(
     palette: &Palette,
     pixels_per_point: f32,
 ) {
-    overlay::paint_visual_overlay_impl(painter, video_rect, state, palette, pixels_per_point);
+    overlay::paint_visual_overlay_impl(painter, video_rect, state, palette, pixels_per_point, true);
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[inline]
+fn lerp_channel_u8(a: u8, b: u8, t: f32) -> u8 {
+    let v = f32::from(a) + (f32::from(b) - f32::from(a)) * t.clamp(0.0, 1.0);
+    v.round().clamp(0.0, 255.0) as u8
+}
+
+fn paint_indexing_shimmer_mesh(painter: &egui::Painter, rect: Rect, time_sec: f64) {
+    const SEGMENTS: usize = 12;
+    if !rect.is_finite() || rect.width() <= 0.5 || rect.height() <= 0.5 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve((SEGMENTS + 1) * 2);
+    mesh.indices.reserve(SEGMENTS * 6);
+    let uv = egui::epaint::WHITE_UV;
+    let safe_t = if time_sec.is_finite() { time_sec } else { 0.0 };
+    let wave_pos = ((safe_t * 1.15).fract() as f32) * 1.4 - 0.2;
+
+    for i in 0..=SEGMENTS {
+        let u = (i as f32) / (SEGMENTS as f32);
+        let x = rect.left() + u * rect.width();
+        let base = if u < 0.42 {
+            let t = u / 0.42;
+            [
+                lerp_channel_u8(12, 24, t),
+                lerp_channel_u8(102, 166, t),
+                lerp_channel_u8(212, 248, t),
+            ]
+        } else if u < 0.85 {
+            let t = (u - 0.42) / 0.43;
+            [
+                lerp_channel_u8(24, 68, t),
+                lerp_channel_u8(166, 224, t),
+                lerp_channel_u8(248, 255, t),
+            ]
+        } else {
+            let t = (u - 0.85) / 0.15;
+            [
+                lerp_channel_u8(68, 184, t),
+                lerp_channel_u8(224, 248, t),
+                255,
+            ]
+        };
+        let d = ((u - wave_pos) / 0.18).abs();
+        let shimmer = if d < 1.0 {
+            0.5 + 0.5 * (d * std::f32::consts::PI).cos()
+        } else {
+            0.0
+        };
+        let top_col = Color32::from_rgb(
+            lerp_channel_u8(base[0], 235, shimmer * 0.72 + 0.12),
+            lerp_channel_u8(base[1], 252, shimmer * 0.72 + 0.12),
+            lerp_channel_u8(base[2], 255, shimmer * 0.72 + 0.12),
+        );
+        let bot_col = Color32::from_rgb(
+            lerp_channel_u8(base[0], 210, shimmer * 0.48),
+            lerp_channel_u8(base[1], 246, shimmer * 0.48),
+            lerp_channel_u8(base[2], 255, shimmer * 0.48),
+        );
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = (i * 2) as u32;
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.top()),
+            uv,
+            color: top_col,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: Pos2::new(x, rect.bottom()),
+            uv,
+            color: bot_col,
+        });
+        if i > 0 {
+            let p = idx - 2;
+            mesh.indices
+                .extend_from_slice(&[p, idx, p + 1, p + 1, idx, idx + 1]);
+        }
+    }
+    painter.add(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
 }
 
 fn zoom_label_static(tenths: u16) -> Option<&'static str> {
     match tenths {
-        125 => Some("12.5%"),
         250 => Some("25%"),
         375 => Some("37.5%"),
         500 => Some("50%"),
@@ -1454,7 +1544,7 @@ pub fn format_playback_speed_into(speed: f64, buf: &mut String) -> bool {
 }
 
 /// Steps `current` zoom (in tenths of a percent, e.g. `500` = `50%`) to the next preset up or
-/// down, clamped cleanly to `[125 ..= 1000]` (`12.5% ..= 100%`).
+/// down, clamped cleanly to `[250 ..= 1000]` (`25% ..= 100%`).
 #[must_use]
 pub fn step_zoom_preset(current: u16, zoom_in: bool) -> u16 {
     video_geometry::step_zoom_tenths(current, zoom_in)
@@ -1499,12 +1589,12 @@ pub fn show_video_panel(
     let atlas_id = ensure_visual_icon_atlas(ui.ctx(), state, ppp, palette);
 
     ui.horizontal(|ui| {
-        // Left vertical visual tool toolbar: exact `left_toolbar_width` strip with horizontally centered icons.
-        ui.allocate_ui_with_layout(
+        // Left vertical visual tool toolbar: exact `left_toolbar_width` strip with 24pt vertical pitch.
+        let left_tb_inner = ui.allocate_ui_with_layout(
             Vec2::new(left_w, canvas_h),
             egui::Layout::top_down(egui::Align::Center),
             |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = (24.0 - tool_btn_side).max(2.0);
                 for (slot, tool, key, fallback) in [
                     (
                         0usize,
@@ -1624,7 +1714,11 @@ pub fn show_video_panel(
         // Main true-colour video canvas filling the panel cleanly at aspect ratio.
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::click_and_drag());
-        let (vw, vh) = state.display_video_dims();
+        let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+            ppp
+        } else {
+            1.0
+        };
         let compute_draw_size = |st: &VideoPanelState| -> (f32, f32) {
             if st.zoom_mode == ZoomMode::Fit {
                 let video_aspect = st.effective_display_aspect();
@@ -1636,10 +1730,7 @@ pub fn show_video_panel(
                 }
             } else {
                 let (dw, dh) = st.fixed_zoom_draw_size();
-                let cap = (rect.width() / dw.max(1.0))
-                    .min(rect.height() / dh.max(1.0))
-                    .min(1.0);
-                (dw * cap, dh * cap)
+                (dw / safe_ppp, dh / safe_ppp)
             }
         };
         let (mut draw_w, mut draw_h) = compute_draw_size(state);
@@ -1702,12 +1793,16 @@ pub fn show_video_panel(
             if resp.hovered() && scroll_y.abs() > 0.5 {
                 if ctrl {
                     let (base_1x_w, _) = state.draw_size_for_tenths(1000);
-                    let old_scale =
-                        (f64::from(draw_w) / f64::from(base_1x_w.max(1.0))).clamp(0.125, 1.0);
+                    let base_logical_1x_w = (base_1x_w / safe_ppp).max(1.0);
+                    let old_raw_scale = f64::from(draw_w) / f64::from(base_logical_1x_w);
+                    let old_scale = old_raw_scale.clamp(0.25, 1.0);
                     let cur_tenths = if state.zoom_mode == ZoomMode::Fixed {
-                        state.zoom_tenths.clamp(125, 1000)
+                        state.zoom_tenths.clamp(
+                            video_geometry::MIN_ZOOM_TENTHS,
+                            video_geometry::MAX_ZOOM_TENTHS,
+                        )
                     } else {
-                        video_geometry::zoom_factor_to_tenths(old_scale)
+                        video_geometry::zoom_factor_to_tenths(old_raw_scale)
                     };
                     let next_tenths = step_zoom_preset(cur_tenths, scroll_y > 0.0);
                     let anchor = hp.unwrap_or_else(|| rect.center());
@@ -1715,10 +1810,10 @@ pub fn show_video_panel(
                     state.zoom_mode = ZoomMode::Fixed;
                     let (nw, nh) = compute_draw_size(state);
                     let next_scale =
-                        (f64::from(nw) / f64::from(base_1x_w.max(1.0))).clamp(0.125, 1.0);
+                        (f64::from(nw) / f64::from(base_logical_1x_w)).clamp(0.25, 1.0);
                     state.display.viewport_w = f64::from(rect.width().max(1.0));
                     state.display.viewport_h = f64::from(rect.height().max(1.0));
-                    state.display.dpi_scale = 1.0;
+                    state.display.dpi_scale = f64::from(safe_ppp);
                     state.display.zoom = old_scale;
                     state.display.zoom_around_point(
                         next_scale,
@@ -1742,18 +1837,24 @@ pub fn show_video_panel(
             }
         }
 
-        let pan = Vec2::new(
-            if state.display.pan.x.is_finite() {
-                state.display.pan.x as f32
-            } else {
-                0.0
-            },
-            if state.display.pan.y.is_finite() {
-                state.display.pan.y as f32
-            } else {
-                0.0
-            },
-        );
+        if !state.display.pan.x.is_finite() {
+            state.display.pan.x = 0.0;
+        }
+        if !state.display.pan.y.is_finite() {
+            state.display.pan.y = 0.0;
+        }
+        let max_pan = ((Vec2::new(draw_w, draw_h) - rect.size()) * 0.5).max(Vec2::ZERO);
+        state.display.pan.x = state
+            .display
+            .pan
+            .x
+            .clamp(-f64::from(max_pan.x), f64::from(max_pan.x));
+        state.display.pan.y = state
+            .display
+            .pan
+            .y
+            .clamp(-f64::from(max_pan.y), f64::from(max_pan.y));
+        let pan = Vec2::new(state.display.pan.x as f32, state.display.pan.y as f32);
         let video_rect = Rect::from_center_size(rect.center() + pan, Vec2::new(draw_w, draw_h));
         state.last_canvas_rect = rect;
         state.last_video_rect = video_rect;
@@ -1882,7 +1983,21 @@ pub fn show_video_panel(
             state.dragging_vertex = None;
         }
 
-        paint_visual_overlay(&painter, video_rect, vw, vh, state, palette, ppp);
+        let ptr_hover = hover_pos.or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()));
+        let left_tb_rect = left_tb_inner.response.rect;
+        let canvas_or_tb_hovered = resp.hovered()
+            || left_tb_inner.response.hovered()
+            || ptr_hover.is_some_and(|p| rect.contains(p) || left_tb_rect.contains(p));
+        let active_tool_interaction = state.overlay.is_dragging()
+            || state.dragging_vertex.is_some()
+            || state.tracker_drag_idx.is_some()
+            || state.tracker_overlay.is_some()
+            || state.eyedropper_active
+            || resp.is_pointer_button_down_on()
+            || resp.dragged();
+        let draw_tools =
+            !state.visual_tools_on_hover_only || canvas_or_tb_hovered || active_tool_interaction;
+        overlay::paint_visual_overlay_impl(&painter, video_rect, state, palette, ppp, draw_tools);
 
         if state.eyedropper_active
             && let Some(pos) = hover_pos
@@ -1922,38 +2037,9 @@ pub fn show_video_panel(
         if fill_w > 0.5 {
             let prog_rect =
                 Rect::from_min_size(track_rect.min, Vec2::new(fill_w, track_rect.height()));
-            sp.rect_filled(prog_rect, 0.5, Color32::from_rgb(24, 92, 168));
-            if frac < 1.0 {
-                let sweep_w = (fill_w * 0.25).clamp(4.0, 28.0).min(fill_w);
-                let pulse = 0.5 + 0.5 * (ui.input(|i| i.time) * 6.0).sin();
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let lead_alpha = (110.0 + 95.0 * pulse) as u8;
-                let lead_rect = Rect::from_min_max(
-                    Pos2::new(
-                        (prog_rect.right() - sweep_w).max(prog_rect.left()),
-                        prog_rect.top(),
-                    ),
-                    prog_rect.max,
-                );
-                sp.rect_filled(
-                    lead_rect,
-                    0.5,
-                    Color32::from_rgba_unmultiplied(92, 210, 255, lead_alpha),
-                );
-                let tip_w = 2.0_f32.min(fill_w);
-                let tip_rect = Rect::from_min_max(
-                    Pos2::new(
-                        (prog_rect.right() - tip_w).max(prog_rect.left()),
-                        prog_rect.top(),
-                    ),
-                    prog_rect.max,
-                );
-                sp.rect_filled(tip_rect, 0.5, Color32::from_rgb(176, 240, 255));
-                ui.ctx().request_repaint();
-            }
-        } else if frac < 1.0 {
-            ui.ctx().request_repaint();
+            paint_indexing_shimmer_mesh(&sp, prog_rect, ui.input(|i| i.time));
         }
+        ui.ctx().request_repaint();
     }
     sp.rect_stroke(
         track_rect,
@@ -1965,44 +2051,46 @@ pub fn show_video_panel(
     // Draw keyframe tick marks across the seek track (external loaded keyframes take
     // precedence via `pb.keyframes()`, falling back to `supplier.keyframes()`).
     let max_f = total.saturating_sub(1).max(1);
-    let tick_stroke = one_px_stroke(palette.audio_keyframe, ppp);
-    let pb_kfs = pb.keyframes();
-    let kfs_slice: Option<&[u32]> = if pb_kfs.is_empty() {
-        supplier.keyframes()
-    } else {
-        Some(pb_kfs)
-    };
-    if let Some(kfs) = kfs_slice {
-        let step = (kfs.len() / 320).max(1);
-        for &kf_f in kfs.iter().step_by(step) {
-            if kf_f < total {
-                let frac = (kf_f as f32) / (max_f as f32);
-                let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
-                sp.line_segment(
-                    [
-                        Pos2::new(tx, track_rect.top() + 1.0),
-                        Pos2::new(tx, track_rect.bottom() - 1.0),
-                    ],
-                    tick_stroke,
-                );
+    if state.show_keyframes_slider {
+        let tick_stroke = one_px_stroke(palette.audio_keyframe, ppp);
+        let pb_kfs = pb.keyframes();
+        let kfs_slice: Option<&[u32]> = if pb_kfs.is_empty() {
+            supplier.keyframes()
+        } else {
+            Some(pb_kfs)
+        };
+        if let Some(kfs) = kfs_slice {
+            let step = (kfs.len() / 320).max(1);
+            for &kf_f in kfs.iter().step_by(step) {
+                if kf_f < total {
+                    let frac = (kf_f as f32) / (max_f as f32);
+                    let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
+                    sp.line_segment(
+                        [
+                            Pos2::new(tx, track_rect.top() + 1.0),
+                            Pos2::new(tx, track_rect.bottom() - 1.0),
+                        ],
+                        tick_stroke,
+                    );
+                }
             }
-        }
-    } else {
-        let kf_stride = (total / 160).max(1);
-        let mut kf_f = 0u32;
-        while kf_f < total {
-            if supplier.is_keyframe(kf_f) {
-                let frac = (kf_f as f32) / (max_f as f32);
-                let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
-                sp.line_segment(
-                    [
-                        Pos2::new(tx, track_rect.top() + 1.0),
-                        Pos2::new(tx, track_rect.bottom() - 1.0),
-                    ],
-                    tick_stroke,
-                );
+        } else {
+            let kf_stride = (total / 160).max(1);
+            let mut kf_f = 0u32;
+            while kf_f < total {
+                if supplier.is_keyframe(kf_f) {
+                    let frac = (kf_f as f32) / (max_f as f32);
+                    let tx = snap_px(track_rect.left() + frac * track_rect.width(), ppp);
+                    sp.line_segment(
+                        [
+                            Pos2::new(tx, track_rect.top() + 1.0),
+                            Pos2::new(tx, track_rect.bottom() - 1.0),
+                        ],
+                        tick_stroke,
+                    );
+                }
+                kf_f = kf_f.saturating_add(kf_stride);
             }
-            kf_f = kf_f.saturating_add(kf_stride);
         }
     }
 
@@ -3036,12 +3124,14 @@ mod tests {
         use std::cell::RefCell;
         use std::rc::Rc;
 
-        assert_eq!(zoom_presets_tenths(), &[125, 250, 375, 500, 750, 1000]);
+        assert_eq!(zoom_presets_tenths(), &[250, 375, 500, 750, 1000]);
         assert_eq!(step_zoom_preset(750, true), 1000);
         assert_eq!(step_zoom_preset(1000, true), 1000);
         assert_eq!(step_zoom_preset(1000, false), 750);
-        assert_eq!(step_zoom_preset(125, false), 125);
-        assert_eq!(zoom_label_static(125), Some("12.5%"));
+        assert_eq!(step_zoom_preset(250, false), 250);
+        assert_eq!(step_zoom_preset(125, false), 250);
+        assert_eq!(zoom_label_static(125), None);
+        assert_eq!(zoom_label_static(250), Some("25%"));
         assert_eq!(zoom_label_static(500), Some("50%"));
         assert_eq!(zoom_label_static(1000), Some("100%"));
         assert_eq!(zoom_label_static(2000), None);
@@ -3185,7 +3275,7 @@ mod tests {
         ctx.set_fonts(ui_theme::build_font_definitions(
             &ui_theme::FontConfig::default(),
         ));
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(440.0, 600.0));
         let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3196,6 +3286,12 @@ mod tests {
             },
         );
         out.textures_delta.clear();
+        assert!(
+            (state.last_video_rect.width() - 480.0).abs() < 0.2
+                && (state.last_video_rect.height() - expected_h).abs() < 0.2,
+            "fixed zoom must not cap to canvas_rect: {:?}",
+            state.last_video_rect.size()
+        );
         let diff = state.last_video_rect.center() - state.last_canvas_rect.center();
         assert!(
             (diff.x - 25.0).abs() < 0.5 && (diff.y + 15.0).abs() < 0.5,
@@ -3376,7 +3472,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn ctrl_wheel_cursor_anchored_zoom_to_100pct_and_middle_pan_work() {
-        let mut state = VideoPanelState::new(1280, 720);
+        let mut state = VideoPanelState::new(2560, 1440);
         state.zoom_mode = ZoomMode::Fixed;
         state.zoom_tenths = 250;
         let sup = DummySupplier::new();
@@ -3388,7 +3484,7 @@ mod tests {
         ctx.set_fonts(ui_theme::build_font_definitions(
             &ui_theme::FontConfig::default(),
         ));
-        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
 
         // Frame 1: initialize canvas/video_rect at 25%.
         let mut out0 = ctx.run_ui(
@@ -4414,27 +4510,28 @@ mod tests {
         };
 
         let shapes_none = collect(&mut state, &mut pb);
-        let sweep_col = Color32::from_rgb(24, 92, 168);
+        let is_cyan_mesh = |s: &egui::epaint::Shape| {
+            matches!(
+                s,
+                egui::epaint::Shape::Mesh(m)
+                    if m.vertices.len() >= 10
+                        && m.vertices.iter().any(|v| v.color.b() > 200 && v.color.g() >= 96)
+            )
+        };
         assert!(
-            !shapes_none
-                .iter()
-                .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sweep_col)),
-            "indexing_progress=None must not paint seekbar indexing sweep"
+            !shapes_none.iter().any(is_cyan_mesh),
+            "indexing_progress=None must not paint seekbar indexing shimmer mesh"
         );
 
         state.indexing_progress = Some(0.6);
         let shapes_some = collect(&mut state, &mut pb);
         assert!(
-            shapes_some
-                .iter()
-                .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sweep_col)),
-            "indexing_progress=Some(0.6) must paint seekbar progress fill"
+            shapes_some.iter().any(is_cyan_mesh),
+            "indexing_progress=Some(0.6) must paint vivid cyan/azure shimmer egui::Mesh"
         );
         assert!(
-            shapes_some
-                .iter()
-                .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == Color32::from_rgb(176, 240, 255))),
-            "indexing_progress=Some(0.6) must paint bright leading-edge sweep"
+            ctx.has_requested_repaint(),
+            "indexing_progress=Some(_) must request repaint for shimmer wave"
         );
     }
 
@@ -4662,5 +4759,204 @@ mod tests {
                 "crosshair readout must not emit Shape::Text / HarfRust galley"
             );
         }
+    }
+
+    #[test]
+    fn w16_fixed_zoom_divides_by_ppp_and_clamps_pan() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        state.zoom_mode = ZoomMode::Fixed;
+        state.zoom_tenths = 1000;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        ctx.set_pixels_per_point(2.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+
+        // 100% on ppp=2.0 renders at 960x540 logical (= 1920x1080 physical), NOT capped to canvas.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out.textures_delta.clear();
+        assert!((state.last_video_rect.width() - 960.0).abs() < 0.5);
+        assert!((state.last_video_rect.height() - 540.0).abs() < 0.5);
+        let w_100 = state.last_video_rect.width();
+
+        // Set pan within 100% overflow bounds, then check 75% (720x405) is strictly smaller AND clamps pan.
+        state.display.pan = V2::new(60.0, -30.0);
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(state.display.pan.x > 10.0);
+
+        state.zoom_tenths = 750;
+        let mut out3 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out3.textures_delta.clear();
+        assert!((state.last_video_rect.width() - 720.0).abs() < 0.5);
+        assert!(state.last_video_rect.width() < w_100);
+        assert!((state.display.pan.x).abs() < 1e-4 && (state.display.pan.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn w16_left_toolbar_uses_24pt_vertical_pitch() {
+        use egui_kittest::kittest::Queryable as _;
+
+        let state = VideoPanelState::new(1280, 720);
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let state_rc = std::rc::Rc::new(std::cell::RefCell::new(state));
+        let pb_rc = std::rc::Rc::new(std::cell::RefCell::new(pb));
+        let state_ui = std::rc::Rc::clone(&state_rc);
+        let pb_ui = std::rc::Rc::clone(&pb_rc);
+        let pal_ui = pal.clone();
+        let cat_ui = cat.clone();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(720.0, 420.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = state_ui.borrow_mut();
+                let mut pbc = pb_ui.borrow_mut();
+                let _ = show_video_panel(ui, &mut st, &sup, &mut pbc, &ZeroClock, &pal_ui, &cat_ui);
+            });
+        harness.run_steps(2);
+
+        let r0 = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                cat.get("tb-vis-standard").unwrap_or("Standard mode"),
+            )
+            .rect();
+        let r1 = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Button,
+                cat.get("tb-vis-drag").unwrap_or("Drag subtitles (\\pos)"),
+            )
+            .rect();
+        let pitch = r1.center().y - r0.center().y;
+        assert!(
+            (pitch - 24.0).abs() <= 0.5,
+            "expected 24.0 pt vertical pitch on left toolbar, got {pitch}"
+        );
+    }
+
+    #[test]
+    fn w16_visual_tools_hover_only_and_keyframes_slider_flags() {
+        fn flatten_shapes(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+            if let egui::epaint::Shape::Vec(v) = shape {
+                for s in v {
+                    flatten_shapes(s, out);
+                }
+            } else {
+                out.push(shape.clone());
+            }
+        }
+
+        let mut state = VideoPanelState::new(1280, 720);
+        assert!(state.visual_tools_on_hover_only);
+        assert!(state.show_keyframes_slider);
+        state.active_tool = ActiveVisualTool::Drag;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0, 48, 96], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 420.0));
+        let handle_col = rgba(pal.overlay_handle);
+        let kf_col = rgba(pal.audio_keyframe);
+
+        let run_shapes =
+            |st: &mut VideoPanelState, pb_c: &mut PlaybackController, hover: Option<Pos2>| {
+                let events = hover.map_or_default(|p| vec![egui::Event::PointerMoved(p)]);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let _ = show_video_panel(ui, st, &sup, pb_c, &ZeroClock, &pal, &cat);
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                let mut shapes = Vec::new();
+                for cs in &out.shapes {
+                    flatten_shapes(&cs.shape, &mut shapes);
+                }
+                shapes
+            };
+
+        // Not hovered + visual_tools_on_hover_only=true -> Drag handle is hidden, keyframe ticks shown.
+        let s_idle = run_shapes(&mut state, &mut pb, None);
+        assert!(
+            !s_idle.iter().any(|s| matches!(s, egui::epaint::Shape::Circle(c) if c.fill == handle_col || c.stroke.color == handle_col)),
+            "visual tool handles must be hidden when pointer is outside canvas/toolbar"
+        );
+        assert!(
+            s_idle.iter().any(|s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == kf_col)),
+            "show_keyframes_slider=true must paint seekbar keyframe ticks"
+        );
+
+        // Hover over canvas -> Drag handle appears.
+        let center = state.last_canvas_rect.center();
+        let s_hover = run_shapes(&mut state, &mut pb, Some(center));
+        assert!(
+            s_hover.iter().any(|s| matches!(s, egui::epaint::Shape::Circle(c) if c.fill == handle_col || c.stroke.color == handle_col)),
+            "visual tool handles must paint when pointer hovers canvas"
+        );
+
+        // Disable hover-only and keyframes slider -> handles always paint, keyframe ticks suppressed.
+        state.visual_tools_on_hover_only = false;
+        state.show_keyframes_slider = false;
+        let s_always = run_shapes(&mut state, &mut pb, Some(Pos2::new(715.0, 415.0)));
+        assert!(
+            s_always.iter().any(|s| matches!(s, egui::epaint::Shape::Circle(c) if c.fill == handle_col || c.stroke.color == handle_col)),
+            "visual_tools_on_hover_only=false must always paint handles"
+        );
+        assert!(
+            !s_always.iter().any(|s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == kf_col)),
+            "show_keyframes_slider=false must suppress seekbar keyframe ticks"
+        );
     }
 }

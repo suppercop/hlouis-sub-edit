@@ -64,6 +64,7 @@ struct CachedEditGalley {
     text: String,
     wrap_width_bits: u32,
     use_monospace: bool,
+    enable_syntax_highlighting: bool,
     pal_sig: [u32; 9],
     generation: u64,
     spell_sig: u64,
@@ -269,6 +270,8 @@ struct VisCpsCache {
     line_idx: usize,
     doc_rev: u64,
     dur_cs: u32,
+    ignore_ws: bool,
+    ignore_punct: bool,
     max_len: usize,
     cps: u32,
 }
@@ -305,6 +308,18 @@ pub struct EditBoxState {
     cursor_char_index: Option<usize>,
     pub cps_warn_threshold: u32,
     pub cps_error_threshold: u32,
+    /// Maximum visible line characters before Row 1's square counter tints warning/error.
+    pub max_chars_per_line: u32,
+    /// Show non-focus-stealing ASS tag call-tip popup when focused inside `{...\tag...}`.
+    pub enable_call_tips: bool,
+    /// Use Aegisub mask-overwrite editing inside Start/End/Duration time boxes.
+    pub overwrite_time_boxes: bool,
+    /// Render syntax colors inside the multiline ASS text editor (`false` renders plain text).
+    pub enable_syntax_highlighting: bool,
+    /// Exclude whitespace characters (`' '`, `\h`, etc.) from the Row 1 char counter / CPS.
+    pub ignore_whitespace: bool,
+    /// Exclude punctuation characters from the Row 1 char counter / CPS.
+    pub ignore_punctuation: bool,
     /// Set to `true` when the user clicks the `Edit` button beside the Style combo.
     pub edit_style_requested: bool,
     /// Last manual time edit committed by `commit_time_field`: `(line_idx, changed_start, changed_end)`.
@@ -364,6 +379,8 @@ pub struct EditBoxState {
     last_max_len: Option<usize>,
     max_len_galley: Option<(usize, u64, Color32, Arc<Galley>)>,
     tokenizer_text: String,
+    editbox_font_family: FontFamily,
+    custom_font_avail_cache: Option<(u64, bool)>,
     galley_epoch: ui_theme::GalleyEpoch,
     galley_cache: Option<CachedEditGalley>,
     ab_galleys: [Option<CachedAbGalley>; 4],
@@ -416,6 +433,12 @@ impl Default for EditBoxState {
             cursor_char_index: None,
             cps_warn_threshold: 20,
             cps_error_threshold: 30,
+            max_chars_per_line: 40,
+            enable_call_tips: true,
+            overwrite_time_boxes: true,
+            enable_syntax_highlighting: true,
+            ignore_whitespace: true,
+            ignore_punctuation: true,
             edit_style_requested: false,
             last_committed_time_edit: None,
             request_focus: false,
@@ -456,6 +479,8 @@ impl Default for EditBoxState {
             last_max_len: None,
             max_len_galley: None,
             tokenizer_text: String::with_capacity(512),
+            editbox_font_family: FontFamily::Name(Arc::from(ui_theme::EDIT_BOX_FONT_FAMILY_NAME)),
+            custom_font_avail_cache: None,
             galley_epoch: ui_theme::GalleyEpoch::default(),
             galley_cache: None,
             ab_galleys: [None, None, None, None],
@@ -1958,6 +1983,108 @@ pub enum TimeFieldKind {
     Duration,
 }
 
+#[inline]
+const fn is_ass_punctuation(ch: char) -> bool {
+    ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '—' | '–'
+                | '…'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '«'
+                | '»'
+                | '、'
+                | '。'
+                | '！'
+                | '？'
+                | '，'
+                | '．'
+                | '・'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '（'
+                | '）'
+                | '：'
+                | '；'
+        )
+}
+
+/// Computes the maximum visible character length of any `\N`-separated line plus CPS (0 allocs)
+/// while honouring `ignore_whitespace` and `ignore_punctuation`.
+#[inline]
+#[must_use]
+pub fn count_visible_chars_and_cps_with_options(
+    text: &str,
+    dur_cs: u32,
+    ignore_whitespace: bool,
+    ignore_punctuation: bool,
+) -> (usize, u32) {
+    let mut total_chars = 0usize;
+    let mut cur_line_chars = 0usize;
+    let mut max_line_chars = 0usize;
+    let mut in_tag = false;
+    let mut prev_bs = false;
+    for ch in text.chars() {
+        if in_tag {
+            if ch == '}' {
+                in_tag = false;
+            }
+            continue;
+        }
+        if prev_bs {
+            prev_bs = false;
+            if matches!(ch, 'N' | 'n') {
+                max_line_chars = max_line_chars.max(cur_line_chars);
+                cur_line_chars = 0;
+                continue;
+            }
+            if ch == 'h' {
+                if !ignore_whitespace {
+                    cur_line_chars += 1;
+                }
+                continue;
+            }
+            if !ignore_punctuation {
+                cur_line_chars += 1;
+                total_chars += 1;
+            }
+        }
+        if ch == '{' {
+            in_tag = true;
+            continue;
+        }
+        if ch == '\\' {
+            prev_bs = true;
+            continue;
+        }
+        let skip_ws = ignore_whitespace && ch.is_whitespace();
+        let skip_punct = ignore_punctuation && is_ass_punctuation(ch);
+        if !skip_ws && !skip_punct {
+            cur_line_chars += 1;
+        }
+        if !ch.is_whitespace() && !skip_punct {
+            total_chars += 1;
+        }
+    }
+    if prev_bs && !ignore_punctuation {
+        cur_line_chars += 1;
+        total_chars += 1;
+    }
+    max_line_chars = max_line_chars.max(cur_line_chars);
+    let c32 = u32::try_from(total_chars).unwrap_or(u32::MAX);
+    let cps = c32
+        .saturating_mul(100)
+        .saturating_add(dur_cs / 2)
+        .checked_div(dur_cs)
+        .unwrap_or(0);
+    (max_line_chars, cps)
+}
+
 /// Computes the maximum visible character length of any `\N`-separated line (Aegisub edit-box
 /// counter) plus CPS (0 allocations).
 #[inline]
@@ -2015,6 +2142,138 @@ pub fn count_visible_chars_and_cps(text: &str, dur_cs: u32) -> (usize, u32) {
         .checked_div(dur_cs)
         .unwrap_or(0);
     (max_line_chars, cps)
+}
+
+/// Static ASS override-tag syntax & parameter call-tip lookup table (longest names first to
+/// prevent short prefixes like `\b` or `\c` masking `\blur` or `\clip`).
+const ASS_CALL_TIPS: &[(&str, &str, &str)] = &[
+    (
+        "iclip",
+        r"\iclip(x1,y1,x2,y2) | \iclip([scale,]drawing)",
+        "Inverse clip region",
+    ),
+    ("xbord", r"\xbord<width>", "Horizontal border width"),
+    ("ybord", r"\ybord<height>", "Vertical border height"),
+    ("xshad", r"\xshad<depth>", "Horizontal shadow offset"),
+    ("yshad", r"\yshad<depth>", "Vertical shadow offset"),
+    (
+        "alpha",
+        r"\alpha&HAA&",
+        "Overall alpha transparency (hex 00..FF)",
+    ),
+    (
+        "move",
+        r"\move(x1,y1,x2,y2[,t1,t2])",
+        "Interpolated movement across timestamps",
+    ),
+    (
+        "fade",
+        r"\fade(a1,a2,a3,t1,t2,t3,t4)",
+        "Complex 3-alpha / 4-time fade",
+    ),
+    (
+        "clip",
+        r"\clip(x1,y1,x2,y2) | \clip([scale,]drawing)",
+        "Clip region",
+    ),
+    ("blur", r"\blur<strength>", "Gaussian edge blur strength"),
+    ("bord", r"\bord<width>", "Uniform border width"),
+    ("shad", r"\shad<depth>", "Uniform shadow depth"),
+    ("fscx", r"\fscx<percent>", "Horizontal font scale (%)"),
+    ("fscy", r"\fscy<percent>", "Vertical font scale (%)"),
+    ("pos", r"\pos(x,y)", "Fixed screen position"),
+    ("org", r"\org(x,y)", "Rotation origin point"),
+    (
+        "fad",
+        r"\fad(fadein_ms,fadeout_ms)",
+        "Simple fade-in / fade-out",
+    ),
+    ("fsp", r"\fsp<pixels>", "Letter spacing (tracking)"),
+    ("frz", r"\frz<degrees>", "Z-axis rotation angle"),
+    ("frx", r"\frx<degrees>", "X-axis 3D tilt angle"),
+    ("fry", r"\fry<degrees>", "Y-axis 3D tilt angle"),
+    ("fax", r"\fax<factor>", "Horizontal shear"),
+    ("fay", r"\fay<factor>", "Vertical shear"),
+    ("pbo", r"\pbo<y>", "Vector drawing baseline offset"),
+    ("be", r"\be<strength>", "Box blur edges (integer/strength)"),
+    ("fn", r"\fn<font name>", "Font family name override"),
+    ("fs", r"\fs<size>", "Font size override"),
+    (
+        "an",
+        r"\an<1..9>",
+        "Numpad alignment (1=BL .. 5=MC .. 9=TR)",
+    ),
+    ("1c", r"\1c&HBBGGRR&", "Primary fill colour"),
+    ("2c", r"\2c&HBBGGRR&", "Secondary fill colour (karaoke)"),
+    ("3c", r"\3c&HBBGGRR&", "Border / outline colour"),
+    ("4c", r"\4c&HBBGGRR&", "Shadow colour"),
+    ("1a", r"\1a&HAA&", "Primary alpha transparency"),
+    ("2a", r"\2a&HAA&", "Secondary alpha transparency"),
+    ("3a", r"\3a&HAA&", "Border alpha transparency"),
+    ("4a", r"\4a&HAA&", "Shadow alpha transparency"),
+    ("kf", r"\kf<cs>", "Continuous wipe karaoke duration (cs)"),
+    ("ko", r"\ko<cs>", "Outline-reveal karaoke duration (cs)"),
+    ("a", r"\a<alignment>", "Legacy SSA alignment (1..11)"),
+    ("c", r"\c&HBBGGRR&", "Primary colour shorthand (\\1c)"),
+    ("t", r"\t([t1,t2,][accel,]tags)", "Animated tag transition"),
+    ("k", r"\k<cs>", "Step-fill karaoke duration (cs)"),
+    ("K", r"\K<cs>", "Continuous wipe karaoke duration (cs)"),
+    ("r", r"\r[style]", "Reset overrides to line/named style"),
+    ("p", r"\p<scale>", "Vector drawing mode (0=off, 1..=scale)"),
+    (
+        "q",
+        r"\q<0..3>",
+        "Line wrap mode (0=smart, 1=EOL, 2=none, 3=lower)",
+    ),
+    ("b", r"\b<0|1|weight>", "Bold weight override"),
+    ("i", r"\i<0|1>", "Italic override"),
+    ("u", r"\u<0|1>", "Underline override"),
+    ("s", r"\s<0|1>", "Strikeout override"),
+];
+
+/// Looks up `(tag_syntax, description)` if `caret_byte` inside `text` is inside an `{...\tag...}`
+/// override block (zero allocations).
+#[must_use]
+pub fn lookup_ass_call_tip(text: &str, caret_byte: usize) -> Option<(&'static str, &'static str)> {
+    let mut pos = caret_byte.min(text.len());
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let prefix = &text[..pos];
+    let open = prefix.rfind('{')?;
+    if prefix[open + 1..].contains('}') {
+        return None;
+    }
+    let block_prefix = &prefix[open + 1..];
+    let bs_rel = block_prefix.rfind('\\')?;
+    let tag_start = open + 1 + bs_rel + 1;
+    // Scan from tag_start forward (extending past caret inside tag name) up to '}' or '\\'.
+    let tail = &text[tag_start..];
+    for &(name, syntax, desc) in ASS_CALL_TIPS {
+        if let Some(after) = tail.strip_prefix(name) {
+            if name == "fn" || name == "r" {
+                return Some((syntax, desc));
+            }
+            let next_byte = after.as_bytes().first().copied();
+            if next_byte.is_none_or(|b| !b.is_ascii_alphabetic()) {
+                return Some((syntax, desc));
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn square_num_box_width(text: &str, side: f32) -> f32 {
+    let digits = text.trim().chars().count();
+    if digits >= 3 {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            side + ((digits - 2) as f32) * 7.5
+        }
+    } else {
+        side
+    }
 }
 
 /// Parses an ASS `&HAABBGGRR` or `&HBBGGRR` colour string into an opaque [`Color32`].
@@ -2201,19 +2460,28 @@ fn parse_sanitized_nonneg_digits(buf: &mut String) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_margin_text_input(
     ui: &mut Ui,
     buf: &mut String,
     id_salt: (&str, u8, usize),
     label: &str,
     prev_val: i32,
+    bar_h: f32,
     enter_pressed: bool,
     a11y_enabled: bool,
 ) -> Option<i32> {
+    let box_w = square_num_box_width(buf, bar_h);
+    let font_sz = (bar_h - 8.5).clamp(10.0, 12.5);
     let resp = ui
-        .add(
+        .add_sized(
+            Vec2::new(box_w, bar_h),
             TextEdit::singleline(buf)
-                .desired_width(32.0)
+                .desired_width(box_w)
+                .min_size(Vec2::new(box_w, bar_h))
+                .font(FontId::proportional(font_sz))
+                .align(egui::Align2::CENTER_CENTER)
+                .margin(egui::Margin::symmetric(1, 1))
                 .id_salt(id_salt),
         )
         .on_hover_text(label);
@@ -2236,7 +2504,7 @@ fn show_margin_text_input(
     commit
 }
 
-/// Paints a text-backed Layer spin box with compact up/down arrows (no prefix, `"" -> 0` live).
+/// Paints a text-backed Layer spin box with exact-square numeric input + compact up/down arrows.
 #[allow(clippy::too_many_arguments)]
 fn layer_spin_box(
     ui: &mut Ui,
@@ -2251,12 +2519,19 @@ fn layer_spin_box(
 ) -> Option<i32> {
     let mut commit = None;
     let layer_lbl = catalog.get("editbox-layer").unwrap_or("Layer");
+    let box_w = square_num_box_width(buf, bar_h);
+    let font_sz = (bar_h - 8.5).clamp(10.0, 12.5);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
         let text_resp = ui
-            .add(
+            .add_sized(
+                Vec2::new(box_w, bar_h),
                 TextEdit::singleline(buf)
-                    .desired_width(34.0)
+                    .desired_width(box_w)
+                    .min_size(Vec2::new(box_w, bar_h))
+                    .font(FontId::proportional(font_sz))
+                    .align(egui::Align2::CENTER_CENTER)
+                    .margin(egui::Margin::symmetric(1, 1))
                     .id_salt(id_salt),
             )
             .on_hover_text(layer_lbl);
@@ -2578,22 +2853,42 @@ pub fn show_edit_box(
     let mut text_only_changed = false;
     let mut pending_cursor_sync: Option<(usize, usize)> = None;
     let doc_rev = doc.revision();
+    let ignore_ws = state.ignore_whitespace;
+    let ignore_punct = state.ignore_punctuation;
     let (max_line_len, _cps) = match state.vis_cps_cache {
-        Some(c) if c.line_idx == line_idx && c.doc_rev == doc_rev && c.dur_cs == dur_cs => {
+        Some(c)
+            if c.line_idx == line_idx
+                && c.doc_rev == doc_rev
+                && c.dur_cs == dur_cs
+                && c.ignore_ws == ignore_ws
+                && c.ignore_punct == ignore_punct =>
+        {
             (c.max_len, c.cps)
         }
         _ => {
-            let (max_len, cps) = count_visible_chars_and_cps(&state.text_buf, dur_cs);
+            let (max_len, cps) = count_visible_chars_and_cps_with_options(
+                &state.text_buf,
+                dur_cs,
+                ignore_ws,
+                ignore_punct,
+            );
             state.vis_cps_cache = Some(VisCpsCache {
                 line_idx,
                 doc_rev,
                 dur_cs,
+                ignore_ws,
+                ignore_punct,
                 max_len,
                 cps,
             });
             (max_len, cps)
         }
     };
+    if state.last_max_len != Some(max_line_len) {
+        state.max_len_buf.clear();
+        let _ = write!(state.max_len_buf, "{max_line_len}");
+        state.last_max_len = Some(max_line_len);
+    }
     let sel = TextSelection::clamped(
         state.last_sel_start_byte,
         state.last_sel_end_byte,
@@ -2685,8 +2980,8 @@ pub fn show_edit_box(
                 state.edit_style_requested = true;
             }
 
-            // Match Aegisub 3.5.1: balanced Actor & Effect combos with right-aligned char-count box.
-            let len_box_w = 34.0;
+            // Match Aegisub 3.5.1: balanced Actor & Effect combos with right-aligned square char-count box.
+            let len_box_w = square_num_box_width(&state.max_len_buf, bar_h);
             let rem_for_combos = (ui.available_width() - len_box_w - 54.0).max(80.0);
             let actor_w = (rem_for_combos * 0.46).clamp(50.0, 190.0);
             let effect_w = (rem_for_combos - actor_w).max(50.0);
@@ -2733,14 +3028,9 @@ pub fn show_edit_box(
                 non_text_or_multi_changed = true;
             }
 
-            // Max line length readout with full 4-side border and small right margin.
-            if state.last_max_len != Some(max_line_len) {
-                state.max_len_buf.clear();
-                let _ = write!(state.max_len_buf, "{max_line_len}");
-                state.last_max_len = Some(max_line_len);
-            }
+            // Max line length square readout with full 4-side border & theme warning/error tint.
             let (box_rect, box_resp) =
-                ui.allocate_exact_size(Vec2::new(len_box_w, btn_side), egui::Sense::hover());
+                ui.allocate_exact_size(Vec2::new(len_box_w, bar_h), egui::Sense::hover());
             if a11y_enabled {
                 a11y::emit_readout(
                     ui.ctx(),
@@ -2752,15 +3042,37 @@ pub fn show_edit_box(
                     box_rect,
                 );
             }
+            let max_limit = state.max_chars_per_line as usize;
+            let over_limit = max_line_len > max_limit;
+            let (box_fill, box_border, cnt_col) = if over_limit {
+                let accent = if max_line_len > max_limit.saturating_add(15) {
+                    rgba(palette.error)
+                } else {
+                    rgba(palette.warning)
+                };
+                let bg = rgba(palette.panel_bg);
+                #[allow(clippy::cast_possible_truncation)]
+                let tinted = Color32::from_rgb(
+                    ((u16::from(bg.r()) * 184 + u16::from(accent.r()) * 71) / 255) as u8,
+                    ((u16::from(bg.g()) * 184 + u16::from(accent.g()) * 71) / 255) as u8,
+                    ((u16::from(bg.b()) * 184 + u16::from(accent.b()) * 71) / 255) as u8,
+                );
+                (tinted, accent, rgba(palette.text_primary))
+            } else {
+                (
+                    rgba(palette.panel_bg),
+                    rgba(palette.border),
+                    rgba(palette.text_secondary),
+                )
+            };
             let bp = ui.painter();
-            bp.rect_filled(box_rect, 2.0, rgba(palette.panel_bg));
+            bp.rect_filled(box_rect, 2.0, box_fill);
             bp.rect_stroke(
                 box_rect,
                 2.0,
-                Stroke::new(1.0, rgba(palette.border)),
+                Stroke::new(if over_limit { 1.2 } else { 1.0 }, box_border),
                 egui::StrokeKind::Inside,
             );
-            let cnt_col = rgba(palette.text_secondary);
             let cnt_galley = match &state.max_len_galley {
                 Some((n, g, c, gal)) if *n == max_line_len && *g == generation && *c == cnt_col => {
                     Arc::clone(gal)
@@ -2821,12 +3133,14 @@ pub fn show_edit_box(
                 non_text_or_multi_changed = true;
             }
             let start_lbl = catalog.get("grid-col-start").unwrap_or("Start");
+            let time_overwrite = state.overwrite_time_boxes && !state.frame_mode;
             let start_resp = show_overwrite_time_edit(
                 ui,
                 &mut state.start_buf,
                 82.0,
+                bar_h,
                 ("edit_start", state.target_doc_slot, line_idx),
-                !state.frame_mode,
+                time_overwrite,
             )
             .on_hover_text(start_lbl);
             if a11y_enabled {
@@ -2880,8 +3194,9 @@ pub fn show_edit_box(
                 ui,
                 &mut state.end_buf,
                 82.0,
+                bar_h,
                 ("edit_end", state.target_doc_slot, line_idx),
-                !state.frame_mode,
+                time_overwrite,
             )
             .on_hover_text(end_lbl);
             if a11y_enabled {
@@ -2935,8 +3250,9 @@ pub fn show_edit_box(
                 ui,
                 &mut state.dur_buf,
                 82.0,
+                bar_h,
                 ("edit_dur", state.target_doc_slot, line_idx),
-                !state.frame_mode,
+                time_overwrite,
             )
             .on_hover_text(dur_lbl);
             if a11y_enabled {
@@ -2995,6 +3311,7 @@ pub fn show_edit_box(
                 ("edit_ml", state.target_doc_slot, line_idx),
                 left_lbl,
                 ml,
+                bar_h,
                 enter_pressed,
                 a11y_enabled,
             );
@@ -3004,6 +3321,7 @@ pub fn show_edit_box(
                 ("edit_mr", state.target_doc_slot, line_idx),
                 right_lbl,
                 mr,
+                bar_h,
                 enter_pressed,
                 a11y_enabled,
             );
@@ -3013,6 +3331,7 @@ pub fn show_edit_box(
                 ("edit_mv", state.target_doc_slot, line_idx),
                 vert_lbl,
                 mv,
+                bar_h,
                 enter_pressed,
                 a11y_enabled,
             );
@@ -3301,8 +3620,24 @@ pub fn show_edit_box(
     }
 
     let use_monospace = state.use_monospace;
+    let enable_syntax = state.enable_syntax_highlighting;
+    let use_custom_editbox_font = if let Some((g, avail)) = state.custom_font_avail_cache
+        && g == generation
+    {
+        avail
+    } else {
+        let avail = ui.ctx().fonts_mut(|f| {
+            f.definitions()
+                .families
+                .contains_key(&state.editbox_font_family)
+        });
+        state.custom_font_avail_cache = Some((generation, avail));
+        avail
+    };
     let edit_font = if use_monospace {
         FontId::monospace(12.5)
+    } else if use_custom_editbox_font {
+        FontId::new(13.0, state.editbox_font_family.clone())
     } else {
         FontId::proportional(13.0)
     };
@@ -3346,13 +3681,14 @@ pub fn show_edit_box(
                 && c.generation == generation
                 && c.wrap_width_bits == wrap_bits
                 && c.use_monospace == use_monospace
+                && c.enable_syntax_highlighting == enable_syntax
                 && c.pal_sig == pal_sig
                 && c.spell_sig == spell_sig
                 && c.text == s
             {
                 return Arc::clone(&c.galley);
             }
-            if tokenizer_text != s {
+            if enable_syntax && tokenizer_text != s {
                 let (edit_start, old_end, new_end) = diff_edit_span(&tokenizer_text, s);
                 tokenizer.re_tokenize_edit(s, edit_start, old_end, new_end);
                 tokenizer_text.clear();
@@ -3366,9 +3702,14 @@ pub fn show_edit_box(
             } else {
                 (&[][..], 0)
             };
+            let tokens_slice: &[TokenSpan] = if enable_syntax {
+                tokenizer.tokens()
+            } else {
+                &[]
+            };
             let job = build_highlighted_layout_job_with_spell(
                 s,
-                tokenizer.tokens(),
+                tokens_slice,
                 buf_spell,
                 palette,
                 &edit_font,
@@ -3380,6 +3721,7 @@ pub fn show_edit_box(
                 old.text.push_str(s);
                 old.wrap_width_bits = wrap_bits;
                 old.use_monospace = use_monospace;
+                old.enable_syntax_highlighting = enable_syntax;
                 old.pal_sig = pal_sig;
                 old.generation = generation;
                 old.spell_sig = buf_spell_sig;
@@ -3390,6 +3732,7 @@ pub fn show_edit_box(
                     text: s.to_owned(),
                     wrap_width_bits: wrap_bits,
                     use_monospace,
+                    enable_syntax_highlighting: enable_syntax,
                     pal_sig,
                     generation,
                     spell_sig: buf_spell_sig,
@@ -3775,6 +4118,51 @@ pub fn show_edit_box(
         te_state.store(ui.ctx(), output.response.id);
     }
 
+    // Non-focus-stealing ASS tag call-tip tooltip when focused inside `{...\tag...}`.
+    if state.enable_call_tips
+        && output.response.has_focus()
+        && let Some((tag_syntax, tag_desc)) =
+            lookup_ass_call_tip(&state.text_buf, state.last_cursor_byte)
+    {
+        let tip_pos = if let Some(cr) = output.cursor_range {
+            let local_r = output.galley.pos_from_cursor(cr.primary);
+            let p = output.galley_pos + local_r.left_bottom().to_vec2() + Vec2::new(0.0, 4.0);
+            Pos2::new(p.x, p.y.max(output.response.rect.top() - 28.0))
+        } else {
+            Pos2::new(
+                output.response.rect.left() + 6.0,
+                output.response.rect.top() - 26.0,
+            )
+        };
+        egui::Area::new(edit_id.with("call_tip"))
+            .order(egui::Order::Tooltip)
+            .interactable(false)
+            .fixed_pos(tip_pos)
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(rgba(palette.panel_bg))
+                    .stroke(Stroke::new(1.0, rgba(palette.border)))
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(tag_syntax)
+                                    .strong()
+                                    .size(11.5)
+                                    .color(rgba(palette.syntax_tag_name)),
+                            );
+                            ui.label(
+                                RichText::new(tag_desc)
+                                    .size(11.5)
+                                    .color(rgba(palette.text_primary)),
+                            );
+                        });
+                    });
+            });
+    }
+
     state.last_edit_kind = if non_text_or_multi_changed {
         EditBoxChangeKind::FullOrMultiRow
     } else if text_only_changed {
@@ -3880,6 +4268,7 @@ fn show_overwrite_time_edit(
     ui: &mut Ui,
     buf: &mut String,
     width: f32,
+    bar_h: f32,
     id_salt: (&str, u8, usize),
     overwrite_mode: bool,
 ) -> egui::Response {
@@ -3892,10 +4281,23 @@ fn show_overwrite_time_edit(
         } else {
             None
         };
-    let output = TextEdit::singleline(buf)
-        .desired_width(width)
-        .id_salt(id_salt)
-        .show(ui);
+    let font_sz = (bar_h - 8.5).clamp(10.0, 12.5);
+    let output = ui
+        .allocate_ui_with_layout(
+            Vec2::new(width, bar_h),
+            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+            |ui| {
+                TextEdit::singleline(buf)
+                    .desired_width(width)
+                    .min_size(Vec2::new(width, bar_h))
+                    .font(FontId::proportional(font_sz))
+                    .align(egui::Align2::CENTER_CENTER)
+                    .margin(egui::Margin::symmetric(2, 1))
+                    .id_salt(id_salt)
+                    .show(ui)
+            },
+        )
+        .inner;
     if let Some((ref bytes, len)) = prev_buf
         && output.response.changed()
         && let Ok(prev_str) = std::str::from_utf8(&bytes[..len])

@@ -240,8 +240,28 @@ pub fn show_subtitle_grid_with_second_sub(
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
     let border_stroke = one_px_stroke(palette.border, ppp);
+    // Cached galleys are only reused while egui has not invalidated its layouts (atlas reset,
+    // new fonts / pixels-per-point); see `GalleyEpoch`.
+    let generation = state.galley_epoch.sync(&ctx);
+    let use_custom_grid_font = if let Some((g, avail)) = state.custom_font_avail_cache
+        && g == generation
+    {
+        avail
+    } else {
+        let avail = ctx.fonts_mut(|f| {
+            f.definitions()
+                .families
+                .contains_key(&state.grid_font_family)
+        });
+        state.custom_font_avail_cache = Some((generation, avail));
+        avail
+    };
     // Aegisub 3.5.1 uses ~12 pt proportional UI font with ~21 px row height.
-    let font_body = FontId::proportional(12.0);
+    let font_body = if use_custom_grid_font {
+        FontId::new(12.0, state.grid_font_family.clone())
+    } else {
+        FontId::proportional(12.0)
+    };
     let use_classic_light = state.classic_light_colors && is_light_palette(palette);
 
     // 1. Read keyboard modifiers, navigation, wheel/pointer flags in a single `input` lock acquisition.
@@ -398,9 +418,6 @@ pub fn show_subtitle_grid_with_second_sub(
         border_stroke,
     ));
 
-    // Cached galleys are only reused while egui has not invalidated its layouts (atlas reset,
-    // new fonts / pixels-per-point); see `GalleyEpoch`.
-    let generation = state.galley_epoch.sync(&ctx);
     let font_bits = font_body.size.to_bits();
     let catalog_locale = catalog.locale();
     for &(col, col_idx, x_rel, col_w) in active_cols {
@@ -440,8 +457,12 @@ pub fn show_subtitle_grid_with_second_sub(
                 built
             }
         };
+        let gw = hgalley.size().x;
         let gh = hgalley.size().y;
-        let label_x = hx + CELL_LEFT_PAD;
+        let label_x = match col {
+            GridColumn::Start | GridColumn::End => hx + ((col_w - gw) * 0.5).max(1.0),
+            _ => hx + CELL_LEFT_PAD,
+        };
         header_shapes.push(Shape::galley(
             Pos2::new(label_x, header_rect.center().y - gh * 0.5),
             hgalley,
@@ -463,38 +484,78 @@ pub fn show_subtitle_grid_with_second_sub(
         || Popup::is_id_open(&ctx, Popup::default_response_id(&header_resp))
     {
         header_resp.context_menu(|ui| {
-            ui.checkbox(
-                &mut state.model.columns.layer,
-                catalog.get("grid-col-layer").unwrap_or("Layer"),
-            );
-            ui.checkbox(
-                &mut state.model.columns.cps,
-                catalog.get("grid-col-cps").unwrap_or("CPS"),
-            );
-            ui.checkbox(
-                &mut state.model.columns.style,
-                catalog.get("grid-col-style").unwrap_or("Style"),
-            );
-            ui.checkbox(
-                &mut state.model.columns.actor,
-                catalog.get("grid-col-actor").unwrap_or("Actor"),
-            );
-            ui.checkbox(
-                &mut state.model.columns.effect,
-                catalog.get("grid-col-effect").unwrap_or("Effect"),
-            );
-            ui.checkbox(
-                &mut state.model.columns.margin_l,
-                catalog.get("grid-col-margin-l").unwrap_or("L"),
-            );
-            ui.checkbox(
-                &mut state.model.columns.margin_r,
-                catalog.get("grid-col-margin-r").unwrap_or("R"),
-            );
-            ui.checkbox(
-                &mut state.model.columns.margin_v,
-                catalog.get("grid-col-margin-v").unwrap_or("V"),
-            );
+            if ui
+                .checkbox(
+                    &mut state.model.columns.layer,
+                    catalog.get("grid-col-layer").unwrap_or("Layer"),
+                )
+                .changed()
+            {
+                state.col_visibility_changed_by_user = true;
+            }
+            if ui
+                .checkbox(
+                    &mut state.model.columns.cps,
+                    catalog.get("grid-col-cps").unwrap_or("CPS"),
+                )
+                .changed()
+            {
+                state.col_visibility_changed_by_user = true;
+            }
+            if ui
+                .checkbox(
+                    &mut state.model.columns.style,
+                    catalog.get("grid-col-style").unwrap_or("Style"),
+                )
+                .changed()
+            {
+                state.col_visibility_changed_by_user = true;
+            }
+            if ui
+                .checkbox(
+                    &mut state.model.columns.actor,
+                    catalog.get("grid-col-actor").unwrap_or("Actor"),
+                )
+                .changed()
+            {
+                state.col_visibility_changed_by_user = true;
+            }
+            if ui
+                .checkbox(
+                    &mut state.model.columns.effect,
+                    catalog.get("grid-col-effect").unwrap_or("Effect"),
+                )
+                .changed()
+            {
+                state.col_visibility_changed_by_user = true;
+            }
+            if ui
+                .checkbox(
+                    &mut state.model.columns.margin_l,
+                    catalog.get("grid-col-margin-l").unwrap_or("L"),
+                )
+                .changed()
+            {
+                state.col_visibility_changed_by_user = true;
+            }
+            if ui
+                .checkbox(
+                    &mut state.model.columns.margin_r,
+                    catalog.get("grid-col-margin-r").unwrap_or("R"),
+                )
+                .changed()
+            {
+                state.col_visibility_changed_by_user = true;
+            }
+            if ui
+                .checkbox(
+                    &mut state.model.columns.margin_v,
+                    catalog.get("grid-col-margin-v").unwrap_or("V"),
+                )
+                .changed()
+            {
+                state.col_visibility_changed_by_user = true;
+            }
             if second_sub.is_some() {
                 ui.checkbox(
                     &mut state.model.columns.second,
@@ -1204,8 +1265,9 @@ pub fn show_subtitle_grid_with_second_sub(
             let is_selected = state.model.is_selected(row_idx);
             let is_active = active_row == Some(row_idx);
             let is_overlap = state.model.is_overlapping(row_idx);
-            let is_vis_frame =
-                video_time_cs.is_some_and(|t| !is_comment && row.start_cs <= t && t < row.end_cs);
+            let is_vis_frame = state.highlight_visible_subtitles
+                && video_time_cs
+                    .is_some_and(|t| !is_comment && row.start_cs <= t && t < row.end_cs);
 
             let (row_rect, row_resp) = if let Some((batch_rect, _)) = batch_body_resp {
                 #[allow(clippy::cast_precision_loss)]
@@ -1533,8 +1595,9 @@ pub fn show_subtitle_grid_with_second_sub(
                     GridColumn::Start | GridColumn::End => {
                         if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
                             let gsize = cell_galley.size();
+                            let gx = cx + ((col_w - gsize.x) * 0.5).max(1.0);
                             shapes.push(Shape::galley(
-                                Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5),
+                                Pos2::new(gx, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
                                 text_col,
                             ));
@@ -1551,7 +1614,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 cx,
                                 cy,
                                 col_w,
-                                false,
+                                true,
                                 text_col,
                             );
                         }
@@ -1979,6 +2042,18 @@ pub fn show_subtitle_grid_with_second_sub(
                     .clicked()
                 {
                     action = Some(GridAction::Command("subtitle/insert/after"));
+                    ui.close();
+                }
+                if state.smart_timing_enabled
+                    && ui
+                        .button(
+                            catalog
+                                .get("grid-ctx-insert-smart")
+                                .unwrap_or("Insert (smart timing)"),
+                        )
+                        .clicked()
+                {
+                    action = Some(GridAction::InsertAfterSmart);
                     ui.close();
                 }
                 if ui
