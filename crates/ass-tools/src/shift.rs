@@ -46,6 +46,19 @@ pub enum ShiftAffect<'a> {
     SelectionOnward(usize),
 }
 
+/// Separate sorted centisecond frame-boundary tables for event start and end endpoints.
+///
+/// Matches Aegisub `TimeType::Start` (frame start midpoints) for `start_cs` and
+/// `TimeType::End` (frame end midpoints) for `end_cs`, so 1-frame signs preserve positive
+/// duration across frame snaps and shifts.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameTimeBounds<'a> {
+    /// Sorted frame start times in centiseconds (e.g. `TimeType::Start`).
+    pub start_cs: &'a [u32],
+    /// Sorted frame end times in centiseconds (e.g. `TimeType::End`).
+    pub end_cs: &'a [u32],
+}
+
 /// Configuration for [`shift_times`].
 #[derive(Debug, Clone, Copy)]
 pub struct ShiftOptions<'a> {
@@ -55,11 +68,31 @@ pub struct ShiftOptions<'a> {
     pub affect: ShiftAffect<'a>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ResolvedShift<'a> {
+    TimeCs(u32),
+    Frames {
+        frames: u32,
+        start_cs: &'a [u32],
+        end_cs: &'a [u32],
+        preserve_positive_duration: bool,
+    },
+}
+
+fn ensure_sorted_cs(slice: &[u32]) -> Cow<'_, [u32]> {
+    if slice.windows(2).all(|w| w[0] <= w[1]) {
+        Cow::Borrowed(slice)
+    } else {
+        let mut v = slice.to_vec();
+        v.sort_unstable();
+        Cow::Owned(v)
+    }
+}
+
 /// Builds an atomic [`EditCommand::ModifyEventTimes`] shifting timestamps according to `opts`.
 ///
 /// # Errors
 /// Returns [`ToolsError`] if shifting by frame fails without valid timecodes.
-#[allow(clippy::too_many_lines)]
 pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCommand, ToolsError> {
     let sorted_frames: Option<Cow<'_, [u32]>> = match opts.amount {
         ShiftAmount::Frames {
@@ -70,20 +103,66 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
         ShiftAmount::Frames { frames: 0, .. } | ShiftAmount::TimeCs(0) => {
             return Ok(EditCommand::ModifyEventTimes(Vec::new()));
         }
-        ShiftAmount::Frames { frame_times_cs, .. } => {
-            if frame_times_cs.windows(2).all(|w| w[0] <= w[1]) {
-                Some(Cow::Borrowed(frame_times_cs))
-            } else {
-                let mut v = frame_times_cs.to_vec();
-                v.sort_unstable();
-                Some(Cow::Owned(v))
-            }
-        }
+        ShiftAmount::Frames { frame_times_cs, .. } => Some(ensure_sorted_cs(frame_times_cs)),
         ShiftAmount::TimeCs(_) => None,
     };
 
+    let mode = match (opts.amount, sorted_frames.as_deref()) {
+        (ShiftAmount::Frames { frames, .. }, Some(table)) => ResolvedShift::Frames {
+            frames,
+            start_cs: table,
+            end_cs: table,
+            preserve_positive_duration: false,
+        },
+        (ShiftAmount::TimeCs(cs), _) => ResolvedShift::TimeCs(cs),
+        (ShiftAmount::Frames { .. }, None) => unreachable!("frame table always present"),
+    };
+
+    Ok(run_shift(script, opts, mode))
+}
+
+/// Builds an atomic [`EditCommand::ModifyEventTimes`] snapping and shifting `Start` against
+/// `bounds.start_cs` and `End` against `bounds.end_cs`.
+///
+/// Unlike single-table [`shift_times`], frame shifts of `0` frames snap endpoints to the nearest
+/// `start_cs`/`end_cs` boundaries instead of returning early, and 1-frame positive-duration events
+/// keep non-zero duration across `0`-frame snaps and frame shifts. When `opts.amount` is
+/// [`ShiftAmount::TimeCs`], this behaves identically to [`shift_times`].
+///
+/// # Errors
+/// Returns [`ToolsError::EmptyFrameTable`] if shifting by frames and either slice in `bounds` is
+/// empty.
+pub fn shift_times_with_frame_bounds(
+    script: &ScriptFile,
+    opts: ShiftOptions<'_>,
+    bounds: FrameTimeBounds<'_>,
+) -> Result<EditCommand, ToolsError> {
+    let frames = match opts.amount {
+        ShiftAmount::TimeCs(_) => return shift_times(script, opts),
+        ShiftAmount::Frames { frames, .. } => frames,
+    };
+
+    if bounds.start_cs.is_empty() || bounds.end_cs.is_empty() {
+        return Err(ToolsError::EmptyFrameTable);
+    }
+
+    let sorted_start = ensure_sorted_cs(bounds.start_cs);
+    let sorted_end = ensure_sorted_cs(bounds.end_cs);
+
+    let mode = ResolvedShift::Frames {
+        frames,
+        start_cs: sorted_start.as_ref(),
+        end_cs: sorted_end.as_ref(),
+        preserve_positive_duration: true,
+    };
+
+    Ok(run_shift(script, opts, mode))
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_shift(script: &ScriptFile, opts: ShiftOptions<'_>, mode: ResolvedShift<'_>) -> EditCommand {
     let Some(events_sec) = script.events_section() else {
-        return Ok(EditCommand::ModifyEventTimes(Vec::new()));
+        return EditCommand::ModifyEventTimes(Vec::new());
     };
 
     let event_count = events_sec.event_count();
@@ -95,8 +174,8 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
 
     // Hot path: uniform TimeCs shift on Both endpoints across All events (hoists all option
     // branches out of the per-event loop).
-    if let (ShiftAmount::TimeCs(cs), ShiftTarget::Both, ShiftAffect::All) =
-        (opts.amount, opts.target, opts.affect)
+    if let (ResolvedShift::TimeCs(cs), ShiftTarget::Both, ShiftAffect::All) =
+        (mode, opts.target, opts.affect)
     {
         let entries = events_sec.entries();
         let all_events_only = entries.len() == event_count;
@@ -128,16 +207,8 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
                 }
             }
         }
-        return Ok(EditCommand::ModifyEventTimes(changes));
+        return EditCommand::ModifyEventTimes(changes);
     }
-
-    let amount = match (opts.amount, sorted_frames.as_deref()) {
-        (ShiftAmount::Frames { frames, .. }, Some(table)) => ShiftAmount::Frames {
-            frames,
-            frame_times_cs: table,
-        },
-        (other, _) => other,
-    };
 
     match opts.affect {
         ShiftAffect::Selected(sel) => {
@@ -145,22 +216,22 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
                 let Some(ev) = events_sec.get_event(idx) else {
                     continue;
                 };
-                push_shifted_event(idx, ev, amount, opts.direction, opts.target, &mut changes);
+                push_shifted_event(idx, ev, mode, opts.direction, opts.target, &mut changes);
             }
         }
         ShiftAffect::All => {
             for (idx, ev) in events_sec.events().enumerate() {
-                push_shifted_event(idx, ev, amount, opts.direction, opts.target, &mut changes);
+                push_shifted_event(idx, ev, mode, opts.direction, opts.target, &mut changes);
             }
         }
         ShiftAffect::SelectionOnward(first) => {
             for (idx, ev) in events_sec.events().enumerate().skip(first) {
-                push_shifted_event(idx, ev, amount, opts.direction, opts.target, &mut changes);
+                push_shifted_event(idx, ev, mode, opts.direction, opts.target, &mut changes);
             }
         }
     }
 
-    Ok(EditCommand::ModifyEventTimes(changes))
+    EditCommand::ModifyEventTimes(changes)
 }
 
 #[inline]
@@ -198,25 +269,84 @@ fn push_uniform_backward(idx: usize, ev: &AssEvent, cs: u32, changes: &mut Vec<E
 }
 
 #[inline]
+fn shifted_frame_time(
+    table_cs: &[u32],
+    time_cs: u32,
+    frames: u32,
+    dir: ShiftDirection,
+    is_end: bool,
+) -> (usize, AssTime) {
+    let cur_frame = nearest_frame_index(table_cs, time_cs, is_end);
+    let delta = frames as usize;
+    let last_idx = table_cs.len() - 1;
+    let new_frame = match dir {
+        ShiftDirection::Forward => cur_frame.saturating_add(delta).min(last_idx),
+        ShiftDirection::Backward => cur_frame.saturating_sub(delta),
+    };
+    (new_frame, AssTime::from_cs(table_cs[new_frame]))
+}
+
+#[inline]
 fn push_shifted_event(
     idx: usize,
     ev: &AssEvent,
-    amount: ShiftAmount<'_>,
+    mode: ResolvedShift<'_>,
     direction: ShiftDirection,
     target: ShiftTarget,
     changes: &mut Vec<EventTimeChange>,
 ) {
     let start = ev.start();
     let end = ev.end();
-    let new_start = match target {
-        ShiftTarget::Start | ShiftTarget::Both => {
-            shift_single_time(start, amount, direction, false)
+    let (new_start, mut new_end) = match mode {
+        ResolvedShift::TimeCs(cs) => {
+            let s = match target {
+                ShiftTarget::Start | ShiftTarget::Both => match direction {
+                    ShiftDirection::Forward => start.saturating_add_cs(cs),
+                    ShiftDirection::Backward => start.saturating_sub_cs(cs),
+                },
+                ShiftTarget::End => start,
+            };
+            let e = match target {
+                ShiftTarget::End | ShiftTarget::Both => match direction {
+                    ShiftDirection::Forward => end.saturating_add_cs(cs),
+                    ShiftDirection::Backward => end.saturating_sub_cs(cs),
+                },
+                ShiftTarget::Start => end,
+            };
+            (s, e)
         }
-        ShiftTarget::End => start,
-    };
-    let new_end = match target {
-        ShiftTarget::End | ShiftTarget::Both => shift_single_time(end, amount, direction, true),
-        ShiftTarget::Start => end,
+        ResolvedShift::Frames {
+            frames,
+            start_cs,
+            end_cs,
+            preserve_positive_duration,
+        } => {
+            let (start_frame, s) = match target {
+                ShiftTarget::Start | ShiftTarget::Both => {
+                    shifted_frame_time(start_cs, start.as_cs(), frames, direction, false)
+                }
+                ShiftTarget::End => (0, start),
+            };
+            let e = match target {
+                ShiftTarget::End | ShiftTarget::Both => {
+                    shifted_frame_time(end_cs, end.as_cs(), frames, direction, true).1
+                }
+                ShiftTarget::Start => end,
+            };
+            // Preserve >0 duration for 1-frame signs when separate start/end bounds are used.
+            let e = if preserve_positive_duration
+                && target == ShiftTarget::Both
+                && start < end
+                && e <= s
+            {
+                let clamped_idx = start_frame.min(end_cs.len() - 1);
+                let candidate = AssTime::from_cs(end_cs[clamped_idx]);
+                if candidate > s { candidate } else { e }
+            } else {
+                e
+            };
+            (s, e)
+        }
     };
 
     // Ensure end never precedes start when shifting one endpoint or when frame-midpoint
@@ -226,10 +356,9 @@ fn push_shifted_event(
         ShiftTarget::End => (new_start.min(new_end), new_end),
         ShiftTarget::Both => {
             if start <= end && new_end < new_start {
-                (new_start, new_start)
-            } else {
-                (new_start, new_end)
+                new_end = new_start;
             }
+            (new_start, new_end)
         }
     };
 
@@ -241,34 +370,6 @@ fn push_shifted_event(
             after_start: final_start,
             after_end: final_end,
         });
-    }
-}
-
-#[inline]
-fn shift_single_time(
-    time: AssTime,
-    amount: ShiftAmount<'_>,
-    dir: ShiftDirection,
-    is_end: bool,
-) -> AssTime {
-    match amount {
-        ShiftAmount::TimeCs(cs) => match dir {
-            ShiftDirection::Forward => time.saturating_add_cs(cs),
-            ShiftDirection::Backward => time.saturating_sub_cs(cs),
-        },
-        ShiftAmount::Frames {
-            frames,
-            frame_times_cs,
-        } => {
-            let cur_frame = nearest_frame_index(frame_times_cs, time.as_cs(), is_end);
-            let delta = frames as usize;
-            let last_idx = frame_times_cs.len() - 1;
-            let new_frame = match dir {
-                ShiftDirection::Forward => cur_frame.saturating_add(delta).min(last_idx),
-                ShiftDirection::Backward => cur_frame.saturating_sub(delta),
-            };
-            AssTime::from_cs(frame_times_cs[new_frame])
-        }
     }
 }
 
@@ -474,5 +575,94 @@ mod tests {
         )
         .expect("unsorted");
         assert!(matches!(cmd_unsorted, EditCommand::ModifyEventTimes(_)));
+    }
+
+    #[test]
+    fn frame_bounds_preserve_one_frame_sign_at_23976fps() {
+        // 23.976 fps (24000 / 1001) exact TimeType::Start / TimeType::End tables in centiseconds.
+        let fps = 24_000.0 / 1_001.0;
+        let pts_ms = |f: usize| (f as f64) * 1000.0 / fps;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let to_cs = |ms: f64| (ms / 10.0).round().max(0.0) as u32;
+        let start_cs: Vec<u32> = (0..64)
+            .map(|f| {
+                if f == 0 {
+                    0
+                } else {
+                    to_cs(f64::midpoint(pts_ms(f - 1), pts_ms(f)))
+                }
+            })
+            .collect();
+        let end_cs: Vec<u32> = (0..64)
+            .map(|f| to_cs(f64::midpoint(pts_ms(f), pts_ms(f + 1))))
+            .collect();
+        assert_eq!(start_cs[27], 111);
+        assert_eq!(end_cs[27], 115);
+
+        let bounds = FrameTimeBounds {
+            start_cs: &start_cs,
+            end_cs: &end_cs,
+        };
+        let run = |pairs: &[(u32, u32)], frames: u32, dir: ShiftDirection, target: ShiftTarget| {
+            let mut s = make_script(pairs);
+            let cmd = shift_times_with_frame_bounds(
+                &s,
+                ShiftOptions {
+                    amount: ShiftAmount::Frames {
+                        frames,
+                        frame_times_cs: &[],
+                    },
+                    direction: dir,
+                    target,
+                    affect: ShiftAffect::All,
+                },
+                bounds,
+            )
+            .expect("shift with bounds");
+            cmd.apply(&mut s).expect("apply");
+            s.events()
+                .map(|ev| (ev.start().as_cs(), ev.end().as_cs()))
+                .collect::<Vec<_>>()
+        };
+
+        // Frame 27 1-frame sign (111..115 cs): shifting by 0 frames keeps 111..115.
+        let zero = run(
+            &[(111, 115), (112, 114), (112, 113)],
+            0,
+            ShiftDirection::Forward,
+            ShiftTarget::Both,
+        );
+        for (st, en) in zero {
+            assert_eq!((st, en), (start_cs[27], end_cs[27]));
+            assert!(en > st);
+        }
+
+        // +1 frame from frame 27 -> frame 28 (Start(28)..End(28)).
+        assert_eq!(
+            run(&[(111, 115)], 1, ShiftDirection::Forward, ShiftTarget::Both),
+            vec![(start_cs[28], end_cs[28])]
+        );
+
+        // -1 frame from frame 27 -> frame 26 (Start(26)..End(26)).
+        assert_eq!(
+            run(
+                &[(111, 115)],
+                1,
+                ShiftDirection::Backward,
+                ShiftTarget::Both
+            ),
+            vec![(start_cs[26], end_cs[26])]
+        );
+
+        // Single-endpoint shifts keep start <= end.
+        assert_eq!(
+            run(
+                &[(111, 115)],
+                2,
+                ShiftDirection::Forward,
+                ShiftTarget::Start
+            ),
+            vec![(start_cs[29], start_cs[29])]
+        );
     }
 }

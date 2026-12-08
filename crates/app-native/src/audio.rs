@@ -62,14 +62,41 @@ const NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(16);
 /// Minimum interval between publishing a fresh `WaveformPyramid` snapshot to the UI.
 const PYRAMID_PUBLISH_INTERVAL: Duration = Duration::from_millis(48);
 
+/// Shared lazy background thread that drops displaced `Arc<WaveformPyramid>` snapshots off the
+/// UI thread so `NativeAudio::poll()` never runs thousands of atomic `Arc<PeakPage>` decrements.
+struct PyramidDropper {
+    tx: Sender<Arc<WaveformPyramid>>,
+}
+
+fn global_pyramid_dropper() -> Option<&'static PyramidDropper> {
+    static DROPPER: std::sync::OnceLock<Option<PyramidDropper>> = std::sync::OnceLock::new();
+    DROPPER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<Arc<WaveformPyramid>>();
+            std::thread::Builder::new()
+                .name("hlouis-pyramid-drop".into())
+                .spawn(move || {
+                    while let Ok(displaced) = rx.recv() {
+                        drop(displaced);
+                    }
+                })
+                .ok()?;
+            Some(PyramidDropper { tx })
+        })
+        .as_ref()
+}
+
 /// Coalescing snapshot publisher from decoder threads to the UI thread.
 ///
 /// The UI thread owns its latest `Arc<WaveformPyramid>` (`Loaded::ui_pyramid`) and refreshes it
-/// non-blockingly via `try_take` during `poll()`, so `query_peaks_into` performs zero locking
-/// and never contends with active decoding.
+/// non-blockingly via `try_take` during `poll()`, offloading displaced snapshot drops to the
+/// background drop worker so `poll()` and `query_peaks_into` perform zero blocking and never run
+/// thousands of page `Arc` decrements on the UI thread.
 struct PyramidPublisher {
     latest: Mutex<Option<Arc<WaveformPyramid>>>,
     generation: AtomicU64,
+    #[cfg(test)]
+    custom_drop_tx: Option<Sender<Arc<WaveformPyramid>>>,
 }
 
 impl PyramidPublisher {
@@ -77,13 +104,28 @@ impl PyramidPublisher {
         Self {
             latest: Mutex::new(None),
             generation: AtomicU64::new(0),
+            #[cfg(test)]
+            custom_drop_tx: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_drop_tx(tx: Sender<Arc<WaveformPyramid>>) -> Self {
+        Self {
+            latest: Mutex::new(None),
+            generation: AtomicU64::new(0),
+            custom_drop_tx: Some(tx),
         }
     }
 
     fn publish(&self, snapshot: Arc<WaveformPyramid>) {
-        let mut slot = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(snapshot);
-        self.generation.fetch_add(1, Ordering::Release);
+        let displaced = {
+            let mut slot = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+            let prev = slot.replace(snapshot);
+            self.generation.fetch_add(1, Ordering::Release);
+            prev
+        };
+        drop(displaced);
     }
 
     fn try_take(&self, current_generation: u64) -> Option<(u64, Arc<WaveformPyramid>)> {
@@ -92,7 +134,22 @@ impl PyramidPublisher {
             return None;
         }
         let mut slot = self.latest.try_lock().ok()?;
-        slot.take().map(|snap| (generation, snap))
+        let snap = slot.take()?;
+        let final_gen = self.generation.load(Ordering::Acquire);
+        Some((final_gen, snap))
+    }
+
+    /// Offloads dropping a displaced UI snapshot onto the background drop worker thread.
+    #[allow(clippy::unused_self)]
+    fn defer_drop(&self, displaced: Arc<WaveformPyramid>) {
+        #[cfg(test)]
+        if let Some(tx) = &self.custom_drop_tx {
+            let _ = tx.send(displaced);
+            return;
+        }
+        if let Some(dropper) = global_pyramid_dropper() {
+            let _ = dropper.tx.send(displaced);
+        }
     }
 }
 
@@ -715,6 +772,7 @@ struct AudioBlocks {
     cache: Arc<AudioCache<i16>>,
     pyramid: Mutex<WaveformPyramid>,
     pyramid_pub: Arc<PyramidPublisher>,
+    last_published_rev: AtomicU64,
     write_lock: Mutex<()>,
 }
 
@@ -755,16 +813,28 @@ impl AudioBlocks {
 
     fn snapshot_pyramid(&self) -> Arc<WaveformPyramid> {
         let _trace = perf_metrics::frame_trace::span("worker.pyramid_snapshot");
-        Arc::new(
-            self.pyramid
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone(),
-        )
+        let pyr = self.pyramid.lock().unwrap_or_else(PoisonError::into_inner);
+        let rev = pyr.revision();
+        let snap = Arc::new(pyr.clone());
+        drop(pyr);
+        self.last_published_rev.store(rev, Ordering::Release);
+        snap
     }
 
-    fn publish_pyramid(&self) {
-        self.pyramid_pub.publish(self.snapshot_pyramid());
+    fn publish_pyramid(&self) -> bool {
+        let snap = {
+            let pyr = self.pyramid.lock().unwrap_or_else(PoisonError::into_inner);
+            let rev = pyr.revision();
+            if self.last_published_rev.load(Ordering::Acquire) == rev {
+                return false;
+            }
+            let _trace = perf_metrics::frame_trace::span("worker.pyramid_snapshot");
+            let snap = Arc::new(pyr.clone());
+            self.last_published_rev.store(rev, Ordering::Release);
+            snap
+        };
+        self.pyramid_pub.publish(snap);
+        true
     }
 }
 
@@ -1005,6 +1075,7 @@ fn prepare_cache_with_ram(
         cache,
         pyramid: Mutex::new(pyr),
         pyramid_pub: Arc::new(PyramidPublisher::new()),
+        last_published_rev: AtomicU64::new(0),
         write_lock: Mutex::new(()),
     })
 }
@@ -1870,7 +1941,7 @@ impl NativeAudio {
         // Defer SpectrumWorker thread creation until spectrum mode is actually rendered so
         // initial waveform paint does not contend on thread spawn.
         let fully_decoded = priority.is_none();
-        self.loaded = Some(Loaded {
+        if let Some(old_loaded) = self.loaded.replace(Loaded {
             cache,
             spectrum_pcm,
             spectrum_tx: Mutex::new(Some(spec_tx)),
@@ -1884,7 +1955,9 @@ impl NativeAudio {
             total_frames,
             fully_decoded,
             priority,
-        });
+        }) {
+            old_loaded.pyramid_pub.defer_drop(old_loaded.ui_pyramid);
+        }
         let duration_ms = self.duration_ms();
         self.reported_duration_ms = duration_ms;
         out.push(MediaEvent::AudioReady { duration_ms });
@@ -2310,7 +2383,8 @@ impl AudioProvider for NativeAudio {
             && let Some((new_gen, snapshot)) =
                 loaded.pyramid_pub.try_take(loaded.pyramid_generation)
         {
-            loaded.ui_pyramid = snapshot;
+            let displaced = std::mem::replace(&mut loaded.ui_pyramid, snapshot);
+            loaded.pyramid_pub.defer_drop(displaced);
             loaded.pyramid_generation = new_gen;
         }
         self.sync_control_to_output(false);
@@ -5097,6 +5171,154 @@ mod tests {
         assert!(
             ram <= 16 * 1024 * 1024,
             "AudioCache RAM must obey custom 16 MiB budget rather than fixed 160 MiB (got {ram})"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn b28_poll_offloads_displaced_pyramid_drop_and_skips_redundant_publish() {
+        const SR: u32 = 48_000;
+        let info = media::AudioInfo {
+            track: 0,
+            sample_rate: SR,
+            channels: 2,
+            bits_per_sample: 16,
+            bytes_per_sample: 2,
+            is_float: false,
+            num_samples: (BLOCK_FRAMES * 4) as u64,
+            start_time_s: 0.0,
+            channel_layout: 0,
+            downmix_info: None,
+        };
+        let blocks = prepare_cache_with_ram(&info, 16 * 1024 * 1024).expect("blocks");
+
+        // 1. No pages changed yet -> `publish_pyramid` skips without bumping generation.
+        assert!(!blocks.publish_pyramid());
+        assert!(blocks.pyramid_pub.try_take(0).is_none());
+
+        // Writing block 0 mutates pages -> first publish succeeds, immediate repeat skips.
+        let pcm0 = vec![4_000i16; BLOCK_FRAMES * 2];
+        assert!(blocks.write(0, &pcm0, BlockState::Exact).expect("write b0"));
+        assert!(blocks.publish_pyramid());
+        assert!(!blocks.publish_pyramid());
+
+        // Rejected lower-priority Provisional write over an already-Exact block does not mutate
+        // pyramid pages -> publish skips.
+        assert!(
+            !blocks
+                .write(0, &pcm0, BlockState::Provisional)
+                .expect("skip provisional over exact")
+        );
+        assert!(!blocks.publish_pyramid());
+
+        let (gen1, snap1) = blocks.pyramid_pub.try_take(0).expect("take snap1");
+        assert_eq!(gen1, 1);
+
+        // 2. Verify `NativeAudio::poll()` offloads dropping the displaced `Arc<WaveformPyramid>`
+        //    instead of running `WaveformPyramid::drop` synchronously on the UI thread.
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let pub_hooked = Arc::new(PyramidPublisher::with_drop_tx(drop_tx));
+        let weak_snap1 = Arc::downgrade(&snap1);
+
+        let (tx, rx) = mpsc::channel();
+        let (spec_tx, _spec_rx) = mpsc::channel();
+        let mut audio = NativeAudio {
+            source_path: PathBuf::new(),
+            source_track: -1,
+            tx,
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            output_gen: Arc::new(AtomicU64::new(0)),
+            hotswap_thread: None,
+            streaming: false,
+            priority_handle: None,
+            thread: None,
+            loaded: Some(Loaded {
+                cache: Arc::clone(&blocks.cache),
+                spectrum_pcm: Arc::new(|_, _, _| {}),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: snap1,
+                pyramid_pub: Arc::clone(&pub_hooked),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                src_layout: ChannelLayout::Stereo,
+                downmix: DownmixLevels::default(),
+                total_frames: (BLOCK_FRAMES * 4) as u64,
+                fully_decoded: false,
+                priority: None,
+            }),
+            out: None,
+            channels: 2,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: None,
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0_f32.to_bits(),
+            applied_eq_version: 0,
+            applied_spatial_version: 0,
+            ctx: egui::Context::default(),
+            pending_play: None,
+            active_play_end: 0,
+            reported_duration_ms: 0,
+            fast_play_owner: 0,
+            output_init_done: true,
+            pending_error: None,
+        };
+
+        let pcm1 = vec![8_000i16; BLOCK_FRAMES * 2];
+        assert!(blocks.write(1, &pcm1, BlockState::Exact).expect("write b1"));
+        let snap2 = blocks.snapshot_pyramid();
+        pub_hooked.publish(Arc::clone(&snap2));
+
+        let mut events = Vec::new();
+        audio.poll(&mut events);
+        // UI switched to `snap2`, and `snap1` was deferred to `drop_tx` (still alive in channel,
+        // proving `poll()` did NOT run `WaveformPyramid::drop` synchronously on the UI thread).
+        assert!(Arc::ptr_eq(
+            &audio.loaded.as_ref().expect("loaded").ui_pyramid,
+            &snap2
+        ));
+        assert_eq!(weak_snap1.strong_count(), 1);
+        let offloaded = drop_rx
+            .try_recv()
+            .expect("displaced pyramid must be sent to background drop queue");
+        assert!(Arc::ptr_eq(
+            &offloaded,
+            &weak_snap1.upgrade().expect("alive")
+        ));
+        drop(offloaded);
+        assert_eq!(weak_snap1.strong_count(), 0);
+
+        // 3. Real global background drop worker reclaims displaced snapshots promptly off-UI.
+        let real_pub = Arc::new(PyramidPublisher::new());
+        let old_snap = Arc::new(WaveformPyramid::new(SR, 2).expect("old"));
+        let old_weak = Arc::downgrade(&old_snap);
+        let new_snap = Arc::new(WaveformPyramid::new(SR, 2).expect("new"));
+        real_pub.publish(Arc::clone(&new_snap));
+        {
+            let loaded = audio.loaded.as_mut().expect("loaded");
+            loaded.ui_pyramid = old_snap;
+            loaded.pyramid_pub = real_pub;
+            loaded.pyramid_generation = 0;
+        }
+        audio.poll(&mut events);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while old_weak.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            old_weak.strong_count(),
+            0,
+            "background pyramid drop worker must reclaim displaced snapshot promptly"
         );
     }
 }

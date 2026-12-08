@@ -58,6 +58,7 @@ pub enum PlayerCmd {
         cancel: Arc<AtomicBool>,
     },
     LoadAssMemory(String),
+    ReplaceEventsRaw(String),
     LoadAssScript(Box<ass_core::ScriptFile>, Option<(usize, String)>),
     EditAssText(Option<(usize, String)>),
     AssSlotUpdated,
@@ -306,6 +307,7 @@ enum PendingAssSnapshot {
 #[derive(Default)]
 struct PendingAssState {
     snapshot: Option<PendingAssSnapshot>,
+    events_raw: Option<String>,
     trailing_edit: PendingAssEdit,
     notified: bool,
 }
@@ -447,50 +449,73 @@ impl VideoPlayerHandle {
 
     /// Queues an ASS text snapshot into the bounded latest-overwrite slot.
     pub fn queue_ass_memory(&self, text: String) -> Result<(), String> {
-        let should_notify = {
+        let (should_notify, displaced) = {
             let mut guard = self
                 .pending_ass
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.snapshot = Some(PendingAssSnapshot::Memory(text));
-            guard.trailing_edit = PendingAssEdit::None;
+            let old_snap = guard.snapshot.replace(PendingAssSnapshot::Memory(text));
+            let old_events = guard.events_raw.take();
+            let old_edit = std::mem::take(&mut guard.trailing_edit);
             let notify = !guard.notified;
             guard.notified = true;
-            notify
+            (notify, (old_snap, old_events, old_edit))
         };
+        drop(displaced);
         if should_notify {
             self.send(PlayerCmd::AssSlotUpdated)?;
         }
         Ok(())
     }
 
-    /// Queues an ASS script snapshot into the bounded latest-overwrite slot, reusing an unconsumed
-    /// boxed snapshot allocation in-place when updates outpace the worker.
+    /// Queues an `[Events]`-only raw ASS payload into the bounded latest-overwrite slot so the
+    /// worker can update events via `AssSubRenderer::replace_events_raw` without re-copying
+    /// `[Fonts]`/`[Graphics]` or destroying the loaded `ASS_Track`.
+    ///
+    /// Preserves any unconsumed full snapshot already waiting in the slot so header/style/font
+    /// changes are applied first, followed by this events payload.
+    pub fn queue_ass_events_raw(&self, events_text: String) -> Result<(), String> {
+        let (should_notify, displaced) = {
+            let mut guard = self
+                .pending_ass
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let old_events = guard.events_raw.replace(events_text);
+            let old_edit = std::mem::take(&mut guard.trailing_edit);
+            let notify = !guard.notified;
+            guard.notified = true;
+            (notify, (old_events, old_edit))
+        };
+        drop(displaced);
+        if should_notify {
+            self.send(PlayerCmd::AssSlotUpdated)?;
+        }
+        Ok(())
+    }
+
+    /// Queues an ASS script snapshot into the bounded latest-overwrite slot, cloning the script
+    /// outside the slot mutex so the lock is held only for an O(1) pointer swap.
     pub fn queue_ass_script(
         &self,
         script: &ass_core::ScriptFile,
         edit: Option<(usize, String)>,
     ) -> Result<(), String> {
-        let should_notify = {
+        let boxed = Box::new(script.clone());
+        let (should_notify, displaced) = {
             let mut guard = self
                 .pending_ass
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            match &mut guard.snapshot {
-                Some(PendingAssSnapshot::Script(existing, prev_edit)) => {
-                    (**existing).clone_from(script);
-                    *prev_edit = edit;
-                }
-                _ => {
-                    guard.snapshot =
-                        Some(PendingAssSnapshot::Script(Box::new(script.clone()), edit));
-                }
-            }
-            guard.trailing_edit = PendingAssEdit::None;
+            let old_snap = guard
+                .snapshot
+                .replace(PendingAssSnapshot::Script(boxed, edit));
+            let old_events = guard.events_raw.take();
+            let old_edit = std::mem::take(&mut guard.trailing_edit);
             let notify = !guard.notified;
             guard.notified = true;
-            notify
+            (notify, (old_snap, old_events, old_edit))
         };
+        drop(displaced);
         if should_notify {
             self.send(PlayerCmd::AssSlotUpdated)?;
         }
@@ -499,20 +524,23 @@ impl VideoPlayerHandle {
 
     /// Queues a lightweight single-line ASS edit into the bounded latest-overwrite slot.
     pub fn queue_ass_edit(&self, edit: Option<(usize, String)>) -> Result<(), String> {
-        let should_notify = {
+        let (should_notify, displaced) = {
             let mut guard = self
                 .pending_ass
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(PendingAssSnapshot::Script(_, prev_edit)) = &mut guard.snapshot {
-                *prev_edit = edit;
+            let old_edit = if guard.events_raw.is_none()
+                && let Some(PendingAssSnapshot::Script(_, prev_edit)) = &mut guard.snapshot
+            {
+                PendingAssEdit::Edit(std::mem::replace(prev_edit, edit))
             } else {
-                guard.trailing_edit = PendingAssEdit::Edit(edit);
-            }
+                std::mem::replace(&mut guard.trailing_edit, PendingAssEdit::Edit(edit))
+            };
             let notify = !guard.notified;
             guard.notified = true;
-            notify
+            (notify, old_edit)
         };
+        drop(displaced);
         if should_notify {
             self.send(PlayerCmd::AssSlotUpdated)?;
         }
@@ -742,6 +770,7 @@ struct WorkerState {
     /// The audio index outcome (ready / no audio / failed) was already sent to the UI.
     audio_reported: bool,
     renderer: Option<AssSubRenderer>,
+    renderer_track_matches_script_header: bool,
     pending_renderer_rx: Option<mpsc::Receiver<Result<AssSubRenderer, String>>>,
     ass_script: AssContent,
     pending_ass: PendingAssSlot,
@@ -764,6 +793,7 @@ struct WorkerState {
     hdr_mode: settings::HdrDisplayMode,
     deinterlace_mode: settings::DeinterlaceMode,
     display_rotation_deg: i32,
+    sar: (u32, u32),
     hw_prior_plane: Option<CachedHwPlanes>,
     hw_prev_plane: Option<CachedHwPlanes>,
     sw_temporal_ring: VecDeque<SwRgbFrame>,
@@ -786,6 +816,10 @@ enum AssContent {
     Script(Box<ass_core::ScriptFile>, Option<(usize, String)>),
     Memory(String),
     File(PathBuf),
+    WithEventsOverride {
+        base: Box<AssContent>,
+        events_raw: String,
+    },
 }
 
 impl AssContent {
@@ -795,7 +829,10 @@ impl AssContent {
                 ev.kind() == ass_core::EventKind::Dialogue
                     && check.matches(ev.start().as_ms(), ev.end().as_ms())
             }),
-            Self::Memory(text) => raw_ass_lines_have_events(text.lines(), check),
+            Self::Memory(text) => raw_ass_lines_have_events(text.lines(), check, false),
+            Self::WithEventsOverride { events_raw, .. } => {
+                raw_ass_lines_have_events(events_raw.lines(), check, true)
+            }
             Self::File(path) => {
                 const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024;
                 let Ok(meta) = std::fs::metadata(path) else {
@@ -807,7 +844,7 @@ impl AssContent {
                 let Ok(text) = std::fs::read_to_string(path) else {
                     return true;
                 };
-                raw_ass_lines_have_events(text.lines(), check)
+                raw_ass_lines_have_events(text.lines(), check, false)
             }
         }
     }
@@ -821,6 +858,71 @@ impl AssContent {
         self.has_events_in(RawWindowCheck::At(target_ms))
     }
 
+    fn parse_into_script(&self) -> Result<ass_core::ScriptFile, String> {
+        match self {
+            Self::Script(script, cur_edit) => {
+                let mut cloned = (**script).clone();
+                if let Some((idx, txt)) = cur_edit
+                    && let Some(ev) = cloned
+                        .events_section_mut()
+                        .and_then(|sec| sec.get_event_mut(*idx))
+                {
+                    ev.set_text(txt);
+                }
+                Ok(cloned)
+            }
+            Self::Memory(text) => {
+                let parsed = ass_core::parse_ass(text);
+                if let Some(warning) = parsed.warnings.first() {
+                    return Err(format!("line {}: {}", warning.line, warning.message));
+                }
+                Ok(parsed.value)
+            }
+            Self::File(path) => {
+                let bytes =
+                    std::fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+                let parsed = ass_core::parse_ass_bytes(&bytes).0;
+                if let Some(warning) = parsed.warnings.first() {
+                    return Err(format!("line {}: {}", warning.line, warning.message));
+                }
+                Ok(parsed.value)
+            }
+            Self::WithEventsOverride { base, events_raw } => {
+                let mut script = base.parse_into_script()?;
+                let wrapped = if events_raw.lines().any(|l| {
+                    l.trim()
+                        .trim_start_matches('\u{feff}')
+                        .eq_ignore_ascii_case("[Events]")
+                }) {
+                    std::borrow::Cow::Borrowed(events_raw.as_str())
+                } else {
+                    let mut s = String::with_capacity(events_raw.len() + 100);
+                    s.push_str("[Events]\n");
+                    if !events_raw.lines().any(|l| {
+                        strip_prefix_ascii_ci(l.trim().trim_start_matches('\u{feff}'), "Format:")
+                            .is_some()
+                    }) {
+                        s.push_str(
+                            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+                        );
+                    }
+                    s.push_str(events_raw);
+                    std::borrow::Cow::Owned(s)
+                };
+                let ev_parsed = ass_core::parse_ass(&wrapped);
+                if let Some(warning) = ev_parsed.warnings.first() {
+                    return Err(format!("line {}: {}", warning.line, warning.message));
+                }
+                if let Some(new_sec) = ev_parsed.value.events_section() {
+                    *script.ensure_events_section_mut() = new_sec.clone();
+                } else {
+                    script.ensure_events_section_mut().set_entries(Vec::new());
+                }
+                Ok(script)
+            }
+        }
+    }
+
     fn amend(&mut self, edit: Option<(usize, String)>) -> Result<(), String> {
         if let Self::Script(_, current) = self {
             *current = edit;
@@ -829,21 +931,45 @@ impl AssContent {
         if edit.is_none() {
             return Ok(());
         }
-        let parsed = match self {
-            Self::Memory(text) => ass_core::parse_ass(text),
-            Self::File(path) => {
-                let bytes =
-                    std::fs::read(&*path).map_err(|err| format!("{}: {err}", path.display()))?;
-                ass_core::parse_ass_bytes(&bytes).0
-            }
-            Self::Script(..) => unreachable!("script amends reuse the original snapshot"),
-        };
-        if let Some(warning) = parsed.warnings.first() {
-            return Err(format!("line {}: {}", warning.line, warning.message));
-        }
-        *self = Self::Script(Box::new(parsed.value), edit);
+        let script = self.parse_into_script()?;
+        *self = Self::Script(Box::new(script), edit);
         Ok(())
     }
+}
+
+/// Computes the `libass` pixel aspect ratio (`ass_set_pixel_aspect`) for rendering into coded
+/// (un-stretched) video frame dimensions `(disp_w, disp_h)` that the presenter stretches by the
+/// stream's sample aspect ratio `sar = (num, den)`.
+///
+/// For `0°`/`180°`, horizontal pixels stretch by `num / den` on display, so `libass` pre-compresses
+/// horizontal glyph and drawing scale by `den / num` (`3/4` for `1440x1080` `SAR 4:3` -> `75x100`
+/// coded -> `100x100` display square). For `90°`/`270°`, coded axes swap so the upright canvas
+/// needs `num / den`.
+#[must_use]
+pub(crate) fn effective_libass_par(sar: (u32, u32), rotation_deg: i32) -> f64 {
+    let (num, den) = sar;
+    if num == 0 || den == 0 || num == den {
+        return 1.0;
+    }
+    let norm = rotation_deg.rem_euclid(360);
+    if norm == 90 || norm == 270 {
+        f64::from(num) / f64::from(den)
+    } else {
+        f64::from(den) / f64::from(num)
+    }
+}
+
+fn configure_renderer_geometry(
+    renderer: &mut AssSubRenderer,
+    disp_w: u32,
+    disp_h: u32,
+    sar: (u32, u32),
+    rotation_deg: i32,
+) {
+    let par = effective_libass_par(sar, rotation_deg);
+    renderer.resize(disp_w, disp_h);
+    renderer.set_storage_size(disp_w, disp_h);
+    renderer.set_pixel_aspect(par);
 }
 
 fn configured_store(max_mb: u64) -> Option<IndexStore> {
@@ -869,6 +995,7 @@ impl WorkerState {
             last_exact_report: Instant::now(),
             audio_reported: false,
             renderer: None,
+            renderer_track_matches_script_header: false,
             pending_renderer_rx: None,
             ass_script: AssContent::Memory(initial_ass),
             pending_ass: Arc::new(Mutex::new(PendingAssState::default())),
@@ -891,6 +1018,7 @@ impl WorkerState {
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Auto,
             display_rotation_deg: 0,
+            sar: (1, 1),
             hw_prior_plane: None,
             hw_prev_plane: None,
             sw_temporal_ring: VecDeque::with_capacity(3),
@@ -1137,6 +1265,7 @@ impl WorkerState {
                 self.pending_renderer_rx = None;
                 let mut renderer = res?;
                 apply_ass_content(&mut renderer, &mut self.ass_script)?;
+                self.renderer_track_matches_script_header = true;
                 self.renderer = Some(renderer);
                 Ok(true)
             }
@@ -1159,6 +1288,8 @@ impl WorkerState {
     }
 
     fn ensure_renderer(&mut self, width: u32, height: u32) -> Result<&mut AssSubRenderer, String> {
+        let sar = self.sar;
+        let rot_deg = self.display_rotation_deg;
         if self.renderer.is_none() {
             let mut r = if let Some(rx) = self.pending_renderer_rx.take()
                 && let Ok(res) = rx.recv()
@@ -1168,10 +1299,11 @@ impl WorkerState {
                 AssSubRenderer::new(width, height).map_err(|e| e.to_string())?
             };
             apply_ass_content(&mut r, &mut self.ass_script)?;
-            r.resize(width, height);
+            configure_renderer_geometry(&mut r, width, height, sar, rot_deg);
+            self.renderer_track_matches_script_header = true;
             self.renderer = Some(r);
         } else if let Some(r) = self.renderer.as_mut() {
-            r.resize(width, height);
+            configure_renderer_geometry(r, width, height, sar, rot_deg);
         }
         self.renderer
             .as_mut()
@@ -1181,6 +1313,36 @@ impl WorkerState {
     fn reload_ass(&mut self) -> Result<(), String> {
         if let Some(r) = self.renderer.as_mut() {
             apply_ass_content(r, &mut self.ass_script)?;
+            self.renderer_track_matches_script_header = true;
+        } else {
+            self.renderer_track_matches_script_header = false;
+        }
+        Ok(())
+    }
+
+    fn replace_events_raw(&mut self, events: String) -> Result<(), String> {
+        match &mut self.ass_script {
+            AssContent::WithEventsOverride { events_raw, .. } => {
+                *events_raw = events;
+            }
+            other => {
+                let prev = std::mem::replace(other, AssContent::Memory(String::new()));
+                *other = AssContent::WithEventsOverride {
+                    base: Box::new(prev),
+                    events_raw: events,
+                };
+            }
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            if r.has_loaded_track() && self.renderer_track_matches_script_header {
+                if let AssContent::WithEventsOverride { events_raw, .. } = &self.ass_script {
+                    r.replace_events_raw(events_raw)
+                        .map_err(|e| e.to_string())?;
+                }
+            } else {
+                apply_ass_content(r, &mut self.ass_script)?;
+                self.renderer_track_matches_script_header = true;
+            }
         }
         Ok(())
     }
@@ -1546,6 +1708,7 @@ impl WorkerState {
         let mut pre_overlay = None;
         let mut pre_overlay_meta: Option<(u32, u32, i64)> = None;
         let rot_deg = self.display_rotation_deg;
+        let sar = self.sar;
         let decoded = if !playback
             && self.hardware
             && !self.hardware_failed
@@ -1558,7 +1721,7 @@ impl WorkerState {
             pre_overlay_meta = Some((w, h, pts_ms));
             let mut renderer = self.renderer.take();
             if let Some(r) = renderer.as_mut() {
-                r.resize(disp_w, disp_h);
+                configure_renderer_geometry(r, disp_w, disp_h, sar, rot_deg);
             }
             let (decode_res, overlay_res) = std::thread::scope(|scope| {
                 let sub_job = scope.spawn(|| {
@@ -1694,6 +1857,7 @@ impl WorkerState {
         let pts_ms = decode_res.map_err(|err| err.to_string())?;
         let info = video.info();
         let (width, height) = (info.width, info.height);
+        let sar = info.sar();
         if ((width, height) != prev_dims || video.kind() != prev_kind)
             && let Some(tx) = evt_tx
         {
@@ -1715,6 +1879,7 @@ impl WorkerState {
         let deint_field = resolve_deinterlace_field(self.deinterlace_mode, &props);
         let source_pts = video.presentation_ns(frame_index);
         let exact = video.decoded_frame_exact(frame_index);
+        self.sar = sar;
         if deint_field != DeinterlaceField::Off {
             deinterlace_software_rgba(
                 &mut self.sw_temporal_ring,
@@ -1896,8 +2061,9 @@ fn parse_dialogue_ms_range(rest: &str, start_col: usize, end_col: usize) -> Opti
 fn raw_ass_lines_have_events<'a>(
     lines: impl Iterator<Item = &'a str>,
     check: RawWindowCheck,
+    starts_in_events: bool,
 ) -> bool {
-    let mut in_events = false;
+    let mut in_events = starts_in_events;
     let mut start_col = 1usize;
     let mut end_col = 2usize;
     for raw in lines {
@@ -1949,7 +2115,52 @@ fn apply_ass_content(
             renderer.load_ass_memory(source).map_err(|e| e.to_string())
         }
         AssContent::File(path) => renderer.load_ass_file(path).map_err(|e| e.to_string()),
+        AssContent::WithEventsOverride { base, events_raw } => {
+            apply_ass_content(renderer, base)?;
+            renderer
+                .replace_events_raw(events_raw)
+                .map_err(|e| e.to_string())
+        }
     }
+}
+
+/// Serializes only the `[Events]` section (with `Format:` and an optional single-line text
+/// override) for fast `AssSubRenderer::replace_events_raw`, skipping `[Script Info]`,
+/// `[V4+ Styles]`, `[Fonts]`, and `[Graphics]`.
+fn serialize_preview_events_only(
+    script: &ass_core::ScriptFile,
+    edit: Option<(usize, &str)>,
+) -> String {
+    let Some(events_sec) = script.events_section() else {
+        return String::from(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        );
+    };
+    let format = &events_sec.format;
+    let mut out = String::with_capacity(
+        events_sec
+            .event_count()
+            .saturating_mul(96)
+            .saturating_add(128),
+    );
+    out.push_str("[Events]\nFormat: ");
+    if format.is_empty() {
+        out.push_str("Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text");
+    } else {
+        for (i, col) in format.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(col);
+        }
+    }
+    out.push('\n');
+    for (idx, ev) in events_sec.events().enumerate() {
+        let text_override = edit.and_then(|(ei, txt)| (ei == idx).then_some(txt));
+        ass_core::serializer::write_event_line_into(&mut out, ev, text_override, format);
+        out.push('\n');
+    }
+    out
 }
 
 /// Keeps the document snapshot, including the original raw event line, reusable between amends.
@@ -2079,6 +2290,7 @@ const fn pre_overlay_matches(frame: &ReadyFrame, meta: Option<(u32, u32, i64)>) 
 #[derive(Default)]
 struct CoalesceSegment {
     ass_snapshot: Option<PlayerCmd>,
+    ass_events_raw: Option<String>,
     ass_edit: PendingAssEdit,
     request_frame: Option<(usize, bool, u64)>,
     prefetch_frame: Option<usize>,
@@ -2087,7 +2299,13 @@ struct CoalesceSegment {
 impl CoalesceSegment {
     fn flush(&mut self, out: &mut Vec<PlayerCmd>) {
         if let Some(mut snap) = self.ass_snapshot.take() {
-            if let PendingAssEdit::Edit(edit) = std::mem::take(&mut self.ass_edit) {
+            if let Some(events) = self.ass_events_raw.take() {
+                out.push(snap);
+                out.push(PlayerCmd::ReplaceEventsRaw(events));
+                if let PendingAssEdit::Edit(edit) = std::mem::take(&mut self.ass_edit) {
+                    out.push(PlayerCmd::EditAssText(edit));
+                }
+            } else if let PendingAssEdit::Edit(edit) = std::mem::take(&mut self.ass_edit) {
                 if let PlayerCmd::LoadAssScript(_, prev_edit) = &mut snap {
                     *prev_edit = edit;
                     out.push(snap);
@@ -2098,8 +2316,13 @@ impl CoalesceSegment {
             } else {
                 out.push(snap);
             }
-        } else if let PendingAssEdit::Edit(edit) = std::mem::take(&mut self.ass_edit) {
-            out.push(PlayerCmd::EditAssText(edit));
+        } else {
+            if let Some(events) = self.ass_events_raw.take() {
+                out.push(PlayerCmd::ReplaceEventsRaw(events));
+            }
+            if let PendingAssEdit::Edit(edit) = std::mem::take(&mut self.ass_edit) {
+                out.push(PlayerCmd::EditAssText(edit));
+            }
         }
 
         if let Some((target, playback, request)) = self.request_frame.take() {
@@ -2167,18 +2390,27 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
             }
             PlayerCmd::LoadAssMemory(text) => {
                 seg.ass_snapshot = Some(PlayerCmd::LoadAssMemory(text));
+                seg.ass_events_raw = None;
+                seg.ass_edit = PendingAssEdit::None;
+            }
+            PlayerCmd::ReplaceEventsRaw(events) => {
+                seg.ass_events_raw = Some(events);
                 seg.ass_edit = PendingAssEdit::None;
             }
             PlayerCmd::LoadAssScript(script, edit) => {
                 seg.ass_snapshot = Some(PlayerCmd::LoadAssScript(script, edit));
+                seg.ass_events_raw = None;
                 seg.ass_edit = PendingAssEdit::None;
             }
             PlayerCmd::AssSlotUpdated => {
                 seg.ass_snapshot = Some(PlayerCmd::AssSlotUpdated);
+                seg.ass_events_raw = None;
                 seg.ass_edit = PendingAssEdit::None;
             }
             PlayerCmd::EditAssText(edit) => {
-                if let Some(PlayerCmd::LoadAssScript(_, previous)) = &mut seg.ass_snapshot {
+                if seg.ass_events_raw.is_none()
+                    && let Some(PlayerCmd::LoadAssScript(_, previous)) = &mut seg.ass_snapshot
+                {
                     *previous = edit;
                 } else {
                     seg.ass_edit = PendingAssEdit::Edit(edit);
@@ -2243,8 +2475,17 @@ fn worker_loop(
             }
             let mut coalesced = coalesce_commands(batch).into_iter().peekable();
             while let Some(next_c) = coalesced.next() {
-                let defer_ass_redraw =
-                    matches!(coalesced.peek(), Some(PlayerCmd::RequestFrame { .. }));
+                let defer_ass_redraw = matches!(
+                    coalesced.peek(),
+                    Some(
+                        PlayerCmd::RequestFrame { .. }
+                            | PlayerCmd::LoadAssMemory(_)
+                            | PlayerCmd::ReplaceEventsRaw(_)
+                            | PlayerCmd::LoadAssScript(..)
+                            | PlayerCmd::EditAssText(_)
+                            | PlayerCmd::AssSlotUpdated
+                    )
+                );
                 if !handle_command_inner(
                     next_c,
                     &mut state,
@@ -2624,6 +2865,7 @@ fn handle_open_video(
     state.clear_clean_paused();
     state.pending_prefetch = None;
     state.display_rotation_deg = 0;
+    state.sar = (1, 1);
     state.hw_prior_plane = None;
     state.hw_prev_plane = None;
     state.sw_temporal_ring.clear();
@@ -2716,6 +2958,7 @@ fn handle_open_video(
                         |n| n.to_string_lossy().into_owned(),
                     );
                     state.display_rotation_deg = rotation_deg;
+                    state.sar = info.sar();
                     state.video = Some(video);
                     state.hardware_failed = false;
                     state.lookahead_limit = 0;
@@ -2786,6 +3029,7 @@ fn handle_open_video(
     });
     if let Some(renderer) = prebuilt_renderer {
         state.renderer = Some(renderer);
+        state.renderer_track_matches_script_header = true;
     }
     if let Some(predecoded) = predecoded_first {
         finish_first_frame(state, predecoded, evt_tx, queued_frames, ctx);
@@ -2833,6 +3077,7 @@ fn handle_exact_upgrade_switched(
     let still_indexing = video.is_indexing();
     let exact_rotation = video.stream_metadata().rotation_deg;
     state.display_rotation_deg = exact_rotation;
+    state.sar = info.sar();
     let pts_ms = state.displayed_pts.unwrap_or(0);
     let mapped = remap_position(
         video,
@@ -2952,6 +3197,7 @@ fn publish_packet_ready(
     state.hw_prev_plane = None;
     state.sw_temporal_ring.clear();
     state.current_frame = position.1 as usize;
+    state.sar = info.sar();
     if state.hardware && !state.playing {
         // Present the first hardware frame before the transport can start its clock.
         state.generation = state.generation.wrapping_add(1);
@@ -3190,6 +3436,9 @@ fn handle_command_inner(
                 ctx,
             );
         }
+        PlayerCmd::ReplaceEventsRaw(events) => {
+            replace_ass_events_raw(state, events, !defer_ass_redraw, evt_tx, queued_frames, ctx);
+        }
         PlayerCmd::LoadAssScript(script, edit) => {
             reload_ass_content(
                 state,
@@ -3280,7 +3529,27 @@ fn reload_ass_content(
     ctx: &egui::Context,
 ) {
     state.ass_script = content;
+    state.renderer_track_matches_script_header = false;
     render_updated_subtitles(state, redraw_now, evt_tx, queued_frames, ctx);
+}
+
+fn replace_ass_events_raw(
+    state: &mut WorkerState,
+    events: String,
+    redraw_now: bool,
+    evt_tx: &mpsc::Sender<PlayerEvent>,
+    queued_frames: &AtomicUsize,
+    ctx: &egui::Context,
+) {
+    if let Err(err) = state.replace_events_raw(events) {
+        let _ = evt_tx.send(PlayerEvent::AssError(err));
+    } else {
+        state.subtitle_redraw_pending = true;
+        if redraw_now {
+            redraw_pending_subtitles(state, evt_tx, queued_frames, ctx);
+        }
+    }
+    ctx.request_repaint();
 }
 
 fn amend_ass_content(
@@ -3292,7 +3561,35 @@ fn amend_ass_content(
     ctx: &egui::Context,
 ) {
     match state.ass_script.amend(edit) {
-        Ok(()) => render_updated_subtitles(state, redraw_now, evt_tx, queued_frames, ctx),
+        Ok(()) => {
+            // Fast path: when `renderer` already holds the loaded track with identical headers,
+            // styles, and `[Fonts]`/`[Graphics]`, serialize ONLY `[Events]` and call
+            // `replace_events_raw` instead of serializing `[Fonts]` + `ass_read_memory`.
+            if state.renderer_track_matches_script_header
+                && let Some(renderer) = state.renderer.as_mut()
+                && renderer.has_loaded_track()
+                && let AssContent::Script(script, cur_edit) = &state.ass_script
+            {
+                let events_only = serialize_preview_events_only(
+                    script,
+                    cur_edit.as_ref().map(|(i, t)| (*i, t.as_str())),
+                );
+                if let Err(err) = renderer
+                    .replace_events_raw(&events_only)
+                    .map_err(|e| e.to_string())
+                {
+                    let _ = evt_tx.send(PlayerEvent::AssError(err));
+                } else {
+                    state.subtitle_redraw_pending = true;
+                    if redraw_now {
+                        redraw_pending_subtitles(state, evt_tx, queued_frames, ctx);
+                    }
+                }
+                ctx.request_repaint();
+                return;
+            }
+            render_updated_subtitles(state, redraw_now, evt_tx, queued_frames, ctx);
+        }
         Err(err) => {
             let _ = evt_tx.send(PlayerEvent::AssError(err));
             ctx.request_repaint();
@@ -3307,7 +3604,7 @@ fn apply_pending_ass_slot(
     queued_frames: &AtomicUsize,
     ctx: &egui::Context,
 ) {
-    let (snapshot, trailing_edit) = {
+    let (snapshot, events_raw, trailing_edit) = {
         let mut guard = state
             .pending_ass
             .lock()
@@ -3315,42 +3612,91 @@ fn apply_pending_ass_slot(
         guard.notified = false;
         (
             guard.snapshot.take(),
+            guard.events_raw.take(),
             std::mem::take(&mut guard.trailing_edit),
         )
     };
-    match (snapshot, trailing_edit) {
-        (Some(PendingAssSnapshot::Script(script, edit)), extra_edit) => {
-            let final_edit = match extra_edit {
-                PendingAssEdit::Edit(e) => e,
-                PendingAssEdit::None => edit,
+    let has_events = events_raw.is_some();
+    let has_edit = matches!(trailing_edit, PendingAssEdit::Edit(_));
+
+    match snapshot {
+        Some(PendingAssSnapshot::Script(script, edit)) => {
+            let (final_edit, apply_trailing) = if has_events {
+                (edit, trailing_edit)
+            } else {
+                match trailing_edit {
+                    PendingAssEdit::Edit(e) => (e, PendingAssEdit::None),
+                    PendingAssEdit::None => (edit, PendingAssEdit::None),
+                }
             };
             reload_ass_content(
                 state,
                 AssContent::Script(script, final_edit),
-                redraw_now,
+                redraw_now && !has_events,
                 evt_tx,
                 queued_frames,
                 ctx,
             );
+            if let Some(ev) = events_raw {
+                replace_ass_events_raw(
+                    state,
+                    ev,
+                    redraw_now && !matches!(apply_trailing, PendingAssEdit::Edit(_)),
+                    evt_tx,
+                    queued_frames,
+                    ctx,
+                );
+            }
+            if let PendingAssEdit::Edit(e) = apply_trailing {
+                amend_ass_content(state, e, redraw_now, evt_tx, queued_frames, ctx);
+            }
         }
-        (Some(PendingAssSnapshot::Memory(text)), PendingAssEdit::None) => {
-            reload_ass_content(
-                state,
-                AssContent::Memory(text),
-                redraw_now,
-                evt_tx,
-                queued_frames,
-                ctx,
-            );
+        Some(PendingAssSnapshot::Memory(text)) => {
+            if !has_events && has_edit {
+                state.ass_script = AssContent::Memory(text);
+                state.renderer_track_matches_script_header = false;
+                if let PendingAssEdit::Edit(edit) = trailing_edit {
+                    amend_ass_content(state, edit, redraw_now, evt_tx, queued_frames, ctx);
+                }
+            } else {
+                reload_ass_content(
+                    state,
+                    AssContent::Memory(text),
+                    redraw_now && !has_events && !has_edit,
+                    evt_tx,
+                    queued_frames,
+                    ctx,
+                );
+                if let Some(ev) = events_raw {
+                    replace_ass_events_raw(
+                        state,
+                        ev,
+                        redraw_now && !has_edit,
+                        evt_tx,
+                        queued_frames,
+                        ctx,
+                    );
+                }
+                if let PendingAssEdit::Edit(edit) = trailing_edit {
+                    amend_ass_content(state, edit, redraw_now, evt_tx, queued_frames, ctx);
+                }
+            }
         }
-        (Some(PendingAssSnapshot::Memory(text)), PendingAssEdit::Edit(edit)) => {
-            state.ass_script = AssContent::Memory(text);
-            amend_ass_content(state, edit, redraw_now, evt_tx, queued_frames, ctx);
+        None => {
+            if let Some(ev) = events_raw {
+                replace_ass_events_raw(
+                    state,
+                    ev,
+                    redraw_now && !has_edit,
+                    evt_tx,
+                    queued_frames,
+                    ctx,
+                );
+            }
+            if let PendingAssEdit::Edit(edit) = trailing_edit {
+                amend_ass_content(state, edit, redraw_now, evt_tx, queued_frames, ctx);
+            }
         }
-        (None, PendingAssEdit::Edit(edit)) => {
-            amend_ass_content(state, edit, redraw_now, evt_tx, queued_frames, ctx);
-        }
-        (None, PendingAssEdit::None) => {}
     }
 }
 
@@ -4728,5 +5074,268 @@ mod tests {
             ov.sample_at(1800, 539).is_some_and(|p| p[3] > 200),
             "expected upright rotated overlay near (1800, 539), rect={rect:?}"
         );
+    }
+
+    #[test]
+    fn b06_anamorphic_1440x1080_sar_4_3_playres_1920x1080_square_drawing_and_rotation() {
+        assert!((effective_libass_par((4, 3), 0) - 0.75).abs() < 1e-9);
+        assert!((effective_libass_par((4, 3), 180) - 0.75).abs() < 1e-9);
+        assert!((effective_libass_par((4, 3), 90) - (4.0 / 3.0)).abs() < 1e-9);
+        assert!((effective_libass_par((4, 3), 270) - (4.0 / 3.0)).abs() < 1e-9);
+        assert!((effective_libass_par((1, 1), 0) - 1.0).abs() < 1e-9);
+        assert!((effective_libass_par((0, 0), 90) - 1.0).abs() < 1e-9);
+
+        let ass = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n",
+            "PlayResX: 1920\n",
+            "PlayResY: 1080\n",
+            "WrapStyle: 0\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an7\\pos(100,100)\\bord0\\shad0\\p1}m 0 0 l 100 0 100 100 0 100\n",
+        );
+
+        let mut state = test_state();
+        state.sar = (4, 3);
+        state.display_rotation_deg = 0;
+        state.ass_script = AssContent::Memory(ass.to_owned());
+
+        let mk_frame = |rot_deg: i32| ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 0,
+            pts_ms: 1_000,
+            source_pts: None,
+            exact: true,
+            width: 1440,
+            height: 1080,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(ReadyYuv {
+                depth: 8,
+                strides: [1440, 1440],
+                color: render::yuv::Color {
+                    coefficients: [104_597, 132_201, 25_675, 53_279],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps {
+                    rotation_deg: rot_deg,
+                    ..media::VideoFrameProps::default()
+                },
+                hdr_output: HdrOutputMode::EncodedPassthrough,
+                deinterlace: DeinterlaceField::Off,
+                hw_frame: None,
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: Some(Arc::new(vec![16; 1440 * 1080 * 3 / 2])),
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+
+        let rendered = state
+            .render_hardware(mk_frame(0))
+            .expect("render anamorphic");
+        let sub_ren = state.renderer.as_ref().expect("renderer initialized");
+        assert_eq!(sub_ren.storage_size(), (1440, 1080));
+        assert!((sub_ren.pixel_aspect() - 0.75).abs() < 1e-6);
+
+        let ov = rendered
+            .yuv
+            .as_ref()
+            .and_then(|y| y.overlay.as_ref())
+            .expect("anamorphic overlay");
+        let rect = ov.rect();
+        let w = rect.width();
+        let h = rect.height();
+        let rgba = ov.rgba();
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+        for py in 0..h {
+            for px in 0..w {
+                if rgba[((py * w + px) * 4 + 3) as usize] > 0 {
+                    min_x = min_x.min(px);
+                    max_x = max_x.max(px);
+                    min_y = min_y.min(py);
+                    max_y = max_y.max(py);
+                }
+            }
+        }
+        let dw = max_x - min_x + 1;
+        let dh = max_y - min_y + 1;
+        assert!(
+            (75..=78).contains(&dw) && (99..=103).contains(&dh),
+            "1440x1080 SAR 4:3 PlayRes 1920x1080 square drawing should render ~75x100 coded (100x100 on 4:3 display), got {dw}x{dh}"
+        );
+
+        // Rotating 90 deg swaps storage dimensions and inverts PAR to 4/3.
+        state.display_rotation_deg = 90;
+        let _ = state.render_hardware(mk_frame(90)).expect("render rotated");
+        let rot_ren = state.renderer.as_ref().expect("renderer");
+        assert_eq!(rot_ren.storage_size(), (1080, 1440));
+        assert!((rot_ren.pixel_aspect() - (4.0 / 3.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn b07_b26_replace_events_raw_queue_coalescing_and_playback_amend_skip_fonts() {
+        let mut full_with_fonts = String::from(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 180\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n\
+             [Fonts]\nfontname: dummy_embedded.ttf\n",
+        );
+        for _ in 0..512 {
+            full_with_fonts.push_str(
+                "MDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6MDEyMzQ1Njc4OWFiY2RlZmdoaWprbA==\n",
+            );
+        }
+        full_with_fonts.push_str(
+            "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\an7\\pos(10,10)\\p1}m 0 0 l 40 0 40 40 0 40\n",
+        );
+
+        let parsed = ass_core::parse_ass(&full_with_fonts);
+        let script = parsed.value;
+
+        // 1. `serialize_preview_events_only` omits `[Fonts]`/`[Script Info]` and applies single-line override.
+        let ev_only = serialize_preview_events_only(
+            &script,
+            Some((0, r"{\an7\pos(10,10)\p1}m 0 0 l 80 0 80 40 0 40")),
+        );
+        assert!(ev_only.starts_with("[Events]\nFormat:"));
+        assert!(!ev_only.contains("[Fonts]"));
+        assert!(!ev_only.contains("dummy_embedded.ttf"));
+        assert!(ev_only.contains("l 80 0 80 40 0 40"));
+        assert!(
+            script
+                .events()
+                .next()
+                .expect("ev0")
+                .text()
+                .contains("l 40 0 40 40 0 40"),
+            "events-only preview serialization must not mutate the cached ScriptFile"
+        );
+
+        // 2. WorkerState loads full track once, then handles `ReplaceEventsRaw` and `EditAssText`
+        //    via `replace_events_raw` without rebuilding `[Fonts]` or destroying `ASS_Track`.
+        let mut state = test_state();
+        state.ass_script = AssContent::Script(Box::new(script.clone()), None);
+        {
+            let r = state.ensure_renderer(320, 180).expect("init renderer");
+            assert!(r.has_loaded_track());
+            assert!(r.has_bitmaps_at(1_000));
+            assert!(!r.has_bitmaps_at(3_000));
+        }
+        assert!(state.renderer_track_matches_script_header);
+
+        let (tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let id = AtomicU64::new(0);
+        let queued = AtomicUsize::new(0);
+
+        // Playback `EditAssText` uses the `[Events]`-only fast path (`replace_events_raw`).
+        handle_command(
+            PlayerCmd::EditAssText(Some((0, String::new()))),
+            &mut state,
+            &tx,
+            &id,
+            &queued,
+            &ctx,
+        );
+        assert!(rx.try_recv().is_err(), "EditAssText must not emit AssError");
+        assert!(
+            !state
+                .renderer
+                .as_mut()
+                .expect("renderer")
+                .has_bitmaps_at(1_000),
+            "clearing text via fast events-only amend must clear bitmaps"
+        );
+
+        // Explicit `PlayerCmd::ReplaceEventsRaw` replaces events on loaded track directly.
+        let shifted_events = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+            Dialogue: 0,0:00:02.50,0:00:04.00,Default,,0,0,0,,{\\an7\\pos(10,10)\\p1}m 0 0 l 40 0 40 40 0 40\n"
+            .to_owned();
+        handle_command(
+            PlayerCmd::ReplaceEventsRaw(shifted_events),
+            &mut state,
+            &tx,
+            &id,
+            &queued,
+            &ctx,
+        );
+        assert!(rx.try_recv().is_err());
+        let r = state.renderer.as_mut().expect("renderer");
+        assert!(!r.has_bitmaps_at(1_000));
+        assert!(r.has_bitmaps_at(3_000));
+
+        // 3. `CoalesceSegment` keeps latest `ReplaceEventsRaw` after a preceding full snapshot,
+        //    and clears stale `ReplaceEventsRaw` when a newer full snapshot arrives.
+        let coalesced = coalesce_commands(vec![
+            PlayerCmd::LoadAssMemory("full1".into()),
+            PlayerCmd::ReplaceEventsRaw("ev1".into()),
+            PlayerCmd::ReplaceEventsRaw("ev2".into()),
+            PlayerCmd::SeekFrame(10),
+            PlayerCmd::ReplaceEventsRaw("ev_old".into()),
+            PlayerCmd::LoadAssMemory("full2".into()),
+        ]);
+        assert!(matches!(
+            coalesced.as_slice(),
+            [
+                PlayerCmd::LoadAssMemory(f1),
+                PlayerCmd::ReplaceEventsRaw(ev2),
+                PlayerCmd::SeekFrame(10),
+                PlayerCmd::LoadAssMemory(f2),
+            ] if f1 == "full1" && ev2 == "ev2" && f2 == "full2"
+        ));
+
+        // 4. `PendingAssState` / `VideoPlayerHandle::queue_ass_events_raw` & `queue_ass_script`:
+        //    queuing a full snapshot followed by `events_raw` applies both in order cleanly.
+        let mut slot_state = test_state();
+        {
+            let mut g = slot_state.pending_ass.lock().unwrap();
+            g.snapshot = Some(PendingAssSnapshot::Memory(full_with_fonts.clone()));
+            g.events_raw = Some(
+                "Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{\\an7\\pos(10,10)\\p1}m 0 0 l 40 0 40 40 0 40\n"
+                    .to_owned(),
+            );
+            g.notified = true;
+        }
+        apply_pending_ass_slot(&mut slot_state, false, &tx, &queued, &ctx);
+        assert!(slot_state.ass_script.has_events_at(5_500));
+        assert!(!slot_state.ass_script.has_events_at(1_000));
+        let r2 = slot_state.ensure_renderer(320, 180).expect("lazy init");
+        assert!(!r2.has_bitmaps_at(1_000));
+        assert!(r2.has_bitmaps_at(5_500));
+
+        // Exercise live `VideoPlayerHandle::queue_ass_script` + `queue_ass_events_raw`.
+        let handle = VideoPlayerHandle::spawn_inner(
+            full_with_fonts,
+            false,
+            256,
+            egui::Context::default(),
+            false,
+            false,
+            PlaybackDrive::Transport,
+        )
+        .expect("spawn handle");
+        handle
+            .queue_ass_script(&script, Some((0, "edited".to_owned())))
+            .expect("queue_ass_script");
+        handle
+            .queue_ass_events_raw(
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Live\n".to_owned(),
+            )
+            .expect("queue_ass_events_raw");
+        drop(handle);
     }
 }

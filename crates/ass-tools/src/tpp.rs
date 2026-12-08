@@ -365,9 +365,26 @@ fn timing_post_process_impl<const ALL_SELECTED: bool>(
             };
             let snapped_end = snap_at_pos(item.end_cs, kfs, end_pos, end_before, end_after);
 
-            if snapped_start <= snapped_end {
+            if snapped_start < snapped_end {
                 item.start_cs = snapped_start;
                 item.end_cs = snapped_end;
+            } else if snapped_start == snapped_end {
+                if item.start_cs == item.end_cs {
+                    item.start_cs = snapped_start;
+                    item.end_cs = snapped_end;
+                } else if snapped_start < item.end_cs && snapped_end <= item.start_cs {
+                    // Both endpoints snapped to a keyframe at/before start (e.g. a 1-frame sign
+                    // starting at a cut): snap start cleanly without collapsing end onto start.
+                    item.start_cs = snapped_start;
+                } else if snapped_end > item.start_cs && snapped_start >= item.end_cs {
+                    // Both endpoints snapped to a keyframe at/after end: snap end without collapsing.
+                    item.end_cs = snapped_end;
+                } else if snapped_start.abs_diff(item.start_cs) <= snapped_end.abs_diff(item.end_cs)
+                {
+                    item.start_cs = snapped_start;
+                } else {
+                    item.end_cs = snapped_end;
+                }
             } else if snapped_start <= item.end_cs {
                 item.start_cs = snapped_start;
             } else if snapped_end >= item.start_cs {
@@ -775,5 +792,62 @@ mod tests {
         let t1: Vec<_> = s1.events().map(|e| (e.start(), e.end())).collect();
         let t2: Vec<_> = s2.events().map(|e| (e.start(), e.end())).collect();
         assert_eq!(t1, t2);
+    }
+
+    #[test]
+    fn keyframe_snap_at_23976fps_boundary_preserves_one_frame_sign_and_fixes_bleed() {
+        // 23.976 fps frame 27 cut: TimeType::Start(27) = End(26) = 111 cs, End(27) = 115 cs.
+        let kfs = [111u32];
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            // 1-frame post-cut sign at frame 27 (must NOT collapse to 111..111 when end_after=80ms).
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(111),
+                AssTime::from_cs(115),
+                "Sign-27",
+            )),
+            // Late-starting 1-frame sign inside frame 27 (snaps start back to 111, keeps end 115).
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(113),
+                AssTime::from_cs(115),
+                "Late-27",
+            )),
+            // Pre-cut line bleeding 3 cs past the keyframe into frame 27 -> end pulls back to 111.
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(50),
+                AssTime::from_cs(114),
+                "Pre-bleed",
+            )),
+            // Post-cut line starting 3 cs late (114 cs) -> start pulls back to keyframe 111.
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(114),
+                AssTime::from_cs(250),
+                "Post-late",
+            )),
+        ]);
+
+        let cmd = timing_post_process(
+            &script,
+            TppOptions {
+                keyframes: Some(KeyframeSnapConfig {
+                    keyframes_cs: &kfs,
+                    start_before_ms: 80,
+                    start_after_ms: 80,
+                    end_before_ms: 80,
+                    end_after_ms: 80,
+                }),
+                ..TppOptions::default()
+            },
+        );
+        cmd.apply(&mut script).expect("apply");
+
+        let times: Vec<(u32, u32)> = script
+            .events()
+            .map(|e| (e.start().as_cs(), e.end().as_cs()))
+            .collect();
+        assert_eq!(times[0], (111, 115));
+        assert_eq!(times[1], (111, 115));
+        assert_eq!(times[2], (50, 111));
+        assert_eq!(times[3], (111, 250));
     }
 }

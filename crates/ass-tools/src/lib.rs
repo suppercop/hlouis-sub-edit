@@ -30,7 +30,10 @@ pub use resample::{
     AspectRatioMode, ResampleOptions, resample_resolution, resample_resolution_with_source_matrix,
 };
 pub use select::{MatchMode, SelectField, SelectLinesOptions, SelectionAction, select_lines};
-pub use shift::{ShiftAffect, ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget, shift_times};
+pub use shift::{
+    FrameTimeBounds, ShiftAffect, ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget,
+    shift_times, shift_times_with_frame_bounds,
+};
 pub use tpp::{
     AdjacentLinkConfig, KeyframeSnapConfig, TppOptions, timing_post_process,
     timing_post_process_selected,
