@@ -197,10 +197,13 @@ pub struct AudioPanelState {
     pub vad_segments: Vec<SpeechSegment>,
     pub dragging: Option<DragTarget>,
     pub karaoke_dragging_boundary: Option<usize>,
+    karaoke_drag_snapshot: Option<KaraokeTimingController>,
     /// Optional Second Subtitle timing range `(start_ms, end_ms)` displayed as dashed lines and top-strip grab handles.
     pub second_sub_range_ms: Option<(i64, i64)>,
     /// Active Second Subtitle grab-handle drag (`false` = start handle, `true` = end handle).
     second_sub_drag: Option<bool>,
+    second_sub_drag_orig: Option<(i64, i64)>,
+    drag_pointer_down_seen: bool,
     pub active_snap_hint: Option<SnapHint>,
     /// Keyframe timestamp (ms) that `active_selection.start_ms` snapped to during click/drag, if any.
     pub start_snapped_keyframe_ms: Option<i64>,
@@ -935,7 +938,9 @@ impl AudioPanelState {
             lut,
             cutoff_hz: self.spectrum_cutoff_hz,
             calibrate: self.needs_spectrum_calibration || self.texture.is_none(),
-            coarse_first: self.texture.is_none() && key.width_px > 600,
+            coarse_first: self.texture.is_none()
+                && self.indexing_progress.is_some()
+                && key.width_px > 600,
         };
         self.spectrum_worker.request(job, ui.ctx());
     }
@@ -975,8 +980,11 @@ impl AudioPanelState {
             vad_segments: Vec::new(),
             dragging: None,
             karaoke_dragging_boundary: None,
+            karaoke_drag_snapshot: None,
             second_sub_range_ms: None,
             second_sub_drag: None,
+            second_sub_drag_orig: None,
+            drag_pointer_down_seen: false,
             active_snap_hint: None,
             start_snapped_keyframe_ms: None,
             end_snapped_keyframe_ms: None,
@@ -2145,6 +2153,7 @@ pub fn show_audio_panel_with_snap(
                 let lut_rgba = state.ensure_gpu_lut_rgba(palette, palette_rev);
                 let cb = SpectrumGpuCallback {
                     palette_rev,
+                    scheme: state.spectrum_scheme,
                     lut_rgba,
                     draws,
                     target_format: state.gpu_target_format,
@@ -2661,43 +2670,43 @@ pub fn show_audio_panel_with_snap(
             }
 
             let can_escape = state.dragging.is_some()
+                || state.karaoke_dragging_boundary.is_some()
                 || state.second_sub_drag.is_some()
                 || timing
                     .as_deref()
                     .is_some_and(DialogueTimingController::is_dirty);
             let interact_pos = resp.interact_pointer_pos();
-            let (esc_pressed, shift_held, ctrl_held, alt_held) = if can_escape
-                || interact_pos.is_some()
-                || state.karaoke_dragging_boundary.is_some()
-            {
-                let wants_kb = can_escape && ui.ctx().egui_wants_keyboard_input();
-                ui.input(|i| {
-                    let mut sh = i.modifiers.shift;
-                    let mut ct = i.modifiers.ctrl;
-                    let mut al = i.modifiers.alt;
-                    for ev in &i.events {
-                        if let egui::Event::PointerButton {
-                            button: egui::PointerButton::Primary,
-                            modifiers,
-                            ..
-                        } = ev
-                        {
-                            sh |= modifiers.shift;
-                            ct |= modifiers.ctrl;
-                            al |= modifiers.alt;
+            let (esc_pressed, shift_held, ctrl_held, alt_held) =
+                if can_escape || interact_pos.is_some() {
+                    let wants_kb = can_escape && ui.ctx().egui_wants_keyboard_input();
+                    ui.input(|i| {
+                        let mut sh = i.modifiers.shift;
+                        let mut ct = i.modifiers.ctrl;
+                        let mut al = i.modifiers.alt;
+                        for ev in &i.events {
+                            if let egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary,
+                                modifiers,
+                                ..
+                            } = ev
+                            {
+                                sh |= modifiers.shift;
+                                ct |= modifiers.ctrl;
+                                al |= modifiers.alt;
+                            }
                         }
-                    }
-                    (
-                        can_escape && !wants_kb && i.key_pressed(egui::Key::Escape),
-                        sh,
-                        ct,
-                        al,
-                    )
-                })
-            } else {
-                (false, false, false, false)
-            };
+                        (
+                            can_escape && !wants_kb && i.key_pressed(egui::Key::Escape),
+                            sh,
+                            ct,
+                            al,
+                        )
+                    })
+                } else {
+                    (false, false, false, false)
+                };
             if esc_pressed {
+                state.drag_pointer_down_seen = false;
                 let press_origin_id = resp.id.with("primary_press_origin");
                 let grab_off_id = resp.id.with("marker_grab_off_px");
                 ui.data_mut(|d| {
@@ -2705,7 +2714,23 @@ pub fn show_audio_panel_with_snap(
                     d.insert_temp(grab_off_id, 0.0_f32);
                 });
                 if state.second_sub_drag.take().is_some() && state.dragging.is_none() {
-                    // Cancelled active second-sub handle drag without affecting main timing.
+                    if let Some(orig) = state.second_sub_drag_orig.take() {
+                        state.second_sub_range_ms = Some(orig);
+                    }
+                    state.active_snap_hint = None;
+                } else if state.karaoke_dragging_boundary.take().is_some() {
+                    if let Some(k) = karaoke.as_deref_mut() {
+                        k.end_drag_boundary();
+                        if let Some(snap) = state.karaoke_drag_snapshot.take() {
+                            *k = snap;
+                        } else {
+                            action = Some(AudioPanelAction::KaraokeCancel);
+                        }
+                    } else {
+                        state.karaoke_drag_snapshot = None;
+                        action = Some(AudioPanelAction::KaraokeCancel);
+                    }
+                    state.active_snap_hint = None;
                 } else {
                     if let Some(tc) = timing.as_deref_mut() {
                         tc.revert();
@@ -2732,15 +2757,21 @@ pub fn show_audio_panel_with_snap(
                     let any_drag_event =
                         resp.drag_started() || resp.dragged() || resp.drag_stopped();
                     let stored_origin = ui.data(|d| d.get_temp::<Pos2>(press_origin_id));
-                    let (press_origin, primary_pressed, primary_down, primary_released) =
-                        ui.input(|i| {
-                            (
-                                i.pointer.press_origin(),
-                                i.pointer.primary_pressed(),
-                                i.pointer.primary_down(),
-                                i.pointer.primary_released(),
-                            )
-                        });
+                    let (
+                        press_origin,
+                        primary_pressed,
+                        primary_down,
+                        primary_released,
+                        viewport_focused,
+                    ) = ui.input(|i| {
+                        (
+                            i.pointer.press_origin(),
+                            i.pointer.primary_pressed(),
+                            i.pointer.primary_down(),
+                            i.pointer.primary_released(),
+                            i.focused,
+                        )
+                    });
                     let active_press_origin = if primary_pressed && !was_dragging {
                         let cand = press_origin.unwrap_or(pos);
                         if rect.contains(cand) {
@@ -3094,6 +3125,7 @@ pub fn show_audio_panel_with_snap(
                             karaoke_active,
                         ) {
                             state.second_sub_drag = Some(hit == HitTarget::SecondSubEndHandle);
+                            state.second_sub_drag_orig = state.second_sub_range_ms;
                         } else if ctrl_held {
                             ui.data_mut(|d| d.insert_temp(grab_off_id, 0.0_f32));
                             let target = DragTarget::Both {
@@ -3211,11 +3243,13 @@ pub fn show_audio_panel_with_snap(
                     let drag_active_now = state.dragging.is_some()
                         || state.karaoke_dragging_boundary.is_some()
                         || state.second_sub_drag.is_some();
-                    let marker_or_kara_active =
-                        state.dragging.is_some() || state.karaoke_dragging_boundary.is_some();
-                    let sub_drag_updating = marker_or_kara_active
-                        && has_primary_press
-                        && (primary_down || primary_released);
+                    if drag_active_now && (primary_down || resp.dragged() || resp.drag_started()) {
+                        state.drag_pointer_down_seen = true;
+                    } else if !drag_active_now {
+                        state.drag_pointer_down_seen = false;
+                    }
+                    let sub_drag_updating =
+                        drag_active_now && has_primary_press && (primary_down || primary_released);
                     if (resp.dragged()
                         || (resp.drag_stopped() && drag_active_now)
                         || sub_drag_updating)
@@ -3239,8 +3273,12 @@ pub fn show_audio_panel_with_snap(
                         action = Some(act);
                     }
 
+                    let lost_drag_capture = drag_active_now
+                        && state.drag_pointer_down_seen
+                        && ((!primary_down && !resp.dragged()) || !viewport_focused);
                     if resp.drag_stopped()
-                        || (marker_or_kara_active && has_primary_press && primary_released)
+                        || (drag_active_now && has_primary_press && primary_released)
+                        || lost_drag_capture
                     {
                         ui.data_mut(|d| {
                             d.insert_temp(grab_off_id, 0.0_f32);
@@ -3259,24 +3297,36 @@ pub fn show_audio_panel_with_snap(
                 } else {
                     let has_primary_press =
                         ui.data(|d| d.get_temp::<Pos2>(press_origin_id)).is_some();
-                    let marker_or_kara_active =
-                        state.dragging.is_some() || state.karaoke_dragging_boundary.is_some();
-                    let (primary_down, primary_released, latest_pos, release_shift, release_alt) =
-                        if has_primary_press || marker_or_kara_active {
-                            ui.input(|i| {
-                                (
-                                    i.pointer.primary_down(),
-                                    i.pointer.primary_released(),
-                                    i.pointer.latest_pos(),
-                                    i.modifiers.shift,
-                                    i.modifiers.alt,
-                                )
-                            })
-                        } else {
-                            (false, false, None, false, false)
-                        };
-                    let sub6_released =
-                        marker_or_kara_active && has_primary_press && primary_released;
+                    let drag_active_now = state.dragging.is_some()
+                        || state.karaoke_dragging_boundary.is_some()
+                        || state.second_sub_drag.is_some();
+                    let (
+                        primary_down,
+                        primary_released,
+                        viewport_focused,
+                        latest_pos,
+                        release_shift,
+                        release_alt,
+                    ) = if has_primary_press || drag_active_now {
+                        ui.input(|i| {
+                            (
+                                i.pointer.primary_down(),
+                                i.pointer.primary_released(),
+                                i.focused,
+                                i.pointer.latest_pos(),
+                                i.modifiers.shift,
+                                i.modifiers.alt,
+                            )
+                        })
+                    } else {
+                        (false, false, true, None, false, false)
+                    };
+                    if drag_active_now && (primary_down || resp.dragged()) {
+                        state.drag_pointer_down_seen = true;
+                    } else if !drag_active_now {
+                        state.drag_pointer_down_seen = false;
+                    }
+                    let sub6_released = drag_active_now && has_primary_press && primary_released;
                     if sub6_released && let Some(pos) = latest_pos {
                         let local_x = pos.x - rect.left();
                         let raw_ms = state.viewport.x_to_ms(local_x).max(0);
@@ -3301,7 +3351,10 @@ pub fn show_audio_panel_with_snap(
                             action = Some(act);
                         }
                     }
-                    if resp.drag_stopped() || sub6_released {
+                    let lost_drag_capture = drag_active_now
+                        && state.drag_pointer_down_seen
+                        && ((!primary_down && !resp.dragged()) || !viewport_focused);
+                    if resp.drag_stopped() || sub6_released || lost_drag_capture {
                         ui.data_mut(|d| {
                             d.insert_temp(grab_off_id, 0.0_f32);
                             d.remove_temp::<Pos2>(press_origin_id);
@@ -4412,10 +4465,15 @@ fn start_marker_or_boundary_drag(
         HitTarget::SyllableBoundary(b_idx) => {
             if state.karaoke_mode
                 && let Some(k) = karaoke
-                && k.begin_drag_boundary(b_idx).is_ok()
             {
-                state.karaoke_dragging_boundary = Some(b_idx);
-                true
+                let snap = k.clone();
+                if k.begin_drag_boundary(b_idx).is_ok() {
+                    state.karaoke_drag_snapshot = Some(snap);
+                    state.karaoke_dragging_boundary = Some(b_idx);
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -5181,6 +5239,9 @@ fn finalize_audio_drag(
     timing: Option<&mut DialogueTimingController>,
     karaoke: Option<&mut KaraokeTimingController>,
 ) -> Option<AudioPanelAction> {
+    state.active_snap_hint = None;
+    state.second_sub_drag_orig = None;
+    state.drag_pointer_down_seen = false;
     if state.second_sub_drag.take().is_some() {
         return state.second_sub_range_ms.map(|(start_ms, end_ms)| {
             AudioPanelAction::SecondSubTiming {
@@ -5194,10 +5255,13 @@ fn finalize_audio_drag(
     if state.karaoke_dragging_boundary.take().is_some()
         && let Some(k) = karaoke
     {
+        state.karaoke_drag_snapshot = None;
         k.end_drag_boundary();
         if state.auto_commit {
             out = Some(AudioPanelAction::KaraokeCommit);
         }
+    } else {
+        state.karaoke_drag_snapshot = None;
     }
     let had_marker_drag = state.dragging.take().is_some();
     if had_marker_drag {
@@ -5208,7 +5272,6 @@ fn finalize_audio_drag(
         }
         out = Some(AudioPanelAction::SelectionChanged(state.active_selection));
     }
-    state.active_snap_hint = None;
     out
 }
 

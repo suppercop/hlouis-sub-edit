@@ -5,9 +5,10 @@
 
 use crate::media::PickKind;
 use crate::{AppError, EditorApp};
-use ass_core::{AssEvent, AssStyle, AssTime, EditCommand, EventKind};
+use ass_core::{AssEvent, AssStyle, EditCommand, EventKind};
 use ass_tools::{
-    AspectRatioMode, ResampleOptions, SearchScope, find_next_matching_event, shift_times,
+    AspectRatioMode, FrameTimeBounds, ResampleOptions, SearchScope, find_next_matching_event,
+    shift_times, shift_times_with_frame_bounds,
 };
 use dialogs_model::{JumpToMode, ShiftAffectKind, ShiftModeKind};
 use document::CommitType;
@@ -499,6 +500,43 @@ pub(crate) fn try_run_dialog_command_with_ctx(
     }
 }
 
+fn build_shift_times_command(
+    app: &mut EditorApp,
+    sel_set: &BTreeSet<usize>,
+    active: usize,
+    frame_bounds_cs: Option<&crate::transport::FrameBoundsPair>,
+) -> Result<EditCommand, AppError> {
+    let shift_res = if let Some((start_cs, end_cs)) = frame_bounds_cs {
+        let opts = app
+            .shell
+            .dialogs
+            .models
+            .shift_times
+            .to_shift_options(start_cs, sel_set, active)
+            .map_err(|e| e.to_string());
+        opts.and_then(|o| {
+            let bounds = FrameTimeBounds {
+                start_cs: start_cs.as_slice(),
+                end_cs: end_cs.as_slice(),
+            };
+            shift_times_with_frame_bounds(app.shell.doc.script(), o, bounds)
+                .map_err(|e| e.to_string())
+        })
+    } else {
+        app.shell
+            .dialogs
+            .models
+            .shift_times
+            .to_shift_options(&[], sel_set, active)
+            .map_err(|e| e.to_string())
+            .and_then(|o| shift_times(app.shell.doc.script(), o).map_err(|e| e.to_string()))
+    };
+    shift_res.map_err(|msg| {
+        app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
+        AppError::Edit(msg)
+    })
+}
+
 fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let need_sel = matches!(
         app.shell.dialogs.models.shift_times.affect,
@@ -514,54 +552,25 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         app.shell.dialogs.models.shift_times.mode,
         ShiftModeKind::Frames
     );
-    let (tc_opt, frame_times_cs): (Option<keyframes::Timecodes>, std::sync::Arc<Vec<u32>>) =
-        if is_frames {
-            if app.shell.playback.is_none() {
-                app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
-                return Err(AppError::Edit(
-                    "frame-mode shift requires a loaded video".to_owned(),
-                ));
-            }
-            let tc = app.active_video_timecodes();
-            let fc = app.stage1_timeline.as_ref().map_or_else(
-                || app.video.frame_count(),
-                |(m, _)| u32::try_from(m.pts_ns.len()).unwrap_or(u32::MAX),
-            );
-            let fts = app.cached_video_frame_times_cs(&tc, fc);
-            (Some(tc), fts)
-        } else {
-            (None, std::sync::Arc::new(Vec::new()))
-        };
-
-    let cmd = if is_frames && app.shell.dialogs.models.shift_times.frames == 0 {
-        build_snap_to_nearest_frame_cmd(
-            app.shell.doc.script(),
-            &frame_times_cs,
-            app.shell.dialogs.models.shift_times.target,
-            app.shell.dialogs.models.shift_times.affect,
-            &sel_set,
-            active,
-        )
-    } else {
-        let opts = match app.shell.dialogs.models.shift_times.to_shift_options(
-            &frame_times_cs,
-            &sel_set,
-            active,
-        ) {
-            Ok(o) => o,
-            Err(e) => {
-                app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
-                return Err(AppError::Edit(e.to_string()));
-            }
-        };
-        match shift_times(app.shell.doc.script(), opts) {
-            Ok(c) => c,
-            Err(e) => {
-                app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
-                return Err(AppError::Edit(e.to_string()));
-            }
+    let (tc_opt, frame_bounds_cs) = if is_frames {
+        if app.shell.playback.is_none() {
+            app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
+            return Err(AppError::Edit(
+                "frame-mode shift requires a loaded video".to_owned(),
+            ));
         }
+        let tc = app.active_video_timecodes();
+        let fc = app.stage1_timeline.as_ref().map_or_else(
+            || app.video.frame_count(),
+            |(m, _)| u32::try_from(m.pts_ns.len()).unwrap_or(u32::MAX),
+        );
+        let bounds = app.cached_video_frame_bounds_cs(&tc, fc);
+        (Some(tc), Some(bounds))
+    } else {
+        (None, None)
     };
+
+    let cmd = build_shift_times_command(app, &sel_set, active, frame_bounds_cs.as_ref())?;
 
     let shifted_count = count_cmd_events(&cmd);
     if shifted_count == 0 {
@@ -605,86 +614,6 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     Ok(())
 }
 
-fn nearest_frame_cs(frame_times_cs: &[u32], cs: u32) -> u32 {
-    if frame_times_cs.is_empty() {
-        return cs;
-    }
-    let pos = frame_times_cs.partition_point(|&t| t < cs);
-    if pos == 0 {
-        frame_times_cs[0]
-    } else if pos >= frame_times_cs.len() {
-        frame_times_cs[frame_times_cs.len() - 1]
-    } else {
-        let lo = frame_times_cs[pos - 1];
-        let hi = frame_times_cs[pos];
-        if cs.saturating_sub(lo) <= hi.saturating_sub(cs) {
-            lo
-        } else {
-            hi
-        }
-    }
-}
-
-fn build_snap_to_nearest_frame_cmd(
-    script: &ass_core::ScriptFile,
-    frame_times_cs: &[u32],
-    target: dialogs_model::ShiftTargetKind,
-    affect: ShiftAffectKind,
-    selected: &BTreeSet<usize>,
-    active_row: usize,
-) -> EditCommand {
-    let mut changes = Vec::new();
-    for (idx, ev) in script.events().enumerate() {
-        let include = match affect {
-            ShiftAffectKind::All => true,
-            ShiftAffectKind::Selected => selected.contains(&idx),
-            ShiftAffectKind::SelectionOnward => idx >= active_row,
-        };
-        if !include {
-            continue;
-        }
-        let s0 = ev.start().as_cs();
-        let e0 = ev.end().as_cs();
-        let mut s1 = if matches!(
-            target,
-            dialogs_model::ShiftTargetKind::Start | dialogs_model::ShiftTargetKind::Both
-        ) {
-            nearest_frame_cs(frame_times_cs, s0)
-        } else {
-            s0
-        };
-        let mut e1 = if matches!(
-            target,
-            dialogs_model::ShiftTargetKind::End | dialogs_model::ShiftTargetKind::Both
-        ) {
-            nearest_frame_cs(frame_times_cs, e0)
-        } else {
-            e0
-        };
-        if e1 < s1 {
-            if matches!(target, dialogs_model::ShiftTargetKind::Start) {
-                s1 = e1;
-            } else {
-                e1 = s1;
-            }
-        }
-        if s1 != s0 || e1 != e0 {
-            changes.push(ass_core::EventTimeChange {
-                index: idx,
-                before_start: ev.start(),
-                before_end: ev.end(),
-                after_start: AssTime::from_cs(s1),
-                after_end: AssTime::from_cs(e1),
-            });
-        }
-    }
-    if changes.is_empty() {
-        EditCommand::Batch(Vec::new())
-    } else {
-        EditCommand::ModifyEventTimes(changes)
-    }
-}
-
 fn apply_kanji_timer_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let edits = app.shell.dialogs.kanji_timer.take_staged_edits();
     let mut cmds = Vec::with_capacity(edits.len());
@@ -724,7 +653,7 @@ fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let keyframes_cs: Vec<u32> = app
         .active_video_keyframes()
         .into_iter()
-        .map(|f| tc.frame_to_time_cs(f, keyframes::TimeType::Exact))
+        .map(|f| tc.frame_to_time_cs(f, keyframes::TimeType::Start))
         .collect();
     let model = app.shell.dialogs.models.tpp.clone();
     let mut opts = model
@@ -1025,7 +954,7 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let tc = app.active_video_timecodes();
     let (target_frame, target_ms) = match d.mode {
         JumpToMode::Frame => {
-            let ms = i64::from(tc.frame_to_time_cs(d.frame, keyframes::TimeType::Exact)) * 10;
+            let ms = tc.frame_to_time_ms(d.frame, keyframes::TimeType::Exact);
             (d.frame, ms)
         }
         JumpToMode::Time => {
@@ -1034,19 +963,33 @@ fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
             (tc.time_cs_to_frame(cs, keyframes::TimeType::Exact), ms)
         }
     };
-    app.shell.audio.video_marker_ms = Some(target_ms);
-    if let Some(pb) = app.shell.playback.as_mut() {
+    let marker_ms = if let Some(pb) = app.shell.playback.as_mut() {
         pb.seek_frame(target_frame);
+        let ms = match d.mode {
+            JumpToMode::Frame => pb.current_time_ms(),
+            JumpToMode::Time => target_ms,
+        };
         app.stop_audio_only();
         app.shell.status_message = format!("Jumped to frame {target_frame}");
+        ms
     } else {
         app.stop_audio_only();
         "Jump To: no video loaded.".clone_into(&mut app.shell.status_message);
-    }
-    let matching_row = app.shell.doc.script().events().position(|ev| {
-        ev.start().as_ms() <= target_ms.cast_unsigned()
-            && target_ms.cast_unsigned() < ev.end().as_ms()
-    });
+        target_ms
+    };
+    app.shell.set_video_marker_for_current_frame(marker_ms);
+    let matching_row = app
+        .shell
+        .doc
+        .script()
+        .events()
+        .enumerate()
+        .find(|(idx, ev)| {
+            app.shell.grid.model.visible_index_of(*idx).is_some()
+                && ev.start().as_ms() <= target_ms.cast_unsigned()
+                && target_ms.cast_unsigned() < ev.end().as_ms()
+        })
+        .map(|(idx, _)| idx);
     if let Some(row) = matching_row {
         select_row_synced(app, row);
     }
@@ -1064,6 +1007,9 @@ fn apply_hlouis_select_by_style(app: &mut EditorApp) {
         if selected_styles.iter().any(|s| s == ev.style()) {
             rows.push(idx);
         }
+    }
+    if let Some(vis) = app.shell.grid.model.visible_slice() {
+        rows.retain(|r| vis.binary_search(r).is_ok());
     }
     if rows.is_empty() {
         "Select by Style: no matching lines.".clone_into(&mut app.shell.status_message);
@@ -1261,15 +1207,19 @@ fn seek_video_to_line_if_enabled(app: &mut EditorApp, line_idx: usize, should_se
         .and_then(|s| s.get_event(line_idx))
     {
         let start_ms = i64::from(ev.start().as_cs()) * 10;
-        app.shell.audio.video_marker_ms = Some(start_ms);
-        if let Some(pb) = app.shell.playback.as_mut() {
+        let marker_ms = if let Some(pb) = app.shell.playback.as_mut() {
             pb.seek_line_start(start_ms);
+            let ms = pb.current_time_ms();
             let f = pb
                 .current_frame()
                 .min(app.video.frame_count().saturating_sub(1));
             app.video.seek_and_present_frame(f);
             app.transport.requested_frame = Some(f);
-        }
+            ms
+        } else {
+            start_ms
+        };
+        app.shell.set_video_marker_for_current_frame(marker_ms);
     }
 }
 
@@ -1525,7 +1475,10 @@ pub(crate) fn execute_clean_tags(app: &mut EditorApp) -> Result<(), AppError> {
 }
 
 pub(crate) fn execute_select_overlaps(app: &mut EditorApp) {
-    let sel = find_overlapping_lines(app.shell.doc.script(), app.shell.doc.selection());
+    let mut sel = find_overlapping_lines(app.shell.doc.script(), app.shell.doc.selection());
+    if let Some(vis) = app.shell.grid.model.visible_slice() {
+        sel.retain(|r| vis.binary_search(r).is_ok());
+    }
     if let Some(&first) = sel.first() {
         app.shell.doc.set_selection(Some(first), &sel);
         app.shell.grid.model.set_selection(Some(first), &sel);

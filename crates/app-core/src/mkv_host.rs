@@ -513,10 +513,26 @@ fn poll_scan_job(app: &mut EditorApp) {
             j.cancel.store(true, Ordering::Relaxed);
             retire_handle(app, j.handle.take());
         }
+        app.shell.mkv_dialog.in_progress = false;
         return;
     }
-    if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed) {
-        job.cancel.store(true, Ordering::Relaxed);
+    let dismissed = job.cancel.load(Ordering::Relaxed)
+        || app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
+        || app.shell.dialogs.open != Some(ActiveDialog::MkvImport);
+    if dismissed {
+        if let Some(mut cancelled_job) = app.transport.mkv_scan_job.take() {
+            cancelled_job.cancel.store(true, Ordering::Relaxed);
+            retire_handle(app, cancelled_job.handle.take());
+        }
+        app.shell.mkv_dialog.in_progress = false;
+        if app.shell.dialogs.open == Some(ActiveDialog::MkvImport)
+            && app.shell.mkv_dialog.picker.rows().is_empty()
+        {
+            app.shell.dialogs.open = None;
+            app.last_open_dialog = None;
+        }
+        app.notify_status("MKV scan cancelled");
+        return;
     }
     app.shell.mkv_dialog.progress =
         f32::from_bits(job.progress_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
@@ -528,6 +544,12 @@ fn poll_scan_job(app: &mut EditorApp) {
             }
             app.shell.mkv_dialog.in_progress = false;
             app.shell.mkv_dialog.progress = 1.0;
+            if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
+                || app.shell.dialogs.open != Some(ActiveDialog::MkvImport)
+            {
+                app.notify_status("MKV scan cancelled");
+                return;
+            }
             match res {
                 MkvScanResult::AutoImported {
                     path,
@@ -577,8 +599,15 @@ fn poll_preview_job(app: &mut EditorApp) {
     let Some(ref job) = app.transport.mkv_preview_job else {
         return;
     };
-    if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed) {
-        job.cancel.store(true, Ordering::Relaxed);
+    let dismissed = job.cancel.load(Ordering::Relaxed)
+        || app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
+        || app.shell.dialogs.open != Some(ActiveDialog::MkvImport);
+    if dismissed {
+        if let Some(mut cancelled_job) = app.transport.mkv_preview_job.take() {
+            cancelled_job.cancel.store(true, Ordering::Relaxed);
+            retire_handle(app, cancelled_job.handle.take());
+        }
+        return;
     }
     match job.rx.try_recv() {
         Ok(res) => {
@@ -586,7 +615,10 @@ fn poll_preview_job(app: &mut EditorApp) {
             if let Some(mut done_job) = app.transport.mkv_preview_job.take() {
                 retire_handle(app, done_job.handle.take());
             }
-            if app.mkv_source_path.as_ref() != Some(&res.path) || res.track_number != expected_track
+            if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
+                || app.shell.dialogs.open != Some(ActiveDialog::MkvImport)
+                || app.mkv_source_path.as_ref() != Some(&res.path)
+                || res.track_number != expected_track
             {
                 return;
             }
@@ -636,8 +668,17 @@ fn poll_import_job(app: &mut EditorApp) {
         app.shell.mkv_dialog.in_progress = false;
         return;
     }
-    if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed) {
-        job.cancel.store(true, Ordering::Relaxed);
+    let dismissed = job.cancel.load(Ordering::Relaxed)
+        || app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
+        || app.shell.dialogs.open != Some(ActiveDialog::MkvImport);
+    if dismissed {
+        if let Some(mut cancelled_job) = app.transport.mkv_import_job.take() {
+            cancelled_job.cancel.store(true, Ordering::Relaxed);
+            retire_handle(app, cancelled_job.handle.take());
+        }
+        app.shell.mkv_dialog.in_progress = false;
+        app.notify_status("MKV import cancelled");
+        return;
     }
     app.shell.mkv_dialog.progress =
         f32::from_bits(job.progress_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
@@ -650,6 +691,12 @@ fn poll_import_job(app: &mut EditorApp) {
             }
             app.shell.mkv_dialog.in_progress = false;
             app.shell.mkv_dialog.progress = 1.0;
+            if app.shell.mkv_dialog.cancel_flag.load(Ordering::Relaxed)
+                || app.shell.dialogs.open != Some(ActiveDialog::MkvImport)
+            {
+                app.notify_status("MKV import cancelled");
+                return;
+            }
             match res {
                 Ok((out, warnings)) => {
                     if let Err(err) = apply_imported_mkv_output(app, &path, out, &warnings) {

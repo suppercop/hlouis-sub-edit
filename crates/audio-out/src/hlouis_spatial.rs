@@ -1238,6 +1238,10 @@ impl PcmSource for HLouisSpatialSource {
     fn prefetch_hint(&self, start_frame: u64) {
         self.inner.prefetch_hint(start_frame);
     }
+
+    fn prime_for_play(&self, start_frame: u64, max_wait: std::time::Duration) -> bool {
+        self.inner.prime_for_play(start_frame, max_wait)
+    }
 }
 
 #[cfg(test)]

@@ -331,6 +331,41 @@ pub fn evaluate_visual_state(
     evaluate_visual_state_with_text(script, event, event.text(), coords, video_time_ms)
 }
 
+const MIN_TRANSFORM_FACTOR: f64 = 1e-4;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ActiveTagTransforms {
+    frz: Option<(f64, f64)>,
+    frx: Option<(f64, f64)>,
+    fry: Option<(f64, f64)>,
+    fscx: Option<(f64, f64)>,
+    fscy: Option<(f64, f64)>,
+}
+
+#[inline]
+fn solve_transform_target(
+    desired: f64,
+    active: Option<(f64, f64)>,
+    min_target_floor: Option<f64>,
+) -> f64 {
+    let mut target = if let Some((base, factor)) = active {
+        // Guard tiny `factor` just past `t1` against division blow-up / Inf / NaN.
+        let safe_factor = if factor.is_finite() {
+            factor.max(MIN_TRANSFORM_FACTOR)
+        } else {
+            1.0
+        };
+        let solved = base + (desired - base) / safe_factor;
+        if solved.is_finite() { solved } else { desired }
+    } else {
+        desired
+    };
+    if let Some(floor) = min_target_floor {
+        target = target.max(floor);
+    }
+    round2(target)
+}
+
 /// Evaluates the frame-accurate visual state using an explicit `text` slice (avoiding cloning
 /// `event` when evaluating live un-flushed amend text).
 #[allow(clippy::similar_names)]
@@ -342,6 +377,17 @@ pub fn evaluate_visual_state_with_text(
     coords: &ScriptCoords,
     video_time_ms: i64,
 ) -> EffectiveVisualState {
+    evaluate_visual_state_core(script, event, text, coords, video_time_ms).0
+}
+
+#[allow(clippy::similar_names)]
+fn evaluate_visual_state_core(
+    script: &ScriptFile,
+    event: &AssEvent,
+    text: &str,
+    coords: &ScriptCoords,
+    video_time_ms: i64,
+) -> (EffectiveVisualState, ActiveTagTransforms) {
     let tags = parse_visual_tags(text);
     // Match Aegisub / libass style resolution: ASCII case-insensitive with leading `*` stripped.
     let style = script.styles_section().and_then(|s| {
@@ -381,61 +427,25 @@ pub fn evaluate_visual_state_with_text(
     };
     let org = tags.org.unwrap_or(pos);
 
-    let mut frz = tags
+    let frz = tags
         .frz
         .unwrap_or_else(|| style.map_or(0.0, ass_core::AssStyle::angle));
-    let mut frx = tags.frx.unwrap_or(0.0);
-    let mut fry = tags.fry.unwrap_or(0.0);
-    let mut fscx = tags
+    let frx = tags.frx.unwrap_or(0.0);
+    let fry = tags.fry.unwrap_or(0.0);
+    let fscx = tags
         .fscx
         .unwrap_or_else(|| style.map_or(100.0, ass_core::AssStyle::scale_x));
-    let mut fscy = tags
+    let fscy = tags
         .fscy
         .unwrap_or_else(|| style.map_or(100.0, ass_core::AssStyle::scale_y));
-    let mut rect_clip = tags.rect_clip.unwrap_or(RectClipSpec {
+    let rect_clip = tags.rect_clip.unwrap_or(RectClipSpec {
         x1: 0.0,
         y1: 0.0,
         x2: coords.play_res_x,
         y2: coords.play_res_y,
         inverted: false,
     });
-
-    // Apply all `\t(...)` transforms in order for frame-accurate evaluation at `video_time_ms`.
-    if let Some(body) = leading_block_body(text) {
-        for tb in &tags.transforms {
-            let f = tb.factor_at(rel_ms, dur_ms);
-            if f <= 0.0 {
-                continue;
-            }
-            let inner = &body[tb.tags_span.0..tb.tags_span.1];
-            let mut sub = ParsedVisualTags::default();
-            parse_tags_in_body(inner, &mut sub, false);
-            if let Some(target) = sub.frz {
-                frz += (target - frz) * f;
-            }
-            if let Some(target) = sub.frx {
-                frx += (target - frx) * f;
-            }
-            if let Some(target) = sub.fry {
-                fry += (target - fry) * f;
-            }
-            if let Some(target) = sub.fscx {
-                fscx += (target - fscx) * f;
-            }
-            if let Some(target) = sub.fscy {
-                fscy += (target - fscy) * f;
-            }
-            if let Some(target) = sub.rect_clip {
-                rect_clip.x1 += (target.x1 - rect_clip.x1) * f;
-                rect_clip.y1 += (target.y1 - rect_clip.y1) * f;
-                rect_clip.x2 += (target.x2 - rect_clip.x2) * f;
-                rect_clip.y2 += (target.y2 - rect_clip.y2) * f;
-                rect_clip.inverted = target.inverted;
-            }
-        }
-    }
-
-    EffectiveVisualState {
+    let mut state = EffectiveVisualState {
         pos,
         move_tag: tags.move_tag,
         org,
@@ -446,7 +456,60 @@ pub fn evaluate_visual_state_with_text(
         fscy,
         rect_clip,
         vector_clip: tags.vector_clip,
+    };
+    let active_transforms =
+        apply_active_transforms(text, &tags.transforms, rel_ms, dur_ms, &mut state);
+    (state, active_transforms)
+}
+
+fn apply_active_transforms(
+    text: &str,
+    transforms: &[TransformBlock],
+    rel_ms: i64,
+    dur_ms: i64,
+    state: &mut EffectiveVisualState,
+) -> ActiveTagTransforms {
+    let mut active_transforms = ActiveTagTransforms::default();
+    let Some(body) = leading_block_body(text) else {
+        return active_transforms;
+    };
+    for tb in transforms {
+        let f = tb.factor_at(rel_ms, dur_ms);
+        if f <= 0.0 {
+            continue;
+        }
+        let inner = &body[tb.tags_span.0..tb.tags_span.1];
+        let mut sub = ParsedVisualTags::default();
+        parse_tags_in_body(inner, &mut sub, false);
+        if let Some(target) = sub.frz {
+            active_transforms.frz = Some((state.frz, f));
+            state.frz += (target - state.frz) * f;
+        }
+        if let Some(target) = sub.frx {
+            active_transforms.frx = Some((state.frx, f));
+            state.frx += (target - state.frx) * f;
+        }
+        if let Some(target) = sub.fry {
+            active_transforms.fry = Some((state.fry, f));
+            state.fry += (target - state.fry) * f;
+        }
+        if let Some(target) = sub.fscx {
+            active_transforms.fscx = Some((state.fscx, f));
+            state.fscx += (target - state.fscx) * f;
+        }
+        if let Some(target) = sub.fscy {
+            active_transforms.fscy = Some((state.fscy, f));
+            state.fscy += (target - state.fscy) * f;
+        }
+        if let Some(target) = sub.rect_clip {
+            state.rect_clip.x1 += (target.x1 - state.rect_clip.x1) * f;
+            state.rect_clip.y1 += (target.y1 - state.rect_clip.y1) * f;
+            state.rect_clip.x2 += (target.x2 - state.rect_clip.x2) * f;
+            state.rect_clip.y2 += (target.y2 - state.rect_clip.y2) * f;
+            state.rect_clip.inverted = target.inverted;
+        }
     }
+    active_transforms
 }
 
 /// Which endpoint(s) of a `\move` tag are being dragged.
@@ -556,7 +619,8 @@ pub fn apply_visual_op_into(
         (line_end_ms - line_start_ms).max(1),
     ));
 
-    let eff = evaluate_visual_state_with_text(script, event, baseline_text, coords, video_time_ms);
+    let (eff, active_tf) =
+        evaluate_visual_state_core(script, event, baseline_text, coords, video_time_ms);
 
     match op {
         VisualEditOp::SetPos(p) => {
@@ -676,11 +740,12 @@ pub fn apply_visual_op_into(
             upsert_tag_replacing_into(baseline_text, "org", None, tag_scratch, None, out);
         }
         VisualEditOp::RotateZ { abs_deg, delta_deg } => {
-            let deg = if is_active {
-                round2(*abs_deg)
+            let desired = if is_active {
+                *abs_deg
             } else {
-                round2(eff.frz + delta_deg)
+                eff.frz + delta_deg
             };
+            let deg = solve_transform_target(desired, active_tf.frz, None);
             tag_scratch.clear();
             let _ = write!(tag_scratch, "\\frz{deg}");
             upsert_tag_replacing_into(
@@ -698,16 +763,10 @@ pub fn apply_visual_op_into(
             delta_x,
             delta_y,
         } => {
-            let rx = if is_active {
-                round2(*abs_x)
-            } else {
-                round2(eff.frx + delta_x)
-            };
-            let ry = if is_active {
-                round2(*abs_y)
-            } else {
-                round2(eff.fry + delta_y)
-            };
+            let desired_x = if is_active { *abs_x } else { eff.frx + delta_x };
+            let desired_y = if is_active { *abs_y } else { eff.fry + delta_y };
+            let rx = solve_transform_target(desired_x, active_tf.frx, None);
+            let ry = solve_transform_target(desired_y, active_tf.fry, None);
             tag_scratch.clear();
             let _ = write!(tag_scratch, "\\frx{rx}");
             let mut tag2_buf = StackTagBuf::new();
@@ -728,16 +787,26 @@ pub fn apply_visual_op_into(
             ratio_x,
             ratio_y,
         } => {
-            let sx = if is_active {
-                round2(scale_x.max(1.0))
+            let desired_x = if is_active {
+                scale_x.max(1.0)
             } else {
-                round2((eff.fscx * ratio_x).max(1.0))
+                (eff.fscx * ratio_x).max(1.0)
             };
-            let sy = if is_active {
-                round2(scale_y.max(1.0))
+            let desired_y = if is_active {
+                scale_y.max(1.0)
             } else {
-                round2((eff.fscy * ratio_y).max(1.0))
+                (eff.fscy * ratio_y).max(1.0)
             };
+            let sx = solve_transform_target(
+                desired_x,
+                active_tf.fscx,
+                Some(if active_tf.fscx.is_some() { 0.0 } else { 1.0 }),
+            );
+            let sy = solve_transform_target(
+                desired_y,
+                active_tf.fscy,
+                Some(if active_tf.fscy.is_some() { 0.0 } else { 1.0 }),
+            );
             tag_scratch.clear();
             let _ = write!(tag_scratch, "\\fscx{sx}");
             let mut tag2_buf = StackTagBuf::new();
@@ -1905,10 +1974,14 @@ mod tests {
             &mut tag,
             &mut out,
         );
+        // Editing `\frz` at rel=800 updates `\t(..., \frz...)` inverting factor f=0.8 so
+        // evaluating at rel=800 yields the dragged 120 deg (`0 + (120 - 0) / 0.8 = 150`).
         assert_eq!(
             out,
-            r"{\move(100,200,500,600,0,1000)\frz0\t(0,1000,\frz120)}Hi"
+            r"{\move(100,200,500,600,0,1000)\frz0\t(0,1000,\frz150)}Hi"
         );
+        let after = evaluate_visual_state_with_text(&script, ev, &out, &coords, 1800);
+        assert!((after.frz - 120.0).abs() < 1e-3);
 
         // Editing `\frz` at rel=0 updates the base `\frz` tag.
         apply_visual_op_into(
@@ -2240,5 +2313,170 @@ mod tests {
         };
         let f = tb.factor_at(0, 1000);
         assert!(f.is_finite() && (f - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn transform_drag_inverts_factor_for_rotate_z_rotate_xy_and_scale_with_and_without_accel() {
+        let script = ScriptFile::new_default();
+        let coords = ScriptCoords::default();
+        let mut tag = String::new();
+        let mut out = String::new();
+
+        // 1. RotateZ at midpoint f=0.5: base 45 deg, desired 50 deg -> target 55 deg -> eval 50 deg.
+        let ev_z = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\frz45\t(0,1000,\frz90)}Z",
+        );
+        apply_visual_op_into(
+            &script,
+            &ev_z,
+            ev_z.text(),
+            true,
+            &coords,
+            500,
+            &VisualEditOp::RotateZ {
+                abs_deg: 50.0,
+                delta_deg: 0.0,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(out, r"{\frz45\t(0,1000,\frz55)}Z");
+        let st_z = evaluate_visual_state_with_text(&script, &ev_z, &out, &coords, 500);
+        assert!((st_z.frz - 50.0).abs() < 1e-3, "got {}", st_z.frz);
+
+        // 2. RotateZ with accel=2.0 at midpoint (u=0.5 -> f=0.25): base 0, desired 20 -> target 80.
+        let ev_acc = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\frz0\t(0,1000,2,\frz40)}Zacc",
+        );
+        apply_visual_op_into(
+            &script,
+            &ev_acc,
+            ev_acc.text(),
+            true,
+            &coords,
+            500,
+            &VisualEditOp::RotateZ {
+                abs_deg: 20.0,
+                delta_deg: 0.0,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(out, r"{\frz0\t(0,1000,2,\frz80)}Zacc");
+        let st_acc = evaluate_visual_state_with_text(&script, &ev_acc, &out, &coords, 500);
+        assert!((st_acc.frz - 20.0).abs() < 1e-3, "got {}", st_acc.frz);
+
+        // 3. RotateXY inside \t with accel=2.0 (f=0.25) & mixed top-level/transform delta (is_active=false).
+        let ev_xy = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\frx10\fry20\t(0,1000,2,\frx50\fry60)}XY",
+        );
+        apply_visual_op_into(
+            &script,
+            &ev_xy,
+            ev_xy.text(),
+            true,
+            &coords,
+            500,
+            &VisualEditOp::RotateXY {
+                abs_x: 25.0,
+                abs_y: 40.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(out, r"{\frx10\fry20\t(0,1000,2,\frx70\fry100)}XY");
+        let st_xy = evaluate_visual_state_with_text(&script, &ev_xy, &out, &coords, 500);
+        assert!((st_xy.frx - 25.0).abs() < 1e-3);
+        assert!((st_xy.fry - 40.0).abs() < 1e-3);
+
+        // 4. Scale inside \t(0,1000, ...) linear (f=0.5) & non-linear accel=0.5 (f=sqrt(0.5)).
+        let ev_sc = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\fscx100\fscy100\t(0,1000,\fscx150\fscy200)}S",
+        );
+        apply_visual_op_into(
+            &script,
+            &ev_sc,
+            ev_sc.text(),
+            true,
+            &coords,
+            500,
+            &VisualEditOp::Scale {
+                scale_x: 130.0,
+                scale_y: 180.0,
+                ratio_x: 1.0,
+                ratio_y: 1.0,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(out, r"{\fscx100\fscy100\t(0,1000,\fscx160\fscy260)}S");
+        let st_sc = evaluate_visual_state_with_text(&script, &ev_sc, &out, &coords, 500);
+        assert!((st_sc.fscx - 130.0).abs() < 1e-3);
+        assert!((st_sc.fscy - 180.0).abs() < 1e-3);
+
+        // Scale with accel=0.5 at rel=250 (u=0.25 -> f=0.5), multi-select ratio (is_active=false).
+        let ev_sc_acc = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\fscx100\fscy100\t(0,1000,0.5,\fscx200\fscy140)}Sacc",
+        );
+        // At t=250, eff.fscx = 150, eff.fscy = 120. Ratio 1.1 -> desired = (165, 132).
+        // Solved targets at f=0.5: 100 + (165-100)/0.5 = 230, 100 + (132-100)/0.5 = 164.
+        apply_visual_op_into(
+            &script,
+            &ev_sc_acc,
+            ev_sc_acc.text(),
+            false,
+            &coords,
+            250,
+            &VisualEditOp::Scale {
+                scale_x: 0.0,
+                scale_y: 0.0,
+                ratio_x: 1.1,
+                ratio_y: 1.1,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            r"{\fscx100\fscy100\t(0,1000,0.5,\fscx230\fscy164)}Sacc"
+        );
+        let st_sc_acc = evaluate_visual_state_with_text(&script, &ev_sc_acc, &out, &coords, 250);
+        assert!((st_sc_acc.fscx - 165.0).abs() < 1e-3);
+        assert!((st_sc_acc.fscy - 132.0).abs() < 1e-3);
+
+        // 5. Tiny positive factor guard (u = 1e-3, accel = 10 -> f = 1e-30) never yields Inf/NaN.
+        let ev_tiny = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            r"{\frz0\t(0,1000,10,\frz90)}Tiny",
+        );
+        apply_visual_op_into(
+            &script,
+            &ev_tiny,
+            ev_tiny.text(),
+            true,
+            &coords,
+            1,
+            &VisualEditOp::RotateZ {
+                abs_deg: 10.0,
+                delta_deg: 0.0,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert!(!out.contains("inf") && !out.contains("NaN"), "{out}");
     }
 }

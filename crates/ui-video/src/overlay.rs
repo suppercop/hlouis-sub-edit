@@ -5,7 +5,7 @@
 //! `freehand_scratch`) are pre-allocated and reused across frames.
 
 use crate::{ActiveVisualTool, VideoGuideMode, VideoPanelAction, VideoPanelState, with_alpha};
-use egui::{Color32, Key, Mesh, Pos2, Rect, Response, Shape, Stroke, Ui, Vec2};
+use egui::{Color32, Key, Mesh, Pos2, Rect, Response, Shape, Stroke, TextureId, Ui, Vec2};
 use i18n_catalog::Catalog;
 use std::fmt::Write as _;
 use theme::Palette;
@@ -353,6 +353,18 @@ impl VisualOverlayState {
         }
     }
 
+    /// Aborts any active pointer drag on this overlay (e.g. when Undo/Redo fires mid-drag),
+    /// clearing internal drag flags, scratch state, and queued events without emitting `DragEnd`.
+    pub fn cancel_active_drag(&mut self) {
+        self.drag_active = false;
+        self.drag_origin_mode = false;
+        self.drag_rect_handle = OverlayRectHandle::None;
+        self.drag_persp_corner = None;
+        self.drag_persp_ring = false;
+        self.freehand_scratch.clear();
+        self.pending_events.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn set_drag_active_for_test(&mut self, active: bool) {
         self.drag_active = active;
@@ -466,6 +478,19 @@ pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -
         if inp.modifiers.ctrl || inp.modifiers.alt || inp.modifiers.command || inp.modifiers.shift {
             return;
         }
+        if inp.key_pressed(Key::Escape) {
+            if state.tracker_drag_idx.is_some() {
+                state.tracker_drag_idx = None;
+                state.tracker_drag_last_video = None;
+                handled = true;
+            }
+            if state.overlay.is_dragging() || state.dragging_vertex.is_some() {
+                state.overlay.end_active_drag(state.active_tool);
+                state.dragging_vertex = None;
+                handled = true;
+            }
+            return;
+        }
         if inp.key_pressed(Key::G) {
             state.guide_mode = state.guide_mode.next();
             handled = true;
@@ -523,6 +548,7 @@ pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -
                 });
             handled = true;
         } else if state.active_tool == ActiveVisualTool::VectorClip {
+            let prev_vclip = state.vclip_mode;
             if inp.key_pressed(Key::Num1) {
                 state.vclip_mode = VectorClipMode::Drag;
                 handled = true;
@@ -582,8 +608,18 @@ pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -
                     });
                 handled = true;
             }
+            if state.vclip_mode != prev_vclip
+                && (state.overlay.is_dragging() || state.dragging_vertex.is_some())
+            {
+                state.overlay.end_active_drag(ActiveVisualTool::VectorClip);
+                state.dragging_vertex = None;
+            }
         }
     });
+    if state.eyedropper_active && (state.overlay.is_dragging() || state.dragging_vertex.is_some()) {
+        state.overlay.end_active_drag(state.active_tool);
+        state.dragging_vertex = None;
+    }
     handled
 }
 
@@ -643,7 +679,7 @@ pub(crate) fn handle_video_canvas_interaction(
         state.overlay.hover_script_pos = None;
     }
 
-    let (mods, press_origin) = ui.ctx().input(|i| {
+    let (mods, press_origin, primary_down) = ui.ctx().input(|i| {
         let mut sh = i.modifiers.shift;
         let mut ct = i.modifiers.ctrl || i.modifiers.command;
         let mut al = i.modifiers.alt;
@@ -666,11 +702,14 @@ pub(crate) fn handle_video_canvas_interaction(
                 alt: al,
             },
             i.pointer.press_origin(),
+            i.pointer.primary_down(),
         )
     });
+    let drag_ended = resp.drag_stopped() || (!resp.dragged() && !primary_down);
 
     if state.tracker_overlay.is_some()
-        && let Some(act) = handle_tracker_quad_interaction(resp, press_origin, video_rect, state)
+        && let Some(act) =
+            handle_tracker_quad_interaction(resp, press_origin, drag_ended, video_rect, state)
     {
         return Some(act);
     }
@@ -790,7 +829,7 @@ pub(crate) fn handle_video_canvas_interaction(
                     });
                 action = Some(VideoPanelAction::VisualOverlayEdited);
             }
-            if resp.drag_stopped() && state.overlay.drag_active {
+            if drag_ended && state.overlay.drag_active {
                 state.overlay.drag_active = false;
                 state
                     .overlay
@@ -867,8 +906,9 @@ pub(crate) fn handle_video_canvas_interaction(
                 }
                 action = Some(VideoPanelAction::VisualOverlayEdited);
             }
-            if resp.drag_stopped() && state.overlay.drag_active {
+            if drag_ended && state.overlay.drag_active {
                 state.overlay.drag_active = false;
+                state.overlay.drag_origin_mode = false;
                 state
                     .overlay
                     .pending_events
@@ -945,8 +985,9 @@ pub(crate) fn handle_video_canvas_interaction(
                 }
                 action = Some(VideoPanelAction::VisualOverlayEdited);
             }
-            if resp.drag_stopped() && state.overlay.drag_active {
+            if drag_ended && state.overlay.drag_active {
                 state.overlay.drag_active = false;
+                state.overlay.drag_origin_mode = false;
                 state
                     .overlay
                     .pending_events
@@ -1004,7 +1045,7 @@ pub(crate) fn handle_video_canvas_interaction(
                     });
                 action = Some(VideoPanelAction::VisualOverlayEdited);
             }
-            if resp.drag_stopped() && state.overlay.drag_active {
+            if drag_ended && state.overlay.drag_active {
                 state.overlay.drag_active = false;
                 state
                     .overlay
@@ -1124,7 +1165,7 @@ pub(crate) fn handle_video_canvas_interaction(
                     });
                 action = Some(VideoPanelAction::VisualOverlayEdited);
             }
-            if resp.drag_stopped() && state.overlay.drag_active {
+            if drag_ended && state.overlay.drag_active {
                 state.overlay.drag_active = false;
                 state.overlay.drag_rect_handle = OverlayRectHandle::None;
                 state
@@ -1136,11 +1177,24 @@ pub(crate) fn handle_video_canvas_interaction(
             }
         }
         ActiveVisualTool::VectorClip => {
-            action = handle_vector_clip_interaction(resp, video_rect, press_origin, mods, state);
+            action = handle_vector_clip_interaction(
+                resp,
+                video_rect,
+                press_origin,
+                drag_ended,
+                mods,
+                state,
+            );
         }
         ActiveVisualTool::Perspective => {
-            action = handle_perspective_input(state, video_rect, resp, press_origin, mods);
+            action =
+                handle_perspective_input(state, video_rect, resp, press_origin, drag_ended, mods);
         }
+    }
+
+    if drag_ended && (state.overlay.drag_active || state.dragging_vertex.is_some()) {
+        state.overlay.end_active_drag(state.active_tool);
+        state.dragging_vertex = None;
     }
 
     action
@@ -1174,6 +1228,7 @@ fn handle_vector_clip_interaction(
     resp: &Response,
     video_rect: Rect,
     press_origin: Option<Pos2>,
+    drag_ended: bool,
     mods: Modifiers,
     state: &mut VideoPanelState,
 ) -> Option<VideoPanelAction> {
@@ -1259,7 +1314,7 @@ fn handle_vector_clip_interaction(
                     .push(VisualOverlayEvent::VectorClipLive { inverted });
                 action = Some(VideoPanelAction::VisualOverlayEdited);
             }
-            if resp.drag_stopped() && state.overlay.drag_active {
+            if drag_ended && state.overlay.drag_active {
                 state.overlay.drag_active = false;
                 state.dragging_vertex = None;
                 state
@@ -1388,7 +1443,7 @@ fn handle_vector_clip_interaction(
                     state.overlay.freehand_scratch.push(sp);
                 }
             }
-            if resp.drag_stopped() && state.overlay.drag_active {
+            if drag_ended && state.overlay.drag_active {
                 state.overlay.drag_active = false;
                 if state.overlay.freehand_scratch.len() >= 2 {
                     let scale = state.vclip_path.coord_scale();
@@ -1447,6 +1502,7 @@ fn handle_perspective_input(
     video_rect: Rect,
     resp: &Response,
     press_origin: Option<Pos2>,
+    drag_ended: bool,
     mods: Modifiers,
 ) -> Option<VideoPanelAction> {
     let mut action = None;
@@ -1544,7 +1600,7 @@ fn handle_perspective_input(
             action = Some(VideoPanelAction::VisualOverlayEdited);
         }
     }
-    if resp.drag_stopped() && state.overlay.drag_active {
+    if drag_ended && state.overlay.drag_active {
         state.overlay.drag_active = false;
         state.overlay.drag_persp_corner = None;
         state.overlay.drag_persp_ring = false;
@@ -2004,6 +2060,105 @@ fn paint_vector_clip_overlay(
     }
 }
 
+const CROSSHAIR_ATLAS_CHARS: [u8; 13] = *b"0123456789-, ";
+
+pub(crate) struct CrosshairGlyph {
+    advance: f32,
+    vertices: Vec<egui::epaint::Vertex>,
+    indices: Vec<u32>,
+}
+
+pub(crate) struct CrosshairGlyphAtlas {
+    key: (u32, u64, Color32),
+    texture_id: TextureId,
+    line_height: f32,
+    glyphs: [CrosshairGlyph; 13],
+}
+
+pub(crate) struct CrosshairMeshCache {
+    ix: i64,
+    iy: i64,
+    color: Color32,
+    ppp_bits: u32,
+    epoch: u64,
+    left_bits: u32,
+    top_bits: u32,
+    pub(crate) mesh: std::sync::Arc<Mesh>,
+}
+
+#[inline]
+const fn crosshair_glyph_index(b: u8) -> Option<usize> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as usize),
+        b'-' => Some(10),
+        b',' => Some(11),
+        b' ' => Some(12),
+        _ => None,
+    }
+}
+
+fn ensure_crosshair_glyph_atlas(
+    painter: &egui::Painter,
+    slot: &mut Option<std::sync::Arc<CrosshairGlyphAtlas>>,
+    ppp_bits: u32,
+    epoch: u64,
+    text_col: Color32,
+) -> std::sync::Arc<CrosshairGlyphAtlas> {
+    let key = (ppp_bits, epoch, text_col);
+    if let Some(atlas) = slot.as_ref()
+        && atlas.key == key
+    {
+        return std::sync::Arc::clone(atlas);
+    }
+    let font = egui::FontId::monospace(11.0);
+    let mut texture_id = TextureId::default();
+    let mut line_height = 12.0_f32;
+    let glyphs = std::array::from_fn(|i| {
+        let mut s = String::with_capacity(1);
+        s.push(char::from(CROSSHAIR_ATLAS_CHARS[i]));
+        let g = painter.layout_no_wrap(s, font.clone(), text_col);
+        line_height = line_height.max(g.size().y);
+        let advance = g.size().x;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for row in &g.rows {
+            let row_mesh = &row.row.visuals.mesh;
+            if !row_mesh.vertices.is_empty() {
+                texture_id = row_mesh.texture_id;
+                let base = u32::try_from(vertices.len()).unwrap_or(0);
+                let row_off = row.pos.to_vec2();
+                for v in &row_mesh.vertices {
+                    vertices.push(egui::epaint::Vertex {
+                        pos: v.pos + row_off,
+                        uv: v.uv,
+                        color: if v.color == Color32::PLACEHOLDER {
+                            text_col
+                        } else {
+                            v.color
+                        },
+                    });
+                }
+                for &ix in &row_mesh.indices {
+                    indices.push(base + ix);
+                }
+            }
+        }
+        CrosshairGlyph {
+            advance,
+            vertices,
+            indices,
+        }
+    });
+    let atlas = std::sync::Arc::new(CrosshairGlyphAtlas {
+        key,
+        texture_id,
+        line_height,
+        glyphs,
+    });
+    *slot = Some(std::sync::Arc::clone(&atlas));
+    atlas
+}
+
 /// Paints the active visual tool overlay onto `painter` inside `video_rect`.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn paint_visual_overlay_impl(
@@ -2065,38 +2220,28 @@ pub(crate) fn paint_visual_overlay_impl(
                     let text_col = rgba(palette.text_primary);
                     let epoch = state.crosshair_epoch.sync(painter.ctx());
                     let ppp_bits = ppp.to_bits();
-                    let galley = match &state.crosshair_galley {
-                        Some((hx, hy, c, pb, ep, g))
-                            if *hx == ix
-                                && *hy == iy
-                                && *c == text_col
-                                && *pb == ppp_bits
-                                && *ep == epoch =>
-                        {
-                            std::sync::Arc::clone(g)
+                    let atlas = ensure_crosshair_glyph_atlas(
+                        painter,
+                        &mut state.crosshair_glyph_atlas,
+                        ppp_bits,
+                        epoch,
+                        text_col,
+                    );
+                    state.crosshair_buf.clear();
+                    let _ = write!(state.crosshair_buf, "{ix}, {iy}");
+                    let mut text_w = 0.0_f32;
+                    let mut vert_count = 0usize;
+                    let mut idx_count = 0usize;
+                    for &b in state.crosshair_buf.as_bytes() {
+                        if let Some(gi) = crosshair_glyph_index(b) {
+                            let gl = &atlas.glyphs[gi];
+                            text_w += gl.advance;
+                            vert_count += gl.vertices.len();
+                            idx_count += gl.indices.len();
                         }
-                        _ => {
-                            use std::fmt::Write as _;
-                            state.crosshair_buf.clear();
-                            let _ = write!(state.crosshair_buf, "{ix}, {iy}");
-                            let g = painter.layout_no_wrap(
-                                state.crosshair_buf.clone(),
-                                egui::FontId::monospace(11.0),
-                                text_col,
-                            );
-                            state.crosshair_galley = Some((
-                                ix,
-                                iy,
-                                text_col,
-                                ppp_bits,
-                                epoch,
-                                std::sync::Arc::clone(&g),
-                            ));
-                            g
-                        }
-                    };
+                    }
                     let pad = Vec2::new(4.0, 2.0);
-                    let box_size = galley.size() + pad * 2.0;
+                    let box_size = Vec2::new(text_w, atlas.line_height) + pad * 2.0;
                     let mut lx = cx + 8.0;
                     if lx + box_size.x > video_rect.right() - 2.0 {
                         lx = (cx - 8.0 - box_size.x).max(video_rect.left() + 2.0);
@@ -2107,7 +2252,64 @@ pub(crate) fn paint_visual_overlay_impl(
                     }
                     let bg_rect = Rect::from_min_size(Pos2::new(lx, ly), box_size);
                     painter.rect_filled(bg_rect, 2.0, with_alpha(rgba(palette.window_bg), 220));
-                    painter.galley(bg_rect.min + pad, galley, rgba(palette.text_primary));
+                    let text_origin = bg_rect.min + pad;
+                    let left_bits = text_origin.x.to_bits();
+                    let top_bits = text_origin.y.to_bits();
+                    let mesh_arc = match &state.crosshair_mesh_cache {
+                        Some(cached)
+                            if cached.ix == ix
+                                && cached.iy == iy
+                                && cached.color == text_col
+                                && cached.ppp_bits == ppp_bits
+                                && cached.epoch == epoch
+                                && cached.left_bits == left_bits
+                                && cached.top_bits == top_bits =>
+                        {
+                            std::sync::Arc::clone(&cached.mesh)
+                        }
+                        _ => {
+                            let mut mesh = Mesh::with_texture(atlas.texture_id);
+                            mesh.vertices.reserve(vert_count);
+                            mesh.indices.reserve(idx_count);
+                            let mut pen_x = text_origin.x;
+                            let pen_y = text_origin.y;
+                            for &b in state.crosshair_buf.as_bytes() {
+                                if let Some(gi) = crosshair_glyph_index(b) {
+                                    let gl = &atlas.glyphs[gi];
+                                    if !gl.vertices.is_empty() {
+                                        let base = u32::try_from(mesh.vertices.len()).unwrap_or(0);
+                                        let offset = Vec2::new(pen_x, pen_y);
+                                        for v in &gl.vertices {
+                                            mesh.vertices.push(egui::epaint::Vertex {
+                                                pos: v.pos + offset,
+                                                uv: v.uv,
+                                                color: v.color,
+                                            });
+                                        }
+                                        for &idx in &gl.indices {
+                                            mesh.indices.push(base + idx);
+                                        }
+                                    }
+                                    pen_x += gl.advance;
+                                }
+                            }
+                            let arc = std::sync::Arc::new(mesh);
+                            state.crosshair_mesh_cache = Some(CrosshairMeshCache {
+                                ix,
+                                iy,
+                                color: text_col,
+                                ppp_bits,
+                                epoch,
+                                left_bits,
+                                top_bits,
+                                mesh: std::sync::Arc::clone(&arc),
+                            });
+                            arc
+                        }
+                    };
+                    if !mesh_arc.indices.is_empty() {
+                        painter.add(Shape::Mesh(mesh_arc));
+                    }
                 }
             }
         }
@@ -2399,6 +2601,7 @@ fn point_in_quad_screen(p: Pos2, qs: [Pos2; 4]) -> bool {
 fn handle_tracker_quad_interaction(
     resp: &Response,
     press_origin: Option<Pos2>,
+    drag_ended: bool,
     video_rect: Rect,
     state: &mut VideoPanelState,
 ) -> Option<VideoPanelAction> {
@@ -2454,7 +2657,7 @@ fn handle_tracker_quad_interaction(
         action = Some(VideoPanelAction::SignTrackerQuadEdited);
     }
 
-    if resp.drag_stopped() && state.tracker_drag_idx.is_some() {
+    if drag_ended && state.tracker_drag_idx.is_some() {
         state.tracker_drag_idx = None;
         state.tracker_drag_last_video = None;
     }

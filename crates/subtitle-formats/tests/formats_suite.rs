@@ -474,7 +474,7 @@ fn microdvd_golden_and_tricky_corpus() {
     )
     .expect("write MicroDVD");
     assert!(written.starts_with("{1}{1}25.000000\n"));
-    assert!(written.contains("{25}{76}Italic whole|Second line\n"));
+    assert!(written.contains("{25}{75}Italic whole|Second line\n"));
 }
 
 #[test]

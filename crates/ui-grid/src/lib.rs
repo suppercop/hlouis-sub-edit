@@ -1281,6 +1281,17 @@ impl SubtitleGridState {
     /// Recomputes the quick-filter visibility mask against `script` in O(N) with zero per-row
     /// allocations on ASCII queries using Boyer-Moore-Horspool skipping.
     pub fn apply_quick_filter(&mut self, script: &ScriptFile) {
+        self.apply_quick_filter_with_text_override(script, None);
+    }
+
+    /// Variant of [`Self::apply_quick_filter`] that evaluates `text_override` (`(row_idx, text)`)
+    /// in place of `ev.text()` for an active un-flushed `EditBox` `amend_text` without breaking
+    /// undo coalescing or adding any per-row branch inside the full-script scan loop.
+    pub fn apply_quick_filter_with_text_override(
+        &mut self,
+        script: &ScriptFile,
+        text_override: Option<(usize, &str)>,
+    ) {
         if !self.filter.is_active() {
             self.model.clear_filter();
             return;
@@ -1351,6 +1362,25 @@ impl SubtitleGridState {
                         .is_none_or(|n| n.matches_with_scratch(ev.text(), &mut scratch));
                 mask.push(u8::from(pass));
             }
+        }
+        if let Some((ov_idx, ov_text)) = text_override
+            && let Some(slot) = mask.get_mut(ov_idx)
+            && let Some(ev) = sec.get_event(ov_idx)
+        {
+            let pass = (!overlaps_only || self.model.is_overlapping(ov_idx))
+                && style_n
+                    .as_ref()
+                    .is_none_or(|n| n.matches_with_scratch(ev.style(), &mut scratch))
+                && actor_n
+                    .as_ref()
+                    .is_none_or(|n| n.matches_with_scratch(ev.name(), &mut scratch))
+                && effect_n
+                    .as_ref()
+                    .is_none_or(|n| n.matches_with_scratch(ev.effect(), &mut scratch))
+                && text_n
+                    .as_ref()
+                    .is_none_or(|n| n.matches_with_scratch(ov_text, &mut scratch));
+            *slot = u8::from(pass);
         }
         self.filter_scratch = scratch;
         self.model.set_filter_mask(Some(mask));

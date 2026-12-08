@@ -76,6 +76,12 @@ pub struct TransportState {
     /// Cached non-event sections (`[Script Info]`, `[V4+ Styles]`, `[Fonts]`, `[Graphics]`,
     /// plus `[Events]` header & `Format:` line) rebuilt only when static script parts change.
     snippet_header_prefix: String,
+    /// Cached `[Events]\nFormat: ...` header prefix for zero-copy events-only updates (B07/B26).
+    snippet_events_header: String,
+    /// Static header `(hash, using_second)` currently loaded into the video renderer's track.
+    renderer_static_rev: Option<(u64, bool)>,
+    /// O(1) cache `(non_text_rev, fonts_rev, using_second, static_hash)` so keystrokes skip hashing.
+    cached_static_hash: Option<(u64, u64, bool, u64)>,
     snippet_static_rev: Option<(u64, u64, bool)>,
     snippet_cache_rev: Option<(u64, bool)>,
     /// Reusable per-frame event hit buffer (`D-27`, zero allocations on idle/playback scrub).
@@ -123,13 +129,18 @@ pub struct TransportState {
     pub(crate) vad_scan_rx:
         Option<std::sync::mpsc::Receiver<(String, Vec<timing_controller::SpeechSegment>)>>,
     pub(crate) vad_scan_pending_key: Option<String>,
-    /// Cached `(frame_count, cfr_or_hash, frame_times_cs)` table for frame-shift operations (`D-25`).
+    /// Cached `(frame_count, cfr_or_hash, frame_times_cs)` table for automation/exact lookups (`D-25`).
     pub(crate) cached_frame_times: Option<(u32, u64, std::sync::Arc<Vec<u32>>)>,
+    /// Cached `(frame_count, cfr_or_hash, start_cs, end_cs)` frame-boundary tables (`TimeType::Start` / `TimeType::End`) for Shift Times (`B04`).
+    pub(crate) cached_frame_bounds: Option<CachedFrameBounds>,
     /// Tracks whether playback/audio was active before a video seekbar drag started (`#94`).
     pub(crate) seek_drag_resume: bool,
     /// Tracked launcher threads for `File -> New Window` (`I-11`).
     pub(crate) new_window_launchers: Vec<WindowLauncherHandle>,
 }
+
+pub(crate) type FrameBoundsPair = (std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<u32>>);
+pub(crate) type CachedFrameBounds = (u32, u64, std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<u32>>);
 
 pub(crate) type WindowLauncherHandle = (
     std::sync::mpsc::Receiver<Result<(), String>>,
@@ -150,6 +161,9 @@ impl Default for TransportState {
             snippet_seg_cap: 0,
             snippet_tree_stack: Vec::with_capacity(64),
             snippet_header_prefix: String::new(),
+            snippet_events_header: String::new(),
+            renderer_static_rev: None,
+            cached_static_hash: None,
             snippet_static_rev: None,
             snippet_cache_rev: None,
             snippet_hits_scratch: Vec::with_capacity(16),
@@ -180,6 +194,7 @@ impl Default for TransportState {
             vad_scan_rx: None,
             vad_scan_pending_key: None,
             cached_frame_times: None,
+            cached_frame_bounds: None,
             seek_drag_resume: false,
             new_window_launchers: Vec::new(),
         }
@@ -255,12 +270,15 @@ impl TransportState {
         self.last_marker_rev = None;
         self.last_snippet_frame_cs = None;
         self.renderer_has_full_script = false;
+        self.renderer_static_rev = None;
+        self.cached_static_hash = None;
         self.playback_script_revision = None;
         self.snippet_static_rev = None;
         self.snippet_cache_rev = None;
         self.requested_frame = None;
         self.active_line_play = None;
         self.last_composited_key = None;
+        self.seek_drag_resume = false;
     }
 }
 
@@ -985,6 +1003,8 @@ impl EditorApp {
                 frame,
             );
             let cur_frame = pb.current_frame();
+            let cur_ms = pb.current_time_ms();
+            self.shell.set_video_marker_for_current_frame(cur_ms);
             let kfs = self.shell.loaded_keyframes.clone();
             let tc = self.active_video_timecodes();
             self.refresh_markers(&kfs, &tc);
@@ -1017,6 +1037,8 @@ impl EditorApp {
                     && let Some(pb) = self.shell.playback.as_mut()
                 {
                     pb.seek_frame(restore.frame.min(meta.frame_count.saturating_sub(1)));
+                    let ms = pb.current_time_ms();
+                    self.shell.set_video_marker_for_current_frame(ms);
                 }
             }
             self.refresh_markers(&meta.keyframes, &meta.timecodes);
@@ -1625,6 +1647,7 @@ impl EditorApp {
         self.transport.pending_audio = None;
         self.transport.audio_only_end_ms = None;
         self.transport.active_line_play = None;
+        self.transport.seek_drag_resume = false;
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.pause();
         }
@@ -1926,10 +1949,15 @@ impl EditorApp {
                         .map(str::to_owned)
                     && let Some(ref mut k) = self.shell.karaoke
                     && let Some(cmd) = k.commit(&orig_text)
-                    && let Err(e) =
-                        self.commit_and_sync("karaoke timing", cmd, document::CommitType::TEXT)
                 {
-                    self.notify_error(format!("Karaoke commit failed: {e}"));
+                    let ct = if matches!(cmd, ass_core::EditCommand::ModifyEventText { .. }) {
+                        document::CommitType::TEXT
+                    } else {
+                        document::CommitType::TEXT.union(document::CommitType::TIMES)
+                    };
+                    if let Err(e) = self.commit_and_sync("karaoke timing", cmd, ct) {
+                        self.notify_error(format!("Karaoke commit failed: {e}"));
+                    }
                 }
             }
             AudioPanelAction::Revert => {
@@ -2192,26 +2220,38 @@ impl EditorApp {
                 self.handle_video_action(VideoPanelAction::PlayToggle, clock);
             }
             "video/frame/next" => {
-                if let Some(pb) = self.shell.playback.as_mut() {
+                if let Some(ms) = self.shell.playback.as_mut().map(|pb| {
                     pb.step_frame(1);
+                    pb.current_time_ms()
+                }) {
+                    self.shell.set_video_marker_for_current_frame(ms);
                 }
                 self.stop_audio_only();
             }
             "video/frame/prev" => {
-                if let Some(pb) = self.shell.playback.as_mut() {
+                if let Some(ms) = self.shell.playback.as_mut().map(|pb| {
                     pb.step_frame(-1);
+                    pb.current_time_ms()
+                }) {
+                    self.shell.set_video_marker_for_current_frame(ms);
                 }
                 self.stop_audio_only();
             }
             "video/frame/next/keyframe" => {
-                if let Some(pb) = self.shell.playback.as_mut() {
+                if let Some(ms) = self.shell.playback.as_mut().map(|pb| {
                     let _ = pb.seek_keyframe(true);
+                    pb.current_time_ms()
+                }) {
+                    self.shell.set_video_marker_for_current_frame(ms);
                 }
                 self.stop_audio_only();
             }
             "video/frame/prev/keyframe" => {
-                if let Some(pb) = self.shell.playback.as_mut() {
+                if let Some(ms) = self.shell.playback.as_mut().map(|pb| {
                     let _ = pb.seek_keyframe(false);
+                    pb.current_time_ms()
+                }) {
+                    self.shell.set_video_marker_for_current_frame(ms);
                 }
                 self.stop_audio_only();
             }
@@ -2299,7 +2339,7 @@ impl EditorApp {
         Ok(())
     }
 
-    fn record_editbox_time_edit(&mut self) -> Option<(usize, bool, bool)> {
+    pub(crate) fn record_editbox_time_edit(&mut self) -> Option<(usize, bool, bool)> {
         let edit = self.shell.editbox.last_committed_time_edit.take();
         if let Some((line_idx, changed_start, changed_end)) = edit
             && let Some(ev) = self
@@ -2433,10 +2473,13 @@ impl EditorApp {
                 }
                 if self.shell.video.auto_scroll_video
                     && !playing
-                    && let Some(pb) = self.shell.playback.as_mut()
+                    && let Some((frame, ms)) = self.shell.playback.as_mut().map(|pb| {
+                        pb.seek_line_start(s);
+                        (pb.current_frame(), pb.current_time_ms())
+                    })
                 {
-                    pb.seek_line_start(s);
-                    pending_seek_present = Some(pb.current_frame());
+                    self.shell.set_video_marker_for_current_frame(ms);
+                    pending_seek_present = Some(frame);
                 }
                 if let Some(idx) = active_idx {
                     self.prefetch_neighbors(idx);
@@ -2460,13 +2503,48 @@ impl EditorApp {
             if changed_start
                 && self.shell.video.auto_scroll_video
                 && !playing
-                && let Some(pb) = self.shell.playback.as_mut()
+                && let Some((frame, ms)) = self.shell.playback.as_mut().map(|pb| {
+                    pb.seek_line_start(s);
+                    (pb.current_frame(), pb.current_time_ms())
+                })
             {
-                pb.seek_line_start(s);
-                pending_seek_present = Some(pb.current_frame());
+                self.shell.set_video_marker_for_current_frame(ms);
+                pending_seek_present = Some(frame);
             }
         }
         pending_seek_present
+    }
+
+    /// Synchronizes `audio.active_selection` and viewport scroll BEFORE `shell.show(...)` whenever
+    /// the active line changed externally/programmatically since the previous frame (once the
+    /// audio pane width has been laid out), preventing a 1-frame stale audio render and wasted
+    /// background spectrum job (`B40`).
+    pub(crate) fn sync_audio_pre_show(&mut self) {
+        if self.shell.last_pane_rects.audio.is_none() {
+            return;
+        }
+        let playing = self
+            .shell
+            .playback
+            .as_ref()
+            .is_some_and(playback::PlaybackController::is_playing);
+        let active_idx = self.shell.doc.active_line();
+        let active_sid = active_idx.and_then(|idx| {
+            self.shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(idx))
+                .map(ass_core::AssEvent::stable_id)
+        });
+        if (active_idx != self.transport.last_active_line
+            || active_sid != self.transport.last_active_line_id)
+            && let Some(f) =
+                self.sync_audio_on_active_or_editbox_change(active_idx, active_sid, None, playing)
+        {
+            self.video.seek_and_present_frame(f);
+            self.transport.requested_frame = Some(f);
+        }
     }
 
     pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
@@ -2513,12 +2591,19 @@ impl EditorApp {
                 .and_then(|s| s.get_event(idx))
                 .map(ass_core::AssEvent::stable_id)
         });
+        let prev_audio_sel = self.shell.audio.active_selection;
+        let prev_audio_scroll_bits = self.shell.audio.viewport.scroll_ms.to_bits();
         let pending_seek_present = self.sync_audio_on_active_or_editbox_change(
             active_idx,
             active_sid,
             editbox_time_edited,
             playing,
         );
+        if self.shell.audio.active_selection != prev_audio_sel
+            || self.shell.audio.viewport.scroll_ms.to_bits() != prev_audio_scroll_bits
+        {
+            ctx.request_repaint();
+        }
 
         // Push subtitle updates BEFORE `set_playing`, `seek_and_present_frame`, or frame requests
         // so the renderer always composites the latest script onto the requested frame.
@@ -2546,6 +2631,10 @@ impl EditorApp {
                 self.video.request_frame(f);
             }
         }
+        // Keep Audio's cyan `video_marker_ms` aligned with playback whenever the paused frame changes (B14).
+        if self.shell.sync_video_marker_if_frame_changed() {
+            ctx.request_repaint();
+        }
         if self.composite_dummy_video_if_needed() {
             ctx.request_repaint();
         }
@@ -2556,17 +2645,31 @@ impl EditorApp {
         }
     }
 
+    fn current_renderer_static_rev(&mut self) -> (u64, bool) {
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
+        let (non_text_rev, fonts_rev) = {
+            let doc = self.active_video_doc();
+            (doc.non_text_revision(), doc.fonts_revision())
+        };
+        if let Some((c_nt, c_f, c_sec, hash)) = self.transport.cached_static_hash
+            && c_nt == non_text_rev
+            && c_f == fonts_rev
+            && c_sec == using_second
+        {
+            return (hash, using_second);
+        }
+        let hash = hash_snippet_static_parts(self.active_video_doc().script());
+        self.transport.cached_static_hash = Some((non_text_rev, fonts_rev, using_second, hash));
+        (hash, using_second)
+    }
+
     fn ensure_snippet_cache(&mut self) {
         let using_second = crate::second_sub_bridge::video_target_is_second(self);
+        let (static_hash, _) = self.current_renderer_static_rev();
         let (rev, static_rev) = {
             let doc = self.active_video_doc();
-            let script = doc.script();
             let non_text = doc.non_text_revision();
-            let static_key = (
-                doc.fonts_revision(),
-                hash_snippet_static_parts(script),
-                using_second,
-            );
+            let static_key = (doc.fonts_revision(), static_hash, using_second);
             ((non_text, using_second), static_key)
         };
         if self.transport.snippet_cache_rev == Some(rev) {
@@ -2602,25 +2705,28 @@ impl EditorApp {
             };
             let mut prefix = serialize_ass(&hdr_script);
             let nl = script.line_ending.as_str();
+            let mut ev_hdr = String::new();
             if let Some((header, raw_fmt, format, emit_fmt)) = events_header {
+                ev_hdr.push_str(&header);
+                if let Some(raw_f) = raw_fmt {
+                    ev_hdr.push_str(nl);
+                    ev_hdr.push_str(&raw_f);
+                } else if emit_fmt && !format.is_empty() {
+                    ev_hdr.push_str(nl);
+                    ev_hdr.push_str("Format: ");
+                    for (i, col) in format.iter().enumerate() {
+                        if i > 0 {
+                            ev_hdr.push_str(", ");
+                        }
+                        ev_hdr.push_str(col);
+                    }
+                }
                 if !prefix.is_empty() && (!script.has_bom || prefix != "\u{FEFF}") {
                     prefix.push_str(nl);
                 }
-                prefix.push_str(&header);
-                if let Some(raw_f) = raw_fmt {
-                    prefix.push_str(nl);
-                    prefix.push_str(&raw_f);
-                } else if emit_fmt && !format.is_empty() {
-                    prefix.push_str(nl);
-                    prefix.push_str("Format: ");
-                    for (i, col) in format.iter().enumerate() {
-                        if i > 0 {
-                            prefix.push_str(", ");
-                        }
-                        prefix.push_str(col);
-                    }
-                }
+                prefix.push_str(&ev_hdr);
             }
+            self.transport.snippet_events_header = ev_hdr;
             self.transport.snippet_header_prefix = prefix;
         }
 
@@ -2708,6 +2814,103 @@ impl EditorApp {
         (out, false)
     }
 
+    /// Builds ONLY the `[Events]\nFormat: ...\nDialogue: ...` payload for `frame_cs` (zero copy of
+    /// `[Script Info]`, `[V4+ Styles]`, `[Fonts]`, `[Graphics]`) when static headers are already
+    /// loaded in the renderer's `ASS_Track` (B07/B26). Returns `(events_only, is_full_script)`.
+    fn build_events_only_for_time_cs(&mut self, frame_cs: u32) -> (String, bool) {
+        let total_events = self
+            .active_video_doc()
+            .script()
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if total_events <= 64 {
+            let doc = self.active_video_doc();
+            let script = doc.script();
+            let nl = script.line_ending.as_str();
+            let Some(ev_sec) = script.events_section() else {
+                return (String::new(), true);
+            };
+            let mut out = String::with_capacity(ev_sec.event_count().saturating_mul(128) + 128);
+            write_events_section_header_into(&mut out, ev_sec, nl);
+            for (ev_idx, ev) in ev_sec.events().enumerate() {
+                if ev.kind() == ass_core::EventKind::Comment {
+                    continue;
+                }
+                out.push_str(nl);
+                let text_override = doc
+                    .effective_event_text(ev_idx)
+                    .filter(|&eff| eff != ev.text());
+                ass_core::serializer::write_event_line_into(
+                    &mut out,
+                    ev,
+                    text_override,
+                    &ev_sec.format,
+                );
+            }
+            if script.trailing_newline && !out.is_empty() {
+                out.push_str(nl);
+            }
+            return (out, true);
+        }
+
+        self.ensure_snippet_cache();
+        let idx_slice = &self.transport.snippet_time_index;
+        let tree = &self.transport.snippet_seg_tree;
+        let cap = self.transport.snippet_seg_cap;
+        let mut hits = std::mem::take(&mut self.transport.snippet_hits_scratch);
+        hits.clear();
+        let mut stack = std::mem::take(&mut self.transport.snippet_tree_stack);
+        collect_snippet_hits_for_cs(idx_slice, tree, cap, frame_cs, &mut stack, &mut hits);
+        self.transport.snippet_tree_stack = stack;
+
+        let doc = self.active_video_doc();
+        let script = doc.script();
+        let nl = script.line_ending.as_str();
+        let mut out = String::with_capacity(
+            self.transport.snippet_events_header.len() + hits.len().saturating_mul(128) + 2,
+        );
+        out.push_str(&self.transport.snippet_events_header);
+        if let Some(ev_sec) = script.events_section() {
+            for &ev_idx in &hits {
+                if let Some(ev) = ev_sec.get_event(ev_idx) {
+                    out.push_str(nl);
+                    let text_override = doc
+                        .effective_event_text(ev_idx)
+                        .filter(|&eff| eff != ev.text());
+                    ass_core::serializer::write_event_line_into(
+                        &mut out,
+                        ev,
+                        text_override,
+                        &ev_sec.format,
+                    );
+                }
+            }
+        }
+        if script.trailing_newline && !out.is_empty() {
+            out.push_str(nl);
+        }
+        self.transport.snippet_hits_scratch = hits;
+        (out, false)
+    }
+
+    fn push_paused_subtitles_for_frame(&mut self, frame_cs: u32, epoch: u64) {
+        let cur_static_rev = self.current_renderer_static_rev();
+        if self.transport.renderer_static_rev == Some(cur_static_rev) {
+            let (events_only, is_full) = self.build_events_only_for_time_cs(frame_cs);
+            if self
+                .video
+                .set_subtitles_events_raw_with_epoch(events_only, epoch)
+            {
+                self.transport.renderer_has_full_script = is_full;
+                return;
+            }
+        }
+        let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
+        self.video.set_subtitles_with_epoch(snippet, epoch);
+        self.transport.renderer_has_full_script = is_full;
+        self.transport.renderer_static_rev = Some(cur_static_rev);
+    }
+
     fn push_playback_subtitles_if_needed(&mut self) {
         let video_doc = self.active_video_doc();
         let marker_rev = video_doc.non_text_revision();
@@ -2722,6 +2925,7 @@ impl EditorApp {
             self.transport.last_commit = Some(commit);
             self.transport.last_snippet_frame_cs = Some(frame_cs);
             if has_video {
+                let cur_static_rev = self.current_renderer_static_rev();
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
                 let using_second = crate::second_sub_bridge::video_target_is_second(self);
@@ -2747,6 +2951,7 @@ impl EditorApp {
                     self.video.set_subtitles_with_epoch(full, epoch);
                 }
                 self.transport.renderer_has_full_script = true;
+                self.transport.renderer_static_rev = Some(cur_static_rev);
             }
         }
     }
@@ -2769,7 +2974,8 @@ impl EditorApp {
         // - On playback start (or doc edit during playback): push the full script once, never on
         //   every frame while playing.
         // - On initial sync: push the full script once so paused line/frame jumps need zero pushes.
-        // - On paused document edits: push a minimal per-frame snippet immediately (no debounce).
+        // - On paused document edits: push events-only via `set_subtitles_events_raw_with_epoch`
+        //   when static headers are unchanged (falling back to full snippet only if unsupported).
         // - On paused frame change after a snippet push: refresh the snippet for the new frame.
         let _ = (ctx, clock);
         let commit = self.active_video_doc().commit_id();
@@ -2796,11 +3002,13 @@ impl EditorApp {
             self.transport.last_commit = Some(commit);
             self.transport.last_snippet_frame_cs = Some(frame_cs);
             if has_video {
+                let cur_static_rev = self.current_renderer_static_rev();
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
                 let full = self.render_ass_text();
                 self.video.set_subtitles_with_epoch(full, epoch);
                 self.transport.renderer_has_full_script = true;
+                self.transport.renderer_static_rev = Some(cur_static_rev);
             }
         } else if commit_changed {
             self.transport.last_commit = Some(commit);
@@ -2808,18 +3016,14 @@ impl EditorApp {
             if has_video {
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
-                let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
-                self.video.set_subtitles_with_epoch(snippet, epoch);
-                self.transport.renderer_has_full_script = is_full;
+                self.push_paused_subtitles_for_frame(frame_cs, epoch);
             }
         } else if frame_changed {
             self.transport.last_snippet_frame_cs = Some(frame_cs);
             if !self.transport.renderer_has_full_script && has_video {
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
-                let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
-                self.video.set_subtitles_with_epoch(snippet, epoch);
-                self.transport.renderer_has_full_script = is_full;
+                self.push_paused_subtitles_for_frame(frame_cs, epoch);
             }
         }
     }
@@ -3007,24 +3211,7 @@ impl EditorApp {
         frame_count: u32,
     ) -> std::sync::Arc<Vec<u32>> {
         let count = frame_count.max(1);
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mix = |acc: u64, val: u64| (acc ^ val).wrapping_mul(0x0100_0000_01b3);
-        if let Some((num, den)) = tc.cfr_rational() {
-            h = mix(h, 1);
-            h = mix(h, num);
-            h = mix(h, den);
-        } else {
-            h = mix(h, 2);
-            h = mix(h, u64::from(tc.frame_to_time_cs(0, TimeType::Exact)));
-            h = mix(
-                h,
-                u64::from(tc.frame_to_time_cs(count / 2, TimeType::Exact)),
-            );
-            h = mix(
-                h,
-                u64::from(tc.frame_to_time_cs(count - 1, TimeType::Exact)),
-            );
-        }
+        let h = hash_timecodes_for_cache(tc, count);
         if let Some((c_cnt, c_hash, ref arc)) = self.transport.cached_frame_times
             && c_cnt == count
             && c_hash == h
@@ -3037,6 +3224,81 @@ impl EditorApp {
         let arc = std::sync::Arc::new(vec);
         self.transport.cached_frame_times = Some((count, h, std::sync::Arc::clone(&arc)));
         arc
+    }
+
+    /// Cached `(TimeType::Start, TimeType::End)` centisecond frame-boundary tables for
+    /// Aegisub-exact Shift Times (Frames) & 0-frame snapping (`B04`).
+    pub(crate) fn cached_video_frame_bounds_cs(
+        &mut self,
+        tc: &Timecodes,
+        frame_count: u32,
+    ) -> (std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<u32>>) {
+        let count = frame_count.max(1);
+        let h = hash_timecodes_for_cache(tc, count);
+        if let Some((c_cnt, c_hash, ref start_arc, ref end_arc)) =
+            self.transport.cached_frame_bounds
+            && c_cnt == count
+            && c_hash == h
+        {
+            return (
+                std::sync::Arc::clone(start_arc),
+                std::sync::Arc::clone(end_arc),
+            );
+        }
+        let start_vec: Vec<u32> = (0..count)
+            .map(|f| tc.frame_to_time_cs(f, TimeType::Start))
+            .collect();
+        let end_vec: Vec<u32> = (0..count)
+            .map(|f| tc.frame_to_time_cs(f, TimeType::End))
+            .collect();
+        let start_arc = std::sync::Arc::new(start_vec);
+        let end_arc = std::sync::Arc::new(end_vec);
+        self.transport.cached_frame_bounds = Some((
+            count,
+            h,
+            std::sync::Arc::clone(&start_arc),
+            std::sync::Arc::clone(&end_arc),
+        ));
+        (start_arc, end_arc)
+    }
+}
+
+fn hash_timecodes_for_cache(tc: &Timecodes, count: u32) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |acc: u64, val: u64| (acc ^ val).wrapping_mul(0x0100_0000_01b3);
+    if let Some((num, den)) = tc.cfr_rational() {
+        h = mix(h, 1);
+        h = mix(h, num);
+        h = mix(h, den);
+    } else {
+        h = mix(h, 2);
+        h = mix(h, u64::from(tc.frame_to_time_cs(0, TimeType::Exact)));
+        h = mix(
+            h,
+            u64::from(tc.frame_to_time_cs(count / 2, TimeType::Exact)),
+        );
+        h = mix(
+            h,
+            u64::from(tc.frame_to_time_cs(count - 1, TimeType::Exact)),
+        );
+    }
+    h
+}
+
+fn write_events_section_header_into(out: &mut String, ev_sec: &ass_core::EventsSection, nl: &str) {
+    out.push_str(&ev_sec.header);
+    if let Some(ref raw_f) = ev_sec.raw_format_line {
+        out.push_str(nl);
+        out.push_str(raw_f);
+    } else if ev_sec.should_emit_format_if_missing() && !ev_sec.format.is_empty() {
+        out.push_str(nl);
+        out.push_str("Format: ");
+        for (i, col) in ev_sec.format.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(col);
+        }
     }
 }
 

@@ -811,8 +811,8 @@ fn glue_69_tpp_selected_only_snaps_only_selection_and_skips_empty_commit() {
     let evs: Vec<_> = app.shell.doc.script().events().collect();
     assert_eq!(
         evs[0].start(),
-        AssTime::from_cs(100),
-        "selected line must snap to 1.00"
+        AssTime::from_cs(98),
+        "selected line must snap to keyframe 25 TimeType::Start midpoint at 25 fps (midpoint(960ms, 1000ms) = 980ms = 98cs; B05)"
     );
     assert_eq!(
         evs[1].start(),

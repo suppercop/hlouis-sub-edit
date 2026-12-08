@@ -18,8 +18,8 @@ use ui_video::{
     VisualOverlayEvent,
 };
 
-type FastOverlayKey = (Option<usize>, u64, u32, u64, u64, u64);
-type SyncedOverlayKey = (Option<usize>, u64, u64, u32, u64, u64, u64);
+type FastOverlayKey = (Option<usize>, u64, Option<u32>, u64, u64, u64);
+type SyncedOverlayKey = (Option<usize>, u64, u64, Option<u32>, u64, u64, u64);
 
 /// Persistent drag/amend session + O(1) per-frame caches stored inside [`EditorApp`] so:
 /// - idle frames and typing frames on 200k-line scripts perform **zero** `EventsSection::get_event`
@@ -39,12 +39,16 @@ pub struct VisualDragSession {
     /// Cached active `AssEvent` metadata keyed by `(active_idx, non_text_rev)` so text-only
     /// revisions and single-line drags never scan `EventsSection::get_event`.
     cached_active_event: Option<(usize, u64, AssEvent)>,
-    /// Fast-path key `(active, doc_revision, video_frame, aspect_bits, play_res_x_bits, play_res_y_bits)` for idle frames.
+    /// Fast-path key `(active, doc_revision, opt_video_frame, aspect_bits, play_res_x_bits, play_res_y_bits)` for idle frames.
     last_fast_key: Option<FastOverlayKey>,
-    /// Semantic overlay sync key `(active, non_text_rev, override_hash, video_frame, aspect_bits, play_res_x_bits, play_res_y_bits)`.
+    /// Semantic overlay sync key `(active, non_text_rev, override_hash, opt_video_frame, aspect_bits, play_res_x_bits, play_res_y_bits)`.
     last_synced_key: Option<SyncedOverlayKey>,
+    /// Cached `(active, rev, has_time_varying_tags)` indicating whether active text contains `\move` or `\t`.
+    cached_time_varying_tags: Option<(Option<usize>, u64, bool)>,
     /// Tracks whether `revision()` advanced via `amend_text` since `cached_active_event` was loaded.
     cached_rev_at_load: u64,
+    /// Number of full overlay evaluations executed (used by perf regression tests).
+    overlay_eval_count: u64,
 }
 
 impl Default for VisualDragSession {
@@ -61,12 +65,40 @@ impl Default for VisualDragSession {
             cached_active_event: None,
             last_fast_key: None,
             last_synced_key: None,
+            cached_time_varying_tags: None,
             cached_rev_at_load: 0,
+            overlay_eval_count: 0,
         }
     }
 }
 
 impl VisualDragSession {
+    /// Returns `true` while a live visual-tool drag session is in progress.
+    #[inline]
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active_drag
+    }
+
+    /// Returns the cumulative number of full visual-overlay evaluations performed.
+    #[inline]
+    #[must_use]
+    pub const fn overlay_eval_count(&self) -> u64 {
+        self.overlay_eval_count
+    }
+
+    /// Aborts any active visual-tool drag session without committing stale baselines (e.g. on
+    /// mid-drag `Ctrl+Z` / `Ctrl+Y` or external document change).
+    pub fn cancel_active_drag(&mut self) {
+        self.active_drag = false;
+        self.baselines.clear();
+        self.multi_preview.clear();
+        self.multi_preview_desc.clear();
+        self.last_fast_key = None;
+        self.last_synced_key = None;
+        self.cached_time_varying_tags = None;
+    }
+
     /// Invalidates all cached `PlayRes`/event/overlay state and aborts any in-progress drag
     /// session (must be called whenever the active script is replaced).
     pub fn invalidate(&mut self) {
@@ -78,11 +110,41 @@ impl VisualDragSession {
         self.cached_active_event = None;
         self.last_fast_key = None;
         self.last_synced_key = None;
+        self.cached_time_varying_tags = None;
         self.cached_rev_at_load = 0;
         self.tag_scratch.clear();
         self.text_scratch.clear();
         self.persp_scratch.clear();
     }
+}
+
+/// Returns `true` if `text` contains any `\move` or `\t` override tag (which makes visual-tool
+/// handle positions time-dependent across video frames).
+fn text_has_time_varying_tags(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'\\') {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut found = false;
+            let (end, _) = scan_override_block(text, i + 1, |item| {
+                if let RawOverrideItem::Tag { name, .. } = item
+                    && (name == "move" || name == "t")
+                {
+                    found = true;
+                }
+            });
+            if found {
+                return true;
+            }
+            i = end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Handles `tool/visual/*` command IDs from the command registry / hotkeys (including
@@ -230,11 +292,29 @@ pub fn sync_video_overlay_from_doc(app: &mut EditorApp) {
     let aspect_bits = coords.display_aspect.to_bits();
     let play_res_bits = (coords.play_res_x.to_bits(), coords.play_res_y.to_bits());
 
-    // O(1) idle-frame fast path: nothing changed since last sync.
+    // Omit `frame` in `Cross` mode (no animated visual handles painted) and for non-Cross tools
+    // whenever the active line has no `\move` or `\t` tags (B27: 0 evals/frame during playback).
+    let key_frame = if app.shell.video.active_tool == ActiveVisualTool::Cross {
+        None
+    } else {
+        let has_time_tags = match app.visual_drag.cached_time_varying_tags {
+            Some((c_act, c_rev, flag)) if c_act == active && c_rev == rev => flag,
+            _ => {
+                let flag = active
+                    .and_then(|idx| app.shell.doc.effective_event_text(idx))
+                    .is_some_and(text_has_time_varying_tags);
+                app.visual_drag.cached_time_varying_tags = Some((active, rev, flag));
+                flag
+            }
+        };
+        has_time_tags.then_some(frame)
+    };
+
+    // O(1) idle-frame & playback fast path: nothing changed since last sync.
     let fast_key = (
         active,
         rev,
-        frame,
+        key_frame,
         aspect_bits,
         play_res_bits.0,
         play_res_bits.1,
@@ -281,7 +361,7 @@ pub fn sync_video_overlay_from_doc(app: &mut EditorApp) {
         Some(idx),
         non_text_rev,
         active_text_hash,
-        frame,
+        key_frame,
         aspect_bits,
         play_res_bits.0,
         play_res_bits.1,
@@ -291,6 +371,7 @@ pub fn sync_video_overlay_from_doc(app: &mut EditorApp) {
         return;
     }
     app.visual_drag.last_synced_key = Some(sync_key);
+    app.visual_drag.overlay_eval_count = app.visual_drag.overlay_eval_count.saturating_add(1);
 
     // Evaluate visual state using cached AssEvent metadata + current effective text (zero get_event).
     let Some((_, _, ref cached_ev)) = app.visual_drag.cached_active_event else {
@@ -788,6 +869,9 @@ fn end_drag_session(app: &mut EditorApp) {
         return;
     }
 
+    if let Err(err) = app.shell.doc.flush_amend() {
+        app.notify_error(format!("Visual edit flush failed: {err}"));
+    }
     let baselines = std::mem::take(&mut app.visual_drag.baselines);
     let preview = std::mem::take(&mut app.visual_drag.multi_preview);
     let desc = std::mem::take(&mut app.visual_drag.multi_preview_desc);
@@ -1116,6 +1200,57 @@ fn apply_live_perspective(app: &mut EditorApp, tags: &edit_ops::visual::Perspect
     let Some(active) = app.shell.doc.active_line() else {
         return;
     };
+
+    if app.visual_drag.baselines.len() > 1 {
+        app.visual_drag.multi_preview_desc.clear();
+        app.visual_drag
+            .multi_preview_desc
+            .push_str("visual perspective");
+        let baseline_count = app.visual_drag.baselines.len();
+        if app.visual_drag.multi_preview.len() != baseline_count {
+            app.visual_drag.multi_preview.clear();
+            app.visual_drag.multi_preview.extend(
+                app.visual_drag
+                    .baselines
+                    .iter()
+                    .map(|(i, t)| (*i, t.clone())),
+            );
+        }
+        let baselines = std::mem::take(&mut app.visual_drag.baselines);
+        let mut preview = std::mem::take(&mut app.visual_drag.multi_preview);
+        for (pos, (idx, base_text)) in baselines.iter().enumerate() {
+            apply_perspective_tags_into(
+                base_text,
+                tags,
+                &mut app.visual_drag.tag_scratch,
+                &mut app.visual_drag.persp_scratch,
+                &mut app.visual_drag.text_scratch,
+            );
+            preview[pos].0 = *idx;
+            preview[pos].1.clone_from(&app.visual_drag.text_scratch);
+            if *idx == active {
+                app.shell
+                    .editbox
+                    .text_buf
+                    .clone_from(&app.visual_drag.text_scratch);
+            }
+            if let Some(ev) = app
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(*idx))
+            {
+                app.shell
+                    .grid
+                    .sync_row_text_only(*idx, ev, &app.visual_drag.text_scratch);
+            }
+        }
+        app.visual_drag.baselines = baselines;
+        app.visual_drag.multi_preview = preview;
+        return;
+    }
+
     let base_idx = app
         .visual_drag
         .baselines

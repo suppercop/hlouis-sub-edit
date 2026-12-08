@@ -88,6 +88,7 @@ mod ffi {
         parse_buf: Vec<u8>,
         frame_size: (c_int, c_int),
         storage_size: (c_int, c_int),
+        storage_size_explicit: bool,
         par: f64,
         loaded_initial_script: Option<String>,
         loaded_header: Option<String>,
@@ -159,6 +160,7 @@ mod ffi {
                 parse_buf: Vec::new(),
                 frame_size: (w, h),
                 storage_size: (w, h),
+                storage_size_explicit: false,
                 par: 1.0,
                 loaded_initial_script: None,
                 loaded_header: None,
@@ -180,44 +182,82 @@ mod ffi {
             let w = c_int::try_from(width.max(1)).unwrap_or(c_int::MAX);
             let h = c_int::try_from(height.max(1)).unwrap_or(c_int::MAX);
             self.frame_size = (w, h);
-            self.storage_size = (w, h);
+            if !self.storage_size_explicit {
+                self.storage_size = (w, h);
+            }
             let Some(renderer) = self.renderer else {
                 return;
             };
             // SAFETY: `renderer` is valid for the lifetime of `self`.
             unsafe {
                 ass_set_frame_size(renderer.as_ptr(), w, h);
-                ass_set_storage_size(renderer.as_ptr(), w, h);
+                if !self.storage_size_explicit {
+                    ass_set_storage_size(renderer.as_ptr(), w, h);
+                }
             }
         }
 
-        pub(crate) fn set_storage_size(&mut self, width: u32, height: u32) {
+        pub(crate) fn set_storage_size(&mut self, width: u32, height: u32) -> bool {
             let w = c_int::try_from(width.max(1)).unwrap_or(c_int::MAX);
             let h = c_int::try_from(height.max(1)).unwrap_or(c_int::MAX);
+            self.storage_size_explicit = true;
+            if self.storage_size == (w, h) {
+                return false;
+            }
             self.storage_size = (w, h);
             let Some(renderer) = self.renderer else {
-                return;
+                return true;
             };
             // SAFETY: `renderer` is valid for the lifetime of `self`.
             unsafe {
                 ass_set_storage_size(renderer.as_ptr(), w, h);
             }
+            true
         }
 
-        pub(crate) fn set_pixel_aspect(&mut self, par: f64) {
+        pub(crate) const fn storage_size(&self) -> (u32, u32) {
+            #[allow(clippy::cast_sign_loss)]
+            {
+                let w = if self.storage_size.0 > 0 {
+                    self.storage_size.0 as u32
+                } else {
+                    0
+                };
+                let h = if self.storage_size.1 > 0 {
+                    self.storage_size.1 as u32
+                } else {
+                    0
+                };
+                (w, h)
+            }
+        }
+
+        pub(crate) const fn pixel_aspect(&self) -> f64 {
+            self.par
+        }
+
+        pub(crate) const fn has_loaded_track(&self) -> bool {
+            self.track.is_some()
+        }
+
+        pub(crate) fn set_pixel_aspect(&mut self, par: f64) -> bool {
             let clamped = if par.is_finite() && par > 0.0 {
                 par
             } else {
                 1.0
             };
+            if self.par.to_bits() == clamped.to_bits() {
+                return false;
+            }
             self.par = clamped;
             let Some(renderer) = self.renderer else {
-                return;
+                return true;
             };
             // SAFETY: `renderer` is valid for the lifetime of `self`.
             unsafe {
                 ass_set_pixel_aspect(renderer.as_ptr(), clamped);
             }
+            true
         }
 
         pub(crate) fn add_font(&mut self, name: &str, data: &[u8]) -> Result<(), RenderError> {
@@ -326,15 +366,25 @@ mod ffi {
             let Some(len) = c_int::try_from(events.len()).ok() else {
                 return Err(RenderError::TrackLoadFailed);
             };
+            let events_hdr = find_events_section_header(events);
             // SAFETY: `track` is valid; `ass_flush_events` clears prior events while keeping parsed
-            // styles/headers, and `ass_process_data` copies only `events[..len]`.
+            // styles/headers, and `ass_process_data` copies only the specified byte slices.
+            // Entering `[Events]` explicitly ensures events are parsed even if the initial script
+            // ended in `[Fonts]` or `[Aegisub Project Garbage]`.
             unsafe {
                 ass_flush_events(track.as_ptr());
+                if events_hdr.is_none() {
+                    const EVENTS_HDR: &[u8] = b"[Events]\n";
+                    ass_process_data(
+                        track.as_ptr(),
+                        EVENTS_HDR.as_ptr().cast::<c_char>(),
+                        c_int::try_from(EVENTS_HDR.len()).unwrap_or(9),
+                    );
+                }
                 ass_process_data(track.as_ptr(), events.as_ptr().cast::<c_char>(), len);
             }
             if let Some(header) = &mut self.loaded_header {
                 self.events_replaced = true;
-                let events_hdr = find_events_section_header(events);
                 if let Some((ev_line_start, ev_line_end)) = events_hdr {
                     if let Some((_, rel_fmt_end)) = find_format_line(&events[ev_line_end..]) {
                         let fmt_end = ev_line_end + rel_fmt_end;
@@ -1452,16 +1502,38 @@ impl AssSubRenderer {
     }
 
     /// Sets the video storage size independently of the output frame size (Aegisub parity for
-    /// anamorphic / SAR-scaled video).
+    /// anamorphic / SAR-scaled video). No-op when unchanged.
     pub fn set_storage_size(&mut self, width: u32, height: u32) {
-        self.ctx.set_storage_size(width, height);
-        self.overlay_valid = false;
+        if self.ctx.set_storage_size(width, height) {
+            self.overlay_valid = false;
+        }
     }
 
-    /// Sets the pixel aspect ratio (`sar_num / sar_den`) used by `libass` (Aegisub parity).
+    /// Sets the pixel aspect ratio used by `libass` (`1.0` = square pixels; for coded-frame
+    /// rendering of anamorphic video with stream SAR `num:den`, pass `den / num` so display-time
+    /// SAR stretching yields undistorted geometry). No-op when unchanged.
     pub fn set_pixel_aspect(&mut self, par: f64) {
-        self.ctx.set_pixel_aspect(par);
-        self.overlay_valid = false;
+        if self.ctx.set_pixel_aspect(par) {
+            self.overlay_valid = false;
+        }
+    }
+
+    /// Returns the configured video storage size `(width, height)` in pixels.
+    #[must_use]
+    pub const fn storage_size(&self) -> (u32, u32) {
+        self.ctx.storage_size()
+    }
+
+    /// Returns the configured pixel aspect ratio (`1.0` = square pixels).
+    #[must_use]
+    pub const fn pixel_aspect(&self) -> f64 {
+        self.ctx.pixel_aspect()
+    }
+
+    /// Returns whether an ASS track is currently loaded in `libass`.
+    #[must_use]
+    pub const fn has_loaded_track(&self) -> bool {
+        self.ctx.has_loaded_track()
     }
 
     /// Registers an in-memory font attachment (e.g. MKV embedded TTF/OTF) with `libass`.
@@ -2895,5 +2967,167 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             .subtitle_overlay(3200, 640, 360)
             .expect("p3200");
         assert_eq!(ov_pos_after.rect(), single_pos);
+    }
+
+    fn overlay_nonzero_bbox(ov: &SubtitleOverlay) -> (u32, u32) {
+        let r = ov.rect();
+        let w = r.width();
+        let h = r.height();
+        let rgba = ov.rgba();
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (u32::MAX, 0u32, u32::MAX, 0u32);
+        for py in 0..h {
+            for px in 0..w {
+                if rgba[((py * w + px) * 4 + 3) as usize] > 0 {
+                    min_x = min_x.min(px);
+                    max_x = max_x.max(px);
+                    min_y = min_y.min(py);
+                    max_y = max_y.max(py);
+                }
+            }
+        }
+        (max_x - min_x + 1, max_y - min_y + 1)
+    }
+
+    #[test]
+    fn anamorphic_sar_precompresses_coded_width_and_survives_resize_and_clear_fonts() {
+        let drawing_ass = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n",
+            "PlayResX: 1920\n",
+            "PlayResY: 1080\n",
+            "WrapStyle: 0\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an7\\pos(100,100)\\bord0\\shad0\\p1}m 0 0 l 100 0 100 100 0 100\n",
+        );
+
+        // 1. Anamorphic 1440x1080 SAR 4:3 with PlayRes 1920x1080:
+        // Drawing `\p1 m 0 0 l 100 0 100 100 0 100` pre-compresses coded width by 3/4 (~75x100 px)
+        // so 4:3 SAR display yields a 100x100 square.
+        let mut anamorphic = AssSubRenderer::new(1440, 1080).expect("anamorphic renderer");
+        anamorphic.set_storage_size(1440, 1080);
+        anamorphic.set_pixel_aspect(3.0 / 4.0);
+        anamorphic.load_ass_memory(drawing_ass).expect("load ass");
+        assert!(anamorphic.has_loaded_track());
+
+        let ov_sar = anamorphic
+            .subtitle_overlay(1000, 1440, 1080)
+            .expect("sar overlay");
+        let (dw, dh) = overlay_nonzero_bbox(&ov_sar);
+        assert!(
+            (75..=78).contains(&dw) && (99..=103).contains(&dh),
+            "expected ~75x100 coded square under 4:3 SAR, got {dw}x{dh}"
+        );
+
+        // 2. Explicit storage_size and PAR must remain sticky across resize() and clear_fonts().
+        anamorphic.resize(720, 540);
+        assert_eq!(anamorphic.storage_size(), (1440, 1080));
+        assert!((anamorphic.pixel_aspect() - 0.75).abs() < 1e-6);
+        anamorphic.clear_fonts();
+        assert_eq!(anamorphic.storage_size(), (1440, 1080));
+        assert!((anamorphic.pixel_aspect() - 0.75).abs() < 1e-6);
+
+        // 3. Text glyphs on 1440x1080 SAR 4:3 with PAR=3/4 (den/num) match libass's LayoutRes
+        // 1920x1080 ground truth (~3/4 of square 1920x1080 width), whereas PAR=1.0 stays
+        // uncompressed and stretches to 4/3 too wide on display.
+        let text_ass = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n",
+            "PlayResX: 1920\n",
+            "PlayResY: 1080\n",
+            "WrapStyle: 0\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Default,Arial,200,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an7\\pos(100,100)\\bord0\\shad0}MMMMM\n",
+        );
+        let text_layout_ass = text_ass.replace(
+            "WrapStyle: 0",
+            "WrapStyle: 0\nLayoutResX: 1920\nLayoutResY: 1080",
+        );
+
+        let mut text_sar = AssSubRenderer::new(1440, 1080).expect("text_sar");
+        text_sar.set_storage_size(1440, 1080);
+        text_sar.set_pixel_aspect(3.0 / 4.0);
+        text_sar.load_ass_memory(text_ass).expect("load text_sar");
+        let sar_box =
+            overlay_nonzero_bbox(&text_sar.subtitle_overlay(1000, 1440, 1080).expect("ov"));
+
+        let mut text_layout = AssSubRenderer::new(1440, 1080).expect("text_layout");
+        text_layout
+            .load_ass_memory(&text_layout_ass)
+            .expect("load text_layout");
+        let layout_box =
+            overlay_nonzero_bbox(&text_layout.subtitle_overlay(1000, 1440, 1080).expect("ov"));
+        assert_eq!(sar_box, layout_box);
+
+        // 4. Square-pixel (PAR 1.0) at 1920x1080 keeps drawing ~100x100 and text uncompressed.
+        let mut square = AssSubRenderer::new(1920, 1080).expect("square renderer");
+        square.set_storage_size(1920, 1080);
+        square.set_pixel_aspect(1.0);
+        square
+            .load_ass_memory(drawing_ass)
+            .expect("load ass square");
+        let (sw, sh) =
+            overlay_nonzero_bbox(&square.subtitle_overlay(1000, 1920, 1080).expect("sq"));
+        assert!(
+            (99..=103).contains(&sw) && (99..=103).contains(&sh),
+            "{sw}x{sh}"
+        );
+
+        square.load_ass_memory(text_ass).expect("load square text");
+        let (sq_w, _) =
+            overlay_nonzero_bbox(&square.subtitle_overlay(1000, 1920, 1080).expect("sqt"));
+        assert!(
+            (f64::from(sar_box.0) * 4.0 / 3.0 - f64::from(sq_w)).abs() <= 4.0,
+            "coded text width {} stretched 4/3 should match square text {sq_w}",
+            sar_box.0
+        );
+
+        // 5. Repeating identical `set_storage_size`/`set_pixel_aspect` keeps cached overlay valid.
+        let cached_a = text_sar.subtitle_overlay(1000, 1440, 1080).expect("ov a");
+        text_sar.set_storage_size(1440, 1080);
+        text_sar.set_pixel_aspect(3.0 / 4.0);
+        let cached_b = text_sar.subtitle_overlay(1000, 1440, 1080).expect("ov b");
+        assert!(Arc::ptr_eq(&cached_a, &cached_b));
+    }
+
+    #[test]
+    fn replace_events_raw_parses_bare_dialogue_after_trailing_fonts_section() {
+        let ass_trailing_fonts = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n",
+            "PlayResX: 320\n",
+            "PlayResY: 180\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+            "Style: Default,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\an7\\pos(10,10)\\p1}m 0 0 l 20 0 20 20 0 20\n\n",
+            "[Fonts]\n",
+            "fontname: trailing.ttf\n",
+            "AAAA\n",
+        );
+        let mut renderer = AssSubRenderer::new(320, 180).expect("renderer");
+        renderer
+            .load_ass_memory(ass_trailing_fonts)
+            .expect("load with trailing fonts");
+        assert!(renderer.has_bitmaps_at(500));
+        assert!(!renderer.has_bitmaps_at(2_500));
+
+        // Passing bare `Dialogue:` lines without `[Events]` header must still enter PST_EVENTS.
+        renderer
+            .replace_events_raw(
+                "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\an7\\pos(10,10)\\p1}m 0 0 l 20 0 20 20 0 20\n",
+            )
+            .expect("replace bare dialogue");
+        assert!(!renderer.has_bitmaps_at(500));
+        assert!(renderer.has_bitmaps_at(2_500));
     }
 }

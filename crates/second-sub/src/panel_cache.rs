@@ -20,7 +20,7 @@ pub struct CachedMatchRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PanelCacheKey {
     main_row: Option<usize>,
-    main_commit_id: u64,
+    main_non_text_rev: u64,
     second_commit_id: u64,
     second_non_text_rev: u64,
     second_amend_active: bool,
@@ -68,18 +68,18 @@ impl SecondSubPanelCache {
 
     /// Refreshes the cached match rows if any input key changed.
     ///
-    /// On steady-state frames (same active line, commit IDs, mode, target), this is an O(1)
-    /// comparison with **0 heap allocations**.
+    /// On steady-state frames (same active line, `main_non_text_rev`, second commit IDs, mode,
+    /// target), this is an O(1) comparison with **0 heap allocations**.
     pub fn refresh(
         &mut self,
         main_script: &ScriptFile,
         main_row: Option<usize>,
-        main_commit_id: u64,
+        main_non_text_rev: u64,
         second: &SecondSubController,
     ) {
         let key = PanelCacheKey {
             main_row,
-            main_commit_id,
+            main_non_text_rev,
             second_commit_id: second.doc.commit_id(),
             second_non_text_rev: second.doc.non_text_revision(),
             second_amend_active: second.doc.amended_text_line().is_some(),
@@ -277,5 +277,38 @@ mod tests {
         cache.refresh(&main, Some(0), 0, &ctrl);
         assert_ne!(cache.generation(), gen_before);
         assert_eq!(cache.rows()[0].text, "Updated");
+    }
+
+    #[test]
+    fn panel_cache_stays_stable_when_main_non_text_rev_is_unchanged() {
+        let mut main_doc =
+            document::DocumentController::new(make_script(&[(100, 300, "Main initial")]));
+        let second = make_script(&[(100, 300, "Second line")]);
+        let ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Ass);
+
+        let mut cache = SecondSubPanelCache::new();
+        cache.refresh(
+            main_doc.script(),
+            Some(0),
+            main_doc.non_text_revision(),
+            &ctrl,
+        );
+        let gen0 = cache.generation();
+
+        // Main dialogue text typing bumps commit_id, NOT non_text_revision.
+        main_doc
+            .amend_text(0, "typing", "Main edited text")
+            .expect("amend_text");
+        cache.refresh(
+            main_doc.script(),
+            Some(0),
+            main_doc.non_text_revision(),
+            &ctrl,
+        );
+        assert_eq!(
+            cache.generation(),
+            gen0,
+            "panel cache must not rebuild when main_non_text_rev is unchanged"
+        );
     }
 }

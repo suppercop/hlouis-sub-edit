@@ -197,6 +197,31 @@ impl NativeVideo {
         let _ = self.handle.set_frame_cache_max_mb(max_mb);
     }
 
+    /// Replaces only the `[Events]` section on the loaded `libass` track without re-copying
+    /// `[Fonts]`/`[Graphics]` or destroying `ASS_Track`.
+    pub fn set_subtitles_events_raw(&mut self, events_text: String) -> bool {
+        if self.handle.queue_ass_events_raw(events_text).is_ok() {
+            self.playback_snapshot = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Epoch-guarded variant of [`Self::set_subtitles_events_raw`].
+    pub fn set_subtitles_events_raw_with_epoch(&mut self, events_text: String, epoch: u64) -> bool {
+        if self.subtitle_epoch.is_some_and(|last| epoch <= last) {
+            return true;
+        }
+        if self.handle.queue_ass_events_raw(events_text).is_ok() {
+            self.subtitle_epoch = Some(epoch);
+            self.playback_snapshot = false;
+            true
+        } else {
+            false
+        }
+    }
+
     fn adopt_frame(&mut self, frame: ReadyFrame) {
         if let Some(buffer) = self.latest.replace(frame).and_then(ReadyFrame::into_buffer) {
             self.handle.recycle_buffer(buffer);
@@ -985,6 +1010,41 @@ fn sample_yuv_hdr_to_srgb(
     ])
 }
 
+fn resolve_yuv_plane_view<'a>(
+    frame: &'a ReadyFrame,
+    yuv: &'a crate::video_player::ReadyYuv,
+    w: usize,
+    h: usize,
+) -> Option<YuvPlaneView<'a>> {
+    let ch_w = w.div_ceil(2);
+    let ch_h = h.div_ceil(2);
+    if ch_w == 0 || ch_h == 0 {
+        return None;
+    }
+    // Sample directly from stride-padded `OwnedDisplayFrame` planes via `raw_slice()` + `stride()`
+    // with zero full-plane copies and zero `Vec` allocations.
+    let (luma, chroma, stride_y, stride_uv) = if let Some(owned) = yuv.hw_frame.as_deref() {
+        let p0 = &owned.planes[0];
+        let p1 = &owned.planes[1];
+        (p0.raw_slice(), p1.raw_slice(), p0.stride(), p1.stride())
+    } else {
+        let stride_y = usize::try_from(yuv.strides[0]).ok()?;
+        let stride_uv = usize::try_from(yuv.strides[1]).ok()?;
+        let len_y = stride_y.checked_mul(h)?;
+        let (luma, chroma) = frame.hw_plane_bytes().split_at_checked(len_y)?;
+        (luma, chroma, stride_y, stride_uv)
+    };
+    Some(YuvPlaneView {
+        luma,
+        chroma,
+        stride_y,
+        stride_uv,
+        ch_w,
+        ch_h,
+        depth: yuv.depth,
+    })
+}
+
 fn sample_ready_yuv_rgba(
     frame: &ReadyFrame,
     yuv: &crate::video_player::ReadyYuv,
@@ -993,24 +1053,7 @@ fn sample_ready_yuv_rgba(
     px: usize,
     py: usize,
 ) -> Option<[u8; 4]> {
-    let stride_y = usize::try_from(yuv.strides[0]).ok()?;
-    let stride_uv = usize::try_from(yuv.strides[1]).ok()?;
-    let mut scratch = [Vec::new(), Vec::new()];
-    let [luma, chroma] = frame.yuv_plane_slices(&mut scratch)?;
-    let ch_w = w.div_ceil(2);
-    let ch_h = h.div_ceil(2);
-    if ch_w == 0 || ch_h == 0 {
-        return None;
-    }
-    let planes = YuvPlaneView {
-        luma,
-        chroma,
-        stride_y,
-        stride_uv,
-        ch_w,
-        ch_h,
-        depth: yuv.depth,
-    };
+    let planes = resolve_yuv_plane_view(frame, yuv, w, h)?;
     let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
     let overlay = yuv.overlay.as_deref();
     if matches!(
@@ -1032,24 +1075,7 @@ fn sample_ready_yuv_patch_9x9(
     cy: usize,
     out: &mut [[u8; 4]; 81],
 ) -> Option<()> {
-    let stride_y = usize::try_from(yuv.strides[0]).ok()?;
-    let stride_uv = usize::try_from(yuv.strides[1]).ok()?;
-    let mut scratch = [Vec::new(), Vec::new()];
-    let [luma, chroma] = frame.yuv_plane_slices(&mut scratch)?;
-    let ch_w = w.div_ceil(2);
-    let ch_h = h.div_ceil(2);
-    if ch_w == 0 || ch_h == 0 {
-        return None;
-    }
-    let planes = YuvPlaneView {
-        luma,
-        chroma,
-        stride_y,
-        stride_uv,
-        ch_w,
-        ch_h,
-        depth: yuv.depth,
-    };
+    let planes = resolve_yuv_plane_view(frame, yuv, w, h)?;
     let config = crate::hdr_surface::build_color_config(yuv, yuv.hdr_output);
     let overlay = yuv.overlay.as_deref();
     let passthrough = matches!(
@@ -1158,6 +1184,9 @@ impl VideoProvider for NativeVideo {
             self.subtitle_epoch = Some(epoch);
             self.playback_snapshot = false;
         }
+    }
+    fn set_subtitles_events_raw_with_epoch(&mut self, events_text: String, epoch: u64) -> bool {
+        NativeVideo::set_subtitles_events_raw_with_epoch(self, events_text, epoch)
     }
     fn set_playback_subtitles(
         &mut self,
@@ -1869,5 +1898,219 @@ mod tests {
         let px = VideoProvider::sample_pixel_uv_rgba(&provider, 2, 0.25, 0.25)
             .expect("VideoProvider::sample_pixel_uv_rgba must delegate YUV frames cleanly");
         assert_eq!(px, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn b08_stride_padded_owned_display_frame_samples_zero_copy_nv12_and_p010() {
+        const W_U32: u32 = 8;
+        const H_U32: u32 = 8;
+        const ROW_BYTES_10_U32: u32 = W_U32 * 2;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing_b08.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+
+        // 1. NV12 8-bit `OwnedDisplayFrame` with `stride = row_bytes + 256` padding filled with
+        //    sentinel garbage (`0xEE` / `0x11`) so using packed `yuv.strides` reads wrong rows.
+        let w = W_U32 as usize;
+        let h = H_U32 as usize;
+        let stride_y = w + 256;
+        let stride_uv = w + 256;
+        let mut y_buf = vec![0xEEu8; stride_y * h];
+        let mut uv_buf = vec![0x11u8; stride_uv * (h / 2)];
+        for y in 0..h {
+            // Top half black (Y=16), bottom half white (Y=235).
+            let luma = if y < h / 2 { 16u8 } else { 235u8 };
+            y_buf[y * stride_y..y * stride_y + w].fill(luma);
+        }
+        for cy in 0..(h / 2) {
+            uv_buf[cy * stride_uv..cy * stride_uv + w].fill(128u8);
+        }
+        let plane_y = media::OwnedPlane::from_packed_vec(y_buf, stride_y, h).expect("y plane");
+        let plane_uv =
+            media::OwnedPlane::from_packed_vec(uv_buf, stride_uv, h / 2).expect("uv plane");
+        let hw_nv12 = Arc::new(media::OwnedDisplayFrame {
+            planes: [plane_y, plane_uv],
+            width: W_U32,
+            height: H_U32,
+            depth: 8,
+            matrix: 1,
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: false,
+            primaries: 1,
+            transfer: 1,
+            pts_ms: 0,
+            lookahead_budget: 0,
+            interlaced_frame: false,
+            top_field_first: false,
+            colorspace: 1,
+            max_cll: 0,
+            max_fall: 0,
+            mastering_max_nits: 0.0,
+            rotation_deg: 0,
+        });
+        let ready_nv12 = ReadyFrame {
+            generation: 1,
+            request: 1,
+            frame_index: 0,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: W_U32,
+            height: H_U32,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(crate::video_player::ReadyYuv {
+                depth: 8,
+                // Packed logical strides intentionally differ from hardware `stride = row + 256`.
+                strides: [W_U32, W_U32],
+                color: render::yuv::Color {
+                    coefficients: [117_489, 138_438, 13_975, 34_925],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps {
+                    colorspace: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    ..media::VideoFrameProps::default()
+                },
+                hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+                deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: Some(Arc::clone(&hw_nv12)),
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: None,
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        let view = resolve_yuv_plane_view(&ready_nv12, ready_nv12.yuv.as_ref().unwrap(), w, h)
+            .expect("plane view");
+        assert!(std::ptr::eq(
+            view.luma.as_ptr(),
+            hw_nv12.planes[0].raw_slice().as_ptr()
+        ));
+        assert!(std::ptr::eq(
+            view.chroma.as_ptr(),
+            hw_nv12.planes[1].raw_slice().as_ptr()
+        ));
+        assert_eq!(view.stride_y, stride_y);
+        assert_eq!(view.stride_uv, stride_uv);
+
+        provider.latest = Some(ready_nv12);
+        let (top_px, _, _) = provider.sample_current_uv_rgba(0.5, 0.25).expect("top");
+        assert_eq!(top_px, [0, 0, 0, 255]);
+        let (bot_px, _, _) = provider.sample_current_uv_rgba(0.5, 0.75).expect("bot");
+        assert_eq!(bot_px, [255, 255, 255, 255]);
+
+        let patch = provider
+            .sample_current_uv_patch_9x9(0.5, 0.5)
+            .expect("9x9 patch");
+        // Center is (cx=4, cy=4): rows dy=-4..-1 are in top half (black), dy=0..4 in bottom (white).
+        assert_eq!(patch[0], [0, 0, 0, 255]);
+        assert_eq!(patch[40], [255, 255, 255, 255]);
+        assert_eq!(patch[80], [255, 255, 255, 255]);
+
+        // 2. P010 10-bit `OwnedDisplayFrame` with `stride = row_bytes + 256` padding.
+        let row_bytes_10 = ROW_BYTES_10_U32 as usize;
+        let stride_10 = row_bytes_10 + 256;
+        let mut y10_buf = vec![0xFFu8; stride_10 * h];
+        let mut uv10_buf = vec![0x00u8; stride_10 * (h / 2)];
+        let mid_le = (512u16 << 6).to_le_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride_10 + x * 2;
+                y10_buf[off] = mid_le[0];
+                y10_buf[off + 1] = mid_le[1];
+            }
+        }
+        for cy in 0..(h / 2) {
+            for cx in 0..(w / 2) {
+                let off = cy * stride_10 + cx * 4;
+                uv10_buf[off..off + 2].copy_from_slice(&mid_le);
+                uv10_buf[off + 2..off + 4].copy_from_slice(&mid_le);
+            }
+        }
+        let hw_p010 = Arc::new(media::OwnedDisplayFrame {
+            planes: [
+                media::OwnedPlane::from_packed_vec(y10_buf, stride_10, h).expect("y10"),
+                media::OwnedPlane::from_packed_vec(uv10_buf, stride_10, h / 2).expect("uv10"),
+            ],
+            width: W_U32,
+            height: H_U32,
+            depth: 10,
+            matrix: 1,
+            coefficients: [117_489, 138_438, 13_975, 34_925],
+            full_range: true,
+            primaries: 1,
+            transfer: 1,
+            pts_ms: 40,
+            lookahead_budget: 0,
+            interlaced_frame: false,
+            top_field_first: false,
+            colorspace: 1,
+            max_cll: 0,
+            max_fall: 0,
+            mastering_max_nits: 0.0,
+            rotation_deg: 0,
+        });
+        provider.latest = Some(ReadyFrame {
+            generation: 2,
+            request: 2,
+            frame_index: 1,
+            pts_ms: 40,
+            source_pts: None,
+            exact: true,
+            width: W_U32,
+            height: H_U32,
+            rgba: Vec::new(),
+            preview_image: None,
+            yuv: Some(crate::video_player::ReadyYuv {
+                depth: 10,
+                strides: [ROW_BYTES_10_U32, ROW_BYTES_10_U32],
+                color: render::yuv::Color {
+                    coefficients: [117_489, 138_438, 13_975, 34_925],
+                    full_range: true,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                props: media::VideoFrameProps {
+                    colorspace: 1,
+                    primaries: 1,
+                    transfer: 1,
+                    ..media::VideoFrameProps::default()
+                },
+                hdr_output: render::yuv::HdrOutputMode::EncodedPassthrough,
+                deinterlace: render::yuv::DeinterlaceField::Off,
+                hw_frame: Some(hw_p010),
+                hw_prev: None,
+                hw_next: None,
+                curr_planes: None,
+                prev_planes: None,
+                next_planes: None,
+                overlay: None,
+            }),
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        });
+        let (p010_px, _, _) = provider.sample_current_uv_rgba(0.75, 0.75).expect("p010");
+        assert!(
+            (126..=130).contains(&p010_px[0])
+                && p010_px[0] == p010_px[1]
+                && p010_px[1] == p010_px[2]
+                && p010_px[3] == 255,
+            "stride-padded P010 mid-gray should sample near 128, got {p010_px:?}"
+        );
     }
 }

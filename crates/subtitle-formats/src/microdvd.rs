@@ -60,6 +60,20 @@ fn ass_time_to_frame(time: AssTime, fps: f64) -> u64 {
     }
 }
 
+#[inline]
+fn ass_end_time_to_frame(time: AssTime, fps: f64) -> u64 {
+    // Invert `frame_to_ass_end_time`'s `+ 0.5` frame midpoint offset so inclusive MicroDVD end
+    // frames round-trip without a `+1` off-by-one or 0-duration inflation.
+    let frame = ((time.as_ms() as f64) * fps / 1000.0 - 0.5).round();
+    if frame <= 0.0 || !frame.is_finite() {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        frame as u64
+    }
+}
+
 /// Parses `{start}{end}text` or `[start][end]text` (matching Aegisub's `line_regex`).
 fn parse_microdvd_line(line: &str) -> Option<(u64, u64, &str)> {
     let bytes = line.as_bytes();
@@ -474,7 +488,11 @@ pub fn write_microdvd(script: &ScriptFile, fps: f64) -> Result<String, SubtitleF
             continue;
         }
         let start_f = ass_time_to_frame(ev.start(), fps);
-        let end_f = ass_time_to_frame(ev.end(), fps).max(start_f);
+        let end_f = if ev.end() <= ev.start() {
+            start_f
+        } else {
+            ass_end_time_to_frame(ev.end(), fps).max(start_f)
+        };
         let _ = write!(out, "{{{start_f}}}{{{end_f}}}");
         write_microdvd_text(ev.text(), &mut out);
         out.push('\n');
@@ -506,5 +524,30 @@ mod tests {
             "microdvd brace scan min-of-3 took {min_ms}ms (expected < {budget_ms}ms)"
         );
         assert_eq!(out.len(), s.len());
+    }
+
+    #[test]
+    fn microdvd_roundtrips_end_frame_and_zero_duration_at_25_and_23976_fps() {
+        for &fps in &[25.0_f64, 23.976_f64] {
+            let input = format!("{{1}}{{1}}{fps:.3}\n{{0}}{{0}}Zero\n{{10}}{{20}}Line\n");
+            let (script, _warnings) = open_microdvd(&input, Some(fps)).expect("open microdvd");
+            let exported = write_microdvd(&script, fps).expect("write microdvd");
+            let lines: Vec<&str> = exported.lines().collect();
+            assert_eq!(lines.len(), 3, "fps={fps}: {exported}");
+            assert_eq!(lines[1], "{0}{0}Zero", "fps={fps}");
+            assert_eq!(lines[2], "{10}{20}Line", "fps={fps}");
+        }
+
+        // Exact zero-duration ASS event must not inflate by +1 frame on export.
+        let mut zero_script = ScriptFile::new_default();
+        zero_script
+            .ensure_events_section_mut()
+            .set_entries(vec![ass_core::EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(40),
+                AssTime::from_cs(40),
+                "Instant",
+            ))]);
+        let zero_out = write_microdvd(&zero_script, 25.0).expect("write zero");
+        assert!(zero_out.contains("{10}{10}Instant\n"), "{zero_out}");
     }
 }

@@ -921,6 +921,8 @@ pub struct WaveformPyramid {
     partial_count: usize,
     /// Number of base buckets already folded into higher mip levels.
     folded_counts: [usize; NUM_MIP_LEVELS],
+    /// Monotonic revision counter incremented whenever any bucket/page data mutates.
+    revision: u64,
 }
 
 impl WaveformPyramid {
@@ -980,6 +982,7 @@ impl WaveformPyramid {
             partial_sum_sq: 0,
             partial_count: 0,
             folded_counts: [0; NUM_MIP_LEVELS],
+            revision: 0,
         })
     }
 
@@ -1033,6 +1036,13 @@ impl WaveformPyramid {
         self.total_frames
     }
 
+    /// Monotonic page-mutation revision counter (incremented whenever bucket data changes).
+    #[inline]
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Approximate heap memory used by the pyramid in bytes.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
@@ -1047,6 +1057,7 @@ impl WaveformPyramid {
         if frame_count == 0 {
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         self.total_frames = self.total_frames.saturating_add(frame_count as u64);
         let mut frame_idx = 0usize;
 
@@ -1166,6 +1177,7 @@ impl WaveformPyramid {
         let Some(base_end) = base_start.checked_add(num_l0) else {
             return;
         };
+        self.revision = self.revision.wrapping_add(1);
         let block_start_frame = (block_index as u64).saturating_mul(block_frames as u64);
         let block_end_frame = block_start_frame.saturating_add(frame_count as u64);
         if block_end_frame > self.total_frames {
@@ -1263,6 +1275,7 @@ impl WaveformPyramid {
         }
         if ch > 1024 {
             // Large channel counts exceed the 1024-sample stack buffer: mix each frame directly.
+            self.revision = self.revision.wrapping_add(1);
             self.total_frames = self.total_frames.saturating_add(frame_count as u64);
             let inv_ch = 1.0 / (ch as f32);
             let single_ch = match self.downmix {
@@ -1302,10 +1315,12 @@ impl WaveformPyramid {
 
     /// Flushes any trailing partial bucket (< 256 frames) and finalizes higher mip levels.
     pub fn finish(&mut self) {
+        let mut mutated = false;
         let mut tail_frames = BASE_BUCKET_FRAMES as u64;
         if self.partial_count > 0 {
             tail_frames = self.partial_count as u64;
             self.flush_partial_bucket();
+            mutated = true;
         }
         self.fold_higher_levels();
         // Fold trailing partial groups (< 4) at each higher mip level with exact frame weights.
@@ -1326,12 +1341,16 @@ impl WaveformPyramid {
                 );
                 self.levels[lvl].push(merged);
                 self.folded_counts[lvl - 1] = src_len;
+                mutated = true;
                 let tail_len = (src_len - done) as u64;
                 child_last_frames += (tail_len - 1) * child_full_frames;
             } else {
                 child_last_frames = child_full_frames * (MIP_RATIO as u64);
             }
             child_full_frames *= MIP_RATIO as u64;
+        }
+        if mutated {
+            self.revision = self.revision.wrapping_add(1);
         }
     }
 
@@ -1661,6 +1680,7 @@ impl MultiChannelWaveformPyramid {
             return;
         }
         for pyr in &mut self.channels {
+            pyr.revision = pyr.revision.wrapping_add(1);
             pyr.total_frames = pyr.total_frames.saturating_add(frame_count as u64);
         }
 
@@ -2705,5 +2725,30 @@ mod tests {
             &mut new_cols,
         );
         assert_ne!(new_cols[0], PeakBucket::default());
+    }
+
+    #[test]
+    fn b28_pyramid_revision_tracks_actual_page_mutations() {
+        let mut pyr = WaveformPyramid::new(48_000, 2).expect("pyr");
+        assert_eq!(pyr.revision(), 0);
+        // Empty writes and no-op finish do not bump revision.
+        pyr.push_interleaved_i16(&[]);
+        pyr.write_quarter_block_i16(0, &[]);
+        pyr.finish();
+        assert_eq!(pyr.revision(), 0);
+
+        let block = vec![4_000i16; QUARTER_BLOCK_FRAMES * 2];
+        pyr.write_quarter_block_i16(0, &block);
+        let r1 = pyr.revision();
+        assert!(r1 > 0);
+
+        // Snapshot clone preserves exact revision; no-op push keeps revision equal.
+        let snap = pyr.clone();
+        assert_eq!(snap.revision(), r1);
+        pyr.push_interleaved_i16(&[]);
+        assert_eq!(pyr.revision(), r1);
+
+        pyr.write_quarter_block_i16(1, &block);
+        assert!(pyr.revision() > r1);
     }
 }

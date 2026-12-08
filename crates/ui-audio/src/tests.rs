@@ -4168,3 +4168,371 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
         "indexing_progress=Some(0.45) must paint bright leading-edge sweep"
     );
 }
+
+fn run_b15_panel_with_cover(
+    ctx: &egui::Context,
+    raw: egui::RawInput,
+    st: &mut AudioPanelState,
+    mut tc: Option<&mut DialogueTimingController>,
+    mut kara: Option<&mut KaraokeTimingController>,
+    cover_modal: bool,
+) -> Option<AudioPanelAction> {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::new(vec![2_200], Vec::new());
+    let mut act = None;
+    let mut out = ctx.run_ui(raw, |ui| {
+        if cover_modal {
+            egui::Area::new(egui::Id::unique("b15_modal_cover"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.allocate_response(Vec2::new(800.0, 220.0), egui::Sense::click_and_drag());
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                act = show_audio_panel_with_snap(
+                    ui,
+                    st,
+                    &SineProvider,
+                    &markers,
+                    None,
+                    tc.as_deref_mut(),
+                    kara.as_deref_mut(),
+                    &pal,
+                    1,
+                    &cat,
+                );
+            });
+    });
+    out.textures_delta.clear();
+    act
+}
+
+fn run_b15_panel(
+    ctx: &egui::Context,
+    raw: egui::RawInput,
+    st: &mut AudioPanelState,
+    tc: Option<&mut DialogueTimingController>,
+    kara: Option<&mut KaraokeTimingController>,
+) -> Option<AudioPanelAction> {
+    run_b15_panel_with_cover(ctx, raw, st, tc, kara, false)
+}
+
+fn b15_press_and_drag(
+    ctx: &egui::Context,
+    screen: Rect,
+    start: Pos2,
+    drag_to: Pos2,
+    st: &mut AudioPanelState,
+    mut tc: Option<&mut DialogueTimingController>,
+    mut kara: Option<&mut KaraokeTimingController>,
+) {
+    let _ = run_b15_panel(
+        ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        st,
+        tc.as_deref_mut(),
+        kara.as_deref_mut(),
+    );
+    let _ = run_b15_panel(
+        ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(drag_to)],
+            ..Default::default()
+        },
+        st,
+        tc,
+        kara,
+    );
+}
+
+#[test]
+fn b15_escape_cancels_karaoke_boundary_drag() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let mut k_ev = AssEvent::default();
+    k_ev.set_start(AssTime::from_ms_rounded(1_000));
+    k_ev.set_end(AssTime::from_ms_rounded(3_000));
+    k_ev.set_text(r"{\k100}ka{\k100}ra");
+    let mut karaoke = KaraokeTimingController::from_event(0, &k_ev);
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.karaoke_mode = true;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 0.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 3_000,
+    };
+    let _ = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        Some(&mut karaoke),
+    );
+
+    let b_pos = Pos2::new(state.viewport.ms_to_x(2_000), 80.0);
+    let _ = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(b_pos),
+                egui::Event::PointerButton {
+                    pos: b_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        Some(&mut karaoke),
+    );
+    let drag_pos = Pos2::new(state.viewport.ms_to_x(2_300), 80.0);
+    let _ = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(drag_pos)],
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        Some(&mut karaoke),
+    );
+    assert_eq!(state.karaoke_dragging_boundary, Some(1));
+    assert_ne!(karaoke.boundaries_ms()[1], 2_000);
+
+    // Escape while dragging clears karaoke_dragging_boundary and reverts boundary.
+    let _ = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        Some(&mut karaoke),
+    );
+    assert!(state.karaoke_dragging_boundary.is_none());
+    assert!(state.active_snap_hint.is_none());
+    assert_eq!(karaoke.boundaries_ms(), &[1_000, 2_000, 3_000]);
+}
+
+#[test]
+fn b15_lost_pointer_up_clears_karaoke_drag() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let mut ev = AssEvent::default();
+    ev.set_start(AssTime::from_ms_rounded(1_000));
+    ev.set_end(AssTime::from_ms_rounded(3_000));
+    ev.set_text(r"{\k100}ka{\k100}ra");
+
+    let mut karaoke = KaraokeTimingController::from_event(0, &ev);
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.karaoke_mode = true;
+    state.viewport.ms_per_px = 10.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 3_000,
+    };
+    let _ = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        Some(&mut karaoke),
+    );
+    b15_press_and_drag(
+        &ctx,
+        screen,
+        Pos2::new(state.viewport.ms_to_x(2_000), 80.0),
+        Pos2::new(230.0, 80.0),
+        &mut state,
+        None,
+        Some(&mut karaoke),
+    );
+    assert_eq!(state.karaoke_dragging_boundary, Some(1));
+    let karaoke_lost_action = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            focused: false,
+            events: vec![egui::Event::WindowFocused(false)],
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        Some(&mut karaoke),
+    );
+    assert_eq!(karaoke_lost_action, Some(AudioPanelAction::KaraokeCommit));
+    assert!(state.karaoke_dragging_boundary.is_none());
+    assert!(state.active_snap_hint.is_none());
+}
+
+#[test]
+fn b15_lost_pointer_up_clears_second_sub_drag() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.viewport.ms_per_px = 10.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 500,
+        end_ms: 1_500,
+    };
+    state.second_sub_range_ms = Some((2_000, 4_000));
+    let _ = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        None,
+    );
+    b15_press_and_drag(
+        &ctx,
+        screen,
+        Pos2::new(400.0, 22.0),
+        Pos2::new(425.0, 22.0),
+        &mut state,
+        None,
+        None,
+    );
+    assert_eq!(state.second_sub_drag, Some(true));
+    let second_sub_lost_action = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            focused: false,
+            events: vec![egui::Event::WindowFocused(false)],
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        None,
+    );
+    assert!(matches!(
+        second_sub_lost_action,
+        Some(AudioPanelAction::SecondSubTiming { commit: true, .. })
+    ));
+    assert!(state.second_sub_drag.is_none());
+    assert!(state.active_snap_hint.is_none());
+}
+
+#[test]
+fn b15_modal_backdrop_lost_pointer_up_clears_marker_drag() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let mut ev = AssEvent::default();
+    ev.set_start(AssTime::from_ms_rounded(1_000));
+    ev.set_end(AssTime::from_ms_rounded(3_000));
+    let mut tc = DialogueTimingController::new(TimingControllerConfig::default(), 30_000);
+    tc.select_line(0, &ev);
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.viewport.ms_per_px = 10.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 3_000,
+    };
+    let _ = run_b15_panel(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        Some(&mut tc),
+        None,
+    );
+    b15_press_and_drag(
+        &ctx,
+        screen,
+        Pos2::new(state.viewport.ms_to_x(1_000), 80.0),
+        Pos2::new(120.0, 80.0),
+        &mut state,
+        Some(&mut tc),
+        None,
+    );
+    assert_eq!(state.dragging, Some(DragTarget::Start));
+
+    // Modal backdrop steals pointer release so `!primary_down && !resp.dragged()` recovers drag.
+    let marker_lost_action = run_b15_panel_with_cover(
+        &ctx,
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerButton {
+                pos: Pos2::new(120.0, 80.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        &mut state,
+        Some(&mut tc),
+        None,
+        true,
+    );
+    assert!(matches!(
+        marker_lost_action,
+        Some(AudioPanelAction::SelectionChanged(_))
+    ));
+    assert!(state.dragging.is_none());
+    assert!(state.active_snap_hint.is_none());
+}

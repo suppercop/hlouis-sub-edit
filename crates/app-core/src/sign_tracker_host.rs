@@ -701,11 +701,14 @@ pub(crate) fn inspect_tracked_frame(app: &mut EditorApp, idx: usize) {
         mt.current_frame = row.frame;
         (row.frame, row.quad)
     };
-    if let Some(pb) = app.shell.playback.as_mut() {
+    if let Some((f, ms)) = app.shell.playback.as_mut().map(|pb| {
         pb.seek_frame(frame);
         let f = pb
             .current_frame()
             .min(app.video.frame_count().saturating_sub(1));
+        (f, pb.current_time_ms())
+    }) {
+        app.shell.set_video_marker_for_current_frame(ms);
         app.video.seek_and_present_frame(f);
         app.transport.requested_frame = Some(f);
     }

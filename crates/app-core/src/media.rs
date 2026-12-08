@@ -170,6 +170,12 @@ pub trait VideoProvider {
     fn set_subtitles_with_epoch(&mut self, ass_text: String, _epoch: u64) {
         self.set_subtitles(ass_text);
     }
+    /// Replaces only the `[Events]` section on the loaded subtitle track with a monotonic `epoch`,
+    /// avoiding re-copying `[Fonts]`/`[Graphics]` or destroying the `ASS_Track` when static
+    /// headers are unchanged. Returns `true` when accepted; `false` triggers full-snippet fallback.
+    fn set_subtitles_events_raw_with_epoch(&mut self, _events_text: String, _epoch: u64) -> bool {
+        false
+    }
     /// Hands off playback subtitles to a worker. The previous full snapshot can be reused
     /// for an edit-box text amend when `reuse_snapshot` is true.
     fn set_playback_subtitles(

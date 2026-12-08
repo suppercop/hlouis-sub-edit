@@ -218,10 +218,15 @@ impl std::fmt::Debug for PlaybackTrigger {
     }
 }
 
+/// Bounded control-thread prime wait before `shared.play(start, end)` so a seek miss into
+/// [`PrefetchingPcmSource`] warms cached frames before the first RT callback (preventing
+/// 10–20 ms onset silence drop without stalling the UI thread on uncached/slow disk reads).
+const PLAY_PRIME_TIMEOUT: Duration = Duration::from_millis(3);
+
 impl PlaybackTrigger {
     /// Starts playback of source frames `[start, end)` immediately.
     pub fn play(&self, start: u64, end: u64) {
-        self.source.prefetch_hint(start);
+        let _ = self.source.prime_for_play(start, PLAY_PRIME_TIMEOUT);
         self.stopped_at.store(start, Ordering::Relaxed);
         self.shared.play(start, end);
     }
@@ -468,6 +473,10 @@ impl PcmSource for StereoDownmixSource {
     fn prefetch_hint(&self, start_frame: u64) {
         self.inner.prefetch_hint(start_frame);
     }
+
+    fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
+        self.inner.prime_for_play(start_frame, max_wait)
+    }
 }
 
 /// Live-device multichannel (`> 2` ch) stereo downmix adapter applying Mid/Side speaker-monitoring
@@ -531,6 +540,10 @@ impl PcmSource for CalibratedSurroundDownmixSource {
     fn prefetch_hint(&self, start_frame: u64) {
         self.inner.prefetch_hint(start_frame);
     }
+
+    fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
+        self.inner.prime_for_play(start_frame, max_wait)
+    }
 }
 
 /// Wraps a `2`-ch stereo [`PcmSource`] for standard WASAPI when Windows Spatial Sound is enabled
@@ -585,6 +598,10 @@ impl PcmSource for WasapiSpatialStereoSource {
     fn prefetch_hint(&self, start_frame: u64) {
         self.inner.prefetch_hint(start_frame);
     }
+
+    fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
+        self.inner.prime_for_play(start_frame, max_wait)
+    }
 }
 
 /// Adapts a `2`-ch stereo [`PcmSource`] for Windows Spatial Audio (`ISpatialAudioClient`) static
@@ -633,6 +650,10 @@ impl PcmSource for SpatialStereoSource {
 
     fn prefetch_hint(&self, start_frame: u64) {
         self.inner.prefetch_hint(start_frame);
+    }
+
+    fn prime_for_play(&self, start_frame: u64, max_wait: Duration) -> bool {
+        self.inner.prime_for_play(start_frame, max_wait)
     }
 }
 
@@ -887,7 +908,7 @@ impl AudioOutput {
     /// Plays source frames `[start, end)` (clamped to the source length), replacing any
     /// current playback.
     pub fn play(&self, start: u64, end: u64) {
-        self.source.prefetch_hint(start);
+        let _ = self.source.prime_for_play(start, PLAY_PRIME_TIMEOUT);
         self.stopped_at.store(start, Ordering::Relaxed);
         self.shared.play(start, end);
     }
@@ -2245,6 +2266,63 @@ mod tests {
             position_f64_from_shared(&shared, &stopped_at, 48_000, 48_000),
             22_222.0,
             "manual stop must keep frozen stopped_at"
+        );
+    }
+
+    #[test]
+    fn b29_playback_trigger_primes_prefetch_ring_on_seek_miss_without_onset_silence() {
+        struct ToneSource {
+            total: u64,
+        }
+        impl PcmSource for ToneSource {
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn total_frames(&self) -> u64 {
+                self.total
+            }
+            fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+                let req = out.len() / 2;
+                let avail = usize::try_from(self.total.saturating_sub(start_frame))
+                    .unwrap_or(req)
+                    .min(req);
+                for i in 0..avail {
+                    out[i * 2] = 0.75;
+                    out[i * 2 + 1] = -0.75;
+                }
+                avail
+            }
+        }
+
+        let pf: Arc<dyn PcmSource> = Arc::new(PrefetchingPcmSource::new(Arc::new(ToneSource {
+            total: 240_000,
+        })));
+        let shared = Arc::new(Shared::new());
+        let stopped_at = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let trigger = PlaybackTrigger {
+            shared: Arc::clone(&shared),
+            source: Arc::clone(&pf),
+            stopped_at,
+            src_rate: 48_000,
+            dev_rate: 48_000,
+        };
+        let mut engine = Engine::new(Arc::clone(&pf), 48_000, 2).expect("engine");
+
+        // Jump far outside the initial [0, 36_000) prefetch ring window.
+        let seek_start = 180_000u64;
+        trigger.play(seek_start, seek_start + 4_800);
+
+        // The very first real-time audio callback (480 frames = 10 ms) must render live onset PCM
+        // immediately rather than dropping 10-20 ms to silence while waiting for the prefetcher.
+        let mut out = vec![0.0_f32; 480 * 2];
+        engine.render(&shared, &mut out, 0, 0);
+        let peak = out.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+        assert!(
+            peak > 0.5,
+            "first callback after PlaybackTrigger::play seek must deliver non-silent onset audio, got peak={peak}"
         );
     }
 }
