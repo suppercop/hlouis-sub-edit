@@ -391,7 +391,6 @@ fn parse_control_items(
 fn parse_control_value(
     ctrl_tbl: &Table,
     class: LuaControlClass,
-    items: &[String],
     min_int: Option<i64>,
     max_int: Option<i64>,
     min_float: Option<f64>,
@@ -426,9 +425,7 @@ fn parse_control_value(
             Ok(LuaDialogValue::Float(v))
         }
         LuaControlClass::Dropdown => {
-            let v = lua_opt_string(ctrl_tbl, "value")?
-                .or_else(|| items.first().cloned())
-                .unwrap_or_default();
+            let v = lua_opt_string(ctrl_tbl, "value")?.unwrap_or_default();
             Ok(LuaDialogValue::Text(v))
         }
         LuaControlClass::Checkbox => {
@@ -486,9 +483,7 @@ fn parse_control(
     let min_float = lua_opt_f64(ctrl_tbl, "min")?;
     let max_float = lua_opt_f64(ctrl_tbl, "max")?;
     let step = lua_opt_f64(ctrl_tbl, "step")?;
-    let value = parse_control_value(
-        ctrl_tbl, class, &items, min_int, max_int, min_float, max_float,
-    )?;
+    let value = parse_control_value(ctrl_tbl, class, min_int, max_int, min_float, max_float)?;
 
     Ok(LuaDialogControl {
         class,

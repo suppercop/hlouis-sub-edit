@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ass_core::{
-    AssStyle, KaraokeKind, OverrideItem, TextBlock, parse_karaoke_tag, parse_text_blocks,
+    AssStyle, OverrideItem, RawOverrideItem, TextBlock, parse_text_blocks, scan_override_block,
 };
-use karaskel::TextExtents;
+use karaskel::{KaraskelOutput, TextExtents, TextMetric, compute_line_pos, resolve_play_res};
 use mlua::chunk::ChunkMode;
 use mlua::{
     Function, Lua, LuaString, MultiValue, ObjectLike, Table, UserData, UserDataMethods, Value,
@@ -431,17 +431,103 @@ fn parse_re_flags(args: &[Value]) -> i64 {
     flags
 }
 
-fn compile_lua_regex(pattern: &str, flags: i64) -> mlua::Result<regex::Regex> {
-    RegexBuilder::new(pattern)
+fn map_fancy_err(err: &fancy_regex::Error) -> mlua::Error {
+    mlua::Error::RuntimeError(format!("aegisub.re execution error: {err}"))
+}
+
+trait CaptureLike {
+    fn group_len(&self) -> usize;
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)>;
+}
+
+impl CaptureLike for regex::Captures<'_> {
+    #[inline]
+    fn group_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)> {
+        self.get(idx).map(|m| (m.start(), m.end()))
+    }
+}
+
+impl CaptureLike for fancy_regex::Captures<'_, str> {
+    #[inline]
+    fn group_len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn group_span(&self, idx: usize) -> Option<(usize, usize)> {
+        self.get(idx).map(|m| (m.start(), m.end()))
+    }
+}
+
+const MAX_RE_CACHE: usize = 64;
+const FANCY_BACKTRACK_LIMIT: usize = 250_000;
+const FANCY_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+
+#[derive(Clone)]
+enum CompiledRegexKind {
+    Linear(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+thread_local! {
+    static RE_CACHE: RefCell<Vec<(String, i64, CompiledRegexKind)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn compile_lua_regex(pattern: &str, flags: i64) -> mlua::Result<CompiledRegexKind> {
+    if pattern.len() <= 4096
+        && let Some(cached) = RE_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|(p, f, _)| *f == flags && p == pattern)
+                .map(|(_, _, rx)| rx.clone())
+        })
+    {
+        return Ok(cached);
+    }
+
+    let compiled = match RegexBuilder::new(pattern)
         .case_insensitive((flags & RE_FLAG_ICASE) != 0)
         .multi_line((flags & RE_FLAG_NEWLINE_ALT) != 0)
         .build()
-        .map_err(|e| mlua::Error::RuntimeError(format!("aegisub.re invalid regex: {e}")))
+    {
+        Ok(rx) => CompiledRegexKind::Linear(rx),
+        Err(regex::Error::Syntax(_)) => fancy_regex::RegexBuilder::new(pattern)
+            .case_insensitive((flags & RE_FLAG_ICASE) != 0)
+            .multi_line((flags & RE_FLAG_NEWLINE_ALT) != 0)
+            .backtrack_limit(FANCY_BACKTRACK_LIMIT)
+            .delegate_size_limit(FANCY_SIZE_LIMIT)
+            .build()
+            .map(CompiledRegexKind::Fancy)
+            .map_err(|e| mlua::Error::RuntimeError(format!("aegisub.re invalid regex: {e}")))?,
+        Err(err) => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "aegisub.re invalid regex: {err}"
+            )));
+        }
+    };
+
+    if pattern.len() <= 4096 {
+        RE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= MAX_RE_CACHE {
+                cache.remove(0);
+            }
+            cache.push((pattern.to_owned(), flags, compiled.clone()));
+        });
+    }
+
+    Ok(compiled)
 }
 
 #[derive(Clone)]
 struct CompiledRegex {
-    rx: regex::Regex,
+    rx: CompiledRegexKind,
     nosub: bool,
 }
 
@@ -458,7 +544,7 @@ fn make_match_entry(lua: &Lua, text: &str, start: usize, end: usize) -> mlua::Re
     Ok(tbl)
 }
 
-fn regex_find_lua(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Value> {
+fn regex_find_lua(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Value> {
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.find input exceeds {} MiB limit",
@@ -466,13 +552,27 @@ fn regex_find_lua(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Valu
         )));
     }
     let mut results = Vec::new();
-    for m in rx.find_iter(text) {
+    let mut push_span = |start: usize, end: usize| -> mlua::Result<()> {
         if results.len() >= MAX_RE_MATCHES {
             return Err(mlua::Error::RuntimeError(format!(
                 "aegisub.re.find match count exceeds {MAX_RE_MATCHES} limit"
             )));
         }
-        results.push(make_match_entry(lua, text, m.start(), m.end())?);
+        results.push(make_match_entry(lua, text, start, end)?);
+        Ok(())
+    };
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for m in r.find_iter(text) {
+                push_span(m.start(), m.end())?;
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.find_iter(text) {
+                let m = res.map_err(|e| map_fancy_err(&e))?;
+                push_span(m.start(), m.end())?;
+            }
+        }
     }
     if results.is_empty() {
         return Ok(Value::Nil);
@@ -484,27 +584,53 @@ fn regex_find_lua(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Valu
     Ok(Value::Table(out))
 }
 
-fn regex_match_lua(
+fn captures_to_lua_table(
     lua: &Lua,
-    rx: &regex::Regex,
-    nosub: bool,
     text: &str,
-    start_pos: Option<usize>,
-) -> mlua::Result<Value> {
-    let byte_start = start_pos.map_or(0, |p| p.saturating_sub(1)).min(text.len());
-    let Some(caps) = rx.captures_at(text, byte_start) else {
-        return Ok(Value::Nil);
-    };
-    let count = if nosub { 1 } else { caps.len() };
+    caps: &impl CaptureLike,
+    nosub: bool,
+) -> mlua::Result<Table> {
+    let count = if nosub { 1 } else { caps.group_len() };
     let out = lua.create_table_with_capacity(count, 0)?;
     for idx in 0..count {
-        if let Some(m) = caps.get(idx) {
-            out.raw_set(idx + 1, make_match_entry(lua, text, m.start(), m.end())?)?;
+        if let Some((start, end)) = caps.group_span(idx) {
+            out.raw_set(idx + 1, make_match_entry(lua, text, start, end)?)?;
         } else {
             out.raw_set(idx + 1, false)?;
         }
     }
-    Ok(Value::Table(out))
+    Ok(out)
+}
+
+fn regex_match_lua(
+    lua: &Lua,
+    rx: &CompiledRegexKind,
+    nosub: bool,
+    text: &str,
+    start_pos: Option<usize>,
+) -> mlua::Result<Value> {
+    let mut byte_start = start_pos.map_or(0, |p| p.saturating_sub(1)).min(text.len());
+    while byte_start > 0 && !text.is_char_boundary(byte_start) {
+        byte_start -= 1;
+    }
+    let tbl = match rx {
+        CompiledRegexKind::Linear(r) => {
+            let Some(caps) = r.captures_at(text, byte_start) else {
+                return Ok(Value::Nil);
+            };
+            captures_to_lua_table(lua, text, &caps, nosub)?
+        }
+        CompiledRegexKind::Fancy(r) => {
+            let Some(caps) = r
+                .captures_from_pos(text, byte_start)
+                .map_err(|e| map_fancy_err(&e))?
+            else {
+                return Ok(Value::Nil);
+            };
+            captures_to_lua_table(lua, text, &caps, nosub)?
+        }
+    };
+    Ok(Value::Table(tbl))
 }
 
 #[inline]
@@ -521,7 +647,8 @@ fn push_re_checked(out: &mut String, s: &str) -> mlua::Result<()> {
 
 fn expand_re_replacement(
     repl_tpl: &str,
-    caps: &regex::Captures<'_>,
+    text: &str,
+    caps: &impl CaptureLike,
     out: &mut String,
 ) -> mlua::Result<()> {
     let bytes = repl_tpl.as_bytes();
@@ -536,15 +663,15 @@ fn expand_re_replacement(
             }
             if next.is_ascii_digit() {
                 let grp = usize::from(next - b'0');
-                if let Some(m) = caps.get(grp) {
-                    push_re_checked(out, m.as_str())?;
+                if let Some((start, end)) = caps.group_span(grp) {
+                    push_re_checked(out, &text[start..end])?;
                 }
                 i += 2;
                 continue;
             }
         } else if bytes[i] == b'&' {
-            if let Some(m) = caps.get(0) {
-                push_re_checked(out, m.as_str())?;
+            if let Some((start, end)) = caps.group_span(0) {
+                push_re_checked(out, &text[start..end])?;
             }
             i += 1;
             continue;
@@ -556,9 +683,75 @@ fn expand_re_replacement(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_re_sub_step(
+    lua: &Lua,
+    text: &str,
+    caps: &impl CaptureLike,
+    repl: &Value,
+    limit: usize,
+    out: &mut String,
+    last_end: &mut usize,
+    count: &mut usize,
+) -> mlua::Result<bool> {
+    if *count >= limit {
+        return Ok(false);
+    }
+    if *count >= MAX_RE_MATCHES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "aegisub.re.sub match count exceeds {MAX_RE_MATCHES} limit"
+        )));
+    }
+    let Some((m0_start, m0_end)) = caps.group_span(0) else {
+        return Ok(false);
+    };
+    let whole_match = &text[m0_start..m0_end];
+    push_re_checked(out, &text[*last_end..m0_start])?;
+    match repl {
+        Value::String(s) => expand_re_replacement(&s.to_str()?, text, caps, out)?,
+        Value::Function(f) => {
+            let mut mv = MultiValue::new();
+            let grp_len = caps.group_len();
+            if grp_len > 1 {
+                for idx in 1..grp_len {
+                    match caps.group_span(idx) {
+                        Some((gs, ge)) => {
+                            mv.push_back(Value::String(lua.create_string(&text[gs..ge])?));
+                        }
+                        None => mv.push_back(Value::Nil),
+                    }
+                }
+            } else {
+                mv.push_back(Value::String(lua.create_string(whole_match)?));
+            }
+            let res: Value = f.call(mv)?;
+            match res {
+                Value::String(s) => push_re_checked(out, &s.to_str()?)?,
+                Value::Integer(i) => {
+                    let tmp = i.to_string();
+                    push_re_checked(out, &tmp)?;
+                }
+                Value::Number(n) => {
+                    let tmp = n.to_string();
+                    push_re_checked(out, &tmp)?;
+                }
+                _ => push_re_checked(out, whole_match)?,
+            }
+        }
+        _ => {
+            return Err(mlua::Error::RuntimeError(
+                "aegisub.re.sub replacement must be string or function".to_owned(),
+            ));
+        }
+    }
+    *last_end = m0_end;
+    *count += 1;
+    Ok(true)
+}
+
 fn regex_sub_lua(
     lua: &Lua,
-    rx: &regex::Regex,
+    rx: &CompiledRegexKind,
     text: &str,
     repl: &Value,
     max_count: Option<usize>,
@@ -574,55 +767,40 @@ fn regex_sub_lua(
     let mut last_end = 0usize;
     let mut count = 0usize;
 
-    for caps in rx.captures_iter(text) {
-        if count >= limit {
-            break;
-        }
-        if count >= MAX_RE_MATCHES {
-            return Err(mlua::Error::RuntimeError(format!(
-                "aegisub.re.sub match count exceeds {MAX_RE_MATCHES} limit"
-            )));
-        }
-        let Some(m0) = caps.get(0) else {
-            break;
-        };
-        push_re_checked(&mut out, &text[last_end..m0.start()])?;
-        match repl {
-            Value::String(s) => expand_re_replacement(&s.to_str()?, &caps, &mut out)?,
-            Value::Function(f) => {
-                let mut mv = MultiValue::new();
-                if caps.len() > 1 {
-                    for idx in 1..caps.len() {
-                        match caps.get(idx) {
-                            Some(g) => mv.push_back(Value::String(lua.create_string(g.as_str())?)),
-                            None => mv.push_back(Value::Nil),
-                        }
-                    }
-                } else {
-                    mv.push_back(Value::String(lua.create_string(m0.as_str())?));
-                }
-                let res: Value = f.call(mv)?;
-                match res {
-                    Value::String(s) => push_re_checked(&mut out, &s.to_str()?)?,
-                    Value::Integer(i) => {
-                        let tmp = i.to_string();
-                        push_re_checked(&mut out, &tmp)?;
-                    }
-                    Value::Number(n) => {
-                        let tmp = n.to_string();
-                        push_re_checked(&mut out, &tmp)?;
-                    }
-                    _ => push_re_checked(&mut out, m0.as_str())?,
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for caps in r.captures_iter(text) {
+                if !apply_re_sub_step(
+                    lua,
+                    text,
+                    &caps,
+                    repl,
+                    limit,
+                    &mut out,
+                    &mut last_end,
+                    &mut count,
+                )? {
+                    break;
                 }
             }
-            _ => {
-                return Err(mlua::Error::RuntimeError(
-                    "aegisub.re.sub replacement must be string or function".to_owned(),
-                ));
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.captures_iter(text) {
+                let caps = res.map_err(|e| map_fancy_err(&e))?;
+                if !apply_re_sub_step(
+                    lua,
+                    text,
+                    &caps,
+                    repl,
+                    limit,
+                    &mut out,
+                    &mut last_end,
+                    &mut count,
+                )? {
+                    break;
+                }
             }
         }
-        last_end = m0.end();
-        count += 1;
     }
     push_re_checked(&mut out, &text[last_end..])?;
     Ok((out, count))
@@ -630,7 +808,7 @@ fn regex_sub_lua(
 
 fn regex_split_lua(
     lua: &Lua,
-    rx: &regex::Regex,
+    rx: &CompiledRegexKind,
     text: &str,
     skip_empty: bool,
     max_split: Option<usize>,
@@ -644,20 +822,38 @@ fn regex_split_lua(
     let mut parts = Vec::new();
     let mut last = 0usize;
     let limit = max_split.unwrap_or(usize::MAX);
-    for m in rx.find_iter(text) {
+    let mut push_match = |m_start: usize, m_end: usize| -> mlua::Result<bool> {
         if parts.len() >= limit {
-            break;
+            return Ok(false);
         }
         if parts.len() >= MAX_RE_MATCHES {
             return Err(mlua::Error::RuntimeError(format!(
                 "aegisub.re.split segment count exceeds {MAX_RE_MATCHES} limit"
             )));
         }
-        let seg = &text[last..m.start()];
+        let seg = &text[last..m_start];
         if !skip_empty || !seg.is_empty() {
             parts.push(seg);
         }
-        last = m.end();
+        last = m_end;
+        Ok(true)
+    };
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for m in r.find_iter(text) {
+                if !push_match(m.start(), m.end())? {
+                    break;
+                }
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.find_iter(text) {
+                let m = res.map_err(|e| map_fancy_err(&e))?;
+                if !push_match(m.start(), m.end())? {
+                    break;
+                }
+            }
+        }
     }
     let tail = &text[last..];
     if !skip_empty || !tail.is_empty() {
@@ -675,7 +871,7 @@ fn regex_split_lua(
     Ok(out)
 }
 
-fn regex_gfind_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Function> {
+fn regex_gfind_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Function> {
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.gfind input exceeds {} MiB limit",
@@ -684,13 +880,13 @@ fn regex_gfind_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Fu
     }
     let mut spans: Vec<(String, usize, usize)> = Vec::new();
     let mut total_bytes = 0usize;
-    for m in rx.find_iter(text) {
+    let mut push_span = |start: usize, end: usize| -> mlua::Result<()> {
         if spans.len() >= MAX_RE_MATCHES {
             return Err(mlua::Error::RuntimeError(format!(
                 "aegisub.re.gfind match count exceeds {MAX_RE_MATCHES} limit"
             )));
         }
-        let s = m.as_str();
+        let s = &text[start..end];
         total_bytes = total_bytes.saturating_add(s.len());
         if total_bytes > MAX_RE_BYTES {
             return Err(mlua::Error::RuntimeError(format!(
@@ -698,7 +894,21 @@ fn regex_gfind_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Fu
                 MAX_RE_BYTES / (1024 * 1024)
             )));
         }
-        spans.push((s.to_owned(), m.start() + 1, m.end()));
+        spans.push((s.to_owned(), start + 1, end));
+        Ok(())
+    };
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for m in r.find_iter(text) {
+                push_span(m.start(), m.end())?;
+            }
+        }
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.find_iter(text) {
+                let m = res.map_err(|e| map_fancy_err(&e))?;
+                push_span(m.start(), m.end())?;
+            }
+        }
     }
     let mut pos = 0usize;
     lua.create_function_mut(move |l, ()| {
@@ -718,7 +928,46 @@ fn regex_gfind_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Fu
     })
 }
 
-fn regex_gmatch_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<Function> {
+fn push_gmatch_row(
+    rows: &mut Vec<Vec<Option<String>>>,
+    total_bytes: &mut usize,
+    text: &str,
+    caps: &impl CaptureLike,
+) -> mlua::Result<()> {
+    if rows.len() >= MAX_RE_MATCHES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "aegisub.re.gmatch match count exceeds {MAX_RE_MATCHES} limit"
+        )));
+    }
+    let grp_len = caps.group_len();
+    let row: Vec<Option<String>> = if grp_len > 1 {
+        (1..grp_len)
+            .map(|idx| {
+                caps.group_span(idx).map(|(gs, ge)| {
+                    let s = &text[gs..ge];
+                    *total_bytes = total_bytes.saturating_add(s.len());
+                    s.to_owned()
+                })
+            })
+            .collect()
+    } else {
+        vec![caps.group_span(0).map(|(gs, ge)| {
+            let s = &text[gs..ge];
+            *total_bytes = total_bytes.saturating_add(s.len());
+            s.to_owned()
+        })]
+    };
+    if *total_bytes > MAX_RE_BYTES {
+        return Err(mlua::Error::RuntimeError(format!(
+            "aegisub.re.gmatch collected bytes exceed {} MiB limit",
+            MAX_RE_BYTES / (1024 * 1024)
+        )));
+    }
+    rows.push(row);
+    Ok(())
+}
+
+fn regex_gmatch_iter(lua: &Lua, rx: &CompiledRegexKind, text: &str) -> mlua::Result<Function> {
     if text.len() > MAX_RE_BYTES {
         return Err(mlua::Error::RuntimeError(format!(
             "aegisub.re.gmatch input exceeds {} MiB limit",
@@ -727,36 +976,18 @@ fn regex_gmatch_iter(lua: &Lua, rx: &regex::Regex, text: &str) -> mlua::Result<F
     }
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut total_bytes = 0usize;
-    for caps in rx.captures_iter(text) {
-        if rows.len() >= MAX_RE_MATCHES {
-            return Err(mlua::Error::RuntimeError(format!(
-                "aegisub.re.gmatch match count exceeds {MAX_RE_MATCHES} limit"
-            )));
+    match rx {
+        CompiledRegexKind::Linear(r) => {
+            for caps in r.captures_iter(text) {
+                push_gmatch_row(&mut rows, &mut total_bytes, text, &caps)?;
+            }
         }
-        let row: Vec<Option<String>> = if caps.len() > 1 {
-            (1..caps.len())
-                .map(|idx| {
-                    caps.get(idx).map(|m| {
-                        let s = m.as_str();
-                        total_bytes = total_bytes.saturating_add(s.len());
-                        s.to_owned()
-                    })
-                })
-                .collect()
-        } else {
-            vec![caps.get(0).map(|m| {
-                let s = m.as_str();
-                total_bytes = total_bytes.saturating_add(s.len());
-                s.to_owned()
-            })]
-        };
-        if total_bytes > MAX_RE_BYTES {
-            return Err(mlua::Error::RuntimeError(format!(
-                "aegisub.re.gmatch collected bytes exceed {} MiB limit",
-                MAX_RE_BYTES / (1024 * 1024)
-            )));
+        CompiledRegexKind::Fancy(r) => {
+            for res in r.captures_iter(text) {
+                let caps = res.map_err(|e| map_fancy_err(&e))?;
+                push_gmatch_row(&mut rows, &mut total_bytes, text, &caps)?;
+            }
         }
-        rows.push(row);
     }
     let mut pos = 0usize;
     lua.create_function_mut(move |l, ()| {
@@ -1091,11 +1322,11 @@ function string.trim(s)
 end
 
 function string.headtail(s)
-    local head, tail = _match(s, "^(%S+)%s+(.*)$")
+    local head, tail = _match(s, "^%s*(%S+)%s*(.*)$")
     if head then
         return head, tail
     end
-    return s, ""
+    return "", ""
 end
 
 function string.words(s)
@@ -1132,8 +1363,16 @@ function clamp(val, min_v, max_v)
     return val
 end
 
-function interpolate(pct, a, b)
-    return a + (b - a) * pct
+math.trim = clamp
+
+function interpolate(pct, min_v, max_v)
+    if pct <= 0 then
+        return min_v
+    elseif pct >= 1 then
+        return max_v
+    else
+        return min_v + (max_v - min_v) * pct
+    end
 end
 
 function ass_color(r, g, b)
@@ -1145,12 +1384,13 @@ function ass_alpha(a)
 end
 
 function ass_style_color(r, g, b, a)
-    return _format("&H%02X%02X%02X%02X", clamp(_floor(a + 0.5), 0, 255), clamp(_floor(b + 0.5), 0, 255), clamp(_floor(g + 0.5), 0, 255), clamp(_floor(r + 0.5), 0, 255))
+    a = a or 0
+    return _format("&H%02X%02X%02X%02X&", clamp(_floor(a + 0.5), 0, 255), clamp(_floor(b + 0.5), 0, 255), clamp(_floor(g + 0.5), 0, 255), clamp(_floor(r + 0.5), 0, 255))
 end
 
 function extract_color(c)
     if _type(c) ~= "string" then return nil end
-    local a, b, g, r = _match(c, "&[Hh](%x%x)(%x%x)(%x%x)(%x%x)")
+    local a, b, g, r = _match(c, "&[Hh](%x%x)(%x%x)(%x%x)(%x%x)&?")
     if r then
         return _tonumber(r, 16), _tonumber(g, 16), _tonumber(b, 16), _tonumber(a, 16)
     end
@@ -1160,7 +1400,7 @@ function extract_color(c)
     end
     local aa = _match(c, "&[Hh](%x%x)&?")
     if aa then
-        return nil, nil, nil, _tonumber(aa, 16)
+        return 0, 0, 0, _tonumber(aa, 16)
     end
     local hr, hg, hb, ha = _match(c, "#(%x%x)(%x%x)(%x%x)(%x%x)")
     if hr then
@@ -1344,8 +1584,20 @@ fn style_table_to_ass_style(tbl: &Table) -> mlua::Result<AssStyle> {
     if let Some(v) = read_opt_finite_f64(tbl, "shadow")? {
         st.set_shadow(v);
     }
-    if let Ok(v) = tbl.get::<i32>("align") {
+    if let Ok(v) = tbl
+        .get::<i32>("borderstyle")
+        .or_else(|_| tbl.get::<i32>("border_style"))
+    {
+        st.set_border_style(v);
+    }
+    if let Ok(v) = tbl
+        .get::<i32>("align")
+        .or_else(|_| tbl.get::<i32>("alignment"))
+    {
         st.set_alignment(v);
+    }
+    if let Ok(v) = tbl.get::<i32>("encoding") {
+        st.set_encoding(v);
     }
     if let Ok(v) = tbl.get::<i32>("margin_l") {
         st.set_margin_l(v);
@@ -1367,175 +1619,409 @@ fn build_karaskel_table(lua: &Lua, runtime: &Rc<RefCell<RuntimeState>>) -> mlua:
     register_karaskel_head(&tbl, lua)?;
     register_karaskel_text(&tbl, lua)?;
     register_karaskel_size(&tbl, lua, runtime)?;
+    register_karaskel_pos(&tbl, lua)?;
     let preproc_line_text: Function = tbl.raw_get("preproc_line_text")?;
     let preproc_line_size: Function = tbl.raw_get("preproc_line_size")?;
+    let preproc_line_pos: Function = tbl.raw_get("preproc_line_pos")?;
     tbl.raw_set(
         "preproc_line",
         lua.create_function(move |_, args: Variadic<Value>| {
-            let vals: Vec<Value> = args.into_iter().collect();
-            let mut mv = MultiValue::new();
-            for v in vals {
-                mv.push_back(v);
-            }
+            let (meta_v, styles_v, line_v) = extract_karaskel_args(args);
+            let mv = MultiValue::from_iter([meta_v, styles_v, line_v]);
             let _ = preproc_line_text.call::<Value>(mv.clone())?;
-            let out: Value = preproc_line_size.call(mv)?;
+            let _ = preproc_line_size.call::<Value>(mv.clone())?;
+            let out: Value = preproc_line_pos.call(mv)?;
             Ok(out)
         })?,
     )?;
-    tbl.raw_set(
-        "preproc_line_pos",
-        lua.create_function(|_, (_m, _s, l): (Value, Value, Value)| Ok(l))?,
-    )?;
     Ok(tbl)
+}
+
+fn extract_karaskel_args(args: Variadic<Value>) -> (Value, Value, Value) {
+    let mut vals: Vec<Value> = args.into_iter().collect();
+    match vals.len() {
+        0 => (Value::Nil, Value::Nil, Value::Nil),
+        1 => (Value::Nil, Value::Nil, vals.swap_remove(0)),
+        2 => {
+            let line = vals.swap_remove(1);
+            let first = vals.swap_remove(0);
+            let is_meta = matches!(&first, Value::Table(t) if t.raw_get::<Value>("res_x").is_ok_and(|v| !v.is_nil()) || t.raw_get::<Value>("res_y").is_ok_and(|v| !v.is_nil()));
+            if is_meta {
+                (first, Value::Nil, line)
+            } else {
+                (Value::Nil, first, line)
+            }
+        }
+        3 => (vals[0].clone(), vals[1].clone(), vals[2].clone()),
+        _ => (vals[1].clone(), vals[2].clone(), vals[3].clone()),
+    }
+}
+
+fn parse_positive_res_f64(s: &str) -> Option<f64> {
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn ends_with_ascii_ci(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn has_style_ascii_ci(styles: &Table, count: usize, target: &str) -> bool {
+    if matches!(styles.raw_get::<Value>(target), Ok(Value::Table(_))) {
+        return true;
+    }
+    for i in 1..=count {
+        if let Ok(Value::Table(st)) = styles.raw_get::<Value>(i)
+            && let Ok(name) = st.raw_get::<String>("name")
+            && name.eq_ignore_ascii_case(target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn synthesize_missing_furi_styles(
+    lua: &Lua,
+    styles: &Table,
+    base_count: usize,
+) -> mlua::Result<usize> {
+    let mut count = base_count;
+    for i in 1..=base_count {
+        let Ok(Value::Table(base_t)) = styles.raw_get::<Value>(i) else {
+            continue;
+        };
+        let base_name = base_t.get::<String>("name").unwrap_or_default();
+        if base_name.is_empty() || ends_with_ascii_ci(&base_name, "-furigana") {
+            continue;
+        }
+        let furi_name = format!("{base_name}-furigana");
+        if has_style_ascii_ci(styles, count, &furi_name) {
+            continue;
+        }
+        let furi_t = lua.create_table_with_capacity(0, 27)?;
+        for pair in base_t.pairs::<Value, Value>() {
+            let (k, v) = pair?;
+            furi_t.raw_set(k, v)?;
+        }
+        furi_t.raw_set("name", furi_name.as_str())?;
+        if let Some(fs) = read_opt_finite_f64(&base_t, "fontsize")? {
+            furi_t.raw_set("fontsize", fs * 0.5)?;
+        }
+        if let Some(ol) = read_opt_finite_f64(&base_t, "outline")? {
+            furi_t.raw_set("outline", ol * 0.5)?;
+        }
+        if let Some(sh) = read_opt_finite_f64(&base_t, "shadow")? {
+            furi_t.raw_set("shadow", sh * 0.5)?;
+        }
+        count += 1;
+        styles.raw_set(count, furi_t.clone())?;
+        styles.raw_set(furi_name, furi_t)?;
+    }
+    Ok(count)
+}
+
+fn collect_head_from_indexed_rows<F>(
+    meta: &Table,
+    styles: &Table,
+    total: usize,
+    mut fetch_row: F,
+) -> mlua::Result<(Option<f64>, Option<f64>, usize)>
+where
+    F: FnMut(usize) -> mlua::Result<Value>,
+{
+    let mut parsed_x: Option<f64> = None;
+    let mut parsed_y: Option<f64> = None;
+    let mut style_idx = 0usize;
+    for i in 1..=total {
+        let Value::Table(rt) = fetch_row(i)? else {
+            continue;
+        };
+        let Ok(class_s) = rt.get::<String>("class") else {
+            continue;
+        };
+        if class_s == "info" {
+            let key = rt.get::<String>("key").unwrap_or_default();
+            let val = rt.get::<String>("value").unwrap_or_default();
+            if key.eq_ignore_ascii_case("PlayResX") {
+                if let Some(x) = parse_positive_res_f64(&val) {
+                    parsed_x = Some(x);
+                }
+            } else if key.eq_ignore_ascii_case("PlayResY")
+                && let Some(y) = parse_positive_res_f64(&val)
+            {
+                parsed_y = Some(y);
+            }
+            if !key.is_empty() {
+                meta.raw_set(key.to_ascii_lowercase(), val)?;
+            }
+        } else if class_s == "style" {
+            style_idx += 1;
+            let name = rt.get::<String>("name").unwrap_or_default();
+            styles.raw_set(style_idx, rt.clone())?;
+            if !name.is_empty() {
+                styles.raw_set(name, rt)?;
+            }
+        }
+    }
+    Ok((parsed_x, parsed_y, style_idx))
 }
 
 fn register_karaskel_head(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
     tbl.raw_set(
         "collect_head",
-        lua.create_function(|lua, (subs, _gen_furi): (Value, Option<bool>)| {
+        lua.create_function(|lua, (subs, gen_furi): (Value, Option<bool>)| {
             let meta = lua.create_table()?;
             let styles = lua.create_table()?;
-            meta.raw_set("res_x", 1920i64)?;
-            meta.raw_set("res_y", 1080i64)?;
+            let mut parsed_x: Option<f64> = None;
+            let mut parsed_y: Option<f64> = None;
+            let mut style_count = 0usize;
+
+            match subs {
+                Value::UserData(ud) => {
+                    if let Ok(handle) = ud.borrow::<SubsHandle>() {
+                        let st = handle.state().borrow();
+                        for row in st.info_rows() {
+                            if row.key.eq_ignore_ascii_case("PlayResX") {
+                                if let Some(x) = parse_positive_res_f64(&row.value) {
+                                    parsed_x = Some(x);
+                                }
+                            } else if row.key.eq_ignore_ascii_case("PlayResY")
+                                && let Some(y) = parse_positive_res_f64(&row.value)
+                            {
+                                parsed_y = Some(y);
+                            }
+                            if !row.key.is_empty() {
+                                meta.raw_set(row.key.to_ascii_lowercase(), row.value.as_str())?;
+                            }
+                        }
+                        let style_rows = st.style_rows();
+                        for (idx, srow) in style_rows.iter().enumerate() {
+                            let st_val = style_to_lua(lua, &srow.style)?;
+                            styles.raw_set(idx + 1, st_val.clone())?;
+                            styles.raw_set(srow.style.name(), st_val)?;
+                        }
+                        style_count = style_rows.len();
+                    } else {
+                        let total =
+                            usize::try_from(ud.get::<i64>("n").unwrap_or(0).clamp(0, 100_000))
+                                .unwrap_or(0);
+                        (parsed_x, parsed_y, style_count) =
+                            collect_head_from_indexed_rows(&meta, &styles, total, |i| ud.get(i))?;
+                    }
+                }
+                Value::Table(tbl) => {
+                    let total = tbl.raw_len().min(100_000);
+                    (parsed_x, parsed_y, style_count) =
+                        collect_head_from_indexed_rows(&meta, &styles, total, |i| tbl.raw_get(i))?;
+                }
+                _ => {}
+            }
+
+            if gen_furi.unwrap_or(false) && style_count > 0 {
+                style_count = synthesize_missing_furi_styles(lua, &styles, style_count)?;
+            }
+            styles.raw_set("n", style_count)?;
+
+            let (res_x, res_y) = resolve_play_res(parsed_x, parsed_y);
+            meta.raw_set("res_x", res_x)?;
+            meta.raw_set("res_y", res_y)?;
             meta.raw_set("video_x_offset", 0i64)?;
-            let Value::UserData(ud) = subs else {
-                return Ok((meta, styles));
-            };
-            if let Ok(handle) = ud.borrow::<SubsHandle>() {
-                let st = handle.state().borrow();
-                for row in st.info_rows() {
-                    if row.key.eq_ignore_ascii_case("PlayResX")
-                        && let Ok(n) = row.value.trim().parse::<i64>()
-                    {
-                        meta.raw_set("res_x", n)?;
-                    } else if row.key.eq_ignore_ascii_case("PlayResY")
-                        && let Ok(n) = row.value.trim().parse::<i64>()
-                    {
-                        meta.raw_set("res_y", n)?;
-                    }
-                    meta.raw_set(row.key.to_ascii_lowercase(), row.value.as_str())?;
-                }
-                let style_rows = st.style_rows();
-                for (idx, srow) in style_rows.iter().enumerate() {
-                    let st_val = style_to_lua(lua, &srow.style)?;
-                    styles.raw_set(idx + 1, st_val.clone())?;
-                    styles.raw_set(srow.style.name(), st_val)?;
-                }
-                styles.raw_set("n", style_rows.len())?;
-                return Ok((meta, styles));
-            }
-            let total = ud.get::<i64>("n").unwrap_or(0).clamp(0, 100_000);
-            let mut style_idx = 0usize;
-            for i in 1..=total {
-                let row: Value = ud.get(i)?;
-                let Value::Table(rt) = row else { continue };
-                let Ok(class_s) = rt.get::<String>("class") else {
-                    continue;
-                };
-                if class_s == "info" {
-                    let key = rt.get::<String>("key").unwrap_or_default();
-                    let val = rt.get::<String>("value").unwrap_or_default();
-                    if key.eq_ignore_ascii_case("PlayResX")
-                        && let Ok(n) = val.trim().parse::<i64>()
-                    {
-                        meta.raw_set("res_x", n)?;
-                    } else if key.eq_ignore_ascii_case("PlayResY")
-                        && let Ok(n) = val.trim().parse::<i64>()
-                    {
-                        meta.raw_set("res_y", n)?;
-                    }
-                    meta.raw_set(key.to_ascii_lowercase(), val)?;
-                } else if class_s == "style" {
-                    style_idx += 1;
-                    let name = rt.get::<String>("name").unwrap_or_default();
-                    styles.raw_set(style_idx, rt.clone())?;
-                    styles.raw_set(name, rt)?;
-                }
-            }
-            styles.raw_set("n", style_idx)?;
+            meta.raw_set("video_x_correct_factor", 1.0_f64)?;
             Ok((meta, styles))
         })?,
     )
 }
 
+fn find_style_in_map(st_map: &Table, target: &str) -> Option<Table> {
+    if let Ok(Value::Table(t)) = st_map.get::<Value>(target) {
+        return Some(t);
+    }
+    let count = st_map
+        .raw_get::<i64>("n")
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_else(|| st_map.raw_len())
+        .min(10_000);
+    for i in 1..=count {
+        if let Ok(Value::Table(t)) = st_map.raw_get::<Value>(i)
+            && let Ok(name) = t.raw_get::<String>("name")
+            && name.eq_ignore_ascii_case(target)
+        {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn resolve_line_styles(styles_v: &Value, line: &Table) -> (Option<Table>, Option<Table>) {
+    let style_name = line
+        .get::<String>("style")
+        .unwrap_or_else(|_| "Default".to_owned());
+    let styleref_tbl = match line.get::<Value>("styleref") {
+        Ok(Value::Table(t)) => Some(t),
+        _ => match styles_v {
+            Value::Table(st_map) => find_style_in_map(st_map, &style_name).or_else(|| {
+                st_map.get::<Value>(1).ok().and_then(|v| match v {
+                    Value::Table(t) => Some(t),
+                    _ => None,
+                })
+            }),
+            _ => None,
+        },
+    };
+    let base_name = styleref_tbl
+        .as_ref()
+        .and_then(|t| t.raw_get::<String>("name").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(style_name);
+    let furi_tbl = if let Value::Table(st_map) = styles_v {
+        let furi_name = format!("{base_name}-furigana");
+        find_style_in_map(st_map, &furi_name)
+    } else {
+        None
+    };
+    (styleref_tbl, furi_tbl)
+}
+
+fn read_lua_i64(tbl: &Table, key: &str, default: i64) -> i64 {
+    match tbl.get::<Value>(key) {
+        Ok(Value::Integer(i)) => i,
+        Ok(Value::Number(f)) if f.is_finite() => {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                f.round() as i64
+            }
+        }
+        _ => default,
+    }
+}
+
+fn populate_karaskel_line_tables(
+    lua: &Lua,
+    line: &Table,
+    kout: &KaraskelOutput,
+    styleref_tbl: Option<&Table>,
+    furi_style_tbl: Option<&Table>,
+) -> mlua::Result<()> {
+    let kline = &kout.lines[0];
+    let line_stripped = kout.line_text(kline);
+    line.raw_set("text_stripped", line_stripped)?;
+    line.raw_set("text_spacestripped", line_stripped.trim())?;
+
+    let syls = kout.line_syllables(kline);
+    let kara_tbl = lua.create_table_with_capacity(syls.len(), 2)?;
+    let furi_tbl = lua.create_table()?;
+    let mut furi_idx = 0usize;
+
+    for syl in syls {
+        let st_tbl = lua.create_table_with_capacity(0, 18)?;
+        let syl_text = kout.syllable_text(syl);
+        st_tbl.raw_set("i", syl.i)?;
+        st_tbl.raw_set("start_time", syl.start_time)?;
+        st_tbl.raw_set("end_time", syl.end_time)?;
+        st_tbl.raw_set("duration", syl.duration)?;
+        st_tbl.raw_set("mid_time", syl.mid_time)?;
+        st_tbl.raw_set("kdur", syl.kdur)?;
+        st_tbl.raw_set("tag", syl.tag)?;
+        st_tbl.raw_set("text", syl_text)?;
+        st_tbl.raw_set("text_stripped", syl_text)?;
+        st_tbl.raw_set("text_spacestripped", kout.syllable_text_spacestripped(syl))?;
+        st_tbl.raw_set("prespace", kout.syllable_prespace(syl))?;
+        st_tbl.raw_set("postspace", kout.syllable_postspace(syl))?;
+        st_tbl.raw_set("inline_fx", kout.syllable_fx(syl))?;
+        st_tbl.raw_set("isfuri", false)?;
+        st_tbl.raw_set("line", line.clone())?;
+        if let Some(st_t) = styleref_tbl {
+            st_tbl.raw_set("style", st_t.clone())?;
+        }
+
+        let hls = kout.syllable_highlights(syl);
+        let hl_tbl = lua.create_table_with_capacity(hls.len(), 1)?;
+        for (hi, hl) in hls.iter().enumerate() {
+            let item = lua.create_table_with_capacity(0, 3)?;
+            item.raw_set("start_time", hl.start_time)?;
+            item.raw_set("end_time", hl.end_time)?;
+            item.raw_set("duration", hl.duration)?;
+            hl_tbl.raw_set(hi + 1, item)?;
+        }
+        hl_tbl.raw_set("n", hls.len())?;
+        st_tbl.raw_set("highlights", hl_tbl)?;
+
+        for f in kout.syllable_furigana(syl) {
+            furi_idx += 1;
+            let ftbl = lua.create_table_with_capacity(0, 17)?;
+            let ft = kout.furigana_text(f);
+            ftbl.raw_set("i", syl.i)?;
+            ftbl.raw_set("start_time", f.start_time)?;
+            ftbl.raw_set("end_time", f.end_time)?;
+            ftbl.raw_set("duration", f.duration)?;
+            ftbl.raw_set("mid_time", f.start_time.saturating_add(f.duration / 2))?;
+            ftbl.raw_set("kdur", f.duration / 10)?;
+            ftbl.raw_set("text", ft)?;
+            ftbl.raw_set("text_stripped", ft)?;
+            ftbl.raw_set("text_spacestripped", ft.trim())?;
+            ftbl.raw_set("prespace", "")?;
+            ftbl.raw_set("postspace", "")?;
+            ftbl.raw_set("isfuri", true)?;
+            ftbl.raw_set("syl", st_tbl.clone())?;
+            ftbl.raw_set("line", line.clone())?;
+            let falign = match f.align {
+                karaskel::FuriganaAlign::Default => "default",
+                karaskel::FuriganaAlign::ForceCenter => "center",
+                karaskel::FuriganaAlign::Left => "left",
+                karaskel::FuriganaAlign::Right => "right",
+            };
+            ftbl.raw_set("align", falign)?;
+            if let Some(fst_t) = furi_style_tbl {
+                ftbl.raw_set("style", fst_t.clone())?;
+            }
+            furi_tbl.raw_set(furi_idx, ftbl)?;
+        }
+
+        kara_tbl.raw_set(syl.i, st_tbl)?;
+    }
+
+    kara_tbl.raw_set("n", kout.line_kara_count(kline))?;
+    furi_tbl.raw_set("n", furi_idx)?;
+    line.raw_set("kara", kara_tbl)?;
+    line.raw_set("furi", furi_tbl)?;
+    Ok(())
+}
+
 fn register_karaskel_text(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
+    let scratch = Rc::new(RefCell::new(KaraskelOutput::default()));
     tbl.raw_set(
         "preproc_line_text",
-        lua.create_function(|lua, args: Variadic<Value>| {
-            let line_val = args.into_iter().last().unwrap_or(Value::Nil);
-            let Value::Table(line) = line_val else {
+        lua.create_function(move |lua, args: Variadic<Value>| {
+            let (_meta_v, styles_v, line_v) = extract_karaskel_args(args);
+            let Value::Table(line) = line_v else {
                 return Ok(Value::Nil);
             };
+            let (styleref_tbl, furi_style_tbl) = resolve_line_styles(&styles_v, &line);
+            if let Some(ref st_t) = styleref_tbl {
+                line.raw_set("styleref", st_t.clone())?;
+            }
+
             let raw_text = line.get::<String>("text").unwrap_or_default();
-            let mut stripped = String::with_capacity(raw_text.len());
-            let mut kara: Vec<(String, u32, &'static str)> = Vec::new();
-            let mut cur_text = String::new();
-            let mut cur_dur_cs: u32 = 0;
-            let mut cur_tag: &'static str = "k";
-            let mut has_kara = false;
-            for block in parse_text_blocks(&raw_text) {
-                match block {
-                    TextBlock::Plain(s) => {
-                        stripped.push_str(&s);
-                        cur_text.push_str(&s);
-                    }
-                    TextBlock::Escape(esc) => {
-                        let es = esc.as_str();
-                        stripped.push_str(es);
-                        cur_text.push_str(es);
-                    }
-                    TextBlock::Drawing { .. } => {}
-                    TextBlock::Override { items, .. } => {
-                        for item in items {
-                            if let OverrideItem::Tag(tag) = item
-                                && let Some((kind, dur_cs)) =
-                                    parse_karaoke_tag(&tag.name, &tag.raw_args)
-                            {
-                                if has_kara {
-                                    kara.push((std::mem::take(&mut cur_text), cur_dur_cs, cur_tag));
-                                } else {
-                                    cur_text.clear();
-                                    has_kara = true;
-                                }
-                                cur_dur_cs = u32::try_from(dur_cs.max(0)).unwrap_or(0);
-                                cur_tag = match kind {
-                                    KaraokeKind::K => "k",
-                                    KaraokeKind::Kf => "kf",
-                                    KaraokeKind::CapitalK => "K",
-                                    KaraokeKind::Ko => "ko",
-                                    KaraokeKind::Kt => "kt",
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-            if has_kara {
-                kara.push((cur_text, cur_dur_cs, cur_tag));
-            }
-            line.raw_set("text_stripped", stripped)?;
-            let start = line.get::<i64>("start_time").unwrap_or(0);
-            let end = line.get::<i64>("end_time").unwrap_or(0);
+            let start = read_lua_i64(&line, "start_time", 0);
+            let end = read_lua_i64(&line, "end_time", 0);
             line.raw_set("duration", end.saturating_sub(start).max(0))?;
             line.raw_set("mid_time", start.midpoint(end))?;
 
-            let kara_tbl = lua.create_table_with_capacity(kara.len(), 1)?;
-            let mut acc_ms = 0i64;
-            for (idx, (ktext, dur_cs, tag_name)) in kara.into_iter().enumerate() {
-                let dur_ms = i64::from(dur_cs) * 10;
-                let st_tbl = lua.create_table_with_capacity(0, 10)?;
-                st_tbl.raw_set("i", i64::try_from(idx + 1).unwrap_or(i64::MAX))?;
-                st_tbl.raw_set("duration", dur_ms)?;
-                st_tbl.raw_set("start_time", acc_ms)?;
-                st_tbl.raw_set("end_time", acc_ms.saturating_add(dur_ms))?;
-                st_tbl.raw_set("tag", tag_name)?;
-                st_tbl.raw_set("text", ktext.as_str())?;
-                st_tbl.raw_set("text_stripped", ktext.trim())?;
-                kara_tbl.raw_set(idx + 1, st_tbl)?;
-                acc_ms = acc_ms.saturating_add(dur_ms);
-            }
-            kara_tbl.raw_set("n", kara_tbl.raw_len())?;
-            line.raw_set("kara", kara_tbl)?;
+            let has_furi = furi_style_tbl.is_some();
+            let mut kout = scratch.borrow_mut();
+            kout.parse_line_text(&raw_text, has_furi, has_furi);
+            populate_karaskel_line_tables(
+                lua,
+                &line,
+                &kout,
+                styleref_tbl.as_ref(),
+                furi_style_tbl.as_ref(),
+            )?;
             Ok(Value::Table(line))
         })?,
     )
@@ -1550,42 +2036,53 @@ fn register_karaskel_size(
     tbl.raw_set(
         "preproc_line_size",
         lua.create_function(move |_lua, args: Variadic<Value>| {
-            let vals: Vec<Value> = args.into_iter().collect();
-            let (meta_v, styles_v, line_v) = match vals.len() {
-                3 => (&vals[0], &vals[1], &vals[2]),
-                4.. => (&vals[1], &vals[2], &vals[3]),
-                _ => return Ok(Value::Nil),
-            };
+            let (_meta_v, styles_v, line_v) = extract_karaskel_args(args);
             let Value::Table(line) = line_v else {
                 return Ok(Value::Nil);
             };
-            compute_karaskel_line_size(meta_v, styles_v, line, &rt_text)
+            compute_karaskel_line_size(&styles_v, &line, &rt_text)
         })?,
     )
 }
 
+fn register_karaskel_pos(tbl: &Table, lua: &Lua) -> mlua::Result<()> {
+    tbl.raw_set(
+        "preproc_line_pos",
+        lua.create_function(|_, args: Variadic<Value>| {
+            let (meta_v, styles_v, line_v) = extract_karaskel_args(args);
+            let Value::Table(line) = line_v else {
+                return Ok(Value::Nil);
+            };
+            compute_karaskel_line_pos(&meta_v, &styles_v, &line)
+        })?,
+    )
+}
+
+fn effective_line_margin(
+    line: &Table,
+    line_key: &str,
+    styleref_tbl: Option<&Table>,
+    style_key: &str,
+    style_fallback: i32,
+) -> f64 {
+    let v = read_opt_finite_f64(line, line_key)
+        .ok()
+        .flatten()
+        .unwrap_or(0.0);
+    if v > 0.0 {
+        return v;
+    }
+    styleref_tbl
+        .and_then(|st| read_opt_finite_f64(st, style_key).ok().flatten())
+        .unwrap_or_else(|| f64::from(style_fallback))
+}
+
 fn compute_karaskel_line_size(
-    meta_v: &Value,
     styles_v: &Value,
     line: &Table,
     rt_text: &Rc<RefCell<RuntimeState>>,
 ) -> mlua::Result<Value> {
-    let style_name = line
-        .get::<String>("style")
-        .unwrap_or_else(|_| "Default".to_owned());
-    let styleref_tbl = match line.get::<Value>("styleref") {
-        Ok(Value::Table(t)) => Some(t),
-        _ => match styles_v {
-            Value::Table(st_map) => match st_map.get::<Value>(style_name.as_str()) {
-                Ok(Value::Table(t)) => Some(t),
-                _ => st_map.get::<Value>(1).ok().and_then(|v| match v {
-                    Value::Table(t) => Some(t),
-                    _ => None,
-                }),
-            },
-            _ => None,
-        },
-    };
+    let (styleref_tbl, furi_style_tbl) = resolve_line_styles(styles_v, line);
     if let Some(ref st_t) = styleref_tbl {
         line.raw_set("styleref", st_t.clone())?;
     }
@@ -1597,6 +2094,7 @@ fn compute_karaskel_line_size(
         .get::<String>("text_stripped")
         .or_else(|_| line.get::<String>("text"))
         .unwrap_or_default();
+
     let metric = rt_text
         .borrow()
         .text_extents
@@ -1605,60 +2103,384 @@ fn compute_karaskel_line_size(
     line.raw_set("height", metric.height)?;
     line.raw_set("descent", metric.descent)?;
     line.raw_set("extlead", metric.ext_lead)?;
+    line.raw_set("ext_lead", metric.ext_lead)?;
+    line.raw_set("ascent", metric.height - metric.descent)?;
 
-    let (res_x, res_y) = if let Value::Table(mt) = meta_v {
-        (
-            mt.get::<f64>("res_x").unwrap_or(1920.0),
-            mt.get::<f64>("res_y").unwrap_or(1080.0),
-        )
-    } else {
-        (1920.0, 1080.0)
-    };
-    let align = style.alignment();
-    let eff_margin = |field: &str, style_def: i32| {
-        let v = line.get::<f64>(field).unwrap_or(0.0);
-        if v > 0.0 { v } else { f64::from(style_def) }
-    };
-    let ml = eff_margin("margin_l", style.margin_l());
-    let mr = eff_margin("margin_r", style.margin_r());
-    let mv = eff_margin("margin_v", style.margin_v());
-    let left = match align % 3 {
-        1 => ml,
-        2 => (res_x - ml - mr - metric.width) * 0.5 + ml,
-        _ => res_x - mr - metric.width,
-    };
-    let top = match align {
-        7..=9 => mv,
-        4..=6 => (res_y - metric.height) * 0.5,
-        _ => res_y - mv - metric.height,
-    };
-    let (right, center) = (left + metric.width, left + metric.width * 0.5);
-    let (middle, bottom) = (top + metric.height * 0.5, top + metric.height);
-    line.raw_set("left", left)?;
-    line.raw_set("center", center)?;
-    line.raw_set("right", right)?;
-    line.raw_set("top", top)?;
-    line.raw_set("middle", middle)?;
-    line.raw_set("bottom", bottom)?;
-    line.raw_set(
-        "x",
-        match align % 3 {
-            1 => left,
-            2 => center,
-            _ => right,
-        },
-    )?;
-    line.raw_set(
-        "y",
-        match align {
-            7..=9 => top,
-            4..=6 => middle,
-            _ => bottom,
-        },
-    )?;
+    let ml = effective_line_margin(
+        line,
+        "margin_l",
+        styleref_tbl.as_ref(),
+        "margin_l",
+        style.margin_l(),
+    );
+    let mr = effective_line_margin(
+        line,
+        "margin_r",
+        styleref_tbl.as_ref(),
+        "margin_r",
+        style.margin_r(),
+    );
+    let mv = effective_line_margin(
+        line,
+        "margin_v",
+        styleref_tbl.as_ref(),
+        "margin_v",
+        style.margin_v(),
+    );
+    let eff_top = effective_vertical_edge_margin(line, "margin_t", styleref_tbl.as_ref(), mv)?;
+    let eff_bottom = effective_vertical_edge_margin(line, "margin_b", styleref_tbl.as_ref(), mv)?;
     line.raw_set("eff_margin_l", ml)?;
     line.raw_set("eff_margin_r", mr)?;
+    line.raw_set("eff_margin_t", eff_top)?;
+    line.raw_set("eff_margin_b", eff_bottom)?;
     line.raw_set("eff_margin_v", mv)?;
+
+    if let Ok(Value::Table(kara_tbl)) = line.raw_get::<Value>("kara") {
+        size_line_syllables(&kara_tbl, &style, &metric, rt_text)?;
+    }
+
+    if let Ok(Value::Table(furi_tbl)) = line.raw_get::<Value>("furi") {
+        size_line_furigana(&furi_tbl, &style, furi_style_tbl.as_ref(), rt_text)?;
+    }
+
+    Ok(Value::Table(line.clone()))
+}
+
+fn effective_vertical_edge_margin(
+    line: &Table,
+    edge_key: &str,
+    styleref_tbl: Option<&Table>,
+    mv: f64,
+) -> mlua::Result<f64> {
+    let raw = read_opt_finite_f64(line, edge_key)?.unwrap_or(0.0);
+    if raw > 0.0 {
+        return Ok(raw);
+    }
+    if mv > 0.0 && read_opt_finite_f64(line, "margin_v")?.unwrap_or(0.0) > 0.0 {
+        return Ok(mv);
+    }
+    Ok(styleref_tbl
+        .and_then(|st| read_opt_finite_f64(st, edge_key).ok().flatten())
+        .unwrap_or(mv))
+}
+
+fn size_line_syllables(
+    kara_tbl: &Table,
+    style: &AssStyle,
+    line_metric: &TextMetric,
+    rt_text: &Rc<RefCell<RuntimeState>>,
+) -> mlua::Result<()> {
+    let kara_n = kara_tbl
+        .raw_get::<i64>("n")
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_else(|| kara_tbl.raw_len())
+        .min(100_000);
+    let rt = rt_text.borrow();
+    let mut cursor_x = 0.0_f64;
+    for idx in 0..=kara_n {
+        let Ok(Value::Table(syl)) = kara_tbl.raw_get::<Value>(idx) else {
+            continue;
+        };
+        let pre = syl.raw_get::<String>("prespace").unwrap_or_default();
+        let post = syl.raw_get::<String>("postspace").unwrap_or_default();
+        let core = syl
+            .raw_get::<String>("text_spacestripped")
+            .or_else(|_| syl.raw_get::<String>("text_stripped"))
+            .or_else(|_| syl.raw_get::<String>("text"))
+            .unwrap_or_default();
+        if idx == 0 && pre.is_empty() && core.is_empty() && post.is_empty() {
+            syl.raw_set("width", 0.0_f64)?;
+            syl.raw_set("height", line_metric.height)?;
+            syl.raw_set("prewidth", 0.0_f64)?;
+            syl.raw_set("postwidth", 0.0_f64)?;
+            syl.raw_set("left", 0.0_f64)?;
+            syl.raw_set("center", 0.0_f64)?;
+            syl.raw_set("right", 0.0_f64)?;
+            continue;
+        }
+        let pre_w = if pre.is_empty() {
+            0.0
+        } else {
+            rt.text_extents.extents(style, &pre).width
+        };
+        let sm = if core.is_empty() {
+            TextMetric {
+                width: 0.0,
+                height: line_metric.height,
+                descent: line_metric.descent,
+                ext_lead: line_metric.ext_lead,
+            }
+        } else {
+            rt.text_extents.extents(style, &core)
+        };
+        let post_w = if post.is_empty() {
+            0.0
+        } else {
+            rt.text_extents.extents(style, &post).width
+        };
+        let syl_left = cursor_x + pre_w;
+        let syl_center = syl_left + sm.width * 0.5;
+        let syl_right = syl_left + sm.width;
+        syl.raw_set("width", sm.width)?;
+        syl.raw_set("height", sm.height)?;
+        syl.raw_set("prewidth", pre_w)?;
+        syl.raw_set("postwidth", post_w)?;
+        syl.raw_set("left", syl_left)?;
+        syl.raw_set("center", syl_center)?;
+        syl.raw_set("right", syl_right)?;
+        cursor_x += pre_w + sm.width + post_w;
+    }
+    Ok(())
+}
+
+fn size_line_furigana(
+    furi_tbl: &Table,
+    base_style: &AssStyle,
+    default_furi_style_tbl: Option<&Table>,
+    rt_text: &Rc<RefCell<RuntimeState>>,
+) -> mlua::Result<()> {
+    let furi_n = furi_tbl
+        .raw_get::<i64>("n")
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or_else(|| furi_tbl.raw_len())
+        .min(100_000);
+    if furi_n == 0 {
+        return Ok(());
+    }
+    let default_furi_style = match default_furi_style_tbl {
+        Some(t) => Some(style_table_to_ass_style(t)?),
+        None => None,
+    };
+
+    let mut entries: Vec<(Table, usize, f64, f64, String)> = Vec::with_capacity(furi_n.min(256));
+    {
+        let rt = rt_text.borrow();
+        for idx in 1..=furi_n {
+            let Ok(Value::Table(ft)) = furi_tbl.raw_get::<Value>(idx) else {
+                continue;
+            };
+            let ftext = ft
+                .raw_get::<String>("text_stripped")
+                .or_else(|_| ft.raw_get::<String>("text"))
+                .unwrap_or_default();
+            let entry_style = match ft.raw_get::<Value>("style") {
+                Ok(Value::Table(st)) => Some(style_table_to_ass_style(&st)?),
+                _ => default_furi_style.clone(),
+            };
+            let (fw, fh) = if let Some(ref fst) = entry_style {
+                let fm = rt.text_extents.extents(fst, &ftext);
+                (fm.width, fm.height)
+            } else {
+                let fm = rt.text_extents.extents(base_style, &ftext);
+                (fm.width * 0.5, fm.height * 0.5)
+            };
+            ft.raw_set("width", fw)?;
+            ft.raw_set("height", fh)?;
+            let parent_i = ft
+                .raw_get::<i64>("i")
+                .ok()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            let align = ft.raw_get::<String>("align").unwrap_or_default();
+            entries.push((ft, parent_i, fw, fh, align));
+        }
+    }
+
+    let mut start = 0usize;
+    while start < entries.len() {
+        let parent_i = entries[start].1;
+        let mut end = start + 1;
+        while end < entries.len() && entries[end].1 == parent_i {
+            end += 1;
+        }
+        let (syl_left, syl_center, syl_right) = match entries[start].0.raw_get::<Value>("syl") {
+            Ok(Value::Table(syl_t)) => (
+                read_opt_finite_f64(&syl_t, "left")?.unwrap_or(0.0),
+                read_opt_finite_f64(&syl_t, "center")?.unwrap_or(0.0),
+                read_opt_finite_f64(&syl_t, "right")?.unwrap_or(0.0),
+            ),
+            _ => (0.0, 0.0, 0.0),
+        };
+        let group = &entries[start..end];
+        let mut default_total_w = 0.0_f64;
+        let mut default_count = 0usize;
+        if group.len() > 1 {
+            for (_, _, fw, _, align) in group {
+                if align != "left" && align != "right" && align != "center" {
+                    default_total_w += *fw;
+                    default_count += 1;
+                }
+            }
+        }
+        let mut default_cursor = syl_center - default_total_w * 0.5;
+        for (ft, _, fw, _, align) in group {
+            let (fl, fc, fr) = match align.as_str() {
+                "left" => (syl_left, syl_left + fw * 0.5, syl_left + fw),
+                "right" => (syl_right - fw, syl_right - fw * 0.5, syl_right),
+                "center" => (syl_center - fw * 0.5, syl_center, syl_center + fw * 0.5),
+                _ if default_count > 1 => {
+                    let l = default_cursor;
+                    default_cursor += fw;
+                    (l, l + fw * 0.5, l + fw)
+                }
+                _ => (syl_center - fw * 0.5, syl_center, syl_center + fw * 0.5),
+            };
+            ft.raw_set("left", fl)?;
+            ft.raw_set("center", fc)?;
+            ft.raw_set("right", fr)?;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+fn parse_inline_alignment_override(text: &str) -> Option<i32> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut found: Option<i32> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let (next_i, _) = scan_override_block(text, i + 1, |item| {
+                if found.is_some() {
+                    return;
+                }
+                if let RawOverrideItem::Tag { name, raw_args } = item {
+                    let trimmed = raw_args.trim();
+                    if name == "an" {
+                        if let Ok(v) = trimmed.parse::<i32>()
+                            && (1..=9).contains(&v)
+                        {
+                            found = Some(v);
+                        }
+                    } else if name == "a"
+                        && let Ok(ssa) = trimmed.parse::<i32>()
+                    {
+                        found = match ssa {
+                            1..=3 => Some(ssa),
+                            5..=7 => Some(ssa + 2),
+                            9..=11 => Some(ssa - 5),
+                            _ => None,
+                        };
+                    }
+                }
+            });
+            if found.is_some() {
+                return found;
+            }
+            i = next_i;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
+fn compute_karaskel_line_pos(
+    meta_v: &Value,
+    styles_v: &Value,
+    line: &Table,
+) -> mlua::Result<Value> {
+    let (parsed_x, parsed_y) = if let Value::Table(mt) = meta_v {
+        (
+            read_opt_finite_f64(mt, "res_x")?.filter(|v| *v > 0.0),
+            read_opt_finite_f64(mt, "res_y")?.filter(|v| *v > 0.0),
+        )
+    } else {
+        (None, None)
+    };
+    let (res_x, res_y) = resolve_play_res(parsed_x, parsed_y);
+
+    let (styleref_tbl, _) = resolve_line_styles(styles_v, line);
+    if let Some(ref st_t) = styleref_tbl
+        && line.raw_get::<Value>("styleref").is_ok_and(|v| v.is_nil())
+    {
+        line.raw_set("styleref", st_t.clone())?;
+    }
+    let style_align = styleref_tbl
+        .as_ref()
+        .and_then(|st| {
+            st.get::<i32>("align")
+                .or_else(|_| st.get::<i32>("alignment"))
+                .ok()
+        })
+        .filter(|&a| (1..=9).contains(&a))
+        .unwrap_or(2);
+    let raw_text = line.get::<String>("text").unwrap_or_default();
+    let effective_align = parse_inline_alignment_override(&raw_text).unwrap_or(style_align);
+
+    let fallback_margin = |field: &str, style_field: &str| -> f64 {
+        read_opt_finite_f64(line, field)
+            .ok()
+            .flatten()
+            .filter(|v| *v > 0.0)
+            .or_else(|| {
+                styleref_tbl
+                    .as_ref()
+                    .and_then(|st| read_opt_finite_f64(st, style_field).ok().flatten())
+            })
+            .unwrap_or(0.0)
+    };
+    let ml = read_opt_finite_f64(line, "eff_margin_l")?
+        .unwrap_or_else(|| fallback_margin("margin_l", "margin_l"));
+    let mr = read_opt_finite_f64(line, "eff_margin_r")?
+        .unwrap_or_else(|| fallback_margin("margin_r", "margin_r"));
+    let mv = read_opt_finite_f64(line, "eff_margin_v")?
+        .unwrap_or_else(|| fallback_margin("margin_v", "margin_v"));
+    let mt = read_opt_finite_f64(line, "eff_margin_t")?.unwrap_or_else(|| {
+        read_opt_finite_f64(line, "margin_t")
+            .ok()
+            .flatten()
+            .filter(|v| *v > 0.0)
+            .unwrap_or(mv)
+    });
+    let mb = read_opt_finite_f64(line, "eff_margin_b")?.unwrap_or_else(|| {
+        read_opt_finite_f64(line, "margin_b")
+            .ok()
+            .flatten()
+            .filter(|v| *v > 0.0)
+            .unwrap_or(mv)
+    });
+
+    let width = read_opt_finite_f64(line, "width")?.unwrap_or(0.0);
+    let height = read_opt_finite_f64(line, "height")?.unwrap_or(0.0);
+
+    let layout = compute_line_pos(res_x, res_y, effective_align, ml, mr, mt, mb, width, height);
+    line.raw_set("halign", layout.halign)?;
+    line.raw_set("valign", layout.valign)?;
+    line.raw_set("left", layout.left)?;
+    line.raw_set("center", layout.center)?;
+    line.raw_set("right", layout.right)?;
+    line.raw_set("top", layout.top)?;
+    line.raw_set("middle", layout.middle)?;
+    line.raw_set("bottom", layout.bottom)?;
+    line.raw_set("x", layout.x)?;
+    line.raw_set("y", layout.y)?;
+    let vmargin = match layout.valign {
+        "top" => mt,
+        "bottom" => mb,
+        _ => mv,
+    };
+    line.raw_set("vmargin", vmargin)?;
+
+    if let Ok(Value::Table(furi_tbl)) = line.raw_get::<Value>("furi") {
+        let furi_n = furi_tbl
+            .raw_get::<i64>("n")
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or_else(|| furi_tbl.raw_len())
+            .min(100_000);
+        for idx in 1..=furi_n {
+            if let Ok(Value::Table(ft)) = furi_tbl.raw_get::<Value>(idx) {
+                let fh = read_opt_finite_f64(&ft, "height")?.unwrap_or(0.0);
+                ft.raw_set("bottom", layout.top)?;
+                ft.raw_set("middle", layout.top - fh * 0.5)?;
+                ft.raw_set("top", layout.top - fh)?;
+            }
+        }
+    }
+
     Ok(Value::Table(line.clone()))
 }
 

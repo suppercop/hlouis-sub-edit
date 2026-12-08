@@ -2,7 +2,7 @@ use ass_core::{AssEvent, AssStyle, AssTime, EventKind, LineEnding, ScriptFile};
 use subtitle_formats::{
     OpenOptions, SubtitleFormat, SubtitleFormatError, WriteOptions, ebu_stl, encore, microdvd,
     open_subtitle_bytes, open_subtitle_text, ssa, transtation, txt, write_subtitle_bytes,
-    write_subtitle_text,
+    write_subtitle_bytes_lossy, write_subtitle_text,
 };
 
 fn build_sample_script() -> ScriptFile {
@@ -687,7 +687,7 @@ fn ebu_stl_encore_and_transtation_writers() {
     let transtation_txt = transtation::write_transtation(&script);
     assert_eq!(
         transtation_txt,
-        "\u{FEFF}SUB[0 N 00:00:01:00>00:00:03:10]\r\nHello\r\nWorld\r\nSUB[\r\n"
+        "\u{FEFF}SUB[0 I 00:00:01:00>00:00:03:10]\r\nHello\r\nWorld\r\nSUB[\r\n"
     );
 
     let fmt_src = ass_core::parse_ass(
@@ -1042,5 +1042,386 @@ fn g16_srt_merges_font_attrs_and_respects_b400_weight() {
     assert_eq!(
         opened_srt.script.events().next().expect("ev").text(),
         "<c>tag</c> <v Name>hi</v> <ruby>A<rt>b</rt></ruby>"
+    );
+}
+
+#[test]
+fn ebu_stl_accented_text_never_emits_control_codes() {
+    let mut script = ScriptFile::new_default();
+    let sample = "Café crème Ñandú\\N¡Hola! £10 $20 ¤30 — ©";
+    let ev_sec = script.ensure_events_section_mut();
+    ev_sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(340),
+        sample,
+    ));
+    // Also test NFD decomposed accents and >112 byte chunk splitting with diacritic near boundary
+    let nfd_prefix = "e".repeat(111);
+    let nfd_line = format!("{nfd_prefix}Cafe\u{0301} cre\u{0300}me N\u{0303}andu\u{0301}");
+    ev_sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(400),
+        AssTime::from_cs(600),
+        &nfd_line,
+    ));
+
+    let stl = ebu_stl::write_ebu_stl(&script, &ebu_stl::EbuStlOptions::default())
+        .expect("ISO-6937 write");
+    assert_eq!(&stl[0..3], b"850");
+    assert_eq!(&stl[3..11], b"STL25.01");
+    assert_eq!(&stl[12..14], b"00");
+
+    // First TTI block must contain zero 0x80..=0x9F control bytes before padding, except 0x8A (\N).
+    let tti0 = &stl[1024 + 16..1024 + 128];
+    let used0 = tti0.iter().position(|&b| b == 0x8F).unwrap_or(tti0.len());
+    let payload0 = &tti0[..used0];
+    assert_eq!(
+        payload0.split(|&b| b == 0x8A).count() - 1,
+        1,
+        "expected single 0x8A newline"
+    );
+    assert!(
+        !payload0
+            .iter()
+            .any(|&b| (0x80..=0x9F).contains(&b) && b != 0x8A),
+        "unexpected C1 control byte in ISO-6937 payload: {payload0:02X?}"
+    );
+    assert!(payload0.contains(&b'$'), "expected '$' = 0x24");
+    assert!(payload0.contains(&0xA4), "expected '¤' = 0xA4");
+
+    // Round-trip decode via both `open_ebu_stl` and `open_subtitle_bytes`
+    let (decoded_script, _) = ebu_stl::open_ebu_stl(&stl).expect("open_ebu_stl");
+    let decoded_evs: Vec<_> = decoded_script.events().collect();
+    assert_eq!(decoded_evs.len(), 2);
+    assert_eq!(decoded_evs[0].start(), AssTime::from_cs(100));
+    assert_eq!(decoded_evs[0].end(), AssTime::from_cs(340));
+    // Writer maps '—' (U+2014) to ISO-6937 horizontal bar '―' (0xD0)
+    assert_eq!(
+        decoded_evs[0].text(),
+        "Café crème Ñandú\\N¡Hola! £10 $20 ¤30 ― ©"
+    );
+    assert_eq!(
+        decoded_evs[1].text(),
+        format!("{nfd_prefix}Café crème Ñandú"),
+        "NFD input and 112-byte chunk split must round-trip cleanly"
+    );
+
+    let via_bytes =
+        open_subtitle_bytes(&stl, "stl", &OpenOptions::default()).expect("open_subtitle_bytes");
+    assert_eq!(via_bytes.detected_encoding, "ISO-6937");
+    assert_eq!(
+        via_bytes.script.events().next().expect("ev0").text(),
+        "Café crème Ñandú\\N¡Hola! £10 $20 ¤30 ― ©"
+    );
+}
+
+#[test]
+fn ebu_stl_unmappable_returns_error_unless_lossy() {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(200),
+            "Tiếng Việt 日本語",
+        ));
+
+    let err = ebu_stl::write_ebu_stl(&script, &ebu_stl::EbuStlOptions::default())
+        .expect_err("strict STL export must reject unmappable chars");
+    assert!(
+        matches!(
+            err,
+            SubtitleFormatError::UnmappableCharacters { ref encoding } if encoding == "ISO-6937"
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let err2 = write_subtitle_bytes(&script, SubtitleFormat::EbuStl, &WriteOptions::default())
+        .expect_err("write_subtitle_bytes must propagate UnmappableCharacters");
+    assert!(matches!(
+        err2,
+        SubtitleFormatError::UnmappableCharacters { .. }
+    ));
+
+    let lossy =
+        write_subtitle_bytes_lossy(&script, SubtitleFormat::EbuStl, &WriteOptions::default())
+            .expect("lossy STL write succeeds");
+    let (opened, _) = ebu_stl::open_ebu_stl(&lossy).expect("decode lossy STL");
+    assert_eq!(opened.events().next().expect("ev").text(), "Ti?ng Vi?t ???");
+}
+
+#[test]
+fn ebu_stl_export_respects_30fps() {
+    let mut script = ScriptFile::new_default();
+    script
+        .ensure_events_section_mut()
+        .push_event(AssEvent::dialogue(
+            AssTime::from_cs(150),
+            AssTime::from_cs(350),
+            "30fps line",
+        ));
+
+    let opts_30 = WriteOptions {
+        microdvd_fps: 29.97,
+        ..WriteOptions::default()
+    };
+    let stl_30 = write_subtitle_bytes(&script, SubtitleFormat::EbuStl, &opts_30)
+        .expect("write 30fps EBU STL");
+    assert_eq!(&stl_30[3..11], b"STL30.01");
+    // 1.50s @ 30fps = [0, 0, 1, 15], 3.50s @ 30fps = [0, 0, 3, 15]
+    assert_eq!(&stl_30[1024 + 5..1024 + 9], &[0, 0, 1, 15]);
+    assert_eq!(&stl_30[1024 + 9..1024 + 13], &[0, 0, 3, 15]);
+
+    let opts_24 = WriteOptions {
+        microdvd_fps: 24.0,
+        ..WriteOptions::default()
+    };
+    let stl_25 = write_subtitle_bytes(&script, SubtitleFormat::EbuStl, &opts_24)
+        .expect("write 24->25fps EBU STL");
+    assert_eq!(&stl_25[3..11], b"STL25.01");
+}
+
+#[test]
+fn non_ass_writers_sort_by_start() {
+    let mut script = ScriptFile::new_default();
+    script.line_ending = LineEnding::Lf;
+    let sec = script.ensure_events_section_mut();
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(300),
+        AssTime::from_cs(500),
+        "Third",
+    ));
+    let mut cmt = AssEvent::dialogue(
+        AssTime::from_cs(50),
+        AssTime::from_cs(90),
+        "Ignored comment",
+    );
+    cmt.set_kind(ass_core::EventKind::Comment);
+    sec.push_event(cmt);
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(250),
+        "First",
+    ));
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(200),
+        AssTime::from_cs(350),
+        "Second",
+    ));
+
+    // SRT & VTT & MicroDVD sort stably by start and keep overlaps
+    let srt = write_subtitle_text(&script, SubtitleFormat::Srt, &WriteOptions::default())
+        .expect("write srt");
+    let srt_pos1 = srt.find("First").expect("srt First");
+    let srt_pos2 = srt.find("Second").expect("srt Second");
+    let srt_pos3 = srt.find("Third").expect("srt Third");
+    assert!(srt_pos1 < srt_pos2 && srt_pos2 < srt_pos3);
+    assert!(!srt.contains("Ignored comment"));
+
+    let vtt = write_subtitle_text(&script, SubtitleFormat::WebVtt, &WriteOptions::default())
+        .expect("write vtt");
+    let vtt_pos1 = vtt.find("First").expect("vtt First");
+    let vtt_pos2 = vtt.find("Second").expect("vtt Second");
+    let vtt_pos3 = vtt.find("Third").expect("vtt Third");
+    assert!(vtt_pos1 < vtt_pos2 && vtt_pos2 < vtt_pos3);
+    assert!(!vtt.contains("Ignored comment"));
+
+    let sub_opts = WriteOptions {
+        microdvd_fps: 25.0,
+        ..WriteOptions::default()
+    };
+    let sub = write_subtitle_text(&script, SubtitleFormat::MicroDvd, &sub_opts).expect("write sub");
+    let sub_pos1 = sub.find("First").expect("sub First");
+    let sub_pos2 = sub.find("Second").expect("sub Second");
+    let sub_pos3 = sub.find("Third").expect("sub Third");
+    assert!(sub_pos1 < sub_pos2 && sub_pos2 < sub_pos3);
+    assert!(!sub.contains("Ignored comment"));
+
+    // EBU STL sorts and splits overlaps without jumping backwards in TCI.
+    let stl =
+        ebu_stl::write_ebu_stl(&script, &ebu_stl::EbuStlOptions::default()).expect("write ebu stl");
+    let block_count = (stl.len() - 1024) / 128;
+    assert!(block_count >= 3);
+    let mut prev_tci = [0u8; 4];
+    for b in 0..block_count {
+        let tci = &stl[1024 + b * 128 + 5..1024 + b * 128 + 9];
+        assert!(
+            tci >= prev_tci.as_slice(),
+            "EBU STL TCI jumped backwards at block {b}: {tci:?} < {prev_tci:?}"
+        );
+        prev_tci.copy_from_slice(tci);
+    }
+}
+
+#[test]
+fn ttxt_overlapping_lines_produce_monotonic_sample_times() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    // Deliberately push late line before early overlapping line + comment.
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(200),
+        AssTime::from_cs(400),
+        "Line B",
+    ));
+    let mut cmt = AssEvent::dialogue(AssTime::from_cs(50), AssTime::from_cs(150), "Comment");
+    cmt.set_kind(ass_core::EventKind::Comment);
+    sec.push_event(cmt);
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(300),
+        "Line A",
+    ));
+
+    let xml = write_subtitle_text(&script, SubtitleFormat::Ttxt, &WriteOptions::default())
+        .expect("write ttxt");
+    assert!(!xml.contains("Comment"));
+
+    let times: Vec<&str> = xml
+        .lines()
+        .filter_map(|line| {
+            let start = line.find("sampleTime=\"")? + "sampleTime=\"".len();
+            let rest = &line[start..];
+            let end = rest.find('"')?;
+            Some(&rest[..end])
+        })
+        .collect();
+    assert_eq!(
+        times,
+        vec![
+            "00:00:01.000",
+            "00:00:02.000",
+            "00:00:03.000",
+            "00:00:04.000",
+        ]
+    );
+    assert!(xml.contains(">Line A</TextSample>"));
+    assert!(xml.contains(">Line A\nLine B</TextSample>"));
+    assert!(xml.contains(">Line B</TextSample>"));
+}
+
+#[test]
+fn encore_export_uses_requested_fps_and_drop_frame() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(150),
+        AssTime::from_cs(200),
+        "Half second",
+    ));
+    // 60.10s crosses the 1-minute SMPTE drop boundary (frames 00, 01 dropped at 00;01;00;xx).
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(6010),
+        AssTime::from_cs(6050),
+        "Minute mark",
+    ));
+
+    let opts_2997 = WriteOptions {
+        microdvd_fps: 29.97,
+        ..WriteOptions::default()
+    };
+    let encore_df = write_subtitle_text(&script, SubtitleFormat::Encore, &opts_2997)
+        .expect("write encore 29.97");
+    // 1.50s @ 30000/1001 = 45 frames -> 00;00;01;15, 2.00s = 60 frames -> 00;00;02;00.
+    assert!(
+        encore_df.contains("1 00;00;01;15 00;00;02;00 Half second\r\n"),
+        "expected 29.97 drop-frame ';' separator & 30 nominal frames: {encore_df}"
+    );
+    // Verify dropped frames 00/01 skipped after minute 1: 60.10s * 30000/1001 = 1801 real frames -> +2 dropped = 00;01;00;03.
+    assert!(
+        encore_df.contains("00;01;00;03"),
+        "expected drop-frame skip past 1:00 mark: {encore_df}"
+    );
+
+    let opts_23976 = WriteOptions {
+        microdvd_fps: 23.976,
+        ..WriteOptions::default()
+    };
+    let encore_23976 = write_subtitle_text(&script, SubtitleFormat::Encore, &opts_23976)
+        .expect("write encore 23.976");
+    // 1.50s @ 24000/1001 = 36 frames -> 00:00:01:12 (non-drop ':').
+    assert!(
+        encore_23976.contains("1 00:00:01:12 00:00:02:00 Half second\r\n"),
+        "expected 23.976 -> 24 non-drop ':': {encore_23976}"
+    );
+}
+
+#[test]
+fn transtation_export_halign_italic_and_gap_frame() {
+    let mut script = ass_core::parse_ass(
+        "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: ItStyle,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,-1,0,0,100,100,0,0,1,2,2,6,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\an1}Left bottom\n\
+         Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\an5}Middle center\n\
+         Dialogue: 0,0:00:03.00,0:00:04.00,ItStyle,,0,0,0,,Style italic right middle\n\
+         Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{\\i1\\an9}Top right italic\n",
+    )
+    .value;
+    script.line_ending = LineEnding::CrLf;
+
+    let opts = WriteOptions {
+        microdvd_fps: 29.97,
+        ..WriteOptions::default()
+    };
+    let ts = write_subtitle_text(&script, SubtitleFormat::TranStation, &opts)
+        .expect("write transtation");
+
+    // 1. \an1 -> 0LN, and End == next.Start subtracts 1 frame -> 00:00:01:29 instead of 00:00:02:00!
+    assert!(
+        ts.contains("SUB[0LN 00:00:01:00>00:00:01:29]\r\nLeft bottom\r\n"),
+        "expected 0LN + 1-frame gap subtraction at 30fps: {ts}"
+    );
+    // 2. \an5 -> 4 N (valign 4, center ' '), and End == next.Start -> 00:00:02:29!
+    assert!(
+        ts.contains("SUB[4 N 00:00:02:00>00:00:02:29]\r\nMiddle center\r\n"),
+        "expected 4 N + gap subtraction: {ts}"
+    );
+    // 3. ItStyle (align 6, italic -1) -> 4RI, next starts at 05:00 so no subtraction -> 00:00:04:00.
+    assert!(
+        ts.contains("SUB[4RI 00:00:03:00>00:00:04:00]\r\nStyle italic right middle\r\n"),
+        "expected 4RI from style align 6 + italic: {ts}"
+    );
+    // 4. \i1\an9 -> 9RI
+    assert!(
+        ts.contains("SUB[9RI 00:00:05:00>00:00:06:00]\r\nTop right italic\r\n"),
+        "expected 9RI from inline tags: {ts}"
+    );
+}
+
+#[test]
+fn encore_transtation_recombine_overlaps() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(200),
+        AssTime::from_cs(400),
+        "Line B",
+    ));
+    let mut cmt = AssEvent::dialogue(AssTime::from_cs(50), AssTime::from_cs(150), "Comment");
+    cmt.set_kind(ass_core::EventKind::Comment);
+    sec.push_event(cmt);
+    sec.push_event(AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(300),
+        "Line A",
+    ));
+
+    let enc = encore::write_encore(&script);
+    assert!(!enc.contains("Comment"));
+    assert_eq!(
+        enc,
+        "\u{FEFF}1 00:00:01:00 00:00:02:00 Line A\r\n\
+         2 00:00:02:00 00:00:03:00 Line A\r\nLine B\r\n\
+         3 00:00:03:00 00:00:04:00 Line B\r\n"
+    );
+
+    let ts = transtation::write_transtation(&script);
+    assert!(!ts.contains("Comment"));
+    assert_eq!(
+        ts,
+        "\u{FEFF}SUB[0 N 00:00:01:00>00:00:01:24]\r\nLine A\r\n\r\n\
+         SUB[0 N 00:00:02:00>00:00:02:24]\r\nLine A\r\nLine B\r\n\r\n\
+         SUB[0 N 00:00:03:00>00:00:04:00]\r\nLine B\r\nSUB[\r\n"
     );
 }

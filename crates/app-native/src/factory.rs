@@ -12,12 +12,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 /// Creates [`NativeVideo`] / [`NativeAudio`] providers.
-#[derive(Default)]
 pub struct NativeFactory {
     index_preferences: Option<(bool, u64)>,
     audio_cache_ram_mb: Option<u32>,
+    worker_threads: u32,
+    hw_accel_d3d11va: bool,
     gpu: Option<egui_wgpu::RenderState>,
     audio_control: NativeAudioControl,
+}
+
+impl Default for NativeFactory {
+    fn default() -> Self {
+        Self {
+            index_preferences: None,
+            audio_cache_ram_mb: None,
+            worker_threads: 0,
+            hw_accel_d3d11va: true,
+            gpu: None,
+            audio_control: NativeAudioControl::default(),
+        }
+    }
 }
 
 impl NativeFactory {
@@ -25,6 +39,28 @@ impl NativeFactory {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets explicit decoder worker thread count (`0` = automatic).
+    pub fn set_worker_threads(&mut self, threads: u32) {
+        self.worker_threads = threads;
+    }
+
+    /// Returns the configured decoder worker thread count (`0` = automatic).
+    #[must_use]
+    pub const fn worker_threads(&self) -> u32 {
+        self.worker_threads
+    }
+
+    /// Sets whether D3D11VA hardware-accelerated video decoding is enabled (`true` by default).
+    pub fn set_hw_accel_d3d11va(&mut self, enabled: bool) {
+        self.hw_accel_d3d11va = enabled;
+    }
+
+    /// Returns whether D3D11VA hardware-accelerated video decoding is enabled.
+    #[must_use]
+    pub const fn hw_accel_d3d11va(&self) -> bool {
+        self.hw_accel_d3d11va
     }
 
     pub(crate) fn with_gpu_and_control(
@@ -125,7 +161,7 @@ impl MediaFactory for NativeFactory {
         ass_text: String,
     ) -> Result<Box<dyn VideoProvider>, String> {
         let gate = Arc::new(AudioGate::default());
-        let video = NativeVideo::open_track_with_gpu(
+        let video = NativeVideo::open_track_with_gpu_and_prefs(
             path,
             track,
             ctx,
@@ -134,6 +170,8 @@ impl MediaFactory for NativeFactory {
             self.gpu.clone(),
             true,
             self.index_preferences.unwrap_or((false, 2_048)),
+            self.worker_threads,
+            self.hw_accel_d3d11va,
         )?;
         Ok(Box::new(video))
     }
@@ -143,11 +181,13 @@ impl MediaFactory for NativeFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream_with_control_and_cache(
+        Ok(Box::new(NativeAudio::stream_track_with_options(
             path,
+            -1,
             ctx,
             self.audio_control.clone(),
             self.audio_cache_ram_mb.unwrap_or(160),
+            self.worker_threads,
         )?))
     }
 
@@ -166,12 +206,13 @@ impl MediaFactory for NativeFactory {
         track: i32,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream_track_with_control_and_cache(
+        Ok(Box::new(NativeAudio::stream_track_with_options(
             path,
             track,
             ctx,
             self.audio_control.clone(),
             self.audio_cache_ram_mb.unwrap_or(160),
+            self.worker_threads,
         )?))
     }
 }
@@ -366,5 +407,34 @@ mod tests {
         set_file_dialog_owner_hwnd(0x5678);
         assert_eq!(file_dialog_owner_hwnd(), 0x5678);
         set_file_dialog_owner_hwnd(prev);
+    }
+
+    #[test]
+    fn w16_10_factory_engine_prefs_default_and_propagate_to_native_video() {
+        let mut factory = NativeFactory::new();
+        assert_eq!(factory.worker_threads(), 0);
+        assert!(factory.hw_accel_d3d11va());
+
+        factory.set_worker_threads(6);
+        factory.set_hw_accel_d3d11va(false);
+        assert_eq!(factory.worker_threads(), 6);
+        assert!(!factory.hw_accel_d3d11va());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let video = NativeVideo::open_track_with_gpu_and_prefs(
+            &dir.path().join("missing.mkv"),
+            -1,
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+            None,
+            true,
+            (false, 2_048),
+            factory.worker_threads(),
+            factory.hw_accel_d3d11va(),
+        )
+        .expect("open video with prefs");
+        assert_eq!(video.worker_threads(), 6);
+        assert!(!video.hw_accel_d3d11va());
     }
 }

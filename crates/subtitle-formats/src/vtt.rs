@@ -375,17 +375,20 @@ impl VttCueWriter {
 
 #[inline]
 fn push_vtt_escaped(s: &str, out: &mut String) {
-    if !s.contains("-->") {
-        out.push_str(s);
-        return;
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
     }
-    let mut rest = s;
-    while let Some(pos) = rest.find("-->") {
-        out.push_str(&rest[..pos]);
-        out.push_str("--&gt;");
-        rest = &rest[pos + 3..];
-    }
-    out.push_str(rest);
+    out.push_str(&s[last..]);
 }
 
 #[inline]
@@ -401,7 +404,9 @@ fn has_vtt_special_bytes(bytes: &[u8]) -> bool {
         let w = u64::from_ne_bytes(chunk);
         let hit = has_zero_byte_u64(w ^ (u64::from(b'{') * LO))
             | has_zero_byte_u64(w ^ (u64::from(b'\\') * LO))
-            | has_zero_byte_u64(w ^ (u64::from(b'-') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'&') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'<') * LO))
+            | has_zero_byte_u64(w ^ (u64::from(b'>') * LO))
             | has_zero_byte_u64(w ^ (u64::from(b'\n') * LO))
             | has_zero_byte_u64(w ^ (u64::from(b'\r') * LO));
         if hit != 0 {
@@ -409,7 +414,7 @@ fn has_vtt_special_bytes(bytes: &[u8]) -> bool {
         }
     }
     rem.iter()
-        .any(|&b| matches!(b, b'{' | b'\\' | b'-' | b'\n' | b'\r'))
+        .any(|&b| matches!(b, b'{' | b'\\' | b'&' | b'<' | b'>' | b'\n' | b'\r'))
 }
 
 /// Streams ASS cue text into `out` as valid `WebVTT` cue payload lines:
@@ -519,15 +524,10 @@ fn write_vtt_cue_text(text: &str, out: &mut String) {
 /// Serializes `script` as a `WebVTT` (`.vtt`) string.
 #[must_use]
 pub fn write_vtt(script: &ScriptFile) -> String {
-    let est_events = script
-        .events_section()
-        .map_or(0, ass_core::EventsSection::event_count);
-    let mut out = String::with_capacity(est_events * 64 + 16);
+    let dialogues = crate::non_ass::order_dialogues(script);
+    let mut out = String::with_capacity(dialogues.len() * 64 + 16);
     out.push_str("WEBVTT\n\n");
-    for ev in script.events() {
-        if ev.kind() != ass_core::EventKind::Dialogue {
-            continue;
-        }
+    for ev in dialogues.iter() {
         format_vtt_time(ev.start(), &mut out);
         out.push_str(" --> ");
         format_vtt_time(ev.end(), &mut out);
@@ -672,5 +672,52 @@ mod tests {
         assert!(!vtt.contains("{=1}"));
         assert!(!vtt.contains("\\an8"));
         assert!(!vtt.contains("m 0 0"));
+    }
+
+    #[test]
+    fn vtt_roundtrip_preserves_angle_brackets_and_ampersand() {
+        let mut script = ScriptFile::new_default();
+        let events = script.ensure_events_section_mut();
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            "1 < 2 & 3 > 1; <tag> &amp; arrow -->",
+        ));
+        // Tail alignment < 8 bytes + leading plain ASCII before special chars at different offsets
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(400),
+            AssTime::from_cs(600),
+            r"{\i1}A & <B> > C{\i0}",
+        ));
+        events.push_event(AssEvent::dialogue(
+            AssTime::from_cs(700),
+            AssTime::from_cs(900),
+            "xy&z",
+        ));
+
+        let vtt = write_vtt(&script);
+        assert!(
+            vtt.contains("1 &lt; 2 &amp; 3 &gt; 1; &lt;tag&gt; &amp;amp; arrow --&gt;"),
+            "VTT must escape <, >, &: {vtt}"
+        );
+        assert!(
+            vtt.contains("<i>A &amp; &lt;B&gt; &gt; C</i>"),
+            "VTT must escape inside styled cues: {vtt}"
+        );
+        assert!(
+            vtt.contains("xy&amp;z"),
+            "VTT must escape short tail bytes < 8 bytes: {vtt}"
+        );
+
+        let (parsed, _) = parse_vtt(&vtt);
+        let texts: Vec<_> = parsed.events().map(|ev| ev.text().to_owned()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "1 < 2 & 3 > 1; <tag> &amp; arrow -->",
+                r"{\i1}A & <B> > C{\i0}",
+                "xy&z",
+            ]
+        );
     }
 }

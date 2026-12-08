@@ -305,15 +305,123 @@ fn parse_aegisub_timestamp_secs(tag: &str) -> Option<u64> {
     Some(secs)
 }
 
-/// Strips any trailing `.p<pid>-<seq>` secondary-instance suffix from a raw stem.
-fn strip_instance_suffix(stem: &str) -> &str {
-    if let Some((prefix, suffix)) = stem.rsplit_once('.')
-        && suffix.strip_prefix('p').is_some_and(is_instance_tag)
-    {
-        prefix
-    } else {
-        stem
+/// Splits `<stem_with_instance>` into `(raw_stem, stem_key, optional_instance_pid)` and optional
+/// Aegisub/hlouis timestamp seconds from `file_name`.
+fn parse_autosave_parts(file_name: &str) -> Option<(&str, &str, Option<u32>, Option<u64>)> {
+    if !is_autosave_filename(file_name) {
+        return None;
     }
+
+    let (raw_stem, ts_secs) = if file_name.len() > 13 {
+        let suffix_start = file_name.len() - 13;
+        if file_name.is_char_boundary(suffix_start)
+            && file_name[suffix_start..].eq_ignore_ascii_case(".AUTOSAVE.ass")
+        {
+            let before = &file_name[..suffix_start];
+            let (stem, ts_tag) = before.rsplit_once('.')?;
+            if !is_aegisub_timestamp(ts_tag) || stem.is_empty() {
+                return None;
+            }
+            (stem, parse_aegisub_timestamp_secs(ts_tag))
+        } else {
+            let (raw_stem, _) = file_name.rsplit_once(".AUTOSAVE.")?;
+            if raw_stem.is_empty() {
+                return None;
+            }
+            (
+                raw_stem,
+                parse_autosave_order_key(file_name).map(|(ms, _)| ms / 1_000),
+            )
+        }
+    } else {
+        return None;
+    };
+
+    let (stem_key, instance_pid) = if let Some((prefix, suffix)) = raw_stem.rsplit_once('.')
+        && let Some(tag) = suffix.strip_prefix('p')
+        && is_instance_tag(tag)
+    {
+        let pid = tag
+            .split_once('-')
+            .and_then(|(pid_s, _)| pid_s.parse::<u32>().ok());
+        (prefix, pid)
+    } else {
+        (raw_stem, None)
+    };
+    Some((raw_stem, stem_key, instance_pid, ts_secs))
+}
+
+#[inline]
+fn is_untitled_stem_key(stem_key: &str) -> bool {
+    stem_key.eq_ignore_ascii_case("untitled")
+        || stem_key.eq_ignore_ascii_case("untitled.second")
+        || stem_key.eq_ignore_ascii_case("second_sub.second")
+}
+
+/// Removes transient unsaved `Untitled` autosave files (`untitled.AUTOSAVE.*.ass`,
+/// `untitled.p<pid>-<seq>.AUTOSAVE.*.ass`, `untitled.second*.AUTOSAVE.*.ass`, and legacy
+/// `untitled.<ts>.AUTOSAVE.ass`) in `autosave_dir` on clean shutdown.
+///
+/// Never deletes named or path-namespaced subtitle autosaves (including a saved disk file literally
+/// named `untitled.ass`, whose stem has a `.<hash16>` namespace suffix), `.ORIGINAL.` backups,
+/// session locks owned by another live process, or temporary crash remnants.
+///
+/// # Errors
+/// Returns [`AutosaveError`] if `autosave_dir` cannot be read or an untitled autosave file cannot
+/// be removed.
+pub fn cleanup_untitled_autosaves(autosave_dir: &Path) -> Result<usize, AutosaveError> {
+    if !autosave_dir.exists() {
+        return Ok(0);
+    }
+
+    let entries =
+        fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+    let mut removed = 0usize;
+    let mut first_failure: Option<AutosaveError> = None;
+    let my_pid = std::process::id();
+
+    for entry in entries {
+        let entry = entry.map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let Some((raw_stem, stem_key, instance_pid, _)) = parse_autosave_parts(name) else {
+            continue;
+        };
+        if !is_untitled_stem_key(stem_key) {
+            continue;
+        }
+        // Preserve autosaves belonging to another currently live secondary window.
+        if let Some(pid) = instance_pid
+            && pid != my_pid
+            && matches!(
+                crate::inspect_lock_file(&autosave_dir.join(format!("{raw_stem}.session.lock"))),
+                crate::LockStatus::Live { .. }
+            )
+        {
+            continue;
+        }
+
+        let path = entry.path();
+        if !is_regular_entry(&entry, &path) {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                if first_failure.is_none() {
+                    first_failure = Some(AutosaveError::PruneFailed { path, source: e });
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_failure {
+        return Err(err);
+    }
+    Ok(removed)
 }
 
 /// Strips a trailing `.<16 hex chars>` path-namespace hash suffix to produce a readable name.
@@ -335,38 +443,9 @@ fn display_name_from_stem_key(stem_key: &str) -> String {
 
 /// Extracts `(stem_key, display_name, optional_filename_unix_secs)` from an autosave filename.
 fn parse_autosave_identity(file_name: &str) -> Option<(String, String, Option<u64>)> {
-    if !is_autosave_filename(file_name) {
-        return None;
-    }
-
-    // Format 1: Aegisub `<stem>.<YYYY-MM-DD-HH-MM-SS>.AUTOSAVE.ass`
-    if file_name.len() > 13 {
-        let suffix_start = file_name.len() - 13;
-        if file_name.is_char_boundary(suffix_start)
-            && file_name[suffix_start..].eq_ignore_ascii_case(".AUTOSAVE.ass")
-        {
-            let before = &file_name[..suffix_start];
-            if let Some((stem, ts_tag)) = before.rsplit_once('.')
-                && is_aegisub_timestamp(ts_tag)
-                && !stem.is_empty()
-            {
-                let stem_key = strip_instance_suffix(stem).to_owned();
-                let display_name = display_name_from_stem_key(&stem_key);
-                let ts_secs = parse_aegisub_timestamp_secs(ts_tag);
-                return Some((stem_key, display_name, ts_secs));
-            }
-        }
-    }
-
-    // Format 2: hlouis `<stem>[.<hash16>][.p<pid>-<seq>].AUTOSAVE.<epoch_ms>-<seq>.ass`
-    let (raw_stem, _) = file_name.rsplit_once(".AUTOSAVE.")?;
-    if raw_stem.is_empty() {
-        return None;
-    }
-    let stem_key = strip_instance_suffix(raw_stem).to_owned();
-    let display_name = display_name_from_stem_key(&stem_key);
-    let ts_secs = parse_autosave_order_key(file_name).map(|(ms, _)| ms / 1_000);
-    Some((stem_key, display_name, ts_secs))
+    let (_, stem_key, _, ts_secs) = parse_autosave_parts(file_name)?;
+    let display_name = display_name_from_stem_key(stem_key);
+    Some((stem_key.to_owned(), display_name, ts_secs))
 }
 
 /// Lists all valid autosaves in `autosave_dir` grouped by document, newest document first and
@@ -641,5 +720,37 @@ mod tests {
             format_autosave_timestamp_with_offset(utc_secs, -5 * 3_600),
             "2026-12-02 14:47:52"
         );
+    }
+
+    #[test]
+    fn cleanup_untitled_autosaves_removes_only_transient_untitled_entries() {
+        let dir = temp_policy_dir("cleanup_untitled");
+        let u1 = dir.join("untitled.AUTOSAVE.1700000001000-1.ass");
+        let u2 = dir.join(format!(
+            "untitled.p{}-1.AUTOSAVE.1700000002000-1.ass",
+            std::process::id()
+        ));
+        let u_sec = dir.join("untitled.second.AUTOSAVE.1700000003000-1.ass");
+        let u_legacy = dir.join("untitled.2026-12-02-19-47-52.AUTOSAVE.ass");
+        let named = dir.join("ep01.0123456789abcdef.AUTOSAVE.1700000004000-1.ass");
+        let saved_untitled = dir.join("untitled.fedcba9876543210.AUTOSAVE.1700000005000-1.ass");
+
+        for p in [&u1, &u2, &u_sec, &u_legacy, &named, &saved_untitled] {
+            write_atomic(p, b"[Script Info]\n").expect("write");
+        }
+
+        let removed = cleanup_untitled_autosaves(&dir).expect("cleanup");
+        assert_eq!(removed, 4);
+        assert!(!u1.exists());
+        assert!(!u2.exists());
+        assert!(!u_sec.exists());
+        assert!(!u_legacy.exists());
+        assert!(named.exists(), "named autosave must be preserved");
+        assert!(
+            saved_untitled.exists(),
+            "saved file named untitled.ass (namespaced hash) must be preserved"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
