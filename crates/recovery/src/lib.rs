@@ -6,7 +6,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use autosave::{
-    LockOwner, LockStatus, inspect_lock_file, remove_lock_file_if_owned, write_lock_file,
+    AutosaveError, LockOwner, LockStatus, cleanup_untitled_autosaves, inspect_lock_file,
+    remove_lock_file_if_owned, write_lock_file,
 };
 use egui::{Color32, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
@@ -748,6 +749,26 @@ pub fn list_recoverable_scripts(
     autosave_dir: &Path,
 ) -> Result<Vec<RecoverableEntry>, RecoveryError> {
     Ok(scan_recoverable_scripts(autosave_dir)?.entries)
+}
+
+/// Purges transient unsaved `Untitled` autosave entries created by the cleanly exiting process
+/// without disturbing named or path-namespaced subtitle autosave history.
+///
+/// Intended to run alongside [`SessionSentinel::mark_clean_shutdown`] on clean exit so reopening
+/// after closing an untitled session does not trigger false-positive crash recovery prompts.
+///
+/// # Errors
+/// Returns [`RecoveryError::Io`] if `autosave_dir` cannot be inspected or an untitled autosave
+/// file cannot be removed.
+pub fn purge_clean_untitled_markers(autosave_dir: &Path) -> Result<usize, RecoveryError> {
+    cleanup_untitled_autosaves(autosave_dir).map_err(|err| match err {
+        AutosaveError::ReadOnlyTarget { source, .. }
+        | AutosaveError::DiskFull { source, .. }
+        | AutosaveError::Io { source, .. }
+        | AutosaveError::PruneFailed { source, .. }
+        | AutosaveError::WorkerSpawn(source) => RecoveryError::Io(source),
+        other => RecoveryError::Io(std::io::Error::other(other.to_string())),
+    })
 }
 
 /// Removes orphaned temporary crash-remnant files (`.*.tmp-*`) in `autosave_dir`, returning how
@@ -1549,6 +1570,35 @@ mod tests {
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert_eq!(report.entries.len(), 1);
         assert_eq!(report.entries[0].event_line_count, 3);
+    }
+
+    #[test]
+    fn clean_exit_purge_clears_untitled_prompts_and_leaves_unclean_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sentinel = SessionSentinel::new(dir.path());
+        sentinel.mark_session_started().expect("start session");
+
+        let ass = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line1\n";
+        let u1 = dir.path().join("untitled.AUTOSAVE.1700000001000-1.ass");
+        let u2 = dir
+            .path()
+            .join("untitled.second.AUTOSAVE.1700000002000-1.ass");
+        let named = dir
+            .path()
+            .join("episode_01.0123456789abcdef.AUTOSAVE.1700000003000-1.ass");
+        fs::write(&u1, ass).expect("write u1");
+        fs::write(&u2, ass).expect("write u2");
+        fs::write(&named, ass).expect("write named");
+
+        // Clean shutdown: purge transient Untitled autosaves and release sentinel.
+        let purged = purge_clean_untitled_markers(dir.path()).expect("purge untitled");
+        assert_eq!(purged, 2);
+        sentinel.mark_clean_shutdown().expect("clean shutdown");
+
+        assert!(!sentinel.was_unclean_shutdown());
+        let report = scan_recoverable_scripts(dir.path()).expect("scan after clean exit");
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].autosave_path, named);
     }
 }
 

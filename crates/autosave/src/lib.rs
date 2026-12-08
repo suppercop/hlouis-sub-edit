@@ -23,8 +23,8 @@ mod ffi;
 mod policy;
 
 pub use policy::{
-    AutosaveFileGroup, AutosaveScheduler, AutosaveVersionEntry, format_autosave_timestamp,
-    list_autosave_groups, prune_expired_autosaves,
+    AutosaveFileGroup, AutosaveScheduler, AutosaveVersionEntry, cleanup_untitled_autosaves,
+    format_autosave_timestamp, list_autosave_groups, prune_expired_autosaves,
 };
 
 /// Returns the active Windows ANSI code page (`GetACP()`), or `None` on non-Windows platforms.

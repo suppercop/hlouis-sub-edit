@@ -40,6 +40,7 @@ impl AudioGate {
 }
 
 /// Frame source + libass compositor running on a background worker thread.
+#[allow(clippy::struct_excessive_bools)]
 pub struct NativeVideo {
     handle: VideoPlayerHandle,
     gate: Arc<AudioGate>,
@@ -62,6 +63,9 @@ pub struct NativeVideo {
     last_ass_error: Option<String>,
     subtitle_epoch: Option<u64>,
     playback_snapshot: bool,
+    has_loaded_static_header: bool,
+    worker_threads: u32,
+    hw_accel_d3d11va: bool,
     video_path: std::path::PathBuf,
     track: i32,
     index_cache_max_mb: u64,
@@ -72,6 +76,11 @@ pub struct NativeVideo {
 impl Drop for NativeVideo {
     fn drop(&mut self) {
         self.scene_cancel.store(true, Ordering::Release);
+        let latest = self.latest.take();
+        let gpu = self.gpu.take();
+        if latest.is_some() || gpu.is_some() {
+            crate::reaper::retire((latest, gpu));
+        }
     }
 }
 
@@ -140,17 +149,47 @@ impl NativeVideo {
         instant_open: bool,
         index_preferences: (bool, u64),
     ) -> Result<Self, String> {
+        Self::open_track_with_gpu_and_prefs(
+            path,
+            track,
+            ctx,
+            ass_text,
+            gate,
+            gpu,
+            instant_open,
+            index_preferences,
+            0,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_track_with_gpu_and_prefs(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        ass_text: String,
+        gate: Arc<AudioGate>,
+        gpu: Option<egui_wgpu::RenderState>,
+        instant_open: bool,
+        index_preferences: (bool, u64),
+        worker_threads: u32,
+        hw_accel_d3d11va: bool,
+    ) -> Result<Self, String> {
         let has_gpu = gpu.is_some();
+        let has_loaded_static_header = !ass_text.trim().is_empty();
         // Start the worker (cached index open + libass init + frame 0 decode) before compiling
         // the wgpu YUV pipeline so GPU pipeline setup overlaps with file and index I/O.
-        let handle = VideoPlayerHandle::spawn_inner(
+        let handle = VideoPlayerHandle::spawn_with_prefs(
             ass_text,
             index_preferences.0,
             index_preferences.1,
             ctx.clone(),
-            has_gpu,
+            has_gpu && hw_accel_d3d11va,
             instant_open,
             PlaybackDrive::Transport,
+            worker_threads,
+            hw_accel_d3d11va,
         )
         .map_err(|e| e.to_string())?;
         let _ = handle.set_frame_cache_max_mb(256);
@@ -184,12 +223,84 @@ impl NativeVideo {
             last_ass_error: None,
             subtitle_epoch: None,
             playback_snapshot: false,
+            has_loaded_static_header,
+            worker_threads,
+            hw_accel_d3d11va,
             video_path: path.to_path_buf(),
             track,
             index_cache_max_mb: index_preferences.1,
             scene_cancel: Arc::new(AtomicBool::new(false)),
             deferred_events: Vec::new(),
         })
+    }
+
+    /// Configured decoder worker thread count (`0` = automatic).
+    #[must_use]
+    pub const fn worker_threads(&self) -> u32 {
+        self.worker_threads
+    }
+
+    /// Whether D3D11VA hardware-accelerated decoding is enabled.
+    #[must_use]
+    pub const fn hw_accel_d3d11va(&self) -> bool {
+        self.hw_accel_d3d11va
+    }
+
+    /// Invalidates the cached static header state so the next playback subtitle update performs a
+    /// full script sync (`[Script Info]`, `[V4+ Styles]`, `[Fonts]`, `[Graphics]`).
+    pub fn invalidate_static_subtitle_header(&mut self) {
+        self.has_loaded_static_header = false;
+        self.playback_snapshot = false;
+    }
+
+    /// Epoch-guarded fast playback push updating only `[Events]` when the player already has a
+    /// matching loaded static header (`true`), or returning `false` if a full script reload is
+    /// required first.
+    pub fn set_playback_events_raw_with_epoch(&mut self, events_raw: String, epoch: u64) -> bool {
+        if self.subtitle_epoch.is_some_and(|last| epoch <= last) {
+            return true;
+        }
+        if !self.has_loaded_static_header {
+            return false;
+        }
+        if self
+            .handle
+            .queue_ass_events_raw_with_epoch(events_raw, epoch)
+            .is_ok()
+        {
+            self.subtitle_epoch = Some(epoch);
+            self.playback_snapshot = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Zero-clone `Arc<ScriptFile>` playback subtitle push preserving the worker's loaded static
+    /// header when headers match.
+    pub fn set_playback_subtitles_arc_with_epoch(
+        &mut self,
+        script: Arc<ass_core::ScriptFile>,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+        epoch: u64,
+    ) -> bool {
+        if self.subtitle_epoch.is_some_and(|last| epoch <= last) {
+            return true;
+        }
+        let edit = edit.map(|(index, text)| (index, text.to_owned()));
+        let res = if reuse_snapshot && self.playback_snapshot {
+            self.handle.queue_ass_edit(edit)
+        } else {
+            self.handle.queue_ass_script_arc(script, edit)
+        };
+        if res.is_err() {
+            return false;
+        }
+        self.subtitle_epoch = Some(epoch);
+        self.playback_snapshot = true;
+        self.has_loaded_static_header = true;
+        true
     }
 
     /// Dynamically updates the worker paused frame cache and `BestSource` memory cap (`#91`).
@@ -1173,16 +1284,20 @@ impl VideoProvider for NativeVideo {
         self.send_frame_request(frame, true, self.gpu.is_some());
     }
     fn set_subtitles(&mut self, ass_text: String) {
+        let non_empty = !ass_text.trim().is_empty();
         if self.handle.queue_ass_memory(ass_text).is_ok() {
             self.playback_snapshot = false;
+            self.has_loaded_static_header = non_empty;
         }
     }
     fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
+        let non_empty = !ass_text.trim().is_empty();
         if self.subtitle_epoch.is_none_or(|last| epoch > last)
             && self.handle.queue_ass_memory(ass_text).is_ok()
         {
             self.subtitle_epoch = Some(epoch);
             self.playback_snapshot = false;
+            self.has_loaded_static_header = non_empty;
         }
     }
     fn set_subtitles_events_raw_with_epoch(&mut self, events_text: String, epoch: u64) -> bool {
@@ -1218,6 +1333,7 @@ impl VideoProvider for NativeVideo {
         }
         self.subtitle_epoch = Some(epoch);
         self.playback_snapshot = true;
+        self.has_loaded_static_header = true;
         true
     }
     fn display_rotation_deg(&self) -> i32 {
@@ -1589,6 +1705,45 @@ mod tests {
         provider.set_subtitles_with_epoch(String::new(), 6);
         assert!(!provider.playback_snapshot);
         assert_eq!(provider.last_subtitle_epoch(), 6);
+    }
+
+    #[test]
+    fn opus4_native_video_playback_events_raw_requires_loaded_header_then_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        // Empty initial ASS means no static header is loaded yet -> falls back (`false`).
+        assert!(!provider.set_playback_events_raw_with_epoch(
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,A\n".to_owned(),
+            1
+        ));
+
+        // Loading full script marks header ready.
+        let script = Arc::new(ass_core::parse_ass("[Script Info]\nScriptType: v4.00+\n").value);
+        assert!(provider.set_playback_subtitles_arc_with_epoch(script, None, false, 2));
+        // Now fast events-only playback push returns `true` and advances epoch without setting `playback_snapshot`.
+        assert!(provider.set_playback_events_raw_with_epoch(
+            "Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,B\n".to_owned(),
+            3
+        ));
+        assert_eq!(provider.last_subtitle_epoch(), 3);
+        assert!(!provider.playback_snapshot);
+
+        // Stale epoch is accepted as no-op (`true`), invalidating header makes next newer push return `false`.
+        assert!(provider.set_playback_events_raw_with_epoch(
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Old\n".to_owned(),
+            2
+        ));
+        provider.invalidate_static_subtitle_header();
+        assert!(!provider.set_playback_events_raw_with_epoch(
+            "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,C\n".to_owned(),
+            4
+        ));
     }
 
     #[test]

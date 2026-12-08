@@ -297,7 +297,7 @@ impl Drop for SpectrumWorker {
             wake.notify_one();
         }
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            crate::reaper::retire_join(handle);
         }
     }
 }
@@ -568,6 +568,7 @@ pub struct NativeAudio {
     cancel: Arc<AtomicBool>,
     output_gen: Arc<AtomicU64>,
     hotswap_thread: Option<JoinHandle<()>>,
+    #[allow(dead_code)]
     streaming: bool,
     priority_handle: Option<Arc<PriorityDecode>>,
     thread: Option<JoinHandle<()>>,
@@ -910,41 +911,97 @@ fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
     }
 }
 
+fn probe_audio_tracks_early(path: &Path, decode: &DecodeProgress<'_>) -> Option<i32> {
+    if decode.cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let tracks = media::list_audio_tracks(path).ok()?;
+    if tracks.is_empty() {
+        return None;
+    }
+    let active_stream_index = tracks
+        .iter()
+        .find(|t| t.is_default)
+        .or_else(|| tracks.first())
+        .map(|t| t.stream_index);
+    decode.send(Msg::AudioTracks {
+        entries: crate::factory::to_audio_track_entries(tracks),
+        active_stream_index,
+    });
+    decode.ctx.request_repaint();
+    active_stream_index
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_streaming_or_fallback(
+    path: &Path,
+    track: i32,
+    priority: Option<&Arc<PriorityDecode>>,
+    cache_ram_bytes: usize,
+    decode: &DecodeProgress<'_>,
+) -> Result<Option<()>, String> {
+    let early_active_track = if track < 0 {
+        probe_audio_tracks_early(path, decode)
+    } else {
+        None
+    };
+    match StreamingAudio::open_track(path, track) {
+        Ok(audio) => {
+            decode_stream(
+                path,
+                track,
+                audio,
+                priority.cloned(),
+                cache_ram_bytes,
+                early_active_track,
+                decode,
+            )?;
+            Ok(Some(()))
+        }
+        Err(error) => match track_types(path) {
+            Ok(types) if !types.contains(&bestsource_audio_type()) => {
+                let _ = decode.tx.send(Msg::NoAudio);
+                decode.ctx.request_repaint();
+                Ok(Some(()))
+            }
+            Ok(_) => {
+                let _ = decode.tx.send(Msg::Progress(format!(
+                    "Streaming audio unavailable ({error}); indexing audio"
+                )));
+                decode.ctx.request_repaint();
+                Ok(None)
+            }
+            Err(e) => Err(format!("cannot inspect streams: {e}; {error}")),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_thread(
     path: &Path,
     track: i32,
     gate: Option<&AudioGate>,
     stream: bool,
-    priority: Option<Arc<PriorityDecode>>,
+    priority: Option<&Arc<PriorityDecode>>,
     cache_ram_bytes: usize,
+    worker_threads: u32,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
-    if stream {
-        match StreamingAudio::open_track(path, track) {
-            Ok(audio) => {
-                return decode_stream(path, track, audio, priority, cache_ram_bytes, decode);
-            }
-            Err(error) => match track_types(path) {
-                Ok(types) if !types.contains(&bestsource_audio_type()) => {
-                    let _ = decode.tx.send(Msg::NoAudio);
-                    decode.ctx.request_repaint();
-                    return Ok(());
-                }
-                Ok(_) => {
-                    let _ = decode.tx.send(Msg::Progress(format!(
-                        "Streaming audio unavailable ({error}); indexing audio"
-                    )));
-                    decode.ctx.request_repaint();
-                }
-                Err(e) => return Err(format!("cannot inspect streams: {e}; {error}")),
-            },
-        }
+    if stream
+        && decode_streaming_or_fallback(path, track, priority, cache_ram_bytes, decode)?.is_some()
+    {
+        return Ok(());
     }
 
     let store = IndexStore::default_location();
+    let threads = if worker_threads > 0 {
+        i32::try_from(worker_threads).unwrap_or(i32::MAX)
+    } else {
+        2
+    };
     let mut opts = BestSourceOptions {
         track,
-        threads: 2,
+        threads,
         ..BestSourceOptions::default()
     };
     if let Some(store) = &store {
@@ -1020,12 +1077,14 @@ fn decode_stream(
     mut audio: StreamingAudio,
     shared_priority: Option<Arc<PriorityDecode>>,
     cache_ram_bytes: usize,
+    early_active_track: Option<i32>,
     decode: &DecodeProgress<'_>,
 ) -> Result<(), String> {
     let info = audio.info().clone();
     let resolved_track = info.track;
     let blocks = prepare_cache_with_ram(&info, cache_ram_bytes)?;
     let priority = shared_priority.unwrap_or_else(|| Arc::new(PriorityDecode::default()));
+    let needs_track_probe = track < 0 && early_active_track != Some(resolved_track);
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("hlouis-audio-scrub".into())
@@ -1037,7 +1096,7 @@ fn decode_stream(
             &info,
             &blocks,
             Some(&priority),
-            (track < 0).then_some(path),
+            needs_track_probe.then_some(path),
             decode,
             |frame, count, bytes| {
                 audio
@@ -1556,7 +1615,7 @@ impl NativeAudio {
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
     ) -> Result<Self, String> {
-        Self::spawn(
+        Self::spawn_with_threads(
             path,
             -1,
             ctx,
@@ -1564,7 +1623,18 @@ impl NativeAudio {
             false,
             NativeAudioControl::new(),
             CACHE_RAM_BYTES,
+            0,
         )
+    }
+
+    /// Opens `path` for streaming audio decode with instant container track-list discovery.
+    pub fn open_streaming(
+        path: &Path,
+        ctx: &egui::Context,
+        control: NativeAudioControl,
+        cache_ram_mb: u32,
+    ) -> Result<Self, String> {
+        Self::stream_with_control_and_cache(path, ctx, control, cache_ram_mb)
     }
 
     pub(crate) fn stream_with_control_and_cache(
@@ -1573,9 +1643,10 @@ impl NativeAudio {
         control: NativeAudioControl,
         cache_ram_mb: u32,
     ) -> Result<Self, String> {
-        Self::stream_track_with_control_and_cache(path, -1, ctx, control, cache_ram_mb)
+        Self::stream_track_with_options(path, -1, ctx, control, cache_ram_mb, 0)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn stream_track_with_control_and_cache(
         path: &Path,
         track: i32,
@@ -1583,13 +1654,25 @@ impl NativeAudio {
         control: NativeAudioControl,
         cache_ram_mb: u32,
     ) -> Result<Self, String> {
+        Self::stream_track_with_options(path, track, ctx, control, cache_ram_mb, 0)
+    }
+
+    pub(crate) fn stream_track_with_options(
+        path: &Path,
+        track: i32,
+        ctx: &egui::Context,
+        control: NativeAudioControl,
+        cache_ram_mb: u32,
+        worker_threads: u32,
+    ) -> Result<Self, String> {
         let bytes = usize::try_from(cache_ram_mb.clamp(32, 4096))
             .unwrap_or(160)
             .saturating_mul(1024 * 1024);
-        Self::spawn(path, track, ctx, None, true, control, bytes)
+        Self::spawn_with_threads(path, track, ctx, None, true, control, bytes, worker_threads)
     }
 
-    fn spawn(
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_threads(
         path: &Path,
         track: i32,
         ctx: &egui::Context,
@@ -1597,6 +1680,7 @@ impl NativeAudio {
         stream: bool,
         control: NativeAudioControl,
         cache_ram_bytes: usize,
+        worker_threads: u32,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1626,8 +1710,9 @@ impl NativeAudio {
                     track,
                     gate.as_deref(),
                     stream,
-                    priority_thread,
+                    priority_thread.as_ref(),
                     cache_ram_bytes,
+                    worker_threads,
                     &progress,
                 ) {
                     let _ = tx_decode.send(Msg::Error(e));
@@ -2114,21 +2199,7 @@ impl NativeAudio {
 }
 
 fn retire_decode_thread(handle: JoinHandle<()>) {
-    static REAPER_TX: std::sync::OnceLock<Sender<JoinHandle<()>>> = std::sync::OnceLock::new();
-    let tx = REAPER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<JoinHandle<()>>();
-        let _ = std::thread::Builder::new()
-            .name("hlouis-audio-reaper".to_owned())
-            .spawn(move || {
-                while let Ok(h) = rx.recv() {
-                    let _ = h.join();
-                }
-            });
-        tx
-    });
-    if let Err(err) = tx.send(handle) {
-        let _ = err.0.join();
-    }
+    crate::reaper::retire_join(handle);
 }
 
 impl Drop for NativeAudio {
@@ -2144,17 +2215,16 @@ impl Drop for NativeAudio {
         {
             priority.cancel_and_wake();
         }
-        self.out = None;
+        let out = self.out.take();
+        let loaded = self.loaded.take();
+        if out.is_some() || loaded.is_some() {
+            crate::reaper::retire((out, loaded));
+        }
         if let Some(h) = self.hotswap_thread.take() {
             retire_decode_thread(h);
         }
-        self.loaded = None;
         if let Some(t) = self.thread.take() {
-            if self.streaming {
-                retire_decode_thread(t);
-            } else {
-                let _ = t.join();
-            }
+            retire_decode_thread(t);
         }
     }
 }
@@ -5319,6 +5389,142 @@ mod tests {
             old_weak.strong_count(),
             0,
             "background pyramid drop worker must reclaim displaced snapshot promptly"
+        );
+    }
+
+    #[test]
+    fn w16_9_streaming_decode_emits_audio_tracks_before_stream_open_and_block_decode() {
+        let Some((_dir, clip)) = make_two_track_test_mkv() else {
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let output_gen = Arc::new(AtomicU64::new(0));
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        let progress = DecodeProgress {
+            cancel: &cancel,
+            output_gen: &output_gen,
+            tx: &tx,
+            ctx: &ctx,
+            spatial_mode: SpatialMode::Off,
+            notifier: DataNotifier::new(),
+        };
+        let priority = Arc::new(PriorityDecode::new(Arc::clone(&cancel)));
+        let started = Instant::now();
+        decode_thread(
+            &clip,
+            -1,
+            None,
+            true,
+            Some(&priority),
+            CACHE_RAM_BYTES,
+            0,
+            &progress,
+        )
+        .expect("streaming decode_thread");
+
+        let mut msgs = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            msgs.push(msg);
+        }
+        let pos_tracks = msgs
+            .iter()
+            .position(|m| matches!(m, Msg::AudioTracks { .. }))
+            .expect("Msg::AudioTracks must be emitted");
+        let pos_loaded = msgs
+            .iter()
+            .position(|m| matches!(m, Msg::Loaded { .. }))
+            .expect("Msg::Loaded must be emitted");
+        assert!(
+            pos_tracks < pos_loaded,
+            "Msg::AudioTracks ({pos_tracks}) must arrive before Msg::Loaded ({pos_loaded}) and block decode"
+        );
+        // Should emit track list once (without waiting for 8-block decode).
+        let track_msg_count = msgs
+            .iter()
+            .filter(|m| matches!(m, Msg::AudioTracks { .. }))
+            .count();
+        assert_eq!(track_msg_count, 1);
+        match &msgs[pos_tracks] {
+            Msg::AudioTracks {
+                entries,
+                active_stream_index,
+            } => {
+                assert_eq!(entries.len(), 2);
+                assert!(active_stream_index.is_some());
+            }
+            _ => unreachable!(),
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn w16_10_dropping_native_audio_returns_nonblocking_via_reaper() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let output_gen = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let cancel_bg = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || {
+            while !cancel_bg.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Simulate slow FFmpeg/BestSource/WASAPI teardown after cancel.
+            std::thread::sleep(Duration::from_millis(180));
+            let _ = done_tx.send(());
+        });
+
+        let audio = NativeAudio {
+            tx,
+            rx,
+            cancel: Arc::clone(&cancel),
+            output_gen,
+            hotswap_thread: None,
+            streaming: false,
+            priority_handle: None,
+            thread: Some(worker),
+            loaded: None,
+            out: None,
+            channels: 1,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: None,
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            applied_spatial_version: 0,
+            ctx,
+            pending_play: None,
+            active_play_end: 0,
+            reported_duration_ms: 0,
+            fast_play_owner: 0,
+            output_init_done: false,
+            pending_error: None,
+            source_path: PathBuf::new(),
+            source_track: -1,
+        };
+
+        let drop_start = Instant::now();
+        drop(audio);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_millis(80),
+            "NativeAudio::drop must offload blocking join/teardown to reaper, took {drop_elapsed:?}"
+        );
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "hlouis-media-reaper must complete retired thread join"
         );
     }
 }

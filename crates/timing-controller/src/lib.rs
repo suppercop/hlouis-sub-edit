@@ -14,7 +14,10 @@ pub mod vad;
 
 use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
 use keyframes::{TimeType, Timecodes};
-pub use quick_timing::{QuickTimingConfig, QuickTimingResult, compute_quick_timing_next_speech};
+pub use quick_timing::{
+    QuickTimingConfig, QuickTimingResult, align_lines_to_consecutive_speech,
+    compute_quick_timing_next_speech,
+};
 pub use vad::{
     AsyncVadCache, SpeechSegment, VadConfig, detect_speech_segments, detect_speech_segments_i16,
     snap_next_speech_segment,

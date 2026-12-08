@@ -9,6 +9,7 @@ use ass_core::{AssEvent, AssStyle};
 use karaskel::{FuriganaEntry, KaraskelOutput, KaraskelSyllable, PreprocessedLine, ScriptMeta};
 use mlua::{HookTriggers, Lua, MultiValue, Table, Value, Variadic, VmState};
 
+use crate::lua_pattern::{KaraPatternRuntime, install_safe_string_patterns};
 use crate::{EngineConfig, KaraError, LineControl, RetimeMode, VideoContext, apply_retime_ctl};
 
 const RECALL_HELPERS_LUA: &str = r#"
@@ -1115,7 +1116,11 @@ fn materialize_all_lazy_globals(lua: &Lua, ctx: &LazyLoaderCtx) -> mlua::Result<
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState), KaraError> {
-    let lua = Lua::new();
+    let lua = Lua::new_with(
+        mlua::StdLib::TABLE | mlua::StdLib::STRING | mlua::StdLib::MATH,
+        mlua::LuaOptions::default(),
+    )
+    .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
     #[cfg(feature = "luajit")]
     let _ = lua.load("if jit then jit.off() end").exec();
     lua.set_memory_limit(config.memory_limit_bytes)
@@ -1134,11 +1139,19 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
         "collectgarbage",
         "newproxy",
         "coroutine",
+        "module",
+        "package",
     ] {
         let _ = globals.raw_set(forbidden, Value::Nil);
     }
     #[cfg(feature = "luajit")]
     let _ = globals.raw_set("jit", Value::Nil);
+
+    if let Ok(loaded) = lua.named_registry_value::<Table>("_LOADED") {
+        for k in ["io", "os", "debug", "coroutine", "package", "jit", "ffi"] {
+            let _ = loaded.raw_set(k, Value::Nil);
+        }
+    }
 
     if let Ok(pkg) = globals.raw_get::<Table>("package") {
         for field in [
@@ -1156,6 +1169,20 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
     }
 
     let flags = Rc::new(LazyFlags::default());
+    let cancelled = Rc::new(Cell::new(false));
+    let inst_counter = Arc::new(AtomicU64::new(0));
+    let aborted = Arc::new(AtomicBool::new(false));
+    let start_time = Instant::now();
+    let max_inst = config.max_instructions;
+    let timeout = config.timeout;
+    let pattern_rt = KaraPatternRuntime {
+        inst_counter: Arc::clone(&inst_counter),
+        aborted: Arc::clone(&aborted),
+        start_time,
+        max_inst,
+        timeout,
+        cancelled: Rc::clone(&cancelled),
+    };
 
     // Patch `math.random` in Rust (handles `< 1 => 0` and inverted `a > b` swaps) with zero Lua
     // parsing overhead, and attach lightweight lazy `__index` loaders to `math`/`string`/`table`.
@@ -1199,6 +1226,8 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
     }
 
     if let Ok(str_tbl) = globals.raw_get::<Table>("string") {
+        install_safe_string_patterns(&lua, &str_tbl, &pattern_rt)
+            .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
         let str_mt = lua
             .create_table_with_capacity(0, 1)
             .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
@@ -1227,12 +1256,6 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
         let _ = tbl_mt.raw_set("__index", tbl_idx);
         let _ = tbl_tbl.set_metatable(Some(tbl_mt));
     }
-
-    let inst_counter = Arc::new(AtomicU64::new(0));
-    let aborted = Arc::new(AtomicBool::new(false));
-    let start_time = Instant::now();
-    let max_inst = config.max_instructions;
-    let timeout = config.timeout;
 
     for fn_name in ["pcall", "xpcall"] {
         if let Ok(Value::Function(orig)) = globals.raw_get::<Value>(fn_name) {
@@ -1282,7 +1305,7 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<(Lua, SandboxState
         lua,
         SandboxState {
             logs: Rc::new(RefCell::new(Vec::new())),
-            cancelled: Rc::new(Cell::new(false)),
+            cancelled,
             video: config.video.clone(),
             font_bytes: if config.font_bytes.is_empty() {
                 static EMPTY_FONT_BYTES: std::sync::OnceLock<Arc<HashMap<String, Vec<u8>>>> =

@@ -10,6 +10,7 @@ mod fonts;
 mod gpu_preview;
 pub mod hdr_surface;
 pub mod monitor_hdr;
+mod reaper;
 mod video;
 pub mod video_player;
 

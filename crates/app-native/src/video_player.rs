@@ -8,6 +8,9 @@ use media::{
 };
 use render::{AssSubRenderer, DeinterlaceField, HdrOutputMode};
 use std::collections::VecDeque;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
@@ -59,7 +62,7 @@ pub enum PlayerCmd {
     },
     LoadAssMemory(String),
     ReplaceEventsRaw(String),
-    LoadAssScript(Box<ass_core::ScriptFile>, Option<(usize, String)>),
+    LoadAssScript(Arc<ass_core::ScriptFile>, Option<(usize, String)>),
     EditAssText(Option<(usize, String)>),
     AssSlotUpdated,
     LoadAssFile(PathBuf),
@@ -301,13 +304,14 @@ enum PendingAssEdit {
 
 enum PendingAssSnapshot {
     Memory(String),
-    Script(Box<ass_core::ScriptFile>, Option<(usize, String)>),
+    Script(Arc<ass_core::ScriptFile>, Option<(usize, String)>),
 }
 
 #[derive(Default)]
 struct PendingAssState {
     snapshot: Option<PendingAssSnapshot>,
     events_raw: Option<String>,
+    last_events_epoch: Option<u64>,
     trailing_edit: PendingAssEdit,
     notified: bool,
 }
@@ -339,7 +343,7 @@ impl VideoPlayerHandle {
         index_cache_max_mb: u64,
         ctx: egui::Context,
     ) -> anyhow::Result<Self> {
-        Self::spawn_inner(
+        Self::spawn_with_prefs(
             initial_ass,
             idle_preindex_siblings,
             index_cache_max_mb,
@@ -347,9 +351,12 @@ impl VideoPlayerHandle {
             false,
             false,
             PlaybackDrive::Worker,
+            0,
+            true,
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn spawn_inner(
         initial_ass: String,
         idle_preindex_siblings: bool,
@@ -358,6 +365,31 @@ impl VideoPlayerHandle {
         hardware: bool,
         instant_open: bool,
         playback_drive: PlaybackDrive,
+    ) -> anyhow::Result<Self> {
+        Self::spawn_with_prefs(
+            initial_ass,
+            idle_preindex_siblings,
+            index_cache_max_mb,
+            ctx,
+            hardware,
+            instant_open,
+            playback_drive,
+            0,
+            hardware,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub(crate) fn spawn_with_prefs(
+        initial_ass: String,
+        idle_preindex_siblings: bool,
+        index_cache_max_mb: u64,
+        ctx: egui::Context,
+        hardware: bool,
+        instant_open: bool,
+        playback_drive: PlaybackDrive,
+        worker_threads: u32,
+        hw_accel_d3d11va: bool,
     ) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
@@ -389,10 +421,12 @@ impl VideoPlayerHandle {
                     idle_preindex_siblings,
                     index_cache_max_mb,
                     &ctx,
-                    hardware,
+                    hardware && hw_accel_d3d11va,
                     instant_open,
                     playback_drive,
                     worker_activity,
+                    worker_threads,
+                    hw_accel_d3d11va,
                 );
             })
             .map_err(|err| anyhow::anyhow!("failed to spawn video worker thread: {err}"))?;
@@ -475,16 +509,68 @@ impl VideoPlayerHandle {
     /// Preserves any unconsumed full snapshot already waiting in the slot so header/style/font
     /// changes are applied first, followed by this events payload.
     pub fn queue_ass_events_raw(&self, events_text: String) -> Result<(), String> {
+        self.queue_ass_events_raw_inner(events_text, None)
+    }
+
+    /// Epoch-guarded events-only ASS update (`replace_events_raw`), preserving
+    /// `renderer_track_matches_script_header` and avoiding `[Fonts]` re-serialization.
+    pub fn queue_ass_events_raw_with_epoch(
+        &self,
+        events_raw: String,
+        epoch: u64,
+    ) -> Result<(), String> {
+        self.queue_ass_events_raw_inner(events_raw, Some(epoch))
+    }
+
+    fn queue_ass_events_raw_inner(
+        &self,
+        events_text: String,
+        epoch: Option<u64>,
+    ) -> Result<(), String> {
         let (should_notify, displaced) = {
             let mut guard = self
                 .pending_ass
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if let Some(ep) = epoch {
+                if guard.last_events_epoch.is_some_and(|last| ep <= last) {
+                    return Ok(());
+                }
+                guard.last_events_epoch = Some(ep);
+            }
             let old_events = guard.events_raw.replace(events_text);
             let old_edit = std::mem::take(&mut guard.trailing_edit);
             let notify = !guard.notified;
             guard.notified = true;
             (notify, (old_events, old_edit))
+        };
+        drop(displaced);
+        if should_notify {
+            self.send(PlayerCmd::AssSlotUpdated)?;
+        }
+        Ok(())
+    }
+
+    /// Queues an ASS script snapshot into the bounded latest-overwrite slot without deep-cloning
+    /// the script when callers already hold an [`Arc<ass_core::ScriptFile>`].
+    pub fn queue_ass_script_arc(
+        &self,
+        script: Arc<ass_core::ScriptFile>,
+        edit: Option<(usize, String)>,
+    ) -> Result<(), String> {
+        let (should_notify, displaced) = {
+            let mut guard = self
+                .pending_ass
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let old_snap = guard
+                .snapshot
+                .replace(PendingAssSnapshot::Script(script, edit));
+            let old_events = guard.events_raw.take();
+            let old_edit = std::mem::take(&mut guard.trailing_edit);
+            let notify = !guard.notified;
+            guard.notified = true;
+            (notify, (old_snap, old_events, old_edit))
         };
         drop(displaced);
         if should_notify {
@@ -500,26 +586,7 @@ impl VideoPlayerHandle {
         script: &ass_core::ScriptFile,
         edit: Option<(usize, String)>,
     ) -> Result<(), String> {
-        let boxed = Box::new(script.clone());
-        let (should_notify, displaced) = {
-            let mut guard = self
-                .pending_ass
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let old_snap = guard
-                .snapshot
-                .replace(PendingAssSnapshot::Script(boxed, edit));
-            let old_events = guard.events_raw.take();
-            let old_edit = std::mem::take(&mut guard.trailing_edit);
-            let notify = !guard.notified;
-            guard.notified = true;
-            (notify, (old_snap, old_events, old_edit))
-        };
-        drop(displaced);
-        if should_notify {
-            self.send(PlayerCmd::AssSlotUpdated)?;
-        }
-        Ok(())
+        self.queue_ass_script_arc(Arc::new(script.clone()), edit)
     }
 
     /// Queues a lightweight single-line ASS edit into the bounded latest-overwrite slot.
@@ -643,7 +710,7 @@ impl Drop for VideoPlayerHandle {
         self.cancel_indexing();
         let _ = self.cmd_tx.send(PlayerCmd::Shutdown);
         if let Some(handle) = self.join_handle.take() {
-            let _ = handle.join();
+            crate::reaper::retire_join(handle);
         }
     }
 }
@@ -771,6 +838,7 @@ struct WorkerState {
     audio_reported: bool,
     renderer: Option<AssSubRenderer>,
     renderer_track_matches_script_header: bool,
+    loaded_script_header_hash: Option<u64>,
     pending_renderer_rx: Option<mpsc::Receiver<Result<AssSubRenderer, String>>>,
     ass_script: AssContent,
     pending_ass: PendingAssSlot,
@@ -790,6 +858,8 @@ struct WorkerState {
     buffer_pool: Vec<Vec<u8>>,
     hardware: bool,
     hardware_failed: bool,
+    worker_threads: u32,
+    hw_accel_d3d11va: bool,
     hdr_mode: settings::HdrDisplayMode,
     deinterlace_mode: settings::DeinterlaceMode,
     display_rotation_deg: i32,
@@ -813,7 +883,7 @@ struct WorkerState {
 }
 
 enum AssContent {
-    Script(Box<ass_core::ScriptFile>, Option<(usize, String)>),
+    Script(Arc<ass_core::ScriptFile>, Option<(usize, String)>),
     Memory(String),
     File(PathBuf),
     WithEventsOverride {
@@ -932,7 +1002,7 @@ impl AssContent {
             return Ok(());
         }
         let script = self.parse_into_script()?;
-        *self = Self::Script(Box::new(script), edit);
+        *self = Self::Script(Arc::new(script), edit);
         Ok(())
     }
 }
@@ -996,6 +1066,7 @@ impl WorkerState {
             audio_reported: false,
             renderer: None,
             renderer_track_matches_script_header: false,
+            loaded_script_header_hash: None,
             pending_renderer_rx: None,
             ass_script: AssContent::Memory(initial_ass),
             pending_ass: Arc::new(Mutex::new(PendingAssState::default())),
@@ -1015,6 +1086,8 @@ impl WorkerState {
             buffer_pool: Vec::new(),
             hardware,
             hardware_failed: false,
+            worker_threads: 0,
+            hw_accel_d3d11va: true,
             hdr_mode: settings::HdrDisplayMode::Auto,
             deinterlace_mode: settings::DeinterlaceMode::Auto,
             display_rotation_deg: 0,
@@ -1266,6 +1339,7 @@ impl WorkerState {
                 let mut renderer = res?;
                 apply_ass_content(&mut renderer, &mut self.ass_script)?;
                 self.renderer_track_matches_script_header = true;
+                self.sync_loaded_header_hash();
                 self.renderer = Some(renderer);
                 Ok(true)
             }
@@ -1301,6 +1375,7 @@ impl WorkerState {
             apply_ass_content(&mut r, &mut self.ass_script)?;
             configure_renderer_geometry(&mut r, width, height, sar, rot_deg);
             self.renderer_track_matches_script_header = true;
+            self.sync_loaded_header_hash();
             self.renderer = Some(r);
         } else if let Some(r) = self.renderer.as_mut() {
             configure_renderer_geometry(r, width, height, sar, rot_deg);
@@ -1310,12 +1385,25 @@ impl WorkerState {
             .ok_or_else(|| "renderer unavailable".to_owned())
     }
 
+    fn sync_loaded_header_hash(&mut self) {
+        self.loaded_script_header_hash = match &self.ass_script {
+            AssContent::Script(script, _) => Some(script_static_header_hash(script)),
+            AssContent::WithEventsOverride { base, .. } => match &**base {
+                AssContent::Script(script, _) => Some(script_static_header_hash(script)),
+                _ => None,
+            },
+            AssContent::Memory(_) | AssContent::File(_) => None,
+        };
+    }
+
     fn reload_ass(&mut self) -> Result<(), String> {
         if let Some(r) = self.renderer.as_mut() {
             apply_ass_content(r, &mut self.ass_script)?;
             self.renderer_track_matches_script_header = true;
+            self.sync_loaded_header_hash();
         } else {
             self.renderer_track_matches_script_header = false;
+            self.loaded_script_header_hash = None;
         }
         Ok(())
     }
@@ -2093,6 +2181,119 @@ fn raw_ass_lines_have_events<'a>(
     false
 }
 
+struct HasherFmt<'a>(&'a mut DefaultHasher);
+
+impl std::fmt::Write for HasherFmt<'_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        s.hash(self.0);
+        Ok(())
+    }
+}
+
+/// Computes a fast fingerprint of all non-`[Events]` sections of `script` (`[Script Info]`,
+/// `[V4+ Styles]`, `[Fonts]`, `[Graphics]`, preamble, unknown sections) so script reloads
+/// whose static header matches can update `[Events]` in place without re-serializing `[Fonts]`.
+fn script_static_header_hash(script: &ass_core::ScriptFile) -> u64 {
+    use ass_core::{KeyValueEntry, Section, StyleEntry};
+
+    let mut hasher = DefaultHasher::new();
+    script.has_bom.hash(&mut hasher);
+    for section in &script.sections {
+        match section {
+            Section::Preamble(lines) => {
+                0u8.hash(&mut hasher);
+                lines.len().hash(&mut hasher);
+                for line in lines {
+                    line.hash(&mut hasher);
+                }
+            }
+            Section::ScriptInfo(kv) | Section::AegisubGarbage(kv) => {
+                let tag: u8 = if matches!(section, Section::ScriptInfo(_)) {
+                    1
+                } else {
+                    2
+                };
+                tag.hash(&mut hasher);
+                kv.header.hash(&mut hasher);
+                kv.entries.len().hash(&mut hasher);
+                for entry in &kv.entries {
+                    match entry {
+                        KeyValueEntry::KeyValue {
+                            key,
+                            separator,
+                            value,
+                        } => {
+                            0u8.hash(&mut hasher);
+                            key.hash(&mut hasher);
+                            separator.hash(&mut hasher);
+                            value.hash(&mut hasher);
+                        }
+                        KeyValueEntry::Comment(c) => {
+                            1u8.hash(&mut hasher);
+                            c.hash(&mut hasher);
+                        }
+                        KeyValueEntry::Blank => 2u8.hash(&mut hasher),
+                        KeyValueEntry::Raw(r) => {
+                            3u8.hash(&mut hasher);
+                            r.hash(&mut hasher);
+                        }
+                    }
+                }
+            }
+            Section::Styles(sec) => {
+                3u8.hash(&mut hasher);
+                sec.header.hash(&mut hasher);
+                sec.format.hash(&mut hasher);
+                sec.raw_format_line.hash(&mut hasher);
+                for entry in sec.pre_format_entries.iter().chain(sec.entries.iter()) {
+                    match entry {
+                        StyleEntry::Style(st) => {
+                            0u8.hash(&mut hasher);
+                            let _ = write!(HasherFmt(&mut hasher), "{st:?}");
+                        }
+                        StyleEntry::Comment(c) => {
+                            1u8.hash(&mut hasher);
+                            c.hash(&mut hasher);
+                        }
+                        StyleEntry::Blank => 2u8.hash(&mut hasher),
+                        StyleEntry::Raw(r) => {
+                            3u8.hash(&mut hasher);
+                            r.hash(&mut hasher);
+                        }
+                    }
+                }
+            }
+            Section::Events(_) => {}
+            Section::Fonts(raw) => {
+                4u8.hash(&mut hasher);
+                raw.header.hash(&mut hasher);
+                raw.lines.len().hash(&mut hasher);
+                for line in &raw.lines {
+                    line.hash(&mut hasher);
+                }
+            }
+            Section::Graphics(raw) => {
+                5u8.hash(&mut hasher);
+                raw.header.hash(&mut hasher);
+                raw.lines.len().hash(&mut hasher);
+                for line in &raw.lines {
+                    line.hash(&mut hasher);
+                }
+            }
+            Section::Unknown(raw) => {
+                6u8.hash(&mut hasher);
+                raw.header.hash(&mut hasher);
+                raw.lines.len().hash(&mut hasher);
+                for line in &raw.lines {
+                    line.hash(&mut hasher);
+                }
+            }
+        }
+    }
+    hasher.finish()
+}
+
 fn apply_ass_content(
     renderer: &mut AssSubRenderer,
     content: &mut AssContent,
@@ -2100,11 +2301,25 @@ fn apply_ass_content(
     let _trace = perf_metrics::frame_trace::span("worker.subtitle_load");
     match content {
         AssContent::Script(script, edit) => {
-            let text = serialize_preview_script(
-                script,
-                edit.as_ref().map(|(i, text)| (*i, text.as_str())),
-            );
-            renderer.load_ass_memory(&text).map_err(|e| e.to_string())
+            if let Some(mut_script) = Arc::get_mut(script) {
+                let text = serialize_preview_script(
+                    mut_script,
+                    edit.as_ref().map(|(i, text)| (*i, text.as_str())),
+                );
+                renderer.load_ass_memory(&text).map_err(|e| e.to_string())
+            } else {
+                let base_text = ass_core::serialize_ass(script);
+                renderer
+                    .load_ass_memory(&base_text)
+                    .map_err(|e| e.to_string())?;
+                if let Some((idx, txt)) = edit.as_ref() {
+                    let ev_only = serialize_preview_events_only(script, Some((*idx, txt.as_str())));
+                    renderer
+                        .replace_events_raw(&ev_only)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
         }
         AssContent::Memory(text) => {
             let source = if text.trim().is_empty() {
@@ -2429,7 +2644,7 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn worker_loop(
     cmd_rx: &mpsc::Receiver<PlayerCmd>,
     evt_tx: &mpsc::Sender<PlayerEvent>,
@@ -2446,6 +2661,8 @@ fn worker_loop(
     instant_open: bool,
     playback_drive: PlaybackDrive,
     activity: Arc<media::verify_scheduler::VerifyActivity>,
+    worker_threads: u32,
+    hw_accel_d3d11va: bool,
 ) {
     let mut state = WorkerState::new(
         initial_ass.to_owned(),
@@ -2456,6 +2673,8 @@ fn worker_loop(
         playback_drive,
         activity,
     );
+    state.worker_threads = worker_threads;
+    state.hw_accel_d3d11va = hw_accel_d3d11va;
     state.pending_ass = Arc::clone(pending_ass);
     state.frame_arrival = Some(Arc::clone(frame_arrival));
 
@@ -2871,8 +3090,10 @@ fn handle_open_video(
     state.sw_temporal_ring.clear();
     state.stop_preindex(evt_tx);
     state.current_video_path = None;
-    // Closing the previous file cancels its background index (HybridVideo::drop).
-    state.video = None;
+    // Closing the previous file retires heavy BestSource/FFmpeg teardown onto the reaper.
+    if let Some(prev_video) = state.video.take() {
+        crate::reaper::retire(prev_video);
+    }
     state.hardware_failed = false;
     state.audio_reported = false;
     state.buffer_pool.clear();
@@ -2887,6 +3108,7 @@ fn handle_open_video(
     }
     let bestsource = media::BestSourceOptions {
         track,
+        threads: i32::try_from(state.worker_threads).unwrap_or(i32::MAX),
         ..Default::default()
     };
     let opts = HybridOptions {
@@ -2896,6 +3118,7 @@ fn handle_open_video(
         instant_open: state.instant_open,
         index_audio: !state.instant_open,
         store: configured_store(state.index_cache_max_mb),
+        hw_accel_d3d11va: state.hw_accel_d3d11va,
         ..HybridOptions::default()
     };
     let mut last_report = Instant::now();
@@ -3030,6 +3253,7 @@ fn handle_open_video(
     if let Some(renderer) = prebuilt_renderer {
         state.renderer = Some(renderer);
         state.renderer_track_matches_script_header = true;
+        state.sync_loaded_header_hash();
     }
     if let Some(predecoded) = predecoded_first {
         finish_first_frame(state, predecoded, evt_tx, queued_frames, ctx);
@@ -3528,6 +3752,34 @@ fn reload_ass_content(
     queued_frames: &AtomicUsize,
     ctx: &egui::Context,
 ) {
+    if let AssContent::Script(ref script, ref edit) = content {
+        let header_hash = script_static_header_hash(script);
+        if state.renderer_track_matches_script_header
+            && state.loaded_script_header_hash == Some(header_hash)
+            && let Some(renderer) = state.renderer.as_mut()
+            && renderer.has_loaded_track()
+        {
+            let events_only =
+                serialize_preview_events_only(script, edit.as_ref().map(|(i, t)| (*i, t.as_str())));
+            state.ass_script = content;
+            if let Err(err) = renderer
+                .replace_events_raw(&events_only)
+                .map_err(|e| e.to_string())
+            {
+                let _ = evt_tx.send(PlayerEvent::AssError(err));
+            } else {
+                state.subtitle_redraw_pending = true;
+                if redraw_now {
+                    redraw_pending_subtitles(state, evt_tx, queued_frames, ctx);
+                }
+            }
+            ctx.request_repaint();
+            return;
+        }
+        state.loaded_script_header_hash = Some(header_hash);
+    } else {
+        state.loaded_script_header_hash = None;
+    }
     state.ass_script = content;
     state.renderer_track_matches_script_header = false;
     render_updated_subtitles(state, redraw_now, evt_tx, queued_frames, ctx);
@@ -4055,7 +4307,8 @@ mod tests {
             let AssContent::Script(script, Some((0, text))) = &mut state.ass_script else {
                 panic!("expected an editable snapshot: {:?}", rx.try_recv().err());
             };
-            assert!(serialize_preview_script(script, Some((0, text))).contains(",,Changed"));
+            let script_mut = Arc::get_mut(script).expect("unique test script");
+            assert!(serialize_preview_script(script_mut, Some((0, text))).contains(",,Changed"));
             assert!(ass_core::serialize_ass(script).contains(",,Original"));
         }
     }
@@ -4082,7 +4335,7 @@ mod tests {
 
     #[test]
     fn subtitle_coalescing_keeps_the_latest_snapshot_and_respects_seek_boundaries() {
-        let script = || Box::new(ass_core::parse_ass(&new_test_ass()).value);
+        let script = || Arc::new(ass_core::parse_ass(&new_test_ass()).value);
         let result = coalesce_commands(vec![
             PlayerCmd::LoadAssScript(script(), None),
             PlayerCmd::LoadAssScript(script(), Some((0, "second".into()))),
@@ -4325,7 +4578,7 @@ mod tests {
         let parsed = ass_core::parse_ass(&format!(
             "{header}Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0000,0000,0000,,ScriptLine\n"
         ));
-        let script = AssContent::Script(Box::new(parsed.value), None);
+        let script = AssContent::Script(Arc::new(parsed.value), None);
         assert!(!script.has_events_within(2_000));
         assert!(!script.has_events_at(0));
         assert!(script.has_events_at(4_500));
@@ -4578,7 +4831,7 @@ mod tests {
 
     #[test]
     fn interleaved_playback_timing_edits_coalesce_across_frame_requests() {
-        let script = || Box::new(ass_core::parse_ass(&new_test_ass()).value);
+        let script = || Arc::new(ass_core::parse_ass(&new_test_ass()).value);
         // Segment with interleaved playback RequestFrame + ASS snapshot/edits + RequestFrame
         // collapses to 1 ASS update (latest snapshot + latest edit) followed by 1 RequestFrame.
         let coalesced = coalesce_commands(vec![
@@ -4654,7 +4907,7 @@ mod tests {
         let handle_slot = Arc::clone(&state.pending_ass);
         {
             let mut guard = handle_slot.lock().unwrap();
-            guard.snapshot = Some(PendingAssSnapshot::Script(Box::new(script.clone()), None));
+            guard.snapshot = Some(PendingAssSnapshot::Script(Arc::new(script.clone()), None));
             guard.trailing_edit = PendingAssEdit::Edit(Some((0, "latest_line".to_owned())));
             guard.notified = true;
         }
@@ -5228,7 +5481,7 @@ mod tests {
         // 2. WorkerState loads full track once, then handles `ReplaceEventsRaw` and `EditAssText`
         //    via `replace_events_raw` without rebuilding `[Fonts]` or destroying `ASS_Track`.
         let mut state = test_state();
-        state.ass_script = AssContent::Script(Box::new(script.clone()), None);
+        state.ass_script = AssContent::Script(Arc::new(script.clone()), None);
         {
             let r = state.ensure_renderer(320, 180).expect("init renderer");
             assert!(r.has_loaded_track());
@@ -5337,5 +5590,75 @@ mod tests {
             )
             .expect("queue_ass_events_raw");
         drop(handle);
+    }
+
+    #[test]
+    fn opus4_events_only_playback_push_and_header_match_preserve_renderer_track() {
+        let script = Arc::new(ass_core::parse_ass(&format!(
+            "{}\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,LineA\n",
+            new_test_ass()
+        )).value);
+        let mut state = test_state();
+        state.ass_script = AssContent::Script(Arc::clone(&script), None);
+        {
+            let r = state.ensure_renderer(320, 180).expect("init renderer");
+            assert!(r.has_loaded_track());
+        }
+        let initial_hash = state
+            .loaded_script_header_hash
+            .expect("loaded_script_header_hash");
+        assert!(state.renderer_track_matches_script_header);
+
+        let (tx, rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let queued = AtomicUsize::new(0);
+
+        // Simulated Play after paused edit: reloading an Arc<ScriptFile> with identical static
+        // header updates `[Events]` via `replace_events_raw` WITHOUT clearing header match!
+        let mut edited_script = (*script).clone();
+        edited_script
+            .events_section_mut()
+            .expect("events")
+            .get_event_mut(0)
+            .expect("ev0")
+            .set_text("LineB");
+        reload_ass_content(
+            &mut state,
+            AssContent::Script(Arc::new(edited_script), None),
+            false,
+            &tx,
+            &queued,
+            &ctx,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(state.renderer_track_matches_script_header);
+        assert_eq!(state.loaded_script_header_hash, Some(initial_hash));
+
+        // Events-only playback slot push puts payload in `events_raw` (leaving `snapshot` `None`)
+        // and preserves `renderer_track_matches_script_header`.
+        let slot_handle =
+            VideoPlayerHandle::spawn(String::new(), false, 256, egui::Context::default())
+                .expect("spawn handle");
+        slot_handle
+            .queue_ass_events_raw_with_epoch(
+                "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,LineC\n".to_owned(),
+                10,
+            )
+            .expect("queue events epoch 10");
+        {
+            let guard = slot_handle.pending_ass.lock().unwrap();
+            assert!(guard.snapshot.is_none());
+            assert!(
+                guard
+                    .events_raw
+                    .as_deref()
+                    .is_some_and(|s| s.contains("LineC"))
+            );
+            assert_eq!(guard.last_events_epoch, Some(10));
+        }
+        // Dropping VideoPlayerHandle retires join_handle cleanly without blocking UI thread.
+        let drop_t0 = Instant::now();
+        drop(slot_handle);
+        assert!(drop_t0.elapsed() < Duration::from_millis(200));
     }
 }
