@@ -1,5 +1,5 @@
 HLouis Sans Regular (assets/fonts/HLouisSans-Regular.ttf) & HLouis Mono Regular (assets/fonts/HLouisMono-Regular.ttf)
-Generated reproducibly via scripts/build-hlouis-fonts.py under SIL Open Font License 1.1.
+Generated reproducibly via tools/build-hlouis-fonts.py under SIL Open Font License 1.1.
 
 Original Upstream Works & Copyright Notices (neither specifies any Reserved Font Name):
 - Inter Variable Font: Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
