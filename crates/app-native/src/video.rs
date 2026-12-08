@@ -1185,6 +1185,9 @@ impl VideoProvider for NativeVideo {
             self.playback_snapshot = false;
         }
     }
+    fn set_subtitles_events_raw_with_epoch(&mut self, events_text: String, epoch: u64) -> bool {
+        NativeVideo::set_subtitles_events_raw_with_epoch(self, events_text, epoch)
+    }
     fn set_playback_subtitles(
         &mut self,
         script: &ass_core::ScriptFile,

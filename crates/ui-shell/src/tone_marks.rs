@@ -56,7 +56,7 @@ impl AppShell {
                 "normalize tone marks"
             };
             if self.doc.commit(desc, cmd, CommitType::TEXT).is_ok() {
-                self.grid.sync_from_script(self.doc.script());
+                self.sync_grid_after_structural_edit();
             }
         }
         self.status_message = match count {

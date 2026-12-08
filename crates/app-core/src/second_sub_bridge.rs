@@ -69,8 +69,9 @@ pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
 }
 
 /// Synchronizes `file_menu.second_sub_dirty` and `second_sub_dirty_label` from `app.second_sub` (`#123`).
+/// Zero heap allocations in steady state (when dirty flag and filename label are unchanged).
 pub(crate) fn update_second_sub_dirty_menu_flags(app: &mut EditorApp) {
-    let dirty_label = app
+    let desired_label: Option<&str> = app
         .second_sub
         .as_ref()
         .filter(|sec| sec.has_unsaved_changes())
@@ -81,10 +82,11 @@ pub(crate) fn update_second_sub_dirty_menu_flags(app: &mut EditorApp) {
                 .and_then(std::ffi::OsStr::to_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("second_subtitle.ass")
-                .to_owned()
         });
-    app.shell.file_menu.second_sub_dirty = dirty_label.is_some();
-    app.shell.file_menu.second_sub_dirty_label = dirty_label;
+    app.shell.file_menu.second_sub_dirty = desired_label.is_some();
+    if app.shell.file_menu.second_sub_dirty_label.as_deref() != desired_label {
+        app.shell.file_menu.second_sub_dirty_label = desired_label.map(str::to_owned);
+    }
 }
 
 /// Restores remembered second-subtitle settings for `main_path` (if any exist on disk).
@@ -162,11 +164,12 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
         return;
     };
 
-    // Keep grid line filter and main-script classification synced (0 allocs when unchanged).
+    // Keep grid line filter and main-script classification synced in O(1) when rev unchanged.
     sec.set_active_line_filter(app.shell.grid.model.line_filter());
     app.shell
         .grid
         .ensure_line_class_fresh(app.shell.doc.script());
+    let main_non_text_rev = app.shell.doc.non_text_revision();
     let main_cls = app.shell.grid.model.line_class_index();
     if sec.second_class_index().is_some()
         && main_cls.len()
@@ -177,7 +180,7 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
                 .events_section()
                 .map_or(0, ass_core::EventsSection::event_count)
     {
-        sec.sync_main_classes_from(main_cls);
+        sec.sync_main_classes_if_changed(main_non_text_rev, main_cls.classes());
     }
 
     // Karaoke mode works ONLY on the main subtitle; force edit target to Main and hide markers.
@@ -199,7 +202,11 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
     if editable && !karaoke_on {
         sec.sync_index();
         let active_main = app.shell.doc.active_line();
-        let sync_key = (active_main, app.shell.doc.revision(), sec.doc.revision());
+        let sync_key = (
+            active_main,
+            app.shell.doc.non_text_revision(),
+            sec.doc.non_text_revision(),
+        );
         if app.second_sub_range_sync_key != Some(sync_key) {
             let matched_range = active_main.and_then(|row| {
                 let main_ev = app.shell.doc.script().events_section()?.get_event(row)?;
@@ -631,6 +638,7 @@ impl EditorApp {
             && let Some(ref sec) = self.second_sub
             && sec.edit_target == EditTarget::Second
         {
+            self.commit_pending_editbox_time_if_needed();
             if let Err(err) = self.shell.doc.flush_amend() {
                 self.notify_error(format!("Failed to flush pending main edit: {err}"));
             }
@@ -674,6 +682,11 @@ impl EditorApp {
             .second_sub
             .as_ref()
             .is_some_and(|sec| sec.edit_target != target);
+        if need_flush {
+            // Commit any uncommitted EditBox Frame/Time-mode timing edit to the OUTGOING document
+            // before switching `edit_target` and invalidating the EditBox cache (B02).
+            self.commit_pending_editbox_time_if_needed();
+        }
         if need_flush && let Err(err) = self.shell.doc.flush_amend() {
             errs.push(format!("Failed to flush pending main edit: {err}"));
         }
@@ -827,6 +840,7 @@ impl EditorApp {
 
     /// Saves the second subtitle to `dest` (Mode B only).
     pub fn save_second_subtitle_as(&mut self, dest: &Path) -> Result<(), AppError> {
+        self.commit_pending_editbox_time_if_needed();
         let Some(_save_guard) =
             autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
                 .map_err(|e| AppError::Autosave(e.to_string()))?
@@ -900,6 +914,9 @@ impl EditorApp {
     /// Closes the second subtitle; returns `false` and opens `second_sub_close_prompt_open` if
     /// it has unsaved changes in Mode B.
     pub fn request_close_second_subtitle(&mut self) -> bool {
+        if edit_target_is_second(self) {
+            self.commit_pending_editbox_time_if_needed();
+        }
         if self
             .second_sub
             .as_ref()

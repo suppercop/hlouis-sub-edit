@@ -616,6 +616,7 @@ impl EditorApp {
     /// Saves the active script to `dest` atomically via `autosave::write_atomic`.
     pub fn save_as(&mut self, dest: &Path) -> Result<(), AppError> {
         self.flush_pending_post_open();
+        self.commit_pending_editbox_time_if_needed();
         let dest_key = autosave::canonical_path_hash(dest);
         let Some(_save_guard) =
             autosave::SaveLockGuard::try_acquire(&self.autosave_cfg.autosave_dir, dest)
@@ -847,6 +848,16 @@ impl EditorApp {
         self.transport.frame_check_rx = None;
         self.shell.dialogs.frame_check.checking = false;
         self.shell.dialogs.open = None;
+        // Clear previous document's QuickFilter and LineFilter before any per-path restore hook (B32).
+        self.shell.grid.filter.clear();
+        self.shell.grid.model.clear_filter();
+        self.shell
+            .grid
+            .model
+            .set_line_filter(ui_grid::LineFilter::All);
+        if let Some(ref mut sec) = self.second_sub {
+            sec.set_active_line_filter(ui_grid::LineFilter::All);
+        }
     }
 
     fn handle_autosave_result(
@@ -1453,6 +1464,7 @@ impl EditorApp {
         if !self.close_confirmed && blocking_modal_open {
             return false;
         }
+        self.commit_pending_editbox_time_if_needed();
         let main_dirty = self.shell.doc.is_dirty();
         let second_dirty = self
             .second_sub
@@ -1494,15 +1506,70 @@ impl EditorApp {
         false
     }
 
-    /// Returns `true` if either the main script or an editable second subtitle has unsaved changes.
+    /// Returns `true` if either the main script or an editable second subtitle has unsaved changes
+    /// (including an uncommitted `EditBox` Frame-mode/Time-mode timing edit, B02).
     #[inline]
     #[must_use]
     pub fn has_unsaved_changes(&self) -> bool {
         self.shell.doc.is_dirty()
+            || self.shell.editbox.has_pending_time_edit()
             || self
                 .second_sub
                 .as_ref()
                 .is_some_and(second_sub::SecondSubController::has_unsaved_changes)
+    }
+
+    /// Commits any pending uncommitted `EditBox` timing edit (`Start`/`End`/`Duration`) to the
+    /// currently targeted document (Second Sub when Mode B + `EditTarget::Second`, else Main)
+    /// and synchronizes Grid, Audio, and Stage-1 provenance (`B02`).
+    pub(crate) fn commit_pending_editbox_time_if_needed(&mut self) -> bool {
+        if !self.shell.editbox.has_pending_time_edit() {
+            return false;
+        }
+        let tc = self
+            .shell
+            .playback
+            .as_ref()
+            .map(|pb| pb.timecodes().clone());
+        if second_sub_bridge::edit_target_is_second(self)
+            && let Some(ref mut sec) = self.second_sub
+        {
+            let committed = self
+                .shell
+                .editbox
+                .commit_pending_time_field(&mut sec.doc, tc.as_ref());
+            let _ = self.shell.editbox.last_committed_time_edit.take();
+            if committed {
+                sec.sync_index();
+                self.second_sub_range_sync_key = None;
+                second_sub_bridge::update_second_sub_dirty_menu_flags(self);
+                if second_sub_bridge::video_target_is_second(self) {
+                    self.transport.invalidate();
+                }
+            }
+            return committed;
+        }
+        let committed = self
+            .shell
+            .editbox
+            .commit_pending_time_field(&mut self.shell.doc, tc.as_ref());
+        if committed {
+            self.shell.sync_after_editbox_timing_change();
+            self.shell
+                .grid
+                .sync_times_from_script(self.shell.doc.script());
+            let _ = self.record_editbox_time_edit();
+        }
+        committed
+    }
+
+    /// Aborts any active video visual-tool / tracker drag session so Undo, Redo, or external
+    /// document mutations cannot later commit stale pre-undo baselines on mouse release (`B16`).
+    pub(crate) fn cancel_active_visual_drag(&mut self) {
+        if self.visual_drag.is_active() || self.shell.video.overlay.is_dragging() {
+            self.visual_drag.cancel_active_drag();
+            self.shell.video.cancel_active_drag();
+        }
     }
 
     fn complete_pending_second_sub_action(&mut self) {
@@ -1817,6 +1884,7 @@ impl EditorApp {
 
     /// Re-synchronizes grid, edit box, and style manager lists from `shell.doc`.
     pub fn sync_ui_from_doc(&mut self) {
+        self.cancel_active_visual_drag();
         self.pending_post_open = None;
         self.last_audio_inactive_line = None;
         self.shell.karaoke = None;
@@ -1837,12 +1905,12 @@ impl EditorApp {
             self.shell.grid.model.set_folds(Vec::new());
         }
         if self.shell.grid.filter.is_active() {
-            self.shell.grid.apply_quick_filter(self.shell.doc.script());
+            self.shell.grid.apply_quick_filter_with_text_override(
+                self.shell.doc.script(),
+                self.shell.doc.amended_text_line(),
+            );
         }
-        self.shell
-            .grid
-            .model
-            .set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
+        self.shell.prune_and_sync_selection_to_visible();
         self.shell.editbox.invalidate_cache();
         let styles: Vec<String> = self
             .shell
@@ -1908,6 +1976,13 @@ impl EditorApp {
         self.shell
             .grid
             .sync_times_from_script(self.shell.doc.script());
+        if self.shell.grid.filter.overlaps_only && self.shell.grid.filter.is_active() {
+            self.shell.grid.apply_quick_filter_with_text_override(
+                self.shell.doc.script(),
+                self.shell.doc.amended_text_line(),
+            );
+        }
+        self.shell.sync_diverged_grid_selection_to_doc();
         self.shell.editbox.invalidate_cache();
         self.sync_audio_selection_from_active_line();
     }
@@ -1996,6 +2071,9 @@ impl EditorApp {
             let folds = ass_core::extract_folds(self.shell.doc.script());
             self.shell.grid.model.set_folds(folds);
         }
+        if self.shell.sync_diverged_grid_selection_to_doc() {
+            self.sync_audio_selection_from_active_line();
+        }
         self.shell.editbox.invalidate_cache();
     }
 
@@ -2020,6 +2098,7 @@ impl EditorApp {
             let folds = ass_core::extract_folds(self.shell.doc.script());
             self.shell.grid.model.set_folds(folds);
         }
+        self.shell.sync_diverged_grid_selection_to_doc();
         self.shell.editbox.invalidate_cache();
         self.sync_audio_selection_from_active_line();
     }
@@ -2049,6 +2128,7 @@ impl EditorApp {
             return Ok(());
         }
         if cmd_id != "edit/undo" && cmd_id != "edit/redo" {
+            self.commit_pending_editbox_time_if_needed();
             let _ = self.shell.doc.flush_amend();
             if let Some(ref mut sec) = self.second_sub {
                 let _ = sec.doc.flush_amend();
@@ -2067,6 +2147,7 @@ impl EditorApp {
                 }
             }
             "edit/undo" => {
+                self.cancel_active_visual_drag();
                 if second_sub_bridge::edit_target_is_second(self)
                     && let Some(ref mut sec) = self.second_sub
                 {
@@ -2092,6 +2173,7 @@ impl EditorApp {
                 }
             }
             "edit/redo" => {
+                self.cancel_active_visual_drag();
                 if second_sub_bridge::edit_target_is_second(self)
                     && let Some(ref mut sec) = self.second_sub
                 {
@@ -2136,10 +2218,7 @@ impl EditorApp {
                 self.shell
                     .doc
                     .set_selection(Some(target_idx), &[target_idx]);
-                self.shell
-                    .grid
-                    .model
-                    .set_selection(Some(target_idx), &[target_idx]);
+                self.shell.prune_and_sync_selection_to_visible();
                 self.shell.grid.scroll_to_active();
                 self.shell.editbox.request_focus = true;
             }
@@ -2197,10 +2276,7 @@ impl EditorApp {
                 };
                 self.commit_and_sync("insert after", cmd, CommitType::ORDER)?;
                 self.shell.doc.set_selection(Some(new_idx), &[new_idx]);
-                self.shell
-                    .grid
-                    .model
-                    .set_selection(Some(new_idx), &[new_idx]);
+                self.shell.prune_and_sync_selection_to_visible();
                 self.shell.grid.scroll_to_active();
                 self.shell.editbox.request_focus = true;
             }
@@ -2227,7 +2303,7 @@ impl EditorApp {
                             .collect();
                         let new_active = new_sel.first().copied();
                         self.shell.doc.set_selection(new_active, &new_sel);
-                        self.shell.grid.model.set_selection(new_active, &new_sel);
+                        self.shell.prune_and_sync_selection_to_visible();
                         self.shell.grid.scroll_to_active();
                     }
                 }
@@ -2283,11 +2359,8 @@ impl EditorApp {
                         let new_sel: Vec<usize> = (first_new..end_new).collect();
                         self.shell
                             .doc
-                            .set_selection_presorted(Some(first_new), new_sel.clone());
-                        self.shell
-                            .grid
-                            .model
-                            .set_selection(Some(first_new), &new_sel);
+                            .set_selection_presorted(Some(first_new), new_sel);
+                        self.shell.prune_and_sync_selection_to_visible();
                         self.shell.editbox.invalidate_cache();
                         self.sync_audio_selection_from_active_line();
                     }
@@ -2374,7 +2447,7 @@ impl EditorApp {
                     let shifted: Vec<usize> = sel.iter().map(|&i| i.saturating_sub(1)).collect();
                     let act = self.shell.doc.active_line().map(|i| i.saturating_sub(1));
                     self.shell.doc.set_selection(act, &shifted);
-                    self.shell.grid.model.set_selection(act, &shifted);
+                    self.shell.prune_and_sync_selection_to_visible();
                 }
             }
             "grid/move/down" => {
@@ -2399,7 +2472,7 @@ impl EditorApp {
                         .active_line()
                         .map(|i| i.saturating_add(1).min(max_idx));
                     self.shell.doc.set_selection(act, &shifted);
-                    self.shell.grid.model.set_selection(act, &shifted);
+                    self.shell.prune_and_sync_selection_to_visible();
                 }
             }
             "edit/line/join/concatenate" => {
@@ -2416,7 +2489,7 @@ impl EditorApp {
                 self.commit_and_sync("join lines", cmd, CommitType::ORDER)?;
                 if let Some(f) = first {
                     self.shell.doc.set_selection(Some(f), &[f]);
-                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                    self.shell.prune_and_sync_selection_to_visible();
                 }
                 self.sync_audio_selection_from_active_line();
             }
@@ -2428,7 +2501,7 @@ impl EditorApp {
                 self.commit_and_sync("join lines (keep first)", cmd, CommitType::ORDER)?;
                 if let Some(f) = first {
                     self.shell.doc.set_selection(Some(f), &[f]);
-                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                    self.shell.prune_and_sync_selection_to_visible();
                 }
                 self.sync_audio_selection_from_active_line();
             }
@@ -2440,7 +2513,7 @@ impl EditorApp {
                 self.commit_and_sync("join lines (as karaoke)", cmd, CommitType::ORDER)?;
                 if let Some(f) = first {
                     self.shell.doc.set_selection(Some(f), &[f]);
-                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                    self.shell.prune_and_sync_selection_to_visible();
                 }
                 self.sync_audio_selection_from_active_line();
             }
@@ -2571,14 +2644,26 @@ impl EditorApp {
             }
             "hlouis/select_by_style" => {
                 let rep = quick_select_by_style(self.shell.doc.script(), active, false);
-                if !rep.selection.is_empty() {
-                    self.shell
-                        .doc
-                        .set_selection(rep.active_line, &rep.selection);
+                let filtered_sel: Vec<usize> =
+                    if let Some(vis) = self.shell.grid.model.visible_slice() {
+                        rep.selection
+                            .iter()
+                            .copied()
+                            .filter(|r| vis.binary_search(r).is_ok())
+                            .collect()
+                    } else {
+                        rep.selection
+                    };
+                if !filtered_sel.is_empty() {
+                    let next_active = rep
+                        .active_line
+                        .filter(|a| filtered_sel.binary_search(a).is_ok())
+                        .or_else(|| filtered_sel.first().copied());
+                    self.shell.doc.set_selection(next_active, &filtered_sel);
                     self.shell
                         .grid
                         .model
-                        .set_selection(rep.active_line, &rep.selection);
+                        .set_selection(next_active, &filtered_sel);
                 }
                 self.shell.status_message = rep.message_en;
             }
@@ -2824,8 +2909,11 @@ impl EditorApp {
                     .and_then(|s| s.get_event(active))
                 {
                     let start_ms = i64::from(ev.start().as_cs()) * 10;
-                    if let Some(pb) = self.shell.playback.as_mut() {
+                    if let Some(ms) = self.shell.playback.as_mut().map(|pb| {
                         pb.seek_line_start(start_ms);
+                        pb.current_time_ms()
+                    }) {
+                        self.shell.set_video_marker_for_current_frame(ms);
                     }
                 }
             }
@@ -2839,8 +2927,11 @@ impl EditorApp {
                     .and_then(|s| s.get_event(active))
                 {
                     let end_ms = i64::from(ev.end().as_cs()) * 10;
-                    if let Some(pb) = self.shell.playback.as_mut() {
+                    if let Some(ms) = self.shell.playback.as_mut().map(|pb| {
                         pb.seek_line_end(end_ms);
+                        pb.current_time_ms()
+                    }) {
+                        self.shell.set_video_marker_for_current_frame(ms);
                     }
                 }
             }
@@ -3079,9 +3170,9 @@ impl EditorApp {
         {
             self.notify_error(format!("Failed to persist fold state: {err}"));
         }
-        if let Some(act) = self.shell.grid.model.active_row()
-            && let Err(err) = self.shell.doc.try_set_selection(Some(act), &[act])
-        {
+        let sel = self.shell.grid.model.selected_indices();
+        let act = self.shell.grid.model.active_row();
+        if let Err(err) = self.shell.doc.try_set_selection(act, &sel) {
             self.notify_error(format!("Failed to update selection: {err}"));
         }
     }
@@ -3176,10 +3267,8 @@ impl EditorApp {
             }
         }
         if new_active.is_some() || !new_sel.is_empty() {
-            self.shell
-                .doc
-                .set_selection_presorted(new_active, new_sel.clone());
-            self.shell.grid.model.set_selection(new_active, &new_sel);
+            self.shell.doc.set_selection_presorted(new_active, new_sel);
+            self.shell.prune_and_sync_selection_to_visible();
             self.shell.editbox.invalidate_cache();
             self.sync_audio_selection_from_active_line();
         }
@@ -3294,12 +3383,19 @@ impl EditorApp {
         Ok(count)
     }
 
-    /// Runs `ass_tools::select_lines` and updates active selection.
+    /// Runs `ass_tools::select_lines` and updates active selection (respecting active filters/folds, B31).
     pub fn apply_select_lines(&mut self, opts: SelectLinesOptions<'_>) -> Result<usize, AppError> {
         let cur: BTreeSet<usize> = self.shell.doc.selection().iter().copied().collect();
         let matched = select_lines(self.shell.doc.script(), &cur, opts)
             .map_err(|e| AppError::Edit(e.to_string()))?;
-        let vec_sel: Vec<usize> = matched.into_iter().collect();
+        let vec_sel: Vec<usize> = if let Some(vis) = self.shell.grid.model.visible_slice() {
+            matched
+                .into_iter()
+                .filter(|r| vis.binary_search(r).is_ok())
+                .collect()
+        } else {
+            matched.into_iter().collect()
+        };
         let active = vec_sel.first().copied();
         self.shell.doc.set_selection(active, &vec_sel);
         self.shell.grid.model.set_selection(active, &vec_sel);
@@ -3819,7 +3915,7 @@ impl EditorApp {
     }
 
     /// Renders one complete application frame into `ui` and processes drag-and-drop + prompts.
-    /// Canonical display title (`"HLouisSub Beta 15"`) derived from the single app name/version constants.
+    /// Canonical display title (`"HLouisSub Beta 15b"`) derived from the single app name/version constants.
     #[must_use]
     pub fn app_display_title() -> String {
         format!(

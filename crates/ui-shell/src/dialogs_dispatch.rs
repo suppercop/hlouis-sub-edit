@@ -116,14 +116,7 @@ impl AppShell {
                     );
                     self.record_dialog_error(msg);
                 } else {
-                    let prev_active = self.doc.active_line();
-                    let prev_sel = self.doc.selection().to_vec();
-                    self.grid.sync_from_script(self.doc.script());
-                    self.grid
-                        .model
-                        .set_folds(ass_core::extract_folds(self.doc.script()));
-                    self.grid.model.set_selection(prev_active, &prev_sel);
-                    self.editbox.invalidate_cache();
+                    self.sync_grid_after_structural_edit();
                     self.second_sub_ui.styles_need_second_sync = true;
                     self.sync_script_style_names();
                     self.pending_error = None;
@@ -177,14 +170,7 @@ impl AppShell {
                     );
                     self.record_dialog_error(msg);
                 } else {
-                    let prev_active = self.doc.active_line();
-                    let prev_sel = self.doc.selection().to_vec();
-                    self.grid.sync_from_script(self.doc.script());
-                    self.grid
-                        .model
-                        .set_folds(ass_core::extract_folds(self.doc.script()));
-                    self.grid.model.set_selection(prev_active, &prev_sel);
-                    self.editbox.invalidate_cache();
+                    self.sync_grid_after_structural_edit();
                     self.second_sub_ui.styles_need_second_sync = true;
                     self.sync_script_style_names();
                     self.pending_error = None;
@@ -513,8 +499,7 @@ impl AppShell {
                 self.record_dialog_error(msg);
                 return;
             }
-            self.grid.sync_from_script(self.doc.script());
-            self.editbox.invalidate_cache();
+            self.sync_grid_after_structural_edit();
             self.dialogs.template_diags = lint_script(self.doc.script());
             self.pending_error = None;
             let lines_str = fixed.fixed_lines.to_string();
@@ -570,8 +555,7 @@ impl AppShell {
                 self.record_dialog_error(msg);
                 return;
             }
-            self.grid.sync_from_script(self.doc.script());
-            self.editbox.invalidate_cache();
+            self.sync_grid_after_structural_edit();
         }
         self.pending_error = None;
         self.status_message = if self.catalog.locale() == Locale::Vi {
@@ -637,8 +621,7 @@ impl AppShell {
                             document::CommitType::TEXT,
                         )
                     {
-                        self.grid.sync_from_script(self.doc.script());
-                        self.editbox.invalidate_cache();
+                        self.sync_grid_after_structural_edit();
                     }
                     self.dialogs.open = None;
                 }

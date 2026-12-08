@@ -362,7 +362,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(!shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 15"
+        "Demons' Crest - 05.ass - HLouisSub Beta 15b"
     );
 
     // Indexing progress belongs on viewports, never inside the window title.
@@ -371,7 +371,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     shell.audio_indexing_progress = Some("Decoding audio 75%".to_owned());
     assert_eq!(
         shell.window_title(),
-        "Demons' Crest - 05.ass - HLouisSub Beta 15"
+        "Demons' Crest - 05.ass - HLouisSub Beta 15b"
     );
 
     shell
@@ -381,7 +381,7 @@ fn shell_window_title_reflects_script_name_and_dirty_state() {
     assert!(shell.doc.is_dirty());
     assert_eq!(
         shell.window_title(),
-        "*Demons' Crest - 05.ass - HLouisSub Beta 15"
+        "*Demons' Crest - 05.ass - HLouisSub Beta 15b"
     );
 }
 
@@ -4096,7 +4096,12 @@ fn w14_ui_shell_hotkeys_grid_priority_popup_and_filter_isolation() {
     )
     .textures_delta
     .clear();
-    assert_eq!(shell.doc.selection(), &[0]);
+    assert!(
+        shell
+            .pending_commands
+            .contains(&"subtitle/select/all".to_owned()),
+        "Grid focus must dispatch subtitle/select/all to app-core when hosted_by_app_core is true (B01)"
+    );
     assert!(
         !shell
             .pending_commands

@@ -566,6 +566,7 @@ pub fn save_subtitle_any_format_for(
     is_second: bool,
     microdvd_fps: Option<f64>,
 ) -> Result<(), AppError> {
+    app.commit_pending_editbox_time_if_needed();
     let fmt = SubtitleFormat::from_path(dest).unwrap_or(SubtitleFormat::Ass);
     if is_second
         && fmt == SubtitleFormat::Ass

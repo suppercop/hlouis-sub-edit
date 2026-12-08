@@ -173,6 +173,7 @@ pub struct AppShell {
     pub dialogue_timing: DialogueTimingController,
     dialogue_timing_sync_key: Option<(usize, u64)>,
     last_video_marker_key: Option<(u32, u64)>,
+    last_video_marker_pb_key: Option<(u32, u64)>,
     pub snap_index: SnapIndex,
     snap_index_key: Option<(u64, u64, usize, bool)>,
     snap_index_epoch: u64,
@@ -442,6 +443,7 @@ impl AppShell {
             dialogue_timing: DialogueTimingController::new(TimingControllerConfig::default(), 0),
             dialogue_timing_sync_key: None,
             last_video_marker_key: None,
+            last_video_marker_pb_key: None,
             snap_index: SnapIndex::default(),
             snap_index_key: None,
             snap_index_epoch: 0,
@@ -696,7 +698,7 @@ impl AppShell {
 
     /// Immediately mirrors an `EditBox` non-text timing change onto audio selection, dialogue
     /// timing controller, video overlay timing, and audio viewport scroll (`#17`).
-    pub(crate) fn sync_after_editbox_timing_change(&mut self) {
+    pub fn sync_after_editbox_timing_change(&mut self) {
         self.cached_active_timing = None;
         self.dialogue_timing_sync_key = None;
         let edited_end_only = self
@@ -994,7 +996,7 @@ impl AppShell {
     /// Application display name (single source of truth for window title).
     pub const APP_NAME: &'static str = "HLouisSub";
     /// Application version label (single source of truth for window title).
-    pub const APP_VERSION_LABEL: &'static str = "Beta 15";
+    pub const APP_VERSION_LABEL: &'static str = "Beta 15b";
     /// Legacy alias kept in sync with [`Self::APP_VERSION_LABEL`].
     pub const APP_VERSION: &'static str = Self::APP_VERSION_LABEL;
 
@@ -1010,7 +1012,10 @@ impl AppShell {
         use std::fmt::Write as _;
 
         out.clear();
-        if self.doc.is_dirty() || self.file_menu.second_sub_dirty {
+        if self.doc.is_dirty()
+            || self.file_menu.second_sub_dirty
+            || self.editbox.has_pending_time_edit()
+        {
             out.push('*');
         }
         let _ = write!(
@@ -1022,7 +1027,7 @@ impl AppShell {
         );
     }
 
-    /// Returns the window title (`"<script name> - HLouisSub Beta 15"`, prefixed with `"*"` when
+    /// Returns the window title (`"<script name> - HLouisSub Beta 15b"`, prefixed with `"*"` when
     /// modified). Indexing progress is rendered in the media viewports rather than the title bar.
     #[must_use]
     pub fn window_title(&self) -> String {
@@ -1066,6 +1071,9 @@ impl AppShell {
     }
 
     fn refresh_hlouis_clean_preview_if_needed(&mut self) -> bool {
+        if self.doc.amended_text_line().is_some() {
+            let _ = self.doc.flush_amend();
+        }
         let key = (
             self.doc.commit_id(),
             self.selection_fingerprint(),
@@ -1175,14 +1183,44 @@ impl AppShell {
         self.loaded_video_frames = frame_count;
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.last_video_marker_key = None;
+        self.last_video_marker_pb_key = None;
         self.playback = Some(PlaybackController::new(
             timecodes,
             frame_count,
             keyframes,
             PlaybackConfig::default(),
         ));
+        self.sync_video_marker_if_frame_changed();
         self.video = VideoPanelState::new(width, height);
         self.video_split = VideoSplit::Auto;
+    }
+
+    /// Keeps Audio's cyan `video_marker_ms` aligned with the paused video frame whenever playback
+    /// moves to a different frame or a new video/timecode epoch attaches, while preserving
+    /// explicit sub-frame `JumpToMode::Time` markers until the video frame changes.
+    pub fn sync_video_marker_if_frame_changed(&mut self) -> bool {
+        let Some(pb) = self.playback.as_ref() else {
+            return false;
+        };
+        let key = (pb.current_frame(), self.snap_index_epoch);
+        if self.last_video_marker_pb_key != Some(key) || self.audio.video_marker_ms.is_none() {
+            self.last_video_marker_pb_key = Some(key);
+            let ms = pb.current_time_ms();
+            let changed = self.audio.video_marker_ms != Some(ms);
+            self.audio.video_marker_ms = Some(ms);
+            return changed;
+        }
+        false
+    }
+
+    /// Sets Audio's cyan `video_marker_ms` anchored to the current playback frame so subsequent
+    /// paused ticks preserve explicit sub-frame `JumpToMode::Time` seeks until the frame moves.
+    pub fn set_video_marker_for_current_frame(&mut self, marker_ms: i64) {
+        self.audio.video_marker_ms = Some(marker_ms);
+        self.last_video_marker_pb_key = self
+            .playback
+            .as_ref()
+            .map(|pb| (pb.current_frame(), self.snap_index_epoch));
     }
 
     /// Sets the stream's sample aspect ratio (anamorphic video is displayed at `DAR = w/h * SAR`).
@@ -1199,6 +1237,7 @@ impl AppShell {
         self.loaded_video_frames = 0;
         self.snap_index_epoch = self.snap_index_epoch.wrapping_add(1);
         self.last_video_marker_key = None;
+        self.last_video_marker_pb_key = None;
         self.dialogue_timing.clear_video_marker();
         self.playback = None;
         self.video = VideoPanelState::new(0, 0);
@@ -1605,10 +1644,7 @@ impl AppShell {
             }
             "edit/undo" => {
                 if let Ok(Some(desc)) = self.doc.undo() {
-                    self.grid.sync_from_script(self.doc.script());
-                    self.grid
-                        .model
-                        .set_selection(self.doc.active_line(), self.doc.selection());
+                    self.sync_grid_after_structural_edit();
                     self.sync_audio_selection_on_undo_redo();
                     self.status_message =
                         self.format_catalog("status-undo", &[("desc", &desc)], || {
@@ -1618,10 +1654,7 @@ impl AppShell {
             }
             "edit/redo" => {
                 if let Ok(Some(desc)) = self.doc.redo() {
-                    self.grid.sync_from_script(self.doc.script());
-                    self.grid
-                        .model
-                        .set_selection(self.doc.active_line(), self.doc.selection());
+                    self.sync_grid_after_structural_edit();
                     self.sync_audio_selection_on_undo_redo();
                     self.status_message =
                         self.format_catalog("status-redo", &[("desc", &desc)], || {
@@ -2379,30 +2412,64 @@ impl AppShell {
                 }
             }
             "subtitle/select/all" => {
-                self.grid.model.select_all();
-                self.doc.select_all_rows();
-            }
-            "hlouis/select_by_style" => {
-                let active = self.doc.active_line().unwrap_or(0);
-                let report = quick_select_by_style(self.doc.script(), active, false);
-                if !report.selection.is_empty() {
-                    self.doc
-                        .set_selection(report.active_line, &report.selection);
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else if let Some(vis) = self.grid.model.visible_slice() {
+                    let all = vis.to_vec();
+                    let active = self
+                        .doc
+                        .active_line()
+                        .filter(|a| all.binary_search(a).is_ok())
+                        .or_else(|| all.first().copied());
+                    self.doc.set_selection(active, &all);
                     self.grid
                         .model
-                        .set_selection(report.active_line, &report.selection);
-                }
-                self.status_message = if self.catalog.locale() == Locale::Vi {
-                    report.message_vi
+                        .set_selection(self.doc.active_line(), self.doc.selection());
                 } else {
-                    report.message_en
-                };
+                    self.doc.select_all_rows();
+                    self.grid
+                        .model
+                        .set_selection(self.doc.active_line(), self.doc.selection());
+                }
+            }
+            "hlouis/select_by_style" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    let active = self.doc.active_line().unwrap_or(0);
+                    let report = quick_select_by_style(self.doc.script(), active, false);
+                    let filtered_sel: Vec<usize> =
+                        if let Some(vis) = self.grid.model.visible_slice() {
+                            report
+                                .selection
+                                .iter()
+                                .copied()
+                                .filter(|r| vis.binary_search(r).is_ok())
+                                .collect()
+                        } else {
+                            report.selection
+                        };
+                    if !filtered_sel.is_empty() {
+                        let next_active = report
+                            .active_line
+                            .filter(|a| filtered_sel.binary_search(a).is_ok())
+                            .or_else(|| filtered_sel.first().copied());
+                        self.doc.set_selection(next_active, &filtered_sel);
+                        self.grid.model.set_selection(next_active, &filtered_sel);
+                    }
+                    self.status_message = if self.catalog.locale() == Locale::Vi {
+                        report.message_vi
+                    } else {
+                        report.message_en
+                    };
+                }
             }
             "hlouis/select_by_style_dialog" => {
                 self.dialogs.hlouis_styles = build_style_counts(self.doc.script());
                 self.dialogs.open = Some(ActiveDialog::HlouisSelectByStyle);
             }
             "hlouis/clean_whitespace" => {
+                let _ = self.doc.flush_amend();
                 self.hlouis_clean_preview_key = None;
                 self.refresh_hlouis_clean_preview_if_needed();
                 self.dialogs.open = Some(ActiveDialog::HlouisCleanWhitespace);
@@ -2734,14 +2801,21 @@ impl AppShell {
             }
         }
 
-        // Advance playback tick ONLY if playing (repaint discipline: never continuous when idle!).
+        // Advance playback tick ONLY if playing (repaint discipline: never continuous when idle!),
+        // and keep Audio's cyan `video_marker_ms` line synced whenever the paused frame changes.
+        let mut played_tick = false;
         if let Some(ref mut pb) = self.playback
             && pb.is_playing()
         {
             let mut decode_q = [0u32; 4];
             let dec = pb.tick(clock, &mut decode_q);
             self.audio.video_marker_ms = Some(dec.current_time_ms);
+            self.last_video_marker_pb_key = Some((dec.current_frame, self.snap_index_epoch));
             ui.ctx().request_repaint();
+            played_tick = true;
+        }
+        if !played_tick {
+            self.sync_video_marker_if_frame_changed();
         }
 
         // Sync active line start/end to video panel AND dialogue timing controller in one lookup
@@ -2758,9 +2832,9 @@ impl AppShell {
                     self.video.active_line_start_ms = start_ms;
                     self.video.active_line_end_ms = end_ms;
                 }
-                _ => {
+                prev_cached => {
                     let cache_miss = !matches!(
-                        self.cached_active_timing,
+                        prev_cached,
                         Some((rev, idx, _, _)) if rev == non_text_rev && idx == active
                     );
                     if cache_miss {
@@ -2774,11 +2848,20 @@ impl AppShell {
                     {
                         let start_ms = i64::from(ev.start().as_cs()) * 10;
                         let end_ms = i64::from(ev.end().as_cs()) * 10;
+                        let same_line_same_times = matches!(
+                            prev_cached,
+                            Some((_, prev_idx, prev_s, prev_e))
+                                if prev_idx == active && prev_s == start_ms && prev_e == end_ms
+                        ) && self
+                            .dialogue_timing_sync_key
+                            .is_some_and(|(k_idx, _)| k_idx == active);
                         self.video.active_line_start_ms = start_ms;
                         self.video.active_line_end_ms = end_ms;
                         self.cached_active_timing = Some((non_text_rev, active, start_ms, end_ms));
                         if need_timing_sync {
-                            self.dialogue_timing.select_line(active, ev);
+                            if !same_line_same_times {
+                                self.dialogue_timing.select_line(active, ev);
+                            }
                             self.dialogue_timing_sync_key = Some(timing_key);
                         }
                     } else {
@@ -3046,10 +3129,12 @@ impl AppShell {
                             child.ctx().request_repaint();
                         }
                         self.on_video_panel_action(act, clock);
-                        if let Some(pb) = self.playback.as_mut()
-                            && pb.commit_scrub(clock).is_some()
-                        {
-                            self.audio.video_marker_ms = Some(pb.current_time_ms());
+                        let committed_ms = self
+                            .playback
+                            .as_mut()
+                            .and_then(|pb| pb.commit_scrub(clock).map(|_| pb.current_time_ms()));
+                        if let Some(ms) = committed_ms {
+                            self.set_video_marker_for_current_frame(ms);
                             child.ctx().request_repaint();
                         }
                     } else {
@@ -3124,8 +3209,9 @@ impl AppShell {
                         self.audio.spectrum_cutoff_hz =
                             self.settings.audio.spectrum_cutoff.max(0) as f32;
 
-                        if let (Some(pb), Some(tc)) =
-                            (self.playback.as_ref(), self.loaded_timecodes.as_ref())
+                        self.sync_video_marker_if_frame_changed();
+                        if let Some(pb) = self.playback.as_ref()
+                            && let Some(tc) = self.loaded_timecodes.as_ref()
                         {
                             let vkey = (pb.current_frame(), self.snap_index_epoch);
                             if self.last_video_marker_key != Some(vkey) {
@@ -3176,7 +3262,7 @@ impl AppShell {
                             &mut child,
                             self.doc.script(),
                             self.doc.active_line(),
-                            self.doc.commit_id(),
+                            self.doc.non_text_revision(),
                             sec,
                             &mut self.second_sub_ui.panel_state,
                             &pal,
@@ -3204,8 +3290,6 @@ impl AppShell {
                     self.editbox.bar_row_height = self.grid.row_height;
                     if edit_second {
                         let prev_active_sec = second_sub.as_ref().and_then(|s| s.doc.active_line());
-                        let prev_sec_non_text_rev =
-                            second_sub.as_ref().map(|s| s.doc.non_text_revision());
                         if let Some(ref mut sec) = second_sub
                             && show_edit_box(
                                 &mut child,
@@ -3240,12 +3324,9 @@ impl AppShell {
                                 }
                             }
                             self.file_menu.second_sub_dirty = sec.has_unsaved_changes();
-                            if prev_sec_non_text_rev != Some(sec.doc.non_text_revision()) {
-                                let edited_end_only = self
-                                    .editbox
-                                    .last_committed_time_edit
-                                    .take()
-                                    .is_some_and(|(_, cs, ce)| !cs && ce);
+                            if let Some((_, cs, ce)) = self.editbox.last_committed_time_edit.take()
+                            {
+                                let edited_end_only = !cs && ce;
                                 if let Some(active_sec) = sec.doc.active_line()
                                     && let Some(ev) = sec
                                         .doc
@@ -3268,7 +3349,6 @@ impl AppShell {
                         self.editbox.commit_advance_requested = false;
                     } else {
                         let prev_active_main = self.doc.active_line();
-                        let prev_main_non_text_rev = self.doc.non_text_revision();
                         if show_edit_box(
                             &mut child,
                             &mut self.doc,
@@ -3294,20 +3374,27 @@ impl AppShell {
                                         .effective_event_text(prev)
                                         .unwrap_or_else(|| ev.text());
                                     self.grid.sync_row_text_only(prev, ev, txt);
+                                    if let Some(ref mut sec) = second_sub
+                                        && let Some(cls) =
+                                            self.grid.model.line_class_index().class_of(prev)
+                                    {
+                                        sec.update_main_row_class(prev, cls);
+                                    }
                                 }
                             } else if self.doc.selection().len() > 64 {
                                 let _ = self.editbox.pending_dirty_time_commit_idx.take();
                                 self.grid.sync_from_script(self.doc.script());
+                                self.grid
+                                    .model
+                                    .set_folds(ass_core::extract_folds(self.doc.script()));
                                 if let Some(ref mut sec) = second_sub {
                                     self.grid.ensure_line_class_fresh(self.doc.script());
                                     sec.sync_main_classes_from(self.grid.model.line_class_index());
                                 }
+                                self.prune_and_sync_selection_to_visible();
                                 if cur_active_main != prev_active_main
                                     || self.editbox.commit_advance_requested
                                 {
-                                    self.grid
-                                        .model
-                                        .set_selection(cur_active_main, self.doc.selection());
                                     self.grid.scroll_to_active();
                                 }
                             } else {
@@ -3360,8 +3447,18 @@ impl AppShell {
                                     self.grid.scroll_to_active();
                                 }
                             }
-                            if self.doc.non_text_revision() != prev_main_non_text_rev {
+                            if self.grid.filter.is_active() {
+                                self.grid.apply_quick_filter_with_text_override(
+                                    self.doc.script(),
+                                    self.doc.amended_text_line(),
+                                );
+                            }
+                            self.sync_diverged_grid_selection_to_doc();
+                            if self.editbox.last_committed_time_edit.is_some() {
                                 self.sync_after_editbox_timing_change();
+                                if !self.hosted_by_app_core {
+                                    self.editbox.last_committed_time_edit = None;
+                                }
                                 child.ctx().request_repaint();
                             }
                             self.editbox.commit_advance_requested = false;
@@ -3602,10 +3699,11 @@ impl AppShell {
                                         ui.ctx().request_repaint();
                                     }
                                     self.on_video_panel_action(act, clock);
-                                    if let Some(pb) = self.playback.as_mut()
-                                        && pb.commit_scrub(clock).is_some()
-                                    {
-                                        self.audio.video_marker_ms = Some(pb.current_time_ms());
+                                    let committed_ms = self.playback.as_mut().and_then(|pb| {
+                                        pb.commit_scrub(clock).map(|_| pb.current_time_ms())
+                                    });
+                                    if let Some(ms) = committed_ms {
+                                        self.set_video_marker_for_current_frame(ms);
                                         ui.ctx().request_repaint();
                                     }
                                 } else {
@@ -3704,10 +3802,11 @@ impl AppShell {
                                             ui.ctx().request_repaint();
                                         }
                                         self.on_video_panel_action(act, clock);
-                                        if let Some(pb) = self.playback.as_mut()
-                                            && pb.commit_scrub(clock).is_some()
-                                        {
-                                            self.audio.video_marker_ms = Some(pb.current_time_ms());
+                                        let committed_ms = self.playback.as_mut().and_then(|pb| {
+                                            pb.commit_scrub(clock).map(|_| pb.current_time_ms())
+                                        });
+                                        if let Some(ms) = committed_ms {
+                                            self.set_video_marker_for_current_frame(ms);
                                             scrub_committed = true;
                                         }
                                     } else {
@@ -4021,6 +4120,13 @@ impl AppShell {
                                 .push("file/fonts_collector/cancel".to_owned());
                         }
                     }
+                    ActiveDialog::MkvImport => {
+                        self.mkv_dialog
+                            .cancel_flag
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.mkv_dialog.in_progress = false;
+                        self.pending_commands.push("mkv/cancel_reading".to_owned());
+                    }
                     ActiveDialog::MotionTracker => {
                         if self.dialogs.motion_tracker.tracking_active {
                             self.dialogs.motion_tracker.tracking_active = false;
@@ -4311,6 +4417,14 @@ impl AppShell {
                         }
                         self.dialogs.open = None;
                     }
+                    ActiveDialog::MkvImport => {
+                        self.mkv_dialog
+                            .cancel_flag
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.mkv_dialog.in_progress = false;
+                        self.pending_commands.push("mkv/cancel_reading".to_owned());
+                        self.dialogs.open = None;
+                    }
                     ActiveDialog::MotionTracker => {
                         if self.dialogs.motion_tracker.tracking_active {
                             self.dialogs.motion_tracker.tracking_active = false;
@@ -4450,6 +4564,11 @@ impl AppShell {
                 self.dialogs.open = None;
             }
             MkvImportAction::Close => {
+                self.mkv_dialog
+                    .cancel_flag
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.mkv_dialog.in_progress = false;
+                self.pending_commands.push("mkv/cancel_reading".to_owned());
                 self.dialogs.open = None;
             }
             MkvImportAction::RequestPreview(track_num) => {
@@ -4457,6 +4576,10 @@ impl AppShell {
                 self.pending_commands.push("mkv/request_preview".to_owned());
             }
             MkvImportAction::CancelReading => {
+                self.mkv_dialog
+                    .cancel_flag
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.mkv_dialog.in_progress = false;
                 self.pending_commands.push("mkv/cancel_reading".to_owned());
             }
             MkvImportAction::None => {}
@@ -4849,14 +4972,88 @@ impl AppShell {
         }
     }
 
-    fn sync_grid_after_structural_edit(&mut self) {
+    /// Synchronizes `grid.model`'s active row and selection back to `doc` when a filter/line-class
+    /// update moved Grid selection off hidden rows (zero allocations when already aligned, B13/B38).
+    pub fn sync_diverged_grid_selection_to_doc(&mut self) -> bool {
+        let selection_diverged = self.grid.model.active_row() != self.doc.active_line()
+            || self.grid.model.selected_count() != self.doc.selection().len()
+            || self
+                .doc
+                .selection()
+                .iter()
+                .any(|&r| !self.grid.model.is_selected(r));
+        if selection_diverged {
+            let grid_active = self.grid.model.active_row();
+            let grid_sel = self.grid.model.selected_indices();
+            self.doc.set_selection(grid_active, &grid_sel);
+            self.editbox.invalidate_cache();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Intersects `doc`'s selection/active line with `grid.model.visible_slice()` when a filter
+    /// or fold hides rows, keeping `doc` and `grid.model` identically aligned on visible rows.
+    pub fn prune_and_sync_selection_to_visible(&mut self) {
+        let prev_active = self.doc.active_line();
+        let prev_sel = self.doc.selection();
+        if let Some(vis) = self.grid.model.visible_slice() {
+            let mut kept: Vec<usize> = prev_sel
+                .iter()
+                .copied()
+                .filter(|r| vis.binary_search(r).is_ok())
+                .collect();
+            kept.sort_unstable();
+            kept.dedup();
+            let next_active = prev_active
+                .filter(|a| vis.binary_search(a).is_ok())
+                .or_else(|| kept.first().copied())
+                .or_else(|| {
+                    if vis.is_empty() {
+                        None
+                    } else if let Some(prev_a) = prev_active {
+                        let pos = vis.partition_point(|&r| r < prev_a);
+                        if pos == 0 {
+                            Some(vis[0])
+                        } else if pos >= vis.len() {
+                            Some(vis[vis.len() - 1])
+                        } else {
+                            let p = vis[pos - 1];
+                            let n = vis[pos];
+                            Some(if prev_a - p <= n - prev_a { p } else { n })
+                        }
+                    } else {
+                        Some(vis[0])
+                    }
+                });
+            if let Some(a) = next_active
+                && kept.binary_search(&a).is_err()
+            {
+                kept.push(a);
+                kept.sort_unstable();
+            }
+            if next_active != prev_active || kept.as_slice() != prev_sel {
+                self.doc.set_selection(next_active, &kept);
+            }
+        }
+        self.grid
+            .model
+            .set_selection(self.doc.active_line(), self.doc.selection());
+    }
+
+    pub(crate) fn sync_grid_after_structural_edit(&mut self) {
         self.grid.sync_from_script(self.doc.script());
         self.grid
             .model
             .set_folds(ass_core::extract_folds(self.doc.script()));
-        self.grid
-            .model
-            .set_selection(self.doc.active_line(), self.doc.selection());
+        if self.grid.filter.is_active() {
+            self.grid.apply_quick_filter_with_text_override(
+                self.doc.script(),
+                self.doc.amended_text_line(),
+            );
+        }
+        self.prune_and_sync_selection_to_visible();
         self.editbox.invalidate_cache();
     }
 
