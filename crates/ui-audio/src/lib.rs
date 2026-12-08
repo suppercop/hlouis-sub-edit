@@ -938,7 +938,9 @@ impl AudioPanelState {
             lut,
             cutoff_hz: self.spectrum_cutoff_hz,
             calibrate: self.needs_spectrum_calibration || self.texture.is_none(),
-            coarse_first: self.texture.is_none() && key.width_px > 600,
+            coarse_first: self.texture.is_none()
+                && self.indexing_progress.is_some()
+                && key.width_px > 600,
         };
         self.spectrum_worker.request(job, ui.ctx());
     }

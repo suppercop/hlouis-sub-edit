@@ -2,9 +2,9 @@ use super::{
     ColorImage, ColorLut, RealtimeSpectrumRenderer, SpectrumViewportSpec, TextureCacheKey,
     TilePcmReader,
 };
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 const COARSE_FIRST_MIN_W: usize = 600;
 const COARSE_FIRST_STRIDE: usize = 4;
@@ -40,7 +40,9 @@ pub(super) struct SpectrumWorker {
     connection: Option<Connection>,
     pending: bool,
     revision: u64,
+    min_valid_revision: u64,
     latest_revision: Arc<AtomicU64>,
+    publish_lock: Arc<Mutex<u64>>,
     requested_key: Option<TextureCacheKey>,
     displayed: Option<TextureCacheKey>,
     failed: bool,
@@ -50,6 +52,13 @@ impl SpectrumWorker {
     pub fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.latest_revision.store(self.revision, Ordering::Release);
+        self.min_valid_revision = self.revision;
+        if let Ok(mut rev_guard) = self.publish_lock.lock() {
+            *rev_guard = self.revision;
+            if let Some(conn) = &self.connection {
+                while conn.rx.try_recv().is_ok() {}
+            }
+        }
         self.pending = false;
         self.requested_key = None;
     }
@@ -83,6 +92,10 @@ impl SpectrumWorker {
     /// even if the viewport has scrolled slightly in the meantime so the UI can slide the
     /// rendered texture smoothly instead of flashing blank.
     pub fn poll_latest(&mut self) -> Option<SpectrumResult> {
+        // Serialize against the worker's send+repaint section so any result observed here
+        // has already finished invoking `ctx.request_repaint()`, preventing races where a
+        // repaint fires after the consumer already drained the result (B39).
+        let _publish_guard = self.publish_lock.lock().ok();
         let rx = &self.connection.as_ref()?.rx;
         let mut latest: Option<WorkerOutput> = None;
         loop {
@@ -94,7 +107,10 @@ impl SpectrumWorker {
                             self.requested_key = None;
                         }
                     }
-                    latest = Some(item);
+                    let delta = item.0.wrapping_sub(self.min_valid_revision);
+                    if delta > 0 && delta < (1u64 << 63) {
+                        latest = Some(item);
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -134,9 +150,18 @@ impl SpectrumWorker {
             let (results, rx) = mpsc::channel();
             let worker_ctx = ctx.clone();
             let latest_revision = Arc::clone(&self.latest_revision);
+            let publish_lock = Arc::clone(&self.publish_lock);
             if std::thread::Builder::new()
                 .name("hlouis-spectrum-viewport".into())
-                .spawn(move || run(&jobs, &results, &worker_ctx, &latest_revision))
+                .spawn(move || {
+                    run(
+                        &jobs,
+                        &results,
+                        &worker_ctx,
+                        &latest_revision,
+                        &publish_lock,
+                    );
+                })
                 .is_err()
             {
                 self.failed = true;
@@ -147,6 +172,9 @@ impl SpectrumWorker {
         }
         self.revision = self.revision.wrapping_add(1);
         self.latest_revision.store(self.revision, Ordering::Release);
+        if let Ok(mut rev_guard) = self.publish_lock.lock() {
+            *rev_guard = self.revision;
+        }
         let key = job.key;
         self.pending = self
             .connection
@@ -216,6 +244,7 @@ fn run(
     results: &Sender<WorkerOutput>,
     ctx: &egui::Context,
     latest_revision: &AtomicU64,
+    publish_lock: &Mutex<u64>,
 ) {
     let mut renderer = RealtimeSpectrumRenderer::new(512);
     let mut pixels = Vec::new();
@@ -254,16 +283,20 @@ fn run(
             if let Some(coarse_img) =
                 render_spec(&mut renderer, coarse_spec, &job, &mut pixels, &mut pcm)
             {
-                if latest_revision.load(Ordering::Acquire) != revision {
-                    continue;
-                }
-                if results
-                    .send((revision, job.key, coarse_img, false))
-                    .is_err()
-                {
+                if let Ok(rev_guard) = publish_lock.lock() {
+                    if *rev_guard != revision {
+                        continue;
+                    }
+                    if results
+                        .send((revision, job.key, coarse_img, false))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    ctx.request_repaint();
+                } else {
                     return;
                 }
-                ctx.request_repaint();
             }
             // If a newer job already arrived (e.g. more decoded audio or scroll), skip the stale
             // full-res pass and service the latest request immediately.
@@ -282,13 +315,17 @@ fn run(
         let Some(image) = render_spec(&mut renderer, spec, &job, &mut pixels, &mut pcm) else {
             continue;
         };
-        if latest_revision.load(Ordering::Acquire) != revision {
-            continue;
-        }
-        if results.send((revision, job.key, image, true)).is_err() {
+        if let Ok(rev_guard) = publish_lock.lock() {
+            if *rev_guard != revision {
+                continue;
+            }
+            if results.send((revision, job.key, image, true)).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        } else {
             return;
         }
-        ctx.request_repaint();
     }
 }
 
@@ -688,5 +725,94 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         assert!(worker.poll_latest().is_none());
         assert_eq!(repaints.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn poll_latest_always_observes_completed_repaint_and_invalidate_drains_queued_results() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fast_reader: TilePcmReader = Arc::new(|_, count, out| {
+            out.clear();
+            out.resize(count, 0);
+        });
+        let spec = SpectrumViewportSpec {
+            width_px: 16,
+            height_px: 16,
+            start_ms: 0,
+            end_ms: 1_000,
+            sample_rate: 48_000,
+            v_zoom: 1.0,
+            freq_scale: SpectrumFreqScale::Linear,
+        };
+        for iter in 0..20 {
+            let ctx = egui::Context::default();
+            let repaints = Arc::new(AtomicUsize::new(0));
+            let repaints_cb = Arc::clone(&repaints);
+            ctx.set_request_repaint_callback(move |_info| {
+                // Brief yield inside repaint callback to expose any unlocked send-before-repaint race.
+                std::thread::yield_now();
+                repaints_cb.fetch_add(1, Ordering::SeqCst);
+            });
+            let mut worker = SpectrumWorker::default();
+            let mut key = dummy_key(16, 16, 48_000);
+            key.start_ms = i64::from(iter) * 100;
+            worker.request(
+                Job {
+                    key,
+                    spec,
+                    reader: Arc::clone(&fast_reader),
+                    lut: dummy_lut(),
+                    cutoff_hz: 0.0,
+                    calibrate: false,
+                    coarse_first: false,
+                },
+                &ctx,
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut got = false;
+            while Instant::now() < deadline {
+                if let Some(res) = worker.poll_latest() {
+                    assert_eq!(res.key, key);
+                    assert_eq!(
+                        repaints.load(Ordering::SeqCst),
+                        1,
+                        "repaint callback must have completed before poll_latest returns (iter {iter})"
+                    );
+                    got = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(got, "worker must deliver result on iter {iter}");
+        }
+
+        // Queue a result without polling, wait until it arrives, then invalidate: poll_latest must be None.
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let repaints_cb = Arc::clone(&repaints);
+        ctx.set_request_repaint_callback(move |_info| {
+            repaints_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        let mut worker = SpectrumWorker::default();
+        let mut key_drop = dummy_key(16, 16, 48_000);
+        key_drop.start_ms = 9_900;
+        worker.request(
+            Job {
+                key: key_drop,
+                spec,
+                reader: fast_reader,
+                lut: dummy_lut(),
+                cutoff_hz: 0.0,
+                calibrate: false,
+                coarse_first: false,
+            },
+            &ctx,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while repaints.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        worker.invalidate();
+        assert!(worker.poll_latest().is_none());
     }
 }

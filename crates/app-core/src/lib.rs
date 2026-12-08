@@ -3942,6 +3942,7 @@ impl EditorApp {
             self.flush_pending_post_open();
         }
         self.media_pre_show(clock);
+        self.sync_audio_pre_show();
         self.sync_audio_snap_and_spans();
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
         if !self.spell_sync.wakeup_registered {

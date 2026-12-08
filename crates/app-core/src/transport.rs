@@ -2515,6 +2515,38 @@ impl EditorApp {
         pending_seek_present
     }
 
+    /// Synchronizes `audio.active_selection` and viewport scroll BEFORE `shell.show(...)` whenever
+    /// the active line changed externally/programmatically since the previous frame (once the
+    /// audio pane width has been laid out), preventing a 1-frame stale audio render and wasted
+    /// background spectrum job (`B40`).
+    pub(crate) fn sync_audio_pre_show(&mut self) {
+        if self.shell.last_pane_rects.audio.is_none() {
+            return;
+        }
+        let playing = self
+            .shell
+            .playback
+            .as_ref()
+            .is_some_and(playback::PlaybackController::is_playing);
+        let active_idx = self.shell.doc.active_line();
+        let active_sid = active_idx.and_then(|idx| {
+            self.shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(idx))
+                .map(ass_core::AssEvent::stable_id)
+        });
+        if (active_idx != self.transport.last_active_line
+            || active_sid != self.transport.last_active_line_id)
+            && let Some(f) =
+                self.sync_audio_on_active_or_editbox_change(active_idx, active_sid, None, playing)
+        {
+            self.video.seek_and_present_frame(f);
+            self.transport.requested_frame = Some(f);
+        }
+    }
+
     pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         self.note_verify_activity(ctx, clock);
         let editbox_time_edited = self.record_editbox_time_edit();
@@ -2559,12 +2591,19 @@ impl EditorApp {
                 .and_then(|s| s.get_event(idx))
                 .map(ass_core::AssEvent::stable_id)
         });
+        let prev_audio_sel = self.shell.audio.active_selection;
+        let prev_audio_scroll_bits = self.shell.audio.viewport.scroll_ms.to_bits();
         let pending_seek_present = self.sync_audio_on_active_or_editbox_change(
             active_idx,
             active_sid,
             editbox_time_edited,
             playing,
         );
+        if self.shell.audio.active_selection != prev_audio_sel
+            || self.shell.audio.viewport.scroll_ms.to_bits() != prev_audio_scroll_bits
+        {
+            ctx.request_repaint();
+        }
 
         // Push subtitle updates BEFORE `set_playing`, `seek_and_present_frame`, or frame requests
         // so the renderer always composites the latest script onto the requested frame.
