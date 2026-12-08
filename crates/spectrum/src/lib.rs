@@ -33,9 +33,9 @@ pub const TILE_WIDTH: usize = 256;
 
 /// Derivation scale (gain) used by the editor. Speech recorded at a normal level (around
 /// -25 dBFS RMS) is barely lit at scale `1.0` (about 10% of the speech band), which paints a
-/// dim strip at the bottom of the view; `16.0` lifts quiet speech and music into the visible
-/// range while loud peaks still saturate to the hot end of the colour map.
-pub const DEFAULT_DERIVATION_SCALE: f32 = 16.0;
+/// dim strip at the bottom of the view; `20.0` lifts quiet speech and formants into bright cyan
+/// while silence remains at index `0` (`(0, 0, 0)`) and peaks still saturate crisply.
+pub const DEFAULT_DERIVATION_SCALE: f32 = 20.0;
 
 /// Aegisub-compatible spectrum quality presets (`src/audio_renderer_spectrum.cpp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,9 +81,10 @@ impl SpectrumQuality {
 }
 
 /// Colour schemes matching Aegisub 3.5.1 (`src/audio_colorscheme.cpp`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SpectrumColorScheme {
-    /// Aegisub "Icy Blue" gradient (deep navy -> cyan -> white hot).
+    /// Aegisub "Icy Blue" gradient (pitch-black silence -> cobalt -> bright cyan -> aqua-mint -> white hot).
+    #[default]
     IcyBlue,
     /// Aegisub classic "Green" gradient (black -> forest green -> bright yellow-green -> white).
     Green,
@@ -119,12 +120,16 @@ impl ColorLut {
                 SpectrumColorScheme::Perceptual => perceptual_color(t, palette),
             };
             normal[i] = c;
-            let sel_mix = if scheme == SpectrumColorScheme::Perceptual {
-                0.22
+            selected[i] = if scheme == SpectrumColorScheme::IcyBlue {
+                icy_blue_selected_color(t)
             } else {
-                0.35
+                let sel_mix = if scheme == SpectrumColorScheme::Perceptual {
+                    0.22
+                } else {
+                    0.35
+                };
+                lerp_rgba(c, palette.audio_selection, sel_mix)
             };
-            selected[i] = lerp_rgba(c, palette.audio_selection, sel_mix);
         }
         Self { normal, selected }
     }
@@ -143,15 +148,30 @@ fn sample_color_stops(stops: &[(f32, Rgba8)], t: f32) -> Rgba8 {
     stops[stops.len() - 1].1
 }
 
-/// Aegisub 3.5.1 "Icy Blue" spectrum ramp: true black silence, deep indigo ambient floor,
-/// rich cobalt-blue formants, bright cyan harmonics, and crisp white peaks.
+/// High-contrast Aegisub "Icy Blue" spectrum ramp: pitch-black silence, midnight navy ambient
+/// floor, rich cobalt formants, bright electric cyan speech harmonics, luminous aqua-mint, and
+/// crisp white peaks.
 fn icy_blue_color(t: f32) -> Rgba8 {
     const STOPS: [(f32, Rgba8); 6] = [
         (0.00, Rgba8::rgb(0, 0, 0)),
-        (0.18, Rgba8::rgb(6, 8, 36)),
-        (0.42, Rgba8::rgb(14, 42, 156)),
-        (0.68, Rgba8::rgb(42, 156, 224)),
-        (0.88, Rgba8::rgb(164, 228, 248)),
+        (0.14, Rgba8::rgb(4, 8, 40)),
+        (0.36, Rgba8::rgb(18, 66, 200)),
+        (0.62, Rgba8::rgb(44, 212, 255)),
+        (0.84, Rgba8::rgb(168, 255, 240)),
+        (1.00, Rgba8::rgb(255, 255, 255)),
+    ];
+    sample_color_stops(&STOPS, t)
+}
+
+/// Dedicated vivid Aegisub "Icy Blue" selection ramp: deep purple silence transitioning cleanly
+/// through indigo-cobalt into bright electric cyan and white peaks (no muddy grey washout).
+fn icy_blue_selected_color(t: f32) -> Rgba8 {
+    const STOPS: [(f32, Rgba8); 6] = [
+        (0.00, Rgba8::rgb(44, 30, 96)),
+        (0.16, Rgba8::rgb(52, 38, 118)),
+        (0.40, Rgba8::rgb(48, 86, 202)),
+        (0.66, Rgba8::rgb(68, 224, 255)),
+        (0.86, Rgba8::rgb(188, 255, 255)),
         (1.00, Rgba8::rgb(255, 255, 255)),
     ];
     sample_color_stops(&STOPS, t)
@@ -924,7 +944,7 @@ impl RealtimeSpectrumRenderer {
             cutoff_hz: 0.0,
             gamma_lut: std::array::from_fn(|i| {
                 let lin = i as f32 / 1023.0;
-                (lin.powf(1.05) * 255.0).clamp(0.0, 255.0) as u8
+                (lin.powf(0.92) * 255.0).clamp(0.0, 255.0) as u8
             }),
         }
     }
@@ -1343,6 +1363,14 @@ mod tests {
         let pal = theme::palette(ThemeSpec::Dark);
         let lut_icy = ColorLut::build(SpectrumColorScheme::IcyBlue, &pal);
         let lut_green = ColorLut::build(SpectrumColorScheme::Green, &pal);
+        assert_eq!(lut_icy.normal[0], Rgba8::rgb(0, 0, 0));
+        assert_eq!(lut_icy.normal[255], Rgba8::rgb(255, 255, 255));
+        assert_eq!(lut_icy.selected[0], Rgba8::rgb(44, 30, 96));
+        assert!(
+            lut_icy.selected[168].b >= 220 && lut_icy.selected[168].g >= 180,
+            "selected mid-energy must stay vivid cyan, got {:?}",
+            lut_icy.selected[168]
+        );
         assert_ne!(lut_icy.normal[180], lut_green.normal[180]);
 
         let mut rgba = vec![0u8; 256 * 64 * 4];

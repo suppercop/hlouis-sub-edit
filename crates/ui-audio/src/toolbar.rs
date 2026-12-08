@@ -183,6 +183,7 @@ fn push_triangle_icon(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn audio_tool_button(
     ui: &mut Ui,
     shapes: &mut Vec<Shape>,
@@ -191,19 +192,37 @@ pub(super) fn audio_tool_button(
     cols: &ToolbarColors,
     tooltip: &str,
 ) -> bool {
-    audio_tool_button_with_rect(ui, shapes, icon, active, cols, tooltip).0
+    audio_tool_button_sized(ui, shapes, icon, active, cols, tooltip, 19.0)
 }
 
-#[allow(clippy::too_many_lines)]
-pub(super) fn audio_tool_button_with_rect(
+pub(super) fn audio_tool_button_sized(
     ui: &mut Ui,
     shapes: &mut Vec<Shape>,
     icon: AudioToolIcon,
     active: bool,
     cols: &ToolbarColors,
     tooltip: &str,
+    btn_side: f32,
+) -> bool {
+    audio_tool_button_with_rect_sized(ui, shapes, icon, active, cols, tooltip, btn_side).0
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn audio_tool_button_with_rect_sized(
+    ui: &mut Ui,
+    shapes: &mut Vec<Shape>,
+    icon: AudioToolIcon,
+    active: bool,
+    cols: &ToolbarColors,
+    tooltip: &str,
+    btn_side: f32,
 ) -> (bool, Rect) {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::click());
+    let side = if btn_side.is_finite() {
+        btn_side.clamp(14.0, 28.0)
+    } else {
+        19.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
     let hovered = resp.hovered();
     if active || hovered {
