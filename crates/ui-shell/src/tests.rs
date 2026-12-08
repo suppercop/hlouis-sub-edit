@@ -1133,7 +1133,7 @@ fn assert_edit_menu_w8_structure(
 ) {
     // Edit menu: initial "Nothing to undo" & "Nothing to redo", no Paste Lines Over / Join Lines / Split Line,
     // plus Find / Find Next, Find and Replace..., Spell Check, Normalize tone marks, Select Lines by Style,
-    // Clean Whitespace & Line Break..., and Auto-Save in final group.
+    // Clean Text & Punctuation..., and Auto-Save in final group.
     harness
         .query_all_by_label("Edit")
         .next()
@@ -1149,7 +1149,7 @@ fn assert_edit_menu_w8_structure(
     assert!(harness.query_by_label("Select Lines by Style...").is_some());
     assert!(
         harness
-            .query_by_label("Clean Whitespace & Line Break...")
+            .query_by_label("Clean Text & Punctuation...")
             .is_some()
     );
     assert!(harness.query_by_label("Auto-Save").is_some());
@@ -4775,4 +4775,142 @@ fn w15_editbox_timing_change_immediately_syncs_audio_video_and_scrolls_viewport(
             s.audio.viewport.scroll_ms
         );
     }
+}
+
+#[test]
+fn w15_audio_video_toolbar_proportions_and_indexing_progress_propagate() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.fonts_installed = true;
+    shell.grid.row_height = 24.0;
+    shell.video_indexing_ratio = Some(0.45);
+    shell.audio_indexing_ratio = Some(0.60);
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+
+    {
+        let s = shell_rc.borrow();
+        assert!((s.audio.toolbar_height - 24.0).abs() < f32::EPSILON);
+        assert!((s.video.left_toolbar_width - 24.0).abs() < f32::EPSILON);
+        assert_eq!(s.video.indexing_progress, Some(0.45));
+        assert_eq!(s.audio.indexing_progress, Some(0.60));
+        assert!(!s.window_title().contains("Indexing"));
+    }
+
+    {
+        let mut s = shell_rc.borrow_mut();
+        s.video_indexing_ratio = None;
+        s.audio_indexing_ratio = None;
+    }
+    h.run();
+    {
+        let s = shell_rc.borrow();
+        assert_eq!(s.video.indexing_progress, None);
+        assert_eq!(s.audio.indexing_progress, None);
+    }
+}
+
+#[test]
+fn w15_clean_text_dialog_live_preview_refreshes_on_toggle_select_and_deselect_all() {
+    use egui_kittest::kittest::Queryable as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(200), "Wait.."),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Hả！？"),
+    );
+
+    let mut shell = AppShell::new(script);
+    shell.doc.set_selection(Some(0), &[0, 1]);
+    shell.execute_command("hlouis/clean_whitespace");
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(2)
+    );
+    assert!(h.query_by_label("Would clean 2 line(s).").is_some());
+
+    h.get_by_label("Fix ellipsis (.. / .... -> ...)").click();
+    h.run();
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(1)
+    );
+    assert!(h.query_by_label("Would clean 1 line(s).").is_some());
+
+    h.get_by_label("Normalize fullwidth punctuation").click();
+    h.run();
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(0)
+    );
+    assert!(h.query_by_label("Would clean 0 line(s).").is_some());
+
+    h.get_by_label("Select All").click();
+    h.run();
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(2)
+    );
+    assert!(h.query_by_label("Would clean 2 line(s).").is_some());
+
+    h.get_by_label("Deselect All").click();
+    h.run();
+    assert_eq!(
+        shell_rc
+            .borrow()
+            .dialogs
+            .hlouis_clean_preview
+            .as_ref()
+            .map(|p| p.changed_count),
+        Some(0)
+    );
+    assert!(h.query_by_label("Would clean 0 line(s).").is_some());
 }

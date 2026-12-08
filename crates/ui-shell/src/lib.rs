@@ -307,6 +307,7 @@ pub struct AppShell {
     pub scene_detect_status: SceneDetectUiStatus,
     cached_toolbar_status_badge: CachedToolbarStatusBadge,
     cached_bottom_status: CachedBottomStatusGalley,
+    hlouis_clean_preview_key: Option<(u64, u64, hlouis_tools::CleanOptions)>,
 }
 
 /// Live UI state of background scene-cut detection rendered right-aligned on the main toolbar.
@@ -534,6 +535,7 @@ impl AppShell {
             sort_from_second_menu: false,
             pending_problem_report_export: None,
             had_modal_open: false,
+            hlouis_clean_preview_key: None,
         };
         shell.file_menu.max_recent_files =
             usize::try_from(shell.settings.general.max_recent_files.clamp(1, 64)).unwrap_or(64);
@@ -1046,6 +1048,40 @@ impl AppShell {
         self.snap_index_key = Some(key);
     }
 
+    fn selection_fingerprint(&self) -> u64 {
+        let sel = self.doc.selection();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (sel.len() as u64);
+        if let Some(a) = self.doc.active_line() {
+            h ^= (a as u64).rotate_left(17);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        for &idx in sel {
+            h ^= idx as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    fn refresh_hlouis_clean_preview_if_needed(&mut self) -> bool {
+        let key = (
+            self.doc.commit_id(),
+            self.selection_fingerprint(),
+            self.dialogs.hlouis_clean_opts,
+        );
+        if self.hlouis_clean_preview_key == Some(key) && self.dialogs.hlouis_clean_preview.is_some()
+        {
+            return false;
+        }
+        let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
+        self.dialogs.hlouis_clean_preview = Some(preview_clean(
+            self.doc.script(),
+            &sel,
+            self.dialogs.hlouis_clean_opts,
+        ));
+        self.hlouis_clean_preview_key = Some(key);
+        true
+    }
+
     /// Quick-timing "Jump to Next Speech": locates the next VAD speech span after the previous
     /// dialogue line, snaps its boundaries against keyframes/ticks/neighbours, pre-selects the
     /// uncommitted range in [`Self::dialogue_timing`] and [`Self::audio`], and centers the audio
@@ -1177,10 +1213,12 @@ impl AppShell {
         let prev_vert_zoom = self.audio.v_zoom;
         let prev_volume = self.audio.volume;
         let prev_spectrum = self.audio.spectrum_mode;
+        let prev_spectrum_scheme = self.audio.spectrum_scheme;
         let prev_gpu_spectrum = self.audio.use_gpu_spectrum;
         let prev_gpu_target_format = self.audio.gpu_target_format;
         let prev_freq_scale = self.audio.spectrum_freq_scale;
         let prev_cutoff_hz = self.audio.spectrum_cutoff_hz;
+        let prev_toolbar_height = self.audio.toolbar_height;
         let prev_auto_commit = self.audio.auto_commit;
         let prev_auto_next = self.audio.auto_next;
         let prev_auto_scroll = self.audio.auto_scroll;
@@ -1197,10 +1235,12 @@ impl AppShell {
         self.audio.v_zoom = prev_vert_zoom;
         self.audio.volume = prev_volume;
         self.audio.spectrum_mode = prev_spectrum;
+        self.audio.spectrum_scheme = prev_spectrum_scheme;
         self.audio.use_gpu_spectrum = prev_gpu_spectrum;
         self.audio.gpu_target_format = prev_gpu_target_format;
         self.audio.spectrum_freq_scale = prev_freq_scale;
         self.audio.spectrum_cutoff_hz = prev_cutoff_hz;
+        self.audio.toolbar_height = prev_toolbar_height;
         self.audio.auto_commit = prev_auto_commit;
         self.audio.auto_next = prev_auto_next;
         self.audio.auto_scroll = prev_auto_scroll;
@@ -1410,15 +1450,19 @@ impl AppShell {
     /// Detaches the active audio source and clears timeline markers.
     pub fn detach_audio(&mut self) {
         self.loaded_audio_duration_ms = 0;
+        let prev_spectrum_scheme = self.audio.spectrum_scheme;
         let prev_gpu_spectrum = self.audio.use_gpu_spectrum;
         let prev_gpu_target_format = self.audio.gpu_target_format;
         let prev_freq_scale = self.audio.spectrum_freq_scale;
         let prev_cutoff_hz = self.audio.spectrum_cutoff_hz;
+        let prev_toolbar_height = self.audio.toolbar_height;
         self.audio = AudioPanelState::new(0);
+        self.audio.spectrum_scheme = prev_spectrum_scheme;
         self.audio.use_gpu_spectrum = prev_gpu_spectrum;
         self.audio.gpu_target_format = prev_gpu_target_format;
         self.audio.spectrum_freq_scale = prev_freq_scale;
         self.audio.spectrum_cutoff_hz = prev_cutoff_hz;
+        self.audio.toolbar_height = prev_toolbar_height;
         self.audio_markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
         self.audio_tracks.clear();
         self.active_audio_track = None;
@@ -2356,12 +2400,8 @@ impl AppShell {
                 self.dialogs.open = Some(ActiveDialog::HlouisSelectByStyle);
             }
             "hlouis/clean_whitespace" => {
-                let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
-                self.dialogs.hlouis_clean_preview = Some(preview_clean(
-                    self.doc.script(),
-                    &sel,
-                    self.dialogs.hlouis_clean_opts,
-                ));
+                self.hlouis_clean_preview_key = None;
+                self.refresh_hlouis_clean_preview_if_needed();
                 self.dialogs.open = Some(ActiveDialog::HlouisCleanWhitespace);
             }
             "automation/template_doctor" => {
@@ -2508,6 +2548,7 @@ impl AppShell {
         let pal_rev = self.theme.revision();
         if self.last_theme_rev != pal_rev {
             self.theme.apply_style(ui.ctx());
+            ui.set_style(ui.ctx().global_style());
             self.last_theme_rev = pal_rev;
         }
         if self.cached_palette_rev != pal_rev {
@@ -2746,6 +2787,10 @@ impl AppShell {
         let mut pal = Arc::clone(&self.cached_palette);
         let mut pal_rev = self.cached_palette_rev;
         let grid_row_h = self.grid.row_height.max(12.0);
+        self.audio.toolbar_height = self.grid.row_height;
+        self.audio.indexing_progress = self.audio_indexing_ratio;
+        self.video.left_toolbar_width = self.grid.row_height;
+        self.video.indexing_progress = self.video_indexing_ratio;
         let menu_h = (grid_row_h * (2.0 / 3.0)).max(12.0);
         let toolbar_h = grid_row_h;
         let top_h = if self.show_main_toolbar {
@@ -2890,6 +2935,9 @@ impl AppShell {
                 // top height for Fixed zooms (`50%`, `75%`, `100%`) so switching back to `Fit`
                 // restores the user's exact base split ratio cleanly.
                 let mut effective_layout = self.layout_state;
+                let vid_chrome_w =
+                    self.video.left_toolbar_width.clamp(16.0, 36.0) + ui.spacing().item_spacing.x;
+                effective_layout.video_chrome_w = vid_chrome_w;
                 let eff_aspect = self.video.effective_display_aspect();
                 effective_layout.video_aspect = (self.playback.is_some()
                     && self.video_split == VideoSplit::Auto
@@ -2910,8 +2958,7 @@ impl AppShell {
                     } else {
                         180.0
                     };
-                    let max_canvas_w =
-                        (avail_w - sp - right_min_w - layout::VIDEO_PANEL_CHROME_W).max(120.0);
+                    let max_canvas_w = (avail_w - sp - right_min_w - vid_chrome_w).max(120.0);
                     let max_canvas_h = (avail_h
                         - sp
                         - eff_grid_min_h
@@ -2922,12 +2969,13 @@ impl AppShell {
                         .min(max_canvas_h / raw_h.max(1.0))
                         .min(1.0);
                     Some((
-                        layout::VIDEO_PANEL_CHROME_W + raw_w * cap,
+                        vid_chrome_w + raw_w * cap,
                         layout::VIDEO_PANEL_CHROME_H + extra_bar_h + raw_h * cap,
                     ))
                 } else {
                     None
                 };
+                self.layout_state.video_chrome_w = effective_layout.video_chrome_w;
                 self.layout_state.video_aspect = effective_layout.video_aspect;
                 self.layout_state.preferred_video_size = effective_layout.preferred_video_size;
                 let comp = match self.cached_layout {
@@ -3730,6 +3778,9 @@ impl AppShell {
             let mut export_action = ExportDialogAction::None;
             let mut open_autosave_action = recovery::OpenAutosaveAction::None;
 
+            if active_dlg == ActiveDialog::HlouisCleanWhitespace {
+                self.refresh_hlouis_clean_preview_if_needed();
+            }
             let min_size = if active_dlg == ActiveDialog::Hotkeys {
                 egui::Vec2::new(720.0, 500.0)
             } else {
@@ -3925,6 +3976,13 @@ impl AppShell {
                 },
             );
 
+            if active_dlg == ActiveDialog::HlouisCleanWhitespace
+                && !closed_x
+                && dialog_action.is_none()
+                && self.refresh_hlouis_clean_preview_if_needed()
+            {
+                ui.ctx().request_repaint();
+            }
             if closed_x && !self.external_modal_open {
                 match active_dlg {
                     ActiveDialog::UnsavedChangesPrompt => {

@@ -2210,7 +2210,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         .button(
                             catalog
                                 .get("grid-ctx-hlouis-clean")
-                                .unwrap_or("Clean Whitespace & Line Breaks..."),
+                                .unwrap_or("Clean Text & Punctuation..."),
                         )
                         .clicked()
                     {

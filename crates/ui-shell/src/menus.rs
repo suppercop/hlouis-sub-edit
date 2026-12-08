@@ -1722,7 +1722,7 @@ impl AppShell {
 
                     ui.separator();
 
-                    // Group 4: Select Lines by Style / Quick / Clean Whitespace & Line Break
+                    // Group 4: Select Lines by Style / Quick / Clean Text & Punctuation
                     let sel_style_dlg_lbl = self
                         .catalog
                         .get("menu-sub-hlouis-select-dlg")
@@ -1762,7 +1762,7 @@ impl AppShell {
                     let clean_ws_lbl = self
                         .catalog
                         .get("menu-sub-hlouis-clean")
-                        .unwrap_or("Clean Whitespace & Line Break...");
+                        .unwrap_or("Clean Text & Punctuation...");
                     if styled_menu_item_w(
                         ui,
                         tex_id,

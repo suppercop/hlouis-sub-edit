@@ -5452,15 +5452,9 @@ mod tests {
             ActiveDialog::HlouisSelectByStyle.title(&cat),
             "Select Lines by Style"
         );
-        let expected_clean_title =
-            if cat.get("dlg-hlouis-clean-title") == Some("Clean Whitespace & Line Break") {
-                "Clean Whitespace & Line Break"
-            } else {
-                "Clean Text & Punctuation"
-            };
         assert_eq!(
             ActiveDialog::HlouisCleanWhitespace.title(&cat),
-            expected_clean_title
+            "Clean Text & Punctuation"
         );
         let mut host = DialogHostState::new();
         host.open = Some(ActiveDialog::Find);
