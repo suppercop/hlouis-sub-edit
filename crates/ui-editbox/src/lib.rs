@@ -700,9 +700,10 @@ struct SectionSink<'a, const FONT_KIND: u8> {
     sections: Vec<LayoutSection>,
     font_id: &'a FontId,
     font_size: f32,
-    last_end: usize,
-    last_col: Color32,
-    last_underline: Stroke,
+    cur_start: usize,
+    cur_end: usize,
+    cur_col: Color32,
+    cur_underline: Stroke,
 }
 
 impl<'a, const FONT_KIND: u8> SectionSink<'a, FONT_KIND> {
@@ -713,15 +714,34 @@ impl<'a, const FONT_KIND: u8> SectionSink<'a, FONT_KIND> {
             sections: Vec::with_capacity(cap),
             font_id,
             font_size: font_id.size,
-            last_end: usize::MAX,
-            last_col: Color32::TRANSPARENT,
-            last_underline: Stroke::NONE,
+            cur_start: 0,
+            cur_end: usize::MAX,
+            cur_col: Color32::TRANSPARENT,
+            cur_underline: Stroke::NONE,
         }
     }
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn into_sections(self) -> Vec<LayoutSection> {
+    fn flush_cur(&mut self) {
+        let mut format = TextFormat::simple(
+            make_font_id::<FONT_KIND>(self.font_id, self.font_size),
+            self.cur_col,
+        );
+        format.underline = self.cur_underline;
+        self.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(self.cur_start)..ByteIndex(self.cur_end),
+            format,
+        });
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn into_sections(mut self) -> Vec<LayoutSection> {
+        if self.cur_end != usize::MAX {
+            self.flush_cur();
+        }
         self.sections
     }
 
@@ -737,53 +757,32 @@ impl<'a, const FONT_KIND: u8> SectionSink<'a, FONT_KIND> {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn push_plain_non_empty(&mut self, start: usize, end: usize, color: Color32) {
-        if self.last_col == color
-            && self.last_end == start
-            && self.last_underline == Stroke::NONE
-            && let Some(last) = self.sections.last_mut()
-        {
-            last.byte_range.end = ByteIndex(end);
-            self.last_end = end;
+        if self.cur_col == color && self.cur_end == start && self.cur_underline == Stroke::NONE {
+            self.cur_end = end;
             return;
         }
-        self.sections.push(LayoutSection {
-            leading_space: 0.0,
-            byte_range: ByteIndex(start)..ByteIndex(end),
-            format: TextFormat::simple(
-                make_font_id::<FONT_KIND>(self.font_id, self.font_size),
-                color,
-            ),
-        });
-        self.last_end = end;
-        self.last_col = color;
-        self.last_underline = Stroke::NONE;
+        if self.cur_end != usize::MAX {
+            self.flush_cur();
+        }
+        self.cur_start = start;
+        self.cur_end = end;
+        self.cur_col = color;
+        self.cur_underline = Stroke::NONE;
     }
 
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
+    #[inline]
     fn push_non_empty(&mut self, start: usize, end: usize, color: Color32, underline: Stroke) {
-        if self.last_col == color
-            && self.last_end == start
-            && self.last_underline == underline
-            && let Some(last) = self.sections.last_mut()
-        {
-            last.byte_range.end = ByteIndex(end);
-            self.last_end = end;
+        if self.cur_col == color && self.cur_end == start && self.cur_underline == underline {
+            self.cur_end = end;
             return;
         }
-        let mut format = TextFormat::simple(
-            make_font_id::<FONT_KIND>(self.font_id, self.font_size),
-            color,
-        );
-        format.underline = underline;
-        self.sections.push(LayoutSection {
-            leading_space: 0.0,
-            byte_range: ByteIndex(start)..ByteIndex(end),
-            format,
-        });
-        self.last_end = end;
-        self.last_col = color;
-        self.last_underline = underline;
+        if self.cur_end != usize::MAX {
+            self.flush_cur();
+        }
+        self.cur_start = start;
+        self.cur_end = end;
+        self.cur_col = color;
+        self.cur_underline = underline;
     }
 }
 
@@ -898,6 +897,7 @@ fn fill_sections_no_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn push_seg_with_spell_overlap<const IS_ASCII: bool, const FONT_KIND: u8>(
@@ -1044,6 +1044,26 @@ fn fill_sections_with_spell<const IS_ASCII: bool, const FONT_KIND: u8>(
             let col = colors[token_kind_index(span.kind)];
             if span.end <= next_err_start {
                 sink.push_plain_non_empty(span.start, span.end, col);
+            } else if let Some(err) = spell_errors.get(err_idx)
+                && err.start >= span.start
+                && err.end <= span.end
+                && err.start < err.end
+                && spell_errors.get(err_idx + 1).is_none_or(|next| {
+                    next.start >= span.end && next.start < next.end && next.end <= text_len
+                })
+            {
+                if err.start > span.start {
+                    sink.push_plain_non_empty(span.start, err.start, col);
+                }
+                let stroke = if err.soft { soft_stroke } else { hard_stroke };
+                sink.push_non_empty(err.start, err.end, col, stroke);
+                if err.end < span.end {
+                    sink.push_plain_non_empty(err.end, span.end, col);
+                }
+                err_idx += 1;
+                next_err_start = spell_errors
+                    .get(err_idx)
+                    .map_or(usize::MAX, |next| next.start);
             } else {
                 push_seg_with_spell_overlap::<IS_ASCII, FONT_KIND>(
                     sink,
