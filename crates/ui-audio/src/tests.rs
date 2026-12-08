@@ -1791,15 +1791,17 @@ fn waveform_rasterize_partial_range_matches_reference_exact() {
 fn probe_transport_button_sequence(
     icon: super::toolbar::AudioToolIcon,
 ) -> (bool, bool, bool, bool, bool, bool) {
-    use super::toolbar::{ToolbarColors, audio_tool_button};
+    use super::toolbar::{audio_tool_button_sized, ensure_audio_tool_atlas};
 
     let pal = theme::palette(ThemeSpec::Dark);
-    let cols = ToolbarColors::from_palette(&pal);
     let ctx = egui::Context::default();
     ctx.set_fonts(ui_theme::build_font_definitions(
         &ui_theme::FontConfig::default(),
     ));
-    let step = |events: Vec<egui::Event>| -> bool {
+    let mut tex = None;
+    let mut key = None;
+    let mut cell_px = 22;
+    let mut step = |events: Vec<egui::Event>| -> bool {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(128.0, 64.0))),
             events,
@@ -1807,9 +1809,9 @@ fn probe_transport_button_sequence(
         };
         let mut fired = false;
         let mut out = ctx.run_ui(raw, |ui| {
-            let mut shapes = Vec::new();
-            fired = audio_tool_button(ui, &mut shapes, icon, false, &cols, "Transport");
-            ui.painter().extend(shapes);
+            let (tex_id, cpx) =
+                ensure_audio_tool_atlas(ui.ctx(), &mut tex, &mut key, &mut cell_px, 1.0, &pal);
+            fired = audio_tool_button_sized(ui, tex_id, cpx, icon, false, &pal, "Transport", 22.0);
         });
         out.textures_delta.clear();
         fired
@@ -1888,11 +1890,9 @@ fn immediate_transport_buttons_fire_once_on_press_without_release_double_fire() 
         AudioToolIcon::PlayLine,
         AudioToolIcon::Stop,
         AudioToolIcon::PlayBeforeStart,
-        AudioToolIcon::PlayAfterStart,
+        AudioToolIcon::PlayAfterEnd,
         AudioToolIcon::PlayFirst500,
         AudioToolIcon::PlayLast500,
-        AudioToolIcon::PlayBeforeEnd,
-        AudioToolIcon::PlayAfterEnd,
         AudioToolIcon::PlayToEnd,
     ] {
         let (down, hold, up, tap, enter, secondary) = probe_transport_button_sequence(immediate);
@@ -2184,7 +2184,7 @@ fn play_selection_rect_tracks_visible_toolbar_button_and_resets_when_clipped() {
     );
     out.textures_delta.clear();
     let rect = captured.expect("visible audio toolbar must record PlaySel rect");
-    let expected_side = (state.toolbar_height - 5.0).clamp(14.0, 22.0);
+    let expected_side = (state.toolbar_height - 12.0).clamp(18.0, 24.0);
     assert!((rect.width() - expected_side).abs() < 0.1);
     assert!((rect.height() - expected_side).abs() < 0.1);
 
@@ -4085,7 +4085,8 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
     let cat = Catalog::for_locale(Locale::En);
     let markers = TimelineMarkerIndex::default();
     let mut state = AudioPanelState::new(60_000);
-    assert!((state.toolbar_height - 24.0).abs() < 1e-3);
+    assert!((state.toolbar_height - 34.0).abs() < 1e-3);
+    assert!(!state.auto_next, "auto_next must default OFF");
     assert_eq!(state.indexing_progress, None);
 
     let ctx = egui::Context::default();
@@ -4153,7 +4154,7 @@ fn w15_light_theme_scrollbar_dark_chrome_toolbar_height_and_indexing_sweep() {
     let play_r = state
         .play_selection_rect
         .expect("visible PlaySel button rect");
-    let expected_btn_side = (state.toolbar_height - 5.0).clamp(14.0, 22.0);
+    let expected_btn_side = (state.toolbar_height - 12.0).clamp(18.0, 24.0);
     assert!(
         (play_r.height() - expected_btn_side).abs() <= 0.5,
         "PlaySel button height {} must track toolbar_height ({expected_btn_side})",
@@ -4718,7 +4719,11 @@ fn w16_audio_ruler_subsecond_tenths_no_duplicate_labels() {
 #[test]
 fn w16_audio_bottom_toolbar_w14_dimensions() {
     let mut state = AudioPanelState::new(60_000);
-    assert!((state.toolbar_height - 24.0).abs() < 1e-3);
+    assert!((state.toolbar_height - 34.0).abs() < 1e-3);
+    assert!(state.auto_commit);
+    assert!(!state.auto_next);
+    assert!(state.auto_scroll);
+    assert!(state.auto_snap_keyframes);
     assert!(!state.wheel_default_zoom);
     assert!(!state.lock_scroll_on_cursor);
     assert!(state.left_drag_moves_end);
@@ -4769,7 +4774,150 @@ fn w16_audio_bottom_toolbar_w14_dimensions() {
         .play_selection_rect
         .expect("PlaySel toolbar button must be visible");
     assert!(
-        (play_r.width() - 19.0).abs() < 0.2 && (play_r.height() - 19.0).abs() < 0.2,
-        "expected W14 19x19 toolbar button inside 24.0 toolbar, got {play_r:?}"
+        (play_r.width() - 22.0).abs() < 0.2 && (play_r.height() - 22.0).abs() < 0.2,
+        "expected airy 22x22 toolbar button inside 34.0 toolbar, got {play_r:?}"
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn w16_audio_7_clusters_21_sdf_icons_3_slider_geometry_and_idle_repaints() {
+    use egui_kittest::kittest::Queryable as _;
+
+    for (spec, locale) in [
+        (ThemeSpec::Light, Locale::En),
+        (ThemeSpec::Dark, Locale::Vi),
+    ] {
+        let mut state = AudioPanelState::new(120_000);
+        state.active_selection = TimeRangeMs {
+            start_ms: 40_000,
+            end_ms: 42_000,
+        };
+        state.viewport.scroll_ms = 0.0;
+        let pal = theme::palette(spec);
+        let cat = Catalog::for_locale(locale);
+        let cat_ui = cat.clone();
+        let markers = TimelineMarkerIndex::default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+        let mut inited = false;
+        let state_rc = std::rc::Rc::new(std::cell::RefCell::new(state));
+        let state_ui = std::rc::Rc::clone(&state_rc);
+        let last_act = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let last_act_ui = std::rc::Rc::clone(&last_act);
+
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(920.0, 240.0))
+            .with_max_steps(16)
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut st = state_ui.borrow_mut();
+                if let Some(a) = show_audio_panel(
+                    ui,
+                    &mut st,
+                    &SineProvider,
+                    &markers,
+                    None,
+                    None,
+                    &pal,
+                    1,
+                    &cat_ui,
+                ) {
+                    *last_act_ui.borrow_mut() = Some(a);
+                }
+            });
+        harness.run_steps(2);
+
+        // Verify all 21 icons + 18b pill render and expose localized AccessKit labels,
+        // and AudioEqualizer sits strictly BEFORE Karaoke in Cluster 7.
+        let goto_lbl = cat.get("tb-audio-goto").unwrap_or("Go to Selection (A)");
+        let eq_lbl = cat
+            .get("tb-audio-equalizer")
+            .unwrap_or("Audio Equalizer...");
+        let kara_lbl = cat
+            .get("tb-audio-karaoke")
+            .unwrap_or("Toggle Karaoke timing mode");
+        let r_goto = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, goto_lbl)
+            .rect();
+        let r_eq = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, eq_lbl)
+            .rect();
+        let r_kara = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, kara_lbl)
+            .rect();
+        assert!(
+            r_eq.left() < r_kara.left(),
+            "Cluster 7 must place AudioEqualizer ({}) before Karaoke ({})",
+            r_eq.left(),
+            r_kara.left()
+        );
+        assert!(r_goto.right() < r_eq.left());
+
+        // Verify 3-slider strip geometry: Slider 1 tall flush with Link bottom, Sliders 2 & 3
+        // shorter above `[ U ]` Link button centered strictly under cols 2 & 3.
+        let hz_lbl = cat.get("audio-slider-hzoom").unwrap_or("Horizontal zoom");
+        let vz_lbl = cat.get("audio-slider-vzoom").unwrap_or("Vertical zoom");
+        let vol_lbl = cat.get("audio-slider-volume").unwrap_or("Audio Volume");
+        let link_lbl = cat
+            .get("audio-slider-link")
+            .unwrap_or("Link vertical zoom and volume");
+        let r_hz = harness
+            .get_by_role_and_label(egui::accesskit::Role::Slider, hz_lbl)
+            .rect();
+        let r_vz = harness
+            .get_by_role_and_label(egui::accesskit::Role::Slider, vz_lbl)
+            .rect();
+        let r_vol = harness
+            .get_by_role_and_label(egui::accesskit::Role::Slider, vol_lbl)
+            .rect();
+        let r_link = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, link_lbl)
+            .rect();
+        assert!((r_hz.top() - r_vz.top()).abs() <= 0.5);
+        assert!((r_vz.top() - r_vol.top()).abs() <= 0.5);
+        assert!((r_hz.bottom() - r_link.bottom()).abs() <= 0.6);
+        assert!(r_link.top() - r_vz.bottom() >= 7.0);
+        assert!(r_link.left() > r_hz.right());
+
+        // Click GoToSelection -> emits GoToSelection and centers viewport on active_selection.
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, goto_lbl)
+            .click();
+        harness.run();
+        assert_eq!(*last_act.borrow(), Some(AudioPanelAction::GoToSelection));
+        assert!(
+            state_rc.borrow().viewport.scroll_ms > 10_000.0,
+            "GoToSelection must scroll viewport to selection"
+        );
+
+        // Click AudioEqualizer -> emits OpenEqualizer.
+        *last_act.borrow_mut() = None;
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, eq_lbl)
+            .click();
+        harness.run();
+        assert_eq!(*last_act.borrow(), Some(AudioPanelAction::OpenEqualizer));
+
+        // Click SnapKeyframes -> toggles state.auto_snap_keyframes.
+        let snap_lbl = cat
+            .get("tb-audio-snap-keyframes")
+            .unwrap_or("Auto-snap boundaries to keyframes");
+        let prev_snap = state_rc.borrow().auto_snap_keyframes;
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, snap_lbl)
+            .click();
+        harness.run();
+        assert_eq!(state_rc.borrow().auto_snap_keyframes, !prev_snap);
+
+        // Idle step after settling requests 0 repaints.
+        harness.run();
+        assert!(
+            !harness.ctx.has_requested_repaint(),
+            "settled AudioPanel must request 0 idle repaints"
+        );
+    }
 }

@@ -44,7 +44,7 @@ use timing_controller::{
     DialogueTimingController, QuickTimingConfig, SnapIndex, TimingControllerConfig,
     align_lines_to_consecutive_speech, compute_quick_timing_next_speech,
 };
-use toolbar::ToolbarStripCache;
+use toolbar::{ToolbarContextFlags, ToolbarStripCache};
 use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel_with_snap};
 use ui_dialogs::kanji_timer::KanjiTimerInputLine;
 use ui_dialogs::{
@@ -1784,7 +1784,8 @@ impl AppShell {
         if self.catalog.locale() != locale {
             self.catalog = Catalog::for_locale(locale);
             self.cached_menu_labels.sync(&self.catalog);
-            self.toolbar_strip.set_locale(locale);
+            self.toolbar_strip
+                .sync_tooltips(&self.catalog, &self.commands);
             self.editbox.set_locale(locale);
         }
     }
@@ -1856,14 +1857,14 @@ impl AppShell {
                 self.dialogs.video_loaded = self.playback.is_some();
                 self.dialogs.open = Some(ActiveDialog::ShiftTimes);
             }
-            "tool/timing_processor" => {
+            "tool/timing_processor" | "time/postprocess" => {
                 self.sync_script_style_names();
                 self.dialogs.keyframes_loaded = !self.loaded_keyframes.is_empty();
                 self.dialogs.video_loaded = self.playback.is_some();
                 self.dialogs.tpp_none_selected = self.doc.selection().is_empty();
                 self.dialogs.open = Some(ActiveDialog::TimingPostProcessor);
             }
-            "tool/kanji_timer" => {
+            "tool/kanji_timer" | "time/kanji" => {
                 let lines: Vec<KanjiTimerInputLine> = self
                     .doc
                     .script()
@@ -2121,20 +2122,22 @@ impl AppShell {
             "edit/normalize_tone_marks_selection" => {
                 self.normalize_tone_marks_command(true);
             }
-            "tool/line/select" => self.dialogs.open = Some(ActiveDialog::SelectLines),
+            "tool/line/select" | "subtitle/select" => {
+                self.dialogs.open = Some(ActiveDialog::SelectLines);
+            }
             "tool/resample" => {
                 self.sync_resample_extra_from_doc();
                 self.dialogs.open = Some(ActiveDialog::Resample);
             }
-            "tool/styling_assistant" => {
+            "tool/styling_assistant" | "tool/styling" => {
                 self.sync_styling_assistant_from_doc(true);
                 self.dialogs.open = Some(ActiveDialog::StylingAssistant);
             }
-            "tool/translation_assistant" => {
+            "tool/translation_assistant" | "tool/translation" => {
                 self.sync_translation_assistant_from_doc(true);
                 self.dialogs.open = Some(ActiveDialog::TranslationAssistant);
             }
-            "tool/styles_manager" => {
+            "tool/styles_manager" | "subtitle/styles" => {
                 self.second_sub_ui.style_editor_targets_second = false;
                 self.dialogs.open = Some(ActiveDialog::StyleManager);
             }
@@ -2160,7 +2163,27 @@ impl AppShell {
             }
             "subtitle/properties" => self.open_properties_dialog(),
             "tool/fonts_collector" => self.open_fonts_collector_dialog(),
-            "subtitle/attachment" => self.dialogs.open = Some(ActiveDialog::Attachments),
+            "subtitle/attachment" | "subtitle/attachments" => {
+                self.dialogs.open = Some(ActiveDialog::Attachments);
+            }
+            "subtitle/spellcheck" => {
+                self.settings.spellcheck.enabled = !self.settings.spellcheck.enabled;
+                self.sync_spellcheck_enabled();
+                self.status_message = if self.settings.spellcheck.enabled {
+                    self.catalog
+                        .get("status-spellcheck-on")
+                        .unwrap_or("Spell Checker: ON")
+                        .to_owned()
+                } else {
+                    self.catalog
+                        .get("status-spellcheck-off")
+                        .unwrap_or("Spell Checker: OFF")
+                        .to_owned()
+                };
+            }
+            "file/save" => {
+                self.pending_commands.push("subtitle/save".to_owned());
+            }
             "edit/line/paste/over" => {
                 self.dialogs.open = Some(ActiveDialog::PasteOver);
                 if self.hosted_by_app_core {
@@ -2576,7 +2599,7 @@ impl AppShell {
                         .push("automation/run_macro".to_owned());
                 }
             }
-            "automation/kara_templater" => {
+            "automation/kara_templater" | "automation/karaoke_templater" => {
                 let (tpl_cnt, code_cnt) =
                     dialogs_dispatch::count_karaoke_templates(self.doc.script());
                 self.dialogs.kara_template_count = tpl_cnt;
@@ -2601,7 +2624,7 @@ impl AppShell {
                 self.dialogs.video_loaded = self.playback.is_some();
                 self.dialogs.open = Some(ActiveDialog::BlurGlow);
             }
-            "automation/motion_tracker" => {
+            "automation/motion_tracker" | "video/tracker" => {
                 self.dialogs.video_loaded = self.playback.is_some();
                 self.dialogs.motion_tracker.total_frames = self.loaded_video_frames;
                 let cur = self
@@ -2695,6 +2718,49 @@ impl AppShell {
                     self.grid
                         .model
                         .set_selection(self.doc.active_line(), self.doc.selection());
+                }
+            }
+            "subtitle/select/visible" => {
+                if self.hosted_by_app_core {
+                    self.pending_commands.push(cmd_id.to_owned());
+                } else {
+                    let cur_cs = self.playback.as_ref().map(|pb| {
+                        let tc = self
+                            .loaded_timecodes
+                            .as_ref()
+                            .unwrap_or_else(|| pb.timecodes());
+                        tc.frame_to_time_cs(pb.current_frame(), keyframes::TimeType::Start)
+                    });
+                    let mut vis_hits = Vec::new();
+                    if let Some(sec) = self.doc.script().events_section() {
+                        let check_row = |idx: usize| -> bool {
+                            let Some(ev) = sec.get_event(idx) else {
+                                return false;
+                            };
+                            match cur_cs {
+                                Some(t) => ev.start().as_cs() <= t && t < ev.end().as_cs(),
+                                None => true,
+                            }
+                        };
+                        if let Some(vis) = self.grid.model.visible_slice() {
+                            for &idx in vis {
+                                if check_row(idx) {
+                                    vis_hits.push(idx);
+                                }
+                            }
+                        } else {
+                            for idx in 0..sec.event_count() {
+                                if check_row(idx) {
+                                    vis_hits.push(idx);
+                                }
+                            }
+                        }
+                    }
+                    if !vis_hits.is_empty() {
+                        let first = vis_hits.first().copied();
+                        self.doc.set_selection_presorted(first, vis_hits);
+                        self.prune_and_sync_selection_to_visible();
+                    }
                 }
             }
             "hlouis/select_by_style" => {
@@ -3182,10 +3248,11 @@ impl AppShell {
         let mut pal_rev = self.cached_palette_rev;
         let grid_row_h = self.grid.row_height.max(12.0);
         self.audio.indexing_progress = self.audio_indexing_ratio;
+        self.audio.toolbar_height = (grid_row_h * 1.48).clamp(32.0, 40.0);
         self.video.left_toolbar_width = self.grid.row_height;
         self.video.indexing_progress = self.video_indexing_ratio;
         let menu_h = (grid_row_h * (2.0 / 3.0) * 1.05).max(12.0);
-        let toolbar_h = grid_row_h * 1.05;
+        let toolbar_h = (grid_row_h * 1.35).clamp(31.0, 40.0);
         let top_h = if self.show_main_toolbar {
             menu_h + toolbar_h + 2.0
         } else {
@@ -3227,12 +3294,23 @@ impl AppShell {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            let flags = ToolbarContextFlags {
+                                can_undo: self.doc.can_undo(),
+                                can_redo: self.doc.can_redo(),
+                                has_video: self.has_loaded_video() || self.playback.is_some(),
+                                has_active_line: self.doc.active_line().is_some(),
+                                detached_video: self.layout_state.detached_video.detached,
+                                spellcheck_enabled: self.settings.spellcheck.enabled,
+                            };
                             let (cmd, strip_rect) = self.toolbar_strip.show(
                                 ui,
+                                &self.catalog,
+                                &self.commands,
                                 &pal,
                                 ppp,
                                 self.cached_is_light,
                                 toolbar_h,
+                                flags,
                             );
                             toolbar_cmd = cmd;
                             self.paint_toolbar_scene_detect_status(
@@ -3547,6 +3625,29 @@ impl AppShell {
                             pal_rev,
                             &self.catalog,
                         );
+                        self.dialogue_timing.config.snap_to_keyframes =
+                            self.audio.auto_snap_keyframes;
+                        self.settings.audio.auto_snap_keyframes = self.audio.auto_snap_keyframes;
+                        self.dialogue_timing.config.auto_commit = self.audio.auto_commit;
+                        self.settings.audio.auto_commit = self.audio.auto_commit;
+                        self.dialogue_timing.config.go_to_next_on_commit = self.audio.auto_next;
+                        self.settings.audio.spectrum = self.audio.spectrum_mode;
+                        self.settings.audio.spectrum_freq_scale =
+                            self.audio.spectrum_freq_scale.as_u8();
+                        if !self.hosted_by_app_core {
+                            match self.last_audio_action {
+                                Some(ui_audio::AudioPanelAction::OpenEqualizer) => {
+                                    self.dialogs.models.sync_from_settings(&self.settings);
+                                    self.dialogs.open = Some(ActiveDialog::AudioEqualizer);
+                                    self.last_audio_action = None;
+                                }
+                                Some(ui_audio::AudioPanelAction::GoToSelection) => {
+                                    self.execute_command("audio/go_to");
+                                    self.last_audio_action = None;
+                                }
+                                _ => {}
+                            }
+                        }
                     } else {
                         child.centered_and_justified(|ui| {
                             ui.label(
@@ -3909,8 +4010,11 @@ impl AppShell {
                     }
                 }
 
-                // Interactive draggable splitters with subtle border styling.
-                let sp_col = rgba(pal.border);
+                // Clear 1.0 px perimeter frames around every visible workspace panel (Light & Dark).
+                paint_panel_perimeter_frames(ui.painter(), &rects, &pal, ppp);
+
+                // Interactive draggable 6.0 px tactile sash splitters (channel + edge hairlines +
+                // centered pill grip highlighting on hover/drag).
                 let mh_rect = Rect::from_min_size(
                     Pos2::new(
                         avail.left() + comp.main_h_splitter.x,
@@ -3918,10 +4022,11 @@ impl AppShell {
                     ),
                     Vec2::new(comp.main_h_splitter.w, comp.main_h_splitter.h),
                 );
-                ui.painter().rect_filled(mh_rect, 0.0, sp_col);
                 let mh_resp =
                     ui.interact(mh_rect, ui.scope_id().with("split_main_h"), Sense::drag());
-                if mh_resp.hovered() || mh_resp.dragged() {
+                let mh_active = mh_resp.hovered() || mh_resp.dragged();
+                paint_tactile_sash_splitter(ui.painter(), mh_rect, true, mh_active, &pal, ppp);
+                if mh_active {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                 }
                 if mh_resp.dragged() {
@@ -3944,10 +4049,11 @@ impl AppShell {
                         Pos2::new(avail.left() + tv.x, avail.top() + tv.y),
                         Vec2::new(tv.w, tv.h),
                     );
-                    ui.painter().rect_filled(tv_rect, 0.0, sp_col);
                     let tv_resp =
                         ui.interact(tv_rect, ui.scope_id().with("split_top_v"), Sense::drag());
-                    if tv_resp.hovered() || tv_resp.dragged() {
+                    let tv_active = tv_resp.hovered() || tv_resp.dragged();
+                    paint_tactile_sash_splitter(ui.painter(), tv_rect, false, tv_active, &pal, ppp);
+                    if tv_active {
                         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                     }
                     if tv_resp.dragged() {
@@ -3970,10 +4076,11 @@ impl AppShell {
                         Pos2::new(avail.left() + ae.x, avail.top() + ae.y),
                         Vec2::new(ae.w, ae.h),
                     );
-                    ui.painter().rect_filled(ae_rect, 0.0, sp_col);
                     let ae_resp =
                         ui.interact(ae_rect, ui.scope_id().with("split_ae_h"), Sense::drag());
-                    if ae_resp.hovered() || ae_resp.dragged() {
+                    let ae_active = ae_resp.hovered() || ae_resp.dragged();
+                    paint_tactile_sash_splitter(ui.painter(), ae_rect, true, ae_active, &pal, ppp);
+                    if ae_active {
                         ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
                     }
                     if ae_resp.dragged() {
@@ -5644,6 +5751,107 @@ impl TextInputFocus {
 const fn is_numpad_key_chord(chord: KeyChord) -> bool {
     let code = chord.raw_code() & 0xFFFF;
     code >= 300 && code <= 315
+}
+
+#[inline]
+const fn mix_palette_rgb(a: theme::Rgba8, b: theme::Rgba8, num: u16, den: u16) -> egui::Color32 {
+    let inv = den.saturating_sub(num);
+    let safe_den = if den == 0 { 1 } else { den };
+    egui::Color32::from_rgb(
+        ((a.r as u16 * inv + b.r as u16 * num) / safe_den) as u8,
+        ((a.g as u16 * inv + b.g as u16 * num) / safe_den) as u8,
+        ((a.b as u16 * inv + b.b as u16 * num) / safe_den) as u8,
+    )
+}
+
+fn paint_panel_perimeter_frames(
+    painter: &egui::Painter,
+    rects: &LastPaneRects,
+    pal: &Palette,
+    ppp: f32,
+) {
+    let safe_ppp = if ppp.is_finite() {
+        ppp.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    let frame_col = mix_palette_rgb(pal.border, pal.text_secondary, 1, 4);
+    let frame_stroke = Stroke::new(1.0 / safe_ppp, frame_col);
+    for r in [rects.video, rects.audio, rects.edit_box, rects.grid]
+        .into_iter()
+        .flatten()
+    {
+        painter.rect_stroke(r, 0.0, frame_stroke, egui::StrokeKind::Inside);
+    }
+}
+
+fn paint_tactile_sash_splitter(
+    painter: &egui::Painter,
+    rect: Rect,
+    horizontal: bool,
+    active: bool,
+    pal: &Palette,
+    ppp: f32,
+) {
+    let safe_ppp = if ppp.is_finite() {
+        ppp.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    let channel_bg = if active {
+        mix_palette_rgb(pal.hover, pal.focus_ring, 3, 20)
+    } else {
+        mix_palette_rgb(pal.window_bg, pal.border, 2, 5)
+    };
+    painter.rect_filled(rect, 0.0, channel_bg);
+
+    let edge_col = if active {
+        mix_palette_rgb(pal.border, pal.focus_ring, 1, 2)
+    } else {
+        mix_palette_rgb(pal.border, pal.text_secondary, 1, 4)
+    };
+    let edge_stroke = Stroke::new(1.0 / safe_ppp, edge_col);
+    if horizontal {
+        let top = ui_theme::snap_px(rect.top(), safe_ppp);
+        let bot = ui_theme::snap_px(rect.bottom() - 1.0 / safe_ppp, safe_ppp);
+        painter.line_segment(
+            [Pos2::new(rect.left(), top), Pos2::new(rect.right(), top)],
+            edge_stroke,
+        );
+        painter.line_segment(
+            [Pos2::new(rect.left(), bot), Pos2::new(rect.right(), bot)],
+            edge_stroke,
+        );
+    } else {
+        let left = ui_theme::snap_px(rect.left(), safe_ppp);
+        let right = ui_theme::snap_px(rect.right() - 1.0 / safe_ppp, safe_ppp);
+        painter.line_segment(
+            [Pos2::new(left, rect.top()), Pos2::new(left, rect.bottom())],
+            edge_stroke,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(right, rect.top()),
+                Pos2::new(right, rect.bottom()),
+            ],
+            edge_stroke,
+        );
+    }
+
+    let grip_col = if active {
+        rgba(pal.focus_ring)
+    } else {
+        mix_palette_rgb(pal.border, pal.text_secondary, 1, 2)
+    };
+    let grip_size = if horizontal {
+        let len = (rect.width() - 8.0).clamp(6.0, 24.0);
+        Vec2::new(len, (rect.height() - 3.0).clamp(1.5, 2.5).min(2.0))
+    } else {
+        let len = (rect.height() - 8.0).clamp(6.0, 24.0);
+        Vec2::new((rect.width() - 3.0).clamp(1.5, 2.5).min(2.0), len)
+    };
+    let grip_rect = Rect::from_center_size(rect.center(), grip_size);
+    painter.rect_filled(grip_rect, egui::CornerRadius::same(1), grip_col);
 }
 
 const fn is_non_printable_always_key(

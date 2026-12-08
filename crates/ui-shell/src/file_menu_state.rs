@@ -25,8 +25,24 @@ const AEGISUB_FPS_CHOICES: [(&str, Option<f64>); 12] = [
 use theme::Palette;
 use ui_dialogs::{ActiveDialog, DialogAction, HelpTopic};
 use ui_dialogs_extra::ExportDialogAction;
-use ui_theme::icon_atlas::slot_uv;
-use ui_theme::{MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas};
+use ui_theme::{MenuIcon, build_menu_icon_atlas_padded};
+
+/// Transparent border padding (`>= 2 px`) around every icon cell in `hlouis_menu_icons`.
+pub(crate) const MENU_ICON_PAD_PX: usize = 2;
+
+/// Inner artwork resolution (`px`) + `2 * MENU_ICON_PAD_PX` cell size for menu icons at `ppp`.
+#[inline]
+#[must_use]
+pub(crate) fn menu_icon_dims_for_ppp(ppp: f32) -> (usize, usize) {
+    let safe_ppp = if ppp.is_finite() {
+        ppp.clamp(0.5, 8.0)
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let inner_px = ((18.0 * safe_ppp).round() as usize).clamp(18, 56);
+    (inner_px, inner_px + MENU_ICON_PAD_PX * 2)
+}
 
 /// Owner-decided Recent menu cap (10 most recently opened subtitle files, newest first).
 pub const MAX_RECENT_FILES: usize = 10;
@@ -84,15 +100,13 @@ struct MenuIconAtlasCache {
 
 impl MenuIconAtlasCache {
     fn ensure(&mut self, ui: &Ui, theme_rev: u64, pal: &Palette) -> TextureId {
-        let ppp = ui.ctx().pixels_per_point();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let slot_px = ((16.0 * ppp).round() as usize).clamp(16, 64);
-        let key = (theme_rev, slot_px);
+        let (inner_px, cell_px) = menu_icon_dims_for_ppp(ui.ctx().pixels_per_point());
+        let key = (theme_rev, cell_px);
         if self.key != Some(key) || self.texture.is_none() {
-            let img = build_menu_icon_atlas(slot_px, pal);
+            let img = build_menu_icon_atlas_padded(inner_px, MENU_ICON_PAD_PX, pal);
             let tex = ui
                 .ctx()
-                .load_texture("hlouis_menu_icons", img, TextureOptions::NEAREST);
+                .load_texture("hlouis_menu_icons", img, TextureOptions::LINEAR);
             self.texture = Some(tex);
             self.key = Some(key);
         }
@@ -447,11 +461,12 @@ impl FileMenuState {
         self.menu_icon_atlas.ensure(ui, theme_rev, pal)
     }
 
-    /// Returns the unified menu atlas UV rect for `icon`.
+    /// Returns the `LINEAR`-safe half-texel-inset unified menu atlas UV rect for `icon`.
     #[inline]
     #[must_use]
-    pub(crate) fn menu_icon_uv(icon: MenuIcon) -> Rect {
-        slot_uv(icon.slot_index(), MENU_ICON_COUNT)
+    pub(crate) fn menu_icon_uv(icon: MenuIcon, ppp: f32) -> Rect {
+        let (_inner_px, cell_px) = menu_icon_dims_for_ppp(ppp);
+        icon.uv_inset(cell_px)
     }
 }
 
@@ -565,7 +580,7 @@ impl AppShell {
     pub(crate) fn try_handle_file_menu_command(&mut self, cmd_id: &str) -> bool {
         let any_dirty = self.doc.is_dirty() || self.file_menu.second_sub_dirty;
         match cmd_id {
-            "subtitle/new" => {
+            "subtitle/new" | "file/new" => {
                 if any_dirty {
                     self.file_menu.pending_unsaved_action =
                         Some(UnsavedPendingAction::NewSubtitles);
@@ -575,7 +590,7 @@ impl AppShell {
                 }
                 true
             }
-            "subtitle/open" => {
+            "subtitle/open" | "file/open" => {
                 if any_dirty {
                     self.file_menu.pending_unsaved_action =
                         Some(UnsavedPendingAction::OpenSubtitles);

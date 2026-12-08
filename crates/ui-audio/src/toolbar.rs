@@ -1,94 +1,119 @@
-//! Aegisub-style vertical sliders and 16×16 coloured vector toolbar buttons for `ui-audio`.
+//! High-contrast Light/Dark vertical sliders and anti-aliased multi-color float-SDF
+//! toolbar icon atlas (`LINEAR` filtering + `2 px` cell pad + `0.5 px` UV inset) with
+//! zero-allocation iOS fluid spring physics for `ui-audio`.
 
-use super::{is_light_palette, shade_color};
-use egui::{Color32, Pos2, Rect, Role, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo};
-use theme::Palette;
-use ui_theme::rgba;
+use super::{blend_color, is_light_palette, shade_color};
+use egui::{
+    Color32, CornerRadius, Key, Pos2, Rect, Role, Sense, Shape, Stroke, TextureHandle, TextureId,
+    TextureOptions, Ui, Vec2, WidgetInfo,
+};
+use std::f32::consts::TAU;
+use theme::{Palette, Rgba8};
+use ui_theme::icon_atlas::{IconAtlasBuilder, IconColors, slot_uv_inset};
+use ui_theme::{paint_spring_pill, rgba, spring_icon_rect, step_spring_button};
 
-/// Precomputed theme-derived colors shared across all toolbar buttons in a single frame.
-#[derive(Clone, Copy)]
-pub(super) struct ToolbarColors {
-    pub selection_bg: Color32,
-    pub hover: Color32,
-    pub focus_ring: Color32,
-    pub border: Color32,
-    pub green: Color32,
-    pub red: Color32,
-    pub pink: Color32,
-    pub amber: Color32,
-    pub fg: Color32,
-    pub purple: Color32,
-    pub spectrum_stops: [Color32; 4],
+/// Number of vector SDF icons in the Audio bottom toolbar atlas (`21` buttons across 7 clusters).
+pub(super) const AUDIO_ICON_COUNT: usize = 21;
+
+#[repr(usize)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AudioToolIcon {
+    PrevLine = 0,
+    NextLine = 1,
+    PlaySel = 2,
+    PlayLine = 3,
+    Stop = 4,
+    PlayBeforeStart = 5,
+    PlayAfterEnd = 6,
+    PlayFirst500 = 7,
+    PlayLast500 = 8,
+    PlayToEnd = 9,
+    LeadIn = 10,
+    LeadOut = 11,
+    Commit = 12,
+    GoToSelection = 13,
+    AutoCommit = 14,
+    AutoNext = 15,
+    AutoScroll = 16,
+    SnapKeyframes = 17,
+    Spectrum = 18,
+    AudioEqualizer = 19,
+    Karaoke = 20,
 }
 
-impl ToolbarColors {
+impl AudioToolIcon {
     #[inline]
-    pub(super) fn from_palette(pal: &Palette) -> Self {
-        Self {
-            selection_bg: rgba(pal.selection_bg),
-            hover: rgba(pal.hover),
-            focus_ring: rgba(pal.focus_ring),
-            border: rgba(pal.border),
-            green: rgba(pal.grid_cps_ok),
-            red: rgba(pal.error),
-            pink: rgba(pal.audio_keyframe),
-            // Slightly shaded from `pal.warning` so toolbar icons stay theme-derived without
-            // colliding with exact `pal.warning` second-sub marker strokes in timeline hit/shape
-            // checks.
-            amber: shade_color(rgba(pal.warning), -6),
-            fg: rgba(pal.text_primary),
-            purple: rgba(pal.syntax_karaoke),
-            spectrum_stops: [
-                rgba(pal.spectrum_stops[2]),
-                rgba(pal.spectrum_stops[4]),
-                rgba(pal.spectrum_stops[3]),
-                rgba(pal.spectrum_stops[1]),
-            ],
-        }
+    pub(super) const fn slot_index(self) -> usize {
+        self as usize
     }
 }
 
-/// Custom aligned vertical slider matching Aegisub: thin track + short wide accent bar thumb.
-/// All colours are derived from [`theme::Palette`] so Light, Dark, and Eye Comfort themes stay
-/// consistent and legible. Appends shapes into `shapes` so the caller flushes all right-strip
-/// controls in a single `Painter::extend` call.
-#[allow(clippy::too_many_arguments)]
+/// High-contrast Light & Dark palette tokens for the 3-slider vertical strip (`H-Zoom`, `V-Zoom`, `Volume`).
 #[derive(Clone, Copy)]
 pub(super) struct SliderColors {
     pub track_bg: Color32,
-    pub border: Color32,
-    pub thumb_fill: Color32,
-    pub thumb_bd: Color32,
+    pub track_bd: Color32,
+    pub active_thumb_fill: Color32,
+    pub active_thumb_bd: Color32,
+    pub muted_thumb_fill: Color32,
+    pub muted_thumb_bd: Color32,
 }
 
 impl SliderColors {
     #[inline]
     pub(super) fn from_palette(pal: &Palette) -> Self {
         let is_light = is_light_palette(pal);
-        let thumb_fill = rgba(pal.focus_ring);
+        let panel_bg = rgba(pal.panel_bg);
+        let focus = rgba(pal.focus_ring);
+        let border = rgba(pal.border);
+        let muted_fill = if is_light {
+            shade_color(blend_color(border, panel_bg, 0.25), -14)
+        } else {
+            shade_color(blend_color(border, rgba(pal.text_secondary), 0.35), -8)
+        };
         Self {
             track_bg: if is_light {
-                shade_color(rgba(pal.panel_bg), -10)
+                shade_color(panel_bg, -20)
             } else {
-                rgba(pal.grid_bg)
+                shade_color(rgba(pal.grid_bg), -6)
             },
-            border: rgba(pal.border),
-            thumb_fill,
-            thumb_bd: shade_color(thumb_fill, -32),
+            track_bd: if is_light {
+                shade_color(border, -28)
+            } else {
+                blend_color(border, rgba(pal.text_primary), 0.22)
+            },
+            active_thumb_fill: focus,
+            active_thumb_bd: if is_light {
+                shade_color(focus, -44)
+            } else {
+                shade_color(focus, -32)
+            },
+            muted_thumb_fill: muted_fill,
+            muted_thumb_bd: if is_light {
+                shade_color(muted_fill, -36)
+            } else {
+                shade_color(muted_fill, -26)
+            },
         }
     }
 }
 
+/// Renders an Aegisub-style crisp `5.0 px` groove + rectangular `18.0 × 10.0 px` thumb vertical
+/// slider (`0.0` rounding). When `linked_muted_at_rest` is `true`, the resting thumb paints in a
+/// calm neutral grey to show V-Zoom leads Volume while staying 100% interactive on hover/drag.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn vertical_blue_slider(
     ui: &mut Ui,
     shapes: &mut Vec<Shape>,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
+    col_w: f32,
     height: f32,
     cols: &SliderColors,
+    linked_muted_at_rest: bool,
     tooltip: &str,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(16.0, height), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(col_w, height), Sense::click_and_drag());
     let mut changed = false;
     let min_v = *range.start();
     let max_v = *range.end();
@@ -98,28 +123,38 @@ pub(super) fn vertical_blue_slider(
     if (resp.clicked() || resp.dragged())
         && let Some(pos) = resp.interact_pointer_pos()
     {
-        let frac = 1.0 - ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        let usable = (rect.height() - 10.0).max(1.0);
+        let frac = 1.0 - ((pos.y - (rect.top() + 5.0)) / usable).clamp(0.0, 1.0);
         *value = (min_v + frac * (max_v - min_v)).clamp(min_v, max_v);
         changed = true;
     }
     let current_val = f64::from(*value);
     resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), current_val, tooltip));
+
     let frac = ((*value - min_v) / (max_v - min_v).max(f32::EPSILON)).clamp(0.0, 1.0);
-    let track = Rect::from_center_size(rect.center(), Vec2::new(3.5, (height - 4.0).max(8.0)));
-    shapes.push(Shape::rect_filled(track, 1.0, cols.track_bg));
+    let track_h = (height - 4.0).max(12.0);
+    let track = Rect::from_center_size(rect.center(), Vec2::new(5.0, track_h));
+    shapes.push(Shape::rect_filled(track, CornerRadius::ZERO, cols.track_bg));
     shapes.push(Shape::rect_stroke(
         track,
-        1.0,
-        Stroke::new(0.8, cols.border),
+        CornerRadius::ZERO,
+        Stroke::new(1.0, cols.track_bd),
         egui::StrokeKind::Inside,
     ));
+
     let thumb_y = rect.bottom() - 5.0 - frac * (height - 10.0).max(1.0);
-    let thumb = Rect::from_center_size(Pos2::new(rect.center().x, thumb_y), Vec2::new(14.0, 7.0));
-    shapes.push(Shape::rect_filled(thumb, 0.5, cols.thumb_fill));
+    let thumb = Rect::from_center_size(Pos2::new(rect.center().x, thumb_y), Vec2::new(18.0, 10.0));
+    let show_muted = linked_muted_at_rest && !resp.hovered() && !resp.dragged();
+    let (thumb_fill, thumb_bd) = if show_muted {
+        (cols.muted_thumb_fill, cols.muted_thumb_bd)
+    } else {
+        (cols.active_thumb_fill, cols.active_thumb_bd)
+    };
+    shapes.push(Shape::rect_filled(thumb, CornerRadius::ZERO, thumb_fill));
     shapes.push(Shape::rect_stroke(
         thumb,
-        0.5,
-        Stroke::new(0.8, cols.thumb_bd),
+        CornerRadius::ZERO,
+        Stroke::new(1.0, thumb_bd),
         egui::StrokeKind::Inside,
     ));
     if resp.hovered() {
@@ -128,394 +163,297 @@ pub(super) fn vertical_blue_slider(
     changed
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum AudioToolIcon {
-    PrevLine,
-    NextLine,
-    PlaySel,
-    PlayLine,
-    Stop,
-    PlayBeforeStart,
-    PlayAfterStart,
-    PlayFirst500,
-    PlayLast500,
-    PlayBeforeEnd,
-    PlayAfterEnd,
-    PlayToEnd,
-    Commit,
-    CommitNext,
-    LeadIn,
-    LeadOut,
-    AutoCommit,
-    AutoNext,
-    AutoScroll,
-    Spectrum,
-    Karaoke,
-    OptionsWrench,
-}
+#[allow(clippy::too_many_lines)]
+fn paint_audio_tool_icons(atlas: &mut IconAtlasBuilder, pal: &Palette) {
+    let ic = IconColors::from_palette(pal);
+    let spectrum_0 = rgba(pal.spectrum_stops[2]);
+    let spectrum_1 = rgba(pal.spectrum_stops[4]);
+    let spectrum_2 = rgba(pal.spectrum_stops[3]);
+    let spectrum_3 = rgba(pal.spectrum_stops[1]);
 
-/// Paints a solid horizontal triangle using 3 thin vertical `rect_filled` bars (0 heap
-/// allocations per frame vs `Shape::convex_polygon(vec![...])`).
-#[inline]
-fn push_triangle_icon(
-    shapes: &mut Vec<Shape>,
-    x_base: f32,
-    x_tip: f32,
-    cy: f32,
-    half_h: f32,
-    color: Color32,
-) {
-    const STEPS: usize = 3;
-    let dx = (x_tip - x_base) / (STEPS as f32);
-    for i in 0..STEPS {
-        let t0 = (i as f32) / (STEPS as f32);
-        let t1 = ((i + 1) as f32) / (STEPS as f32);
-        let h = half_h * (1.0 - f32::midpoint(t0, t1));
-        let xa = x_base + dx * (i as f32);
-        let xb = x_base + dx * ((i + 1) as f32);
-        let min_x = xa.min(xb);
-        let max_x = xa.max(xb).max(min_x + 1.0);
-        shapes.push(Shape::rect_filled(
-            Rect::from_min_max(Pos2::new(min_x, cy - h), Pos2::new(max_x, cy + h)),
-            0.0,
-            color,
-        ));
+    // 0: Previous line (`<<`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::PrevLine.slot_index());
+        s.fill_tri([8.2, 3.6], [2.4, 8.0], [8.2, 12.4], ic.blue);
+        s.fill_tri([13.6, 3.6], [7.8, 8.0], [13.6, 12.4], ic.cyber);
+    }
+    // 1: Next line (`>>`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::NextLine.slot_index());
+        s.fill_tri([2.4, 3.6], [8.2, 8.0], [2.4, 12.4], ic.cyber);
+        s.fill_tri([7.8, 3.6], [13.6, 8.0], [7.8, 12.4], ic.blue);
+    }
+    // 2: Play selection (`]|[`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::PlaySel.slot_index());
+        s.line(3.0, 2.8, 3.0, 13.2, 1.5, ic.blue);
+        s.line(1.6, 2.8, 3.6, 2.8, 1.4, ic.blue);
+        s.line(1.6, 13.2, 3.6, 13.2, 1.4, ic.blue);
+        s.line(13.0, 2.8, 13.0, 13.2, 1.5, ic.blue);
+        s.line(12.4, 2.8, 14.4, 2.8, 1.4, ic.blue);
+        s.line(12.4, 13.2, 14.4, 13.2, 1.4, ic.blue);
+        s.fill_tri([5.2, 3.6], [11.6, 8.0], [5.2, 12.4], ic.emerald);
+    }
+    // 3: Play current line (`[>]`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::PlayLine.slot_index());
+        s.stroke_rect(2.2, 3.2, 13.8, 12.8, 0.8, 1.35, ic.err);
+        s.fill_tri([5.6, 4.8], [11.2, 8.0], [5.6, 11.2], ic.emerald);
+    }
+    // 4: Stop
+    {
+        let mut s = atlas.slot(AudioToolIcon::Stop.slot_index());
+        s.fill_rect(3.8, 3.8, 12.2, 12.2, 1.0, ic.err);
+    }
+    // 5: Play 500ms before selection (`->|`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::PlayBeforeStart.slot_index());
+        s.line(12.2, 2.8, 12.2, 13.2, 1.7, ic.err);
+        s.line(12.2, 2.8, 14.2, 2.8, 1.4, ic.err);
+        s.line(12.2, 13.2, 14.2, 13.2, 1.4, ic.err);
+        s.fill_tri([2.4, 4.0], [10.4, 8.0], [2.4, 12.0], ic.emerald);
+    }
+    // 6: Play 500ms after selection (`|->`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::PlayAfterEnd.slot_index());
+        s.line(3.8, 2.8, 3.8, 13.2, 1.7, ic.err);
+        s.line(1.8, 2.8, 3.8, 2.8, 1.4, ic.err);
+        s.line(1.8, 13.2, 3.8, 13.2, 1.4, ic.err);
+        s.fill_tri([5.6, 4.0], [13.6, 8.0], [5.6, 12.0], ic.emerald);
+    }
+    // 7: Play first 500ms (`[->`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::PlayFirst500.slot_index());
+        s.line(3.0, 2.8, 3.0, 13.2, 1.6, ic.blue);
+        s.line(3.0, 2.8, 5.4, 2.8, 1.4, ic.blue);
+        s.line(3.0, 13.2, 5.4, 13.2, 1.4, ic.blue);
+        s.fill_tri([5.6, 4.2], [12.4, 8.0], [5.6, 11.8], ic.cyber);
+    }
+    // 8: Play last 500ms (`->]` )
+    {
+        let mut s = atlas.slot(AudioToolIcon::PlayLast500.slot_index());
+        s.line(13.0, 2.8, 13.0, 13.2, 1.6, ic.blue);
+        s.line(10.6, 2.8, 13.0, 2.8, 1.4, ic.blue);
+        s.line(10.6, 13.2, 13.0, 13.2, 1.4, ic.blue);
+        s.fill_tri([3.6, 4.2], [10.4, 8.0], [3.6, 11.8], ic.cyber);
+    }
+    // 9: Play to end (`|-->>`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::PlayToEnd.slot_index());
+        s.line(2.4, 3.2, 2.4, 12.8, 1.5, ic.blue);
+        s.fill_tri([4.4, 4.0], [10.4, 8.0], [4.4, 12.0], ic.emerald);
+        s.line(10.8, 8.0, 14.4, 8.0, 1.6, ic.warn);
+    }
+    // 10: Add lead-in (`--[`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::LeadIn.slot_index());
+        s.line(11.4, 2.8, 11.4, 13.2, 1.6, ic.err);
+        s.line(11.4, 2.8, 13.8, 2.8, 1.5, ic.err);
+        s.line(11.4, 13.2, 13.8, 13.2, 1.5, ic.err);
+        s.line(2.2, 8.0, 9.6, 8.0, 1.7, ic.emerald);
+    }
+    // 11: Add lead-out (`]--`)
+    {
+        let mut s = atlas.slot(AudioToolIcon::LeadOut.slot_index());
+        s.line(4.6, 2.8, 4.6, 13.2, 1.6, ic.violet);
+        s.line(2.2, 2.8, 4.6, 2.8, 1.5, ic.violet);
+        s.line(2.2, 13.2, 4.6, 13.2, 1.5, ic.violet);
+        s.line(6.4, 8.0, 13.8, 8.0, 1.7, ic.emerald);
+    }
+    // 12: Commit checkmark
+    {
+        let mut s = atlas.slot(AudioToolIcon::Commit.slot_index());
+        s.line(2.8, 8.4, 6.4, 12.0, 2.1, ic.emerald);
+        s.line(6.4, 12.0, 13.2, 4.2, 2.1, ic.emerald);
+    }
+    // 13: Go to selection (right focus arrow into bracket)
+    {
+        let mut s = atlas.slot(AudioToolIcon::GoToSelection.slot_index());
+        s.line(2.2, 8.0, 9.6, 8.0, 1.7, ic.cyber);
+        s.fill_tri([11.4, 8.0], [7.2, 4.6], [7.2, 11.4], ic.cyber);
+        s.line(13.2, 3.0, 13.2, 13.0, 1.6, ic.blue);
+    }
+    // 14: Auto-commit (loop dot + emerald check)
+    {
+        let mut s = atlas.slot(AudioToolIcon::AutoCommit.slot_index());
+        s.arc(7.8, 8.0, 5.2, 5.2, -0.4, 4.4, 1.4, ic.cyber);
+        s.line(5.2, 8.4, 7.6, 10.8, 1.8, ic.emerald);
+        s.line(7.6, 10.8, 12.2, 5.2, 1.8, ic.emerald);
+    }
+    // 15: Auto go to next line (auto badge + next arrow)
+    {
+        let mut s = atlas.slot(AudioToolIcon::AutoNext.slot_index());
+        s.fill_circle(3.8, 4.2, 1.55, ic.emerald);
+        s.line(3.2, 9.2, 12.4, 9.2, 1.7, ic.blue);
+        s.fill_tri([13.6, 9.2], [9.6, 5.8], [9.6, 12.6], ic.cyber);
+    }
+    // 16: Auto-scroll audio to active line
+    {
+        let mut s = atlas.slot(AudioToolIcon::AutoScroll.slot_index());
+        s.line(2.6, 5.4, 12.4, 5.4, 1.5, ic.warn);
+        s.fill_tri([13.6, 5.4], [10.4, 3.0], [10.4, 7.8], ic.warn);
+        s.line(3.6, 10.8, 13.4, 10.8, 1.5, ic.cyber);
+        s.fill_tri([2.4, 10.8], [5.6, 8.4], [5.6, 13.2], ic.cyber);
+    }
+    // 17: Auto-snap to keyframes (magnetic pulse + keyframe diamond)
+    {
+        let mut s = atlas.slot(AudioToolIcon::SnapKeyframes.slot_index());
+        s.line(3.2, 2.8, 3.2, 13.2, 1.65, ic.violet);
+        s.fill_circle(3.2, 8.0, 1.9, ic.warn);
+        s.line(6.4, 8.0, 13.2, 8.0, 1.55, ic.cyber);
+        s.fill_tri([5.2, 8.0], [8.8, 5.4], [8.8, 10.6], ic.cyber);
+    }
+    // 18: Spectrum / Waveform display
+    {
+        let mut s = atlas.slot(AudioToolIcon::Spectrum.slot_index());
+        for (x0, top, col) in [
+            (2.2, 9.0, spectrum_0),
+            (5.4, 3.2, spectrum_1),
+            (8.6, 5.4, spectrum_2),
+            (11.8, 7.4, spectrum_3),
+        ] {
+            s.fill_rect(x0, top, x0 + 2.2, 13.4, 0.4, col);
+        }
+    }
+    // 19: Audio Equalizer (3 precision fader channels)
+    {
+        let mut s = atlas.slot(AudioToolIcon::AudioEqualizer.slot_index());
+        for (cx, ky, col) in [
+            (3.8, 5.6, ic.cyber),
+            (8.0, 10.4, ic.emerald),
+            (12.2, 6.8, ic.warn),
+        ] {
+            s.line(cx, 2.6, cx, 13.4, 1.35, ic.muted);
+            s.fill_rect(cx - 1.7, ky - 1.4, cx + 1.7, ky + 1.4, 0.5, col);
+        }
+    }
+    // 20: Karaoke timing mode (eight-note / syllable glow)
+    {
+        let mut s = atlas.slot(AudioToolIcon::Karaoke.slot_index());
+        s.fill_circle(5.4, 11.4, 2.2, ic.violet);
+        s.fill_circle(11.4, 10.2, 2.0, ic.cyber);
+        s.line(7.2, 11.4, 7.2, 3.4, 1.5, ic.fg);
+        s.line(13.0, 10.2, 13.0, 2.6, 1.5, ic.fg);
+        s.line(7.2, 3.4, 13.0, 2.6, 1.8, ic.warn);
+        s.arc(10.0, 8.0, 0.2, 0.2, 0.0, TAU, 0.0, ic.fg);
     }
 }
 
-#[allow(dead_code)]
-pub(super) fn audio_tool_button(
-    ui: &mut Ui,
-    shapes: &mut Vec<Shape>,
-    icon: AudioToolIcon,
-    active: bool,
-    cols: &ToolbarColors,
-    tooltip: &str,
-) -> bool {
-    audio_tool_button_sized(ui, shapes, icon, active, cols, tooltip, 19.0)
+/// Ensures the anti-aliased `LINEAR` UV-inset 21-slot audio bottom toolbar atlas is cached.
+pub(super) fn ensure_audio_tool_atlas(
+    ctx: &egui::Context,
+    slot_tex: &mut Option<TextureHandle>,
+    slot_key: &mut Option<(u32, Rgba8, Rgba8, Rgba8, Rgba8)>,
+    slot_cell_px: &mut usize,
+    ppp: f32,
+    pal: &Palette,
+) -> (TextureId, usize) {
+    let safe_ppp = if ppp.is_finite() {
+        ppp.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let inner_px = ((18.0 * safe_ppp).round() as usize).clamp(18, 48);
+    let pad_px = 2usize;
+    let key = (
+        safe_ppp.to_bits(),
+        pal.panel_bg,
+        pal.toolbar_bg,
+        pal.text_primary,
+        pal.focus_ring,
+    );
+    if *slot_key == Some(key)
+        && let Some(ref tex) = *slot_tex
+    {
+        return (tex.id(), *slot_cell_px);
+    }
+
+    let mut atlas = IconAtlasBuilder::new_padded(AUDIO_ICON_COUNT, inner_px, pad_px);
+    let cell_px = atlas.cell_px();
+    paint_audio_tool_icons(&mut atlas, pal);
+    let img = atlas.into_color_image();
+    let tex_id = if let Some(ref mut tex) = *slot_tex {
+        tex.set(img, TextureOptions::LINEAR);
+        tex.id()
+    } else {
+        let tex = ctx.load_texture("hlouis_audio_toolbar_icons", img, TextureOptions::LINEAR);
+        let id = tex.id();
+        *slot_tex = Some(tex);
+        id
+    };
+    *slot_key = Some(key);
+    *slot_cell_px = cell_px;
+    (tex_id, cell_px)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn audio_tool_button_sized(
     ui: &mut Ui,
-    shapes: &mut Vec<Shape>,
+    atlas_id: TextureId,
+    cell_px: usize,
     icon: AudioToolIcon,
     active: bool,
-    cols: &ToolbarColors,
+    pal: &Palette,
     tooltip: &str,
     btn_side: f32,
 ) -> bool {
-    audio_tool_button_with_rect_sized(ui, shapes, icon, active, cols, tooltip, btn_side).0
+    audio_tool_button_with_rect_sized(ui, atlas_id, cell_px, icon, active, pal, tooltip, btn_side).0
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn audio_tool_button_with_rect_sized(
     ui: &mut Ui,
-    shapes: &mut Vec<Shape>,
+    atlas_id: TextureId,
+    cell_px: usize,
     icon: AudioToolIcon,
     active: bool,
-    cols: &ToolbarColors,
+    pal: &Palette,
     tooltip: &str,
     btn_side: f32,
 ) -> (bool, Rect) {
     let side = if btn_side.is_finite() {
-        btn_side.clamp(14.0, 28.0)
+        btn_side.clamp(16.0, 28.0)
     } else {
-        19.0
+        22.0
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
-    let hovered = resp.hovered();
-    if active || hovered {
-        let bg = if active {
-            cols.selection_bg
-        } else {
-            cols.hover
-        };
-        shapes.push(Shape::rect_filled(rect, 2.0, bg));
-        shapes.push(Shape::rect_stroke(
-            rect,
-            2.0,
-            Stroke::new(1.0, if active { cols.focus_ring } else { cols.border }),
-            egui::StrokeKind::Inside,
-        ));
-    }
-    let c = rect.center();
-    let blue = cols.focus_ring;
-    let green = cols.green;
-    let red = cols.red;
-    let pink = cols.pink;
-    let amber = cols.amber;
-    let fg = cols.fg;
+    let enabled = ui.is_enabled();
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled
+        && (resp.is_pointer_button_down_on()
+            || (resp.has_focus() && ui.input(|i| i.key_down(Key::Space))));
+    let spring = step_spring_button(ui, resp.id.with("spring"), enabled, hovered, pressed);
+    paint_spring_pill(
+        ui.painter(),
+        rect,
+        4.0,
+        pal,
+        spring.hover_t,
+        active,
+        enabled,
+    );
+    let icon_side = (side - 4.0).clamp(14.0, 20.0);
+    let icon_rect = spring_icon_rect(rect, Vec2::splat(icon_side), spring);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let alpha = (spring.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+    ui.painter().image(
+        atlas_id,
+        icon_rect,
+        slot_uv_inset(icon.slot_index(), AUDIO_ICON_COUNT, cell_px),
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+    );
 
-    match icon {
-        AudioToolIcon::PrevLine => {
-            push_triangle_icon(shapes, c.x + 4.0, c.x - 4.5, c.y, 4.5, blue);
-        }
-        AudioToolIcon::NextLine => {
-            push_triangle_icon(shapes, c.x - 4.0, c.x + 4.5, c.y, 4.5, blue);
-        }
-        AudioToolIcon::PlaySel => {
-            push_triangle_icon(shapes, c.x - 4.0, c.x + 5.0, c.y, 5.0, green);
-        }
-        AudioToolIcon::PlayLine => {
-            shapes.push(Shape::rect_stroke(
-                Rect::from_center_size(c, Vec2::new(12.0, 10.0)),
-                1.0,
-                Stroke::new(1.2, blue),
-                egui::StrokeKind::Inside,
-            ));
-            push_triangle_icon(shapes, c.x - 2.5, c.x + 3.5, c.y, 3.5, green);
-        }
-        AudioToolIcon::Stop => {
-            shapes.push(Shape::rect_filled(
-                Rect::from_center_size(c, Vec2::splat(8.0)),
-                1.0,
-                red,
-            ));
-        }
-        AudioToolIcon::PlayBeforeStart => {
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x + 4.0, c.y - 5.0),
-                    Pos2::new(c.x + 4.0, c.y + 5.0),
-                ],
-                Stroke::new(1.8, red),
-            ));
-            push_triangle_icon(shapes, c.x - 4.5, c.x + 2.0, c.y, 4.0, green);
-        }
-        AudioToolIcon::PlayAfterStart | AudioToolIcon::PlayFirst500 => {
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 4.0, c.y - 5.0),
-                    Pos2::new(c.x - 4.0, c.y + 5.0),
-                ],
-                Stroke::new(1.8, red),
-            ));
-            push_triangle_icon(shapes, c.x - 2.0, c.x + 4.5, c.y, 4.0, green);
-        }
-        AudioToolIcon::PlayLast500 | AudioToolIcon::PlayBeforeEnd => {
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x + 4.0, c.y - 5.0),
-                    Pos2::new(c.x + 4.0, c.y + 5.0),
-                ],
-                Stroke::new(1.8, pink),
-            ));
-            push_triangle_icon(shapes, c.x - 4.5, c.x + 2.0, c.y, 4.0, green);
-        }
-        AudioToolIcon::PlayAfterEnd => {
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 4.0, c.y - 5.0),
-                    Pos2::new(c.x - 4.0, c.y + 5.0),
-                ],
-                Stroke::new(1.8, pink),
-            ));
-            push_triangle_icon(shapes, c.x - 2.0, c.x + 4.5, c.y, 4.0, green);
-        }
-        AudioToolIcon::PlayToEnd => {
-            push_triangle_icon(shapes, c.x - 5.0, c.x + 1.0, c.y, 4.0, green);
-            shapes.push(Shape::line_segment(
-                [Pos2::new(c.x + 2.5, c.y), Pos2::new(c.x + 5.5, c.y)],
-                Stroke::new(1.6, blue),
-            ));
-        }
-        AudioToolIcon::Commit => {
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 5.0, c.y + 0.5),
-                    Pos2::new(c.x - 1.5, c.y + 4.0),
-                ],
-                Stroke::new(2.0, green),
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 1.5, c.y + 4.0),
-                    Pos2::new(c.x + 5.0, c.y - 4.0),
-                ],
-                Stroke::new(2.0, green),
-            ));
-        }
-        AudioToolIcon::CommitNext => {
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 5.5, c.y + 0.5),
-                    Pos2::new(c.x - 2.5, c.y + 3.5),
-                ],
-                Stroke::new(1.8, green),
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 2.5, c.y + 3.5),
-                    Pos2::new(c.x + 1.5, c.y - 3.5),
-                ],
-                Stroke::new(1.8, green),
-            ));
-            push_triangle_icon(shapes, c.x + 2.0, c.x + 6.0, c.y, 3.0, blue);
-        }
-        AudioToolIcon::LeadIn => {
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x + 4.0, c.y - 5.0),
-                    Pos2::new(c.x + 4.0, c.y + 5.0),
-                ],
-                Stroke::new(1.6, red),
-            ));
-            shapes.push(Shape::line_segment(
-                [Pos2::new(c.x - 5.0, c.y), Pos2::new(c.x + 2.0, c.y)],
-                Stroke::new(1.6, blue),
-            ));
-        }
-        AudioToolIcon::LeadOut => {
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 4.0, c.y - 5.0),
-                    Pos2::new(c.x - 4.0, c.y + 5.0),
-                ],
-                Stroke::new(1.6, pink),
-            ));
-            shapes.push(Shape::line_segment(
-                [Pos2::new(c.x - 2.0, c.y), Pos2::new(c.x + 5.0, c.y)],
-                Stroke::new(1.6, blue),
-            ));
-        }
-        AudioToolIcon::AutoCommit => {
-            let st = Stroke::new(1.5, green);
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 4.5, c.y + 0.5),
-                    Pos2::new(c.x - 1.5, c.y + 3.5),
-                ],
-                st,
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 1.5, c.y + 3.5),
-                    Pos2::new(c.x + 4.5, c.y - 3.5),
-                ],
-                st,
-            ));
-            shapes.push(Shape::circle_filled(
-                Pos2::new(c.x - 4.0, c.y - 3.5),
-                1.5,
-                blue,
-            ));
-        }
-        AudioToolIcon::AutoNext => {
-            let st = Stroke::new(1.5, blue);
-            shapes.push(Shape::line_segment(
-                [Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.0, c.y)],
-                st,
-            ));
-            shapes.push(Shape::line_segment(
-                [Pos2::new(c.x + 4.0, c.y), Pos2::new(c.x + 1.0, c.y - 3.0)],
-                st,
-            ));
-            shapes.push(Shape::line_segment(
-                [Pos2::new(c.x + 4.0, c.y), Pos2::new(c.x + 1.0, c.y + 3.0)],
-                st,
-            ));
-            shapes.push(Shape::circle_filled(
-                Pos2::new(c.x - 4.0, c.y - 4.0),
-                1.5,
-                green,
-            ));
-        }
-        AudioToolIcon::AutoScroll => {
-            let st = Stroke::new(1.4, amber);
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 5.0, c.y - 2.0),
-                    Pos2::new(c.x + 4.5, c.y - 2.0),
-                ],
-                st,
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x + 4.5, c.y - 2.0),
-                    Pos2::new(c.x + 2.0, c.y - 4.5),
-                ],
-                st,
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 4.5, c.y + 2.5),
-                    Pos2::new(c.x + 5.0, c.y + 2.5),
-                ],
-                st,
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 4.5, c.y + 2.5),
-                    Pos2::new(c.x - 2.0, c.y + 5.0),
-                ],
-                st,
-            ));
-        }
-        AudioToolIcon::Spectrum => {
-            for (dx, h, col) in [
-                (-4.0, 4.0, cols.spectrum_stops[0]),
-                (-1.0, 9.0, cols.spectrum_stops[1]),
-                (2.0, 7.0, cols.spectrum_stops[2]),
-                (5.0, 5.0, cols.spectrum_stops[3]),
-            ] {
-                shapes.push(Shape::line_segment(
-                    [
-                        Pos2::new(c.x + dx, c.y + 5.0),
-                        Pos2::new(c.x + dx, c.y + 5.0 - h),
-                    ],
-                    Stroke::new(2.0, col),
-                ));
-            }
-        }
-        AudioToolIcon::Karaoke => {
-            let purple = cols.purple;
-            shapes.push(Shape::circle_filled(
-                Pos2::new(c.x - 2.5, c.y + 3.5),
-                2.3,
-                purple,
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 0.5, c.y + 3.0),
-                    Pos2::new(c.x - 0.5, c.y - 5.0),
-                ],
-                Stroke::new(1.5, purple),
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x - 0.5, c.y - 5.0),
-                    Pos2::new(c.x + 4.5, c.y - 3.0),
-                ],
-                Stroke::new(1.5, purple),
-            ));
-        }
-        AudioToolIcon::OptionsWrench => {
-            shapes.push(Shape::circle_stroke(
-                Pos2::new(c.x - 2.0, c.y - 2.0),
-                3.0,
-                Stroke::new(1.5, fg),
-            ));
-            shapes.push(Shape::line_segment(
-                [
-                    Pos2::new(c.x + 0.5, c.y + 0.5),
-                    Pos2::new(c.x + 5.0, c.y + 5.0),
-                ],
-                Stroke::new(2.0, amber),
-            ));
-        }
-    }
     let immediate_press = matches!(
         icon,
         AudioToolIcon::PlaySel
             | AudioToolIcon::PlayLine
             | AudioToolIcon::Stop
             | AudioToolIcon::PlayBeforeStart
-            | AudioToolIcon::PlayAfterStart
+            | AudioToolIcon::PlayAfterEnd
             | AudioToolIcon::PlayFirst500
             | AudioToolIcon::PlayLast500
-            | AudioToolIcon::PlayBeforeEnd
-            | AudioToolIcon::PlayAfterEnd
             | AudioToolIcon::PlayToEnd
     );
     let clicked = if immediate_press {

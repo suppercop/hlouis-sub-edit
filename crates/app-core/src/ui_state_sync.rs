@@ -752,6 +752,16 @@ impl EditorApp {
                 sanitized[6] = 78.66;
                 sanitized[7] = 78.66;
             }
+            // Migrate untouched legacy [MarginL, MarginR, MarginV] = [38.0, 38.0, 38.0] defaults
+            // to [42.0, 42.0, 42.0] while leaving any user-customized margin column widths intact.
+            if (sanitized[8] - 38.0).abs() < 0.05
+                && (sanitized[9] - 38.0).abs() < 0.05
+                && (sanitized[10] - 38.0).abs() < 0.05
+            {
+                sanitized[8] = 42.0;
+                sanitized[9] = 42.0;
+                sanitized[10] = 42.0;
+            }
             self.shell.grid.column_widths = sanitized;
         }
 
@@ -1243,5 +1253,25 @@ mod tests {
         assert!((app.shell.grid.column_widths[5] - 112.0).abs() < 1e-4);
         assert!((app.shell.grid.column_widths[6] - 84.0).abs() < 1e-4);
         assert!((app.shell.grid.column_widths[7] - 84.0).abs() < 1e-4);
+
+        // Untouched legacy MarginL/R/V defaults [38.0, 38.0, 38.0] migrate cleanly to 42.0.
+        let mut legacy_margins = ui_grid::SubtitleGridState::default().column_widths;
+        legacy_margins[8] = 38.0;
+        legacy_margins[9] = 38.0;
+        legacy_margins[10] = 38.0;
+        app.shell.settings.ui_state.grid_column_widths = Some(legacy_margins);
+        app.restore_ui_state_from_settings();
+        assert!((app.shell.grid.column_widths[8] - 42.0).abs() < 1e-4);
+        assert!((app.shell.grid.column_widths[9] - 42.0).abs() < 1e-4);
+        assert!((app.shell.grid.column_widths[10] - 42.0).abs() < 1e-4);
+
+        // User-customized MarginL (e.g. 54.0) leaves all three margin widths intact.
+        let mut custom_margins = legacy_margins;
+        custom_margins[8] = 54.0;
+        app.shell.settings.ui_state.grid_column_widths = Some(custom_margins);
+        app.restore_ui_state_from_settings();
+        assert!((app.shell.grid.column_widths[8] - 54.0).abs() < 1e-4);
+        assert!((app.shell.grid.column_widths[9] - 38.0).abs() < 1e-4);
+        assert!((app.shell.grid.column_widths[10] - 38.0).abs() < 1e-4);
     }
 }

@@ -4,12 +4,21 @@
 //! Zero heap allocations on the drag hot path: all scratch buffers (`vclip_tag_scratch`,
 //! `freehand_scratch`) are pre-allocated and reused across frames.
 
-use crate::{ActiveVisualTool, VideoGuideMode, VideoPanelAction, VideoPanelState, with_alpha};
-use egui::{Color32, Key, Mesh, Pos2, Rect, Response, Shape, Stroke, TextureId, Ui, Vec2};
+use crate::{
+    ActiveVisualTool, SLOT_SUB_CLEAR_T, SLOT_SUB_CLIP, SLOT_SUB_ICLIP, SLOT_SUB_MOVE, SLOT_SUB_POS,
+    SLOT_SUB_T1, SLOT_SUB_T2, SLOT_VCLIP_BICUBIC, SLOT_VCLIP_CONVERT, SLOT_VCLIP_DRAG,
+    SLOT_VCLIP_FREEHAND, SLOT_VCLIP_INSERT, SLOT_VCLIP_LINE, SLOT_VCLIP_REMOVE, SLOT_VCLIP_SMOOTH,
+    VISUAL_ICON_SLOTS, VideoGuideMode, VideoPanelAction, VideoPanelState, with_alpha,
+};
+use egui::{
+    Color32, FontId, Key, Mesh, Pos2, Rect, Response, Role, Sense, Shape, Stroke, TextureId, Ui,
+    Vec2, WidgetInfo,
+};
 use i18n_catalog::Catalog;
 use std::fmt::Write as _;
 use theme::Palette;
-use ui_theme::{rgba, snap_px};
+use ui_theme::icon_atlas::slot_uv_inset;
+use ui_theme::{paint_spring_pill, rgba, snap_px, spring_icon_rect, step_spring_button};
 use video_geometry::{AspectRatioMode, Rotation, VideoDisplayState};
 use visual_tools::vector_clip::{VectorClipMode, VectorVertexKind};
 use visual_tools::{
@@ -1614,23 +1623,105 @@ fn handle_perspective_input(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
+fn sub_toolbar_button(
+    ui: &mut Ui,
+    atlas_id: TextureId,
+    cell_px: usize,
+    slot: usize,
+    active: bool,
+    pal: &Palette,
+    label: &str,
+    tooltip: &str,
+) -> bool {
+    let fg = rgba(pal.text_primary);
+    let text_w = if label.is_empty() {
+        0.0
+    } else {
+        label.chars().count() as f32 * 5.8 + 6.0
+    };
+    let hit_w = (20.0 + text_w).clamp(20.0, 124.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(hit_w, 19.0), Sense::click());
+    let a11y_lbl = if label.is_empty() { tooltip } else { label };
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, a11y_lbl));
+    let enabled = ui.is_enabled();
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled
+        && (resp.is_pointer_button_down_on()
+            || (resp.has_focus() && ui.input(|i| i.key_down(Key::Space))));
+    let spring = step_spring_button(ui, resp.id.with("spring"), enabled, hovered, pressed);
+    paint_spring_pill(
+        ui.painter(),
+        rect,
+        3.0,
+        pal,
+        spring.hover_t,
+        active,
+        enabled,
+    );
+    let icon_anchor = Rect::from_min_size(rect.min + Vec2::new(3.0, 1.5), Vec2::splat(16.0));
+    let icon_rect = spring_icon_rect(icon_anchor, Vec2::splat(14.0), spring);
+    #[allow(clippy::cast_sign_loss)]
+    let alpha = (spring.opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+    ui.painter().image(
+        atlas_id,
+        icon_rect,
+        slot_uv_inset(slot, VISUAL_ICON_SLOTS, cell_px),
+        Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+    );
+    if !label.is_empty() {
+        ui.painter().text(
+            Pos2::new(rect.left() + 20.0, rect.center().y + spring.press_sink_y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(11.0),
+            fg,
+        );
+    }
+    let clicked = resp.clicked();
+    if resp.hovered() && !tooltip.is_empty() {
+        let _ = resp.on_hover_text(tooltip);
+    }
+    clicked
+}
+
 /// Renders the sub-toolbar for tools that have sub-modes (`Drag`, `RectClip`, `VectorClip`).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn show_tool_sub_toolbar(
     ui: &mut Ui,
     state: &mut VideoPanelState,
+    atlas_id: TextureId,
+    cell_px: usize,
+    pal: &Palette,
     catalog: &Catalog,
 ) -> Option<VideoPanelAction> {
     let mut action = None;
     match state.active_tool {
         ActiveVisualTool::Drag => {
             ui.horizontal(|ui| {
-                let lbl = if state.overlay.has_move {
-                    "Mode: \\move (M)"
+                let (mode_slot, mode_lbl) = if state.overlay.has_move {
+                    (
+                        SLOT_SUB_MOVE,
+                        catalog
+                            .get("tb-vis-mode-move")
+                            .unwrap_or("Mode: \\move (M)"),
+                    )
                 } else {
-                    "Mode: \\pos (M)"
+                    (
+                        SLOT_SUB_POS,
+                        catalog.get("tb-vis-mode-pos").unwrap_or("Mode: \\pos (M)"),
+                    )
                 };
-                if ui.selectable_label(state.overlay.has_move, lbl).clicked() {
+                if sub_toolbar_button(
+                    ui,
+                    atlas_id,
+                    cell_px,
+                    mode_slot,
+                    state.overlay.has_move,
+                    pal,
+                    mode_lbl,
+                    mode_lbl,
+                ) {
                     state
                         .overlay
                         .pending_events
@@ -1642,11 +1733,19 @@ pub(crate) fn show_tool_sub_toolbar(
                     .current_video_time_ms
                     .saturating_sub(state.active_line_start_ms)
                     .max(0);
-                if ui
-                    .button("t1")
-                    .on_hover_text("Stamp \\move t1 from current video frame timestamp")
-                    .clicked()
-                {
+                let t1_tip = catalog
+                    .get("tb-vis-move-t1-tip")
+                    .unwrap_or("Stamp \\move t1 from current video frame timestamp");
+                if sub_toolbar_button(
+                    ui,
+                    atlas_id,
+                    cell_px,
+                    SLOT_SUB_T1,
+                    state.overlay.move_t1.is_some(),
+                    pal,
+                    "t1",
+                    t1_tip,
+                ) {
                     state.overlay.move_t1 = Some(rel_ms);
                     if state.overlay.move_t2.is_some_and(|t2| t2 < rel_ms) {
                         state.overlay.move_t2 = Some(rel_ms);
@@ -1660,11 +1759,19 @@ pub(crate) fn show_tool_sub_toolbar(
                         });
                     action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
-                if ui
-                    .button("t2")
-                    .on_hover_text("Stamp \\move t2 from current video frame timestamp")
-                    .clicked()
-                {
+                let t2_tip = catalog
+                    .get("tb-vis-move-t2-tip")
+                    .unwrap_or("Stamp \\move t2 from current video frame timestamp");
+                if sub_toolbar_button(
+                    ui,
+                    atlas_id,
+                    cell_px,
+                    SLOT_SUB_T2,
+                    state.overlay.move_t2.is_some(),
+                    pal,
+                    "t2",
+                    t2_tip,
+                ) {
                     if state.overlay.move_t1.is_none() {
                         state.overlay.move_t1 = Some(0);
                     }
@@ -1687,11 +1794,19 @@ pub(crate) fn show_tool_sub_toolbar(
                         state.overlay.move_t2.unwrap_or(0)
                     );
                     ui.label(egui::RichText::new(state.overlay.move_time_buf.as_str()).small());
-                    if ui
-                        .small_button("×t")
-                        .on_hover_text("Clear \\move timestamps")
-                        .clicked()
-                    {
+                    let clr_tip = catalog
+                        .get("tb-vis-move-clear-tip")
+                        .unwrap_or("Clear \\move timestamps");
+                    if sub_toolbar_button(
+                        ui,
+                        atlas_id,
+                        cell_px,
+                        SLOT_SUB_CLEAR_T,
+                        false,
+                        pal,
+                        "×t",
+                        clr_tip,
+                    ) {
                         state.overlay.move_t1 = None;
                         state.overlay.move_t2 = None;
                         state
@@ -1706,7 +1821,21 @@ pub(crate) fn show_tool_sub_toolbar(
         ActiveVisualTool::RectClip => {
             ui.horizontal(|ui| {
                 let inv = state.overlay.rect_clip_inverted;
-                if ui.selectable_label(!inv, "Clip").clicked() && inv {
+                let clip_lbl = catalog.get("tb-vis-rect-clip").unwrap_or("Clip");
+                let clip_tip = catalog
+                    .get("tb-vis-rect-clip-tip")
+                    .unwrap_or("Rectangular clip (\\clip)");
+                if sub_toolbar_button(
+                    ui,
+                    atlas_id,
+                    cell_px,
+                    SLOT_SUB_CLIP,
+                    !inv,
+                    pal,
+                    clip_lbl,
+                    clip_tip,
+                ) && inv
+                {
                     state.overlay.rect_clip_inverted = false;
                     let rc = state.rect_clip;
                     state
@@ -1722,7 +1851,21 @@ pub(crate) fn show_tool_sub_toolbar(
                         });
                     action = Some(VideoPanelAction::VisualOverlayEdited);
                 }
-                if ui.selectable_label(inv, "Inverse (I)").clicked() && !inv {
+                let inv_lbl = catalog.get("tb-vis-clip-inverse").unwrap_or("Inverse (I)");
+                let inv_tip = catalog
+                    .get("tb-vis-clip-inverse-tip")
+                    .unwrap_or("Toggle inverted clip (\\iclip)");
+                if sub_toolbar_button(
+                    ui,
+                    atlas_id,
+                    cell_px,
+                    SLOT_SUB_ICLIP,
+                    inv,
+                    pal,
+                    inv_lbl,
+                    inv_tip,
+                ) && !inv
+                {
                     state.overlay.rect_clip_inverted = true;
                     let rc = state.rect_clip;
                     state
@@ -1742,28 +1885,95 @@ pub(crate) fn show_tool_sub_toolbar(
         }
         ActiveVisualTool::VectorClip => {
             ui.horizontal(|ui| {
-                for (mode, lbl, tip_key) in [
-                    (VectorClipMode::Drag, "Drag", "tb-vclip-drag"),
-                    (VectorClipMode::Line, "Line", "tb-vclip-line"),
-                    (VectorClipMode::Bicubic, "Curve", "tb-vclip-bicubic"),
-                    (VectorClipMode::Convert, "Conv", "tb-vclip-convert"),
-                    (VectorClipMode::Insert, "Ins", "tb-vclip-insert"),
-                    (VectorClipMode::Remove, "Del", "tb-vclip-remove"),
-                    (VectorClipMode::Freehand, "Free", "tb-vclip-freehand"),
-                    (VectorClipMode::FreehandSmooth, "Smooth", "tb-vclip-smooth"),
+                for (slot, mode, lbl_key, fallback_lbl, tip_key) in [
+                    (
+                        SLOT_VCLIP_DRAG,
+                        VectorClipMode::Drag,
+                        "tb-vclip-mode-drag-lbl",
+                        "Drag",
+                        "tb-vclip-drag",
+                    ),
+                    (
+                        SLOT_VCLIP_LINE,
+                        VectorClipMode::Line,
+                        "tb-vclip-mode-line-lbl",
+                        "Line",
+                        "tb-vclip-line",
+                    ),
+                    (
+                        SLOT_VCLIP_BICUBIC,
+                        VectorClipMode::Bicubic,
+                        "tb-vclip-mode-bicubic-lbl",
+                        "Curve",
+                        "tb-vclip-bicubic",
+                    ),
+                    (
+                        SLOT_VCLIP_CONVERT,
+                        VectorClipMode::Convert,
+                        "tb-vclip-mode-convert-lbl",
+                        "Conv",
+                        "tb-vclip-convert",
+                    ),
+                    (
+                        SLOT_VCLIP_INSERT,
+                        VectorClipMode::Insert,
+                        "tb-vclip-mode-insert-lbl",
+                        "Ins",
+                        "tb-vclip-insert",
+                    ),
+                    (
+                        SLOT_VCLIP_REMOVE,
+                        VectorClipMode::Remove,
+                        "tb-vclip-mode-remove-lbl",
+                        "Del",
+                        "tb-vclip-remove",
+                    ),
+                    (
+                        SLOT_VCLIP_FREEHAND,
+                        VectorClipMode::Freehand,
+                        "tb-vclip-mode-freehand-lbl",
+                        "Free",
+                        "tb-vclip-freehand",
+                    ),
+                    (
+                        SLOT_VCLIP_SMOOTH,
+                        VectorClipMode::FreehandSmooth,
+                        "tb-vclip-mode-smooth-lbl",
+                        "Smooth",
+                        "tb-vclip-smooth",
+                    ),
                 ] {
+                    let lbl = catalog.get(lbl_key).unwrap_or(fallback_lbl);
                     let tip = catalog.get(tip_key).unwrap_or(lbl);
-                    if ui
-                        .selectable_label(state.vclip_mode == mode, lbl)
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
+                    if sub_toolbar_button(
+                        ui,
+                        atlas_id,
+                        cell_px,
+                        slot,
+                        state.vclip_mode == mode,
+                        pal,
+                        lbl,
+                        tip,
+                    ) {
                         state.vclip_mode = mode;
                     }
                 }
                 ui.separator();
                 let inv = state.overlay.vclip_inverted;
-                if ui.selectable_label(inv, "Inverse (I)").clicked() {
+                let inv_lbl = catalog.get("tb-vis-clip-inverse").unwrap_or("Inverse (I)");
+                let inv_tip = catalog
+                    .get("tb-vis-clip-inverse-tip")
+                    .unwrap_or("Toggle inverted clip (\\iclip)");
+                if sub_toolbar_button(
+                    ui,
+                    atlas_id,
+                    cell_px,
+                    SLOT_SUB_ICLIP,
+                    inv,
+                    pal,
+                    inv_lbl,
+                    inv_tip,
+                ) {
                     state.overlay.vclip_inverted = !inv;
                     state.vclip_path.inverted = state.overlay.vclip_inverted;
                     state

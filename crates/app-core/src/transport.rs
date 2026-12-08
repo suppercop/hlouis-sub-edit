@@ -2016,6 +2016,16 @@ impl EditorApp {
             AudioPanelAction::OpenTimingOptions => {
                 self.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::Preferences);
             }
+            AudioPanelAction::GoToSelection => {
+                if let Err(e) = self.execute_command("audio/go_to") {
+                    self.notify_error(format!("Go to selection failed: {e}"));
+                }
+            }
+            AudioPanelAction::OpenEqualizer => {
+                if let Err(e) = self.execute_command("audio/equalizer") {
+                    self.notify_error(format!("Audio equalizer failed: {e}"));
+                }
+            }
             AudioPanelAction::SelectionChanged(_) => {
                 if self.shell.audio.auto_commit
                     && self.shell.audio.dragging.is_none()

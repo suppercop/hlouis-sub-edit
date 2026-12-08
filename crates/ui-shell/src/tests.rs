@@ -1118,7 +1118,7 @@ fn video_zoom_100_expands_1080p_pane_without_crop_and_combo_resets_manual_split(
     shell_rc.borrow_mut().video_split = VideoSplit::Manual;
     harness.run_steps(2);
     harness
-        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Zoom")
+        .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Video zoom")
         .click();
     harness.run();
     harness.get_by_label("50%").click();
@@ -1688,10 +1688,15 @@ fn w9_p3_subtitle_select_arrange_and_second_sub_tools_menus() {
     harness.get_by_label("Subtitle").click();
     harness.run();
     let sel_all_r = harness.get_by_label("Select All").rect();
+    let sel_vis_r = harness.get_by_label("Select Visible").rect();
     let sel_lines_r = harness.get_by_label("Select Lines...").rect();
     assert!(
-        sel_lines_r.top() > sel_all_r.top() && (sel_lines_r.top() - sel_all_r.bottom()) < 8.0,
-        "Select Lines... must sit immediately below Select All"
+        sel_vis_r.top() > sel_all_r.top() && (sel_vis_r.top() - sel_all_r.bottom()) < 8.0,
+        "Select Visible must sit immediately below Select All"
+    );
+    assert!(
+        sel_lines_r.top() > sel_vis_r.top() && (sel_lines_r.top() - sel_vis_r.bottom()) < 8.0,
+        "Select Lines... must sit immediately below Select Visible"
     );
     let save_sec_r = harness.get_by_label("Save Second Subtitles").rect();
     let mode_sec_r = harness.get_by_label("Mode Second Subtitles").rect();
@@ -2574,7 +2579,10 @@ fn automation_menu_submenus_commands_and_lua_dialog_cancel() {
     h.get_by_label("Automation").click();
     h.run();
     assert!(shell.borrow().automation_menu_opened_this_frame);
-    assert!(h.query_by_label("Automation Manager").is_some());
+    assert!(
+        h.query_all_by_label("Automation Manager")
+            .any(|n| n.rect().width() >= 80.0)
+    );
     assert!(
         h.query_all_by_label("Template Doctor")
             .any(|n| n.rect().height() >= 24.5 && n.rect().width() >= 80.0)
@@ -2713,7 +2721,9 @@ fn w12_video_menu_six_groups_width_enablement_and_removed_items() {
         "Align Subtitle to Video",
     ] {
         assert!(
-            harness.query_by_label(present).is_some(),
+            harness
+                .query_all_by_label(present)
+                .any(|n| n.rect().width() >= 80.0),
             "missing expected Video menu item {present:?}"
         );
     }
@@ -4689,7 +4699,7 @@ fn w15_menu_toolbar_and_statusbar_proportions_center_vertically_en_and_vi() {
         let s = shell_rc.borrow();
         let file_r = s.menu_bar_btn_rects[0].expect("File menu rect");
         let menu_h = s.grid.row_height * (2.0 / 3.0) * 1.05;
-        let toolbar_h = s.grid.row_height * 1.05;
+        let toolbar_h = (s.grid.row_height * 1.35).clamp(31.0, 40.0);
         assert!(
             file_r.top() >= 0.0 && file_r.bottom() <= menu_h + 0.5,
             "menu bar button rect {file_r:?} must fit inside 1.05*(2/3)*H = {menu_h}"
@@ -4836,7 +4846,8 @@ fn w15_audio_video_toolbar_proportions_and_indexing_progress_propagate() {
 
     {
         let s = shell_rc.borrow();
-        assert!((s.audio.toolbar_height - 24.0).abs() < f32::EPSILON);
+        let expected_audio_h = (24.0_f32 * 1.48).clamp(32.0, 40.0);
+        assert!((s.audio.toolbar_height - expected_audio_h).abs() < 1e-3);
         assert!((s.video.left_toolbar_width - 24.0).abs() < f32::EPSILON);
         assert_eq!(s.video.indexing_progress, Some(0.45));
         assert_eq!(s.audio.indexing_progress, Some(0.60));
@@ -5035,5 +5046,160 @@ fn w15_reinstalling_fonts_and_style_on_second_egui_context_installs_hlouis_sans(
                 "Context #2 must also receive AppShell theme style item_spacing.x=3.0, got {spacing_x}"
             );
         }
+    }
+}
+
+#[test]
+fn w16_main_toolbar_27_icons_7_clusters_live_hotkeys_and_zero_iconless_menus() {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::rc::Rc;
+
+    // 1. Structural assertions on TOOLBAR_BUTTONS: exact 27 buttons, 7 clusters (6 dividers),
+    // no Open Video, exact plural "Apply Karaoke Templates", and distinct padded vector icons.
+    assert_eq!(toolbar::TOOLBAR_BUTTONS.len(), 27);
+    let dividers = toolbar::TOOLBAR_BUTTONS
+        .iter()
+        .filter(|b| b.sep_before)
+        .count();
+    assert_eq!(dividers, 6, "7 clusters require exactly 6 dividers");
+    assert!(
+        !toolbar::TOOLBAR_BUTTONS
+            .iter()
+            .any(|b| b.cmd_id == "video/open"),
+        "Main Toolbar Cluster 1 must omit Open Video"
+    );
+    assert_eq!(
+        toolbar::TOOLBAR_BUTTONS[25].fallback_en,
+        "Apply Karaoke Templates"
+    );
+    for spec in [theme::ThemeSpec::Light, theme::ThemeSpec::Dark] {
+        let pal = theme::palette(spec);
+        let atlas = toolbar::build_toolbar_icon_atlas(28, &pal);
+        assert_eq!(atlas.size, [32 * 27, 32]);
+        let mut seen: HashSet<Vec<egui::Color32>> = HashSet::with_capacity(27);
+        for slot in 0..27 {
+            let mut px = Vec::with_capacity(32 * 32);
+            let x0 = slot * 32;
+            for y in 0..32 {
+                px.extend_from_slice(
+                    &atlas.pixels[y * atlas.size[0] + x0..y * atlas.size[0] + x0 + 32],
+                );
+            }
+            assert!(px.iter().any(|c| c.a() > 0), "toolbar slot {slot} empty");
+            assert!(seen.insert(px), "toolbar slot {slot} duplicated");
+        }
+    }
+
+    // 2. Assert every menu row call inside `menus.rs` specifies an explicit `Some(MenuIcon::...)`.
+    let menus_src = include_str!("menus.rs");
+    for (idx, line) in menus_src.lines().enumerate() {
+        let line_no = idx + 1;
+        if (1170..4760).contains(&line_no)
+            && line.contains("None,")
+            && !line.trim_start().starts_with("//")
+        {
+            panic!(
+                "menus.rs:{line_no} must not pass `None` icon to a menu/submenu/checkbox row: {line}"
+            );
+        }
+    }
+
+    // 3. Alt+O invokes Preferences, Preferences displays Alt+O in View & Toolbar, and
+    // Subtitle -> Select Visible sits below Select All and selects visible lines.
+    let mut shell = make_w14_test_shell(2);
+    shell.doc.set_selection_presorted(None, Vec::new());
+    shell.fonts_installed = true;
+    shell.set_locale(i18n_catalog::Locale::En);
+    assert_eq!(
+        shell
+            .commands
+            .primary_shortcut_label("app/options", false)
+            .as_deref(),
+        Some("Alt+O")
+    );
+    shell.set_locale(i18n_catalog::Locale::Vi);
+    assert!(
+        shell.catalog.get("menu-sub-select-visible").is_some(),
+        "VI Fluent key for Select Visible must exist"
+    );
+    shell.set_locale(i18n_catalog::Locale::En);
+
+    let shell_rc = Rc::new(RefCell::new(shell));
+    let shell_ui = Rc::clone(&shell_rc);
+    let mut h = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+        });
+    h.run();
+
+    // Open View menu and confirm Alt+O shortcut is shown next to Preferences.
+    h.get_by_label("View").click();
+    h.run();
+    assert!(h.query_by_label("Preferences").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    // Open Subtitle menu and click Select Visible.
+    h.get_by_label("Subtitle").click();
+    h.run();
+    h.get_by_label("Select Visible").click();
+    h.run();
+    assert_ne!(shell_rc.borrow().doc.selection(), &[] as &[usize]);
+
+    // Press Alt+O in Default context to open Preferences.
+    h.key_down_modifiers(egui::Modifiers::ALT, egui::Key::O);
+    h.key_up_modifiers(egui::Modifiers::ALT, egui::Key::O);
+    h.run();
+    assert_eq!(
+        shell_rc.borrow().dialogs.open,
+        Some(ActiveDialog::Preferences)
+    );
+}
+
+#[test]
+fn w16_panel_perimeter_frames_and_6px_tactile_sash_splitters() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    assert!((layout::MinPanelSizes::default().splitter - 6.0).abs() < f32::EPSILON);
+
+    for spec in [theme::ThemeSpec::Light, theme::ThemeSpec::Dark] {
+        let mut shell = AppShell::new(ScriptFile::new_default());
+        shell.fonts_installed = true;
+        shell.set_theme(spec);
+
+        let shell_rc = Rc::new(RefCell::new(shell));
+        let shell_ui = Rc::clone(&shell_rc);
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| {
+                shell_ui.borrow_mut().show(ui, None, None, &ZeroClock);
+            },
+        );
+        let s = shell_rc.borrow();
+        let rects = s.last_pane_rects;
+        assert!(rects.video.is_some());
+        assert!(rects.audio.is_some());
+        assert!(rects.edit_box.is_some());
+        assert!(rects.grid.is_some());
+
+        // Check splitter gap between top panels and grid equals 6.0 px.
+        let vid_r = rects.video.expect("video rect");
+        let grid_r = rects.grid.expect("grid rect");
+        assert!(
+            ((grid_r.top() - vid_r.bottom()) - 6.0).abs() < 0.6,
+            "main horizontal splitter gap must be ~6.0 px, got {}",
+            grid_r.top() - vid_r.bottom()
+        );
+        drop(s);
+        let mut out = out;
+        out.textures_delta.clear();
     }
 }

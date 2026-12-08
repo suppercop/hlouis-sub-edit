@@ -552,3 +552,5 @@ cmd-video-timecodes-save = Lưu timecodes...
 cmd-video-timecodes-save-help = Lưu dữ liệu timecodes hiện tại ra tệp
 cmd-video-timecodes-close = Đóng timecodes
 cmd-video-timecodes-close-help = Gỡ timecodes đang mở và quay về tốc độ khung hình cố định
+cmd-subtitle-spellcheck = Bật/tắt kiểm tra chính tả
+cmd-subtitle-spellcheck-help = Bật hoặc tắt kiểm tra chính tả phụ đề trực tiếp trong bảng và khung sửa

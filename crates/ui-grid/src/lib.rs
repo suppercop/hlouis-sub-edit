@@ -652,9 +652,9 @@ impl Default for SubtitleGridState {
                 78.66, // Style (-5% from 82.8)
                 78.66, // Actor (auto-hidden when empty)
                 78.66, // Effect (shown by default)
-                38.0,  // MarginL (shown by default)
-                38.0,  // MarginR (shown by default)
-                38.0,  // MarginV (shown by default)
+                42.0,  // MarginL (shown by default)
+                42.0,  // MarginR (shown by default)
+                42.0,  // MarginV (shown by default)
                 480.0, // Text (fills remaining)
             ],
             cps_warn_threshold: 16,

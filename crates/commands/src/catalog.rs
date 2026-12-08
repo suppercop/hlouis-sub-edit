@@ -1682,4 +1682,10 @@ pub const COMMANDS: &[CommandMeta] = &[
         "cmd-video-timecodes-close-help",
         "hlouis/video",
     ),
+    cmd(
+        "subtitle/spellcheck",
+        "cmd-subtitle-spellcheck",
+        "cmd-subtitle-spellcheck-help",
+        "hlouis/subtitle",
+    ),
 ];

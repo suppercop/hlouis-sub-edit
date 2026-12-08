@@ -378,24 +378,28 @@ fn toolbar_buttons_expose_accesskit_labels_and_invoke_commands() {
     let mut harness = make_harness(&shell);
     harness.run();
 
-    // Spot-check first, middle, and last of the 29 toolbar buttons.
+    // Spot-check buttons across the 27-icon, 7-cluster main toolbar.
     for label in [
         "New subtitles (Ctrl+N)",
         "Open subtitles (Ctrl+O)",
         "Save subtitles (Ctrl+S)",
+        "Jump Video to Start (Ctrl+1)",
+        "Save Video Screenshot (with Subtitles)",
         "Undo (Ctrl+Z)",
-        "Find and Replace (Ctrl+H)",
+        "Find & Replace (Ctrl+H)",
         "Styles Manager",
+        "Spell Checker",
         "Shift Times (Ctrl+I)",
-        "Jump to frame/time (Ctrl+G)",
-        "Preferences",
+        "Sign & Motion Tracker",
+        "Apply Karaoke Templates",
+        "Preferences (Alt+O)",
     ] {
         let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, label);
     }
 
     // Clicking the Preferences toolbar button via AccessKit opens the Preferences dialog.
     harness
-        .get_by_role_and_label(egui::accesskit::Role::Button, "Preferences")
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Preferences (Alt+O)")
         .click();
     harness.run();
     assert_eq!(shell.borrow().dialogs.open, Some(ActiveDialog::Preferences));

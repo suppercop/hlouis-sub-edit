@@ -14,6 +14,16 @@ pub mod fonts;
 pub mod icon_atlas;
 pub mod menu_icons;
 pub mod modal;
+pub mod spring;
+
+pub use icon_atlas::{
+    IconAtlasBuilder, IconColors, IconSlot, slot_uv, slot_uv_grid_inset, slot_uv_inset,
+};
+pub use spring::{
+    SPRING_DAMPING, SPRING_DISABLED_OPACITY, SPRING_HOVER_SCALE, SPRING_PRESS_SCALE,
+    SPRING_PRESS_SINK_PX, SPRING_STIFFNESS, SpringVisuals, paint_spring_pill,
+    show_spring_atlas_button, spring_icon_rect, step_spring_button,
+};
 
 pub use color_picker::{
     exact_color_edit_button_srgb, exact_color_edit_button_srgb_localized,
@@ -37,7 +47,10 @@ pub use fonts::{
     spawn_background_font_loader, spawn_background_font_loader_for_polarity,
     sync_ctx_font_polarity,
 };
-pub use menu_icons::{MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas, draw_menu_icon};
+pub use menu_icons::{
+    MENU_ATLAS_COLS, MENU_ATLAS_ROWS, MENU_ICON_COUNT, MenuIcon, build_menu_icon_atlas,
+    build_menu_icon_atlas_padded, draw_menu_icon,
+};
 pub use modal::{
     clamp_window_pos, dialog_button, dialog_button_enabled, dialog_footer_buttons,
     dialog_footer_right, fast_dialog_button, fast_dialog_footer_buttons_a11y,

@@ -104,7 +104,7 @@ impl Default for MinPanelSizes {
             audio_h: 120.0,
             edit_h: 132.0,
             grid_h: 140.0,
-            splitter: 4.0,
+            splitter: 6.0,
         }
     }
 }
@@ -883,6 +883,7 @@ mod tests {
         assert_eq!(bad.preferred_video_size, None);
         assert_eq!(bad.mins.splitter, 0.0);
         assert_eq!(bad.mins.grid_h, MinPanelSizes::default().grid_h);
+        assert!((MinPanelSizes::default().splitter - 6.0).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -460,7 +460,11 @@ pub fn show_subtitle_grid_with_second_sub(
         let gw = hgalley.size().x;
         let gh = hgalley.size().y;
         let label_x = match col {
-            GridColumn::Start | GridColumn::End => hx + ((col_w - gw) * 0.5).max(1.0),
+            GridColumn::Start
+            | GridColumn::End
+            | GridColumn::MarginL
+            | GridColumn::MarginR
+            | GridColumn::MarginV => hx + ((col_w - gw) * 0.5).max(1.0),
             _ => hx + CELL_LEFT_PAD,
         };
         header_shapes.push(Shape::galley(
@@ -1569,13 +1573,14 @@ pub fn show_subtitle_grid_with_second_sub(
                                 cx,
                                 cy,
                                 col_w,
-                                false,
+                                true,
                                 text_col,
                             );
                         } else if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
                             let gsize = cell_galley.size();
+                            let gx = cx + ((col_w - gsize.x) * 0.5).max(1.0);
                             shapes.push(Shape::galley(
-                                Pos2::new(cx + CELL_LEFT_PAD, cy - gsize.y * 0.5),
+                                Pos2::new(gx, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
                                 text_col,
                             ));
@@ -1587,7 +1592,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 cx,
                                 cy,
                                 col_w,
-                                false,
+                                true,
                                 text_col,
                             );
                         }

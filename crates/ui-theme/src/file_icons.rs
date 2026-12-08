@@ -2,11 +2,11 @@
 //! matching main toolbar file buttons), rasterized via [`crate::icon_atlas::IconAtlasBuilder`]
 //! strictly from [`theme::Palette`] tokens (zero hard-coded colors).
 
+pub use crate::icon_atlas::IconColors;
 use crate::icon_atlas::{IconAtlasBuilder, IconSlot, slot_uv};
-use crate::rgba;
 use egui::{Color32, ColorImage, Rect};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
-use theme::{Palette, Rgba8};
+use theme::Palette;
 
 /// Number of icons in [`FileMenuIcon`].
 pub const FILE_MENU_ICON_COUNT: usize = 14;
@@ -63,77 +63,6 @@ impl FileMenuIcon {
     #[must_use]
     pub fn uv(self) -> Rect {
         slot_uv(self.slot_index(), FILE_MENU_ICON_COUNT)
-    }
-}
-
-#[inline]
-pub(crate) fn tint(c: Rgba8, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, alpha)
-}
-
-#[inline]
-fn mix_rgba(a: Rgba8, b: Rgba8, num: u16, den: u16) -> Rgba8 {
-    let inv = den.saturating_sub(num);
-    let blend = |x: u8, y: u8| -> u8 {
-        u8::try_from((u16::from(x) * inv + u16::from(y) * num) / den.max(1)).unwrap_or(255)
-    };
-    Rgba8 {
-        r: blend(a.r, b.r),
-        g: blend(a.g, b.g),
-        b: blend(a.b, b.b),
-        a: 255,
-    }
-}
-
-pub(crate) struct IconColors {
-    pub(crate) fg: Color32,
-    pub(crate) muted: Color32,
-    pub(crate) panel_fill: Color32,
-    pub(crate) cyber: Color32,
-    pub(crate) cyber_fill: Color32,
-    pub(crate) warn: Color32,
-    pub(crate) warn_fill: Color32,
-    pub(crate) err: Color32,
-    pub(crate) err_fill: Color32,
-}
-
-impl IconColors {
-    #[inline]
-    pub(crate) fn from_palette(palette: &Palette) -> Self {
-        let is_dark_surface = u16::from(palette.menu_bg.r)
-            + u16::from(palette.menu_bg.g)
-            + u16::from(palette.menu_bg.b)
-            < 384;
-        // Blend focus_ring with grid_cps_ok (cyan-emerald spectrum) strictly from Palette tokens
-        // for a high-contrast Sci-Fi / Cyber-HUD highlight on both Light and Dark surfaces.
-        let base_cyan = mix_rgba(palette.focus_ring, palette.grid_cps_ok, 1, 3);
-        let cyber_rgba = if is_dark_surface {
-            mix_rgba(base_cyan, palette.text_primary, 1, 5)
-        } else {
-            // Pull light-mode accent towards text_primary so graphical contrast stays >= 3.0:1
-            // on light/warm Eye Comfort menu and toolbar backgrounds.
-            mix_rgba(
-                palette.focus_ring,
-                mix_rgba(base_cyan, palette.text_primary, 2, 5),
-                1,
-                2,
-            )
-        };
-        let mut fg_rgba = palette.text_primary;
-        if is_dark_surface {
-            fg_rgba = mix_rgba(palette.text_primary, palette.focus_ring, 1, 10);
-        }
-        Self {
-            fg: rgba(fg_rgba),
-            muted: rgba(palette.text_secondary),
-            panel_fill: tint(palette.text_primary, if is_dark_surface { 26 } else { 18 }),
-            cyber: rgba(cyber_rgba),
-            cyber_fill: tint(cyber_rgba, if is_dark_surface { 58 } else { 44 }),
-            warn: rgba(palette.warning),
-            warn_fill: tint(palette.warning, 56),
-            err: rgba(palette.error),
-            err_fill: tint(palette.error, 54),
-        }
     }
 }
 

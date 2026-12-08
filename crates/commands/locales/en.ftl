@@ -552,3 +552,5 @@ cmd-video-timecodes-save = Save Timecodes...
 cmd-video-timecodes-save-help = Save the current timecodes to a file
 cmd-video-timecodes-close = Close Timecodes
 cmd-video-timecodes-close-help = Unload the current timecodes and revert to constant frame rate
+cmd-subtitle-spellcheck = Toggle Spell Checker
+cmd-subtitle-spellcheck-help = Toggle live subtitle spell checking in the grid and edit box

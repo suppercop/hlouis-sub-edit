@@ -6,13 +6,19 @@
 use crate::file_icons::{
     FileMenuIcon, IconColors, draw_chamfer_sheet, draw_hud_brackets, draw_modern_toolbar_file_icon,
 };
-use crate::icon_atlas::{IconAtlasBuilder, IconSlot, slot_uv};
+use crate::icon_atlas::{IconAtlasBuilder, IconSlot, slot_uv, slot_uv_grid_inset};
 use egui::{ColorImage, Rect};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use theme::Palette;
 
 /// Number of icons in [`MenuIcon`].
-pub const MENU_ICON_COUNT: usize = 102;
+pub const MENU_ICON_COUNT: usize = 171;
+
+/// Number of columns used by [`build_menu_icon_atlas_padded`] to stay well below GPU `2048 px` max texture size.
+pub const MENU_ATLAS_COLS: usize = 16;
+
+/// Number of rows used by [`build_menu_icon_atlas_padded`].
+pub const MENU_ATLAS_ROWS: usize = MENU_ICON_COUNT.div_ceil(MENU_ATLAS_COLS);
 
 /// Unified vector icon identifiers across `File` (0..14), `Edit` (14..25), `Subtitle` (25..44), `Timing` (44..52), `Video` (52..72), `Audio` (72..81, 92), `Automation` (81..92), and `View` (93..102).
 #[repr(usize)]
@@ -129,6 +135,76 @@ pub enum MenuIcon {
     CommandPalette = 99,
     Hotkeys = 100,
     Preferences = 101,
+    // Extended Menu/Submenu/Checkbox/Help icons (69) -> total 171
+    SelectVisible = 102,
+    SortByStart = 103,
+    SortByEnd = 104,
+    SortByStyle = 105,
+    SortByActor = 106,
+    SortByEffect = 107,
+    SortByLayer = 108,
+    SecondSubReference = 109,
+    SecondSubEditable = 110,
+    ShowSecondColumn = 111,
+    PreviewSecondOnVideo = 112,
+    MakeTimesContinuous = 113,
+    ContinuousChangeStart = 114,
+    ContinuousChangeEnd = 115,
+    JumpToStart = 116,
+    JumpToEnd = 117,
+    CloseTimecodes = 118,
+    CloseKeyframes = 119,
+    AspectDefault = 120,
+    Aspect4x3 = 121,
+    Aspect16x9 = 122,
+    AspectCinematic = 123,
+    AspectCustom = 124,
+    ResetVideoPan = 125,
+    HdrAuto = 126,
+    HdrPassthrough = 127,
+    HdrToneMap = 128,
+    DeinterlaceAuto = 129,
+    DeinterlaceTff = 130,
+    DeinterlaceBff = 131,
+    DeinterlaceOff = 132,
+    SceneDetection = 133,
+    SaveAudioClip = 134,
+    SpatialAuto = 135,
+    SpatialSystem = 136,
+    SpatialHlouis = 137,
+    SpatialOff = 138,
+    ResetPlaybackSpeed = 139,
+    ReloadAutoload = 140,
+    AutoLeadin = 141,
+    MacroFolder = 142,
+    RunMacro = 143,
+    ThemeSystem = 144,
+    ThemeLight = 145,
+    ThemeDark = 146,
+    ThemeAqua = 147,
+    EyeComfort = 148,
+    LanguageEnglish = 149,
+    LanguageVietnamese = 150,
+    LayoutClassic = 151,
+    LayoutTiming = 152,
+    LayoutTypesetting = 153,
+    LayoutCustom = 154,
+    ViewModeFull = 155,
+    ViewModeVideoSubs = 156,
+    ViewModeAudioSubs = 157,
+    ViewModeSubsOnly = 158,
+    TagsShow = 159,
+    TagsSimplify = 160,
+    TagsHide = 161,
+    ShowMainToolbar = 162,
+    FilterAll = 163,
+    FilterDialogue = 164,
+    FilterKaraoke = 165,
+    HelpTopics = 166,
+    HelpOverview = 167,
+    EventLog = 168,
+    CheckUpdates = 169,
+    About = 170,
 }
 
 impl MenuIcon {
@@ -136,7 +212,7 @@ impl MenuIcon {
     #[allow(non_upper_case_globals)]
     pub const TagsMode: Self = Self::TagsDisplayMode;
 
-    /// All 102 menu icons in atlas slot order.
+    /// All 171 menu icons in atlas slot order.
     pub const ALL: [Self; MENU_ICON_COUNT] = [
         Self::NewSubtitles,
         Self::OpenSubtitles,
@@ -240,6 +316,75 @@ impl MenuIcon {
         Self::CommandPalette,
         Self::Hotkeys,
         Self::Preferences,
+        Self::SelectVisible,
+        Self::SortByStart,
+        Self::SortByEnd,
+        Self::SortByStyle,
+        Self::SortByActor,
+        Self::SortByEffect,
+        Self::SortByLayer,
+        Self::SecondSubReference,
+        Self::SecondSubEditable,
+        Self::ShowSecondColumn,
+        Self::PreviewSecondOnVideo,
+        Self::MakeTimesContinuous,
+        Self::ContinuousChangeStart,
+        Self::ContinuousChangeEnd,
+        Self::JumpToStart,
+        Self::JumpToEnd,
+        Self::CloseTimecodes,
+        Self::CloseKeyframes,
+        Self::AspectDefault,
+        Self::Aspect4x3,
+        Self::Aspect16x9,
+        Self::AspectCinematic,
+        Self::AspectCustom,
+        Self::ResetVideoPan,
+        Self::HdrAuto,
+        Self::HdrPassthrough,
+        Self::HdrToneMap,
+        Self::DeinterlaceAuto,
+        Self::DeinterlaceTff,
+        Self::DeinterlaceBff,
+        Self::DeinterlaceOff,
+        Self::SceneDetection,
+        Self::SaveAudioClip,
+        Self::SpatialAuto,
+        Self::SpatialSystem,
+        Self::SpatialHlouis,
+        Self::SpatialOff,
+        Self::ResetPlaybackSpeed,
+        Self::ReloadAutoload,
+        Self::AutoLeadin,
+        Self::MacroFolder,
+        Self::RunMacro,
+        Self::ThemeSystem,
+        Self::ThemeLight,
+        Self::ThemeDark,
+        Self::ThemeAqua,
+        Self::EyeComfort,
+        Self::LanguageEnglish,
+        Self::LanguageVietnamese,
+        Self::LayoutClassic,
+        Self::LayoutTiming,
+        Self::LayoutTypesetting,
+        Self::LayoutCustom,
+        Self::ViewModeFull,
+        Self::ViewModeVideoSubs,
+        Self::ViewModeAudioSubs,
+        Self::ViewModeSubsOnly,
+        Self::TagsShow,
+        Self::TagsSimplify,
+        Self::TagsHide,
+        Self::ShowMainToolbar,
+        Self::FilterAll,
+        Self::FilterDialogue,
+        Self::FilterKaraoke,
+        Self::HelpTopics,
+        Self::HelpOverview,
+        Self::EventLog,
+        Self::CheckUpdates,
+        Self::About,
     ];
 
     /// Atlas slot index (`0..MENU_ICON_COUNT`).
@@ -254,6 +399,13 @@ impl MenuIcon {
     #[must_use]
     pub fn uv(self) -> Rect {
         slot_uv(self.slot_index(), MENU_ICON_COUNT)
+    }
+
+    /// `LINEAR`-safe half-texel-inset UV rectangle for padded 2D grid atlas cells of size `cell_px`.
+    #[inline]
+    #[must_use]
+    pub fn uv_inset(self, cell_px: usize) -> Rect {
+        slot_uv_grid_inset(self.slot_index(), MENU_ICON_COUNT, MENU_ATLAS_COLS, cell_px)
     }
 
     #[inline]
@@ -278,8 +430,8 @@ impl MenuIcon {
     }
 }
 
-/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 72 [`MenuIcon`] glyphs
-/// at `slot_px × slot_px` resolution (crisp at 100%–200% DPI) themed strictly from `palette`.
+/// Builds a horizontal sprite-atlas [`egui::ColorImage`] containing all 171 [`MenuIcon`] glyphs
+/// at `slot_px × slot_px` resolution themed strictly from `palette`.
 #[must_use]
 pub fn build_menu_icon_atlas(slot_px: usize, palette: &Palette) -> ColorImage {
     let mut atlas = IconAtlasBuilder::new(MENU_ICON_COUNT, slot_px);
@@ -290,7 +442,26 @@ pub fn build_menu_icon_atlas(slot_px: usize, palette: &Palette) -> ColorImage {
     atlas.into_color_image()
 }
 
+/// Builds a `LINEAR`-filtering-safe 2D grid sprite atlas (`16 × 11` cells, `<= 2048 px` per
+/// side even at 300% DPI) containing all 171 [`MenuIcon`] glyphs with `inner_px` artwork
+/// resolution + `pad_px` (`>= 2 px`) transparent cell borders.
+#[must_use]
+pub fn build_menu_icon_atlas_padded(
+    inner_px: usize,
+    pad_px: usize,
+    palette: &Palette,
+) -> ColorImage {
+    let mut atlas =
+        IconAtlasBuilder::new_grid_padded(MENU_ICON_COUNT, inner_px, pad_px, MENU_ATLAS_COLS);
+    for icon in MenuIcon::ALL {
+        let mut slot = atlas.slot(icon.slot_index());
+        draw_menu_icon(&mut slot, icon, palette);
+    }
+    atlas.into_color_image()
+}
+
 /// Draws one futuristic Cyber-HUD [`MenuIcon`] into `slot` using only `palette` tokens.
+#[allow(clippy::too_many_lines)]
 pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette) {
     if let Some(f) = icon.as_file() {
         draw_modern_toolbar_file_icon(slot, f, palette);
@@ -386,6 +557,75 @@ pub fn draw_menu_icon(slot: &mut IconSlot<'_>, icon: MenuIcon, palette: &Palette
         MenuIcon::CommandPalette => draw_command_palette(slot, &c),
         MenuIcon::Hotkeys => draw_hotkeys_icon(slot, &c),
         MenuIcon::Preferences => draw_preferences_icon(slot, &c),
+        MenuIcon::SelectVisible => draw_select_visible(slot, &c),
+        MenuIcon::SortByStart => draw_sort_by_start(slot, &c),
+        MenuIcon::SortByEnd => draw_sort_by_end(slot, &c),
+        MenuIcon::SortByStyle => draw_sort_by_style(slot, &c),
+        MenuIcon::SortByActor => draw_sort_by_actor(slot, &c),
+        MenuIcon::SortByEffect => draw_sort_by_effect(slot, &c),
+        MenuIcon::SortByLayer => draw_sort_by_layer(slot, &c),
+        MenuIcon::SecondSubReference => draw_second_sub_reference(slot, &c),
+        MenuIcon::SecondSubEditable => draw_second_sub_editable(slot, &c),
+        MenuIcon::ShowSecondColumn => draw_show_second_column(slot, &c),
+        MenuIcon::PreviewSecondOnVideo => draw_preview_second_on_video(slot, &c),
+        MenuIcon::MakeTimesContinuous => draw_make_times_continuous(slot, &c),
+        MenuIcon::ContinuousChangeStart => draw_continuous_change_start(slot, &c),
+        MenuIcon::ContinuousChangeEnd => draw_continuous_change_end(slot, &c),
+        MenuIcon::JumpToStart => draw_jump_to_start(slot, &c),
+        MenuIcon::JumpToEnd => draw_jump_to_end(slot, &c),
+        MenuIcon::CloseTimecodes => draw_close_timecodes(slot, &c),
+        MenuIcon::CloseKeyframes => draw_close_keyframes(slot, &c),
+        MenuIcon::AspectDefault => draw_aspect_default(slot, &c),
+        MenuIcon::Aspect4x3 => draw_aspect_4x3(slot, &c),
+        MenuIcon::Aspect16x9 => draw_aspect_16x9(slot, &c),
+        MenuIcon::AspectCinematic => draw_aspect_cinematic(slot, &c),
+        MenuIcon::AspectCustom => draw_aspect_custom(slot, &c),
+        MenuIcon::ResetVideoPan => draw_reset_video_pan(slot, &c),
+        MenuIcon::HdrAuto => draw_hdr_auto(slot, &c),
+        MenuIcon::HdrPassthrough => draw_hdr_passthrough(slot, &c),
+        MenuIcon::HdrToneMap => draw_hdr_tone_map(slot, &c),
+        MenuIcon::DeinterlaceAuto => draw_deinterlace_auto(slot, &c),
+        MenuIcon::DeinterlaceTff => draw_deinterlace_tff(slot, &c),
+        MenuIcon::DeinterlaceBff => draw_deinterlace_bff(slot, &c),
+        MenuIcon::DeinterlaceOff => draw_deinterlace_off(slot, &c),
+        MenuIcon::SceneDetection => draw_scene_detection(slot, &c),
+        MenuIcon::SaveAudioClip => draw_save_audio_clip(slot, &c),
+        MenuIcon::SpatialAuto => draw_spatial_auto(slot, &c),
+        MenuIcon::SpatialSystem => draw_spatial_system(slot, &c),
+        MenuIcon::SpatialHlouis => draw_spatial_hlouis(slot, &c),
+        MenuIcon::SpatialOff => draw_spatial_off(slot, &c),
+        MenuIcon::ResetPlaybackSpeed => draw_reset_playback_speed(slot, &c),
+        MenuIcon::ReloadAutoload => draw_reload_autoload(slot, &c),
+        MenuIcon::AutoLeadin => draw_auto_leadin(slot, &c),
+        MenuIcon::MacroFolder => draw_macro_folder(slot, &c),
+        MenuIcon::RunMacro => draw_run_macro(slot, &c),
+        MenuIcon::ThemeSystem => draw_theme_system(slot, &c),
+        MenuIcon::ThemeLight => draw_theme_light(slot, &c),
+        MenuIcon::ThemeDark => draw_theme_dark(slot, &c),
+        MenuIcon::ThemeAqua => draw_theme_aqua(slot, &c),
+        MenuIcon::EyeComfort => draw_eye_comfort(slot, &c),
+        MenuIcon::LanguageEnglish => draw_language_english(slot, &c),
+        MenuIcon::LanguageVietnamese => draw_language_vietnamese(slot, &c),
+        MenuIcon::LayoutClassic => draw_layout_classic(slot, &c),
+        MenuIcon::LayoutTiming => draw_layout_timing(slot, &c),
+        MenuIcon::LayoutTypesetting => draw_layout_typesetting(slot, &c),
+        MenuIcon::LayoutCustom => draw_layout_custom(slot, &c),
+        MenuIcon::ViewModeFull => draw_view_mode_full(slot, &c),
+        MenuIcon::ViewModeVideoSubs => draw_view_mode_video_subs(slot, &c),
+        MenuIcon::ViewModeAudioSubs => draw_view_mode_audio_subs(slot, &c),
+        MenuIcon::ViewModeSubsOnly => draw_view_mode_subs_only(slot, &c),
+        MenuIcon::TagsShow => draw_tags_show(slot, &c),
+        MenuIcon::TagsSimplify => draw_tags_simplify(slot, &c),
+        MenuIcon::TagsHide => draw_tags_hide(slot, &c),
+        MenuIcon::ShowMainToolbar => draw_show_main_toolbar(slot, &c),
+        MenuIcon::FilterAll => draw_filter_all(slot, &c),
+        MenuIcon::FilterDialogue => draw_filter_dialogue(slot, &c),
+        MenuIcon::FilterKaraoke => draw_filter_karaoke(slot, &c),
+        MenuIcon::HelpTopics => draw_help_topics(slot, &c),
+        MenuIcon::HelpOverview => draw_help_overview(slot, &c),
+        MenuIcon::EventLog => draw_event_log(slot, &c),
+        MenuIcon::CheckUpdates => draw_check_updates(slot, &c),
+        MenuIcon::About => draw_about_icon(slot, &c),
         _ => {}
     }
 }
@@ -1404,6 +1644,516 @@ fn draw_preferences_icon(s: &mut IconSlot<'_>, c: &IconColors) {
     s.fill_circle(8.0, 8.0, 1.1, c.warn);
 }
 
+fn draw_select_visible(s: &mut IconSlot<'_>, c: &IconColors) {
+    // Video frame reticle + visible active row highlight bars
+    s.fill_rect(2.0, 3.0, 14.0, 13.0, 1.0, c.panel_fill);
+    s.stroke_rect(2.0, 3.0, 14.0, 13.0, 1.0, 1.1, c.fg);
+    s.fill_rect(3.6, 5.0, 12.4, 7.6, 0.6, c.cyber_fill);
+    s.line(4.2, 6.3, 11.8, 6.3, 1.35, c.cyber);
+    s.fill_circle(8.0, 10.2, 1.6, c.emerald);
+    s.stroke_ellipse(8.0, 10.2, 3.8, 1.8, 1.0, c.warn);
+}
+
+fn draw_sort_arrow(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.line(3.4, 3.2, 3.4, 12.6, 1.25, c.cyber);
+    s.fill_tri([1.6, 10.6], [5.2, 10.6], [3.4, 13.4], c.cyber);
+}
+
+fn draw_sort_by_start(s: &mut IconSlot<'_>, c: &IconColors) {
+    draw_sort_arrow(s, c);
+    s.fill_rect(6.6, 4.0, 13.8, 6.2, 0.5, c.emerald_fill);
+    s.line(6.8, 5.1, 12.8, 5.1, 1.35, c.emerald);
+    s.line(6.8, 8.6, 13.8, 8.6, 1.15, c.fg);
+    s.line(6.8, 11.6, 11.4, 11.6, 1.15, c.muted);
+}
+
+fn draw_sort_by_end(s: &mut IconSlot<'_>, c: &IconColors) {
+    draw_sort_arrow(s, c);
+    s.line(6.8, 4.8, 12.0, 4.8, 1.15, c.muted);
+    s.line(6.8, 8.0, 13.6, 8.0, 1.15, c.fg);
+    s.fill_rect(6.6, 10.2, 13.8, 12.6, 0.5, c.warn_fill);
+    s.line(6.8, 11.4, 13.6, 11.4, 1.35, c.warn);
+}
+
+fn draw_sort_by_style(s: &mut IconSlot<'_>, c: &IconColors) {
+    draw_sort_arrow(s, c);
+    s.fill_rect(7.0, 3.8, 13.6, 8.6, 0.7, c.violet_fill);
+    s.stroke_rect(7.0, 3.8, 13.6, 8.6, 0.7, 1.0, c.violet);
+    s.line(8.4, 6.2, 12.2, 6.2, 1.2, c.fg);
+    s.line(7.0, 11.4, 13.4, 11.4, 1.2, c.warn);
+}
+
+fn draw_sort_by_actor(s: &mut IconSlot<'_>, c: &IconColors) {
+    draw_sort_arrow(s, c);
+    s.fill_circle(10.5, 5.6, 1.8, c.warn);
+    s.arc(10.5, 11.8, 3.2, 2.8, PI * 1.05, PI * 1.95, 1.25, c.fg);
+}
+
+fn draw_sort_by_effect(s: &mut IconSlot<'_>, c: &IconColors) {
+    draw_sort_arrow(s, c);
+    s.line(7.2, 11.8, 12.6, 4.4, 1.3, c.fg);
+    s.fill_circle(12.6, 4.4, 1.5, c.warn);
+    s.line(10.6, 3.2, 13.8, 6.4, 0.9, c.cyber);
+    s.fill_circle(8.4, 5.4, 0.9, c.violet);
+}
+
+fn draw_sort_by_layer(s: &mut IconSlot<'_>, c: &IconColors) {
+    draw_sort_arrow(s, c);
+    s.fill_rect(6.8, 4.0, 13.6, 6.2, 0.4, c.cyber_fill);
+    s.stroke_rect(6.8, 4.0, 13.6, 6.2, 0.4, 0.9, c.cyber);
+    s.line(6.8, 8.4, 13.6, 8.4, 1.2, c.fg);
+    s.line(6.8, 11.4, 13.6, 11.4, 1.2, c.emerald);
+}
+
+fn draw_second_sub_reference(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.4, 3.0, 13.6, 13.0, 1.0, c.panel_fill);
+    s.stroke_rect(2.4, 3.0, 13.6, 13.0, 1.0, 1.05, c.muted);
+    s.stroke_circle(8.0, 8.0, 3.0, 1.1, c.cyber);
+    s.fill_circle(8.0, 8.0, 1.1, c.cyber);
+}
+
+fn draw_second_sub_editable(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.2, 3.0, 12.6, 13.0, 1.0, c.panel_fill);
+    s.stroke_rect(2.2, 3.0, 12.6, 13.0, 1.0, 1.05, c.fg);
+    s.line(7.0, 11.4, 13.4, 4.2, 1.4, c.warn);
+    s.fill_tri([5.8, 12.4], [7.2, 11.6], [6.8, 10.2], c.cyber);
+}
+
+fn draw_show_second_column(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 3.0, 14.0, 13.0, 0.9, c.panel_fill);
+    s.stroke_rect(2.0, 3.0, 14.0, 13.0, 0.9, 1.05, c.fg);
+    s.fill_rect(8.2, 3.8, 13.2, 12.2, 0.4, c.cyber_fill);
+    s.line(8.0, 3.2, 8.0, 12.8, 1.15, c.cyber);
+}
+
+fn draw_preview_second_on_video(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 3.0, 14.0, 12.8, 1.0, c.panel_fill);
+    s.stroke_rect(2.0, 3.0, 14.0, 12.8, 1.0, 1.1, c.fg);
+    s.line(4.0, 5.2, 12.0, 5.2, 1.35, c.warn);
+    s.line(4.0, 10.6, 12.0, 10.6, 1.35, c.cyber);
+}
+
+fn draw_make_times_continuous(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 6.0, 7.2, 10.0, 0.7, c.cyber_fill);
+    s.stroke_rect(2.0, 6.0, 7.2, 10.0, 0.7, 1.1, c.cyber);
+    s.fill_rect(8.8, 6.0, 14.0, 10.0, 0.7, c.emerald_fill);
+    s.stroke_rect(8.8, 6.0, 14.0, 10.0, 0.7, 1.1, c.emerald);
+    s.line(6.4, 8.0, 9.6, 8.0, 1.4, c.warn);
+}
+
+fn draw_continuous_change_start(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 6.0, 6.6, 10.0, 0.6, c.panel_fill);
+    s.stroke_rect(2.0, 6.0, 6.6, 10.0, 0.6, 1.0, c.muted);
+    s.fill_rect(8.0, 5.6, 14.0, 10.4, 0.6, c.emerald_fill);
+    s.stroke_rect(8.0, 5.6, 14.0, 10.4, 0.6, 1.15, c.emerald);
+    s.fill_tri([8.0, 4.0], [5.4, 8.0], [8.0, 12.0], c.warn);
+}
+
+fn draw_continuous_change_end(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 5.6, 8.0, 10.4, 0.6, c.cyber_fill);
+    s.stroke_rect(2.0, 5.6, 8.0, 10.4, 0.6, 1.15, c.cyber);
+    s.fill_rect(9.4, 6.0, 14.0, 10.0, 0.6, c.panel_fill);
+    s.stroke_rect(9.4, 6.0, 14.0, 10.0, 0.6, 1.0, c.muted);
+    s.fill_tri([8.0, 4.0], [10.6, 8.0], [8.0, 12.0], c.warn);
+}
+
+fn draw_jump_to_start(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.line(3.4, 3.6, 3.4, 12.4, 1.6, c.warn);
+    s.fill_tri([12.8, 3.8], [5.2, 8.0], [12.8, 12.2], c.cyber);
+}
+
+fn draw_jump_to_end(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_tri([3.2, 3.8], [10.8, 8.0], [3.2, 12.2], c.cyber);
+    s.line(12.6, 3.6, 12.6, 12.4, 1.6, c.warn);
+}
+
+fn draw_close_timecodes(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_circle(6.8, 8.0, 4.4, 1.1, c.fg);
+    s.line(6.8, 8.0, 6.8, 5.2, 1.1, c.cyber);
+    s.line(10.0, 10.0, 14.0, 14.0, 1.45, c.err);
+    s.line(14.0, 10.0, 10.0, 14.0, 1.45, c.err);
+}
+
+fn draw_close_keyframes(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_tri([7.2, 3.2], [11.2, 7.6], [7.2, 12.0], c.cyber_fill);
+    s.fill_tri([7.2, 3.2], [3.2, 7.6], [7.2, 12.0], c.fg);
+    s.line(10.2, 10.2, 14.2, 14.2, 1.45, c.err);
+    s.line(14.2, 10.2, 10.2, 14.2, 1.45, c.err);
+}
+
+fn draw_aspect_default(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.4, 4.0, 13.6, 12.0, 0.8, c.panel_fill);
+    s.stroke_rect(2.4, 4.0, 13.6, 12.0, 0.8, 1.15, c.fg);
+    s.fill_circle(8.0, 8.0, 1.5, c.cyber);
+}
+
+fn draw_aspect_4x3(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(3.0, 3.2, 13.0, 12.8, 0.7, c.cyber_fill);
+    s.stroke_rect(3.0, 3.2, 13.0, 12.8, 0.7, 1.2, c.cyber);
+    s.line(5.2, 8.0, 10.8, 8.0, 1.1, c.fg);
+}
+
+fn draw_aspect_16x9(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(1.8, 4.6, 14.2, 11.4, 0.7, c.emerald_fill);
+    s.stroke_rect(1.8, 4.6, 14.2, 11.4, 0.7, 1.2, c.emerald);
+    s.line(4.4, 8.0, 11.6, 8.0, 1.1, c.fg);
+}
+
+fn draw_aspect_cinematic(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(1.6, 5.4, 14.4, 10.6, 0.6, c.warn_fill);
+    s.stroke_rect(1.6, 5.4, 14.4, 10.6, 0.6, 1.2, c.warn);
+    s.line(2.2, 3.4, 13.8, 3.4, 1.0, c.muted);
+    s.line(2.2, 12.6, 13.8, 12.6, 1.0, c.muted);
+}
+
+fn draw_aspect_custom(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.4, 4.0, 13.6, 12.0, 0.8, c.violet_fill);
+    s.stroke_rect(2.4, 4.0, 13.6, 12.0, 0.8, 1.1, c.violet);
+    s.line(8.0, 5.6, 8.0, 10.4, 1.2, c.fg);
+    s.line(5.6, 8.0, 10.4, 8.0, 1.2, c.fg);
+}
+
+fn draw_reset_video_pan(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.2, 3.0, 13.8, 13.0, 0.9, 1.05, c.muted);
+    s.line(8.0, 4.2, 8.0, 11.8, 1.15, c.cyber);
+    s.line(4.2, 8.0, 11.8, 8.0, 1.15, c.cyber);
+    s.fill_circle(8.0, 8.0, 1.7, c.warn);
+}
+
+fn draw_hdr_auto(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(8.0, 8.0, 4.4, c.cyber_fill);
+    s.stroke_circle(8.0, 8.0, 4.4, 1.2, c.cyber);
+    s.fill_tri([8.0, 4.8], [5.8, 10.8], [10.2, 10.8], c.fg);
+}
+
+fn draw_hdr_passthrough(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(8.0, 8.0, 3.6, c.warn);
+    for idx in 0u8..8 {
+        let a = f32::from(idx) * FRAC_PI_4;
+        let (sa, ca) = a.sin_cos();
+        s.line(
+            8.0 + 4.4 * ca,
+            8.0 + 4.4 * sa,
+            8.0 + 6.4 * ca,
+            8.0 + 6.4 * sa,
+            1.15,
+            c.warn,
+        );
+    }
+}
+
+fn draw_hdr_tone_map(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.2, 3.0, 13.8, 13.0, 0.9, 1.1, c.fg);
+    s.arc(8.0, 12.0, 4.8, 6.2, -PI, -0.05, 1.35, c.emerald);
+    s.fill_circle(11.6, 5.6, 1.3, c.warn);
+}
+
+fn draw_deinterlace_auto(s: &mut IconSlot<'_>, c: &IconColors) {
+    for y in [4.0, 6.6, 9.2, 11.8] {
+        s.line(2.6, y, 13.4, y, 1.15, c.cyber);
+    }
+    s.fill_circle(12.2, 11.8, 2.0, c.emerald);
+}
+
+fn draw_deinterlace_tff(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.line(2.6, 4.0, 13.4, 4.0, 1.5, c.warn);
+    s.line(2.6, 6.8, 13.4, 6.8, 1.0, c.muted);
+    s.line(2.6, 9.6, 13.4, 9.6, 1.35, c.cyber);
+    s.line(2.6, 12.4, 13.4, 12.4, 1.0, c.muted);
+}
+
+fn draw_deinterlace_bff(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.line(2.6, 4.0, 13.4, 4.0, 1.0, c.muted);
+    s.line(2.6, 6.8, 13.4, 6.8, 1.35, c.cyber);
+    s.line(2.6, 9.6, 13.4, 9.6, 1.0, c.muted);
+    s.line(2.6, 12.4, 13.4, 12.4, 1.5, c.warn);
+}
+
+fn draw_deinterlace_off(s: &mut IconSlot<'_>, c: &IconColors) {
+    for y in [4.2, 8.0, 11.8] {
+        s.line(2.6, y, 13.4, y, 1.1, c.muted);
+    }
+    s.line(3.2, 13.0, 12.8, 3.0, 1.4, c.err);
+}
+
+fn draw_scene_detection(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 3.2, 14.0, 12.8, 0.9, c.panel_fill);
+    s.stroke_rect(2.0, 3.2, 14.0, 12.8, 0.9, 1.1, c.fg);
+    s.line(8.0, 2.2, 8.0, 13.8, 1.3, c.warn);
+    s.fill_tri([3.2, 6.0], [6.4, 8.0], [3.2, 10.0], c.cyber);
+    s.fill_tri([12.8, 6.0], [9.6, 8.0], [12.8, 10.0], c.emerald);
+}
+
+fn draw_save_audio_clip(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.line(3.0, 6.2, 3.0, 9.8, 1.2, c.cyber);
+    s.line(5.6, 4.0, 5.6, 11.6, 1.2, c.cyber);
+    s.line(8.2, 3.0, 8.2, 12.2, 1.3, c.fg);
+    s.line(11.6, 6.0, 11.6, 12.8, 1.4, c.emerald);
+    s.fill_tri([9.4, 11.0], [13.8, 11.0], [11.6, 14.0], c.emerald);
+}
+
+fn draw_spatial_auto(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(5.0, 8.0, 2.0, c.cyber);
+    s.arc(5.4, 8.0, 4.2, 4.2, -1.0, 1.0, 1.2, c.emerald);
+    s.arc(5.4, 8.0, 6.6, 6.6, -0.9, 0.9, 1.2, c.warn);
+}
+
+fn draw_spatial_system(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.2, 3.2, 13.8, 10.8, 0.9, c.panel_fill);
+    s.stroke_rect(2.2, 3.2, 13.8, 10.8, 0.9, 1.1, c.fg);
+    s.line(5.4, 13.0, 10.6, 13.0, 1.3, c.fg);
+    s.arc(8.0, 7.2, 2.6, 2.6, -1.2, 1.2, 1.25, c.cyber);
+}
+
+fn draw_spatial_hlouis(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_circle(8.0, 8.0, 5.4, 1.15, c.violet);
+    s.arc(8.0, 8.0, 3.0, 3.0, -FRAC_PI_2, FRAC_PI_2, 1.25, c.cyber);
+    s.fill_circle(8.0, 8.0, 1.4, c.warn);
+}
+
+fn draw_spatial_off(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_tri([3.0, 6.2], [6.8, 3.6], [6.8, 12.4], c.muted);
+    s.line(9.2, 5.6, 13.6, 10.4, 1.45, c.err);
+    s.line(13.6, 5.6, 9.2, 10.4, 1.45, c.err);
+}
+
+fn draw_reset_playback_speed(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.arc(8.0, 8.2, 4.8, 4.8, -PI * 0.85, PI * 0.75, 1.25, c.fg);
+    s.fill_tri([3.0, 5.2], [5.8, 3.4], [5.6, 7.0], c.cyber);
+    s.line(8.0, 5.8, 8.0, 10.6, 1.35, c.warn);
+}
+
+fn draw_reload_autoload(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.arc(8.0, 8.0, 5.0, 5.0, -2.5, 0.7, 1.35, c.cyber);
+    s.arc(8.0, 8.0, 5.0, 5.0, 0.65, 3.8, 1.35, c.emerald);
+    s.fill_tri([11.2, 3.0], [13.8, 6.2], [9.8, 6.4], c.warn);
+}
+
+fn draw_auto_leadin(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(6.4, 4.6, 13.8, 11.4, 0.8, c.cyber_fill);
+    s.stroke_rect(6.4, 4.6, 13.8, 11.4, 0.8, 1.15, c.cyber);
+    s.line(2.2, 8.0, 5.8, 8.0, 1.4, c.emerald);
+    s.fill_tri([4.4, 5.6], [7.2, 8.0], [4.4, 10.4], c.warn);
+}
+
+fn draw_macro_folder(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 4.6, 14.0, 12.6, 1.0, c.warn_fill);
+    s.stroke_rect(2.0, 4.6, 14.0, 12.6, 1.0, 1.15, c.fg);
+    s.fill_rect(2.0, 3.2, 7.6, 5.2, 0.6, c.warn);
+    s.fill_circle(11.0, 8.8, 1.5, c.cyber);
+}
+
+fn draw_run_macro(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_tri([3.8, 3.2], [12.8, 8.0], [3.8, 12.8], c.emerald_fill);
+    s.line(3.8, 3.2, 12.8, 8.0, 1.25, c.emerald);
+    s.line(12.8, 8.0, 3.8, 12.8, 1.25, c.emerald);
+    s.line(3.8, 3.2, 3.8, 12.8, 1.25, c.fg);
+}
+
+fn draw_theme_system(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 2.8, 14.0, 11.2, 0.9, c.panel_fill);
+    s.stroke_rect(2.0, 2.8, 14.0, 11.2, 0.9, 1.1, c.fg);
+    s.fill_rect(2.8, 3.6, 8.0, 10.4, 0.4, c.cyber_fill);
+    s.line(5.2, 13.2, 10.8, 13.2, 1.3, c.muted);
+}
+
+fn draw_theme_light(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(8.0, 8.0, 3.4, c.warn);
+    for idx in 0u8..8 {
+        let a = f32::from(idx) * FRAC_PI_4;
+        let (sa, ca) = a.sin_cos();
+        s.line(
+            8.0 + 4.5 * ca,
+            8.0 + 4.5 * sa,
+            8.0 + 6.3 * ca,
+            8.0 + 6.3 * sa,
+            1.15,
+            c.warn,
+        );
+    }
+}
+
+fn draw_theme_dark(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.arc(8.4, 8.0, 4.6, 4.6, 0.65, 5.25, 1.6, c.violet);
+    s.fill_circle(12.2, 4.2, 1.1, c.cyber);
+    s.fill_circle(4.2, 11.8, 0.9, c.warn);
+}
+
+fn draw_theme_aqua(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(8.0, 9.6, 3.6, c.cyber_fill);
+    s.stroke_circle(8.0, 9.6, 3.6, 1.2, c.cyber);
+    s.fill_tri([8.0, 2.4], [5.0, 8.6], [11.0, 8.6], c.blue);
+}
+
+fn draw_eye_comfort(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_ellipse(8.0, 8.0, 5.8, 3.2, 1.15, c.warn);
+    s.fill_circle(8.0, 8.0, 2.1, c.emerald);
+    s.fill_circle(8.0, 8.0, 0.85, c.fg);
+}
+
+fn draw_language_english(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 3.2, 14.0, 12.8, 1.0, c.blue_fill);
+    s.stroke_rect(2.0, 3.2, 14.0, 12.8, 1.0, 1.1, c.blue);
+    s.line(4.4, 5.2, 4.4, 10.8, 1.25, c.fg);
+    s.line(4.4, 5.2, 7.6, 5.2, 1.15, c.fg);
+    s.line(4.4, 8.0, 7.0, 8.0, 1.15, c.cyber);
+    s.line(4.4, 10.8, 7.6, 10.8, 1.15, c.fg);
+    s.line(9.4, 10.8, 9.4, 5.2, 1.2, c.fg);
+    s.line(9.4, 5.2, 12.2, 10.8, 1.2, c.warn);
+    s.line(12.2, 10.8, 12.2, 5.2, 1.2, c.fg);
+}
+
+fn draw_language_vietnamese(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.0, 3.2, 14.0, 12.8, 1.0, c.err_fill);
+    s.stroke_rect(2.0, 3.2, 14.0, 12.8, 1.0, 1.1, c.err);
+    s.line(4.0, 5.4, 6.2, 10.8, 1.3, c.fg);
+    s.line(6.2, 10.8, 8.4, 5.4, 1.3, c.fg);
+    s.line(11.0, 5.4, 11.0, 10.8, 1.35, c.warn);
+}
+
+fn draw_layout_classic(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 2.6, 14.0, 13.4, 0.8, 1.1, c.fg);
+    s.fill_rect(2.6, 3.2, 7.6, 7.8, 0.3, c.cyber_fill);
+    s.fill_rect(8.4, 3.2, 13.4, 7.8, 0.3, c.emerald_fill);
+    s.line(2.0, 8.2, 14.0, 8.2, 1.0, c.fg);
+    s.line(8.0, 2.6, 8.0, 8.2, 1.0, c.fg);
+}
+
+fn draw_layout_timing(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 2.6, 14.0, 13.4, 0.8, 1.1, c.fg);
+    s.fill_rect(2.6, 3.2, 13.4, 8.4, 0.4, c.emerald_fill);
+    s.line(3.6, 5.8, 12.4, 5.8, 1.4, c.emerald);
+    s.line(2.0, 9.0, 14.0, 9.0, 1.0, c.fg);
+}
+
+fn draw_layout_typesetting(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 2.6, 14.0, 13.4, 0.8, 1.1, c.fg);
+    s.fill_rect(2.6, 3.2, 9.4, 12.8, 0.4, c.violet_fill);
+    s.line(10.0, 2.6, 10.0, 13.4, 1.05, c.fg);
+    s.fill_circle(6.0, 8.0, 1.6, c.warn);
+}
+
+fn draw_layout_custom(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 2.6, 14.0, 13.4, 0.8, 1.1, c.fg);
+    s.line(8.0, 5.0, 8.0, 11.0, 1.35, c.cyber);
+    s.line(5.0, 8.0, 11.0, 8.0, 1.35, c.warn);
+}
+
+fn draw_view_mode_full(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 2.8, 14.0, 13.2, 0.8, 1.1, c.fg);
+    s.fill_rect(2.8, 3.6, 7.6, 7.6, 0.4, c.cyber_fill);
+    s.fill_rect(8.4, 3.6, 13.2, 7.6, 0.4, c.emerald_fill);
+    s.fill_rect(2.8, 8.4, 13.2, 12.4, 0.4, c.warn_fill);
+}
+
+fn draw_view_mode_video_subs(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 2.8, 14.0, 13.2, 0.8, 1.1, c.fg);
+    s.fill_rect(2.8, 3.6, 13.2, 7.8, 0.4, c.cyber_fill);
+    s.line(3.4, 10.4, 12.6, 10.4, 1.2, c.fg);
+}
+
+fn draw_view_mode_audio_subs(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 2.8, 14.0, 13.2, 0.8, 1.1, c.fg);
+    s.fill_rect(2.8, 3.6, 13.2, 7.8, 0.4, c.emerald_fill);
+    s.line(3.6, 5.7, 12.4, 5.7, 1.3, c.emerald);
+    s.line(3.4, 10.6, 12.6, 10.6, 1.2, c.fg);
+}
+
+fn draw_view_mode_subs_only(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 2.8, 14.0, 13.2, 0.8, 1.1, c.fg);
+    for y in [5.4, 8.0, 10.6] {
+        s.line(3.6, y, 12.4, y, 1.3, c.cyber);
+    }
+}
+
+fn draw_tags_show(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.line(5.2, 3.6, 3.2, 8.0, 1.3, c.cyber);
+    s.line(3.2, 8.0, 5.2, 12.4, 1.3, c.cyber);
+    s.line(10.8, 3.6, 12.8, 8.0, 1.3, c.cyber);
+    s.line(12.8, 8.0, 10.8, 12.4, 1.3, c.cyber);
+    s.fill_circle(8.0, 8.0, 1.6, c.warn);
+}
+
+fn draw_tags_simplify(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(8.0, 8.0, 3.6, c.warn_fill);
+    s.stroke_circle(8.0, 8.0, 3.6, 1.25, c.warn);
+    s.line(3.2, 8.0, 4.4, 8.0, 1.2, c.cyber);
+    s.line(11.6, 8.0, 12.8, 8.0, 1.2, c.cyber);
+}
+
+fn draw_tags_hide(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.line(3.4, 8.0, 12.6, 8.0, 1.35, c.fg);
+    s.line(4.0, 12.4, 12.0, 3.6, 1.35, c.err);
+}
+
+fn draw_show_main_toolbar(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_rect(2.0, 3.0, 14.0, 13.0, 0.9, 1.1, c.fg);
+    s.fill_rect(2.6, 3.6, 13.4, 7.0, 0.4, c.cyber_fill);
+    s.fill_circle(4.4, 5.3, 1.0, c.cyber);
+    s.fill_circle(8.0, 5.3, 1.0, c.emerald);
+    s.fill_circle(11.6, 5.3, 1.0, c.warn);
+}
+
+fn draw_filter_all(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.line(2.8, 4.6, 13.2, 4.6, 1.3, c.fg);
+    s.line(2.8, 8.0, 13.2, 8.0, 1.3, c.cyber);
+    s.line(2.8, 11.4, 13.2, 11.4, 1.3, c.emerald);
+}
+
+fn draw_filter_dialogue(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.2, 3.4, 13.8, 10.6, 1.2, c.cyber_fill);
+    s.stroke_rect(2.2, 3.4, 13.8, 10.6, 1.2, 1.15, c.cyber);
+    s.fill_tri([5.0, 10.6], [4.2, 13.6], [8.2, 10.6], c.cyber);
+    s.line(4.4, 6.2, 11.6, 6.2, 1.15, c.fg);
+    s.line(4.4, 8.4, 9.6, 8.4, 1.15, c.fg);
+}
+
+fn draw_filter_karaoke(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(5.0, 11.4, 1.9, c.violet);
+    s.fill_circle(11.4, 10.2, 1.9, c.warn);
+    s.line(6.7, 11.4, 6.7, 3.8, 1.25, c.fg);
+    s.line(13.1, 10.2, 13.1, 2.8, 1.25, c.fg);
+    s.line(6.7, 3.8, 13.1, 2.8, 1.45, c.cyber);
+}
+
+fn draw_help_topics(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.6, 2.6, 13.4, 13.4, 1.1, c.cyber_fill);
+    s.stroke_rect(2.6, 2.6, 13.4, 13.4, 1.1, 1.15, c.cyber);
+    s.arc(8.0, 6.4, 2.1, 2.0, -PI * 0.9, PI * 0.35, 1.3, c.fg);
+    s.line(8.0, 8.2, 8.0, 9.6, 1.3, c.fg);
+    s.fill_circle(8.0, 11.6, 1.0, c.warn);
+}
+
+fn draw_help_overview(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.4, 3.4, 7.8, 12.6, 0.7, c.panel_fill);
+    s.stroke_rect(2.4, 3.4, 7.8, 12.6, 0.7, 1.05, c.fg);
+    s.fill_rect(8.2, 3.4, 13.6, 12.6, 0.7, c.cyber_fill);
+    s.stroke_rect(8.2, 3.4, 13.6, 12.6, 0.7, 1.05, c.cyber);
+    s.line(3.8, 6.4, 6.6, 6.4, 1.1, c.muted);
+    s.line(9.6, 6.4, 12.2, 6.4, 1.1, c.fg);
+}
+
+fn draw_event_log(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_rect(2.2, 2.6, 13.8, 13.4, 1.0, c.panel_fill);
+    s.stroke_rect(2.2, 2.6, 13.8, 13.4, 1.0, 1.1, c.fg);
+    s.line(4.2, 5.4, 11.8, 5.4, 1.15, c.cyber);
+    s.line(4.2, 8.0, 11.8, 8.0, 1.15, c.emerald);
+    s.line(4.2, 10.6, 10.2, 10.6, 1.15, c.warn);
+}
+
+fn draw_check_updates(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.stroke_circle(8.0, 8.0, 5.4, 1.2, c.emerald);
+    s.line(8.0, 11.2, 8.0, 4.8, 1.4, c.fg);
+    s.fill_tri([5.0, 7.2], [8.0, 3.8], [11.0, 7.2], c.cyber);
+}
+
+fn draw_about_icon(s: &mut IconSlot<'_>, c: &IconColors) {
+    s.fill_circle(8.0, 8.0, 5.4, c.blue_fill);
+    s.stroke_circle(8.0, 8.0, 5.4, 1.2, c.blue);
+    s.fill_circle(8.0, 4.9, 1.05, c.warn);
+    s.line(8.0, 7.2, 8.0, 11.8, 1.55, c.fg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1461,5 +2211,17 @@ mod tests {
                 assert_eq!(seen.len(), MENU_ICON_COUNT);
             }
         }
+    }
+
+    #[test]
+    fn padded_menu_atlas_fits_gpu_2048_limit_and_has_disjoint_uvs() {
+        let pal = theme::palette(ThemeSpec::Dark);
+        let img = build_menu_icon_atlas_padded(36, 2, &pal);
+        assert!(img.size[0] <= 2048 && img.size[1] <= 2048);
+        assert_eq!(img.size, [MENU_ATLAS_COLS * 40, MENU_ATLAS_ROWS * 40]);
+        let uv0 = MenuIcon::NewSubtitles.uv_inset(40);
+        let uv1 = MenuIcon::About.uv_inset(40);
+        assert!(uv0.max.x < uv1.min.x || uv0.max.y < uv1.min.y);
+        assert!(uv1.max.x <= 1.0 && uv1.max.y <= 1.0);
     }
 }

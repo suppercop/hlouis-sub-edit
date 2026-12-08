@@ -3004,3 +3004,112 @@ fn w16_grid_smart_insert_context_menu_action() {
     );
     assert_eq!(act, Some(GridAction::InsertAfterSmart));
 }
+
+fn flatten_grid_texts(shape: &Shape, out: &mut Vec<(Pos2, Vec2, String)>) {
+    match shape {
+        Shape::Text(t) => out.push((t.pos, t.galley.size(), t.galley.job.text.clone())),
+        Shape::Vec(v) => {
+            for s in v {
+                flatten_grid_texts(s, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn w16_margin_columns_default_42px_and_center_align_values() {
+    let idx_left = SubtitleGridState::column_index(GridColumn::MarginL);
+    let idx_right = SubtitleGridState::column_index(GridColumn::MarginR);
+    let idx_vert = SubtitleGridState::column_index(GridColumn::MarginV);
+
+    let raw = "[Script Info]\nScriptType: v4.00+\n\n\
+               [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+               Dialogue: 0,0:00:01.00,0:00:02.00,Default,,5,42,1234,,Margins check\n";
+    let script = ass_core::parse_ass(raw).value;
+    let mut state = SubtitleGridState::default();
+    assert!((state.column_widths[idx_left] - 42.0).abs() < f32::EPSILON);
+    assert!((state.column_widths[idx_right] - 42.0).abs() < f32::EPSILON);
+    assert!((state.column_widths[idx_vert] - 42.0).abs() < f32::EPSILON);
+
+    state.sync_from_script(&script);
+    state.model.columns.margin_l = true;
+    state.model.columns.margin_r = true;
+    state.model.columns.margin_v = true;
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 260.0));
+    let mut left_offset = 0.0_f32;
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                left_offset = ui.available_rect_before_wrap().left();
+                let _ = show_subtitle_grid(ui, &script, &mut state, None, &pal, &cat);
+            });
+        },
+    );
+    out.textures_delta.clear();
+
+    // Compute exact column horizontal spans for MarginL, MarginR, MarginV.
+    let mut col_x = left_offset;
+    let mut margin_spans = [(GridColumn::MarginL, 0.0_f32, 0.0_f32); 3];
+    let mut found = 0usize;
+    for &col in &state.column_order {
+        if col == GridColumn::Second || !state.is_column_shown(col) {
+            continue;
+        }
+        let w = state.column_widths[SubtitleGridState::column_index(col)];
+        if matches!(
+            col,
+            GridColumn::MarginL | GridColumn::MarginR | GridColumn::MarginV
+        ) {
+            margin_spans[found] = (col, col_x, col_x + w);
+            found += 1;
+        }
+        col_x += w;
+    }
+    assert_eq!(found, 3);
+
+    let mut texts = Vec::new();
+    for cs in &out.shapes {
+        flatten_grid_texts(&cs.shape, &mut texts);
+    }
+
+    // Body starts below header row (`header_h == state.row_height`).
+    let body_y_min = state.row_height;
+    let body_texts: Vec<_> = texts.iter().filter(|(p, _, _)| p.y >= body_y_min).collect();
+    for &(_col, x0, x1) in &margin_spans {
+        let col_mid = f32::midpoint(x0, x1);
+        let in_col: Vec<_> = body_texts
+            .iter()
+            .filter(|(p, _, _)| p.x >= x0 && p.x < x1)
+            .collect();
+        assert!(
+            !in_col.is_empty(),
+            "expected margin glyph shapes inside [{x0}..{x1}]"
+        );
+        let min_x = in_col
+            .iter()
+            .map(|(p, _, _)| p.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_x = in_col
+            .iter()
+            .map(|(p, sz, _)| p.x + sz.x)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let glyph_mid = f32::midpoint(min_x, max_x);
+        assert!(
+            (glyph_mid - col_mid).abs() <= 2.5,
+            "margin text in [{x0}..{x1}] not centered: glyph_mid={glyph_mid} col_mid={col_mid}"
+        );
+        assert!(min_x >= x0 + 1.0 && max_x <= x1 - 1.0);
+    }
+}

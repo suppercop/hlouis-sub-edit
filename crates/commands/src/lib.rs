@@ -535,6 +535,11 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     ),
     (
         HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::ALT, b'O' as u16),
+        "app/options",
+    ),
+    (
+        HotkeyContext::Default,
         KeyChord::from_code(KeyChord::CTRL, b'Z' as u16),
         "edit/undo",
     ),
@@ -1341,6 +1346,47 @@ impl CommandRegistry {
         chords
     }
 
+    /// Returns the primary human-facing [`KeyChord`] bound to `command_id` across active
+    /// contexts (preserving `DEFAULT_HOTKEYS` canonical preference order when multiple bindings
+    /// exist, e.g. `Ctrl+S` before `F2`), or `None` when unbound.
+    #[must_use]
+    pub fn primary_chord_for_command(&self, command_id: &str) -> Option<KeyChord> {
+        if let Some(ref custom) = self.custom_bindings {
+            for &(_, def_chord, def_cmd) in DEFAULT_HOTKEYS {
+                if def_cmd == command_id
+                    && custom
+                        .iter()
+                        .any(|m| m.get(&def_chord).map(Cow::as_ref) == Some(command_id))
+                {
+                    return Some(def_chord);
+                }
+            }
+            for ctx in HotkeyContext::ALL {
+                let chords = self.current_chords_for_command(ctx, command_id);
+                if let Some(&ch) = chords.first() {
+                    return Some(ch);
+                }
+            }
+            return None;
+        }
+        DEFAULT_HOTKEYS
+            .iter()
+            .find(|&&(_, _, cmd)| cmd == command_id)
+            .map(|&(_, chord, _)| chord)
+    }
+
+    /// Formats the primary active hotkey for `command_id` (`display_en` / `display_vi`), or
+    /// `None` if no hotkey is bound.
+    #[must_use]
+    pub fn primary_shortcut_label(&self, command_id: &str, vi: bool) -> Option<String> {
+        let chord = self.primary_chord_for_command(command_id)?;
+        Some(if vi {
+            chord.display_vi()
+        } else {
+            chord.display_en()
+        })
+    }
+
     /// Returns `true` when `command_id`'s bindings in `context` differ from the built-in defaults.
     #[must_use]
     pub fn is_command_customized(&self, context: HotkeyContext, command_id: &str) -> bool {
@@ -1744,6 +1790,7 @@ pub fn default_menus() -> Vec<MenuGroup> {
                 MenuItem::Separator,
                 MenuItem::Command("edit/line/split/by_karaoke"),
                 MenuItem::Command("subtitle/select/all"),
+                MenuItem::Command("subtitle/select/visible"),
             ],
         },
         MenuGroup {
@@ -2294,6 +2341,13 @@ mod tests {
         assert!(reg.get("tool/styling_assistant").is_some());
         assert!(reg.get("tool/translation_assistant").is_some());
         assert!(reg.get("tool/kanji_timer").is_some());
+
+        let alt_o = KeyChord::from_parts(KeyChord::ALT, "O").expect("Alt+O");
+        assert_eq!(
+            reg.lookup(HotkeyContext::Default, alt_o),
+            Some("app/options")
+        );
+        assert_eq!(reg.conflicts(), []);
     }
 
     #[test]
